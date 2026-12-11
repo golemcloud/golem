@@ -90,7 +90,8 @@ components:
     tools:                         # Owner authorization; inherited by the component's agents
       search: {}
     plugins:                       # Plugin installations
-      - name: otlp-exporter
+      - installationName: otlp-exporter
+        name: otlp-exporter
         version: "0.1.0"
     files:                         # Initial filesystem entries
       - sourcePath: ./data/config.json
@@ -162,7 +163,8 @@ agents:
     env:
       CACHE_TTL: "300"
     plugins:
-      - name: otlp-exporter
+      - installationName: otlp-exporter
+        name: otlp-exporter
         version: "0.1.0"
     files:
       - sourcePath: ./agent-data/model.bin
@@ -199,7 +201,7 @@ agents:
 
 An explicit `initialCard` replaces the default card. The Rust, TypeScript, Go, MoonBit and Effect SDKs read the agent's ID from `GOLEM_AGENT_ID` and the name of its agent type from `GOLEM_AGENT_TYPE`, and the agent sees these variables only when its card allows the read, so always include `env(?agent) @ ?agent : read : GOLEM_AGENT_ID` and `env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE`, in the upper bound too when it has positive grants. Without them, Rust and TypeScript agents fail at their first call, and agents of all five SDKs fail when they load a snapshot. Add a grant for each other environment variable that the code reads.
 
-Component templates, components, component presets, agent templates, agents and agent presets can all set `initialCard`, in this order from least to most specific. The most specific layer that sets a card wins and replaces the inherited card completely; cards are never merged. A card on a component, a component template or a component preset therefore reaches every agent of the component that sets no card of its own, so it needs the `GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE` read grants too. `golem component manifest-trace <component>` shows which layer set each agent type's card once the component is built; `--build` builds it first.
+Component templates, components, component presets, agent templates, agents and agent presets can all set `initialCard`, in this order from least to most specific. The most specific layer that sets a card wins and replaces the inherited card completely; cards are never merged. A card on a component, a component template or a component preset therefore reaches every agent of the component that sets no card of its own, so it needs the `GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE` read grants too. `golem component manifest-trace <component> --build` incrementally builds the component and shows which layer set each agent type's card. Without `--build`, the trace reads only the manifest and includes no agent types.
 
 Use primary command and long-option names in manifests and permission shares. Short aliases require effective metadata and are rejected at these context-free boundaries. Runtime derivation resolves aliases before attenuation and freezes their meaning durably.
 
@@ -598,7 +600,8 @@ Plugins are installed at any cascade level (template, component, agent, preset).
 
 ```yaml
 plugins:
-  - name: otlp-exporter
+  - installationName: otlp-exporter
+    name: otlp-exporter
     version: "0.1.0"
     account: golem                 # Optional account
     parameters:                    # Optional key-value config
@@ -780,7 +783,8 @@ agents:
 components:
   my-app:service:
     plugins:
-      - name: my-plugin
+      - installationName: my-plugin
+        name: my-plugin
         version: "1.0.0"
         parameters:
           key: value

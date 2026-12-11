@@ -25,11 +25,13 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use desert_rust::BinaryCodec;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    GetInvocationRequest, InvocationLifecycleState, InvocationSummary, ListInvocationsRequest,
-    ListInvocationsSuccess, LookupInvocationsRequest,
+    GetInvocationRequest, GetInvocationSuccess, InvocationLifecycleState, InvocationSummary,
+    ListInvocationsRequest, ListInvocationsSuccess, LookupInvocationsRequest,
 };
+use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::{
-    AgentFingerprint, IdempotencyKey, InvocationId, InvocationRequestKey, OplogIndex, Timestamp,
+    AgentFingerprint, IdempotencyKey, IdempotencyScope, InvocationId, InvocationRequestKey,
+    OplogIndex, Timestamp,
 };
 use golem_common::serialization::{decode, serialize};
 use std::sync::Arc;
@@ -231,7 +233,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     pub(super) async fn get_invocation_internal(
         &self,
         request: GetInvocationRequest,
-    ) -> Result<Option<InvocationSummary>, WorkerExecutorError> {
+    ) -> Result<GetInvocationSuccess, WorkerExecutorError> {
+        let claims = ClaimVisibility::from_protobuf(request.claims)
+            .map_err(WorkerExecutorError::invalid_request)?;
         let owned_agent_id =
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
         let invocation_id: InvocationId = request
@@ -246,7 +250,74 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let entry =
             Self::not_found_if_deleting(&worker, worker.get_invocation(&invocation_id).await)
                 .await?;
-        Ok(entry.map(summary))
+        let Some(entry) = entry else {
+            return Ok(GetInvocationSuccess::default());
+        };
+        let request_index = entry.request_index.map(|index| index.as_u64());
+        if claims.is_shown()
+            && (!request.include_caller || request.expected_request_index.is_none())
+        {
+            return Err(WorkerExecutorError::invalid_request(
+                "a shown-claims read must include the caller of an authorized request entry",
+            ));
+        }
+        // A pending invocation's request entry changes when it starts, so a shown-claims read
+        // can name an older entry; it then gets no caller and the current entry.
+        let caller = if request.include_caller
+            && (!claims.is_shown() || request.expected_request_index == request_index)
+        {
+            Self::not_found_if_deleting(&worker, worker.invocation_caller(&entry, claims).await)
+                .await?
+        } else {
+            None
+        };
+        Ok(GetInvocationSuccess {
+            invocation: Some(summary(entry)),
+            caller: caller.map(Into::into),
+            request_index,
+        })
+    }
+
+    pub async fn invocation_handle_internal(
+        &self,
+        request: golem::workerexecutor::v1::InvocationHandleRequest,
+    ) -> Result<golem::workerexecutor::v1::InvocationHandleSuccess, WorkerExecutorError> {
+        use crate::services::HasRpc;
+        use golem_common::model::OwnedInvocationId;
+        let target = extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
+        self.ensure_worker_belongs_to_this_executor(&target)?;
+        let caller: golem_common::model::caller::Caller = request
+            .caller
+            .ok_or_else(|| WorkerExecutorError::invalid_request("caller not found"))?
+            .try_into()
+            .map_err(WorkerExecutorError::invalid_request)?;
+        if crate::services::rpc::invocation_handle_environment(&caller.immediate)?
+            != target.environment_id
+        {
+            return Err(WorkerExecutorError::invalid_request(
+                "the invocation handle caller belongs to another environment",
+            ));
+        }
+        let key = request
+            .invocation_id
+            .ok_or_else(|| WorkerExecutorError::invalid_request("invocation_id not found"))?
+            .into();
+        let auth: AuthCtx = request
+            .auth_ctx
+            .ok_or_else(|| WorkerExecutorError::invalid_request("auth_ctx not found"))?
+            .try_into()
+            .map_err(WorkerExecutorError::invalid_request)?;
+        let operation =
+            golem::workerexecutor::v1::InvocationHandleOperation::try_from(request.operation)
+                .map_err(|_| WorkerExecutorError::invalid_request("invalid handle operation"))?;
+        self.rpc()
+            .invocation_handle(
+                &OwnedInvocationId::new(target.agent_id, key),
+                &caller,
+                operation,
+                &auth,
+            )
+            .await
     }
 
     pub(super) async fn list_invocations_internal(
@@ -310,21 +381,17 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 "idempotency_key not found",
             ))?
             .into();
-        let auth: AuthCtx = request
-            .auth_ctx
-            .clone()
-            .ok_or(WorkerExecutorError::invalid_request("auth_ctx not found"))?
-            .try_into()
-            .map_err(|error| {
-                WorkerExecutorError::invalid_request(format!("invalid auth_ctx: {error}"))
-            })?;
         let worker = self
             .agent_for_invocation_read(&owned_agent_id, &request.auth_ctx, "lookup invocations")
             .await?;
-        // A caller without an idempotency scope never derived a keyed invocation ID.
-        let Some(scope) = auth.idempotency_scope() else {
+        // The worker service gives the caller scope of the key. A caller without a scope never
+        // derived a keyed invocation ID.
+        let Some(scope) = request.scope.clone() else {
             return Ok(Vec::new());
         };
+        let scope = IdempotencyScope::try_from(scope).map_err(|error| {
+            WorkerExecutorError::invalid_request(format!("invalid scope: {error}"))
+        })?;
         let request_key = InvocationRequestKey::External { scope, key };
         let found = Self::not_found_if_deleting(
             &worker,

@@ -39,7 +39,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .oplog_service()
             .try_get_last_index(&self.owned_agent_id, self.agent_mode())
             .await
-            .map_err(WorkerExecutorError::runtime)?;
+            .map_err(|error| WorkerExecutorError::runtime(error.into_tail_maintenance_error()))?;
         if !scheduled_archive_is_current(current_oplog_index, last_oplog_index) {
             return Ok(None);
         }
@@ -70,6 +70,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         Ok(result)
     }
+    /// Observes the resident status in actor order without repairing it from storage. An actor
+    /// that stopped after the active-agent snapshot no longer contributes a running agent.
+    pub(crate) async fn resident_listing_status(
+        &self,
+    ) -> Result<Option<Arc<AgentStatusRecord>>, WorkerExecutorError> {
+        self.state_actor.observe_status().await
+    }
+
     pub async fn get_latest_worker_metadata(&self) -> AgentMetadata {
         let updated_status = self.state_actor.status().await.as_ref().clone();
         let result = self.get_initial_worker_metadata();

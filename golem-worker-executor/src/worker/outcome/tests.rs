@@ -6,6 +6,7 @@ use crate::worker::{InterruptEstablishment, PendingWorkerInterrupt, UnloadReason
 use futures::StreamExt;
 use golem_common::model::Timestamp;
 use golem_common::model::oplog::payload::OplogPayload;
+use golem_service_base::error::worker_executor::OplogFailure;
 use test_r::test;
 
 struct ResultServices(Arc<TestOplog>);
@@ -363,6 +364,176 @@ fn invocation_rejection_lookup_preserves_the_typed_error() {
         lookup_result_from_cached_result(&status, &key, InvocationResult::Cancelled),
         LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled))
     ));
+}
+
+fn initialization_position(
+    terminal: u64,
+    end: golem_common::model::InvocationEnd,
+    operation: golem_common::model::InvocationOperation,
+) -> golem_common::model::InvocationResultPosition {
+    golem_common::model::InvocationResultPosition {
+        terminal: OplogIndex::from_u64(terminal),
+        request: Some(OplogIndex::from_u64(terminal - 1)),
+        end,
+        operation: Some(operation),
+        accepted_at: Some(Timestamp::from(1_u64)),
+        changed_at: Timestamp::from(2_u64),
+    }
+}
+
+/// The status answers for a completed initialization whose terminal entry is below the retained
+/// start, because a read of that entry is expired. A terminal entry at or after the start, a
+/// result that did not complete and a result of another operation are read from the oplog.
+#[test]
+fn only_a_completed_initialization_below_the_start_is_answered_from_the_status() {
+    use crate::services::oplog::retention::test_oplog::at;
+    use golem_common::model::{InvocationEnd, InvocationOperation};
+
+    let completed = initialization_position(
+        5,
+        InvocationEnd::Completed,
+        InvocationOperation::Constructor,
+    );
+    assert!(initialization_finished_below_start(at(6), Some(&completed)));
+    assert!(initialization_finished_below_start(at(9), Some(&completed)));
+    assert!(!initialization_finished_below_start(
+        at(5),
+        Some(&completed)
+    ));
+    assert!(!initialization_finished_below_start(
+        at(1),
+        Some(&completed)
+    ));
+    assert!(!initialization_finished_below_start(at(6), None));
+    [
+        InvocationEnd::Failed,
+        InvocationEnd::Retrying,
+        InvocationEnd::Cancelled,
+    ]
+    .into_iter()
+    .for_each(|end| {
+        let position = initialization_position(5, end, InvocationOperation::Constructor);
+        assert!(
+            !initialization_finished_below_start(at(6), Some(&position)),
+            "{end:?}"
+        );
+    });
+    let method = initialization_position(
+        5,
+        InvocationEnd::Completed,
+        InvocationOperation::Method("increment".to_string()),
+    );
+    assert!(!initialization_finished_below_start(at(6), Some(&method)));
+}
+
+/// A fork whose initialization is below the retained start finds the key of the initialization
+/// in the invocation results of its status. With the start at index 1 the walk reads every entry,
+/// so the status gives no key.
+#[test]
+fn the_key_of_an_initialization_below_the_start_comes_from_the_status() {
+    use crate::services::oplog::retention::test_oplog::at;
+    use golem_common::model::{InvocationEnd, InvocationOperation};
+
+    let initialization = InvocationId(uuid::Uuid::from_u128(0x1455));
+    let method = InvocationId(uuid::Uuid::from_u128(0x1456));
+    let mut status = AgentStatusRecord::default();
+    status.invocation_results.insert(
+        method,
+        initialization_position(
+            9,
+            InvocationEnd::Completed,
+            InvocationOperation::Method("increment".to_string()),
+        ),
+    );
+    assert_eq!(initialization_key_below_start(at(4), &status), None);
+    status.invocation_results.insert(
+        initialization,
+        initialization_position(
+            3,
+            InvocationEnd::Completed,
+            InvocationOperation::Constructor,
+        ),
+    );
+    assert_eq!(
+        initialization_key_below_start(at(4), &status),
+        Some(initialization)
+    );
+    assert_eq!(initialization_key_below_start(at(1), &status), None);
+}
+
+fn initialization_started(key: InvocationId) -> OplogEntry {
+    match crate::services::oplog::retention::test_oplog::invocation_started() {
+        OplogEntry::AgentInvocationStarted {
+            timestamp,
+            payload,
+            trace_id,
+            trace_states,
+            invocation_context,
+            wallet_pin,
+            ..
+        } => OplogEntry::AgentInvocationStarted {
+            timestamp,
+            invocation_id: key,
+            operation: Box::new(InvocationRequestOperation::AgentInitialization),
+            payload,
+            trace_id,
+            trace_states,
+            invocation_context,
+            wallet_pin,
+        },
+        other => panic!("expected an invocation start, got {other:?}"),
+    }
+}
+
+/// The walk for the initialization of a fork reads from the retained start. It finds an
+/// initialization at or after the start, also after another invocation, and gives no key, with
+/// no read error, for an initialization below the start.
+#[test]
+async fn the_initialization_walk_reads_from_the_retained_start() {
+    use crate::services::oplog::retention::test_oplog::{
+        RetainedOplog, dated_entry, invocation_started,
+    };
+
+    let key = InvocationId(uuid::Uuid::from_u128(0x1455));
+    let after = RetainedOplog::new().await;
+    after
+        .add([
+            dated_entry(1),
+            dated_entry(2),
+            invocation_started(),
+            initialization_started(key),
+            dated_entry(5),
+        ])
+        .await;
+    after.advance(3).await;
+    let status = AgentStatusRecord {
+        oplog_idx: OplogIndex::from_u64(5),
+        ..AgentStatusRecord::default()
+    };
+    assert_eq!(
+        find_initialization_key(after.open().await.as_ref(), &status)
+            .await
+            .unwrap(),
+        Some(key)
+    );
+
+    let below = RetainedOplog::new().await;
+    below
+        .add([
+            dated_entry(1),
+            initialization_started(key),
+            dated_entry(3),
+            dated_entry(4),
+            dated_entry(5),
+        ])
+        .await;
+    below.advance(3).await;
+    assert_eq!(
+        find_initialization_key(below.open().await.as_ref(), &status)
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -728,6 +899,7 @@ impl ResidentWorker {
                     http_mount: None,
                     snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
                     config: Vec::new(),
+                    a2a: None,
                 }],
                 BTreeMap::from([(
                     parsed.agent_type.clone(),
@@ -960,7 +1132,7 @@ async fn a_result_lookup_on_a_detached_status_gives_the_read_error() {
         )));
     let lookup = worker.try_lookup_invocation_result(&key).await;
     assert!(
-        matches!(&lookup, Err(WorkerExecutorError::OplogFailed { details, .. })
+        matches!(&lookup, Err(WorkerExecutorError::OplogFailed { failure: OplogFailure::Failed { details }, .. })
             if details.contains("pending fold entry corrupt")),
         "{lookup:?}"
     );
@@ -1786,6 +1958,7 @@ async fn a_repeated_durable_session_start_reuses_its_prepared_attempt_and_refuse
             http_mount: None,
             snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
             config: Vec::new(),
+            a2a: None,
         }],
         Default::default(),
     );
@@ -1891,12 +2064,118 @@ async fn a_repeated_durable_session_start_reuses_its_prepared_attempt_and_refuse
     let tail = resident.oplog.current_oplog_index().await;
     let (read, read_committed) = start(unreadable, attempt, None).await;
     assert!(
-        matches!(&read, Err(WorkerExecutorError::OplogFailed { agent_id, details, .. })
+        matches!(&read, Err(WorkerExecutorError::OplogFailed { agent_id, failure: OplogFailure::Failed { details } })
             if *agent_id == worker.owned_agent_id.agent_id
                 && details.contains("stream execution config")),
         "an undecodable stored configuration is a read error, not a conflict: {read:?}"
     );
     assert!(!read_committed);
+    assert_eq!(resident.oplog.current_oplog_index().await, tail);
+    resident.stop().await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn prepared_streaming_tool_retries_must_match_the_accepted_overlay() {
+    use golem_api_grpc::proto::golem::worker::InvocationStart;
+    use golem_common::model::component_metadata::ComponentMetadata;
+    use golem_common::model::tool::{ToolBindingOwner, ToolName, ToolSource};
+    use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
+
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let _commands = resident.install_running().await;
+    let key = InvocationId(uuid::Uuid::new_v4());
+    let fingerprint = worker.initial_worker_metadata.fingerprint;
+    let request = InvocationStart {
+        environment_id: Some(worker.owned_agent_id.environment_id.into()),
+        attempt_id: Some(uuid::Uuid::new_v4().into()),
+        expected_callee_fingerprint: Some(fingerprint.0.into()),
+        ..Default::default()
+    };
+    let tool_name: ToolName = "env-probe".try_into().unwrap();
+    let activation = crate::test_tools::tool_activation(
+        tool_name.clone(),
+        ToolSource::Component {
+            component_id: Default::default(),
+            component_revision: ComponentRevision::INITIAL,
+            component_name: "test:tool".try_into().unwrap(),
+        },
+        ToolBindingOwner::AgentType {
+            agent_type_name: "Counter".parse().unwrap(),
+        },
+        Default::default(),
+    );
+    let prepare = |entries: [(&str, &str); 2]| {
+        let (committed, notified) = tokio::sync::oneshot::channel();
+        let invocation = AgentInvocation::ExternalTool {
+            idempotency_key: key,
+            tool_name: tool_name.clone(),
+            command_path: vec![],
+            input: Box::new(TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::record(Vec::new())),
+                SchemaValue::Record { fields: Vec::new() },
+            )),
+            stdin: false,
+            stdout: true,
+            stderr: false,
+            activation: Box::new(activation.clone()),
+            invocation_context:
+                golem_common::model::invocation_context::InvocationContextStack::fresh(),
+            caller: golem_common::model::caller::Caller::anonymous(),
+            scope_card: None,
+            env_overlay: entries
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        };
+        let durable = crate::grpc::build_durable_streaming_request(
+            &request,
+            worker.owned_agent_id.agent_id,
+            None,
+            &ComponentMetadata::default(),
+            ComponentRevision::INITIAL,
+            fingerprint,
+            invocation,
+            0,
+            committed,
+            8,
+        )
+        .unwrap();
+        (durable, notified)
+    };
+
+    // All preparations precede admission, so none can consult an existing invocation.
+    let (first, first_committed) = prepare([("TERM", "xterm"), ("COLUMNS", "80")]);
+    let (different, different_committed) = prepare([("TERM", "xterm"), ("COLUMNS", "132")]);
+    let (reordered, _) = prepare([("COLUMNS", "80"), ("TERM", "xterm")]);
+    assert!(
+        !worker
+            .accept_durable_streaming_invocation(first)
+            .await
+            .unwrap()
+            .replayed
+    );
+    assert!(first_committed.await.is_ok());
+    let tail = resident.oplog.current_oplog_index().await;
+
+    let conflict = worker
+        .accept_durable_streaming_invocation(different)
+        .await
+        .err();
+    assert!(
+        matches!(&conflict, Some(WorkerExecutorError::InvalidRequest { details })
+        if details.starts_with("IdempotencyConflict:")),
+        "expected an overlay conflict, got {conflict:?}"
+    );
+    assert!(different_committed.await.is_err());
+    assert!(
+        worker
+            .accept_durable_streaming_invocation(reordered)
+            .await
+            .unwrap()
+            .replayed
+    );
     assert_eq!(resident.oplog.current_oplog_index().await, tail);
     resident.stop().await;
 }

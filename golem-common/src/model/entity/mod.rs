@@ -30,6 +30,7 @@ use crate::schema::tool::compatibility::CompiledToolCompatibility;
 use desert_rust::BinaryCodec;
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 
@@ -611,6 +612,37 @@ impl EntityActivation {
     pub fn fingerprint(&self) -> EntityActivationFingerprint {
         self.fingerprint
     }
+
+    /// This activation without the parameters of the processor installations that its policy's
+    /// provision pins, with a fingerprint over the changed policy, so the activation stays valid.
+    /// `None` when no pinned installation has parameters.
+    ///
+    /// Only the copy of an entry that an oplog processor receives uses it. The stored oplog keeps
+    /// the activation as it ran.
+    pub(crate) fn without_installation_parameters(&self) -> Result<Option<Self>, String> {
+        let mut policy = self.policy.clone();
+        let (EntityActivationPolicy::Tool { provision, .. }
+        | EntityActivationPolicy::ToolMiddleware { provision, .. }) = &mut policy;
+        let mut changed = false;
+        for plugin in provision
+            .plugins
+            .iter_mut()
+            .filter(|plugin| !plugin.parameters.is_empty())
+        {
+            plugin.parameters.clear();
+            changed = true;
+        }
+        if !changed {
+            return Ok(None);
+        }
+        Self::new_with_source(
+            self.source.clone(),
+            self.deployment_revision,
+            policy,
+            self.filesystem,
+        )
+        .map(Some)
+    }
 }
 
 #[derive(Deserialize)]
@@ -767,6 +799,26 @@ impl EntityInvocationPlan {
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
+
+    /// This plan with each layer's activation without the parameters of the processor
+    /// installations that it pins (see [`EntityActivation::without_installation_parameters`]).
+    /// `None` when no layer changes.
+    pub(crate) fn without_installation_parameters(&self) -> Result<Option<Self>, String> {
+        let mut layers = self.layers.clone();
+        let mut changed = false;
+        for layer in &mut layers {
+            let (EntityInvocationPlanLayer::Middleware { activation, .. }
+            | EntityInvocationPlanLayer::Tool { activation }) = layer;
+            if let Some(cleaned) = activation.without_installation_parameters()? {
+                *activation = cleaned;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        Self::new(layers).map(Some)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
@@ -861,7 +913,13 @@ pub struct EntityInvocationRequest {
     pub caller: Caller,
     pub plan: EntityInvocationPlanReference,
     pub authority_wallet: Vec<StoredCard>,
+    pub env_overlay: EnvOverlay,
 }
+
+/// Environment variables that an invocation's starter supplies at start. The entity invocation
+/// `Start` records them, every tool call made from the entity Store copies them to its callee,
+/// and the env merge applies them over the owner's `env`, below Golem's own variables.
+pub type EnvOverlay = BTreeMap<String, String>;
 
 pub type CallingAgentPrincipal = Principal;
 
@@ -904,6 +962,9 @@ pub struct EntityInvocationScope {
     /// Wallet snapshot pinned in the immutable entity invocation `Start`.
     #[serde(skip)]
     authority_wallet: Vec<StoredCard>,
+    /// Env overlay pinned in the immutable entity invocation `Start`.
+    #[serde(skip)]
+    env_overlay: EnvOverlay,
     /// Invocation scope card active in the calling Store when this invocation was started or
     /// reconstructed. The calling Store reinstalls its scope from recorded data during replay,
     /// so the scope is resident state and is not part of the entity invocation `Start`.
@@ -968,6 +1029,7 @@ impl EntityInvocationScope {
             logical_key_positions,
             stream_session_idempotency_key,
             authority_wallet: Vec::new(),
+            env_overlay: EnvOverlay::new(),
             invocation_scope_card: None,
             enclosing_invocation_id: None,
             span_started: None,
@@ -981,6 +1043,15 @@ impl EntityInvocationScope {
 
     pub fn authority_wallet(&self) -> &[StoredCard] {
         &self.authority_wallet
+    }
+
+    pub fn with_env_overlay(mut self, env_overlay: EnvOverlay) -> Self {
+        self.env_overlay = env_overlay;
+        self
+    }
+
+    pub fn env_overlay(&self) -> &EnvOverlay {
+        &self.env_overlay
     }
 
     pub fn with_invocation_scope_card(mut self, invocation_scope_card: Option<ScopeCard>) -> Self {

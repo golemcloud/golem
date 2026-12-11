@@ -35,6 +35,7 @@ import {
   type VariantCaseType,
 } from "./internal/schema-model/model.js"
 import { validateSchemaGraph } from "./internal/schema-model/validation.js"
+import { hasDeclaredField, readDeclaredField } from "./internal/schema-model/fields.js"
 import { PrincipalRef } from "./InvocationContext.js"
 import {
   GuestQuotaTokenHandle,
@@ -78,8 +79,16 @@ import {
 } from "./internal/schema-model/permissionCardHandle.js"
 import { PERMISSION_CARD_INTERNAL } from "./internal/schema-model/permissionCardInternal.js"
 import { SchemaRef, SchemaRenderError, type JsonValue } from "./SchemaRef.js"
-import { packJson, unpackJson } from "./internal/reflection/schemaRender.js"
+import { packJson, unpackJson, toCanonicalJson } from "./internal/reflection/schemaRender.js"
 import { parseJsonValue, stringifyJsonValue } from "./internal/schema-model/json.js"
+import {
+  standardMultimodalFromValue,
+  standardMultimodalToValue,
+  standardMultimodalType,
+  taskUpdateFromValue,
+  taskUpdateToValue,
+  taskUpdateType,
+} from "./internal/schema-model/multimodalShape.js"
 import { schemaValueConforms } from "./internal/reflection/schemaValidation.js"
 
 // Branded so `Durability.wrap` (and any other downstream consumer that uses
@@ -466,19 +475,29 @@ const annotationOf = <T = unknown>(a: SchemaAST.AST, key: string): T | undefined
 const metadataOf = (a: SchemaAST.AST): MetadataEnvelope => {
   const annotations = (a.annotations ?? {}) as Record<string, unknown>
   const explicit = annotationOf<Partial<MetadataEnvelope>>(a, witMetadataAnnotationKey) ?? {}
-  const examples =
-    explicit.examples ??
-    (Array.isArray(annotations.examples)
-      ? annotations.examples.map((example) => JSON.stringify(example))
-      : [])
   return {
     ...emptyMetadata(),
     ...(typeof annotations.description === "string" ? { doc: annotations.description } : {}),
     ...(typeof annotations.deprecated === "string" ? { deprecated: annotations.deprecated } : {}),
     ...explicit,
     aliases: explicit.aliases ? [...explicit.aliases] : [],
-    examples: [...examples],
+    examples: [...(explicit.examples ?? [])],
   }
+}
+
+/**
+ * The metadata a field, case or branch declaration takes from its type. A
+ * shape role marks only the type, so the declaration does not repeat it.
+ */
+function declarationMetadata(metadata: MetadataEnvelope): MetadataEnvelope
+function declarationMetadata(metadata: MetadataEnvelope | undefined): MetadataEnvelope | undefined
+function declarationMetadata(metadata: MetadataEnvelope | undefined): MetadataEnvelope | undefined {
+  const tag = metadata?.role?.tag
+  if (metadata === undefined || (tag !== "standard-multimodal" && tag !== "task-update")) {
+    return metadata
+  }
+  const { role: _role, ...rest } = metadata
+  return rest
 }
 
 const numericKindOf = (a: SchemaAST.AST): WitNumericKind | undefined =>
@@ -642,12 +661,12 @@ const discriminatorMatches = (rule: UnionBranch["discriminator"], value: unknown
       return (
         typeof value === "object" &&
         value !== null &&
-        rule.val.fieldName in value &&
+        hasDeclaredField(value, rule.val.fieldName) &&
         (rule.val.literal === undefined ||
           (value as Record<string, unknown>)[rule.val.fieldName] === rule.val.literal)
       )
     case "field-absent":
-      return typeof value === "object" && value !== null && !(rule.val in value)
+      return typeof value === "object" && value !== null && !hasDeclaredField(value, rule.val)
   }
 }
 
@@ -798,12 +817,119 @@ const walk = (
     active: boolean
     recursive: boolean
     pair?: ValuePair
+    type?: SchemaType
   }
   const entries = new WeakMap<object, Entry>()
   const defs = new Map<string, { name?: string; body: SchemaType }>()
+  const examples: Array<{ type: SchemaType; pair: ValuePair; values: readonly unknown[] }> = []
   let nextId = 0
   return Effect.gen(function* () {
     const unsupported = (reason: string) => Effect.fail(new UnsupportedSchemaError(reason))
+
+    function* children(a: SchemaAST.AST): Generator<SchemaAST.AST> {
+      const native = annotationOf<WitSchemaNode>(a, witSchemaNodeAnnotationKey)
+      if (native?.tag === "variant") {
+        for (const schema of Object.values(native.cases)) if (schema !== undefined) yield schema.ast
+      } else if (native?.tag === "discriminated-union") {
+        for (const branch of native.branches) yield branch.schema.ast
+      } else if (native?.tag === "stream" && native.elementSchema !== undefined) {
+        yield native.elementSchema.ast
+      }
+      switch (a._tag) {
+        case "Objects":
+          for (const property of a.propertySignatures) yield property.type
+          for (const index of a.indexSignatures) {
+            yield index.parameter
+            yield index.type
+          }
+          break
+        case "Arrays":
+          yield* a.elements
+          yield* a.rest
+          break
+        case "Union":
+          yield* a.types
+          break
+        case "Declaration":
+          yield* a.typeParameters
+          break
+        case "Suspend":
+          yield a.thunk()
+          break
+      }
+    }
+
+    const containsTransformation = (a: SchemaAST.AST, seen = new Set<SchemaAST.AST>()): boolean => {
+      if (seen.has(a)) return false
+      seen.add(a)
+      if (a.encoding !== undefined) return true
+      for (const child of children(a)) if (containsTransformation(child, seen)) return true
+      return false
+    }
+
+    // Inspect the decoded AST before toEncoded removes transformation information.
+    const pending = [ast]
+    const inspected = new Set<SchemaAST.AST>()
+    while (pending.length > 0) {
+      const a = pending.pop()!
+      if (inspected.has(a)) continue
+      inspected.add(a)
+      if (
+        (annotationOf<readonly unknown[]>(a, "examples")?.length ?? 0) > 0 &&
+        annotationOf<Partial<MetadataEnvelope>>(a, witMetadataAnnotationKey)?.examples ===
+          undefined &&
+        containsTransformation(a)
+      )
+        return yield* unsupported(
+          "Native schema examples containing transformations require explicit canonical examples " +
+            "via WitTypes.metadata({ examples: [canonicalJsonText] }); metadata export does not execute transformations",
+        )
+      pending.push(...children(a))
+      if (a.encoding !== undefined) for (const link of a.encoding) pending.push(link.to)
+    }
+
+    const encodedNodes = new WeakMap<SchemaAST.AST, SchemaAST.AST>()
+    const toEncoded = (raw: SchemaAST.AST): SchemaAST.AST => {
+      const cached = encodedNodes.get(raw)
+      if (cached !== undefined) return cached
+      // Preserve metadata inside encoded carriers before Effect drops the decoded annotations.
+      const a =
+        raw.encoding === undefined
+          ? raw
+          : SchemaAST.toEncoded(
+              (
+                SchemaAST as unknown as {
+                  replaceEncoding: (a: SchemaAST.AST, links: SchemaAST.Encoding) => SchemaAST.AST
+                }
+              ).replaceEncoding(
+                raw,
+                raw.encoding.map(
+                  (link) => new SchemaAST.Link(toEncoded(link.to), link.transformation),
+                ) as unknown as SchemaAST.Encoding,
+              ),
+            )
+      const composite = a as SchemaAST.AST & {
+        recur?: (f: (child: SchemaAST.AST) => SchemaAST.AST) => SchemaAST.AST
+      }
+      const encoded = composite.recur?.(toEncoded) ?? SchemaAST.toEncoded(a)
+      const metadata = annotationOf<Partial<MetadataEnvelope>>(raw, witMetadataAnnotationKey)
+      const result =
+        metadata === undefined
+          ? encoded
+          : Schema.make<Schema.Top>(encoded).pipe(
+              Schema.annotate({
+                [witMetadataAnnotationKey]: {
+                  ...annotationOf<Partial<MetadataEnvelope>>(encoded, witMetadataAnnotationKey),
+                  ...Object.fromEntries(
+                    Object.entries(metadata).filter(([, value]) => value !== undefined),
+                  ),
+                },
+              }),
+            ).ast
+      encodedNodes.set(raw, result)
+      encodedNodes.set(result, result)
+      return result
+    }
 
     /** Recurse into a child AST, returning its type + pair. */
     const child = (
@@ -856,37 +982,41 @@ const walk = (
             fields.push({ name: ps.name, type: rawType, pair: rawPair, optional })
           }
         }
-        const type = t.record(fields.map((f) => field(f.name, f.type, f.type.metadata)))
+        const type = t.record(
+          fields.map((f) => field(f.name, f.type, declarationMetadata(f.type.metadata))),
+        )
         const pair: ValuePair = {
           toValue: (obj: Record<string, unknown>) =>
-            v.record(fields.map((f) => f.pair.toValue(obj[f.name]))),
+            v.record(fields.map((f) => f.pair.toValue(readDeclaredField(obj, f.name)))),
           fromValue: (sv) => {
             const rv = sv as { fields: ReadonlyArray<SchemaValue> }
-            const out: Record<string, unknown> = {}
+            const entries: Array<[string, unknown]> = []
             for (let i = 0; i < fields.length; i++) {
               const f = fields[i]!
               const val = f.pair.fromValue(rv.fields[i]!)
-              if (!f.optional || val !== undefined) out[f.name] = val
+              if (!f.optional || val !== undefined) entries.push([f.name, val])
             }
-            return out
+            return Object.fromEntries(entries)
           },
           wire: fields.every((f) => f.pair.wire)
             ? {
                 write: (obj, writer) =>
                   writer.add({
                     tag: "record-value",
-                    val: fields.map((f) => f.pair.wire!.write(obj[f.name], writer)),
+                    val: fields.map((f) =>
+                      f.pair.wire!.write(readDeclaredField(obj, f.name), writer),
+                    ),
                   }),
                 read: (nodes, index) => {
                   const indices = wireNode(nodes, index, "record-value").val
                   if (indices.length !== fields.length)
                     throw new Error(`value: expected record with ${fields.length} fields`)
-                  const out: Record<string, unknown> = {}
+                  const entries: Array<[string, unknown]> = []
                   fields.forEach((f, i) => {
                     const val = f.pair.wire!.read(nodes, indices[i]!)
-                    if (!f.optional || val !== undefined) out[f.name] = val
+                    if (!f.optional || val !== undefined) entries.push([f.name, val])
                   })
-                  return out
+                  return Object.fromEntries(entries)
                 },
               }
             : undefined,
@@ -960,6 +1090,44 @@ const walk = (
         const native = annotationOf<WitSchemaNode>(a, witSchemaNodeAnnotationKey)
         if (native !== undefined) {
           switch (native.tag) {
+            case "variant": {
+              const entries = Object.entries(native.cases)
+              const payloads: Array<{ type: SchemaType; pair: ValuePair } | undefined> = []
+              for (const [, schema] of entries)
+                payloads.push(schema === undefined ? undefined : yield* child(schema.ast))
+              return {
+                type: t.variant(
+                  entries.map(([name], index) => variantCase(name, payloads[index]?.type)),
+                ),
+                pair: {
+                  toValue: (value: { _tag: string; value?: unknown }) => {
+                    const index = entries.findIndex(
+                      ([name]) => name === readDeclaredField(value, "_tag"),
+                    )
+                    if (index < 0) throw new Error("Unknown variant case")
+                    if (!payloads[index] && hasDeclaredField(value, "value"))
+                      throw new Error("Unexpected variant payload")
+                    return v.variant(
+                      index,
+                      payloads[index]?.pair.toValue(readDeclaredField(value, "value")),
+                    )
+                  },
+                  fromValue: (value) => {
+                    if (value.tag !== "variant" || !entries[value.caseIndex])
+                      throw new Error("Unknown variant case")
+                    const payload = payloads[value.caseIndex]
+                    if ((payload === undefined) !== (value.payload === undefined))
+                      throw new Error("Variant payload arity mismatch")
+                    return payload
+                      ? {
+                          _tag: entries[value.caseIndex]![0],
+                          value: payload.pair.fromValue(value.payload!),
+                        }
+                      : { _tag: entries[value.caseIndex]![0] }
+                  },
+                },
+              }
+            }
             case "text":
               return {
                 type: schemaType(native),
@@ -1010,6 +1178,19 @@ const walk = (
                 },
               }
             }
+            case "standard-multimodal":
+              return {
+                type: standardMultimodalType(),
+                pair: {
+                  toValue: standardMultimodalToValue,
+                  fromValue: standardMultimodalFromValue,
+                },
+              }
+            case "task-update":
+              return {
+                type: taskUpdateType(),
+                pair: { toValue: taskUpdateToValue, fromValue: taskUpdateFromValue },
+              }
             case "datetime":
               return { type: t.datetime(), pair: primPair(v.datetime) }
             case "duration":
@@ -1103,13 +1284,13 @@ const walk = (
                 pair: ValuePair
               }> = []
               for (const branch of native.branches) {
-                const compiled = yield* child(SchemaAST.toEncoded(branch.schema.ast))
+                const compiled = yield* child(toEncoded(branch.schema.ast))
                 branches.push({
                   model: {
                     tag: branch.tag,
                     body: compiled.type,
                     discriminator: branch.discriminator,
-                    metadata: compiled.type.metadata,
+                    metadata: declarationMetadata(compiled.type.metadata),
                   },
                   pair: compiled.pair,
                 })
@@ -1296,7 +1477,7 @@ const walk = (
           }
 
           case "Arrays": {
-            if (a.rest.length === 0 && a.elements.length > 0) {
+            if (a.rest.length === 0) {
               const elemTypes: Array<SchemaType> = []
               const elemPairs: Array<ValuePair> = []
               for (const el of a.elements) {
@@ -1429,7 +1610,7 @@ const walk = (
               },
             }
           }
-          return yield* buildNode(alreadyEncoded ? raw : SchemaAST.toEncoded(raw))
+          return { type: existing.type!, pair: existing.pair! }
         }
         const entry: Entry = {
           id: `effect-schema-${nextId++}`,
@@ -1437,12 +1618,23 @@ const walk = (
           recursive: false,
         }
         entries.set(key, entry)
-        const a = alreadyEncoded ? raw : SchemaAST.toEncoded(raw)
+        const a = alreadyEncoded ? raw : toEncoded(raw)
         entries.set(a as object, entry)
         const built = yield* buildNode(a)
         entry.active = false
         entry.pair = built.pair
-        const type = { ...built.type, metadata: metadataOf(a) }
+        const explicit = metadataOf(a)
+        const role = explicit.role ?? built.type.metadata.role
+        const type = { ...built.type, metadata: role ? { ...explicit, role } : explicit }
+        entry.type = type
+        const nativeExamples = annotationOf<readonly unknown[]>(a, "examples")
+        if (
+          annotationOf<Partial<MetadataEnvelope>>(a, witMetadataAnnotationKey)?.examples ===
+            undefined &&
+          nativeExamples !== undefined
+        ) {
+          examples.push({ type, pair: built.pair, values: nativeExamples })
+        }
         if (entry.recursive) {
           const title = (a.annotations as { title?: unknown } | undefined)?.title
           defs.set(entry.id, {
@@ -1546,19 +1738,19 @@ const walk = (
         }
         const tagToIdx = new Map(cases.map((c, i) => [c.tag, i] as const))
         const variantCases: Array<VariantCaseType> = cases.map((c) =>
-          variantCase(c.tag, c.payloadType, c.payloadType?.metadata),
+          variantCase(c.tag, c.payloadType, declarationMetadata(c.payloadType?.metadata)),
         )
+        const isEnum = cases.every((c) => c.payloadPair === undefined)
         return {
-          type: t.variant(variantCases),
+          type: isEnum ? t.enum(cases.map((c) => c.tag)) : t.variant(variantCases),
           pair: {
             toValue: (obj: { _tag: string } & Record<string, unknown>) => {
               const i = tagToIdx.get(obj._tag)
               if (i === undefined) throw new Error(`unknown variant tag: ${obj._tag}`)
               const c = cases[i]!
+              if (isEnum) return v.enum(i)
               if (c.payloadPair === undefined) return v.variant(i, undefined)
-              const { _tag, ...rest } = obj
-              void _tag
-              return v.variant(i, c.payloadPair.toValue(rest))
+              return v.variant(i, c.payloadPair.toValue(obj))
             },
             fromValue: (sv) => {
               const vv = sv as { caseIndex: number; payload?: SchemaValue }
@@ -1573,11 +1765,8 @@ const walk = (
       })
 
     /**
-     * Build a generic variant for an arbitrary `Schema.Union(...)`. Each member
-     * becomes a variant case (auto-named `caseN` or annotated via
-     * {@link withVariantCaseName}). Encode picks the first member whose
-     * `EncodedShape.matches(encoded)` returns true, in declaration order; decode
-     * uses the case index.
+     * Each member requires a stable case name and a distinguishable native shape.
+     * Overlapping payloads use the explicit Variant carrier instead.
      */
     const genericVariantNode = (
       a: SchemaAST.Union,
@@ -1664,7 +1853,11 @@ const walk = (
         for (let i = 0; i < a.types.length; i++) {
           const m = a.types[i]!
           const annotated = variantCaseNameOf(m)
-          const name = annotated ?? `case${i}`
+          if (annotated === undefined)
+            return yield* unsupported(
+              "Payload sums require explicit case names or discriminator rules",
+            )
+          const name = annotated
           if (usedNames.has(name)) {
             return yield* unsupported(`duplicate variant case name '${name}' in Schema.Union`)
           }
@@ -1685,20 +1878,17 @@ const walk = (
         }
 
         const variantCases: Array<VariantCaseType> = cases.map((c) =>
-          variantCase(c.name, c.type, c.type?.metadata),
+          variantCase(c.name, c.type, declarationMetadata(c.type?.metadata)),
         )
         return {
           type: t.variant(variantCases),
           pair: {
             toValue: (val: unknown) => {
-              for (let i = 0; i < cases.length; i++) {
-                const c = cases[i]!
-                if (c.matches(val)) {
-                  if (c.pair === undefined) return v.variant(i, undefined)
-                  return v.variant(i, c.pair.toValue(val))
-                }
-              }
-              throw new Error(`Schema.Union: no member matched value of type ${typeof val}`)
+              const matches = cases.map((c, i) => ({ c, i })).filter(({ c }) => c.matches(val))
+              if (matches.length !== 1)
+                throw new Error(`Named sum matched ${matches.length} cases; expected exactly one`)
+              const { c, i } = matches[0]!
+              return v.variant(i, c.pair?.toValue(val))
             },
             fromValue: (sv) => {
               const vv = sv as { caseIndex: number; payload?: SchemaValue }
@@ -1822,6 +2012,24 @@ const walk = (
     // Walk on the *encoded* AST so user-defined `decodeTo` chains (Schema.Option,
     // Schema.Result, custom record↔class bridges, …) surface their wire shape.
     const root = yield* nodeFor(ast)
+    const graph = { root: root.type, defs }
+    for (const example of examples) {
+      const canonical = yield* Effect.try({
+        try: () =>
+          example.values.map((value) => {
+            const encoded = example.pair.toValue(value)
+            assertValueShape(graph, example.type, encoded)
+            if (!schemaValueConforms(graph, example.type, encoded))
+              throw new Error("example does not conform to its schema")
+            return stringifyJsonValue(toCanonicalJson(graph, example.type, encoded))
+          }),
+        catch: (error) =>
+          new UnsupportedSchemaError(
+            `Invalid schema example: ${error instanceof Error ? error.message : String(error)}`,
+          ),
+      })
+      example.type.metadata.examples.push(...canonical)
+    }
     return { ...root, defs }
   })
 }

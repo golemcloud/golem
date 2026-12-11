@@ -23,6 +23,7 @@ use golem_common::base_model::agent::{
     HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, Snapshotting,
 };
 use golem_common::base_model::component_metadata::KnownExports;
+use golem_common::base_model::volume::{VolumeAuthPath, VolumeConfig, VolumeKind, VolumeRevision};
 use golem_common::model::account::{AccountEmail, AccountId, AccountRevision, AccountSetPlan};
 use golem_common::model::account_usage::{
     AccountUsagePeriod, AdminResourceGrantChangeValue, AdminResourceGrantDimension,
@@ -33,7 +34,7 @@ use golem_common::model::account_usage::{
 };
 use golem_common::model::agent_config::CanonicalAgentConfigPath;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretId, AgentSecretOwner, AgentSecretPath, AgentSecretReadMode, AgentSecretRevision,
     AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
 use golem_common::model::application::{ApplicationId, ApplicationName};
@@ -94,7 +95,7 @@ use golem_registry_service::repo::environment::{
 use golem_registry_service::repo::environment_tool_grant::EnvironmentToolGrantRepoError;
 use golem_registry_service::repo::environment_tool_middleware_grant::EnvironmentToolMiddlewareGrantRepoError;
 use golem_registry_service::repo::model::account::{
-    AccountExtRevisionRecord, AccountRepoError, AccountRevisionRecord,
+    AccountDeletionHoldRecord, AccountExtRevisionRecord, AccountRepoError, AccountRevisionRecord,
 };
 use golem_registry_service::repo::model::account_resource_override::{
     AccountResourceOverrideDimension, AccountResourceOverrideReason, AccountResourceOverrideRecord,
@@ -154,6 +155,7 @@ use golem_registry_service::repo::tool_middleware_release::{
     DbToolMiddlewareReleaseRepo, ToolMiddlewareReleaseRepoError,
 };
 use golem_registry_service::repo::tool_release::{DbToolReleaseRepo, ToolReleaseRepoError};
+use golem_registry_service::repo::volume::{DbVolumeRepo, VolumeRepo, VolumeRepoError};
 use golem_registry_service::services::component_object_store::ComponentObjectStore;
 use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
 use golem_registry_service::services::registry_change_notifier::{
@@ -525,7 +527,6 @@ fn package_test_config(wasm: String) -> golem_package::PackageConfig {
                     tools: vec![],
                     tool_middlewares: vec![],
                 },
-                config_schema: Default::default(),
                 provision: Default::default(),
                 agents: Default::default(),
                 tools: Default::default(),
@@ -836,6 +837,565 @@ pub async fn test_installation_golem_issuer_is_stored_once(deps: &Deps) {
         .unwrap();
     assert_eq!(second, stored);
     assert_eq!(deps.installation_repo.get().await.unwrap(), Some(stored));
+}
+
+/// One request makes one decision and writes one audit record: the revoke of an API token.
+pub async fn test_an_api_token_revoke_writes_one_audit_record(deps: &Deps) {
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::{
+        AccountTokenResourcePattern, AccountTokenVerb, ClassPermissionTarget, EffectiveSurface,
+        GrantSurface, PermissionTarget,
+    };
+    use golem_registry_service::repo::token::{DbTokenRepo, TokenRepo};
+    use golem_registry_service::services::token::TokenService;
+
+    let account = deps.create_account().await;
+    let account_id = AccountId(account.revision.account_id);
+    let token_repo: Arc<dyn TokenRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+    };
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let tokens = TokenService::new(
+        token_repo,
+        deps.account_service(),
+        deps.test_registry_change_notifier(),
+        decisions,
+    );
+    let token = tokens
+        .create(
+            account_id,
+            Timestamp::now() + jiff::SignedDuration::from_hours(24),
+            &AuthCtx::System,
+        )
+        .await
+        .unwrap();
+    // A caller that may view and revoke the account's tokens.
+    let token_grant = |verb| {
+        PermissionTarget::AccountToken(ClassPermissionTarget {
+            verb: Some(verb),
+            owner: AccountOwnerPattern::Account {
+                account: AccountEmail::new(account.revision.email.clone()),
+            },
+            resource: AccountTokenResourcePattern::Any,
+        })
+    };
+    let auth = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("revoker@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![
+                    token_grant(AccountTokenVerb::View),
+                    token_grant(AccountTokenVerb::Delete),
+                ],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    );
+
+    tokens.delete(token.id, &auth).await.unwrap();
+
+    let records = sink.records();
+    assert!(records.len() == 1, "{records:?}");
+}
+
+/// A revoke whose audit record cannot be written is not a refusal: it answers that the audit is
+/// unavailable, and the token stays.
+pub async fn test_an_api_token_revoke_whose_record_cannot_be_written_is_unavailable(deps: &Deps) {
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::{
+        AccountTokenResourcePattern, AccountTokenVerb, ClassPermissionTarget, EffectiveSurface,
+        GrantSurface, PermissionTarget,
+    };
+    use golem_registry_service::repo::token::{DbTokenRepo, TokenRepo};
+    use golem_registry_service::services::token::{TokenError, TokenService};
+
+    let account = deps.create_account().await;
+    let account_id = AccountId(account.revision.account_id);
+    let token_repo: Arc<dyn TokenRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+    };
+    let tokens = TokenService::new(
+        token_repo.clone(),
+        deps.account_service(),
+        deps.test_registry_change_notifier(),
+        crate::repo::failing_decisions(),
+    );
+    let token = tokens
+        .create(
+            account_id,
+            Timestamp::now() + jiff::SignedDuration::from_hours(24),
+            &AuthCtx::System,
+        )
+        .await
+        .unwrap();
+    // A caller that may view and revoke the account's tokens.
+    let token_grant = |verb| {
+        PermissionTarget::AccountToken(ClassPermissionTarget {
+            verb: Some(verb),
+            owner: AccountOwnerPattern::Account {
+                account: AccountEmail::new(account.revision.email.clone()),
+            },
+            resource: AccountTokenResourcePattern::Any,
+        })
+    };
+    let auth = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("revoker@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![
+                    token_grant(AccountTokenVerb::View),
+                    token_grant(AccountTokenVerb::Delete),
+                ],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    );
+
+    let error = tokens.delete(token.id, &auth).await.unwrap_err();
+
+    let_assert!(TokenError::Unauthorized(AuthorizationError::AuditUnavailable(_)) = error);
+    assert!(token_repo.get_by_id(token.id.0).await.unwrap().is_some());
+}
+
+/// One request makes one decision and writes one audit record: the creation of an account.
+pub async fn test_an_account_create_writes_one_audit_record(deps: &Deps) {
+    use golem_common::model::account::AccountCreation;
+    use golem_common::model::card::owner::EmptyOwnerPattern;
+    use golem_common::model::card::{
+        ClassPermissionTarget, EffectiveSurface, GrantSurface, PermissionTarget,
+        SystemResourcePattern, SystemVerb,
+    };
+
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let accounts = deps.account_service_with_decisions(decisions);
+    // A caller that may create accounts.
+    let auth = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("creator@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![PermissionTarget::System(ClassPermissionTarget {
+                    verb: Some(SystemVerb::CreateAccount),
+                    owner: EmptyOwnerPattern,
+                    resource: SystemResourcePattern,
+                })],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    );
+
+    accounts
+        .create(
+            AccountCreation {
+                name: "Count".to_string(),
+                email: AccountEmail::new(format!("count-{}@golem", Uuid::new_v4())),
+                roles: Vec::new(),
+            },
+            &auth,
+        )
+        .await
+        .unwrap();
+
+    let records = sink.records();
+    assert!(records.len() == 1, "{records:?}");
+}
+
+/// An account with three API tokens, and the token service that decides with `decisions`.
+async fn token_listing_fixture(
+    deps: &Deps,
+    decisions: golem_registry_service::services::decision::Decisions,
+) -> (
+    AccountId,
+    AccountEmail,
+    Vec<golem_common::model::auth::TokenId>,
+    golem_registry_service::services::token::TokenService,
+) {
+    use golem_registry_service::repo::token::{DbTokenRepo, TokenRepo};
+    use golem_registry_service::services::token::TokenService;
+
+    let account = deps.create_account().await;
+    let account_id = AccountId(account.revision.account_id);
+    let token_repo: Arc<dyn TokenRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+    };
+    let tokens = TokenService::new(
+        token_repo,
+        deps.account_service(),
+        deps.test_registry_change_notifier(),
+        decisions,
+    );
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let token = tokens
+            .create(
+                account_id,
+                Timestamp::now() + jiff::SignedDuration::from_hours(24),
+                &AuthCtx::System,
+            )
+            .await
+            .unwrap();
+        ids.push(token.id);
+    }
+    (
+        account_id,
+        AccountEmail::new(account.revision.email.clone()),
+        ids,
+        tokens,
+    )
+}
+
+/// A caller that may view the account of `account` and the API tokens that `tokens` names.
+fn token_lister(
+    account: &AccountEmail,
+    tokens: golem_common::model::card::AccountTokenResourcePattern,
+) -> AuthCtx {
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::{
+        AccountResourcePattern, AccountTokenVerb, AccountVerb, ClassPermissionTarget,
+        EffectiveSurface, GrantSurface, PermissionTarget,
+    };
+
+    let owner = AccountOwnerPattern::Account {
+        account: account.clone(),
+    };
+    AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("lister@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![
+                    PermissionTarget::Account(ClassPermissionTarget {
+                        verb: Some(AccountVerb::View),
+                        owner: owner.clone(),
+                        resource: AccountResourcePattern,
+                    }),
+                    PermissionTarget::AccountToken(ClassPermissionTarget {
+                        verb: Some(AccountTokenVerb::View),
+                        owner,
+                        resource: tokens,
+                    }),
+                ],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    )
+}
+
+/// The operation and the outcome of each audit record, in order.
+fn record_outcomes(sink: &crate::repo::RecordingAuditSink) -> Vec<(String, String)> {
+    sink.records()
+        .iter()
+        .map(|record| {
+            (
+                record.operation.to_string(),
+                record.outcome.label().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A listing of API tokens writes one record of the listing, and none for its rows.
+pub async fn test_a_token_listing_writes_one_listing_record(deps: &Deps) {
+    use golem_common::model::card::AccountTokenResourcePattern;
+
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let (account_id, account, _, tokens) = token_listing_fixture(deps, decisions).await;
+
+    let listed = tokens
+        .list_in_account(
+            account_id,
+            &token_lister(&account, AccountTokenResourcePattern::Any),
+        )
+        .await
+        .unwrap();
+
+    assert!(listed.len() == 3);
+    let outcomes = record_outcomes(&sink);
+    assert!(
+        outcomes == vec![("list-api-tokens".to_string(), "allowed".to_string())],
+        "{outcomes:?}"
+    );
+}
+
+/// A caller that may view only one of the account's tokens gets that row. The hidden rows are
+/// not denials: the listing writes its one record and nothing for them.
+pub async fn test_a_narrowed_token_listing_hides_rows_without_a_record(deps: &Deps) {
+    use golem_common::model::card::AccountTokenResourcePattern;
+
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let (account_id, account, ids, tokens) = token_listing_fixture(deps, decisions).await;
+
+    let listed = tokens
+        .list_in_account(
+            account_id,
+            &token_lister(&account, AccountTokenResourcePattern::Token(ids[0])),
+        )
+        .await
+        .unwrap();
+
+    assert!(listed.iter().map(|token| token.id).collect::<Vec<_>>() == vec![ids[0]]);
+    let outcomes = record_outcomes(&sink);
+    assert!(
+        outcomes == vec![("list-api-tokens".to_string(), "allowed".to_string())],
+        "{outcomes:?}"
+    );
+}
+
+/// An environment with two agent secrets, and the secret service that decides with `decisions`.
+struct SecretListingFixture {
+    environment: golem_common::model::environment::Environment,
+    paths: Vec<CanonicalAgentSecretPath>,
+    secrets: golem_registry_service::services::agent_secret::AgentSecretService,
+}
+
+async fn secret_listing_fixture(
+    deps: &Deps,
+    decisions: golem_registry_service::services::decision::Decisions,
+) -> SecretListingFixture {
+    use golem_registry_service::repo::agent_secret::{AgentSecretRepo, DbAgentSecretRepo};
+    use golem_registry_service::services::agent_secret::AgentSecretService;
+
+    let owner = deps.create_account().await;
+    let app = deps.create_application(owner.revision.account_id).await;
+    let env = deps.create_env(app.revision.application_id).await;
+    let environment_id = EnvironmentId(env.revision.environment_id);
+    let paths = ["first", "second"]
+        .map(|name| CanonicalAgentSecretPath(vec![format!("{name}-{}", new_repo_uuid())]))
+        .to_vec();
+    for path in &paths {
+        let _ = deps
+            .agent_secret_repo
+            .create(AgentSecretCreationRecord::new(
+                AgentSecretId::new(),
+                environment_id,
+                AgentSecretOwner::Environment,
+                path.clone(),
+                SchemaGraph::empty(),
+                None,
+                vec![],
+                AccountId(owner.revision.account_id),
+            ))
+            .await
+            .unwrap();
+    }
+    let services = environment_service_deps(deps);
+    let environment = services
+        .environment_service
+        .get(environment_id, false, &AuthCtx::System)
+        .await
+        .unwrap();
+    let repo: Arc<dyn AgentSecretRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbAgentSecretRepo::logged(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbAgentSecretRepo::logged(pool.clone())),
+    };
+    let secrets = AgentSecretService::new(
+        repo,
+        services.environment_service.clone(),
+        deps.test_registry_change_notifier(),
+        decisions,
+    );
+    SecretListingFixture {
+        environment,
+        paths,
+        secrets,
+    }
+}
+
+/// A caller that may view the agent secrets of `environment` at `paths`.
+fn secret_lister(
+    environment: &golem_common::model::environment::Environment,
+    paths: &[&CanonicalAgentSecretPath],
+) -> AuthCtx {
+    use golem_common::model::card::{
+        ClassPermissionTarget, EffectiveSurface, EnvironmentAgentSecretKeyPathPattern,
+        EnvironmentAgentSecretKeySegmentPattern, EnvironmentAgentSecretResourcePattern,
+        EnvironmentAgentSecretVerb, GrantSurface, PermissionTarget,
+    };
+
+    let positive = paths
+        .iter()
+        .map(|path| {
+            PermissionTarget::EnvironmentAgentSecret(ClassPermissionTarget {
+                verb: Some(EnvironmentAgentSecretVerb::View),
+                owner: EnvironmentOwnerPattern::Environment {
+                    account: environment.owner_account_email.clone(),
+                    application: environment.application_name.clone(),
+                    environment: environment.name.clone(),
+                },
+                resource: EnvironmentAgentSecretResourcePattern::Key(
+                    EnvironmentAgentSecretKeyPathPattern {
+                        segments: path
+                            .0
+                            .iter()
+                            .cloned()
+                            .map(EnvironmentAgentSecretKeySegmentPattern::Literal)
+                            .collect(),
+                    },
+                ),
+            })
+        })
+        .collect();
+    AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("secret-lister@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive,
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    )
+}
+
+/// A listing of agent secrets hands out each secret's value, so it writes one record for each
+/// secret that it returns, and none for a secret that the caller may not see.
+pub async fn test_a_secret_listing_records_only_the_returned_rows(deps: &Deps) {
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let fixture = secret_listing_fixture(deps, decisions).await;
+    let view = ("view-secret".to_string(), "allowed".to_string());
+
+    let all = fixture
+        .secrets
+        .list_in_fetched_environment(
+            &fixture.environment,
+            &secret_lister(
+                &fixture.environment,
+                &[&fixture.paths[0], &fixture.paths[1]],
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(all.len() == 2);
+    let outcomes = record_outcomes(&sink);
+    assert!(outcomes == vec![view.clone(), view.clone()], "{outcomes:?}");
+
+    let narrowed = fixture
+        .secrets
+        .list_in_fetched_environment(
+            &fixture.environment,
+            &secret_lister(&fixture.environment, &[&fixture.paths[0]]),
+        )
+        .await
+        .unwrap();
+    assert!(
+        narrowed
+            .iter()
+            .map(|secret| &secret.path)
+            .collect::<Vec<_>>()
+            == vec![&fixture.paths[0]]
+    );
+    let outcomes = record_outcomes(&sink);
+    assert!(outcomes[2..] == [view], "{outcomes:?}");
+}
+
+/// A listing whose record cannot be written answers that the audit is unavailable.
+pub async fn test_a_listing_whose_record_cannot_be_written_is_unavailable(deps: &Deps) {
+    use golem_common::model::card::AccountTokenResourcePattern;
+    use golem_registry_service::services::agent_secret::AgentSecretError;
+    use golem_registry_service::services::token::TokenError;
+
+    let (account_id, account, _, tokens) =
+        token_listing_fixture(deps, crate::repo::failing_decisions()).await;
+    let error = tokens
+        .list_in_account(
+            account_id,
+            &token_lister(&account, AccountTokenResourcePattern::Any),
+        )
+        .await
+        .unwrap_err();
+    let_assert!(TokenError::Unauthorized(AuthorizationError::AuditUnavailable(_)) = error);
+
+    let fixture = secret_listing_fixture(deps, crate::repo::failing_decisions()).await;
+    let error = fixture
+        .secrets
+        .list_in_fetched_environment(
+            &fixture.environment,
+            &secret_lister(
+                &fixture.environment,
+                &[&fixture.paths[0], &fixture.paths[1]],
+            ),
+        )
+        .await
+        .unwrap_err();
+    let_assert!(AgentSecretError::Unauthorized(AuthorizationError::AuditUnavailable(_)) = error);
+}
+
+/// A control whose audit record cannot be written must not run: the revoke answers that the
+/// audit is unavailable, and the card stays.
+pub async fn test_card_revoke_whose_record_cannot_be_written_is_unavailable_and_keeps_the_card(
+    deps: &Deps,
+) {
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::{
+        CardResourcePattern, CardVerb, ClassPermissionTarget, EffectiveSurface, GrantSurface,
+        PermissionTarget,
+    };
+
+    let services =
+        environment_service_deps_with_card_decisions(deps, Some(crate::repo::failing_decisions()));
+    let account = deps.create_account().await;
+    let application = deps.create_application(account.revision.account_id).await;
+    let environment = deps.create_env(application.revision.application_id).await;
+    let card_id = CardId::new();
+    services
+        .card_service
+        .create_runtime_card(
+            runtime_card(card_id, Vec::new()),
+            CardManagedByRuntimeDerived {
+                environment_id: EnvironmentId(environment.revision.environment_id),
+                ..runtime_card_provenance()
+            },
+            &AuthCtx::System,
+        )
+        .await
+        .unwrap();
+    // A caller that may revoke the cards of the environment's owner.
+    let auth = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("revoker@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![PermissionTarget::Card(ClassPermissionTarget {
+                    verb: Some(CardVerb::Revoke),
+                    owner: AccountOwnerPattern::Account {
+                        account: AccountEmail::new(application.account_email.clone()),
+                    },
+                    resource: CardResourcePattern::Any,
+                })],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    );
+
+    let error = services
+        .card_service
+        .revoke_card(card_id, &auth)
+        .await
+        .unwrap_err();
+
+    let_assert!(CardError::Unauthorized(AuthorizationError::AuditUnavailable(_)) = error);
+    let card_repo: Arc<dyn CardRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbCardRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbCardRepo::new(pool.clone())),
+    };
+    assert!(card_repo.get(card_id).await.unwrap().is_some());
 }
 
 pub async fn test_runtime_card_creation_requires_system_auth(deps: &Deps) {
@@ -1180,7 +1740,7 @@ pub async fn test_component_deletion_racing_runtime_derivation(deps: &Deps) {
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -1337,7 +1897,7 @@ pub async fn test_component_deletion_racing_multi_parent_runtime_derivation(deps
     let provision_config = |card: PolymorphicCard| AgentTypeProvisionConfig {
         initial_permissions: card,
         env: BTreeMap::new(),
-        config: Vec::new(),
+        config: Default::default(),
         plugins: Vec::new(),
         files: Vec::new(),
     };
@@ -1512,7 +2072,7 @@ pub async fn test_component_deletion_racing_runtime_derivation_from_descendant(d
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -1810,6 +2370,232 @@ pub async fn test_environment_deletion_racing_runtime_derivation_from_descendant
             "runtime derivation versus environment deletion must complete atomically or use the environment concurrency category, but returned {error:?}"
         ),
     }
+}
+
+pub async fn test_account_deletion_holds(deps: &Deps) {
+    let owner = deps.create_account().await;
+    let holder = deps.create_account().await;
+    let owner_id = AccountId(owner.revision.account_id);
+    let holder_id = AccountId(holder.revision.account_id);
+
+    let placed = deps
+        .account_repo
+        .place_deletion_hold(AccountDeletionHoldRecord::new(
+            owner_id,
+            holder_id,
+            "first reason".to_string(),
+        ))
+        .await
+        .unwrap();
+    let_assert!(Some(placed) = placed);
+    check!(placed.reason == "first reason");
+
+    let replaced = deps
+        .account_repo
+        .place_deletion_hold(AccountDeletionHoldRecord::new(
+            owner_id,
+            holder_id,
+            "second reason".to_string(),
+        ))
+        .await
+        .unwrap();
+    let_assert!(Some(replaced) = replaced);
+    check!(replaced.reason == "second reason");
+    check!(replaced.created_at == placed.created_at);
+
+    let holds = deps
+        .account_repo
+        .list_deletion_holds(owner.revision.account_id)
+        .await
+        .unwrap();
+    check!(holds == vec![replaced.clone()]);
+
+    let delete_revision = AccountRevisionRecord {
+        revision_id: owner.revision.revision_id + 1,
+        audit: DeletableRevisionAuditFields::deletion(owner.revision.account_id),
+        ..owner.revision.clone()
+    };
+    let refused = deps.account_repo.delete(delete_revision.clone()).await;
+    let_assert!(Err(AccountRepoError::DeletionHeld(held_by)) = refused);
+    check!(held_by == vec![replaced]);
+    check!(
+        deps.account_repo
+            .get_by_id(owner.revision.account_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "a refused delete must roll back"
+    );
+
+    deps.account_repo
+        .remove_deletion_hold(owner.revision.account_id, holder.revision.account_id)
+        .await
+        .unwrap();
+    deps.account_repo
+        .remove_deletion_hold(owner.revision.account_id, holder.revision.account_id)
+        .await
+        .unwrap();
+    check!(
+        deps.account_repo
+            .list_deletion_holds(owner.revision.account_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = deps.account_repo.delete(delete_revision).await.unwrap();
+    check!(
+        deps.account_repo
+            .get_by_id(owner.revision.account_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let on_deleted = deps
+        .account_repo
+        .place_deletion_hold(AccountDeletionHoldRecord::new(
+            owner_id,
+            holder_id,
+            "too late".to_string(),
+        ))
+        .await
+        .unwrap();
+    check!(on_deleted.is_none());
+}
+
+pub async fn test_oauth2_login_after_account_delete_creates_new_account(deps: &Deps) {
+    use golem_common::model::login::OAuth2Provider;
+    use golem_registry_service::model::login::ExternalLogin;
+
+    let external_id = new_repo_uuid().to_string();
+    let email = format!("login-{external_id}@golem");
+    let oauth2 = deps.oauth2_service(ExternalLogin {
+        external_id,
+        name: Some("Login Test".to_string()),
+        email: Some(email.clone()),
+        verified_emails: vec![email.clone()],
+    });
+    let login =
+        || oauth2.exchange_external_access_token_for_token(&OAuth2Provider::Github, "token");
+
+    let first = login().await.unwrap();
+    check!(login().await.unwrap().account_id == first.account_id);
+
+    let account_service = deps.account_service();
+    let account = account_service
+        .get(first.account_id, &AuthCtx::System)
+        .await
+        .unwrap();
+    account_service
+        .delete(first.account_id, account.revision, &AuthCtx::System)
+        .await
+        .unwrap();
+
+    let after_delete = login().await.unwrap();
+    check!(after_delete.account_id != first.account_id);
+    let new_account = account_service
+        .get(after_delete.account_id, &AuthCtx::System)
+        .await
+        .unwrap();
+    check!(new_account.email.as_str() == email);
+    check!(login().await.unwrap().account_id == after_delete.account_id);
+}
+
+/// The auth of a regular user: every account verb on the own account, and nothing else.
+fn own_account_auth(account: &AccountExtRevisionRecord) -> AuthCtx {
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::recipient::RecipientPattern;
+    use golem_common::model::card::{
+        AccountResourcePattern, ClassPermissionPattern, EffectiveSurface, PermissionPattern,
+    };
+    use golem_service_base::model::auth::UserAuthCtx;
+
+    let account_email = AccountEmail::new(account.revision.email.clone());
+    let recipient = RecipientPattern::Account {
+        account: account_email.clone(),
+    };
+    let effective_surface = EffectiveSurface::from_grants(
+        &[PermissionPattern::Account(ClassPermissionPattern {
+            verb: None,
+            owner: AccountOwnerPattern::Account {
+                account: account_email.clone(),
+            },
+            recipient: recipient.clone(),
+            resource: AccountResourcePattern,
+        })],
+        &[],
+        &[],
+        &[],
+        &recipient,
+    )
+    .unwrap();
+    AuthCtx::User(UserAuthCtx {
+        account_id: AccountId(account.revision.account_id),
+        account_email,
+        account_plan_id: PlanId(account.revision.plan_id),
+        account_roles: BTreeSet::new(),
+        effective_surface,
+        delegation_surface: None,
+        authenticated_by: None,
+    })
+}
+
+pub async fn test_account_deletion_holds_are_hidden_from_other_users(deps: &Deps) {
+    use golem_common::model::account::AccountDeletionHoldCreation;
+    use golem_registry_service::services::account::AccountError;
+
+    let owner = deps.create_account().await;
+    let holder = deps.create_account().await;
+    let other = deps.create_account().await;
+    let owner_id = AccountId(owner.revision.account_id);
+    let other_id = AccountId(other.revision.account_id);
+    deps.account_repo
+        .place_deletion_hold(AccountDeletionHoldRecord::new(
+            owner_id,
+            AccountId(holder.revision.account_id),
+            "unpaid overage".to_string(),
+        ))
+        .await
+        .unwrap();
+    let account_service = deps.account_service();
+    let other_auth = own_account_auth(&other);
+
+    let owner_holds = account_service
+        .list_deletion_holds(owner_id, &own_account_auth(&owner))
+        .await
+        .unwrap();
+    check!(owner_holds.len() == 1);
+
+    let listed = account_service
+        .list_deletion_holds(owner_id, &other_auth)
+        .await;
+    let_assert!(Err(AccountError::AccountNotFound(listed_id)) = listed);
+    check!(listed_id == owner_id);
+
+    let placed = account_service
+        .place_deletion_hold(
+            owner_id,
+            other_id,
+            AccountDeletionHoldCreation {
+                reason: "block the delete".to_string(),
+            },
+            &other_auth,
+        )
+        .await;
+    let_assert!(Err(AccountError::AccountNotFound(_)) = placed);
+
+    let removed = account_service
+        .remove_deletion_hold(owner_id, other_id, &other_auth)
+        .await;
+    let_assert!(Err(AccountError::AccountNotFound(_)) = removed);
+
+    let holds = deps
+        .account_repo
+        .list_deletion_holds(owner_id.0)
+        .await
+        .unwrap();
+    check!(holds.len() == 1);
 }
 
 pub async fn test_create_and_get_account(deps: &Deps) {
@@ -3078,6 +3864,524 @@ pub async fn test_agent_secret_environment_restore(deps: &Deps) {
     }
 }
 
+pub async fn volume_catalog_revisions(deps: &Deps) {
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    let owner = deps.create_account().await;
+    let app = deps.create_application(owner.revision.account_id).await;
+    let first = deps.create_env(app.revision.application_id).await;
+    let second = deps.create_env(app.revision.application_id).await;
+    let first = EnvironmentId(first.revision.environment_id);
+    let second = EnvironmentId(second.revision.environment_id);
+    let actor = AccountId(owner.revision.account_id);
+    let repo: Box<dyn VolumeRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Box::new(DbVolumeRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Box::new(DbVolumeRepo::new(pool.clone())),
+    };
+    let mut config = VolumeConfig {
+        kind: VolumeKind::S3,
+        endpoint: None,
+        bucket: "first-bucket".to_string(),
+        prefix: "corpus/".to_string(),
+        region: "us-east-1".to_string(),
+        auth: VolumeAuthPath(AgentSecretPath(vec!["awsKeys".into()])),
+    };
+    let original = repo.create(first, "corpus", &config, actor).await.unwrap();
+    config.bucket = "second-bucket".to_string();
+    let other = repo.create(second, "corpus", &config, actor).await.unwrap();
+    assert_ne!(other.id, original.id);
+    assert_eq!(repo.get(second, "corpus").await.unwrap().unwrap(), other);
+    repo.delete(second, other.id, other.revision, actor)
+        .await
+        .unwrap();
+    assert!(
+        repo.get(second, "corpus").await.unwrap().is_none(),
+        "successful delete must retire corpus in the second environment"
+    );
+
+    let mut failing = config.clone();
+    failing.bucket = "reject-revision-insert".into();
+    let trigger = |sql: &'static str, sqlite_sql: &'static str| async move {
+        match &deps.test_db {
+            TestDb::Postgres(pool) => {
+                pool.with_rw("volume-test", "trigger")
+                    .execute(sqlx::query(sql))
+                    .await
+                    .unwrap();
+            }
+            TestDb::Sqlite(pool) => {
+                pool.with_rw("volume-test", "trigger")
+                    .execute(sqlx::query(sqlite_sql))
+                    .await
+                    .unwrap();
+            }
+        };
+    };
+    trigger(
+        "CREATE FUNCTION reject_volume_revision() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture rejected volume revision'; END; $$",
+        "CREATE TRIGGER reject_volume_revision BEFORE INSERT ON volume_revisions WHEN json_extract(NEW.config, '$.bucket') = 'reject-revision-insert' BEGIN SELECT RAISE(ABORT, 'fixture rejected volume revision'); END",
+    ).await;
+    if let TestDb::Postgres(pool) = &deps.test_db {
+        pool.with_rw("volume-test", "trigger").execute(sqlx::query("CREATE TRIGGER reject_volume_revision BEFORE INSERT ON volume_revisions FOR EACH ROW WHEN ((NEW.config::jsonb ->> 'bucket') = 'reject-revision-insert') EXECUTE FUNCTION reject_volume_revision()")).await.unwrap();
+    }
+    assert!(matches!(
+        repo.create(first, "contested", &failing, actor).await,
+        Err(VolumeRepoError::Internal(_))
+    ));
+    assert!(repo.get(first, "contested").await.unwrap().is_none());
+    let count: (i64,) = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("volume-test", "absent")
+            .fetch_one_as(
+                sqlx::query_as(
+                    "SELECT COUNT(*) FROM volumes WHERE environment_id = $1 AND name = 'contested'",
+                )
+                .bind(first.0),
+            )
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("volume-test", "absent")
+            .fetch_one_as(
+                sqlx::query_as(
+                    "SELECT COUNT(*) FROM volumes WHERE environment_id = $1 AND name = 'contested'",
+                )
+                .bind(first.0),
+            )
+            .await
+            .unwrap(),
+    };
+    assert_eq!(count.0, 0);
+    assert!(matches!(
+        repo.update(first, original.id, original.revision, &failing, actor)
+            .await,
+        Err(VolumeRepoError::Internal(_))
+    ));
+    assert_eq!(
+        repo.get(first, "corpus").await.unwrap(),
+        Some(original.clone())
+    );
+    trigger(
+        "DROP TRIGGER reject_volume_revision ON volume_revisions",
+        "DROP TRIGGER reject_volume_revision",
+    )
+    .await;
+    if let TestDb::Postgres(pool) = &deps.test_db {
+        pool.with_rw("volume-test", "trigger")
+            .execute(sqlx::query("DROP FUNCTION reject_volume_revision()"))
+            .await
+            .unwrap();
+    }
+
+    config.bucket = "replacement-bucket".to_string();
+    config.auth = VolumeAuthPath(AgentSecretPath(vec!["rotatedAwsKeys".into()]));
+    let competing = VolumeConfig {
+        bucket: "competing-bucket".into(),
+        auth: VolumeAuthPath(AgentSecretPath(vec!["competingAwsKeys".into()])),
+        ..config.clone()
+    };
+    let create_first = repo.create(first, "contested", &config, actor);
+    let create_second = repo.create(first, "contested", &competing, actor);
+    let update_first = repo.update(first, original.id, original.revision, &config, actor);
+    let update_second = repo.update(first, original.id, original.revision, &competing, actor);
+    let history_sql = "SELECT revision_id, config FROM volume_revisions WHERE volume_id = $1 ORDER BY revision_id";
+    let exercise_budget = Duration::from_secs(15);
+    let (created, updated) = match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            let sql = pool.with_rw("volume-test", "gate");
+            let mut trigger_sql = pool.with_rw("volume-test", "trigger");
+            trigger_sql.execute(sqlx::query("CREATE FUNCTION pause_volume_revision() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(1619); RETURN NEW; END; $$")).await.unwrap();
+            trigger_sql.execute(sqlx::query("CREATE TRIGGER pause_volume_revision BEFORE INSERT ON volume_revisions FOR EACH ROW EXECUTE FUNCTION pause_volume_revision()")).await.unwrap();
+            let wait_for_lock = |blocker| async move {
+                futures::stream::repeat(()).then(|()| async move {
+                        pool.with_ro("volume-test", "observe").fetch_optional_as::<(i32,), _>(sqlx::query_as("SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid))").bind(blocker)).await.unwrap()
+                    }).filter_map(futures::future::ready).boxed().next().await.unwrap().0
+            };
+            // Block competing updates while the first update has changed the pointer.
+            let mut gate = sql.begin().await.unwrap();
+            let lock = "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(1619)";
+            let (pid,): (i32,) = gate.fetch_one_as(sqlx::query_as(lock)).await.unwrap();
+            let finish_update = async {
+                let writer = wait_for_lock(pid).await;
+                let observe = async {
+                    wait_for_lock(writer).await;
+                    assert_eq!(
+                        repo.get(first, "corpus").await.unwrap(),
+                        Some(original.clone())
+                    );
+                    gate.commit().await.unwrap();
+                };
+                tokio::join!(update_second, observe).0
+            };
+            let updated = tokio::time::timeout(exercise_budget, async {
+                tokio::join!(update_first, finish_update)
+            })
+            .await;
+            let race = repo
+                .create(first, "retire-race", &original.config, actor)
+                .await
+                .unwrap();
+            let mut gate = sql.begin().await.unwrap();
+            let (pid,): (i32,) = gate.fetch_one_as(sqlx::query_as(lock)).await.unwrap();
+            let advance = repo.update(first, race.id, race.revision, &config, actor);
+            let finish_retire = async {
+                let writer = wait_for_lock(pid).await;
+                let observe = async {
+                    wait_for_lock(writer).await;
+                    gate.commit().await.unwrap();
+                };
+                tokio::join!(repo.delete(first, race.id, race.revision, actor), observe).0
+            };
+            let retire_race = tokio::time::timeout(exercise_budget, async {
+                tokio::join!(advance, finish_retire)
+            })
+            .await;
+            let mut gate = sql.begin().await.unwrap();
+            let (pid,): (i32,) = gate.fetch_one_as(sqlx::query_as(lock)).await.unwrap();
+            let finish_create = async {
+                let writer = wait_for_lock(pid).await;
+                let observe = async {
+                    wait_for_lock(writer).await;
+                    assert!(repo.get(first, "contested").await.unwrap().is_none());
+                    gate.commit().await.unwrap();
+                };
+                tokio::join!(create_second, observe).0
+            };
+            let created = tokio::time::timeout(exercise_budget, async {
+                tokio::join!(create_first, finish_create)
+            })
+            .await;
+            trigger_sql
+                .execute(sqlx::query(
+                    "DROP TRIGGER pause_volume_revision ON volume_revisions",
+                ))
+                .await
+                .unwrap();
+            trigger_sql
+                .execute(sqlx::query("DROP FUNCTION pause_volume_revision()"))
+                .await
+                .unwrap();
+            let deletion = repo
+                .create(first, "retire-first", &original.config, actor)
+                .await
+                .unwrap();
+            trigger_sql.execute(sqlx::query("CREATE FUNCTION pause_volume_retirement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(1619); RETURN NEW; END; $$")).await.unwrap();
+            trigger_sql.execute(sqlx::query("CREATE TRIGGER pause_volume_retirement AFTER UPDATE ON volumes FOR EACH ROW WHEN (NEW.name = 'retire-first' AND OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL) EXECUTE FUNCTION pause_volume_retirement()")).await.unwrap();
+            let mut gate = sql.begin().await.unwrap();
+            let (pid,): (i32,) = gate.fetch_one_as(sqlx::query_as(lock)).await.unwrap();
+            let finish_update = async {
+                let deleting = wait_for_lock(pid).await;
+                let observe = async {
+                    wait_for_lock(deleting).await;
+                    gate.commit().await.unwrap();
+                };
+                tokio::join!(
+                    repo.update(first, deletion.id, deletion.revision, &competing, actor),
+                    observe
+                )
+                .0
+            };
+            let retired_first = tokio::time::timeout(exercise_budget, async {
+                tokio::join!(
+                    repo.delete(first, deletion.id, deletion.revision, actor),
+                    finish_update
+                )
+            })
+            .await;
+            trigger_sql
+                .execute(sqlx::query(
+                    "DROP TRIGGER pause_volume_retirement ON volumes",
+                ))
+                .await
+                .unwrap();
+            trigger_sql
+                .execute(sqlx::query("DROP FUNCTION pause_volume_retirement()"))
+                .await
+                .unwrap();
+            let (retired, advanced) = retired_first.expect("delete/update ordering timed out");
+            retired.unwrap();
+            assert!(matches!(advanced, Err(VolumeRepoError::RevisionConflict)));
+            assert!(repo.get(first, "retire-first").await.unwrap().is_none());
+            let history: Vec<(i64, String)> = pool
+                .with_ro("volume-test", "retired-history")
+                .fetch_all_as(sqlx::query_as(history_sql).bind(deletion.id.0))
+                .await
+                .unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].0, 0);
+            assert_eq!(
+                serde_json::from_str::<VolumeConfig>(&history[0].1).unwrap(),
+                original.config
+            );
+            let (advanced, retired) = retire_race.expect("update/delete ordering timed out");
+            assert!(matches!(retired, Err(VolumeRepoError::RevisionConflict)));
+            let advanced = advanced.unwrap();
+            assert_eq!(advanced.revision, race.revision.next().unwrap());
+            assert_eq!(advanced.config, config);
+            assert_eq!(
+                repo.get(first, "retire-race").await.unwrap(),
+                Some(advanced.clone())
+            );
+            repo.delete(first, advanced.id, advanced.revision, actor)
+                .await
+                .unwrap();
+            (
+                created.expect("create ordering timed out"),
+                updated.expect("update ordering timed out"),
+            )
+        }
+        TestDb::Sqlite(pool) => {
+            use golem_service_base::db::sqlite::SqlitePool;
+            use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+            let (path,): (String,) = pool
+                .with_ro("volume-test", "file")
+                .fetch_one_as(sqlx::query_as(
+                    "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                ))
+                .await
+                .unwrap();
+            let options = SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(false);
+            let open_writer = || {
+                SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .idle_timeout(None)
+                    .max_lifetime(None)
+                    .connect_with(options.clone())
+            };
+            let first_writer = open_writer().await.unwrap();
+            let second_writer = open_writer().await.unwrap();
+            let winner =
+                DbVolumeRepo::new(SqlitePool::new(first_writer.clone(), first_writer.clone()));
+            let loser = DbVolumeRepo::new(SqlitePool::new(
+                second_writer.clone(),
+                second_writer.clone(),
+            ));
+            let created = sqlite_catalog_order(
+                &first_writer,
+                &second_writer,
+                exercise_budget,
+                winner.create(first, "contested", &config, actor),
+                loser.create(first, "contested", &competing, actor),
+            )
+            .await;
+            let updated = sqlite_catalog_order(
+                &first_writer,
+                &second_writer,
+                exercise_budget,
+                winner.update(first, original.id, original.revision, &config, actor),
+                loser.update(first, original.id, original.revision, &competing, actor),
+            )
+            .await;
+            let race = repo
+                .create(first, "retire-race", &original.config, actor)
+                .await
+                .unwrap();
+            let (advanced, retired) = sqlite_catalog_order(
+                &first_writer,
+                &second_writer,
+                exercise_budget,
+                winner.update(first, race.id, race.revision, &config, actor),
+                loser.delete(first, race.id, race.revision, actor),
+            )
+            .await;
+            let advanced = advanced.unwrap();
+            assert!(matches!(retired, Err(VolumeRepoError::RevisionConflict)));
+            assert_eq!(advanced.revision, race.revision.next().unwrap());
+            assert_eq!(advanced.config, config);
+            assert_eq!(
+                repo.get(first, "retire-race").await.unwrap(),
+                Some(advanced.clone())
+            );
+            repo.delete(first, advanced.id, advanced.revision, actor)
+                .await
+                .unwrap();
+            (created, updated)
+        }
+    };
+    let created = match created {
+        (Ok(entry), Err(VolumeRepoError::NameConflict))
+        | (Err(VolumeRepoError::NameConflict), Ok(entry)) => entry,
+        other => panic!("expected one active name: {other:?}"),
+    };
+    assert_eq!(
+        repo.get(first, "contested").await.unwrap(),
+        Some(created.clone())
+    );
+    repo.delete(first, created.id, created.revision, actor)
+        .await
+        .unwrap();
+    let winning_config = match updated {
+        (Ok(_), Err(VolumeRepoError::RevisionConflict)) => &config,
+        (Err(VolumeRepoError::RevisionConflict), Ok(_)) => &competing,
+        other => panic!("expected one revision advance: {other:?}"),
+    };
+    // Discard the successful reply and retry the same write.
+    let updated = repo.get(first, "corpus").await.unwrap().unwrap();
+    assert_eq!(updated.revision, VolumeRevision::INITIAL.next().unwrap());
+    assert_eq!(&updated.config, winning_config);
+
+    assert!(matches!(
+        repo.update(first, original.id, original.revision, winning_config, actor)
+            .await,
+        Err(VolumeRepoError::RevisionConflict)
+    ));
+    assert!(matches!(
+        repo.delete(first, original.id, original.revision, actor)
+            .await,
+        Err(VolumeRepoError::RevisionConflict)
+    ));
+    let (old_id, old_revision) = (original.id, updated.revision);
+    let delayed = async {
+        tokio::join!(
+            repo.update(first, old_id, old_revision, &original.config, actor),
+            repo.delete(first, old_id, old_revision, actor),
+        )
+    };
+    repo.delete(first, original.id, updated.revision, actor)
+        .await
+        .unwrap();
+    assert!(repo.get(first, "corpus").await.unwrap().is_none());
+    let recreated = repo.create(first, "corpus", &config, actor).await.unwrap();
+    assert_ne!(recreated.id, original.id);
+    let (late_update, late_delete) = tokio::time::timeout(exercise_budget, delayed)
+        .await
+        .unwrap();
+    assert!(matches!(
+        late_update,
+        Err(VolumeRepoError::RevisionConflict)
+    ));
+    assert!(matches!(
+        late_delete,
+        Err(VolumeRepoError::RevisionConflict)
+    ));
+    assert_eq!(repo.list(first).await.unwrap(), vec![recreated]);
+
+    // Check the stored history without adding a catalog history operation.
+    let history: Vec<(i64, String)> = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("volume-test", "history")
+            .fetch_all_as(sqlx::query_as(history_sql).bind(original.id.0))
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("volume-test", "history")
+            .fetch_all_as(sqlx::query_as(history_sql).bind(original.id.0))
+            .await
+            .unwrap(),
+    };
+    assert_eq!(
+        history
+            .into_iter()
+            .map(|(key, config)| (key, serde_json::from_str::<VolumeConfig>(&config).unwrap()))
+            .collect::<Vec<_>>(),
+        vec![(0, original.config), (1, winning_config.clone())]
+    );
+}
+
+async fn sqlite_catalog_order<W, L>(
+    first: &sqlx::SqlitePool,
+    second: &sqlx::SqlitePool,
+    budget: std::time::Duration,
+    winner: impl Future<Output = W>,
+    loser: impl Future<Output = L>,
+) -> (W, L) {
+    use std::ffi::{c_int, c_void};
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+
+    struct BusyGate {
+        waiting: mpsc::Sender<()>,
+        committed: mpsc::Receiver<()>,
+        budget: std::time::Duration,
+    }
+    unsafe extern "C" fn wait_for_commit(context: *mut c_void, attempts: c_int) -> c_int {
+        // SAFETY: The fixture keeps this context alive until it unregisters the callback.
+        let gate = unsafe { &*context.cast::<BusyGate>() };
+        c_int::from(
+            attempts == 0
+                && gate.waiting.send(()).is_ok()
+                && gate.committed.recv_timeout(gate.budget).is_ok(),
+        )
+    }
+
+    let (at_commit, reached_commit) = oneshot::channel();
+    let (waiting, reached_lock) = mpsc::channel();
+    let (finished, committed) = mpsc::channel();
+    let gate = Box::leak(Box::new(BusyGate {
+        waiting,
+        committed,
+        budget,
+    }));
+    let mut second_conn = second.acquire().await.unwrap();
+    {
+        let mut handle = second_conn.lock_handle().await.unwrap();
+        // SAFETY: SQLx locks the connection while the fixture sets its native busy handler.
+        let code = unsafe {
+            libsqlite3_sys::sqlite3_busy_handler(
+                handle.as_raw_handle().as_ptr(),
+                Some(wait_for_commit),
+                std::ptr::from_mut(gate).cast(),
+            )
+        };
+        assert_eq!(code, libsqlite3_sys::SQLITE_OK);
+    }
+    drop(second_conn);
+    let mut first_conn = first.acquire().await.unwrap();
+    let mut at_commit = Some(at_commit);
+    let mut first_handle = first_conn.lock_handle().await.unwrap();
+    first_handle.set_commit_hook(move || {
+        at_commit.take().is_some_and(|signal| {
+            signal.send(()).is_ok() && reached_lock.recv_timeout(budget).is_ok()
+        })
+    });
+    drop(first_handle);
+    drop(first_conn);
+
+    let ordered = tokio::time::timeout(budget, async {
+        tokio::join!(
+            async {
+                let result = winner.await;
+                let _ = finished.send(());
+                result
+            },
+            async {
+                match reached_commit.await {
+                    Ok(()) => Some(loser.await),
+                    Err(_) => None,
+                }
+            }
+        )
+    })
+    .await;
+    first
+        .acquire()
+        .await
+        .unwrap()
+        .lock_handle()
+        .await
+        .unwrap()
+        .remove_commit_hook();
+    let mut second_conn = second.acquire().await.unwrap();
+    let mut handle = second_conn.lock_handle().await.unwrap();
+    // SAFETY: Both operations have settled. Remove SQLite's reference before freeing the context.
+    unsafe {
+        assert_eq!(
+            libsqlite3_sys::sqlite3_busy_timeout(handle.as_raw_handle().as_ptr(), 5000),
+            libsqlite3_sys::SQLITE_OK
+        );
+        drop(Box::from_raw(std::ptr::from_mut(gate)));
+    }
+    let (winner, loser) = ordered.expect("SQLite catalog ordering timed out");
+    (
+        winner,
+        loser.expect("SQLite winner did not reach its commit hook"),
+    )
+}
+
 pub async fn test_retry_policy_and_agent_secret_natural_key_lookups(deps: &Deps) {
     use golem_common::model::retry_policy::{RetryPolicyId, RetryPolicyRevision};
     use golem_registry_service::repo::model::retry_policy::{
@@ -3701,7 +5005,7 @@ pub async fn test_environment_deletion_revokes_component_card_runtime_descendant
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -3896,6 +5200,15 @@ struct EnvironmentServiceDeps {
 }
 
 fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
+    environment_service_deps_with_card_decisions(deps, None)
+}
+
+/// The services of `environment_service_deps`, with `card_decisions` as the card service's
+/// decision step when it is given.
+fn environment_service_deps_with_card_decisions(
+    deps: &Deps,
+    card_decisions: Option<golem_registry_service::services::decision::Decisions>,
+) -> EnvironmentServiceDeps {
     match &deps.test_db {
         TestDb::Postgres(pool) => {
             let notifier = deps.test_registry_change_notifier();
@@ -3905,9 +5218,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 plan_service,
                 golem_common::model::plan::PlanId(deps.test_plan_id()),
                 notifier.clone(),
-                golem_registry_service::services::decision::Decisions::new(
-                    "https://golem.test".parse().unwrap(),
-                ),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let account_usage_service = Arc::new(AccountUsageService::new(
                 Arc::new(DbAccountUsageRepo::new(pool.clone())),
@@ -3922,9 +5233,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 account_service.clone(),
                 account_usage_service.clone(),
                 notifier.clone(),
-                golem_registry_service::services::decision::Decisions::new(
-                    "https://golem.test".parse().unwrap(),
-                ),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let environment_service = EnvironmentService::new(
                 Arc::new(DbEnvironmentRepo::new(pool.clone())),
@@ -3933,9 +5242,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 Arc::new(DbPluginRepo::new(pool.clone())),
                 AccountId::SYSTEM,
                 notifier.clone(),
-                golem_registry_service::services::decision::Decisions::new(
-                    "https://golem.test".parse().unwrap(),
-                ),
+                crate::repo::test_decisions(pool.clone()),
             );
             let environment_service = Arc::new(environment_service);
             let permission_share_service = Arc::new(PermissionShareService::new(
@@ -3966,9 +5273,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 component_service.clone(),
                 environment_service.clone(),
                 notifier,
-                golem_registry_service::services::decision::Decisions::new(
-                    "https://golem.test".parse().unwrap(),
-                ),
+                card_decisions.unwrap_or_else(|| crate::repo::test_decisions(pool.clone())),
             );
 
             EnvironmentServiceDeps {
@@ -3985,9 +5290,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 plan_service,
                 golem_common::model::plan::PlanId(deps.test_plan_id()),
                 notifier.clone(),
-                golem_registry_service::services::decision::Decisions::new(
-                    "https://golem.test".parse().unwrap(),
-                ),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let account_usage_service = Arc::new(AccountUsageService::new(
                 Arc::new(DbAccountUsageRepo::new(pool.clone())),
@@ -4002,9 +5305,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 account_service.clone(),
                 account_usage_service.clone(),
                 notifier.clone(),
-                golem_registry_service::services::decision::Decisions::new(
-                    "https://golem.test".parse().unwrap(),
-                ),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let environment_service = EnvironmentService::new(
                 Arc::new(DbEnvironmentRepo::new(pool.clone())),
@@ -4013,9 +5314,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 Arc::new(DbPluginRepo::new(pool.clone())),
                 AccountId::SYSTEM,
                 notifier.clone(),
-                golem_registry_service::services::decision::Decisions::new(
-                    "https://golem.test".parse().unwrap(),
-                ),
+                crate::repo::test_decisions(pool.clone()),
             );
             let environment_service = Arc::new(environment_service);
             let permission_share_service = Arc::new(PermissionShareService::new(
@@ -4046,9 +5345,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 component_service.clone(),
                 environment_service.clone(),
                 notifier,
-                golem_registry_service::services::decision::Decisions::new(
-                    "https://golem.test".parse().unwrap(),
-                ),
+                card_decisions.unwrap_or_else(|| crate::repo::test_decisions(pool.clone())),
             );
 
             EnvironmentServiceDeps {
@@ -4569,7 +5866,7 @@ pub async fn test_initial_permission_card_ids_by_account_are_unique(deps: &Deps)
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -4665,7 +5962,7 @@ pub async fn test_agent_initial_card_from_older_component_revision_remains_live(
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -4870,7 +6167,7 @@ pub async fn test_initial_permission_card_ids_by_account_excludes_deleted_compon
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -4961,7 +6258,7 @@ pub async fn test_deleted_component_agent_initial_card_is_not_reported_existing(
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -5073,7 +6370,7 @@ pub async fn test_component_delete_does_not_revoke_reused_agent_initial_card_id(
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -5187,7 +6484,7 @@ pub async fn test_initial_permission_card_ids_by_account_excludes_pre_recreate_r
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -6127,6 +7424,7 @@ pub async fn test_owner_override_mutations_include_active_admin_grant_metadata(d
         account_roles: BTreeSet::new(),
         effective_surface,
         delegation_surface: None,
+        authenticated_by: None,
     });
     let overrides = AccountResourceOverrideService::new(
         deps.account_resource_override_repo.clone(),
@@ -10870,6 +12168,7 @@ fn make_test_agent_type(name: &str) -> AgentTypeSchema {
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     }
 }
 
@@ -10955,6 +12254,7 @@ fn make_http_persistence_agent_types() -> Vec<AgentTypeSchema> {
         )),
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     };
     let mut regular = make_test_agent_type("PersistenceRegular");
     regular.methods.push(AgentMethodSchema {
@@ -16756,4 +18056,205 @@ pub async fn test_http_routing_mutation_epoch_serializes_scheme_and_deployment_w
             .unwrap()
             .is_empty()
     );
+}
+
+fn audit_staging_record(
+    event: u128,
+) -> golem_registry_service::repo::audit_staging::AuditStagingRecord {
+    golem_registry_service::repo::audit_staging::AuditStagingRecord {
+        event_id: Uuid::from_u128(event),
+        recorded_at: golem_service_base::repo::SqlDateTime::now(),
+        surface: "rest".to_string(),
+        operation: "read-agent-oplog".to_string(),
+        outcome: "allowed".to_string(),
+        target_account_id: Some(Uuid::from_u128(0xacc0)),
+        target_environment_id: Some(Uuid::from_u128(0xe0)),
+        record: r#"{"version":1,"operation":"read-agent-oplog"}"#.to_string(),
+    }
+}
+
+pub async fn test_audit_staging_stores_a_record_once(deps: &Deps) {
+    let record = audit_staging_record(0xa1);
+
+    deps.audit_staging_repo.insert(&record).await.unwrap();
+    // A sender that lost the answer sends the same event again; the table keeps one row.
+    deps.audit_staging_repo.insert(&record).await.unwrap();
+
+    let stored = deps.audit_staging_repo.get(record.event_id).await.unwrap();
+    assert!(stored == Some(record));
+}
+
+pub async fn test_audit_staging_insert_commits_with_its_transaction(deps: &Deps) {
+    use golem_registry_service::repo::audit_staging::DbAuditStagingRepo;
+
+    let rolled_back = audit_staging_record(0xa2);
+    let committed = audit_staging_record(0xa3);
+
+    match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            let mut tx = pool
+                .with_rw("audit_staging_test", "insert")
+                .begin()
+                .await
+                .unwrap();
+            DbAuditStagingRepo::<PostgresPool>::insert_in_tx(&mut tx, &rolled_back)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+
+            let mut tx = pool
+                .with_rw("audit_staging_test", "insert")
+                .begin()
+                .await
+                .unwrap();
+            DbAuditStagingRepo::<PostgresPool>::insert_in_tx(&mut tx, &committed)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        TestDb::Sqlite(pool) => {
+            let mut tx = pool
+                .with_rw("audit_staging_test", "insert")
+                .begin()
+                .await
+                .unwrap();
+            DbAuditStagingRepo::<SqlitePool>::insert_in_tx(&mut tx, &rolled_back)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+
+            let mut tx = pool
+                .with_rw("audit_staging_test", "insert")
+                .begin()
+                .await
+                .unwrap();
+            DbAuditStagingRepo::<SqlitePool>::insert_in_tx(&mut tx, &committed)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    }
+
+    assert!(
+        deps.audit_staging_repo
+            .get(rolled_back.event_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        deps.audit_staging_repo
+            .get(committed.event_id)
+            .await
+            .unwrap()
+            == Some(committed)
+    );
+}
+
+pub async fn test_audit_staging_fills_the_target_account_from_the_environment(deps: &Deps) {
+    let account = deps.create_account().await;
+    let application = deps.create_application(account.revision.account_id).await;
+    let environment = deps.create_env(application.revision.application_id).await;
+    // An agent's record names its environment but no account.
+    let mut record = audit_staging_record(0xa4);
+    record.target_account_id = None;
+    record.target_environment_id = Some(environment.revision.environment_id);
+
+    deps.audit_staging_repo.insert(&record).await.unwrap();
+
+    let stored = deps
+        .audit_staging_repo
+        .get(record.event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.target_account_id == Some(application.account_id));
+    assert!(stored.target_environment_id == Some(environment.revision.environment_id));
+    assert!(stored.record == record.record);
+}
+
+pub async fn test_audit_staging_keeps_the_target_account_of_the_record(deps: &Deps) {
+    let account = deps.create_account().await;
+    let application = deps.create_application(account.revision.account_id).await;
+    let environment = deps.create_env(application.revision.application_id).await;
+    let mut record = audit_staging_record(0xa5);
+    record.target_environment_id = Some(environment.revision.environment_id);
+
+    deps.audit_staging_repo.insert(&record).await.unwrap();
+
+    let stored = deps
+        .audit_staging_repo
+        .get(record.event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.target_account_id == record.target_account_id);
+}
+
+pub async fn test_audit_staging_stores_a_record_of_an_unknown_environment_without_an_account(
+    deps: &Deps,
+) {
+    let mut record = audit_staging_record(0xa6);
+    record.target_account_id = None;
+    record.target_environment_id = Some(Uuid::from_u128(0xe0e0));
+
+    deps.audit_staging_repo.insert(&record).await.unwrap();
+
+    let stored = deps.audit_staging_repo.get(record.event_id).await.unwrap();
+    assert!(stored == Some(record));
+}
+
+pub async fn test_audit_staging_keeps_the_record_of_a_decision(deps: &Deps) {
+    use golem_common::model::AgentFingerprint;
+    use golem_common::model::auth::TokenId;
+    use golem_common::model::authority::{
+        AgentTarget, AuthorizationRequest, CatalogOperation, Decision, Grantors, Operation,
+        Resource, Target,
+    };
+    use golem_common::model::caller::{AccountAuthentication, AccountPrincipal, Caller, Principal};
+    use golem_registry_service::repo::audit_staging::AuditStagingRecord;
+    use golem_service_base::model::auth::audit::{AuditContext, AuditRecord};
+    use golem_service_base::model::auth::surface::Surface;
+
+    let environment_id = EnvironmentId(Uuid::from_u128(0xe7));
+    let request = AuthorizationRequest::new(
+        Caller::entry(Principal::Account(AccountPrincipal {
+            issuer: "https://golem.example".to_string(),
+            account_id: AccountId(Uuid::from_u128(0xa7)),
+            authentication: AccountAuthentication::ApiToken,
+        })),
+        Operation::single(
+            CatalogOperation::ReadAgentOplog,
+            Resource::None,
+            Target::Agent(AgentTarget {
+                environment_id,
+                agent_type: AgentTypeName("Report".to_string()),
+                agent_id: AgentId::from_parts(7, 0x71),
+                fingerprint: Some(AgentFingerprint(Uuid::from_u128(0xf7))),
+            }),
+        )
+        .unwrap(),
+    );
+    let record = AuditRecord::new(
+        &request,
+        &Decision::Allow(Grantors::default()),
+        &AuditContext::new(Surface::Rest).authenticated_by(TokenId(Uuid::from_u128(0x70))),
+    );
+
+    let row = AuditStagingRecord::from_audit_record(&record).unwrap();
+    assert!(row.event_id == record.event_id);
+    assert!(row.outcome == "allowed");
+    assert!(row.operation == "read-agent-oplog");
+    assert!(row.surface == "rest");
+    assert!(row.target_environment_id == Some(environment_id.0));
+    assert!(row.target_account_id == None);
+
+    deps.audit_staging_repo.insert(&row).await.unwrap();
+    let stored = deps
+        .audit_staging_repo
+        .get(record.event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.to_audit_record().unwrap() == record);
 }

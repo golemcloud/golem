@@ -25,8 +25,7 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::host_functions;
 use golem_common::model::oplog::public_oplog_entry::*;
 use golem_common::model::oplog::types::{
-    FileSystemError, SerializableFsErrorCode, SerializableHostFailureKind,
-    SerializableHttpErrorCode, SerializableHttpMethod, SerializableInvokeResult,
+    FileSystemError, SerializableFsErrorCode, SerializableHttpErrorCode, SerializableHttpMethod,
     SerializableP3FileSystemError, SerializableP3FsErrorCode, SerializableP3HttpClientSendResult,
     SerializableResponseHeaders, SerializableRpcError,
 };
@@ -35,11 +34,10 @@ use golem_common::model::oplog::{
     HostRequestGolemToolInvoke, HostRequestRandomBytes, HostResponse, HostResponseEntityInvocation,
     HostResponseFileSystemStat, HostResponseGolemAgentGetConfigValue,
     HostResponseGolemApiComponentId, HostResponseGolemRpcCreate, HostResponseGolemRpcCreated,
-    HostResponseGolemRpcInvokeAndAwait, HostResponseGolemRpcInvokeGet,
-    HostResponseGolemRpcPrepareInvocation, HostResponseKVGet, HostResponseMonotonicClockTimestamp,
-    HostResponseP3FileSystemStat, HostResponseP3HttpClientSendResult, OmittedOplogEntry,
-    PublicDurableFunctionType, PublicOplogEntry, PublicOplogEntryAttribution,
-    PublicOplogEntryWithIndex,
+    HostResponseGolemRpcInvokeAndAwait, HostResponseGolemRpcPrepareInvocation, HostResponseKVGet,
+    HostResponseMonotonicClockTimestamp, HostResponseP3FileSystemStat,
+    HostResponseP3HttpClientSendResult, OmittedOplogEntry, PublicDurableFunctionType,
+    PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
 };
 use golem_common::model::{
     AgentFingerprint, AgentId, IdempotencyKey, InvocationId, InvocationRequestKey, OplogIndex,
@@ -1267,8 +1265,9 @@ fn value_fields_only_with_keep_flags() {
 fn host_managed_values_redacted() {
     let secret = SchemaValue::Secret(golem_common::schema::SecretValuePayload {
         secret_id: Uuid::from_u128(99),
+        environment_id: Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["MARKERKEY".into()]),
-        version: 1,
         resolved_at: jiff::Timestamp::now(),
         category: Some("MARKERCAT".into()),
     });
@@ -1433,7 +1432,7 @@ fn agent_ids_in_clear() {
     assert_eq!(params.target_agent_id, keyed);
     let invoke = start(
         5,
-        fqfn::<host_functions::GolemRpcWasmRpcInvoke>(),
+        fqfn::<host_functions::GolemRpcWasmRpcTrigger>(),
         request(rpc_invoke(SchemaValue::String("x".into()))),
     );
     let cases = [
@@ -1593,7 +1592,7 @@ fn agent_type_only_on_own_reference() {
                 root.clone(),
                 &start(
                     5,
-                    fqfn::<host_functions::GolemRpcWasmRpcInvoke>(),
+                    fqfn::<host_functions::GolemRpcWasmRpcTrigger>(),
                     request(invoke),
                 ),
                 None,
@@ -1792,32 +1791,6 @@ fn end_only_generic_rpc_with_and_without_start_function() {
     assert!(!out.provenance_unknown);
     assert_eq!(out.schema_less_rpc_values.len(), 1);
     assert_eq!(out.schema_less_rpc_values[0].path, "response.result.ok");
-
-    let get = end(
-        9,
-        response(HostResponse::GolemRpcInvokeGet(
-            HostResponseGolemRpcInvokeGet {
-                result: SerializableInvokeResult::Completed(Ok(SchemaValue::String(
-                    "MARKER".into(),
-                ))),
-            },
-        )),
-    );
-    let out = rendered(KeepFlags::default(), &get, None);
-    assert_no_marker(&json(&out.entry), "MARKER");
-    assert!(out.provenance_unknown);
-    assert!(out.schema_less_rpc_values.is_empty());
-    let out = rendered(
-        KeepFlags::default(),
-        &get,
-        Some(fqfn::<host_functions::GolemRpcFutureInvokeResultGet>()),
-    );
-    assert!(!out.provenance_unknown);
-    assert_eq!(out.schema_less_rpc_values.len(), 1);
-    assert_eq!(
-        out.schema_less_rpc_values[0].path,
-        "response.result.completed.ok"
-    );
 }
 
 #[test]
@@ -1827,7 +1800,7 @@ fn rpc_generic_agent_id_stays_record() {
         KeepFlags::default(),
         &start(
             5,
-            fqfn::<host_functions::GolemRpcWasmRpcInvoke>(),
+            fqfn::<host_functions::GolemRpcWasmRpcTrigger>(),
             request(rpc_invoke(id.to_value())),
         ),
         None,
@@ -1852,7 +1825,7 @@ fn allowlist_stops_at_rpc_values() {
         KeepFlags::default(),
         &start(
             5,
-            fqfn::<host_functions::GolemRpcWasmRpcInvoke>(),
+            fqfn::<host_functions::GolemRpcWasmRpcTrigger>(),
             request(rpc_invoke(input)),
         ),
         None,
@@ -2098,73 +2071,6 @@ fn forged_host_graph_is_customer() {
         None,
     );
     assert!(!json(&out.entry).contains("4711"));
-}
-
-#[test]
-fn invoke_get_cases() {
-    let get = fqfn::<host_functions::GolemRpcFutureInvokeResultGet>();
-    let case_of = |result: SerializableInvokeResult, keep: KeepFlags| {
-        let out = rendered(
-            keep,
-            &end(
-                9,
-                response(HostResponse::GolemRpcInvokeGet(
-                    HostResponseGolemRpcInvokeGet { result },
-                )),
-            ),
-            Some(get),
-        );
-        (
-            json(&out.entry),
-            as_case(record_field(field(&out.entry, "response"), "result")).clone(),
-            out.schema_less_rpc_values,
-        )
-    };
-    let keep = KeepFlags::default();
-    let (text, case, rpc) = case_of(
-        SerializableInvokeResult::Completed(Ok(SchemaValue::String("MARKER".into()))),
-        keep,
-    );
-    assert_eq!(
-        super::value::normalized(case.case.as_deref().unwrap()),
-        "completed"
-    );
-    assert_no_marker(&text, "MARKER");
-    assert_eq!(rpc[0].path, "response.result.completed.ok");
-    let (text, _, _) = case_of(
-        SerializableInvokeResult::Completed(Err(SerializableRpcError::Denied {
-            details: "MARKER".into(),
-        })),
-        keep,
-    );
-    assert_no_marker(&text, "MARKER");
-    assert!(text.to_lowercase().contains("denied"));
-    for result in [
-        SerializableInvokeResult::Failed("MARKER".into()),
-        SerializableInvokeResult::FailedClassified {
-            kind: SerializableHostFailureKind::Transient,
-            message: "MARKER".into(),
-        },
-    ] {
-        let (text, _, _) = case_of(result.clone(), keep);
-        assert_no_marker(&text, "MARKER");
-        let (text, _, _) = case_of(
-            result,
-            KeepFlags {
-                error_text: true,
-                ..keep
-            },
-        );
-        assert!(text.contains("MARKER"));
-    }
-    let (text, _, _) = case_of(
-        SerializableInvokeResult::Completed(Ok(SchemaValue::String("MARKER".into()))),
-        KeepFlags {
-            error_text: true,
-            ..keep
-        },
-    );
-    assert_no_marker(&text, "MARKER");
 }
 
 fn http_error(code: SerializableHttpErrorCode, keep: KeepFlags) -> String {
@@ -2548,7 +2454,7 @@ fn rpc_typed_and_generic_give_same_tokens() {
     let generic = typed.value().clone();
     let caller_start = start(
         5,
-        fqfn::<host_functions::GolemRpcWasmRpcInvoke>(),
+        fqfn::<host_functions::GolemRpcWasmRpcTrigger>(),
         request(rpc_invoke(generic.clone())),
     );
     let caller_end = end(
@@ -2924,6 +2830,7 @@ fn registered_agent_type() -> golem_common::schema::RegisteredAgentTypeSchema {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         },
         implemented_by: RegisteredAgentTypeImplementer {
             component_id: component_id(),
@@ -3008,7 +2915,7 @@ fn rpc_method_and_config_names_kept() {
         KeepFlags::default(),
         &start(
             5,
-            fqfn::<host_functions::GolemRpcWasmRpcScheduleInvocation>(),
+            fqfn::<host_functions::GolemRpcWasmRpcSchedule>(),
             request(HostRequest::GolemRpcScheduledInvocation(
                 golem_common::model::oplog::HostRequestGolemRpcScheduledInvocation {
                     remote_agent_id: agent_id("x"),
@@ -3748,6 +3655,10 @@ fn report_entry_json_shape() {
                     start_index: OplogIndex::from_u64(2),
                     call_mode: golem_common::model::oplog::PublicEntityCallMode::Synchronous,
                     operation: None,
+                    env_overlay: Some(std::collections::BTreeMap::from([(
+                        "COLUMNS".to_string(),
+                        "MARKEROVERLAY".to_string(),
+                    )])),
                 },
                 ancestors: vec![],
             },
@@ -3781,6 +3692,8 @@ fn report_entry_json_shape() {
     assert_eq!(value["attribution"]["case"], "Entity");
     assert_eq!(value["attribution"]["payload"]["kind"], "record");
     assert_no_marker(&value.to_string(), "MARKERTOOL");
+    assert_no_marker(&value.to_string(), "MARKEROVERLAY");
+    assert!(value["attribution"].to_string().contains("COLUMNS"));
 
     let invocation = with_entry(
         4,
@@ -4075,8 +3988,8 @@ fn span() -> golem_common::model::invocation_context::SpanId {
 
 fn marker_plugin() -> golem_common::model::oplog::PluginInstallationDescription {
     golem_common::model::oplog::PluginInstallationDescription {
-        environment_plugin_grant_id:
-            golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(secret_uuid(1)),
+        installation_name: "marker-installation".to_string(),
+        installation_id: golem_common::model::component::PluginInstallationId(secret_uuid(1)),
         plugin_priority: golem_common::model::component::PluginPriority(0),
         plugin_name: "MARKER".into(),
         plugin_version: "MARKER".into(),
@@ -4290,7 +4203,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         PublicOplogEntry::Start(StartParams {
             timestamp: ts(),
             parent_start_index: Some(OplogIndex::from_u64(1)),
-            function_name: fqfn::<host_functions::GolemRpcWasmRpcInvoke>().to_string(),
+            function_name: fqfn::<host_functions::GolemRpcWasmRpcTrigger>().to_string(),
             invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 3)),
             observational_owner: Some(OplogIndex::from_u64(1)),
             request: Some(request(rpc_invoke(SchemaValue::String("MARKER".into())))),
@@ -4340,13 +4253,6 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: Some(invocation_id()),
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: ts() }),
-        PublicOplogEntry::Jump(JumpParams {
-            timestamp: ts(),
-            jump: golem_common::model::regions::OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(2),
-            },
-        }),
         PublicOplogEntry::Interrupted(InterruptedParams { timestamp: ts() }),
         PublicOplogEntry::Exited(ExitedParams { timestamp: ts() }),
         PublicOplogEntry::SuccessfulUpdate(SuccessfulUpdateParams {
@@ -4443,6 +4349,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                 start: OplogIndex::from_u64(5),
                 end: OplogIndex::from_u64(10),
             },
+            restored_revision: golem_common::model::component::ComponentRevision::new(3).unwrap(),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: ts(),
@@ -4588,6 +4495,17 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             resource_start_index: Some(OplogIndex::from_u64(12)),
             span_finished: marker_span_finished(),
         }),
+        PublicOplogEntry::RpcWaiterRegistered(RpcWaiterRegisteredParams {
+            timestamp: ts(),
+            invocation_id: invocation_id(),
+            waiter_agent_id: marker_agent,
+            waiter_environment_id: EnvironmentId(secret_uuid(120)),
+            waiter_fingerprint: AgentFingerprint(secret_uuid(121)),
+        }),
+        PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+            timestamp: ts(),
+            invocation_id: invocation_id(),
+        }),
         PublicOplogEntry::Resumed(ResumedParams { timestamp: ts() }),
     ];
     for invocation in invocations {
@@ -4712,6 +4630,10 @@ fn entity_invocation() -> golem_common::model::oplog::PublicEntityInvocation {
         },
         start_index: OplogIndex::from_u64(2),
         call_mode: PublicEntityCallMode::Synchronous,
+        env_overlay: Some(std::collections::BTreeMap::from([(
+            "COLUMNS".to_string(),
+            "MARKER".to_string(),
+        )])),
         operation: Some(PublicEntityInvocationOperation::Tool(
             PublicToolInvocationOperation {
                 command_path: vec!["MARKER".into()],
@@ -4751,7 +4673,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 58, "{kinds:?}");
+    assert_eq!(kinds.len(), 59, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =
@@ -4843,7 +4765,7 @@ fn every_entry_kind_keeps_metadata() {
     );
     assert_eq!(
         field(&start.entry, "functionName"),
-        &super::value::text(fqfn::<host_functions::GolemRpcWasmRpcInvoke>())
+        &super::value::text(fqfn::<host_functions::GolemRpcWasmRpcTrigger>())
     );
     assert!(json(&start.entry).contains("\"do-it\""));
     assert_eq!(

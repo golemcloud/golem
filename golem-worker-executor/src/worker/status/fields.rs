@@ -1,6 +1,7 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
 use golem_common::model::InvocationId;
+use golem_common::model::agent::RpcWaiter;
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
@@ -33,10 +34,9 @@ pub(super) fn calculate_revoked_cards(
 /// leaves the list when a `PendingUpdate` pairs it, when a `FailedUpdate` ends it, or when an
 /// entry in a deleted region consumes it, so a revert does not make it run again.
 ///
-/// Skipped regions do not matter here: they represent jumps and updates, and anything that happens
-/// in them is part of the history (for example a new pending invocation arrives during an earlier
-/// iteration of a retried transaction). In a deleted region, an incoming invocation that has not
-/// been processed yet stays pending, and an invocation that was attempted there leaves the list.
+/// Skipped history can still contain pending invocations, for example one queued during an
+/// update. In a deleted region, an incoming invocation that has not been processed yet stays
+/// pending, and an invocation that was attempted there leaves the list.
 ///
 /// The list keeps a lightweight reference to the originating oplog entry; the full invocation
 /// payload stays in the oplog and is hydrated on demand by the paths that execute the invocation.
@@ -331,7 +331,7 @@ pub(super) fn calculate_source_card_transfers(
     transfers
 }
 
-// Jumps retain external stream effects; explicit reverts discard the removed history.
+// Reverts discard stream effects in the removed history.
 pub(super) fn calculate_durable_stream_sessions(
     mut sessions: DurableStreamSessionIndex,
     deleted_regions: &DeletedRegions,
@@ -345,8 +345,7 @@ pub(super) fn calculate_durable_stream_sessions(
     Ok(sessions)
 }
 
-// Jumps retain admitted external effects. Reverts force a fold from an earlier baseline,
-// where records in their deleted regions are excluded before this index is reconstructed.
+// Reconstruct the index from retained admissions only.
 pub(super) fn calculate_export_fork_admissions(
     mut admissions: ExportForkAdmissions,
     deleted_regions: &DeletedRegions,
@@ -608,11 +607,58 @@ pub(super) fn calculate_update_fields(
         })
 }
 
+/// The waiters after `entries`. A registration is added unless the waiter is already there, or
+/// `invocation_results`, the results after `entries`, still hold a result position of the
+/// invocation before it; `RpcWaitersWoken` removes the invocation's waiters. Results that the
+/// membership no longer holds are not checked, so a registration after an old result can stay
+/// until the start of the agent wakes the waiters of the invocations that have a result.
+///
+/// Deleted regions do not apply: a registration is not agent state but another agent's wait, and a
+/// revert that drops the result lets a new result come, whose waiters must still be woken.
+pub(super) fn calculate_rpc_waiters(
+    mut rpc_waiters: HashMap<InvocationId, Vec<RpcWaiter>>,
+    invocation_results: &InvocationResultMembership,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> HashMap<InvocationId, Vec<RpcWaiter>> {
+    for (index, entry) in entries {
+        match entry {
+            OplogEntry::RpcWaiterRegistered {
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+                ..
+            } => {
+                if invocation_results
+                    .get(invocation_id)
+                    .is_some_and(|terminal| terminal < index)
+                {
+                    continue;
+                }
+                let waiter = RpcWaiter {
+                    owned_agent_id: OwnedAgentId::new(*waiter_environment_id, waiter_agent_id),
+                    fingerprint: *waiter_fingerprint,
+                };
+                let waiters = rpc_waiters.entry(*invocation_id).or_default();
+                if !waiters.contains(&waiter) {
+                    waiters.push(waiter);
+                }
+            }
+            OplogEntry::RpcWaitersWoken { invocation_id, .. } => {
+                rpc_waiters.remove(invocation_id);
+            }
+            _ => {}
+        }
+    }
+    rpc_waiters
+}
+
 pub(super) fn calculate_invocation_results(
     invocation_results: InvocationResultMembership,
     requests: InvocationRequests,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
+    invocations_since_snapshot: &mut u64,
 ) -> (InvocationResultMembership, InvocationRequests, RunningAfter) {
     let mut invocation_results = invocation_results;
     let revert_count = entries
@@ -626,6 +672,15 @@ pub(super) fn calculate_invocation_results(
     );
     let mut requests = requests;
 
+    let last_snapshot = entries.iter().rev().find_map(|(index, entry)| {
+        (matches!(entry, OplogEntry::Snapshot { .. })
+            && !deleted_regions.is_in_deleted_region(*index))
+        .then_some(*index)
+    });
+    if last_snapshot.is_some() {
+        *invocations_since_snapshot = 0;
+    }
+
     let running_after =
         fold_invocation_result_entries(&mut requests, deleted_regions, entries, |key, position| {
             // A withdrawal never replaces a result the membership holds. A key that only the
@@ -634,6 +689,34 @@ pub(super) fn calculate_invocation_results(
             // answer a miss from them.
             if position.end == InvocationEnd::Cancelled && invocation_results.contains_key(key) {
                 return;
+            }
+            // Count only completions accepted by the result fold. In particular, a rejection
+            // after a user cancellation is not another completed invocation.
+            if last_snapshot.is_none_or(|snapshot| position.terminal > snapshot)
+                && matches!(
+                    position.end,
+                    InvocationEnd::Completed | InvocationEnd::Failed
+                )
+                && matches!(
+                    entries.get(&position.terminal),
+                    Some(
+                        OplogEntry::AgentInvocationFinished { .. }
+                            | OplogEntry::AgentInvocationFailed {
+                                entity_parent_start_index: None,
+                                ..
+                            }
+                            | OplogEntry::Error {
+                                kind: OplogErrorKind::Invocation,
+                                invocation_id: Some(_),
+                                entity_parent_start_index: None,
+                                error: AgentError::InvalidRequest(_)
+                                    | AgentError::PermissionDenied(_),
+                                ..
+                            }
+                    )
+                )
+            {
+                *invocations_since_snapshot = invocations_since_snapshot.saturating_add(1);
             }
             // A rejection `Error` names its cancelled request only when the cancellation was
             // folded with it; otherwise the earlier fold has recorded the request.
@@ -948,8 +1031,7 @@ pub(crate) fn fold_invocation_result_entries(
             }
             OplogEntry::Interrupted { .. }
             | OplogEntry::Suspend { .. }
-            | OplogEntry::Resumed { .. }
-            | OplogEntry::Jump { .. } => {
+            | OplogEntry::Resumed { .. } => {
                 requests
                     .running
                     .record_change_of_all(*oplog_idx, changed_at);
@@ -1033,129 +1115,135 @@ pub(super) fn collect_resources(
     result
 }
 
-pub(super) fn calculate_active_plugins(
-    initial: HashSet<EnvironmentPluginGrantId>,
-    deleted_regions: &DeletedRegions,
-    entries: &BTreeMap<OplogIndex, OplogEntry>,
-) -> HashSet<EnvironmentPluginGrantId> {
-    let mut result = initial;
-    for (idx, entry) in entries {
-        // Skipping entries in deleted regions as they are not applied during replay
-        if deleted_regions.is_in_deleted_region(*idx) {
-            continue;
-        }
-
-        match entry {
-            OplogEntry::Create { parameters, .. } => {
-                result = parameters.initial_active_plugins.clone();
-            }
-            OplogEntry::ActivatePlugin {
-                plugin_grant_id, ..
-            } => {
-                result.insert(*plugin_grant_id);
-            }
-            OplogEntry::DeactivatePlugin {
-                plugin_grant_id, ..
-            } => {
-                result.remove(plugin_grant_id);
-            }
-            OplogEntry::SuccessfulUpdate {
-                new_active_plugins, ..
-            } => {
-                result = new_active_plugins.clone();
-            }
-            _ => {}
-        }
-    }
-    result
+/// True when the status keeps the [`OplogProcessorCheckpointState`] of `grant_id`: the plugin is
+/// active, or it has entries in flight (sent and not confirmed).
+fn keeps_processor_checkpoint(
+    active: &HashSet<PluginInstallationId>,
+    grant_id: &PluginInstallationId,
+    state: &OplogProcessorCheckpointState,
+) -> bool {
+    active.contains(grant_id) || state.sending_up_to > state.confirmed_up_to
 }
 
-pub(super) fn calculate_oplog_processor_checkpoints(
-    mut result: HashMap<EnvironmentPluginGrantId, OplogProcessorCheckpointState>,
-    active_plugins: &HashSet<EnvironmentPluginGrantId>,
+/// The [`OplogProcessorCheckpointState`] of a plugin that starts at the activation at `idx`.
+fn fresh_processor_checkpoint(idx: OplogIndex) -> OplogProcessorCheckpointState {
+    OplogProcessorCheckpointState {
+        target_agent_id: None,
+        confirmed_up_to: idx,
+        sending_up_to: idx,
+        last_batch_start: idx,
+        delivery: None,
+    }
+}
+
+/// The active plugins and the oplog processor checkpoints of a status.
+pub(super) type PluginStatus = (
+    HashSet<PluginInstallationId>,
+    HashMap<PluginInstallationId, OplogProcessorCheckpointState>,
+);
+
+/// Applies `entry` to the active plugins and the oplog processor checkpoints of a status.
+/// `Create` sets the initial plugins. `ActivatePlugin` adds a plugin, and `DeactivatePlugin`
+/// removes it. `SuccessfulUpdate` sets the plugins of the new revision. An activation keeps the
+/// checkpoint state of a plugin that has one. After the entry, the status keeps a checkpoint
+/// state only for a plugin that is active or has entries in flight
+/// ([`keeps_processor_checkpoint`]).
+fn apply_plugin_entry(
+    (mut active, mut checkpoints): PluginStatus,
+    idx: OplogIndex,
+    entry: &OplogEntry,
+) -> PluginStatus {
+    match entry {
+        OplogEntry::Create { parameters, .. } => {
+            active = parameters.initial_active_plugins.clone();
+            checkpoints
+                .retain(|grant_id, state| keeps_processor_checkpoint(&active, grant_id, state));
+        }
+        OplogEntry::ActivatePlugin {
+            installation_id, ..
+        } => {
+            active.insert(*installation_id);
+            checkpoints
+                .entry(*installation_id)
+                .or_insert_with(|| fresh_processor_checkpoint(idx));
+        }
+        OplogEntry::DeactivatePlugin {
+            installation_id, ..
+        } => {
+            active.remove(installation_id);
+            if checkpoints
+                .get(installation_id)
+                .is_some_and(|state| !keeps_processor_checkpoint(&active, installation_id, state))
+            {
+                checkpoints.remove(installation_id);
+            }
+        }
+        OplogEntry::SuccessfulUpdate {
+            new_active_plugins, ..
+        } => {
+            active = new_active_plugins.clone();
+            checkpoints
+                .retain(|grant_id, state| keeps_processor_checkpoint(&active, grant_id, state));
+            new_active_plugins.iter().for_each(|grant_id| {
+                checkpoints
+                    .entry(*grant_id)
+                    .or_insert_with(|| fresh_processor_checkpoint(idx));
+            });
+        }
+        OplogEntry::OplogProcessorCheckpoint {
+            installation_id,
+            target_agent_id,
+            confirmed_up_to,
+            sending_up_to,
+            last_batch_start,
+            delivery,
+            ..
+        } => {
+            let state = OplogProcessorCheckpointState {
+                target_agent_id: Some(*target_agent_id),
+                confirmed_up_to: *confirmed_up_to,
+                sending_up_to: *sending_up_to,
+                last_batch_start: *last_batch_start,
+                delivery: delivery.clone(),
+            };
+            if keeps_processor_checkpoint(&active, installation_id, &state) {
+                checkpoints.insert(*installation_id, state);
+            } else {
+                checkpoints.remove(installation_id);
+            }
+        }
+        _ => {}
+    }
+    (active, checkpoints)
+}
+
+/// The active plugins and the oplog processor checkpoints after `entries`, folded from
+/// `active_plugins` and `checkpoints` of the status before `entries`. `deleted_regions` are the
+/// deleted regions of the whole range that the fold covers.
+///
+/// After every entry, the result holds a checkpoint state only for a plugin that is active or has
+/// entries in flight. Before the first entry, the fold removes every state of the start status
+/// that this rule does not keep. Thus a fold from a status that this fold gave (an accepted
+/// status baseline) gives the result of a fold of the whole oplog. A fold in chunks gives the
+/// same result.
+///
+/// A second activation of an active plugin does not reset its progress. After a deactivation, a
+/// confirmation of the last entries in flight and a new activation, the state starts at the new
+/// activation.
+pub(super) fn calculate_plugin_status(
+    active_plugins: HashSet<PluginInstallationId>,
+    mut checkpoints: HashMap<PluginInstallationId, OplogProcessorCheckpointState>,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
-    finalize: bool,
-) -> HashMap<EnvironmentPluginGrantId, OplogProcessorCheckpointState> {
-    for (idx, entry) in entries {
-        if deleted_regions.is_in_deleted_region(*idx) {
-            continue;
-        }
-
-        match entry {
-            OplogEntry::OplogProcessorCheckpoint {
-                plugin_grant_id,
-                target_agent_id,
-                confirmed_up_to,
-                sending_up_to,
-                last_batch_start,
-                delivery,
-                ..
-            } => {
-                result.insert(
-                    *plugin_grant_id,
-                    OplogProcessorCheckpointState {
-                        target_agent_id: Some(*target_agent_id),
-                        confirmed_up_to: *confirmed_up_to,
-                        sending_up_to: *sending_up_to,
-                        last_batch_start: *last_batch_start,
-                        delivery: delivery.clone(),
-                    },
-                );
-            }
-            OplogEntry::ActivatePlugin {
-                plugin_grant_id, ..
-            } => {
-                result
-                    .entry(*plugin_grant_id)
-                    .or_insert(OplogProcessorCheckpointState {
-                        target_agent_id: None,
-                        confirmed_up_to: *idx,
-                        sending_up_to: *idx,
-                        last_batch_start: *idx,
-                        delivery: None,
-                    });
-            }
-            OplogEntry::DeactivatePlugin {
-                plugin_grant_id, ..
-            } => {
-                // Remove non-in-flight checkpoint so a later same-fold ActivatePlugin
-                // can seed a fresh checkpoint at the new activation index
-                let keep_in_flight = result
-                    .get(plugin_grant_id)
-                    .is_some_and(|state| state.sending_up_to > state.confirmed_up_to);
-                if !keep_in_flight {
-                    result.remove(plugin_grant_id);
-                }
-            }
-            OplogEntry::SuccessfulUpdate {
-                new_active_plugins, ..
-            } => {
-                result.retain(|grant_id, state| {
-                    new_active_plugins.contains(grant_id)
-                        || state.sending_up_to > state.confirmed_up_to
-                });
-                for grant_id in new_active_plugins {
-                    result
-                        .entry(*grant_id)
-                        .or_insert(OplogProcessorCheckpointState {
-                            target_agent_id: None,
-                            confirmed_up_to: *idx,
-                            sending_up_to: *idx,
-                            last_batch_start: *idx,
-                            delivery: None,
-                        });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if finalize {
-        result.retain(|grant_id, state| {
-            active_plugins.contains(grant_id) || state.sending_up_to > state.confirmed_up_to
-        });
-    }
-
-    result
+) -> PluginStatus {
+    checkpoints
+        .retain(|grant_id, state| keeps_processor_checkpoint(&active_plugins, grant_id, state));
+    // Replay does not apply the entries of a deleted region.
+    entries
+        .iter()
+        .filter(|(idx, _)| !deleted_regions.is_in_deleted_region(**idx))
+        .fold(
+            (active_plugins, checkpoints),
+            |plugin_status, (idx, entry)| apply_plugin_entry(plugin_status, *idx, entry),
+        )
 }

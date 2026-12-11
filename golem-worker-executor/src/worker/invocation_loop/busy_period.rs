@@ -24,8 +24,8 @@
 //! that is not known, takes the failure, live and in replay.
 //!
 //! While the busy period lasts, resident requests that only read the Store run between its runs.
-//! A guest snapshot, a pending update and an invocation that runs alone (an external tool or an
-//! oplog-processor batch) wait for its end; admission stops behind a pending update and behind
+//! A guest snapshot, a pending update and an invocation that runs alone (an oplog-processor
+//! batch) wait for its end; admission stops behind a pending update and behind
 //! an invocation that runs alone, so the busy period ends. An interrupt stops it at its next run.
 
 use super::invocation::{AgentStart, BusyInvocation, BusyStep, StartIn};
@@ -204,7 +204,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             self.busy.alone_waits = false;
             self.deferred_wakeups.extend(self.busy.held.drain(..));
         }
-        self.after_external_invocation(outcome).await
+        self.after_external_invocation(outcome, true).await
     }
 
     fn invocation<'s>(&'s self, store: &'s mut PrimaryStore<Ctx>) -> Invocation<'s, Ctx> {

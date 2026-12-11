@@ -13,8 +13,6 @@
 // limitations under the License.
 
 use super::optional_field_update::OptionalFieldUpdate;
-#[cfg(feature = "full")]
-use crate::base_model::canonicalize_agent_path;
 use crate::base_model::card::{host_pattern_subsumes, normalize_host_pattern};
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::render_config_path;
@@ -297,12 +295,11 @@ impl From<SecretDestination> for String {
 }
 
 declare_transparent_newtypes! {
-    /// Agent secret path in any casing. All agent secret paths
-    /// are converted to the same casing internally to allow easier cross-language use.
+    /// Agent secret path with exact, case-sensitive segments.
     #[cfg_attr(feature = "full", oai(to_header = false))]
     pub struct AgentSecretPath(pub Vec<String>);
 
-    /// Canonical representation of an agent secret path (segments are each camelCase)
+    /// Stored agent secret identity, preserving every path segment exactly.
     #[derive(Eq, Hash, PartialOrd, Ord)]
     #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
     #[cfg_attr(feature = "full", desert(transparent))]
@@ -312,8 +309,8 @@ declare_transparent_newtypes! {
 
 impl CanonicalAgentSecretPath {
     #[cfg(feature = "full")]
-    pub fn from_path_in_unknown_casing(value: &[String]) -> Self {
-        Self(canonicalize_agent_path(value))
+    pub fn from_segments(value: &[String]) -> Self {
+        Self(value.to_vec())
     }
 }
 
@@ -326,7 +323,7 @@ impl Display for CanonicalAgentSecretPath {
 #[cfg(feature = "full")]
 impl From<AgentSecretPath> for CanonicalAgentSecretPath {
     fn from(value: AgentSecretPath) -> Self {
-        Self::from_path_in_unknown_casing(&value.0)
+        Self(value.0)
     }
 }
 
@@ -337,7 +334,8 @@ declare_structs! {
         pub path: CanonicalAgentSecretPath,
         pub revision: AgentSecretRevision,
         pub secret_type: SchemaGraph,
-        pub secret_value: Option<SchemaValue>,
+        pub has_value: bool,
+        pub destinations: Vec<String>,
     }
 
     pub struct AgentSecretCreation {
@@ -356,6 +354,22 @@ declare_structs! {
 mod destination {
     use super::*;
     use test_r::test;
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn secret_path_segments_are_exact_but_config_paths_normalize() {
+        use crate::base_model::agent_config::CanonicalAgentConfigPath;
+
+        let spellings = ["MySecret", "mySecret", "my_secret"];
+        let paths = spellings.map(|spelling| vec![spelling.to_string()]);
+        for (path, spelling) in paths.iter().zip(spellings) {
+            assert_eq!(CanonicalAgentSecretPath::from_segments(path).0, [spelling]);
+            assert_eq!(
+                CanonicalAgentConfigPath::from_path_in_unknown_casing(path).0,
+                ["mySecret"]
+            );
+        }
+    }
 
     #[test]
     fn matching() {

@@ -499,7 +499,6 @@ mod tests {
                 serde_json::from_value(serde_json::json!({
                     "wasm": wasm_digest,
                     "metadata": {"agentTypes": [], "tools": [], "toolMiddlewares": []},
-                    "configSchema": {},
                     "provision": {"config": null, "fileDefaults": [], "env": {}, "initialCard": null, "plugins": [], "files": null},
                     "agents": {}, "tools": {}, "toolMiddlewares": {}
                 }))

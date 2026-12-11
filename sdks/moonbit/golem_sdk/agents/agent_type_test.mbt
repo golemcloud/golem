@@ -38,7 +38,9 @@ fn s32_graph() -> @model.SchemaGraph {
 /// Assemble an agent type that reuses `test.Foo` in the constructor, a method
 /// input, and a config declaration, plus an auto-injected principal parameter
 /// and an s32 method output.
-fn sample_agent_type() -> @common.AgentType raise {
+fn sample_agent_type(
+  default_value~ : @model.SchemaValue = @model.Record([@model.S32(42)]),
+) -> @common.AgentType raise {
   let def : AgentTypeDef = {
     type_name: "Sample",
     kind: REGULAR,
@@ -65,9 +67,31 @@ fn sample_agent_type() -> @common.AgentType raise {
     mode: DURABLE,
     http_mount: None,
     snapshotting: Disabled,
-    config: [{ source: LOCAL, path: ["a", "b"], value_type: foo_graph(), }],
+    config: [
+      {
+        source: LOCAL,
+        path: ["a", "b"],
+        value_type: foo_graph(),
+        default_value: Some(default_value),
+      },
+    ],
+    a2a: None,
   }
   def.to_agent_type()
+}
+
+///|
+test "unencodable config defaults return schema errors without trapping" {
+  try
+    sample_agent_type(default_value=@model.Record([@model.S16(32768)]))
+  catch {
+    @model.SchemaModelError::EncodeError(message) =>
+      assert_true(message.contains("s16 value out of range"))
+    other => fail(repr(other))
+  } noraise {
+    _ => fail("expected an invalid config default diagnostic")
+  }
+  assert_true(sample_agent_type().config[0].default_value is Some(_))
 }
 
 ///|
@@ -138,6 +162,11 @@ test "method output and config encode into the shared pool" {
       #|["a", "b"]
     ),
   )
+  let expected_default : @model.SchemaValue? = Some(Record([S32(42)]))
+  assert_eq(
+    at.config[0].default_value.map(@model_host.schema_value_from_wit),
+    expected_default,
+  )
 }
 
 ///|
@@ -164,6 +193,7 @@ test "unit method output encodes as OutputSchema::Unit" {
     http_mount: None,
     snapshotting: Disabled,
     config: [],
+    a2a: None,
   }
   let at = def.to_agent_type()
   debug_inspect(at.methods[0].output_schema, content="Unit")
@@ -233,6 +263,7 @@ test "router metadata is preserved exactly" {
     http_mount: Some(mount),
     snapshotting: Disabled,
     config: [],
+    a2a: None,
   }
   let agent_type = def.to_agent_type()
   assert_eq(agent_type.kind, HTTP_ROUTER)
@@ -302,6 +333,7 @@ test "conflicting same-id definitions are rejected" {
     http_mount: None,
     snapshotting: Disabled,
     config: [],
+    a2a: None,
   }
   let raised = try {
     let _ = def.to_agent_type()

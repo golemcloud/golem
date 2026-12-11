@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use golem_common::model::agent::RpcWaiter;
 use golem_common::model::{BackgroundFailure, InvocationId};
 
 use crate::model::TrapType;
@@ -74,7 +75,91 @@ pub(super) fn monthly_interrupt_error(
     })
 }
 
+/// The key of the initialization that the retained entries of `oplog` hold: the first
+/// `PendingAgentInvocation` or `AgentInvocationStarted` entry of the agent initialization, up to
+/// the last index of `status`. The walk reads from the retained start and skips the deleted
+/// regions of `status`. `None` when the retained entries hold no initialization.
+pub(crate) async fn find_initialization_key(
+    oplog: &dyn crate::services::oplog::Oplog,
+    status: &golem_common::model::AgentStatusRecord,
+) -> Result<Option<InvocationId>, crate::services::oplog::UnreadableOplog> {
+    use golem_common::model::InvocationRequestOperation;
+    use golem_common::model::oplog::OplogEntry;
+
+    let retention = oplog.retention();
+    let mut first = OplogIndex::INITIAL;
+    while let Some(chunk) = retention.chunk(first, status.oplog_idx, 256) {
+        let entries = oplog.read_exact(chunk.start, chunk.count).await?;
+        for (index, entry) in entries {
+            if status.deleted_regions.is_in_deleted_region(index) {
+                continue;
+            }
+            if let OplogEntry::PendingAgentInvocation {
+                invocation_id,
+                operation,
+                ..
+            }
+            | OplogEntry::AgentInvocationStarted {
+                invocation_id,
+                operation,
+                ..
+            } = entry
+                && *operation == InvocationRequestOperation::AgentInitialization
+            {
+                return Ok(Some(invocation_id));
+            }
+        }
+        first = chunk.end();
+    }
+    Ok(None)
+}
+
+/// The key of the initialization below the retained start of `retention`, from the invocation
+/// results of `status`. The oplog no longer keeps the entries of that initialization, but the
+/// status keeps its result. `None` when the start is at index 1, or when the status has no
+/// result of an initialization.
+pub(crate) fn initialization_key_below_start(
+    retention: crate::services::oplog::retention::OplogRetention,
+    status: &golem_common::model::AgentStatusRecord,
+) -> Option<InvocationId> {
+    retention.create_read()?;
+    status
+        .invocation_results
+        .iter()
+        .find(|(_, position)| {
+            position.operation == Some(golem_common::model::InvocationOperation::Constructor)
+        })
+        .map(|(key, _)| *key)
+}
+
+/// Whether the result `position` of the initialization proves, without a read of its terminal
+/// entry, that the initialization finished: its terminal entry is below the retained start of
+/// `retention`, the result is a completed invocation, and its operation is the constructor. A
+/// read of a terminal entry below the start is expired, so the status answers for it. Every
+/// other result is read from its terminal entry.
+pub(crate) fn initialization_finished_below_start(
+    retention: crate::services::oplog::retention::OplogRetention,
+    position: Option<&golem_common::model::InvocationResultPosition>,
+) -> bool {
+    position.is_some_and(|position| {
+        !retention.retains(position.terminal)
+            && position.end == golem_common::model::InvocationEnd::Completed
+            && position.operation == Some(golem_common::model::InvocationOperation::Constructor)
+    })
+}
+
 use crate::worker::*;
+
+/// The retries of a wake of an RPC waiter that failed. A wake that every attempt fails leaves the
+/// registrations of its invocation in place, so the waiter is woken by its fallback timer or by the
+/// next start of the target.
+const WAKE_RETRY: golem_common::model::RetryConfig = golem_common::model::RetryConfig {
+    max_attempts: 3,
+    min_delay: std::time::Duration::from_millis(100),
+    max_delay: std::time::Duration::from_secs(1),
+    multiplier: 3.0,
+    max_jitter_factor: Some(0.15),
+};
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Observes the reserved initialization without admitting another invocation.
@@ -115,31 +200,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // Forks retain invocation keys from their source. Find the initialization by its
         // operation, not by interpreting a caller-controlled idempotency-key prefix.
         let status = self.try_get_last_known_status().await?;
-        let mut first = OplogIndex::INITIAL;
-        while first <= status.oplog_idx {
-            let count = (status.oplog_idx.as_u64() - first.as_u64() + 1).min(256);
-            let entries = self.oplog.read_exact(first, count).await?;
-            for (index, entry) in entries {
-                if status.deleted_regions.is_in_deleted_region(index) {
-                    continue;
-                }
-                if let OplogEntry::PendingAgentInvocation {
-                    invocation_id,
-                    operation,
-                    ..
-                }
-                | OplogEntry::AgentInvocationStarted {
-                    invocation_id,
-                    operation,
-                    ..
-                } = entry
-                    && *operation == InvocationRequestOperation::AgentInitialization
-                {
-                    return Ok(invocation_id);
-                }
-            }
-            first = OplogIndex::from_u64(first.as_u64() + count);
+        if let Some(key) = find_initialization_key(self.oplog.as_ref(), &status).await? {
+            return Ok(key);
         }
+        // The initialization of a fork is in its retained entries, or it is below the retained
+        // start, where the oplog no longer keeps it and the status names its key.
+        let retention = self.oplog.retention();
+        if let Some(key) = initialization_key_below_start(retention, &status) {
+            return Ok(key);
+        }
+        retention.check_agent_from(&self.owned_agent_id.agent_id, OplogIndex::INITIAL)?;
         Err(self.missing_initialization())
     }
 
@@ -170,20 +240,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     })
                 })
         };
-        let index = if let Some(index) = cached_index {
-            Some(index)
-        } else if let Some(index) = status.invocation_results.get(key) {
-            Some(*index)
-        } else if !status.invocation_results.is_exact_complete()
+        let position = if let Some(position) = status.invocation_results.position(key) {
+            Some(position.clone())
+        } else if cached_index.is_none()
+            && !status.invocation_results.is_exact_complete()
             && status.invocation_results.might_contain(key)
         {
             self.resolve_old_invocation_result_index(&status, key)
                 .await?
-                .map(|position| position.terminal)
         } else {
             None
         };
+        let index = cached_index.or(position.as_ref().map(|position| position.terminal));
         if let Some(index) = index {
+            if initialization_finished_below_start(self.oplog.retention(), position.as_ref()) {
+                return Ok(true);
+            }
             return match self.oplog.read(index).await? {
                 OplogEntry::AgentInvocationFinished {
                     invocation_id,
@@ -448,11 +520,168 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         key: &InvocationId,
         result: Result<AgentInvocationOutput, WorkerExecutorError>,
     ) {
+        self.wake_rpc_waiters(*key);
         self.events().publish(Event::InvocationCompleted {
             agent_id: self.owned_agent_id.agent_id(),
             idempotency_key: *key,
             result: Box::new(result),
         });
+    }
+    /// Whether this owner accepts RPC waiters and wakes them. Only a durable component agent
+    /// does; a waiter on another owner polls.
+    pub(crate) fn wakes_rpc_waiters(&self) -> bool {
+        self.agent_mode() == AgentMode::Durable
+            && self.get_initial_worker_metadata().owner_kind
+                == golem_common::model::agent::OwnerKind::ComponentAgent
+    }
+
+    /// Records that `waiter` waits on `key`, unless the status already holds it.
+    pub(crate) async fn register_rpc_waiter(
+        self: &Arc<Self>,
+        key: InvocationId,
+        waiter: RpcWaiter,
+    ) -> Result<(), WorkerExecutorError> {
+        let instance_guard = self.lock_non_stopping_worker_owned().await;
+        instance_guard.ensure_not_deleting()?;
+        if self.owner_retirement_requested.is_cancelled() || self.oplog.is_retired() {
+            return Err(self.retirement_error());
+        }
+        let status = self.try_repaired_status().await?;
+        if status
+            .rpc_waiters
+            .get(&key)
+            .is_some_and(|waiters| waiters.contains(&waiter))
+        {
+            return Ok(());
+        }
+        self.state_actor
+            .append_and_commit_attached(
+                OplogEntry::RpcWaiterRegistered {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id: key,
+                    waiter_agent_id: waiter.owned_agent_id.agent_id(),
+                    waiter_environment_id: waiter.owned_agent_id.environment_id,
+                    waiter_fingerprint: waiter.fingerprint,
+                },
+                self.clone(),
+                instance_guard,
+                None,
+            )
+            .await
+    }
+
+    /// Wakes, in the background, the waiters of every invocation that has a result. A start calls
+    /// it, because the agent may have stopped between a result and the record of its wake.
+    pub(crate) fn wake_rpc_waiters_of_results(&self) {
+        let status = self.last_known_status.load_full();
+        for key in status.rpc_waiters.keys() {
+            self.wake_rpc_waiters(*key);
+        }
+    }
+
+    /// Wakes, in the background, the agents that registered to wait on `key` once it has a
+    /// result, then records the wake. A publish that is not a result, such as an
+    /// interrupt or a lost shard, wakes nobody: the registrations stay for the result.
+    fn wake_rpc_waiters(&self, key: InvocationId) {
+        // A publish runs after the fold of its result, so the last known status already holds
+        // every registration that came before the result.
+        if !self.wakes_rpc_waiters()
+            || !self.last_known_status.load().rpc_waiters.contains_key(&key)
+        {
+            return;
+        }
+        let owned_agent_id = self.owned_agent_id.clone();
+        let fingerprint = self.get_initial_worker_metadata().fingerprint;
+        let active_agents = self.active_agents().clone();
+        let rpc = self.rpc();
+        tokio::spawn(async move {
+            let current_worker = || async {
+                active_agents
+                    .try_get(&owned_agent_id)
+                    .await
+                    .filter(|worker| {
+                        worker.get_initial_worker_metadata().fingerprint == fingerprint
+                    })
+            };
+            let Some(worker) = current_worker().await else {
+                return;
+            };
+            // The status read is ordered after the fold of the published result.
+            let waiters = match worker.try_repaired_status().await {
+                Ok(status) => status.rpc_waiters.get(&key).cloned(),
+                Err(error) => {
+                    warn!(agent_id = %owned_agent_id, invocation_id = %key, error = %error, "Failed to read the RPC waiters of an invocation");
+                    return;
+                }
+            };
+            let Some(waiters) = waiters else {
+                return;
+            };
+            match worker.try_lookup_invocation_result(&key).await {
+                Ok(LookupResult::Complete(_)) => {}
+                Ok(LookupResult::New | LookupResult::Pending | LookupResult::Interrupted) => {
+                    return;
+                }
+                Err(error) => {
+                    warn!(agent_id = %owned_agent_id, invocation_id = %key, error = %error, "Failed to read the result of an invocation with RPC waiters");
+                    return;
+                }
+            }
+            drop(worker);
+            let mut all_woken = true;
+            for waiter in &waiters {
+                let mut attempts = 0;
+                while let Err(error) = rpc.wake_waiter(waiter).await {
+                    attempts += 1;
+                    let Some(delay) = golem_common::retries::get_delay(&WAKE_RETRY, attempts)
+                    else {
+                        warn!(agent_id = %owned_agent_id, invocation_id = %key, waiter = %waiter.owned_agent_id, error = %error, "Failed to wake an RPC waiter");
+                        all_woken = false;
+                        break;
+                    };
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            if !all_woken {
+                return;
+            }
+            let Some(worker) = current_worker().await else {
+                return;
+            };
+            if let Err(error) = worker.record_rpc_waiters_woken(key).await {
+                debug!(agent_id = %owned_agent_id, invocation_id = %key, error = %error, "Failed to record the wake of the RPC waiters of an invocation");
+            }
+        });
+    }
+
+    async fn record_rpc_waiters_woken(
+        self: &Arc<Self>,
+        key: InvocationId,
+    ) -> Result<(), WorkerExecutorError> {
+        let instance_guard = self.lock_non_stopping_worker_owned().await;
+        instance_guard.ensure_not_deleting()?;
+        if self.owner_retirement_requested.is_cancelled() || self.oplog.is_retired() {
+            return Err(self.retirement_error());
+        }
+        if !self
+            .try_repaired_status()
+            .await?
+            .rpc_waiters
+            .contains_key(&key)
+        {
+            return Ok(());
+        }
+        self.state_actor
+            .append_and_commit_attached(
+                OplogEntry::RpcWaitersWoken {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id: key,
+                },
+                self.clone(),
+                instance_guard,
+                None,
+            )
+            .await
     }
     // Called by the invocation loop, or by the retiring owner after the loop has stopped.
     pub async fn store_invocation_failure(&self, key: &InvocationId, trap_type: &TrapType) {
@@ -694,13 +923,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .1,
             ));
         }
-        let position = if let Some(position) = status.invocation_results.position(key) {
-            Some(position.clone())
-        } else if status.invocation_results.might_contain(key) {
-            self.resolve_old_invocation_result_index(&status, key)
+        let recent = status.invocation_results.position(key);
+        let position = match recent {
+            Some(position) if position.request.is_some() => Some(position.clone()),
+            // A withdrawal that was written again names no request: the request is in the
+            // invocation's older position.
+            _ if status.invocation_results.might_contain(key) => self
+                .resolve_old_invocation_result_index(&status, key)
                 .await?
-        } else {
-            None
+                .filter(|older| older.request.is_some())
+                .or_else(|| recent.cloned()),
+            _ => recent.cloned(),
         };
         let request = match position {
             Some(position) => position.request,
@@ -776,13 +1009,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         key: &InvocationId,
     ) -> Result<LookupResult, WorkerExecutorError> {
-        let status = match self.state_actor.observe_repaired_status().await {
-            Ok(Some(status)) => status,
-            Ok(None) if self.retired_for_lost_shard() => return Err(self.retirement_error()),
-            Ok(None) => return Err(WorkerExecutorError::runtime("Worker status actor stopped")),
-            Err(error) => return Err(error),
-        };
+        let status = self.try_repaired_status().await?;
         self.lookup_invocation_result_in(status, key).await
+    }
+
+    /// Reads the status repaired from the oplog. It fails when the state actor stopped, with the
+    /// routing miss when the shard was lost.
+    async fn try_repaired_status(&self) -> Result<Arc<AgentStatusRecord>, WorkerExecutorError> {
+        match self.state_actor.observe_repaired_status().await {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) if self.retired_for_lost_shard() => Err(self.retirement_error()),
+            Ok(None) => Err(WorkerExecutorError::runtime("Worker status actor stopped")),
+            Err(error) => Err(error),
+        }
     }
 
     /// The lookup in a repaired status read from the state actor, which is ordered after a

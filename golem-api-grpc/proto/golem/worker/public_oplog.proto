@@ -21,8 +21,8 @@ import "golem/schema/schema.proto";
 // removed and replaced by `Start`, `End`, `Cancelled`. Their tag numbers are reserved to
 // prevent accidental reuse should we ever need rolling-version compatibility in the future.
 message OplogEntry {
-  reserved 2, 7, 12, 13, 14, 15, 41;
-  reserved "HostCall", "NoOp", "BeginAtomicRegion", "EndAtomicRegion", "BeginRemoteWrite", "EndRemoteWrite", "FilesystemStorageUsageUpdate";
+  reserved 2, 7, 8, 12, 13, 14, 15, 41;
+  reserved "HostCall", "NoOp", "Jump", "BeginAtomicRegion", "EndAtomicRegion", "BeginRemoteWrite", "EndRemoteWrite", "FilesystemStorageUsageUpdate";
 
   oneof entry {
     CreateParameters Create = 1;
@@ -33,7 +33,6 @@ message OplogEntry {
     AgentInvocationReturnedParameters AgentInvocationReturned = 74;
     TimestampParameter Suspend = 5;
     ErrorParameters Error = 6;
-    JumpParameters Jump = 8;
     TimestampParameter Interrupted = 9;
     TimestampParameter Exited = 10;
     PendingAgentInvocationParameters PendingAgentInvocation = 16;
@@ -86,7 +85,15 @@ message OplogEntry {
     SpanClosedParameters SpanClosed = 70;
     MemorySizeReconciledParameters MemorySizeReconciled = 72;
     FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
+    SecretStandInCreatedParameters SecretStandInCreated = 76;
+    RpcWaiterRegisteredParameters RpcWaiterRegistered = 77;
+    RpcWaitersWokenParameters RpcWaitersWoken = 78;
   }
+}
+
+message SecretStandInCreatedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  string secret = 2;
 }
 
 message AgentInvocationReturnedParameters {
@@ -119,7 +126,8 @@ message PluginInstallationDescription {
   string plugin_version = 3;
   map<string, string> parameters = 4;
   bool registered = 5;
-  golem.component.EnvironmentPluginGrantId environment_plugin_grant_id = 6;
+  golem.component.PluginInstallationId installation_id = 6;
+  string installation_name = 7;
 }
 
 message PublicTypedAgentConfigEntry {
@@ -560,12 +568,6 @@ message OplogRegion {
   uint64 end = 2;
 }
 
-message JumpParameters {
-  google.protobuf.Timestamp timestamp = 1;
-  uint64 start = 2;
-  uint64 end = 3;
-}
-
 message SetRetryPolicyParameters {
   google.protobuf.Timestamp timestamp = 1;
   golem.worker.retry.NamedRetryPolicy named_policy = 2;
@@ -841,6 +843,7 @@ message RevertParameters {
   google.protobuf.Timestamp timestamp = 1;
   uint64 start = 2;
   uint64 end = 3;
+  uint64 restored_revision = 4;
 }
 
 message CancelInvocationParameters {
@@ -886,6 +889,22 @@ message SnapshotDataParameters {
 message SnapshotConfirmedParameters {
   google.protobuf.Timestamp timestamp = 1;
   string filesystem_snapshot = 2;
+}
+
+// An agent waiting on the result of `invocation_id` asked to be woken when it is committed.
+message RpcWaiterRegisteredParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  AgentId waiter_agent_id = 3;
+  golem.common.EnvironmentId waiter_environment_id = 4;
+  golem.common.UUID waiter_fingerprint = 5;
+}
+
+// The waiters registered on `invocation_id` before this entry are no longer registered: they were
+// woken after its result was committed, or the entry replaces a registration that a fork copied.
+message RpcWaitersWokenParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
 }
 
 // The agent released a host resource whose only durable content is its span, and the span closed.
@@ -994,6 +1013,7 @@ message PublicEntityInvocation {
   optional uint64 start_index = 2;
   PublicEntityCallMode call_mode = 3;
   PublicEntityInvocationOperation operation = 4;
+  map<string, string> env_overlay = 5;
 }
 
 message PublicEntityInvocationContext {

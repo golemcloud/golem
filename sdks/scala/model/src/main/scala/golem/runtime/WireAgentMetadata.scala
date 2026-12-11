@@ -18,7 +18,7 @@ package golem.runtime
 
 import golem.config.{AgentConfigDeclaration, AgentConfigSource}
 import golem.runtime.http.{HttpEndpointDetails, HttpMountDetails}
-import golem.schema.{MetadataEnvelope, SchemaBuilder, SchemaGraph}
+import golem.schema.{MetadataEnvelope, SchemaBuilder, SchemaGraph, SchemaValue}
 import golem.schema.wire.{GraphEncoder, SchemaWire, WitSchemaGraph}
 
 final case class WireParameterMetadata(name: String, source: FieldSource, schema: Int, metadata: MetadataEnvelope)
@@ -38,7 +38,12 @@ final case class WireMethodMetadata(
   httpEndpoints: List[HttpEndpointDetails],
   readOnly: Option[ReadOnlyConfig]
 )
-final case class WireConfigDeclaration(source: AgentConfigSource, path: List[String], schema: Int)
+final case class WireConfigDeclaration(
+  source: AgentConfigSource,
+  path: List[String],
+  schema: Int,
+  defaultValue: Option[SchemaValue] = None
+)
 
 /**
  * Generated metadata contains one compiler-emitted pool and indices into it.
@@ -53,7 +58,8 @@ final case class WireAgentMetadata(
   httpMount: Option[HttpMountDetails],
   config: List[WireConfigDeclaration],
   snapshotting: Snapshotting,
-  schema: WitSchemaGraph
+  schema: WitSchemaGraph,
+  a2a: Option[A2aDetails] = None
 ) {
   def reflectedInput(parameters: List[WireParameterMetadata]): InputMetadata =
     InputMetadata(parameters.map(p => ParameterMetadata(p.name, p.source, graph(p.schema), p.metadata)))
@@ -90,8 +96,9 @@ final case class WireAgentMetadata(
       methods.map(reflectedMethod),
       reflectedConstructor,
       httpMount,
-      config.map(c => AgentConfigDeclaration(c.source, c.path, graph(c.schema))),
-      snapshotting
+      config.map(c => AgentConfigDeclaration(c.source, c.path, graph(c.schema), c.defaultValue)),
+      snapshotting,
+      a2a
     )
 
   private def graph(root: Int): SchemaGraph = SchemaWire.schemaGraphFromWit(schema.copy(root = root))
@@ -125,7 +132,9 @@ object WireAgentMetadata {
       }
       WireMethodMetadata(m.name, m.description, m.prompt, m.mode, input, output, m.httpEndpoints, m.readOnly)
     }
-    val config = metadata.config.map(c => WireConfigDeclaration(c.source, c.path, encoder.encodeType(c.valueType.root)))
+    val config = metadata.config.map(c =>
+      WireConfigDeclaration(c.source, c.path, encoder.encodeType(c.valueType.root), c.defaultValue)
+    )
     WireAgentMetadata(
       metadata.name,
       metadata.kind,
@@ -136,7 +145,8 @@ object WireAgentMetadata {
       metadata.httpMount,
       config,
       metadata.snapshotting,
-      encoder.finish()
+      encoder.finish(),
+      metadata.a2a
     )
   }
 }

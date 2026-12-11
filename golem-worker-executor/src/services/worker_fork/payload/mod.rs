@@ -81,7 +81,6 @@ where
         | OplogEntry::Suspend { .. }
         | OplogEntry::Error { .. }
         | OplogEntry::RecoverySucceeded { .. }
-        | OplogEntry::Jump { .. }
         | OplogEntry::Interrupted { .. }
         | OplogEntry::Resumed { .. }
         | OplogEntry::Exited { .. }
@@ -126,7 +125,10 @@ where
         | OplogEntry::FilesystemOrderingPoint { .. }
         | OplogEntry::ToolAttachmentControl { .. }
         | OplogEntry::SnapshotConfirmed { .. }
-        | OplogEntry::SpanClosed { .. } => {}
+        | OplogEntry::SecretStandInCreated { .. }
+        | OplogEntry::SpanClosed { .. }
+        | OplogEntry::RpcWaiterRegistered { .. }
+        | OplogEntry::RpcWaitersWoken { .. } => {}
     }
     if let OplogEntry::AgentInvocationFinished {
         invocation_id,

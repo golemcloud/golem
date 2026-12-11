@@ -4,8 +4,8 @@ use crate::services::oplog::{
 };
 use crate::services::{HasComponentService, HasConfig, HasOplogService, HasWorkerService};
 use golem_common::base_model::OplogIndex;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::durable_stream::StreamSessionRecord;
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{
@@ -39,15 +39,15 @@ pub(crate) use update_queue::request_operation;
 #[cfg(test)]
 pub(crate) use entity_replay::calculate_entity_replay_progress;
 use execution::calculate_latest_worker_status;
-use fields::calculate_active_plugins;
 use fields::calculate_durable_stream_sessions;
 use fields::calculate_export_fork_admissions;
 use fields::calculate_invocation_results;
-use fields::calculate_oplog_processor_checkpoints;
 pub(crate) use fields::calculate_pending_card_events;
 use fields::calculate_pending_invocations;
+use fields::calculate_plugin_status;
 use fields::calculate_received_card_transfers;
 use fields::calculate_revoked_cards;
+use fields::calculate_rpc_waiters;
 use fields::calculate_source_card_transfers;
 use fields::calculate_total_linear_memory_size;
 use fields::calculate_update_fields;
@@ -130,6 +130,21 @@ pub(super) struct StatusOplogReader<'a> {
     horizon: OplogIndex,
 }
 
+/// The component revision that a read of the oplog decodes the entries from `index` with until the
+/// next switch: the revision of the last switch before `index` in `status`, also a switch in a
+/// deleted region. `None` when no switch comes before `index`.
+pub(crate) fn decoding_revision_at(
+    status: &AgentStatusRecord,
+    index: OplogIndex,
+) -> Option<ComponentRevision> {
+    status
+        .component_revision_switches
+        .iter()
+        .rev()
+        .find(|(switch, _)| *switch < index)
+        .map(|(_, revision)| *revision)
+}
+
 // update a worker status with new entries. Returns None if the status cannot be calculated from the new entries alone and needs to be recalculated from the beginning.
 pub fn update_status_with_new_entries(
     agent_mode: AgentMode,
@@ -144,7 +159,6 @@ pub fn update_status_with_new_entries(
         new_entries,
         default_retry_policy,
         true,
-        true,
     )
 }
 
@@ -154,7 +168,6 @@ fn update_status_with_new_entries_internal(
     new_entries: BTreeMap<OplogIndex, OplogEntry>,
     default_retry_policy: &RetryConfig,
     validate_baseline: bool,
-    finalize_oplog_processor_checkpoints: bool,
 ) -> Result<Option<AgentStatusRecord>, String> {
     let pending_updates = std::mem::take(&mut last_known.pending_updates);
     let RegionFold {
@@ -165,11 +178,7 @@ fn update_status_with_new_entries_internal(
         unreplayed,
     } = fold_regions_from(&last_known, pending_updates, &new_entries);
 
-    // If the last known status is from a deleted region based on the latest deleted region status,
-    // we cannot fold the new status from the new entries only, and need to recalculate the whole status
-    // (Note that this is a rare case - for Jumps, this is not happening if the executor successfully writes out
-    // the new status before performing the jump; for Reverts, the status is recalculated anyway, but only once, when
-    // the revert is applied)
+    // A baseline inside a newly dropped or skipped region cannot be folded forward.
     if validate_baseline && baseline_is_invalidated(&last_known, &deleted, &skipped) {
         return Ok(None);
     }
@@ -187,7 +196,6 @@ fn update_status_with_new_entries_internal(
             steps: &steps,
         },
         pending_updates,
-        finalize_oplog_processor_checkpoints,
     )?))
 }
 
@@ -255,7 +263,6 @@ fn update_status_with_precomputed_regions(
     default_retry_policy: &RetryConfig,
     regions: FoldedRegions<'_>,
     pending_updates: VecDeque<PendingUpdateRef>,
-    finalize_oplog_processor_checkpoints: bool,
 ) -> Result<AgentStatusRecord, String> {
     let FoldedRegions {
         deleted,
@@ -265,8 +272,8 @@ fn update_status_with_precomputed_regions(
     } = regions;
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
-    let active_plugins = last_known.active_plugins.clone();
     let requests = InvocationRequests::of_status(&last_known);
+    let mut invocations_since_snapshot = last_known.invocations_since_snapshot;
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
     let (invocation_results, requests, running_after) = calculate_invocation_results(
@@ -274,6 +281,7 @@ fn update_status_with_precomputed_regions(
         requests,
         deleted_regions,
         &new_entries,
+        &mut invocations_since_snapshot,
     );
     let (status, last_error_kind, current_retry_state, current_retry_at, overridden_retry_config) =
         calculate_latest_worker_status(
@@ -299,6 +307,24 @@ fn update_status_with_precomputed_regions(
         calculate_received_card_transfers(last_known.received_card_transfers, &new_entries);
     let source_card_transfers =
         calculate_source_card_transfers(last_known.source_card_transfers, &new_entries);
+    let mut secret_stand_ins = last_known.secret_stand_ins;
+    for (index, entry) in &new_entries {
+        if !deleted_regions.is_in_deleted_region(*index)
+            && let OplogEntry::SecretStandInCreated { mapping, .. } = entry
+        {
+            if secret_stand_ins.iter().any(|existing| {
+                existing.holder_environment_id == mapping.holder_environment_id
+                    && existing.holder == mapping.holder
+                    && existing.identity == mapping.identity
+                    && existing != mapping.as_ref()
+            }) {
+                return Err("conflicting secret stand-in mapping".into());
+            }
+            if !secret_stand_ins.contains(mapping) {
+                secret_stand_ins.push(mapping.as_ref().clone());
+            }
+        }
+    }
     let entity_replay_progress = entity_replay::calculate_entity_replay_progress(
         last_known.entity_replay_progress,
         skipped_regions,
@@ -417,17 +443,24 @@ fn update_status_with_precomputed_regions(
     let owned_resources =
         collect_resources(last_known.owned_resources, skipped_regions, &new_entries);
 
-    let active_plugins = calculate_active_plugins(active_plugins, deleted_regions, &new_entries);
-
     let revoked_cards = calculate_revoked_cards(last_known.revoked_cards, &new_entries);
 
-    let oplog_processor_checkpoints = calculate_oplog_processor_checkpoints(
+    let rpc_waiters =
+        calculate_rpc_waiters(last_known.rpc_waiters, &invocation_results, &new_entries);
+
+    let (active_plugins, oplog_processor_checkpoints) = calculate_plugin_status(
+        last_known.active_plugins,
         last_known.oplog_processor_checkpoints,
-        &active_plugins,
         deleted_regions,
         &new_entries,
-        finalize_oplog_processor_checkpoints,
     );
+
+    let mut component_revision_switches = last_known.component_revision_switches;
+    component_revision_switches.extend(new_entries.iter().filter_map(|(index, entry)| {
+        entry
+            .specifies_component_revision()
+            .map(|revision| (*index, revision))
+    }));
 
     Ok(AgentStatusRecord {
         oplog_idx: new_entries
@@ -438,7 +471,14 @@ fn update_status_with_precomputed_regions(
         state_oplog_idx: new_entries
             .iter()
             .rev()
-            .find(|(_, entry)| !matches!(entry, OplogEntry::AgentInvocationSettled { .. }))
+            .find(|(_, entry)| {
+                !matches!(
+                    entry,
+                    OplogEntry::AgentInvocationSettled { .. }
+                        | OplogEntry::RpcWaiterRegistered { .. }
+                        | OplogEntry::RpcWaitersWoken { .. }
+                )
+            })
             .map(|(index, _)| *index)
             .unwrap_or(last_known.state_oplog_idx),
         status,
@@ -452,9 +492,11 @@ fn update_status_with_precomputed_regions(
         pending_updates,
         failed_updates,
         successful_updates,
+        component_revision_switches,
         invocation_results,
         received_card_transfers,
         source_card_transfers,
+        secret_stand_ins,
         entity_replay_progress,
         resolved_names,
         durable_stream_sessions,
@@ -464,6 +506,7 @@ fn update_status_with_precomputed_regions(
         never_live,
         pending_durable_stream_cancellations,
         running: requests.running,
+        rpc_waiters,
         withdrawn_again: requests.withdrawn_again,
         component_revision,
         component_size,
@@ -480,6 +523,7 @@ fn update_status_with_precomputed_regions(
         authoritative_snapshot,
         last_automatic_snapshot,
         previous_usable_automatic_snapshot,
+        invocations_since_snapshot,
         agent_mode,
     })
 }

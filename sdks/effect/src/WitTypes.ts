@@ -1,7 +1,7 @@
 /**
  * @since 1.5.0
  */
-import { Effect, Option, Schema, SchemaAST, SchemaIssue, Stream } from "effect"
+import { Effect, Option, Schema, SchemaAST, SchemaIssue, SchemaParser, Stream } from "effect"
 import type {
   BinaryRestrictions,
   Datetime as DatetimeValue,
@@ -23,7 +23,9 @@ import {
 import { GuestSecretHandle, isGuestSecretHandle } from "./internal/schema-model/secretHandle.js"
 import type { StreamError } from "./internal/schema-model/errors.js"
 import type { JsonValue } from "./SchemaRef.js"
-import { assertJsonValue } from "./internal/schema-model/json.js"
+import { assertJsonValue, parseJsonValue } from "./internal/schema-model/json.js"
+import { hasDeclaredField, readDeclaredField } from "./internal/schema-model/fields.js"
+import { isStandardMultimodal, isTaskUpdate } from "./internal/schema-model/multimodalShape.js"
 
 /**
  * Annotation key used by the codec to override the default WIT primitive
@@ -240,7 +242,7 @@ export const Char = Schema.Char.pipe(Schema.annotate({ [witTypeAnnotationKey]: "
 /**
  * Annotation key carrying the *name* of a variant case for a
  * `Schema.Union(...)` member compiled to a generic WIT `variant`. When
- * absent, the codec auto-names cases `case0..caseN`.
+ * absent, the codec rejects an unnamed payload sum.
  *
  * **Example**
  *
@@ -264,8 +266,10 @@ export const variantCaseNameAnnotationKey = "effect-golem/variantCaseName"
  * @since 1.5.0
  * @category combinators
  */
-export const withVariantCaseName = (name: string) =>
-  Schema.annotate({ [variantCaseNameAnnotationKey]: name })
+export const withVariantCaseName =
+  (name: string) =>
+  <S extends Schema.Top>(self: S): S =>
+    self.annotate({ [variantCaseNameAnnotationKey]: name }) as S
 
 /**
  * Annotation key carrying a typed-array hint: `"u8" | "i8" | "u16" | "i16"
@@ -342,6 +346,8 @@ export type WitSchemaNode =
   | { readonly tag: "url"; readonly restrictions: UrlRestrictions }
   | { readonly tag: "uuid" }
   | { readonly tag: "json" }
+  | { readonly tag: "standard-multimodal" }
+  | { readonly tag: "task-update" }
   | { readonly tag: "datetime" }
   | { readonly tag: "duration" }
   | { readonly tag: "quantity"; readonly spec: QuantitySpec }
@@ -352,6 +358,7 @@ export type WitSchemaNode =
   | { readonly tag: "fixed-list"; readonly length: number }
   | { readonly tag: "map" }
   | { readonly tag: "flags"; readonly names: ReadonlyArray<string> }
+  | { readonly tag: "variant"; readonly cases: Readonly<Record<string, Schema.Top | undefined>> }
   | {
       readonly tag: "discriminated-union"
       readonly branches: ReadonlyArray<DiscriminatedUnionBranch>
@@ -363,6 +370,71 @@ export interface DiscriminatedUnionBranch<S extends Schema.Top = Schema.Top> {
   readonly schema: S
   readonly discriminator: DiscriminatorRule
 }
+
+/**
+ * Explicitly named cases carried as `{ _tag, value }`, without implicit payload unwrapping.
+ * Payloadless cases omit `value`; an empty record or tuple is still a payload.
+ * @since 1.6.0
+ * @category schemas
+ */
+export const Variant = <const Cases extends Record<string, Schema.Top | undefined>>(
+  cases: Cases,
+) => {
+  const entries = Object.entries(cases)
+  const members = entries.map(([name, schema]) =>
+    schema === undefined
+      ? Schema.Struct({ _tag: Schema.Literal(name) })
+      : Schema.Struct({ _tag: Schema.Literal(name), value: schema }),
+  )
+  if (members.length === 0) throw new TypeError("A variant requires named cases")
+  return Schema.declareConstructor<unknown>()(
+    [Schema.Union(members as unknown as [Schema.Top, ...Schema.Top[]])],
+    ([member]) => {
+      const parse = SchemaParser.decodeUnknownEffect(member)
+      return (input, ast, options) => {
+        if (Array.isArray(input))
+          return Effect.fail(new SchemaIssue.InvalidType(ast, Option.some(input)))
+        const tag = readDeclaredField(input, "_tag")
+        const entry = entries.find(([name]) => name === tag)
+        if (!entry || (entry[1] === undefined && hasDeclaredField(input, "value")))
+          return Effect.fail(new SchemaIssue.InvalidType(ast, Option.some(input)))
+        // Normalize before Struct parsing can promote ambient prototype fields.
+        const carrier = Object.create(null) as Record<string, unknown>
+        for (const key of Reflect.ownKeys(input as object)) {
+          if (key === "_tag" || key === "value") continue
+          Object.defineProperty(
+            carrier,
+            key,
+            Object.assign(Object.create(null), Object.getOwnPropertyDescriptor(input, key)),
+          )
+        }
+        carrier._tag = tag
+        if (hasDeclaredField(input, "value")) carrier.value = readDeclaredField(input, "value")
+        return parse(carrier, options)
+      }
+    },
+  ).annotate({
+    [witSchemaNodeAnnotationKey]: { tag: "variant", cases },
+  }) as unknown as Schema.Codec<
+    {
+      [Name in keyof Cases & string]: Cases[Name] extends Schema.Top
+        ? { readonly _tag: Name; readonly value: Cases[Name]["Type"] }
+        : { readonly _tag: Name }
+    }[keyof Cases & string],
+    {
+      [Name in keyof Cases & string]: Cases[Name] extends Schema.Top
+        ? { readonly _tag: Name; readonly value: Cases[Name]["Encoded"] }
+        : { readonly _tag: Name }
+    }[keyof Cases & string],
+    Exclude<Cases[keyof Cases], undefined>["DecodingServices"],
+    Exclude<Cases[keyof Cases], undefined>["EncodingServices"]
+  > &
+    WitSchemaKind<"variant">
+}
+
+/** Explicitly payloadless cases carried as strings. @since 1.6.0 @category schemas */
+export const Enum = <const Names extends readonly [string, ...string[]]>(names: Names) =>
+  Schema.Literals(names)
 
 declare const wireKind: unique symbol
 
@@ -377,11 +449,19 @@ const native = <A, const Node extends WitSchemaNode>(
 ): Schema.declare<A> & WitSchemaKind<Node["tag"]> =>
   Schema.declare(guard).pipe(Schema.annotate({ [witSchemaNodeAnnotationKey]: node }))
 
-/** Attach schema-model metadata to any Effect Schema. @since 1.6.0 @category annotations */
-export const metadata =
-  (value: Partial<MetadataEnvelope>) =>
-  <S extends Schema.Top>(self: S): S =>
+/**
+ * Attach schema-model metadata to any Effect Schema. Examples are canonical JSON
+ * text for the encoded schema, not native Effect values. Supply them explicitly
+ * when native examples cover transformations; metadata export never runs encoders.
+ *
+ * @since 1.6.0
+ * @category annotations
+ */
+export const metadata = (value: Partial<MetadataEnvelope>) => {
+  value.examples?.forEach(parseJsonValue)
+  return <S extends Schema.Top>(self: S): S =>
     self.pipe(Schema.annotate({ [witMetadataAnnotationKey]: value })) as S
+}
 
 /** Rich text schema. @since 1.6.0 @category schemas */
 export const Text = (restrictions: TextRestrictions = {}): Schema.String & WitSchemaKind<"text"> =>
@@ -409,6 +489,28 @@ export const Url = (restrictions: UrlRestrictions = {}): Schema.String & WitSche
   Schema.String.pipe(
     Schema.annotate({ [witSchemaNodeAnnotationKey]: { tag: "url", restrictions } }),
   )
+
+/**
+ * The standard multimodal value: text, binary and JSON data parts. It is the
+ * value that A2A, MCP and the other Golem protocols share, and the only input
+ * an A2A handler accepts.
+ *
+ * @since 2.0.0
+ * @category schemas
+ */
+export const StandardMultimodal = native(isStandardMultimodal, {
+  tag: "standard-multimodal",
+}).pipe(metadata({ role: { tag: "standard-multimodal" } }))
+
+/**
+ * A progress or artifact update that an A2A handler streams.
+ *
+ * @since 2.0.0
+ * @category schemas
+ */
+export const TaskUpdate = native(isTaskUpdate, { tag: "task-update" }).pipe(
+  metadata({ role: { tag: "task-update" } }),
+)
 
 /** Native JSON with at most 127 nested arrays or objects. @since 2.0.0 @category schemas */
 export const Json = native(

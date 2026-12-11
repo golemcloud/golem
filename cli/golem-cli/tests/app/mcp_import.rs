@@ -27,11 +27,19 @@ async fn standalone_host_result_is_readable_on_tag_zero() {
             server: local
             tools:
               defaults: []
+        secretDefaults:
+          local:
+            secret: fixture
+            tool_secret: fixture
         components:
           tag-zero-results:owner:
             componentWasm: {wasm}
             tools:
               native-conformance: {{}}
+        agents:
+          EnvironmentProbeCaller:
+            config:
+              marker: tag-zero-fixture
         "#, version = versions::sdk::MANIFEST, wasm = wasm.display()},
     )
     .unwrap();

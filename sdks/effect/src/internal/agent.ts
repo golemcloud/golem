@@ -1,7 +1,7 @@
 /**
  * @since 1.5.0
  */
-import { Cause, Effect, Exit, Layer, ManagedRuntime, Schema, Scope } from "effect"
+import { Cause, Effect, Exit, Layer, ManagedRuntime, Predicate, Schema, Scope } from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as ApiHost from "golem:api/host@1.5.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
@@ -392,6 +392,39 @@ export interface AgentMetadata<
    * `agent-type.serial`.
    */
   readonly serial?: true
+  /** Declares one of the methods as the agent's A2A handler; surfaced as `agent-type.a2a`. */
+  readonly a2a?: A2aHandler<keyof Methods & string>
+}
+
+/**
+ * A skill that the agent card of an A2A handler advertises.
+ *
+ * @since 2.0.0
+ * @category models
+ */
+export interface A2aSkill {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+  readonly tags?: ReadonlyArray<string>
+  readonly examples?: ReadonlyArray<string>
+}
+
+/**
+ * The A2A handler of an agent type. `handler` names the method that handles
+ * A2A messages: it takes one `Multimodal.standard()` input and returns a
+ * multimodal value, a stream of them or a stream of `TaskUpdate.schema`, with
+ * an optional typed error. `accepts` and `produces` are the media types the
+ * agent card advertises by default.
+ *
+ * @since 2.0.0
+ * @category models
+ */
+export interface A2aHandler<Handler extends string = string> {
+  readonly handler: Handler
+  readonly accepts?: ReadonlyArray<string>
+  readonly produces?: ReadonlyArray<string>
+  readonly skills?: ReadonlyArray<A2aSkill>
 }
 
 /**
@@ -882,6 +915,38 @@ export const registerAgent = <
       snapshotting = { tag: "enabled", val: cs.witConfig }
     }
 
+    let a2a: AgentCommon.A2aDetails | undefined
+    if (metadata.a2a !== undefined) {
+      const handler = metadata.a2a.handler
+      const mc = methodCodecs.get(handler)
+      if (mc === undefined) {
+        return yield* Effect.fail({
+          _tag: "UnsupportedSchemaError",
+          reason: `agent '${metadata.name}' declares A2A handler '${handler}', but it has no method with that name`,
+        } as UnsupportedSchemaError)
+      }
+      const root = mc.inputCodec.graph.root
+      const fields = root.body.tag === "record" ? root.body.fields : []
+      if (fields.length !== 1 || fields[0]!.body.metadata.role?.tag !== "standard-multimodal") {
+        return yield* Effect.fail({
+          _tag: "UnsupportedSchemaError",
+          reason: `agent '${metadata.name}' A2A handler '${handler}' must take exactly one Multimodal.standard() input`,
+        } as UnsupportedSchemaError)
+      }
+      a2a = {
+        handler,
+        accepts: [...(metadata.a2a.accepts ?? [])],
+        produces: [...(metadata.a2a.produces ?? [])],
+        skills: (metadata.a2a.skills ?? []).map((skill) => ({
+          id: skill.id,
+          name: skill.name,
+          description: skill.description,
+          tags: [...(skill.tags ?? [])],
+          examples: [...(skill.examples ?? [])],
+        })),
+      }
+    }
+
     const agentType: AgentCommon.AgentType = {
       typeName: metadata.name,
       kind: routerHttp ? "http-router" : "regular",
@@ -901,6 +966,7 @@ export const registerAgent = <
       httpMount: compiledHttp.mount,
       snapshotting,
       config: [...configDeclarations],
+      a2a,
     }
 
     registry.set(metadata.name, {
@@ -1429,22 +1495,29 @@ const encodeAutoSnapshot = async (
  * @category runtime hooks
  */
 export const dispatchSaveSnapshot = async (): Promise<ApiHost.Snapshot> => {
-  if (activeAgent === null) {
-    throw new Error("agent is not initialized; cannot save snapshot")
+  try {
+    if (activeAgent === null) {
+      throw new Error("agent is not initialized; cannot save snapshot")
+    }
+    const agent = activeAgent
+    const compiled = registry.get(agent.name)!
+    if (compiled.compiledSnapshot === null || agent.snapshot === null) {
+      throw new Error(
+        `agent '${agent.name}' did not declare a snapshot definition; the host should not be calling save`,
+      )
+    }
+    const snap = agent.snapshot
+    if (snap.kind !== "custom") {
+      return await encodeAutoSnapshot(agent, compiled, snap)
+    }
+    const bytes = await saveSnapshotState(agent, compiled)
+    return encodeBinaryEnvelope(bytes as Uint8Array)
+  } catch (error) {
+    // Both failures and defects decline the save through the WIT result's string error arm.
+    throw Predicate.hasProperty(error, "message") && Predicate.isString(error.message)
+      ? error.message
+      : String(error)
   }
-  const agent = activeAgent
-  const compiled = registry.get(agent.name)!
-  if (compiled.compiledSnapshot === null || agent.snapshot === null) {
-    throw new Error(
-      `agent '${agent.name}' did not declare a snapshot definition; the host should not be calling save`,
-    )
-  }
-  const snap = agent.snapshot
-  if (snap.kind !== "custom") {
-    return encodeAutoSnapshot(agent, compiled, snap)
-  }
-  const bytes = await saveSnapshotState(agent, compiled)
-  return encodeBinaryEnvelope(bytes as Uint8Array)
 }
 
 /**

@@ -92,9 +92,10 @@ const program = Effect.scoped(
   Effect.gen(function* () {
     const counter = yield* Counter.client.upsert({ name: "orders" })
     yield* counter.add({ by: 2 })
-    yield* counter.add.trigger({ by: 3 })
+    const triggered = yield* counter.add.trigger({ by: 3 })
+    const total = yield* triggered.awaitResult
     const scheduled = yield* counter.add.schedule("10 minutes", { by: 1 })
-    // yield* scheduled.cancel()
+    const withdrawn = yield* scheduled.cancel
     const id = yield* counter.agentId
     const again = yield* Counter.client.getById(id)
     yield* again.add({ by: 1 })
@@ -118,11 +119,27 @@ const program = Effect.scoped(
   expected; `AgentId.parse(text)` reads text back into an `AgentId`. The parse checks only the
   text form; only the host knows whether an agent has the ID.
 
-Awaited RPC is interruptible: fiber interruption cancels the result handle. Cancellation is best
-effort; remote side effects may already have happened. Triggering and scheduling methods whose
-schema contains a live stream is rejected because streams require an awaited invocation. An
-ephemeral call returns `{ metadata, value }`, and an ephemeral trigger/schedule exposes invocation
-metadata: the target `agentId` and the typed `invocationId`. `InvocationId.format` and
+Awaited RPC is interruptible: fiber interruption drops the awaited host call, and the host
+withdraws the invocation when it has not started yet. Withdrawal is best effort; remote side
+effects may already have happened.
+
+`trigger` and `schedule` succeed with an `Invocation` handle once the target has durably accepted
+the invocation. The handle has the invocation `id` and the Effects `status`, `awaitResult`, and
+`cancel`. The current scope owns the handle:
+
+- The ID only locates the invocation; it is not authority. Only the caller that started the
+  invocation, or a caller with the applicable management permission, can observe or cancel it.
+  Rebuild a handle from a stored ID with `InvocationId.get(id, Counter.methods.add)`.
+- Closing the scope, or interrupting `awaitResult`, only detaches: the invocation keeps running.
+- `cancel` withdraws an invocation that has not started and succeeds with `true`; it succeeds with
+  `false` when the invocation already finished or was already cancelled. Cancelling a running
+  invocation is not supported and fails with `RpcCannotCancelRunning`. `awaitResult` of a
+  withdrawn invocation fails with `RpcCancelled`.
+- `trigger` and `schedule` never send a scope card. Methods whose schema contains a live stream
+  cannot be triggered or scheduled, because streams require an awaited invocation.
+
+An ephemeral call returns `{ metadata, value }` with the target `agentId` and the typed
+`invocationId`; invocation metadata exists only on awaited results. `InvocationId.format` and
 `InvocationId.parse` convert an invocation ID to and from its `<agent-uuid>.<uuid>` text form.
 
 Use `defineAgentClient` for caller-owned clients. A full client definition has a declared name,
@@ -209,6 +226,22 @@ field and use `null` for an absent option. Wide integers are decimal strings: du
 `{ nanoseconds: "..." }` and quantity uses a decimal-string `mantissa`; integers through 32 bits
 remain numbers. Streams and opaque capabilities require `*Value` APIs and transfer ownership once.
 
+Native `Schema.annotate({ examples: [...] })` values are projected into canonical JSON during
+schema export. If an example covers a transformation, supply canonical JSON text through
+`WitTypes.metadata` instead. Export rejects transformed native examples without that explicit
+metadata; it never runs constructors, default factories or transformations to produce examples.
+For example, a native `NumberFromString` value is a number, but its canonical example is a string:
+
+```ts
+import { Schema } from "effect"
+import { WitTypes } from "@golemcloud/effect-golem"
+
+const Count = Schema.Struct({ n: Schema.NumberFromString }).pipe(
+  Schema.annotate({ examples: [{ n: 7 }] }),
+  WitTypes.metadata({ examples: ['{"n":"7"}'] }),
+)
+```
+
 ## Unstructured outputs and HTTP responses
 
 `Unstructured.UnstructuredText()` and `Unstructured.UnstructuredBinary()` declare unstructured
@@ -281,12 +314,14 @@ RPC overrides.
 
 ```ts
 import { Effect, Redacted, Schema } from "effect"
-import { defineAgent, defineConfig, method } from "@golemcloud/effect-golem"
+import { Config, defineAgent, defineConfig, method } from "@golemcloud/effect-golem"
 
 class ServiceConfig extends defineConfig("Service.Config", {
-  endpoint: Schema.String,
+  endpoint: Config.static(Schema.String, { defaultValue: "https://example.test" }),
   apiKey: Schema.Redacted(Schema.String),
-  tuning: Schema.Struct({ retries: Schema.Number }),
+  tuning: Config.static(Schema.Struct({ retries: Schema.Number }), {
+    defaultValue: { retries: 2 },
+  }),
 }) {}
 
 const Service = defineAgent({
@@ -322,7 +357,40 @@ yield *
   )
 ```
 
-Config is never stored in snapshots. Restoration reads current host values.
+`Config.static(schema, { defaultValue })` declares one whole static value. Its record fields do not
+become config path segments. The SDK exports the default as canonical schema JSON in the agent
+metadata. The host fills missing settings below deployment and creation values. Invalid supplied
+values and broken catalog selectors fail; reads never fall back to the code default. Omit the
+options to declare no default. An explicit null default is distinct from no default. Defaults must
+be schema-valid data, with no capabilities, nonliteral constructor defaults or transformations.
+Literal constructor defaults, including `Schema.TaggedStruct` tags, are allowed but never run or
+exported as portable defaults. Supplied values must still contain the required tag.
+The SDK projects config fields, Enum/Variant case names and union discriminator fields to
+lowerCamelCase in metadata, examples, defaults and creation values. Native service properties and method schemas retain their names.
+This also changes ordinary local and secret config paths, including `api_key` to `apiKey`.
+Colliding names and reserved `$` fields are rejected. Recursive records and optional tuple
+positions retain their shape. Catalog paths are exact and are not recased by the SDK.
+
+`defineConfig` returns an explicit Context service and a `.layer`. Setting an agent's `config`
+provides that service during initialization, invocation and snapshot hooks. User Layers can depend
+on it normally; `.layer` can also construct the service from the provided config and secret hosts,
+without an SDK owner token.
+Non-secret leaves, including `Config.static` values, cache their first read within that
+service. The dispatcher supplies a fresh service for each invocation; retaining a service also
+retains its cached values, including through a retained Layer. Secret reads remain fresh.
+Values saved by application code remain application state.
+
+Config is never stored in SDK snapshots. Restoration obtains the host's recorded owner capture,
+not a new SDK-local evaluation of defaults.
+
+The focused real guest in `test-components/permissions-effect/src/static-config.ts` declares
+the common config corpus's reference schema. Its `read` method returns canonical JSON (the choice
+is a string, not Rust's enum wrapper). Build it with the repository's targeted test-component
+workflow after refreshing the SDK template. Creation overrides can supply
+`{ settings: { label: "creation", count: 59 } }` through the typed client's `config` option.
+With those overrides, `read` returns
+`{"settings":{"label":"creation","count":59},"choice":"selected:value","slots":[null,7,"retained"],"omitted":null}`.
+Building this component alone does not verify deployment, host resolution or executor reconstruction.
 
 ## Snapshots and restoration
 
@@ -585,8 +653,8 @@ const program = Effect.scoped(
 
 Guest bridges use the same affine received streams and capability handles as the SDK. Their host
 service requirements flow through the Effect environment; the agent dispatcher supplies live
-services. Stream-free methods also expose `.trigger(...)` and `.schedule(...)`, with cancelable
-scheduling. Streaming methods cannot be triggered or scheduled.
+services. Stream-free methods also expose `.trigger(...)` and `.schedule(...)`, which return
+`Invocation` handles. Streaming methods cannot be triggered or scheduled.
 
 Generated tool clients expose independent Effect stdin/stdout/stderr streams and an Effect result.
 Consume both declared outputs and the result concurrently when the tool can block writing output:

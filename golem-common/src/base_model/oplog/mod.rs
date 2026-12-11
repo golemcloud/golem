@@ -17,6 +17,7 @@ pub mod multipart;
 mod oplog_macro;
 pub(crate) mod public_types;
 mod replay_divergence;
+pub mod secret;
 
 use crate::base_model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use crate::base_model::caller::PublicCaller;
@@ -27,7 +28,9 @@ use crate::base_model::durable_stream::{
 };
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::regions::OplogRegion;
-use crate::base_model::{AgentId, InvocationId, OplogIndex, Timestamp, TransactionId};
+use crate::base_model::{
+    AgentFingerprint, AgentId, InvocationId, OplogIndex, Timestamp, TransactionId,
+};
 use crate::model::account::AccountId;
 #[cfg(feature = "full")]
 use crate::model::card::{CardHolder, InvocationWalletPin, StoredCard};
@@ -44,7 +47,7 @@ use uuid::Uuid;
 #[cfg(feature = "full")]
 mod raw_imports {
     pub use crate::base_model::caller::Caller;
-    pub use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+    pub use crate::base_model::component::PluginInstallationId;
     pub use crate::base_model::invocation_context::TraceId;
 
     pub use crate::model::oplog::payload;
@@ -338,22 +341,6 @@ oplog_entry! {
         raw {}
         public {}
     },
-    /// The worker needs to recover up to the given target oplog index and continue running from
-    /// the source oplog index from there.
-    /// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-    /// ignore all recorded operations in between.
-    Jump {
-        hint: true
-        wit_raw_type: "jump-parameters"
-        wit_public_type: "jump-parameters"
-        raw {
-            entity_parent_start_index: Option<OplogIndex>,
-            jump: OplogRegion,
-        }
-        public {
-            jump: OplogRegion,
-        }
-    },
     /// Indicates that the worker has been interrupted at this point.
     /// Only used to recompute the worker's (cached) status, has no effect on execution.
     Interrupted {
@@ -423,7 +410,7 @@ oplog_entry! {
             target_revision: ComponentRevision,
             new_component_size: u64,
             new_total_linear_memory_size: Option<u64>,
-            new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+            new_active_plugins: HashSet<PluginInstallationId>,
             snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
             /// The bootstrap range of the target revision: the entries of the durable calls that
             /// its core initializer claimed while the update instantiated it, its own block for a
@@ -561,7 +548,7 @@ oplog_entry! {
         wit_raw_type: "raw-activate-plugin-parameters"
         wit_public_type: "activate-plugin-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
         }
         public {
             plugin: PluginInstallationDescription
@@ -573,22 +560,26 @@ oplog_entry! {
         wit_raw_type: "raw-deactivate-plugin-parameters"
         wit_public_type: "deactivate-plugin-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
         }
         public {
             plugin: PluginInstallationDescription
         }
     },
-    /// Similar to `Jump` but caused by an external revert request.
+    /// Drops an oplog region after an external revert request.
     Revert {
         hint: true
         wit_raw_type: "revert-parameters"
         wit_public_type: "revert-parameters"
         raw {
             dropped_region: OplogRegion,
+            /// The component revision that the agent runs the entries after the revert with: the
+            /// revision in effect at the end of the retained history.
+            restored_revision: ComponentRevision,
         }
         public {
             dropped_region: OplogRegion,
+            restored_revision: ComponentRevision,
         }
     },
     /// Removes a pending invocation from the invocation queue
@@ -698,7 +689,7 @@ oplog_entry! {
         wit_raw_type: "raw-oplog-processor-checkpoint-parameters"
         wit_public_type: "oplog-processor-checkpoint-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
             source_component_revision: ComponentRevision,
             target_agent_id: AgentId,
             confirmed_up_to: OplogIndex,
@@ -1164,6 +1155,52 @@ oplog_entry! {
         public {
             resource_start_index: Option<OplogIndex>,
             span_finished: PublicSpanFinished,
+        }
+    },
+    /// Commits a holder-bound secret stand-in before any caller can observe it.
+    SecretStandInCreated {
+        hint: true
+        wit_raw_type: "raw-secret-stand-in-created-parameters"
+        wit_public_type: "secret-stand-in-created-parameters"
+        raw {
+            mapping: Box<secret::SecretStandInMapping>,
+        }
+        public {
+            secret: String,
+        }
+    },
+    /// Records that an agent, suspended while it waits on the result of one of this agent's
+    /// invocations, asked to be woken when that result is committed. A wake is a hint: it only
+    /// activates the waiter, which reads the result itself.
+    RpcWaiterRegistered {
+        hint: true
+        wit_raw_type: "rpc-waiter-registered-parameters"
+        wit_public_type: "rpc-waiter-registered-parameters"
+        raw {
+            invocation_id: InvocationId,
+            waiter_agent_id: AgentId,
+            waiter_environment_id: EnvironmentId,
+            waiter_fingerprint: AgentFingerprint,
+        }
+        public {
+            invocation_id: InvocationId,
+            waiter_agent_id: AgentId,
+            waiter_environment_id: EnvironmentId,
+            waiter_fingerprint: AgentFingerprint,
+        }
+    },
+    /// Records that the waiters registered on the invocation before this entry are no longer
+    /// registered: they were woken after its result was committed, or the entry replaces a
+    /// registration that a fork copied.
+    RpcWaitersWoken {
+        hint: true
+        wit_raw_type: "rpc-waiters-woken-parameters"
+        wit_public_type: "rpc-waiters-woken-parameters"
+        raw {
+            invocation_id: InvocationId,
+        }
+        public {
+            invocation_id: InvocationId,
         }
     }
 }

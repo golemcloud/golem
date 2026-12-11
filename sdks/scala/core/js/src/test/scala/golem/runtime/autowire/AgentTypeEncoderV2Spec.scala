@@ -16,10 +16,20 @@
 
 package golem.runtime.autowire
 
+import golem.config.{AgentConfigDeclaration, AgentConfigSource}
 import golem.host.SchemaWireInterop
 import golem.host.js.JsSnapshotting
 import golem.host.js.schema._
-import golem.runtime.{AgentMetadata, AgentTypeKind, ConstructorMetadata, InputMetadata, MethodMetadata, OutputMetadata}
+import golem.reflection.Reflection
+import golem.runtime.{
+  AgentMetadata,
+  AgentTypeKind,
+  ConstructorMetadata,
+  InputMetadata,
+  MethodMetadata,
+  OutputMetadata,
+  WireAgentMetadata
+}
 import golem.runtime.http.{FileMapping, FileResponseHeader, HttpEndpointDetails, HttpMethod, HttpMountDetails}
 import golem.schema.{IntoSchema, SchemaConflictError, SchemaGraph, SchemaType, SchemaTypeBody, SchemaTypeDef}
 import golem.schema.wire.SchemaWire
@@ -220,6 +230,63 @@ object AgentTypeEncoderV2Spec extends ZIOSpecDefault {
           custom.selectDynamic("val").selectDynamic("val").asInstanceOf[String] == "ANY"
         )
       },
+      test("the A2A handler declaration is encoded on both builders and omitted when absent") {
+        val handler = MethodMetadata(
+          "onMessage",
+          None,
+          None,
+          None,
+          InputMetadata(
+            List(
+              golem.runtime.ParameterMetadata(
+                "message",
+                golem.runtime.FieldSource.UserSupplied,
+                graphOf[golem.schema.Multimodal]
+              )
+            )
+          ),
+          OutputMetadata.Single(graphOf[golem.schema.Multimodal])
+        )
+        val a2a = golem.runtime.A2aDetails(
+          "onMessage",
+          List("text/plain"),
+          Nil,
+          List(
+            golem.runtime.A2aSkillDetails("help", "Help", None, List("orders"), Nil),
+            golem.runtime.A2aSkillDetails("refunds", "Refunds", Some("Handles refunds"), Nil, List("refund 7"))
+          )
+        )
+        val metadata = AgentMetadata(
+          "desk",
+          AgentTypeKind.Regular,
+          None,
+          None,
+          List(handler),
+          ConstructorMetadata(None, "desk", None),
+          a2a = Some(a2a)
+        )
+        def encodedA2a(agentType: JsAgentType) = agentType.asInstanceOf[js.Dynamic].selectDynamic("a2a")
+        val viaMetadata                        = encodedA2a(AgentTypeEncoderV2.encode(AgentRequestBuilder.fromMetadata(metadata, "durable")))
+        val viaWire                            = encodedA2a(
+          AgentRequestBuilder.fromWire(golem.runtime.WireAgentMetadata.fromModel(metadata), "durable")
+        )
+        val withoutA2a = AgentTypeEncoderV2
+          .encode(AgentRequestBuilder.fromMetadata(metadata.copy(a2a = None), "durable"))
+          .asInstanceOf[js.Object]
+        def skills(encoded: js.Dynamic) = encoded.selectDynamic("skills").asInstanceOf[js.Array[js.Dynamic]]
+        assertTrue(
+          List(viaMetadata, viaWire).forall { encoded =>
+            encoded.selectDynamic("handler").asInstanceOf[String] == "onMessage" &&
+            encoded.selectDynamic("accepts").asInstanceOf[js.Array[String]].toList == List("text/plain") &&
+            encoded.selectDynamic("produces").asInstanceOf[js.Array[String]].isEmpty &&
+            skills(encoded).map(_.selectDynamic("id").asInstanceOf[String]).toList == List("help", "refunds") &&
+            !skills(encoded)(0).asInstanceOf[js.Object].hasOwnProperty("description") &&
+            skills(encoded)(1).selectDynamic("description").asInstanceOf[String] == "Handles refunds" &&
+            skills(encoded)(1).selectDynamic("examples").asInstanceOf[js.Array[String]].toList == List("refund 7")
+          },
+          !withoutA2a.hasOwnProperty("a2a")
+        )
+      },
       test("constructor input-schema uses parameters + per-field source/index") {
         val req = baseRequest(constructorParams =
           List(
@@ -298,19 +365,74 @@ object AgentTypeEncoderV2Spec extends ZIOSpecDefault {
           typeAt(at.schema, fields(1).schema) == graphOf[Greeting].root
         )
       },
-      test("config declarations carry source/path + resolvable valueType index") {
-        val req = baseRequest(config =
-          List(
-            AgentTypeEncoderV2.ConfigDecl("local", List("db", "host"), graphOf[Greeting])
+      test("config defaults survive metadata emission and host reflection without JSON normalization") {
+        val declarations = List(
+          AgentConfigDeclaration(
+            AgentConfigSource.Local,
+            List("db", "host"),
+            graphOf[Greeting],
+            Some(golem.schema.SchemaValue.RecordValue(List(golem.schema.SchemaValue.StringValue("db.example"))))
+          ),
+          AgentConfigDeclaration(
+            AgentConfigSource.Local,
+            List("optional"),
+            graphOf[Option[String]],
+            Some(golem.schema.SchemaValue.OptionValue(None))
+          ),
+          AgentConfigDeclaration(
+            AgentConfigSource.Secret,
+            List("password"),
+            graphOf[String].copy(root =
+              SchemaType(SchemaTypeBody.SecretType(golem.schema.SecretSpec(graphOf[String].root)))
+            )
           )
         )
-        val at  = AgentTypeEncoderV2.encode(req)
-        val cfg = at.config(0)
-        assertTrue(
-          cfg.source == "local",
-          cfg.path.toList == List("db", "host"),
-          typeAt(at.schema, cfg.valueType) == graphOf[Greeting].root
+        val metadata = AgentMetadata(
+          "ConfiguredAgent",
+          AgentTypeKind.Regular,
+          None,
+          None,
+          Nil,
+          ConstructorMetadata(None, "", None),
+          config = declarations
         )
+        val dynamic  = AgentTypeEncoderV2.encode(AgentRequestBuilder.fromMetadata(metadata, "durable"))
+        val compiled = AgentRequestBuilder.fromWire(WireAgentMetadata.fromModel(metadata), "durable")
+        val global   = js.Dynamic.global.globalThis
+        val previous = global.selectDynamic("__golemScalaTestHost")
+        global.updateDynamic("__golemScalaTestHost")(
+          js.Dynamic.literal(
+            "getAgentType" -> js.Any.fromFunction1((name: String) =>
+              JsRegisteredAgentType(
+                if (name == "compiled") compiled else dynamic
+              )
+            )
+          )
+        )
+        try {
+          val reflected = List("dynamic", "compiled").map(name => Reflection.getAgentType(name).toOption.flatten.get)
+          assertTrue(
+            List(dynamic, compiled).forall(at =>
+              at.config.toList
+                .map(
+                  _.defaultValue.toOption.map(value =>
+                    SchemaWire.schemaValueFromWit(SchemaWireInterop.valueTreeFromJs(value))
+                  )
+                ) == declarations.map(_.defaultValue) &&
+                at.config.toList.map(_.path.toList) == declarations.map(_.path) &&
+                at.config.toList.map(_.source) == List("local", "local", "secret") &&
+                at.config.toList.zip(declarations).forall { case (config, declaration) =>
+                  typeAt(at.schema, config.valueType) == declaration.valueType.root
+                }
+            ),
+            reflected.forall(
+              _.config.map(_.defaultValue) == declarations.map(_.defaultValue)
+            ),
+            reflected.forall(_.config.map(_.path) == declarations.map(_.path)),
+            reflected.forall(_.config.map(_.source) == List("local", "local", "secret")),
+            reflected.forall(_.config.map(_.schema.graph.root) == declarations.map(_.valueType.root))
+          )
+        } finally global.updateDynamic("__golemScalaTestHost")(previous)
       },
       test("shared defs are merged once: same type used twice has one def entry") {
         // Two constructor params of the same record type must merge to a single

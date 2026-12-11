@@ -48,6 +48,10 @@ private[macros] final class CompiledWireMetadata[C <: ToolMacroCore](val core: C
 
     def body(tpe: TypeRepr): SchemaType = {
       val ty = tpe.dealias
+      WrapperMappingMacro.representation(using q)(ty) match {
+        case Some(representation) => return body(representation)
+        case None                 => ()
+      }
       if (ty.typeSymbol.fullName == "golem.schema.GuestSecretHandle")
         return t.secret(t.string)
       if (
@@ -96,6 +100,8 @@ private[macros] final class CompiledWireMetadata[C <: ToolMacroCore](val core: C
         return Unstructured.textType(allowList(ty, "UnstructuredText language type"))
       if (ty.typeSymbol.fullName == "golem.schema.UnstructuredBinary")
         return Unstructured.binaryType(allowList(ty, "UnstructuredBinary MIME type"))
+      if (ty.typeSymbol.fullName == "golem.schema.Multimodal") return StandardShapes.multimodalType
+      if (ty.typeSymbol.fullName == "golem.schema.TaskUpdate") return StandardShapes.taskUpdateType
       if (ty.typeSymbol.fullName == "golem.schema.Quantity")
         return QuantityUnitMacro.spec(using q)(ty.typeArgs.head) match {
           case Right(spec) => SchemaType(SchemaTypeBody.QuantityType(spec))
@@ -146,18 +152,30 @@ private[macros] final class CompiledWireMetadata[C <: ToolMacroCore](val core: C
                   t.record(sym.caseFields.map(f => t.field(f.name, body(ty.memberType(f)))))
                 else if (sym.flags.is(Flags.Sealed) || sym.flags.is(Flags.Enum)) {
                   val cases = sym.children.map { c =>
-                    val child   = if (c.isTerm) c.termRef else c.typeRef
-                    val fields  = c.caseFields
-                    val payload =
+                    val child     = if (c.isTerm) c.termRef else c.typeRef
+                    val fields    = c.caseFields
+                    val unwrapped = SumAnnotations.unwrapped(SumAnnotations.fromSymbol(using q)(c), fields.size)
+                    val payload   =
                       if (c.isTerm || c.flags.is(Flags.Module)) None
                       else if (c.flags.is(Flags.Sealed) && !c.flags.is(Flags.Case)) Some(body(child))
                       else if (fields.isEmpty) None
-                      else if (fields.size == 1 && fields.head.name == "value")
+                      else if (unwrapped)
                         Some(body(child.memberType(fields.head)))
                       else Some(body(child))
                     VariantCaseType(c.name.stripSuffix("$"), payload)
                   }
-                  if (cases.forall(_.payload.isEmpty)) t.`enum`(cases.map(_.name)) else t.variant(cases)
+                  SumAnnotations.kind(SumAnnotations.fromSymbol(using q)(sym), cases.forall(_.payload.isEmpty)) match {
+                    case "enum"    => t.`enum`(cases.map(_.name))
+                    case "variant" => t.variant(cases)
+                    case "union"   =>
+                      SchemaType(SchemaTypeBody.UnionType(cases.zip(sym.children).map { (c, symbol) =>
+                        UnionBranch(
+                          c.name,
+                          c.payload.getOrElse(report.errorAndAbort("A Union case requires a body")),
+                          SumAnnotations.rule(SumAnnotations.fromSymbol(using q)(symbol))
+                        )
+                      }))
+                  }
                 } else report.errorAndAbort(s"Cannot derive static wire metadata for ${ty.show}")
               },
               Some(sym.name.stripSuffix("$"))

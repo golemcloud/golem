@@ -805,14 +805,20 @@ async fn application_sections_release_after_migration_build_failure_and_success(
 
     let handler = ctx.app_handler();
     let build_config = BuildConfig::new().with_steps_filter([AppBuildStep::Build].into());
+    let history = root.join("golem-temp/build-sizes.json");
     let error = handler
-        .build(&build_config, vec![], &ApplicationComponentSelectMode::All)
+        .build(
+            &build_config.clone().with_size_report(true),
+            vec![],
+            &ApplicationComponentSelectMode::All,
+        )
         .await
         .unwrap_err();
     assert!(
         format!("{error:#}").contains("Command failed with exit code: 1"),
         "{error:#}"
     );
+    assert!(!history.exists());
     assert_released();
 
     std::fs::write(
@@ -828,11 +834,30 @@ async fn application_sections_release_after_migration_build_failure_and_success(
             .replace("manifestVersion: 2.0.0", "manifestVersion: 1.5.0"),
     )
     .unwrap();
-    for _ in 0..2 {
-        handler
-            .build(&build_config, vec![], &ApplicationComponentSelectMode::All)
+    let result = handler
+        .build(&build_config, vec![], &ApplicationComponentSelectMode::All)
+        .await
+        .unwrap();
+    assert!(result.components.is_empty());
+    assert!(!history.exists());
+    assert_released();
+    for include_gzip in [false, true] {
+        let result = handler
+            .build(
+                &build_config.clone().with_size_report(include_gzip),
+                vec![],
+                &ApplicationComponentSelectMode::All,
+            )
             .await
             .unwrap();
+        assert_eq!(result.components.len(), 1);
+        assert_eq!(result.components[0].component_name.as_str(), "app:main");
+        assert_eq!(result.components[0].raw_bytes, seed.len() as u64);
+        assert_eq!(
+            result.components[0].gzip_bytes,
+            include_gzip.then(|| golem_size_analysis::gzip::gzip_size(&seed))
+        );
+        assert!(history.exists());
         assert_eq!(std::fs::read(root.join("component.wasm")).unwrap(), seed);
         assert!(
             std::fs::read_to_string(&manifest)
@@ -1460,7 +1485,9 @@ fn incremental_external_build_repairs_stale_and_missing_outputs_after_switching_
     for name in ["seed.wasm", "build.cjs"] {
         set_time(&root.join(name), 10);
     }
+    let history = root.join("golem-temp/build-sizes.json");
     let build = |variant: &str| {
+        let had_history = history.exists();
         std::fs::write(root.join("golem.yaml"), format!(
             "manifestVersion: 2.0.0\napp: incremental-outputs\nenvironments:\n  local: {{server: local}}\ncomponents:\n  app:main:\n    componentWasm: component.wasm\n    build:\n      - command: node build.cjs {variant}\n        sources: [seed.wasm, build.cjs, optional/**/*.txt]\n        targets: [component.wasm, product.txt, required/*.txt]\n"
         )).unwrap();
@@ -1468,7 +1495,15 @@ fn incremental_external_build_repairs_stale_and_missing_outputs_after_switching_
             .current_dir(root)
             .arg("--config-dir")
             .arg(config.path())
-            .args(["--yes", "build", "--step", "build"])
+            .args([
+                "--yes",
+                "build",
+                "--step",
+                "build",
+                "--format",
+                "json",
+                "--gzip-size",
+            ])
             .output()
             .unwrap();
         assert!(
@@ -1477,6 +1512,17 @@ fn incremental_external_build_repairs_stale_and_missing_outputs_after_switching_
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let result: golem_cli::model::app::BuildResult =
+            serde_json::from_slice(&output.stdout).unwrap();
+        let bytes = std::fs::read(root.join("seed.wasm")).unwrap();
+        assert_eq!(result.components.len(), 1);
+        assert_eq!(result.components[0].component_name.as_str(), "app:main");
+        assert_eq!(result.components[0].raw_bytes, bytes.len() as u64);
+        assert_eq!(
+            result.components[0].gzip_bytes,
+            Some(golem_size_analysis::gzip::gzip_size(&bytes))
+        );
+        assert_eq!(result.components[0].delta_bytes, had_history.then_some(0));
         assert_eq!(
             std::fs::read(root.join("component.wasm")).unwrap(),
             std::fs::read(root.join("seed.wasm")).unwrap()
@@ -1517,6 +1563,7 @@ fn incremental_external_build_repairs_stale_and_missing_outputs_after_switching_
     {
         use std::os::unix::process::ExitStatusExt;
 
+        let previous_history = std::fs::read(&history).unwrap();
         std::fs::write(root.join("interrupt"), b"").unwrap();
         let interrupted = cli_command()
             .current_dir(root)
@@ -1531,6 +1578,7 @@ fn incremental_external_build_repairs_stale_and_missing_outputs_after_switching_
             "{}",
             String::from_utf8_lossy(&interrupted.stderr)
         );
+        assert_eq!(std::fs::read(&history).unwrap(), previous_history);
         assert_eq!(
             std::fs::read(root.join("component.wasm")).unwrap(),
             b"interrupted"
@@ -1550,6 +1598,25 @@ fn incremental_external_build_repairs_stale_and_missing_outputs_after_switching_
             "ABAAAAXA"
         );
     }
+    let previous_history = std::fs::read(&history).unwrap();
+    let previous_trace = std::fs::read(root.join("trace")).unwrap();
+    let checked = cli_command()
+        .current_dir(root)
+        .arg("--config-dir")
+        .arg(config.path())
+        .args(["--yes", "build", "--step", "check", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let result: golem_cli::model::app::BuildResult =
+        serde_json::from_slice(&checked.stdout).unwrap();
+    assert!(result.components.is_empty());
+    assert_eq!(std::fs::read(&history).unwrap(), previous_history);
+    assert_eq!(std::fs::read(root.join("trace")).unwrap(), previous_trace);
 }
 
 #[test]

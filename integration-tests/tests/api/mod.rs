@@ -17,8 +17,10 @@ mod account_usage;
 mod agent_identity;
 mod agent_secret;
 mod application;
+mod audit;
 mod auth;
 mod component;
+mod denials;
 mod deployment;
 mod domain_registration;
 mod environment;
@@ -33,6 +35,7 @@ mod revision_reads;
 mod rpc_auth;
 mod security_schemes;
 pub(crate) mod streaming_rpc;
+mod tool_env_overlay;
 
 use golem_test_framework::config::EnvBasedTestDependencies;
 use test_r::inherit_test_dep;

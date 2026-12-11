@@ -763,7 +763,7 @@ test "stream detection follows nested and recursive definitions" {
 ///|
 fn test_invocation(
   value : @model.SchemaValue?,
-) -> Invocation[@model.SchemaValue?] {
+) -> InvocationOutput[@model.SchemaValue?] {
   {
     metadata: {
       agent_id: @schema.AgentId::from_uuid(@schema.Uuid::from_bits(0, 2)),
@@ -790,7 +790,7 @@ test "reflected output validation rejects missing and unexpected values" {
     name: "value",
     output: Some(test_schema(String)),
   }
-  try validate_invocation_output(value_method, test_invocation(None)) catch {
+  try validate_output(value_method, test_invocation(None).value) catch {
     Schema(message) =>
       assert_eq(message, "single-output method returned no value")
     error => fail("unexpected error: \{repr(error)}")
@@ -798,9 +798,9 @@ test "reflected output validation rejects missing and unexpected values" {
     _ => fail("expected a missing output to be rejected")
   }
   try
-    validate_invocation_output(
+    validate_output(
       unit_method,
-      test_invocation(Some(@model.SchemaValue::String("unexpected"))),
+      test_invocation(Some(@model.SchemaValue::String("unexpected"))).value,
     )
   catch {
     Schema(message) => assert_eq(message, "unit method returned a value")
@@ -809,9 +809,9 @@ test "reflected output validation rejects missing and unexpected values" {
     _ => fail("expected an unexpected output to be rejected")
   }
   try
-    validate_invocation_output(
+    validate_output(
       value_method,
-      test_invocation(Some(@model.SchemaValue::U32(7U))),
+      test_invocation(Some(@model.SchemaValue::U32(7U))).value,
     )
   catch {
     Schema(_) => ()
@@ -985,6 +985,38 @@ test "JSON packing errors carry the path of the rejected value" {
       _ => fail("expected the input to be rejected")
     }
   }
+}
+
+///|
+test "JSON Schema renders root and field examples as JSON values" {
+  let metadata = @model.empty_metadata()
+  let schema = SchemaRef::new({
+    defs: [],
+    root: {
+      body: Record([
+        {
+          name: "name",
+          body: {
+            body: String,
+            metadata: { ..metadata, examples: ["\"worker\""], },
+          },
+          metadata,
+        },
+      ]),
+      metadata: { ..metadata, examples: ["{\"name\":\"worker\"}"], },
+    },
+  })
+  guard schema.to_json_schema()
+    is {
+      "examples": Array([example]),
+      "properties": { "name": { "examples": Array([name]), .. }, .. },
+      ..
+    } else {
+    fail("expected root and field examples")
+  }
+  json_inspect(example, content={ "name": "worker" })
+  json_inspect(name, content="worker")
+  schema.validate_value(schema.pack_json(example))
 }
 
 ///|

@@ -28,6 +28,7 @@
 
 import {
   emptyMetadata,
+  type DiscriminatorRule,
   field,
   SchemaBuilder,
   mergeGraphDefs,
@@ -75,7 +76,11 @@ import type {
   Secret as RawSecret,
   QuotaToken as RawQuotaToken,
 } from 'golem:core/types@2.0.0';
-import { SchemaCodec } from './codec';
+import { hasDeclaredField, readDeclaredField, SchemaCodec, sourceValueIsCanonical } from './codec';
+import { portableDefault } from './configDefault';
+import { schemaValueConforms } from '../internal/tool/validation';
+import { compileSchema } from './adapter';
+import { discriminatorMatches, toCanonicalJson } from './render';
 import { buildResultCodec } from './result';
 import { StandardSchemaV1 } from './standardSchema';
 import { Result } from '../host/result';
@@ -84,6 +89,23 @@ import { AgentStream, agentStreamFromHandle, agentStreamToHandle } from './agent
 import { Uuid } from '../uuid';
 import type { JsonValue } from './ref';
 import { assertJsonValue, parseJsonValue, stringifyJsonValue } from '../internal/schema-model/json';
+import {
+  ARTIFACT_CASE,
+  BINARY_INLINE_CASE,
+  BINARY_PART_CASE,
+  BINARY_URL_CASE,
+  DATA_PART_CASE,
+  PROGRESS_CASE,
+  standardMultimodalType,
+  taskUpdateType,
+  TEXT_PART_CASE,
+} from '../internal/schema-model/multimodalShape';
+import type {
+  Multimodal,
+  PartAnnotations,
+  StandardPart,
+  TaskUpdate,
+} from '../newTypes/multimodalAdvanced';
 
 /**
  * Hidden brand key carried by every marker schema. The value is a
@@ -98,7 +120,10 @@ export const WIT_MARKER: unique symbol = Symbol('golem.witMarker');
  * Standard Schema (the same `compileSchema` callback the vendor walkers use), so
  * capability wrappers (e.g. `s.secret(inner)`) can descend into their payload.
  */
-export type MarkerDescriptor = (recurse: (child: unknown) => SchemaCodec) => SchemaCodec;
+export type MarkerDescriptor = (
+  recurse: (child: unknown) => SchemaCodec,
+  context?: { readonly config?: boolean },
+) => SchemaCodec;
 
 /**
  * Type-level wire classification used by HTTP binding checks. Scalars bind
@@ -145,6 +170,17 @@ export interface MarkerSchema<
  * Zod / Valibot / ArkType schema).
  */
 export type MarkerKindOf<V> = V extends MarkerSchema<any, infer K> ? K : undefined;
+
+declare const DEFAULT_INNER: unique symbol;
+
+/** Retain structural config inference through a data-only default wrapper. */
+export interface DefaultMarkerSchema<S extends StandardSchemaV1> extends MarkerSchema<
+  StandardSchemaV1.InferOutput<S>
+> {
+  readonly [DEFAULT_INNER]: S;
+}
+
+export type DefaultInnerOf<S> = S extends DefaultMarkerSchema<infer Inner> ? Inner : never;
 
 /**
  * Runtime brand key carried by every secret marker; its value is the marker's
@@ -1107,6 +1143,239 @@ function multimodalMarker(
 }
 
 // ============================================================
+// Rich nodes: the standard multimodal value and the task update
+// ============================================================
+
+const PART_KINDS = ['text', 'binary', 'data'] as const;
+
+function standardPartIssue(part: unknown): string | undefined {
+  if (part === null || typeof part !== 'object') return 'a part must be an object';
+  const p = part as Record<string, unknown>;
+  switch (p.tag) {
+    case 'text':
+      if (typeof p.text !== 'string') return 'a text part needs a string `text`';
+      break;
+    case 'binary': {
+      const c = p.content as { tag?: unknown; val?: unknown } | undefined;
+      const valid =
+        (c?.tag === 'inline' && c.val instanceof Uint8Array) ||
+        (c?.tag === 'url' && typeof c.val === 'string');
+      if (!valid)
+        return 'a binary part needs `content` of { tag: "inline", val: Uint8Array } or { tag: "url", val: string }';
+      break;
+    }
+    case 'data':
+      try {
+        assertJsonValue(p.data);
+      } catch (error) {
+        return `a data part needs JSON \`data\`: ${String(error)}`;
+      }
+      break;
+    default:
+      return `a part tag must be one of ${PART_KINDS.join(', ')}`;
+  }
+  if (p.mediaType !== undefined && typeof p.mediaType !== 'string')
+    return '`mediaType` must be a string';
+  if (p.filename !== undefined && typeof p.filename !== 'string')
+    return '`filename` must be a string';
+  if (p.metadata !== undefined) {
+    if (p.metadata === null || typeof p.metadata !== 'object' || Array.isArray(p.metadata))
+      return '`metadata` must be an object';
+    try {
+      for (const value of Object.values(p.metadata)) assertJsonValue(value);
+    } catch (error) {
+      return `\`metadata\` values must be JSON: ${String(error)}`;
+    }
+  }
+  return undefined;
+}
+
+function standardMultimodalIssue(value: unknown): string | undefined {
+  if (!Array.isArray(value)) return 'Expected an array of standard multimodal parts';
+  for (const part of value) {
+    const issue = standardPartIssue(part);
+    if (issue !== undefined) return `Invalid standard multimodal part: ${issue}`;
+  }
+  return undefined;
+}
+
+function optionalString(value: string | undefined): SchemaValue {
+  return v.option(value === undefined ? undefined : v.string(value));
+}
+
+function standardPartToValue(part: StandardPart): SchemaValue {
+  const annotations = [
+    optionalString(part.mediaType),
+    optionalString(part.filename),
+    v.option(
+      part.metadata === undefined
+        ? undefined
+        : v.map(
+            Object.entries(part.metadata).map(([key, value]) => ({
+              key: v.string(key),
+              value: v.json(stringifyJsonValue(value)),
+            })),
+          ),
+    ),
+  ];
+  switch (part.tag) {
+    case 'text':
+      return v.variant(TEXT_PART_CASE, v.record([v.string(part.text), ...annotations]));
+    case 'binary': {
+      const content =
+        part.content.tag === 'inline'
+          ? v.variant(BINARY_INLINE_CASE, v.binary(part.content.val))
+          : v.variant(BINARY_URL_CASE, v.url(part.content.val));
+      return v.variant(BINARY_PART_CASE, v.record([content, ...annotations]));
+    }
+    case 'data':
+      return v.variant(
+        DATA_PART_CASE,
+        v.record([v.json(stringifyJsonValue(part.data)), ...annotations]),
+      );
+  }
+}
+
+function standardPartFromValue(sv: SchemaValue): StandardPart {
+  const variant = sv as Extract<SchemaValue, { tag: 'variant' }>;
+  const [first, mediaType, filename, metadata] = (
+    variant.payload as Extract<SchemaValue, { tag: 'record' }>
+  ).fields as [
+    SchemaValue,
+    Extract<SchemaValue, { tag: 'option' }>,
+    Extract<SchemaValue, { tag: 'option' }>,
+    Extract<SchemaValue, { tag: 'option' }>,
+  ];
+  const annotations: PartAnnotations = {};
+  if (mediaType.value !== undefined)
+    annotations.mediaType = (mediaType.value as Extract<SchemaValue, { tag: 'string' }>).value;
+  if (filename.value !== undefined)
+    annotations.filename = (filename.value as Extract<SchemaValue, { tag: 'string' }>).value;
+  if (metadata.value !== undefined) {
+    const entries = (metadata.value as Extract<SchemaValue, { tag: 'map' }>).entries;
+    const record: Record<string, JsonValue> = {};
+    for (const entry of entries) {
+      const key = (entry.key as Extract<SchemaValue, { tag: 'string' }>).value;
+      // A plain assignment of `__proto__` would replace the prototype instead of adding a key.
+      Object.defineProperty(record, key, {
+        value: parseJsonValue((entry.value as Extract<SchemaValue, { tag: 'json' }>).value),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    annotations.metadata = record;
+  }
+  switch (variant.caseIndex) {
+    case TEXT_PART_CASE:
+      return {
+        tag: 'text',
+        text: (first as Extract<SchemaValue, { tag: 'string' }>).value,
+        ...annotations,
+      };
+    case BINARY_PART_CASE: {
+      const content = first as Extract<SchemaValue, { tag: 'variant' }>;
+      return {
+        tag: 'binary',
+        content:
+          content.caseIndex === BINARY_INLINE_CASE
+            ? {
+                tag: 'inline',
+                val: (content.payload as Extract<SchemaValue, { tag: 'binary' }>).bytes,
+              }
+            : { tag: 'url', val: (content.payload as Extract<SchemaValue, { tag: 'url' }>).value },
+        ...annotations,
+      };
+    }
+    case DATA_PART_CASE:
+      return {
+        tag: 'data',
+        data: parseJsonValue((first as Extract<SchemaValue, { tag: 'json' }>).value),
+        ...annotations,
+      };
+    default:
+      throw new Error(`standard multimodal: unknown part case ${variant.caseIndex}`);
+  }
+}
+
+function standardMultimodalToValue(value: Multimodal): SchemaValue {
+  return v.list(value.map(standardPartToValue));
+}
+
+function standardMultimodalFromValue(sv: SchemaValue): Multimodal {
+  return (sv as Extract<SchemaValue, { tag: 'list' }>).elements.map(standardPartFromValue);
+}
+
+function standardMultimodalMarker(): MarkerSchema<Multimodal, 'multimodal'> {
+  const validate: Validator<Multimodal> = (value) => {
+    const issue = standardMultimodalIssue(value);
+    return issue === undefined ? ok(value as Multimodal) : fail(issue);
+  };
+  const descriptor: MarkerDescriptor = () => ({
+    graph: { defs: new Map(), root: standardMultimodalType() },
+    toValue: (value) => standardMultimodalToValue(value as Multimodal),
+    fromValue: standardMultimodalFromValue,
+  });
+  return marker<Multimodal, 'multimodal'>(validate, descriptor);
+}
+
+function taskUpdateMarker(): MarkerSchema<TaskUpdate, 'rich'> {
+  const validate: Validator<TaskUpdate> = (value) => {
+    if (value === null || typeof value !== 'object') return fail('Expected a task update');
+    const u = value as Record<string, unknown>;
+    if (u.tag === 'artifact') {
+      if (typeof u.id !== 'string') return fail('An artifact update needs a string `id`');
+      if (typeof u.append !== 'boolean' || typeof u.last !== 'boolean')
+        return fail('An artifact update needs boolean `append` and `last`');
+    } else if (u.tag !== 'progress') {
+      return fail('A task update tag must be `progress` or `artifact`');
+    }
+    const issue = standardMultimodalIssue(u.parts);
+    return issue === undefined ? ok(value as TaskUpdate) : fail(issue);
+  };
+  const descriptor: MarkerDescriptor = () => ({
+    graph: { defs: new Map(), root: taskUpdateType() },
+    toValue: (value) => {
+      const update = value as TaskUpdate;
+      return update.tag === 'progress'
+        ? v.variant(PROGRESS_CASE, standardMultimodalToValue(update.parts))
+        : v.variant(
+            ARTIFACT_CASE,
+            v.record([
+              v.string(update.id),
+              standardMultimodalToValue(update.parts),
+              v.bool(update.append),
+              v.bool(update.last),
+            ]),
+          );
+    },
+    fromValue: (sv) => {
+      const variant = sv as Extract<SchemaValue, { tag: 'variant' }>;
+      if (variant.caseIndex === PROGRESS_CASE)
+        return { tag: 'progress', parts: standardMultimodalFromValue(variant.payload!) };
+      const [id, parts, append, last] = (variant.payload as Extract<SchemaValue, { tag: 'record' }>)
+        .fields;
+      return {
+        tag: 'artifact',
+        id: (id as Extract<SchemaValue, { tag: 'string' }>).value,
+        parts: standardMultimodalFromValue(parts),
+        append: (append as Extract<SchemaValue, { tag: 'bool' }>).value,
+        last: (last as Extract<SchemaValue, { tag: 'bool' }>).value,
+      };
+    },
+  });
+  return marker<TaskUpdate, 'rich'>(validate, descriptor);
+}
+
+function multimodal(): MarkerSchema<Multimodal, 'multimodal'>;
+function multimodal(cases: MultimodalCase[]): MarkerSchema<MultimodalElement[], 'multimodal'>;
+function multimodal(
+  cases?: MultimodalCase[],
+): MarkerSchema<Multimodal, 'multimodal'> | MarkerSchema<MultimodalElement[], 'multimodal'> {
+  return cases === undefined ? standardMultimodalMarker() : multimodalMarker(cases);
+}
+
+// ============================================================
 // Option (WIT `option<inner>`)
 // ============================================================
 
@@ -1269,6 +1538,370 @@ export const processExitStatusSchema: StandardSchemaV1<ProcessExitStatus> =
  * is restricted to agent method inputs and outputs by the agent schema validator.
  */
 export const s = {
+  /** Named cases with an explicit `{ tag, val }` native carrier, including payloadless cases. */
+  variant: <const Cases extends Record<string, StandardSchemaV1 | undefined>>(
+    cases: Cases,
+  ): MarkerSchema<
+    {
+      [Name in keyof Cases & string]: Cases[Name] extends StandardSchemaV1
+        ? { tag: Name; val: StandardSchemaV1.InferOutput<Cases[Name]> }
+        : { tag: Name };
+    }[keyof Cases & string],
+    'rich'
+  > => {
+    const entries = Object.entries(cases);
+    if (entries.length === 0) throw new TypeError('A variant requires named cases');
+    return marker(
+      (input) => {
+        if (!hasDeclaredField(input, 'tag')) return fail('Expected { tag, val }');
+        const entry = entries.find(([name]) => name === readDeclaredField(input, 'tag'));
+        if (!entry) return fail('Unknown variant case');
+        if (!entry[1])
+          return hasDeclaredField(input, 'val')
+            ? fail('Payloadless case has a payload')
+            : ok(input as never);
+        const result = entry[1]['~standard'].validate(readDeclaredField(input, 'val'));
+        if (result instanceof Promise) return fail('Variant validation must be synchronous');
+        return result.issues ? result : ok({ tag: entry[0], val: result.value } as never);
+      },
+      (recurse) => {
+        const codecs = entries.map(([, schema]) => schema && recurse(schema));
+        return {
+          graph: {
+            defs: mergeGraphDefs(codecs.filter((c) => c !== undefined).map((c) => c.graph)),
+            root: t.variant(
+              entries.map(([name], index) => variantCase(name, codecs[index]?.graph.root)),
+            ),
+          },
+          variantCases: codecs,
+          toValue: (input) => {
+            const index = entries.findIndex(([name]) => name === readDeclaredField(input, 'tag'));
+            if (index < 0) throw new TypeError('Unknown variant case');
+            if (!codecs[index] && hasDeclaredField(input, 'val'))
+              throw new TypeError('Unexpected variant payload');
+            return v.variant(index, codecs[index]?.toValue(readDeclaredField(input, 'val')));
+          },
+          fromValue: (value) => {
+            if (
+              value.tag !== 'variant' ||
+              !Number.isInteger(value.caseIndex) ||
+              value.caseIndex < 0 ||
+              value.caseIndex >= entries.length
+            )
+              throw new TypeError('Unknown variant case');
+            const codec = codecs[value.caseIndex];
+            if ((codec === undefined) !== (value.payload === undefined))
+              throw new TypeError('Variant payload does not match its case');
+            return codec
+              ? { tag: entries[value.caseIndex][0], val: codec.fromValue(value.payload!) }
+              : { tag: entries[value.caseIndex][0] };
+          },
+        };
+      },
+    );
+  },
+
+  /** An explicitly payloadless sum, carried as a case-name string. */
+  enum: <const Names extends readonly string[]>(names: Names): MarkerSchema<Names[number]> => {
+    if (names.length === 0 || new Set(names).size !== names.length)
+      throw new TypeError('An enum requires distinct case names');
+    const cases = [...names];
+    return marker(
+      (input) =>
+        typeof input === 'string' && cases.includes(input)
+          ? ok(input as Names[number])
+          : fail('Unknown enum case'),
+      () => ({
+        graph: { defs: new Map(), root: t.enum([...cases]) },
+        toValue: (input) => {
+          const index = cases.indexOf(input as string);
+          if (index < 0) throw new TypeError('Unknown enum case');
+          return v.enum(index);
+        },
+        fromValue: (value) => {
+          if (
+            value.tag !== 'enum' ||
+            !Number.isInteger(value.caseIndex) ||
+            value.caseIndex < 0 ||
+            value.caseIndex >= cases.length
+          )
+            throw new TypeError('Unknown enum case');
+          return cases[value.caseIndex];
+        },
+      }),
+    );
+  },
+
+  /** A fixed tuple whose elements can be vendor-neutral markers. */
+  tuple: <const Items extends readonly StandardSchemaV1[]>(
+    items: Items,
+  ): MarkerSchema<
+    {
+      -readonly [K in keyof Items]: StandardSchemaV1.InferOutput<Items[K]>;
+    },
+    'rich'
+  > =>
+    marker(
+      (input) => {
+        if (!Array.isArray(input) || input.length !== items.length)
+          return fail('Expected a fixed-length tuple');
+        const values: unknown[] = [];
+        for (const [index, schema] of items.entries()) {
+          const result = schema['~standard'].validate(input[index]);
+          if (result instanceof Promise) return fail('Tuple validation must be synchronous');
+          if (result.issues) return result;
+          values.push(result.value);
+        }
+        return ok(values as never);
+      },
+      (recurse) => {
+        const codecs = items.map(recurse);
+        return {
+          graph: {
+            defs: mergeGraphDefs(codecs.map((c) => c.graph)),
+            root: t.tuple(codecs.map((c) => c.graph.root)),
+          },
+          tupleItems: codecs,
+          toValue: (input) =>
+            v.tuple(codecs.map((codec, index) => codec.toValue((input as unknown[])[index]))),
+          fromValue: (value) => {
+            if (value.tag !== 'tuple' || value.elements.length !== codecs.length)
+              throw new TypeError('Expected the declared tuple');
+            return value.elements.map((item, index) => codecs[index].fromValue(item));
+          },
+        };
+      },
+    ),
+
+  /** A canonical JSON code default. The host applies it only when static config is absent. */
+  default: <Schema extends StandardSchemaV1>(
+    schema: Schema,
+    value: JsonValue,
+  ): DefaultMarkerSchema<Schema> => {
+    const data = portableDefault(value);
+    return marker(
+      (input) => schema['~standard'].validate(input),
+      (recurse) => ({ ...recurse(schema), configDefault: data }),
+    ) as DefaultMarkerSchema<Schema>;
+  },
+
+  /** A record with exactly the declared fields, which can be vendor-neutral markers. */
+  record: <const Fields extends Record<string, StandardSchemaV1>>(
+    fields: Fields,
+  ): MarkerSchema<
+    {
+      -readonly [K in keyof Fields]: StandardSchemaV1.InferOutput<Fields[K]>;
+    },
+    'rich'
+  > =>
+    marker(
+      (input) => {
+        if (input === null || typeof input !== 'object' || Array.isArray(input))
+          return fail('Expected a record');
+        if (Object.keys(input).some((name) => !Object.hasOwn(fields, name)))
+          return fail('Expected the declared record fields');
+        const output: [string, unknown][] = [];
+        for (const [name, schema] of Object.entries(fields)) {
+          const value = readDeclaredField(input, name);
+          const result = schema['~standard'].validate(value);
+          if (result instanceof Promise) return fail('Record validation must be synchronous');
+          if (result.issues) return result;
+          output.push([name, result.value]);
+        }
+        return ok(Object.fromEntries(output) as never);
+      },
+      (recurse) => {
+        const entries = Object.entries(fields).map(([name, schema]) => ({
+          name,
+          codec: recurse(schema),
+        }));
+        return {
+          graph: {
+            defs: mergeGraphDefs(entries.map((entry) => entry.codec.graph)),
+            root: t.record(entries.map((entry) => field(entry.name, entry.codec.graph.root))),
+          },
+          fields: entries,
+          toValue: (input) =>
+            v.record(
+              entries.map((entry) => entry.codec.toValue(readDeclaredField(input, entry.name))),
+            ),
+          fromValue: (value) => {
+            if (value.tag !== 'record' || value.fields.length !== entries.length)
+              throw new TypeError('Expected the declared record');
+            return Object.fromEntries(
+              entries.map((entry, index) => [
+                entry.name,
+                entry.codec.fromValue(value.fields[index]),
+              ]),
+            );
+          },
+        };
+      },
+    ),
+
+  /** A list whose elements can be vendor-neutral markers. */
+  list: <Item extends StandardSchemaV1>(
+    item: Item,
+  ): MarkerSchema<StandardSchemaV1.InferOutput<Item>[], 'rich'> =>
+    marker(
+      (input) => {
+        if (!Array.isArray(input)) return fail('Expected a list');
+        const output: StandardSchemaV1.InferOutput<Item>[] = [];
+        for (const value of input) {
+          const result = item['~standard'].validate(value);
+          if (result instanceof Promise) return fail('List validation must be synchronous');
+          if (result.issues) return result;
+          output.push(result.value);
+        }
+        return ok(output);
+      },
+      (recurse) => {
+        const codec = recurse(item);
+        return {
+          graph: { defs: codec.graph.defs, root: t.list(codec.graph.root) },
+          listItem: codec,
+          toValue: (input) => v.list((input as unknown[]).map((value) => codec.toValue(value))),
+          fromValue: (value) => {
+            if (value.tag !== 'list') throw new TypeError('Expected a list');
+            return value.elements.map((element) => codec.fromValue(element));
+          },
+        };
+      },
+    ),
+
+  /** An unwrapped sum selected by portable rules over canonical JSON. */
+  union: <
+    const Branches extends readonly {
+      tag: string;
+      schema: StandardSchemaV1;
+      discriminator: DiscriminatorRule;
+    }[],
+  >(
+    inputBranches: Branches,
+  ): MarkerSchema<StandardSchemaV1.InferOutput<Branches[number]['schema']>, 'rich'> => {
+    const branches = inputBranches.map(({ tag, schema, discriminator }) => ({
+      tag,
+      schema,
+      discriminator:
+        discriminator.tag === 'field-equals'
+          ? { ...discriminator, val: { ...discriminator.val } }
+          : { ...discriminator },
+    }));
+    if (
+      branches.length === 0 ||
+      new Set(branches.map((branch) => branch.tag)).size !== branches.length
+    )
+      throw new TypeError('A union requires distinct branch names');
+    // A candidate must not add or remove the field that makes its discriminator match.
+    const matchesFieldPresence = (input: unknown, rule: DiscriminatorRule): boolean => {
+      if (rule.tag !== 'field-equals' && rule.tag !== 'field-absent') return true;
+      if (input === null || typeof input !== 'object' || Array.isArray(input)) return false;
+      const name = rule.tag === 'field-equals' ? rule.val.fieldName : rule.val;
+      return hasDeclaredField(input, name) === (rule.tag === 'field-equals');
+    };
+    const authored: MarkerSchema<
+      StandardSchemaV1.InferOutput<Branches[number]['schema']>,
+      'rich'
+    > = marker(
+      (input) => {
+        const codec = compileSchema(authored);
+        const matches: unknown[] = [];
+        for (const branch of branches) {
+          if (!matchesFieldPresence(input, branch.discriminator)) continue;
+          const result = branch.schema['~standard'].validate(input);
+          if (result instanceof Promise || result.issues) continue;
+          try {
+            const encoded = codec.toValue(result.value);
+            if (encoded.tag === 'union' && encoded.unionTag === branch.tag)
+              matches.push(result.value);
+          } catch {
+            // A valid native body must also select this branch on the wire.
+          }
+        }
+        return matches.length === 1
+          ? ok(matches[0] as never)
+          : fail('A union value must match exactly one discriminator');
+      },
+      (recurse) => {
+        const codecs = branches.map((branch) => recurse(branch.schema));
+        const selectsBranch = (index: number, body: SchemaValue): boolean => {
+          if (!schemaValueConforms(codecs[index].graph, codecs[index].graph.root, body))
+            return false;
+          const json = toCanonicalJson(codecs[index].graph, codecs[index].graph.root, body);
+          const selected = branches.filter((branch) =>
+            discriminatorMatches(branch.discriminator, json),
+          );
+          return selected.length === 1 && selected[0] === branches[index];
+        };
+        const encode = (input: unknown) => {
+          const matches: SchemaValue[] = [];
+          branches.forEach((branch, index) => {
+            if (!matchesFieldPresence(input, branch.discriminator)) return;
+            try {
+              const body = codecs[index].toValue(input);
+              if (selectsBranch(index, body) && sourceValueIsCanonical(codecs[index], input, body))
+                matches.push(v.union(branch.tag, body));
+            } catch {
+              // A native output can have the shape of a different branch.
+            }
+          });
+          if (matches.length !== 1)
+            throw new TypeError('A union value must match exactly one discriminator');
+          return matches[0];
+        };
+        return {
+          graph: {
+            defs: mergeGraphDefs(codecs.map((codec) => codec.graph)),
+            root: schemaType({
+              tag: 'union',
+              branches: branches.map((branch, index) => ({
+                tag: branch.tag,
+                body: codecs[index].graph.root,
+                discriminator: branch.discriminator,
+                metadata: emptyMetadata(),
+              })),
+            }),
+          },
+          unionBranches: codecs.map((codec, index) => ({ tag: branches[index].tag, codec })),
+          toValue: encode,
+          fromValue: (value) => {
+            if (value.tag !== 'union') throw new TypeError('Expected a union value');
+            const index = branches.findIndex((branch) => branch.tag === value.unionTag);
+            if (index < 0) throw new TypeError('Unknown union branch');
+            if (!selectsBranch(index, value.body))
+              throw new TypeError('Union tag does not match its discriminator');
+            let output = codecs[index].fromValue(value.body);
+            const rule = branches[index].discriminator;
+            const fields = codecs[index].fields;
+            // Vendor record decoders can omit an undefined field that selects this Union.
+            if (
+              rule.tag === 'field-equals' &&
+              value.body.tag === 'record' &&
+              fields &&
+              output !== null &&
+              typeof output === 'object' &&
+              !Object.hasOwn(output, rule.val.fieldName)
+            ) {
+              const fieldIndex = fields.findIndex((field) => field.name === rule.val.fieldName);
+              if (fieldIndex >= 0)
+                output = {
+                  ...output,
+                  [rule.val.fieldName]: fields[fieldIndex].codec.fromValue(
+                    value.body.fields[fieldIndex],
+                  ),
+                };
+            }
+            const encoded = encode(output);
+            if (encoded.tag !== 'union' || encoded.unionTag !== value.unionTag)
+              throw new TypeError('Union tag does not match its discriminator');
+            return output;
+          },
+        };
+      },
+    );
+    return authored;
+  },
+
   // Numeric pins (f64 is the default `number`, so it is intentionally absent).
   u8: (opts?: NumericOpts) => intMarker({ tag: 'u8', min: 0n, max: 255n, big: false }, opts),
   u16: (opts?: NumericOpts) => intMarker({ tag: 'u16', min: 0n, max: 65535n, big: false }, opts),
@@ -1322,8 +1955,10 @@ export const s = {
   // A principal's identity carried as data (the named record `principal-ref`).
   principalRef: () => principalRefMarker(),
 
-  // Rich nodes.
-  multimodal: (cases: MultimodalCase[]) => multimodalMarker(cases),
+  // Rich nodes. `s.multimodal()` is the standard value that A2A, MCP and the
+  // other protocols share; `s.multimodal(cases)` is a custom multimodal.
+  multimodal,
+  taskUpdate: () => taskUpdateMarker(),
   unstructuredText: (opts?: UnstructuredTextOpts) => unstructuredTextMarker(opts),
   unstructuredBinary: (opts?: UnstructuredBinaryOpts) => unstructuredBinaryMarker(opts),
 

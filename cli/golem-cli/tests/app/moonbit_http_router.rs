@@ -82,8 +82,8 @@ async fn moonbit_http_router(_tracing: &Tracing) {
         pub fn DocumentOnly::spec(self : Self) -> String raise @http.OpenApiJsonError {
           @http.openapi_json({
             "openapi": "3.1.0",
-            "info": { "title": self.title.to_json(), "version": "1" },
-            "paths": { "/configured": { "get": { "responses": { "200": { "description": self.title.to_json() } } } } },
+            "info": { "title": ToJson::to_json(self.title), "version": "1" },
+            "paths": { "/configured": { "get": { "responses": { "200": { "description": ToJson::to_json(self.title) } } } } },
           })
         }
     "#}).unwrap();

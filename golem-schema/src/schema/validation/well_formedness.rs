@@ -29,7 +29,15 @@ use std::fmt::{self, Display, Formatter};
 pub enum SchemaError {
     /// Validation requires an optional Cargo feature.
     UnsupportedFeature(&'static str),
-    UnsupportedRole(Role),
+    /// A type carries `Role::StandardMultimodal` or `Role::TaskUpdate` but does
+    /// not have that role's shape.
+    RoleShapeMismatch {
+        role: Role,
+        reason: String,
+    },
+    /// `Role::StandardMultimodal` or `Role::TaskUpdate` is set on a field,
+    /// case or branch declaration instead of on a type.
+    MisplacedRole(Role),
     DuplicateTypeId(TypeId),
     DanglingRef(TypeId),
     /// A named reference whose alias chain is a pure cycle
@@ -97,6 +105,9 @@ pub enum SchemaError {
     InvalidNumericRestriction {
         error: NumericRestrictionError,
     },
+    InvalidExample {
+        message: String,
+    },
     /// An `Option<X>` was declared where `X` is itself nullable on the
     /// canonical JSON wire (option-of-option, option-of-union-with-nullable-
     /// branch, option-of-ref-resolving-to-nullable). The canonical JSON
@@ -115,8 +126,17 @@ impl Display for SchemaError {
             SchemaError::UnsupportedFeature(feature) => {
                 write!(f, "schema requires feature `{feature}`")
             }
-            SchemaError::UnsupportedRole(role) => {
-                write!(f, "role `{role:?}` has no supported schema shape")
+            SchemaError::RoleShapeMismatch { role, reason } => {
+                write!(
+                    f,
+                    "a type with role `{role:?}` has the wrong shape: {reason}"
+                )
+            }
+            SchemaError::MisplacedRole(role) => {
+                write!(
+                    f,
+                    "role `{role:?}` must mark a type, not a field, case or branch declaration"
+                )
             }
             SchemaError::DuplicateTypeId(id) => write!(f, "duplicate type id `{id}`"),
             SchemaError::DanglingRef(id) => write!(f, "dangling type reference `{id}`"),
@@ -213,6 +233,7 @@ impl Display for SchemaError {
             SchemaError::BinaryByteRangeInverted => {
                 write!(f, "binary min-bytes is greater than max-bytes")
             }
+            SchemaError::InvalidExample { message } => write!(f, "invalid JSON example: {message}"),
             SchemaError::NullableNesting { inner } => write!(
                 f,
                 "option<{inner}> is invalid because the inner type is also nullable; \
@@ -274,9 +295,34 @@ pub fn validate_root_type(graph: &SchemaGraph, ty: &SchemaType) -> Result<(), Ve
     }
 }
 
-fn check_role(metadata: &MetadataEnvelope, errors: &mut Vec<SchemaError>) {
+fn check_metadata(metadata: &MetadataEnvelope, errors: &mut Vec<SchemaError>) {
+    check_examples(metadata, errors);
     if let Some(role @ (Role::StandardMultimodal | Role::TaskUpdate)) = &metadata.role {
-        errors.push(SchemaError::UnsupportedRole(role.clone()));
+        errors.push(SchemaError::MisplacedRole(role.clone()));
+    }
+}
+
+fn check_examples(metadata: &MetadataEnvelope, errors: &mut Vec<SchemaError>) {
+    for example in &metadata.examples {
+        if let Err(error) = serde_json::from_str::<serde_json::Value>(example) {
+            errors.push(SchemaError::InvalidExample {
+                message: error.to_string(),
+            });
+        }
+    }
+}
+
+fn check_type_role(graph: &SchemaGraph, ty: &SchemaType, errors: &mut Vec<SchemaError>) {
+    check_examples(ty.metadata(), errors);
+    // An unresolvable reference is reported by the reference check itself.
+    if let Some(role @ (Role::StandardMultimodal | Role::TaskUpdate)) = &ty.metadata().role
+        && graph.resolve_ref(ty).is_ok()
+        && let Err(reason) = crate::schema::multimodal::check_role_shape(graph, ty)
+    {
+        errors.push(SchemaError::RoleShapeMismatch {
+            role: role.clone(),
+            reason,
+        });
     }
 }
 
@@ -286,7 +332,7 @@ fn check_type(
     known: &HashSet<TypeId>,
     errors: &mut Vec<SchemaError>,
 ) {
-    check_role(ty.metadata(), errors);
+    check_type_role(graph, ty, errors);
     match ty {
         SchemaType::Ref { id, .. } => {
             if !known.contains(id) {
@@ -316,7 +362,7 @@ fn check_type(
         SchemaType::Record { fields, .. } => {
             let mut seen: HashSet<&str> = HashSet::new();
             for field in fields {
-                check_role(&field.metadata, errors);
+                check_metadata(&field.metadata, errors);
                 if !seen.insert(field.name.as_str()) {
                     errors.push(SchemaError::DuplicateFieldName(field.name.clone()));
                 }
@@ -330,7 +376,7 @@ fn check_type(
             }
             let mut seen: HashSet<&str> = HashSet::new();
             for case in cases {
-                check_role(&case.metadata, errors);
+                check_metadata(&case.metadata, errors);
                 if !seen.insert(case.name.as_str()) {
                     errors.push(SchemaError::DuplicateVariantCase(case.name.clone()));
                 }
@@ -624,7 +670,7 @@ fn validate_union(
     }
     let mut seen: HashSet<&str> = HashSet::new();
     for branch in &spec.branches {
-        check_role(&branch.metadata, errors);
+        check_metadata(&branch.metadata, errors);
         if !seen.insert(branch.tag.as_str()) {
             errors.push(SchemaError::DuplicateUnionTag(branch.tag.clone()));
         }

@@ -12,27 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_client::api::{RegistryServiceClient, RegistryServiceGetEnvironmentRetryPolicyError};
+use golem_client::api::RegistryServiceClient;
 use golem_common::base_model::retry_policy::{
     ApiCountBoxPolicy, ApiPeriodicPolicy, ApiPredicate, ApiPredicateTrue, ApiPredicateValue,
     ApiPropertyComparison, ApiRetryPolicy, ApiTextValue,
 };
 use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::api::error_code;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::permission_share::{
-    PermissionShareCreation, PermissionShareData, PermissionShareName,
-};
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::retry_policy::{
     RetryPolicyCreation, RetryPolicyRevision, RetryPolicyUpdate,
 };
 use golem_common::model::{Predicate, RetryPolicy, UntypedJsonBody};
-use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until};
+use integration_tests::api_error::assert_api_error;
+use integration_tests::registry::{RegistryEnv, env_path, share_permissions};
 use pretty_assertions::assert_eq;
+use std::time::Duration;
 use test_r::{inherit_test_dep, test};
-use tokio::time::{Duration, Instant, sleep};
+
+/// How long a running agent may take to see a created or deleted environment retry policy.
+const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(10);
+const VISIBILITY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 inherit_test_dep!(EnvBasedTestDependencies);
 
@@ -58,54 +62,102 @@ fn simple_policy() -> UntypedJsonBody {
     }))
 }
 
-async fn wait_for_retry_policy_visibility<T: TestDsl + Sync>(
-    user: &T,
-    component: &ComponentDto,
-    agent_id: &ParsedAgentKey,
-    policy_name: &str,
-    expected: bool,
-) -> anyhow::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let expected = SchemaValue::Bool(expected);
+/// A retry policy `name` with `priority` that matches every error and retries periodically.
+fn create_policy(name: &str, priority: u32) -> RetryPolicyCreation {
+    RetryPolicyCreation {
+        name: name.to_string(),
+        priority,
+        predicate: simple_predicate(),
+        policy: simple_policy(),
+    }
+}
 
-    loop {
-        let has = user
-            .invoke_and_await_agent(
-                component,
-                agent_id,
-                "has_retry_policy",
-                data_value!(policy_name.to_string()),
-            )
-            .await?
-            .into_return_value()
-            .unwrap();
+/// A started `GolemHostApi` agent of the `golem-it:host-api-tests` component, which reports the
+/// retry policies that it sees.
+struct HostApiAgent {
+    component: ComponentDto,
+    key: ParsedAgentKey,
+}
 
-        if has == expected {
-            return Ok(());
-        }
+impl HostApiAgent {
+    async fn start(
+        user: &(impl TestDsl + Sync),
+        env: &EnvironmentId,
+        name: &str,
+    ) -> anyhow::Result<Self> {
+        let component = user
+            .component(env, "golem_it_host_api_tests_release")
+            .name("golem-it:host-api-tests")
+            .store()
+            .await?;
+        let key = agent_key!("GolemHostApi", name);
+        user.start_agent(&component.id, key.clone()).await?;
+        Ok(Self { component, key })
+    }
 
-        if Instant::now() >= deadline {
-            assert_eq!(has, expected);
-        }
+    async fn has_policy(&self, user: &(impl TestDsl + Sync), name: &str) -> anyhow::Result<bool> {
+        user.invoke_and_await_agent(
+            &self.component,
+            &self.key,
+            "has_retry_policy",
+            data_value!(name.to_string()),
+        )
+        .await?
+        .into_typed::<bool>()
+    }
 
-        sleep(Duration::from_millis(100)).await;
+    async fn policy_names(&self, user: &(impl TestDsl + Sync)) -> anyhow::Result<Vec<String>> {
+        user.invoke_and_await_agent(
+            &self.component,
+            &self.key,
+            "list_retry_policy_names",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Vec<String>>()
+    }
+
+    async fn policy_count(&self, user: &(impl TestDsl + Sync)) -> anyhow::Result<u64> {
+        user.invoke_and_await_agent(
+            &self.component,
+            &self.key,
+            "get_retry_policy_count",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<u64>()
+    }
+
+    /// Waits until the agent reports `expected` for `has_retry_policy(policy_name)`.
+    async fn wait_for_policy_visibility(
+        &self,
+        user: &(impl TestDsl + Sync),
+        policy_name: &str,
+        expected: bool,
+    ) -> anyhow::Result<()> {
+        poll_until(
+            VISIBILITY_TIMEOUT,
+            VISIBILITY_POLL_INTERVAL,
+            format!("has_retry_policy({policy_name}) to be {expected}"),
+            || async {
+                let has = self.has_policy(user, policy_name).await?;
+                Ok(if has == expected {
+                    Ok(())
+                } else {
+                    Err(format!("has_retry_policy({policy_name}) = {has}"))
+                })
+            },
+        )
+        .await
     }
 }
 
 #[test]
 #[tracing::instrument]
 async fn create_and_get_retry_policy(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let creation = RetryPolicyCreation {
-        name: "test-policy".to_string(),
-        priority: 10,
-        predicate: simple_predicate(),
-        policy: simple_policy(),
-    };
+    let creation = create_policy("test-policy", 10);
 
     let created = client.create_retry_policy(&env.id.0, &creation).await?;
 
@@ -127,16 +179,11 @@ async fn create_and_get_retry_policy(deps: &EnvBasedTestDependencies) -> anyhow:
         assert_eq!(fetched, created);
 
         let other_user = deps.user().await?;
-        let other_client = deps.registry_service().client(&other_user.token).await;
+        let other_client = other_user.registry_service_client().await;
         let other_result = other_client
             .get_environment_retry_policy(&env.id.0, &created.name)
             .await;
-        assert!(matches!(
-            other_result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetEnvironmentRetryPolicyError::Error404(_)
-            ))
-        ));
+        assert_api_error(&other_result, 404, error_code::RETRY_POLICY_NOT_FOUND);
     }
 
     {
@@ -152,57 +199,39 @@ async fn create_and_get_retry_policy(deps: &EnvBasedTestDependencies) -> anyhow:
 async fn granted_retry_policy_view_works_without_environment_view(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let owner = deps.user().await?;
-    let owner_client = deps.registry_service().client(&owner.token).await;
-    let (app, env) = owner.app_and_env().await?;
+    let RegistryEnv {
+        user: owner,
+        client: owner_client,
+        env,
+    } = RegistryEnv::new(deps).await?;
 
-    let creation = RetryPolicyCreation {
-        name: "test-policy".to_string(),
-        priority: 10,
-        predicate: simple_predicate(),
-        policy: simple_policy(),
-    };
+    let creation = create_policy("test-policy", 10);
     let created = owner_client
         .create_retry_policy(&env.id.0, &creation)
         .await?;
 
     let grantee = deps.user().await?;
-    let grantee_client = deps.registry_service().client(&grantee.token).await;
+    let grantee_client = grantee.registry_service_client().await;
 
     // Before any grant the by-name lookup is not visible to the grantee.
     let before = grantee_client
         .get_environment_retry_policy(&env.id.0, &created.name)
         .await;
-    assert!(matches!(
-        before,
-        Err(golem_client::Error::Item(
-            RegistryServiceGetEnvironmentRetryPolicyError::Error404(_)
-        ))
-    ));
+    assert_api_error(&before, 404, error_code::RETRY_POLICY_NOT_FOUND);
 
     // Grant view on this ONE retry policy only — no environment-view permission.
-    owner_client
-        .create_permission_share(
-            &owner.account_id.0,
-            &PermissionShareCreation {
-                target_account_email: grantee.account_email.clone(),
-                name: PermissionShareName("retry-policy-view".to_string()),
-                data: PermissionShareData {
-                    lower_positive: vec![format!(
-                        "environment.retry-policy({}/{}/{}) @ {} : view : {}",
-                        owner.account_email.as_str(),
-                        app.name.0,
-                        env.name.0,
-                        grantee.account_email.as_str(),
-                        created.name,
-                    )],
-                    lower_negative: Vec::new(),
-                    upper_positive: Vec::new(),
-                    upper_negative: Vec::new(),
-                },
-            },
-        )
-        .await?;
+    share_permissions(
+        &owner,
+        &grantee,
+        "retry-policy-view",
+        vec![format!(
+            "environment.retry-policy({}) @ {} : view : {}",
+            env_path(&owner, &env),
+            grantee.account_email.as_str(),
+            created.name,
+        )],
+    )
+    .await?;
 
     // With only the resource grant the by-name lookup now succeeds, matching the by-id lookup.
     let fetched = grantee_client
@@ -216,17 +245,9 @@ async fn granted_retry_policy_view_works_without_environment_view(
 #[test]
 #[tracing::instrument]
 async fn update_retry_policy(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let creation = RetryPolicyCreation {
-        name: "update-me".to_string(),
-        priority: 5,
-        predicate: simple_predicate(),
-        policy: simple_policy(),
-    };
+    let creation = create_policy("update-me", 5);
 
     let created = client.create_retry_policy(&env.id.0, &creation).await?;
 
@@ -269,17 +290,9 @@ async fn update_retry_policy(deps: &EnvBasedTestDependencies) -> anyhow::Result<
 #[test]
 #[tracing::instrument]
 async fn delete_retry_policy(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let creation = RetryPolicyCreation {
-        name: "delete-me".to_string(),
-        priority: 1,
-        predicate: simple_predicate(),
-        policy: simple_policy(),
-    };
+    let creation = create_policy("delete-me", 1);
 
     let created = client.create_retry_policy(&env.id.0, &creation).await?;
 
@@ -301,19 +314,11 @@ async fn delete_retry_policy(deps: &EnvBasedTestDependencies) -> anyhow::Result<
 async fn create_multiple_policies_different_priorities(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
     let mut created_ids = Vec::new();
     for (name, priority) in [("low", 1), ("medium", 50), ("high", 100)] {
-        let creation = RetryPolicyCreation {
-            name: name.to_string(),
-            priority,
-            predicate: simple_predicate(),
-            policy: simple_policy(),
-        };
+        let creation = create_policy(name, priority);
         let created = client.create_retry_policy(&env.id.0, &creation).await?;
         created_ids.push(created.id);
     }
@@ -336,54 +341,17 @@ async fn create_multiple_policies_different_priorities(
 async fn environment_policy_visible_to_agent(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
 
-    let creation = RetryPolicyCreation {
-        name: "env-visible".to_string(),
-        priority: 10,
-        predicate: simple_predicate(),
-        policy: simple_policy(),
-    };
+    let creation = create_policy("env-visible", 10);
     client.create_retry_policy(&env.id.0, &creation).await?;
 
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-    let agent_id = agent_key!("GolemHostApi", "env-policy-visible");
-    user.start_agent(&component.id, agent_id.clone()).await?;
+    let agent = HostApiAgent::start(&user, &env.id, "env-policy-visible").await?;
 
-    let has = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "has_retry_policy",
-            data_value!("env-visible".to_string()),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    assert_eq!(has, SchemaValue::Bool(true));
+    assert!(agent.has_policy(&user, "env-visible").await?);
 
-    let names = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "list_retry_policy_names",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    match &names {
-        SchemaValue::List { elements: items } => {
-            assert!(items.contains(&SchemaValue::String("env-visible".to_string())));
-        }
-        other => panic!("expected List, got {other:?}"),
-    }
+    let names = agent.policy_names(&user).await?;
+    assert!(names.contains(&"env-visible".to_string()));
 
     Ok(())
 }
@@ -393,63 +361,24 @@ async fn environment_policy_visible_to_agent(
 async fn multiple_environment_policies_visible_to_agent(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
 
     for (name, priority) in [("alpha", 1), ("beta", 50), ("gamma", 100)] {
-        let creation = RetryPolicyCreation {
-            name: name.to_string(),
-            priority,
-            predicate: simple_predicate(),
-            policy: simple_policy(),
-        };
+        let creation = create_policy(name, priority);
         client.create_retry_policy(&env.id.0, &creation).await?;
     }
 
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-    let agent_id = agent_key!("GolemHostApi", "multi-env-policies");
-    user.start_agent(&component.id, agent_id.clone()).await?;
+    let agent = HostApiAgent::start(&user, &env.id, "multi-env-policies").await?;
 
-    let count = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "get_retry_policy_count",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    match &count {
-        SchemaValue::U64(n) => assert!(*n >= 3, "expected at least 3 policies, got {n}"),
-        other => panic!("expected U64, got {other:?}"),
-    }
+    let count = agent.policy_count(&user).await?;
+    assert!(count >= 3, "expected at least 3 policies, got {count}");
 
-    let names = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "list_retry_policy_names",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    match &names {
-        SchemaValue::List { elements: items } => {
-            for expected in ["alpha", "beta", "gamma"] {
-                assert!(
-                    items.contains(&SchemaValue::String(expected.to_string())),
-                    "expected {expected} in list"
-                );
-            }
-        }
-        other => panic!("expected List, got {other:?}"),
+    let names = agent.policy_names(&user).await?;
+    for expected in ["alpha", "beta", "gamma"] {
+        assert!(
+            names.contains(&expected.to_string()),
+            "expected {expected} in list"
+        );
     }
 
     Ok(())
@@ -460,57 +389,30 @@ async fn multiple_environment_policies_visible_to_agent(
 async fn runtime_overlay_coexists_with_environment_policy(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
 
-    let creation = RetryPolicyCreation {
-        name: "env-pol".to_string(),
-        priority: 10,
-        predicate: simple_predicate(),
-        policy: simple_policy(),
-    };
+    let creation = create_policy("env-pol", 10);
     client.create_retry_policy(&env.id.0, &creation).await?;
 
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-    let agent_id = agent_key!("GolemHostApi", "rt-overlay-coexists");
-    user.start_agent(&component.id, agent_id.clone()).await?;
+    let agent = HostApiAgent::start(&user, &env.id, "rt-overlay-coexists").await?;
 
     user.invoke_and_await_agent(
-        &component,
-        &agent_id,
+        &agent.component,
+        &agent.key,
         "set_simple_count_retry_policy",
         data_value!("rt-pol".to_string(), 5u32, 3u32),
     )
     .await?;
 
-    let names = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "list_retry_policy_names",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    match &names {
-        SchemaValue::List { elements: items } => {
-            assert!(
-                items.contains(&SchemaValue::String("env-pol".to_string())),
-                "expected env-pol in list"
-            );
-            assert!(
-                items.contains(&SchemaValue::String("rt-pol".to_string())),
-                "expected rt-pol in list"
-            );
-        }
-        other => panic!("expected List, got {other:?}"),
-    }
+    let names = agent.policy_names(&user).await?;
+    assert!(
+        names.contains(&"env-pol".to_string()),
+        "expected env-pol in list"
+    );
+    assert!(
+        names.contains(&"rt-pol".to_string()),
+        "expected rt-pol in list"
+    );
 
     Ok(())
 }
@@ -520,66 +422,27 @@ async fn runtime_overlay_coexists_with_environment_policy(
 async fn runtime_overlay_overrides_environment_policy_same_name(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
 
-    let creation = RetryPolicyCreation {
-        name: "shared-name".to_string(),
-        priority: 10,
-        predicate: simple_predicate(),
-        policy: simple_policy(),
-    };
+    let creation = create_policy("shared-name", 10);
     client.create_retry_policy(&env.id.0, &creation).await?;
 
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-    let agent_id = agent_key!("GolemHostApi", "rt-override-same-name");
-    user.start_agent(&component.id, agent_id.clone()).await?;
+    let agent = HostApiAgent::start(&user, &env.id, "rt-override-same-name").await?;
 
     user.invoke_and_await_agent(
-        &component,
-        &agent_id,
+        &agent.component,
+        &agent.key,
         "set_simple_count_retry_policy",
         data_value!("shared-name".to_string(), 99u32, 1u32),
     )
     .await?;
 
-    let names = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "list_retry_policy_names",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    match &names {
-        SchemaValue::List { elements: items } => {
-            let occurrences = items
-                .iter()
-                .filter(|v| *v == &SchemaValue::String("shared-name".to_string()))
-                .count();
-            assert_eq!(occurrences, 1, "shared-name should appear exactly once");
-        }
-        other => panic!("expected List, got {other:?}"),
-    }
+    let names = agent.policy_names(&user).await?;
+    let occurrences = names.iter().filter(|name| *name == "shared-name").count();
+    assert_eq!(occurrences, 1, "shared-name should appear exactly once");
 
-    let count = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "get_retry_policy_count",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    assert_eq!(count, SchemaValue::U64(2));
+    let count = agent.policy_count(&user).await?;
+    assert_eq!(count, 2);
 
     Ok(())
 }
@@ -589,39 +452,19 @@ async fn runtime_overlay_overrides_environment_policy_same_name(
 async fn environment_policy_created_while_agent_running(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
 
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-    let agent_id = agent_key!("GolemHostApi", "late-policy-creation");
-    user.start_agent(&component.id, agent_id.clone()).await?;
+    let agent = HostApiAgent::start(&user, &env.id, "late-policy-creation").await?;
 
-    let count = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "get_retry_policy_count",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    assert_eq!(count, SchemaValue::U64(1));
+    let count = agent.policy_count(&user).await?;
+    assert_eq!(count, 1);
 
-    let creation = RetryPolicyCreation {
-        name: "late-arrival".to_string(),
-        priority: 10,
-        predicate: simple_predicate(),
-        policy: simple_policy(),
-    };
+    let creation = create_policy("late-arrival", 10);
     client.create_retry_policy(&env.id.0, &creation).await?;
 
-    wait_for_retry_policy_visibility(&user, &component, &agent_id, "late-arrival", true).await?;
+    agent
+        .wait_for_policy_visibility(&user, "late-arrival", true)
+        .await?;
 
     Ok(())
 }
@@ -631,43 +474,22 @@ async fn environment_policy_created_while_agent_running(
 async fn environment_policy_deleted_while_agent_running(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
 
-    let creation = RetryPolicyCreation {
-        name: "to-delete".to_string(),
-        priority: 10,
-        predicate: simple_predicate(),
-        policy: simple_policy(),
-    };
+    let creation = create_policy("to-delete", 10);
     let created = client.create_retry_policy(&env.id.0, &creation).await?;
 
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-    let agent_id = agent_key!("GolemHostApi", "policy-deletion");
-    user.start_agent(&component.id, agent_id.clone()).await?;
+    let agent = HostApiAgent::start(&user, &env.id, "policy-deletion").await?;
 
-    let has = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "has_retry_policy",
-            data_value!("to-delete".to_string()),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    assert_eq!(has, SchemaValue::Bool(true));
+    assert!(agent.has_policy(&user, "to-delete").await?);
 
     client
         .delete_retry_policy(&created.id.0, created.revision.into())
         .await?;
 
-    wait_for_retry_policy_visibility(&user, &component, &agent_id, "to-delete", false).await?;
+    agent
+        .wait_for_policy_visibility(&user, "to-delete", false)
+        .await?;
 
     Ok(())
 }
@@ -677,37 +499,14 @@ async fn environment_policy_deleted_while_agent_running(
 async fn environment_policy_updated_while_agent_running(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
 
-    let creation = RetryPolicyCreation {
-        name: "updatable".to_string(),
-        priority: 5,
-        predicate: simple_predicate(),
-        policy: simple_policy(),
-    };
+    let creation = create_policy("updatable", 5);
     let created = client.create_retry_policy(&env.id.0, &creation).await?;
 
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-    let agent_id = agent_key!("GolemHostApi", "policy-update");
-    user.start_agent(&component.id, agent_id.clone()).await?;
+    let agent = HostApiAgent::start(&user, &env.id, "policy-update").await?;
 
-    let has = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "has_retry_policy",
-            data_value!("updatable".to_string()),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    assert_eq!(has, SchemaValue::Bool(true));
+    assert!(agent.has_policy(&user, "updatable").await?);
 
     let update = RetryPolicyUpdate {
         current_revision: created.revision,
@@ -717,29 +516,10 @@ async fn environment_policy_updated_while_agent_running(
     };
     client.update_retry_policy(&created.id.0, &update).await?;
 
-    let has = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "has_retry_policy",
-            data_value!("updatable".to_string()),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    assert_eq!(has, SchemaValue::Bool(true));
+    assert!(agent.has_policy(&user, "updatable").await?);
 
-    let count = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "get_retry_policy_count",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .unwrap();
-    assert_eq!(count, SchemaValue::U64(2));
+    let count = agent.policy_count(&user).await?;
+    assert_eq!(count, 2);
 
     Ok(())
 }

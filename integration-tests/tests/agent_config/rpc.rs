@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::TestContext;
+use super::context::{TestContext, echoed_config};
 use crate::Tracing;
-use anyhow::anyhow;
-use assert2::let_assert;
-use golem_common::model::agent::AgentConfigEntryDto;
-use golem_common::schema::SchemaValue;
-use golem_common::{agent_key, data_value};
+use golem_client::Error;
+use golem_client::api::RegistryServiceDeployEnvironmentError;
+use golem_common::agent_key;
+use golem_common::model::api::error_code;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, deployment_from_plan};
+use integration_tests::api_error::assert_api_error;
+use integration_tests::registry::{ManualDeployEnv, config_entry};
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::sync::Arc;
@@ -52,40 +53,19 @@ async fn rpc_provided_config_overrides_defaults(
     let component = user
         .component(&env.id, ctx.test_component_file())
         .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent", "RpcLocalConfigAgent"])
         .with_agent_config(
             "LocalConfigAgent",
-            vec![
-                AgentConfigEntryDto {
-                    path: vec!["foo".to_string()],
-                    value: json!(1).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["bar".to_string()],
-                    value: json!("bar").into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "a".to_string()],
-                    value: json!(true).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "b".to_string()],
-                    value: json!([1, 2]).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec![
-                        ctx.case_config_path_segment("aliased-nested"),
-                        "c".to_string(),
-                    ],
-                    value: json!(3).into(),
-                },
-            ],
+            ctx.local_config(json!({
+                "foo": 1,
+                "bar": "bar",
+                "nested": { "a": true, "b": [1, 2] },
+                "aliasedNested": { "c": 3 }
+            })),
         )
         .with_agent_config(
             "RpcLocalConfigAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(2).into(),
-            }],
+            vec![config_entry(&["foo"], json!(2))],
         )
         .store()
         .await?;
@@ -93,20 +73,7 @@ async fn rpc_provided_config_overrides_defaults(
     let agent_id = agent_key!("RpcLocalConfigAgent", "test-agent");
     user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(agent_config) = response);
-
-    let parsed_agent_config: serde_json::Value = serde_json::from_str(&agent_config)?;
+    let parsed_agent_config = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed_agent_config,
@@ -129,81 +96,42 @@ async fn rpc_provided_config_overrides_defaults(
 #[test]
 #[tracing::instrument]
 #[timeout("8m")]
-async fn rpc_can_start_agent_by_providing_config_missing_in_defaults(
+async fn deployment_rejects_missing_required_rpc_callee_config(
     deps: &EnvBasedTestDependencies,
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-
-    let component = user
-        .component(&env.id, ctx.test_component_file())
+    let test = ManualDeployEnv::new(deps).await?;
+    test.user
+        .component(&test.env.id, ctx.test_component_file())
         .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent", "RpcLocalConfigAgent"])
         .with_agent_config(
             "LocalConfigAgent",
-            vec![
-                AgentConfigEntryDto {
-                    path: vec!["bar".to_string()],
-                    value: json!("bar").into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "a".to_string()],
-                    value: json!(true).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "b".to_string()],
-                    value: json!([1, 2]).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec![
-                        ctx.case_config_path_segment("aliased-nested"),
-                        "c".to_string(),
-                    ],
-                    value: json!(3).into(),
-                },
-            ],
+            ctx.local_config(json!({
+                "bar": "bar",
+                "nested": { "a": true, "b": [1, 2] },
+                "aliasedNested": { "c": 3 }
+            })),
         )
         .with_agent_config(
             "RpcLocalConfigAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(2).into(),
-            }],
+            vec![config_entry(&["foo"], json!(2))],
         )
         .store()
         .await?;
 
-    let agent_id = agent_key!("RpcLocalConfigAgent", "test-agent");
-    user.start_agent(&component.id, agent_id.clone()).await?;
-
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(agent_config) = response);
-
-    let parsed_agent_config: serde_json::Value = serde_json::from_str(&agent_config)?;
-
+    let plan = test.plan().await?;
+    let result = test.deploy(&deployment_from_plan(&plan, "0.0.1")).await;
+    assert_api_error(&result, 400, error_code::deployment_validation::FAILED);
+    let Err(Error::Item(RegistryServiceDeployEnvironmentError::Error400(body))) = result else {
+        unreachable!("assert_api_error checked the deployment error");
+    };
     assert_eq!(
-        parsed_agent_config,
-        json!({
-            "foo": 2,
-            "bar": "bar",
-            "nested": {
-                "a": true,
-                "b": [1, 2]
-            },
-            "aliasedNested": {
-                "c": 3
-            }
-        })
+        body.errors,
+        vec![format!(
+            "DEPLOYMENT_VALIDATION_FAILED: Invalid static config in component {} for agent LocalConfigAgent: missing required static config 'foo'",
+            ctx.test_component_name()
+        )]
     );
 
     Ok(())
@@ -222,40 +150,19 @@ async fn rpc_does_not_override_values_of_existing_agent(
     let component = user
         .component(&env.id, ctx.test_component_file())
         .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent", "RpcLocalConfigAgent"])
         .with_agent_config(
             "LocalConfigAgent",
-            vec![
-                AgentConfigEntryDto {
-                    path: vec!["foo".to_string()],
-                    value: json!(1).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["bar".to_string()],
-                    value: json!("bar").into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "a".to_string()],
-                    value: json!(true).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "b".to_string()],
-                    value: json!([1, 2]).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec![
-                        ctx.case_config_path_segment("aliased-nested"),
-                        "c".to_string(),
-                    ],
-                    value: json!(3).into(),
-                },
-            ],
+            ctx.local_config(json!({
+                "foo": 1,
+                "bar": "bar",
+                "nested": { "a": true, "b": [1, 2] },
+                "aliasedNested": { "c": 3 }
+            })),
         )
         .with_agent_config(
             "RpcLocalConfigAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(2).into(),
-            }],
+            vec![config_entry(&["foo"], json!(2))],
         )
         .store()
         .await?;
@@ -266,20 +173,7 @@ async fn rpc_does_not_override_values_of_existing_agent(
     let agent_id = agent_key!("RpcLocalConfigAgent", "test-agent");
     user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(agent_config) = response);
-
-    let parsed_agent_config: serde_json::Value = serde_json::from_str(&agent_config)?;
+    let parsed_agent_config = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed_agent_config,

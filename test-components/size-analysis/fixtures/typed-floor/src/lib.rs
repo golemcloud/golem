@@ -56,11 +56,11 @@ mod unified {
     use bindings::golem::tool::{common::ToolMiddleware, underlying::UnderlyingTool};
 
     impl bindings::exports::golem::api::save_snapshot::Guest for Component {
-        async fn save() -> Snapshot {
-            Snapshot {
+        async fn save() -> Result<Snapshot, String> {
+            Ok(Snapshot {
                 payload: Vec::new(),
                 mime_type: String::new(),
-            }
+            })
         }
     }
 

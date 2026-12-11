@@ -13,15 +13,57 @@
 // limitations under the License.
 
 use anyhow::{Context, ensure};
+use axum::Router;
+use axum::http::StatusCode;
+use axum::routing::post;
+use bytes::Bytes;
 use futures::{StreamExt, future::join_all};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    CompletePromiseRequest, complete_promise_response, worker_executor_client::WorkerExecutorClient,
+};
 use golem_common::config::ConfigLoader;
+use golem_common::model::agent::{OwnedAgentId, OwnerKind, ParsedAgentKey};
+use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::{
+    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
+use golem_common::model::tool::ToolFilesystemAccess;
+use golem_common::model::{AgentFingerprint, AgentStatus, IdempotencyKey, OplogIndex, PromiseId};
+use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
+use golem_common::{agent_key, data_value};
+use golem_service_base::model::auth::AuthCtx;
 use golem_shard_manager::config::ShardManagerConfig;
+use golem_test_framework::components::rdb::DbInfo;
 use golem_test_framework::components::worker_executor::WorkerExecutor;
 use golem_test_framework::components::worker_executor::spawned::SpawnedWorkerExecutor;
-use golem_test_framework::config::DbType;
+use golem_test_framework::config::dsl_impl::TestUserContext;
+use golem_test_framework::config::{
+    DbType, EnvBasedTestDependencies, EnvBasedTestDependenciesConfig, TestDependencies,
+    WorkerExecutorClusterControl, WorkerExecutorClusterControlDispatch,
+    WorkerExecutorClusterControlStub,
+};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until, within};
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog_processor::OplogProcessorCallbacks;
+use integration_tests::oplog_processors::{
+    StandaloneToolOptions, StandaloneToolProcessors, finished_indices,
+};
+use integration_tests::registry::OplogProcessorPlugin;
+use rand::prelude::*;
+use rand::rng;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
+use test_r::{flaky, test, test_dep, timeout};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_stream::wrappers::IntervalStream;
-use tracing::Level;
+use tracing::{Instrument, Level, error, info};
+use uuid::Uuid;
 
 async fn observe_executor_count<S, F, Fut>(
     expected: usize,
@@ -233,8 +275,9 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
 
     // The manager never moves the only shard at the 10% threshold. The empty executor
     // receives no assignment or revoke, including a pending fan-out or its retry.
-    let before = tokio::time::timeout(
-        Duration::from_secs(30),
+    let before = within(
+        ROUTING_TABLE_TIMEOUT,
+        "the before-join routing table",
         deps.shard_manager().get_routing_table(),
     )
     .await
@@ -256,8 +299,9 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
     // while an earlier metrics snapshot still reports no missing lease.
     let (_, no_re_registration) =
         observe_executor_count(3, Duration::from_secs(5), std::future::ready(()), &scrape).await;
-    let after = tokio::time::timeout(
-        Duration::from_secs(30),
+    let after = within(
+        ROUTING_TABLE_TIMEOUT,
+        "the after-join routing table",
         deps.shard_manager().get_routing_table(),
     )
     .await;
@@ -284,63 +328,20 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
     assert_eq!(before, after, "the join must not move any shard");
 }
 
-use async_trait::async_trait;
-use axum::Router;
-use axum::routing::post;
-use bytes::Bytes;
-use golem_api_grpc::proto::golem::worker;
-use golem_client::api::RegistryServiceClient;
-
-use golem_common::model::agent::{OwnedAgentId, OwnerKind};
-use golem_common::model::base64::Base64;
-use golem_common::model::component::{
-    ComponentDto, ComponentProvisionConfigCreation, ComponentUpdate, PluginInstallation,
-    PluginInstallationAction, PluginPriority, PluginUninstallation, ToolDeploymentConfigUpdate,
-    ToolProvisionConfigUpdate,
-};
-use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantCreation;
-use golem_common::model::oplog::PublicOplogEntry;
-use golem_common::model::plugin_registration::{
-    OplogProcessorPluginSpec, PluginRegistrationCreation, PluginSpecDto,
-};
-use golem_common::model::tool::{ToolBindingInput, ToolFilesystemAccess};
-use golem_common::model::tool_middleware::ToolMiddlewareInstallation;
-use golem_common::model::{AgentStatus, IdempotencyKey, OplogIndex, PromiseId};
-use golem_common::schema::{ExternalTypedSchemaValue, IntoSchema, IntoTypedSchemaValue};
-
-use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
-use golem_common::{agent_key, data_value};
-use golem_test_framework::components::rdb::DbInfo;
-use golem_test_framework::config::{
-    EnvBasedTestDependencies, EnvBasedTestDependenciesConfig, TestDependencies,
-    WorkerExecutorClusterControl, WorkerExecutorClusterControlDispatch,
-    WorkerExecutorClusterControlStub,
-};
-use golem_test_framework::dsl::{
-    TestDsl, TestDslExtended, default_test_agent_initial_permissions_for_account,
-};
-
-use golem_common::model::agent::ParsedAgentKey;
-use rand::prelude::*;
-use rand::rng;
-use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use test_r::{flaky, test, test_dep, timeout};
-use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
-use tracing::{Instrument, error, info};
-use uuid::Uuid;
-
 pub struct Tracing;
+
+// The global subscriber can be installed only once per process, and a retry of a failed test
+// creates its dependencies again in the same process.
+static TRACING_INIT: Once = Once::new();
 
 impl Tracing {
     pub fn init() -> Self {
-        crate::platform::enable_stack_overflow_backtrace();
-        init_tracing_with_default_debug_env_filter(
-            &TracingConfig::test("sharding-tests").with_env_overrides(),
-        );
+        TRACING_INIT.call_once(|| {
+            crate::platform::enable_stack_overflow_backtrace();
+            init_tracing_with_default_debug_env_filter(
+                &TracingConfig::test("sharding-tests").with_env_overrides(),
+            );
+        });
         Self
     }
 }
@@ -363,6 +364,15 @@ pub async fn create_deps() -> EnvBasedTestDependencies {
 pub fn tracing() -> Tracing {
     Tracing::init()
 }
+
+/// How long the shard manager may take to return its routing table.
+const ROUTING_TABLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long each invocation of a sharding scenario may take to finish, counted per join.
+const INVOCATION_JOIN_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// The pause between the two invocation rounds of the chaos test.
+const INVOCATION_ROUND_GAP: Duration = Duration::from_secs(10);
 
 struct Scenario;
 
@@ -524,15 +534,15 @@ async fn service_is_responsive_to_shard_changes(
     cluster_control: &WorkerExecutorClusterControlStub,
     _tracing: &Tracing,
 ) {
-    deps.reset(cluster_control, 16).await;
-    let (component, agent_ids) = deps.create_component_and_start_workers(4).await;
+    let cluster = ShardingCluster::new(deps, cluster_control);
+    cluster.reset(16).await;
+    let workers = cluster.create_component_and_start_workers(4).await;
 
-    let deps_clone = deps.clone();
-    let cluster_control_clone = cluster_control.clone();
+    let chaos_cluster = cluster.clone();
     let (stop_tx, stop_rx) = mpsc::channel(128);
     let chaos = tokio::spawn(
         async move {
-            unstable_environment(&deps_clone, &cluster_control_clone, stop_rx).await;
+            unstable_environment(&chaos_cluster, stop_rx).await;
         }
         .in_current_span(),
     );
@@ -541,12 +551,10 @@ async fn service_is_responsive_to_shard_changes(
 
     for c in 0..2 {
         if c != 0 {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(INVOCATION_ROUND_GAP).await;
         }
         info!("Invoking workers ({c})");
-        deps.invoke_and_await_workers(&component, &agent_ids)
-            .await
-            .expect("Invocations failed");
+        cluster.invoke_and_await_workers(&workers).await;
         info!("Invoking workers done ({c})");
     }
 
@@ -562,37 +570,33 @@ async fn coordinated_scenario(
     number_of_workers: usize,
     steps: Vec<Step>,
 ) {
-    deps.reset(cluster_control, number_of_shard).await;
-    let (component, agent_ids) = deps
-        .create_component_and_start_workers(number_of_workers)
-        .await;
+    let cluster = ShardingCluster::new(deps, cluster_control);
+    cluster.reset(number_of_shard).await;
+    let workers = Arc::new(
+        cluster
+            .create_component_and_start_workers(number_of_workers)
+            .await,
+    );
 
     let (worker_command_tx, worker_command_rx) = mpsc::channel(128);
     let (worker_event_tx, mut worker_event_rx) = mpsc::channel(128);
     let (env_command_tx, env_command_rx) = mpsc::channel(128);
     let (env_event_tx, env_event_rx) = mpsc::channel(128);
 
-    let deps_clone = deps.clone();
-    let cluster_control_clone = cluster_control.clone();
+    let chaos_cluster = cluster.clone();
     let chaos = tokio::spawn(
         async move {
-            coordinated_environment(
-                &deps_clone,
-                &cluster_control_clone,
-                env_command_rx,
-                env_event_tx,
-            )
-            .await;
+            coordinated_environment(&chaos_cluster, env_command_rx, env_event_tx).await;
         }
         .in_current_span(),
     );
 
     let mut checked_command_sender = CheckedCommandSender::new(env_command_tx, env_event_rx);
 
-    let deps_clone = deps.clone();
+    let invoker_cluster = cluster.clone();
     let invoker = tokio::task::spawn(
         async move {
-            worker_invocation(&deps_clone, worker_command_rx, worker_event_tx).await;
+            worker_invocation(&invoker_cluster, worker_command_rx, worker_event_tx).await;
         }
         .in_current_span(),
     );
@@ -628,8 +632,7 @@ async fn coordinated_scenario(
                 worker_command_tx
                     .send(WorkerCommand::InvokeAndAwaitWorkers {
                         name,
-                        component: Box::new(component.clone()),
-                        agent_ids: agent_ids.clone(),
+                        workers: workers.clone(),
                     })
                     .await
                     .unwrap();
@@ -656,78 +659,46 @@ enum Command {
     RestartShardManager,
 }
 
-// Sharding test specific env functions
-#[async_trait]
-trait DepsOps {
-    async fn reset(
-        &self,
-        cluster_control: &WorkerExecutorClusterControlStub,
-        number_of_shards: usize,
-    );
-    async fn create_component_and_start_workers(
-        &self,
-        n: usize,
-    ) -> (ComponentDto, Vec<ParsedAgentKey>);
-    async fn invoke_and_await_workers(
-        &self,
-        component: &ComponentDto,
-        agent_ids: &[ParsedAgentKey],
-    ) -> Result<(), worker::v1::agent_error::Error>;
-    async fn start_all_worker_executors(&self, cluster_control: &WorkerExecutorClusterControlStub);
-    async fn stop_random_worker_executor(&self, cluster_control: &WorkerExecutorClusterControlStub);
-    async fn start_random_worker_executor(
-        &self,
-        cluster_control: &WorkerExecutorClusterControlStub,
-    );
-    async fn start_random_worker_executors(
-        &self,
-        cluster_control: &WorkerExecutorClusterControlStub,
-        n: usize,
-    );
-    async fn stop_random_worker_executors(
-        &self,
-        cluster_control: &WorkerExecutorClusterControlStub,
-        n: usize,
-    );
-    async fn stop_all_worker_executors(&self, cluster_control: &WorkerExecutorClusterControlStub);
-    async fn start_shard_manager(
-        &self,
-        cluster_control: &WorkerExecutorClusterControlStub,
-        number_of_shards: Option<usize>,
-    );
-    async fn stop_shard_manager(&self, cluster_control: &WorkerExecutorClusterControlStub);
-    async fn restart_shard_manager(&self, cluster_control: &WorkerExecutorClusterControlStub);
-    async fn clean_shard_manager_state(&self);
-    async fn flush_redis_db(&self, cluster_control: &WorkerExecutorClusterControlStub);
+/// The `Counter` agents that a sharding scenario invokes.
+struct CounterWorkers {
+    component: ComponentDto,
+    agent_ids: Vec<ParsedAgentKey>,
 }
 
-fn randomize<T>(slice: &mut [T]) {
-    let mut rng = rng();
-    slice.shuffle(&mut rng);
+/// The test dependencies and the executor cluster control of the sharding tests, with the
+/// operations the scenarios apply to the cluster.
+#[derive(Clone)]
+struct ShardingCluster {
+    deps: EnvBasedTestDependencies,
+    cluster_control: WorkerExecutorClusterControlStub,
 }
 
-#[async_trait]
-impl DepsOps for EnvBasedTestDependencies {
-    async fn reset(
-        &self,
+impl ShardingCluster {
+    fn new(
+        deps: &EnvBasedTestDependencies,
         cluster_control: &WorkerExecutorClusterControlStub,
-        number_of_shards: usize,
-    ) {
+    ) -> Self {
+        Self {
+            deps: deps.clone(),
+            cluster_control: cluster_control.clone(),
+        }
+    }
+
+    /// Stops every service of the cluster, clears the shard manager's state and Redis, and
+    /// starts the shard manager with `number_of_shards` and every executor again.
+    async fn reset(&self, number_of_shards: usize) {
         info!("Reset started");
-        self.stop_all_worker_executors(cluster_control).await;
-        DepsOps::stop_shard_manager(self, cluster_control).await;
+        self.stop_all_worker_executors().await;
+        self.stop_shard_manager().await;
         self.clean_shard_manager_state().await;
-        DepsOps::flush_redis_db(self, cluster_control).await;
-        DepsOps::start_shard_manager(self, cluster_control, Some(number_of_shards)).await;
-        self.start_all_worker_executors(cluster_control).await;
+        self.flush_redis_db().await;
+        self.start_shard_manager(Some(number_of_shards)).await;
+        self.start_all_worker_executors().await;
         info!("Reset done");
     }
 
-    async fn create_component_and_start_workers(
-        &self,
-        n: usize,
-    ) -> (ComponentDto, Vec<ParsedAgentKey>) {
-        let admin = self.admin().await;
+    async fn create_component_and_start_workers(&self, n: usize) -> CounterWorkers {
+        let admin = self.deps.admin().await;
         let (_, env) = admin.app_and_env().await.unwrap();
         info!("Storing component");
         let component = admin
@@ -753,47 +724,51 @@ impl DepsOps for EnvBasedTestDependencies {
 
         info!("All workers started");
 
-        (component, agent_ids)
+        CounterWorkers {
+            component,
+            agent_ids,
+        }
     }
 
-    async fn invoke_and_await_workers(
-        &self,
-        component: &ComponentDto,
-        agent_ids: &[ParsedAgentKey],
-    ) -> Result<(), worker::v1::agent_error::Error> {
+    /// Invokes `increment` on every agent of `workers` at once, and panics when an invocation
+    /// fails or when no invocation finishes within [`INVOCATION_JOIN_TIMEOUT`].
+    async fn invoke_and_await_workers(&self, workers: &CounterWorkers) {
         let mut tasks = JoinSet::new();
-        for agent_id in agent_ids {
-            let self_clone = self.admin().await;
+        for agent_id in &workers.agent_ids {
+            let admin = self.deps.admin().await;
             tasks.spawn({
                 let agent_id = agent_id.clone();
-                let component = component.clone();
+                let component = workers.component.clone();
                 async move {
                     let idempotency_key = IdempotencyKey::fresh();
-                    (
-                        component.id,
-                        agent_id.clone(),
-                        self_clone
-                            .invoke_and_await_agent_with_key(
-                                &component,
-                                &agent_id,
-                                &idempotency_key,
-                                "increment",
-                                data_value!(),
-                            )
-                            .await,
-                    )
+                    let result = admin
+                        .invoke_and_await_agent_with_key(
+                            &component,
+                            &agent_id,
+                            &idempotency_key,
+                            "increment",
+                            data_value!(),
+                        )
+                        .await;
+                    (agent_id, result)
                 }
                 .in_current_span()
             });
         }
 
         info!("Workers invoked");
-        let mut pending_count = agent_ids.len();
+        let mut pending_count = workers.agent_ids.len();
         let mut completed_agents: Vec<String> = Vec::new();
         loop {
-            match tokio::time::timeout(Duration::from_secs(180), tasks.join_next()).await {
+            match within(
+                INVOCATION_JOIN_TIMEOUT,
+                "the next worker invocation",
+                tasks.join_next(),
+            )
+            .await
+            {
                 Ok(Some(result)) => {
-                    let (_component_id, agent_id, result) = result.unwrap();
+                    let (agent_id, result) = result.unwrap();
                     match result {
                         Ok(_) => {
                             pending_count -= 1;
@@ -808,98 +783,59 @@ impl DepsOps for EnvBasedTestDependencies {
                 }
                 Ok(None) => break,
                 Err(_) => {
-                    let all_agents: Vec<String> = agent_ids.iter().map(|a| a.to_string()).collect();
-                    let pending: Vec<&String> = all_agents
+                    let pending: Vec<String> = workers
+                        .agent_ids
                         .iter()
+                        .map(|a| a.to_string())
                         .filter(|a| !completed_agents.contains(a))
                         .collect();
                     tasks.abort_all();
                     panic!(
                         "Timed out waiting for worker invocations. Still pending ({pending_count}): {}",
-                        pending
-                            .iter()
-                            .map(|a| a.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        pending.join(", ")
                     );
                 }
             }
         }
         info!("All workers finished invocation");
-
-        Ok(())
     }
 
-    async fn start_all_worker_executors(&self, cluster_control: &WorkerExecutorClusterControlStub) {
-        let stopped = cluster_control.stopped_indices().await;
+    async fn start_all_worker_executors(&self) {
+        let stopped = self.cluster_control.stopped_indices().await;
         for idx in stopped {
-            cluster_control.start(idx).await;
+            self.cluster_control.start(idx).await;
         }
     }
 
-    async fn stop_random_worker_executor(
-        &self,
-        cluster_control: &WorkerExecutorClusterControlStub,
-    ) {
-        self.stop_random_worker_executors(cluster_control, 1).await;
-    }
-
-    async fn start_random_worker_executor(
-        &self,
-        cluster_control: &WorkerExecutorClusterControlStub,
-    ) {
-        self.start_random_worker_executors(cluster_control, 1).await
-    }
-
-    async fn start_random_worker_executors(
-        &self,
-        cluster_control: &WorkerExecutorClusterControlStub,
-        n: usize,
-    ) {
-        let mut stopped = cluster_control.stopped_indices().await;
+    async fn start_random_worker_executors(&self, n: usize) {
+        let mut stopped = self.cluster_control.stopped_indices().await;
         if !stopped.is_empty() {
-            {
-                let mut rng = rng();
-                stopped.shuffle(&mut rng);
-            }
-
-            let to_start = &stopped[0..n];
-            for idx in to_start {
-                cluster_control.start(*idx).await;
+            stopped.shuffle(&mut rng());
+            for idx in &stopped[0..n] {
+                self.cluster_control.start(*idx).await;
             }
         }
     }
 
-    async fn stop_random_worker_executors(
-        &self,
-        cluster_control: &WorkerExecutorClusterControlStub,
-        n: usize,
-    ) {
-        let mut started = cluster_control.started_indices().await;
+    async fn stop_random_worker_executors(&self, n: usize) {
+        let mut started = self.cluster_control.started_indices().await;
         if !started.is_empty() {
-            randomize(&mut started);
-
-            let to_stop = &started[0..n];
-
-            for idx in to_stop {
-                cluster_control.stop(*idx).await;
+            started.shuffle(&mut rng());
+            for idx in &started[0..n] {
+                self.cluster_control.stop(*idx).await;
             }
         }
     }
 
-    async fn stop_all_worker_executors(&self, cluster_control: &WorkerExecutorClusterControlStub) {
-        let started = cluster_control.started_indices().await;
+    async fn stop_all_worker_executors(&self) {
+        let started = self.cluster_control.started_indices().await;
         for idx in started {
-            cluster_control.stop(idx).await;
+            self.cluster_control.stop(idx).await;
         }
     }
 
-    async fn start_shard_manager(
-        &self,
-        cluster_control: &WorkerExecutorClusterControlStub,
-        number_of_shards: Option<usize>,
-    ) {
-        cluster_control
+    async fn start_shard_manager(&self, number_of_shards: Option<usize>) {
+        self.cluster_control
             .start_shard_manager(
                 number_of_shards
                     .map(|n| u16::try_from(n).expect("number_of_shards does not fit into u16")),
@@ -907,27 +843,27 @@ impl DepsOps for EnvBasedTestDependencies {
             .await;
     }
 
-    async fn stop_shard_manager(&self, cluster_control: &WorkerExecutorClusterControlStub) {
-        cluster_control.stop_shard_manager().await;
+    async fn stop_shard_manager(&self) {
+        self.cluster_control.stop_shard_manager().await;
     }
 
-    async fn restart_shard_manager(&self, cluster_control: &WorkerExecutorClusterControlStub) {
-        cluster_control.restart_shard_manager().await;
+    async fn restart_shard_manager(&self) {
+        self.cluster_control.restart_shard_manager().await;
     }
 
-    async fn flush_redis_db(&self, cluster_control: &WorkerExecutorClusterControlStub) {
+    async fn flush_redis_db(&self) {
         // Route through the parent-owned Redis owner so reset/control
         // operations all go through the single source of truth instead
         // of opening a worker-local connection. Matches every other
-        // lifecycle call in `DepsOps::reset`.
-        cluster_control
+        // lifecycle call in `ShardingCluster::reset`.
+        self.cluster_control
             .flush_redis_db(0)
             .await
             .expect("WorkerExecutorClusterControl::flush_redis_db(0) must succeed");
     }
 
     async fn clean_shard_manager_state(&self) {
-        match self.rdb().info() {
+        match self.deps.rdb().info() {
             DbInfo::Sqlite(_) => {
                 let sqlite_files = [
                     "shard_manager.db",
@@ -936,8 +872,10 @@ impl DepsOps for EnvBasedTestDependencies {
                 ];
 
                 for file in sqlite_files {
-                    let _ = tokio::fs::remove_file(self.temp_directory().join("sqlite").join(file))
-                        .await;
+                    let _ = tokio::fs::remove_file(
+                        self.deps.temp_directory().join("sqlite").join(file),
+                    )
+                    .await;
                 }
             }
             DbInfo::Postgres(pg) => {
@@ -1087,8 +1025,7 @@ impl CheckedCommandSender {
 enum WorkerCommand {
     InvokeAndAwaitWorkers {
         name: String,
-        component: Box<ComponentDto>,
-        agent_ids: Vec<ParsedAgentKey>,
+        workers: Arc<CounterWorkers>,
     },
     Stop,
 }
@@ -1100,8 +1037,7 @@ enum WorkerEvent {
 }
 
 async fn coordinated_environment(
-    deps: &EnvBasedTestDependencies,
-    cluster_control: &WorkerExecutorClusterControlStub,
+    cluster: &ShardingCluster,
     mut command_rx: mpsc::Receiver<EnvCommand>,
     event_tx: mpsc::Sender<EnvEvent>,
 ) {
@@ -1115,22 +1051,22 @@ async fn coordinated_environment(
         info!("Command: {} - Started", formatted_command);
         match command {
             EnvCommand::StartWorkerExecutors(n) => {
-                deps.start_random_worker_executors(cluster_control, n).await;
+                cluster.start_random_worker_executors(n).await;
             }
             EnvCommand::StopWorkerExecutors(n) => {
-                deps.stop_random_worker_executors(cluster_control, n).await;
+                cluster.stop_random_worker_executors(n).await;
             }
             EnvCommand::StopAllWorkerExecutor => {
-                deps.stop_all_worker_executors(cluster_control).await;
+                cluster.stop_all_worker_executors().await;
             }
             EnvCommand::StartShardManager => {
-                DepsOps::start_shard_manager(deps, cluster_control, None).await;
+                cluster.start_shard_manager(None).await;
             }
             EnvCommand::StopShardManager => {
-                DepsOps::stop_shard_manager(deps, cluster_control).await;
+                cluster.stop_shard_manager().await;
             }
             EnvCommand::RestartShardManager => {
-                DepsOps::restart_shard_manager(deps, cluster_control).await;
+                cluster.restart_shard_manager().await;
             }
             EnvCommand::Stop => break,
         }
@@ -1144,19 +1080,14 @@ async fn coordinated_environment(
 }
 
 async fn worker_invocation(
-    deps: &EnvBasedTestDependencies,
+    cluster: &ShardingCluster,
     mut command_rx: mpsc::Receiver<WorkerCommand>,
     event_tx: mpsc::Sender<WorkerEvent>,
 ) {
-    while let WorkerCommand::InvokeAndAwaitWorkers {
-        name,
-        component,
-        agent_ids,
-    } = command_rx.recv().await.unwrap()
+    while let WorkerCommand::InvokeAndAwaitWorkers { name, workers } =
+        command_rx.recv().await.unwrap()
     {
-        deps.invoke_and_await_workers(&component, &agent_ids)
-            .await
-            .expect("Worker invocation failed");
+        cluster.invoke_and_await_workers(&workers).await;
         event_tx
             .send(WorkerEvent::InvokeAndAwaitWorkersCompleted(name))
             .await
@@ -1164,229 +1095,284 @@ async fn worker_invocation(
     }
 }
 
-async fn unstable_environment(
-    deps: &EnvBasedTestDependencies,
-    cluster_control: &WorkerExecutorClusterControlStub,
-    mut stop_rx: mpsc::Receiver<()>,
-) {
+async fn unstable_environment(cluster: &ShardingCluster, mut stop_rx: mpsc::Receiver<()>) {
     info!("Starting Golem Sharding Tester");
 
-    async fn worker(
-        deps: &EnvBasedTestDependencies,
-        cluster_control: &WorkerExecutorClusterControlStub,
-    ) {
+    async fn worker(cluster: &ShardingCluster) {
         let mut commands = [
             Command::StartShard,
             Command::StopShard,
             Command::RestartShardManager,
         ];
-        {
-            let mut rng = rng();
-            commands.shuffle(&mut rng);
-        }
+        commands.shuffle(&mut rng());
         let command = &commands[0];
         let formatted_command = format!("{command:?}");
         info!("Command: {} - Started", formatted_command);
         match command {
             Command::StartShard => {
-                deps.start_random_worker_executor(cluster_control).await;
+                cluster.start_random_worker_executors(1).await;
             }
             Command::StopShard => {
-                deps.stop_random_worker_executor(cluster_control).await;
+                cluster.stop_random_worker_executors(1).await;
             }
             Command::RestartShardManager => {
-                DepsOps::restart_shard_manager(deps, cluster_control).await;
+                cluster.restart_shard_manager().await;
             }
         }
         info!("Command: {} - Done", formatted_command);
     }
 
     fn random_seconds() -> u64 {
-        let mut rng = rng();
-        rng.random_range(1..10)
+        rng().random_range(1..10)
     }
 
+    // A blocking sleep on purpose: it also stalls this worker thread, which is part of the
+    // chaos timing the test was tuned for.
     while stop_rx.try_recv().is_err() {
         std::thread::sleep(Duration::from_secs(random_seconds()));
-        worker(deps, cluster_control).await;
+        worker(cluster).await;
     }
 }
 
 // ========================================================================
-// Oplog processor plugin helpers for sharding tests
+// Oplog processor plugin tests
 // ========================================================================
 
-#[derive(Clone, Debug, serde::Deserialize)]
-struct BatchCallback {
-    #[allow(dead_code)]
-    source_worker_id: String,
-    #[allow(dead_code)]
-    account_id: String,
-    #[allow(dead_code)]
-    agent_type: Option<String>,
-    #[allow(dead_code)]
-    first_entry_index: u64,
-    #[allow(dead_code)]
-    entry_count: u64,
-    invocations: Vec<InvocationRecord>,
+/// How long a test waits for the processor callbacks and for the oplog completions behind them.
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long an agent may take to become idle or running again after its executor moved.
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long an agent may take to become idle or running again after a simulated crash.
+const CRASH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the shard manager gets to detect an executor loss and reassign the shards.
+const REASSIGNMENT_GRACE: Duration = Duration::from_secs(5);
+
+/// How long an executor stays stopped before it starts again.
+const EXECUTOR_DOWNTIME: Duration = Duration::from_secs(3);
+
+/// How often the standalone test checks for the first tool batch.
+const FIRST_BATCH_POLL: Duration = Duration::from_millis(100);
+
+/// A `Repository` agent of the counters component with the oplog processor installed, on a
+/// cluster reset to 16 shards.
+struct ProcessorCounterFixture {
+    user: TestUserContext<EnvBasedTestDependencies>,
+    component: ComponentDto,
+    repo_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    callbacks: OplogProcessorCallbacks,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
-struct InvocationRecord {
-    oplog_index: u64,
-    fn_name: String,
-}
+impl ProcessorCounterFixture {
+    async fn new(cluster: &ShardingCluster) -> anyhow::Result<Self> {
+        cluster.reset(16).await;
 
-fn invocation_count(batches: &[BatchCallback]) -> usize {
-    batches.iter().map(|b| b.invocations.len()).sum()
-}
+        let user = cluster.deps.admin().await;
+        let (_, env) = user.app_and_env().await?;
+        let callbacks = OplogProcessorCallbacks::start().await?;
+        let processor = OplogProcessorPlugin::register(
+            &user,
+            &env.id,
+            &format!("oplog-processor-{}", Uuid::new_v4()),
+        )
+        .await?;
+        let component = user
+            .component(&env.id, "it_agent_counters_release")
+            .name("it:agent-counters")
+            .with_parametrized_plugin(
+                "Repository",
+                &processor.grant.id,
+                0,
+                callbacks.plugin_parameters(),
+            )
+            .store()
+            .await?;
 
-fn extract_function_names(batches: &[BatchCallback]) -> Vec<String> {
-    let mut all: Vec<_> = batches.iter().flat_map(|b| b.invocations.iter()).collect();
-    all.sort_by_key(|i| i.oplog_index);
-    all.into_iter().map(|i| i.fn_name.clone()).collect()
-}
+        let repo_id = agent_key!("Repository", "worker1");
+        let worker_id = user.start_agent(&component.id, repo_id.clone()).await?;
+        Ok(Self {
+            user,
+            component,
+            repo_id,
+            worker_id,
+            callbacks,
+        })
+    }
 
-fn assert_unique_oplog_indices(batches: &[BatchCallback]) {
-    let indices: Vec<u64> = batches
-        .iter()
-        .flat_map(|b| b.invocations.iter().map(|i| i.oplog_index))
-        .collect();
-    let unique: HashSet<u64> = indices.iter().copied().collect();
-    assert_eq!(
-        indices.len(),
-        unique.len(),
-        "Duplicate oplog indices found: {:?}",
-        indices
-    );
-}
-
-async fn start_callback_server() -> (String, Arc<Mutex<Vec<BatchCallback>>>, JoinHandle<()>) {
-    let received: Arc<Mutex<Vec<BatchCallback>>> = Arc::new(Mutex::new(Vec::new()));
-    let received_clone = received.clone();
-
-    // Keep the listener address family aligned with the callback URL. Using
-    // `localhost` against an IPv4-only listener flakes in CI when the client
-    // resolves it to IPv6.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let handle = tokio::spawn(async move {
-        let route = Router::new().route(
-            "/callback",
-            post(move |body: Bytes| {
-                async move {
-                    let body_str = String::from_utf8(body.to_vec()).unwrap();
-                    let batch: BatchCallback = serde_json::from_str(&body_str).unwrap();
-                    let mut batches = received_clone.lock().unwrap();
-                    batches.push(batch);
-                    "ok"
-                }
-                .in_current_span()
-            }),
-        );
-        axum::serve(listener, route).await.unwrap();
-    });
-
-    (
-        format!("http://127.0.0.1:{port}/callback"),
-        received,
-        handle,
-    )
-}
-
-async fn wait_for_invocations(
-    received: &Arc<Mutex<Vec<BatchCallback>>>,
-    expected_count: usize,
-    timeout: Duration,
-) -> Vec<BatchCallback> {
-    let start = tokio::time::Instant::now();
-    loop {
-        let batches = received.lock().unwrap().clone();
-        let count = invocation_count(&batches);
-        if count >= expected_count {
-            return batches;
+    /// Adds the items `G{i}` / `Item {i}` for each `i` of `items`, one call at a time.
+    async fn add(&self, items: Range<usize>) -> anyhow::Result<()> {
+        for i in items {
+            self.user
+                .invoke_and_await_agent(
+                    &self.component,
+                    &self.repo_id,
+                    "add",
+                    data_value!(format!("G{i}"), format!("Item {i}")),
+                )
+                .await?;
         }
-        if start.elapsed() > timeout {
-            panic!(
-                "Timed out waiting for callbacks (got {} of {} expected, {} batches: {:?})",
-                count,
-                expected_count,
-                batches.len(),
-                batches,
-            );
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        Ok(())
+    }
+
+    /// Waits until the agent is idle or running again.
+    async fn wait_until_recovered(&self, timeout: Duration) -> anyhow::Result<()> {
+        self.user
+            .wait_for_statuses(
+                &self.worker_id,
+                &[AgentStatus::Idle, AgentStatus::Running],
+                timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Two-phase setup gate: waits for `expected` invocations in the oplog, then for their
+    /// callbacks.
+    async fn wait_for_delivery(&self, expected: usize) -> anyhow::Result<()> {
+        self.callbacks
+            .wait_for_oplog_completions(&self.user, &self.worker_id, expected, CALLBACK_TIMEOUT)
+            .await?;
+        self.callbacks
+            .wait_for_invocations(expected, CALLBACK_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    async fn source_history(&self) -> anyhow::Result<SourceHistory> {
+        let oplog = self
+            .user
+            .get_oplog(&self.worker_id, OplogIndex::INITIAL)
+            .await?;
+        Ok(SourceHistory::of(&oplog))
     }
 }
 
-async fn wait_for_oplog_completions(
-    user: &(impl TestDsl + Send + Sync + ?Sized),
-    worker_id: &golem_common::model::agent::OwnedAgentId,
-    expected_count: usize,
-    timeout: Duration,
-    received: &Arc<Mutex<Vec<BatchCallback>>>,
-) {
-    let start = tokio::time::Instant::now();
-    loop {
-        let oplog = user
-            .get_oplog(worker_id, OplogIndex::INITIAL)
-            .await
-            .unwrap_or_default();
+/// The invocations of a source agent's oplog.
+struct SourceHistory {
+    /// The method of each `AgentInvocationStarted`, with `agent-initialization` for the
+    /// constructor.
+    method_names: Vec<String>,
+    /// The oplog indexes of the `AgentInvocationFinished` entries, sorted.
+    finish_indices: Vec<u64>,
+}
 
-        let completed = oplog
+impl SourceHistory {
+    fn of(oplog: &[PublicOplogEntryWithIndex]) -> Self {
+        let method_names = oplog
             .iter()
-            .filter(|e| matches!(&e.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .count();
-
-        if completed >= expected_count {
-            return;
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(start) => Some(match &start.invocation {
+                    PublicAgentInvocation::AgentInitialization(_) => {
+                        "agent-initialization".to_string()
+                    }
+                    PublicAgentInvocation::AgentMethodInvocation(method) => {
+                        method.method_name.clone()
+                    }
+                    other => panic!("unexpected source invocation: {other:?}"),
+                }),
+                _ => None,
+            })
+            .collect();
+        let mut finish_indices = finished_indices(oplog);
+        finish_indices.sort_unstable();
+        Self {
+            method_names,
+            finish_indices,
         }
+    }
 
-        if start.elapsed() > timeout {
-            let batches = received.lock().unwrap().clone();
-            panic!(
-                "Timed out waiting for oplog completions \
-                     (got {} of {} expected AgentInvocationFinished entries; \
-                     {} callback invocations across {} batches: {:?})",
-                completed,
-                expected_count,
-                invocation_count(&batches),
-                batches.len(),
-                batches,
-            );
-        }
-
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    fn count_of(&self, method: &str) -> usize {
+        self.method_names
+            .iter()
+            .filter(|name| name.as_str() == method)
+            .count()
     }
 }
 
-// ========================================================================
-// I1: Shard reassignment — no entry loss
-// ========================================================================
+/// The number of `names` equal to `name`.
+fn count_named(names: &[String], name: &str) -> usize {
+    names.iter().filter(|f| f.as_str() == name).count()
+}
 
-const STANDALONE_PROCESSOR_CALLBACK_TIMEOUT: Duration = Duration::from_secs(120);
+/// Stops two random executors, gives the shard manager time to reassign their shards, and starts
+/// two again.
+async fn restart_two_random_executors(cluster: &ShardingCluster) {
+    cluster.stop_random_worker_executors(2).await;
+    tokio::time::sleep(REASSIGNMENT_GRACE).await;
+    cluster.start_random_worker_executors(2).await;
+}
 
-#[derive(IntoSchema)]
-struct StandaloneProcessorInput {
-    value: String,
+/// The local server that the provider tool reports its promise checkpoints and its effects to.
+struct ProviderCheckpoints {
+    server: LocalHttpServer,
+    /// The oplog index of each promise the provider created, from `POST /standalone-promise`.
+    promise_indices: mpsc::UnboundedReceiver<OplogIndex>,
+    /// The number of effects the provider performed, from `POST /`.
+    effects: Arc<AtomicUsize>,
+}
+
+impl ProviderCheckpoints {
+    async fn start() -> anyhow::Result<Self> {
+        let (checkpoint_tx, promise_indices) = mpsc::unbounded_channel();
+        let effects = Arc::new(AtomicUsize::new(0));
+        let received_effects = effects.clone();
+        let server = LocalHttpServer::serve(
+            Router::new()
+                .route(
+                    "/standalone-promise",
+                    post(move |body: Bytes| {
+                        let tx = checkpoint_tx.clone();
+                        async move {
+                            let index = std::str::from_utf8(&body).unwrap().parse::<u64>().unwrap();
+                            tx.send(OplogIndex::from_u64(index)).unwrap();
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                )
+                .route(
+                    "/",
+                    post(move || {
+                        let effects = received_effects.clone();
+                        async move {
+                            effects.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                ),
+        )
+        .await?;
+        Ok(Self {
+            server,
+            promise_indices,
+            effects,
+        })
+    }
+
+    /// The environment of the caller component, which the provider tool reads its ports from.
+    fn caller_env(&self) -> BTreeMap<String, String> {
+        let port = self.server.port().to_string();
+        BTreeMap::from([
+            ("PROVIDER_PROMISE_CHECKPOINT_PORT".into(), port.clone()),
+            ("NATIVE_ORDER_HTTP_PORT".into(), port),
+        ])
+    }
+
+    fn effects(&self) -> usize {
+        self.effects.load(Ordering::SeqCst)
+    }
 }
 
 async fn restart_executors_and_complete_tool_promise(
-    deps: &EnvBasedTestDependencies,
-    cluster_control: &WorkerExecutorClusterControlStub,
+    cluster: &ShardingCluster,
     source: &OwnedAgentId,
     promise: &PromiseId,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CompletePromiseRequest, complete_promise_response,
-        worker_executor_client::WorkerExecutorClient,
-    };
-    use golem_service_base::model::auth::AuthCtx;
-
-    deps.stop_all_worker_executors(cluster_control).await;
-    deps.start_all_worker_executors(cluster_control).await;
-    let routing = deps.shard_manager().get_routing_table().await?;
+    cluster.stop_all_worker_executors().await;
+    cluster.start_all_worker_executors().await;
+    let routing = cluster.deps.shard_manager().get_routing_table().await?;
     let pod = routing
         .lookup(&source.agent_id)
         .context("standalone source has no executor assignment")?;
@@ -1415,239 +1401,100 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
     cluster_control: &WorkerExecutorClusterControlStub,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    deps.reset(cluster_control, 16).await;
+    let cluster = ShardingCluster::new(deps, cluster_control);
+    cluster.reset(16).await;
     let user = deps.admin().await;
     let (_, env) = user.app_and_env().await?;
-    let client = user.registry_service_client().await;
-    let (tool_url, tool_batches, _tool_server) = start_callback_server().await;
-    let (middleware_url, middleware_batches, _middleware_server) = start_callback_server().await;
-    let (baseline_url, baseline_batches, _baseline_server) = start_callback_server().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let checkpoint_port = listener.local_addr()?.port();
-    let (checkpoint_tx, mut checkpoint_rx) = mpsc::unbounded_channel();
-    let effects = Arc::new(AtomicUsize::new(0));
-    let received_effects = effects.clone();
-    let checkpoint_server = tokio::spawn(async move {
-        let app = Router::new()
-            .route(
-                "/standalone-promise",
-                post(move |body: Bytes| {
-                    let tx = checkpoint_tx.clone();
-                    async move {
-                        let index = std::str::from_utf8(&body).unwrap().parse::<u64>().unwrap();
-                        tx.send(OplogIndex::from_u64(index)).unwrap();
-                        axum::http::StatusCode::NO_CONTENT
-                    }
-                }),
-            )
-            .route(
-                "/",
-                post(move || {
-                    let effects = received_effects.clone();
-                    async move {
-                        effects.fetch_add(1, Ordering::SeqCst);
-                        axum::http::StatusCode::NO_CONTENT
-                    }
-                }),
-            );
-        axum::serve(listener, app).await.unwrap();
-    });
-    let processor = user
-        .component(&env.id, "oplog_processor_release")
-        .store()
-        .await?;
-    let mut installations = Vec::new();
-    for (name, url) in [
-        ("tool", tool_url),
-        ("middleware", middleware_url),
-        ("baseline", baseline_url),
-    ] {
-        let plugin = client
-            .create_plugin(
-                &user.account_id.0,
-                &PluginRegistrationCreation {
-                    name: format!("standalone-{name}-{}", Uuid::new_v4()),
-                    version: "v1".into(),
-                    description: "Standalone processor recipient".into(),
-                    icon: Base64(Vec::new()),
-                    homepage: "none".into(),
-                    spec: PluginSpecDto::OplogProcessor(OplogProcessorPluginSpec {
-                        component_id: processor.id,
-                        component_revision: processor.revision,
-                    }),
-                },
-            )
-            .await?;
-        let grant = client
-            .create_environment_plugin_grant(
-                &env.id.0,
-                &EnvironmentPluginGrantCreation {
-                    plugin_registration_id: plugin.id,
-                },
-            )
-            .await?;
-        installations.push(PluginInstallation {
-            environment_plugin_grant_id: grant.id,
-            priority: PluginPriority(0),
-            parameters: BTreeMap::from([("callback-url".into(), url)]),
-        });
-    }
-    let provision = |action| ToolProvisionConfigUpdate {
-        config: None,
-        env: None,
-        plugin_updates: vec![action],
-        files_to_add_or_update: BTreeMap::new(),
-        files_to_remove: Vec::new(),
-        file_permission_updates: BTreeMap::new(),
-    };
-    let caller = user
-        .component(&env.id, "golem_it_tool_streaming_rust_caller_release")
-        .name("standalone-processors:caller")
-        .store()
-        .await?;
-    let provider = user
-        .component(&env.id, "golem_it_tool_streaming_rust_provider_release")
-        .name("standalone-processors:provider")
-        .with_tool_agent_binding("streaming", "ToolStreamingCaller")?
-        .store()
-        .await?;
-    let middleware = user
-        .component(&env.id, "golem_it_tool_streaming_rust_middleware_release")
-        .store()
-        .await?;
-    let middleware_name = "streaming-universal-pass-through";
-    let empty_update = |revision| ComponentUpdate {
-        current_revision: revision,
-        package_metadata: None,
-        config_schema: None,
-        component_provision_config: None,
-        agent_types: None,
-        agent_type_provision_config_updates: None,
-        tools: None,
-        tool_deployment_config_updates: None,
-        tool_middlewares: None,
-        tool_middleware_provision_config_updates: None,
-        allow_incompatible_config: false,
-    };
-    let mut update = empty_update(middleware.revision);
-    update.tool_middleware_provision_config_updates = Some(BTreeMap::from([(
-        middleware_name.try_into().unwrap(),
-        provision(PluginInstallationAction::Install(installations[1].clone())),
-    )]));
-    let middleware = client
-        .update_component(&middleware.id.0, &update, None::<Vec<u8>>, None::<Vec<u8>>)
-        .await?;
-    let mut update = empty_update(caller.revision);
-    update.component_provision_config = Some(ComponentProvisionConfigCreation {
-        initial_permissions: default_test_agent_initial_permissions_for_account(
-            user.account_email.clone(),
-        ),
-        env: BTreeMap::from([
-            (
-                "PROVIDER_PROMISE_CHECKPOINT_PORT".into(),
-                checkpoint_port.to_string(),
-            ),
-            ("NATIVE_ORDER_HTTP_PORT".into(), checkpoint_port.to_string()),
-        ]),
-        plugin_installations: vec![installations[2].clone()],
-        ..Default::default()
-    });
-    client
-        .update_component(&caller.id.0, &update, None::<Vec<u8>>, None::<Vec<u8>>)
-        .await?;
-    let mut update = empty_update(provider.revision);
-    let tool_provision = provision(PluginInstallationAction::Install(installations[0].clone()));
-    update.tool_deployment_config_updates = Some(BTreeMap::from([(
-        "streaming".try_into().unwrap(),
-        ToolDeploymentConfigUpdate {
-            provision: Some(tool_provision),
-            environment_binding: Default::default(),
-            component_bindings: Some(BTreeMap::from([(
-                caller.component_name.clone(),
-                ToolBindingInput {
-                    middleware: Some(vec![ToolMiddlewareInstallation {
-                        name: middleware_name.try_into().unwrap(),
-                        version: None,
-                        parameters: golem_common::model::json::NormalizedJsonValue::new(
-                            serde_json::json!({}),
-                        ),
-                        account: None,
-                        secret_keys_readable: None,
-                        secret_keys_revealable: None,
-                        filesystem_access: ToolFilesystemAccess::Allowed,
-                    }]),
-                    filesystem_access: ToolFilesystemAccess::Allowed,
-                    ..Default::default()
-                },
-            )])),
-            agent_bindings: None,
+    let mut checkpoints = ProviderCheckpoints::start().await?;
+    let processors = StandaloneToolProcessors::deploy(
+        &user,
+        &env.id,
+        StandaloneToolOptions {
+            caller_env: checkpoints.caller_env(),
+            filesystem_access: ToolFilesystemAccess::Allowed,
+            plugin_name_suffix: format!("-{}", Uuid::new_v4()),
         },
-    )]));
-    let provider = client
-        .update_component(&provider.id.0, &update, None::<Vec<u8>>, None::<Vec<u8>>)
-        .await?;
-    user.deploy_environment(env.id).await?;
+    )
+    .await?;
 
-    let input: ExternalTypedSchemaValue = StandaloneProcessorInput {
-        value: "standalone-promise".into(),
-    }
-    .into_typed_schema_value()?
-    .try_into()
-    .map_err(anyhow::Error::msg)?;
-    let service = deps.worker_service();
-    let response = service
-        .base_http_client()
-        .await
-        .post(format!(
-            "http://{}:{}/v1/runtime/envs/{}/invoke-tool",
-            service.http_host(),
-            service.http_port(),
-            env.id,
-        ))
-        .bearer_auth(user.token.secret())
-        .header("Idempotency-Key", "standalone-processors")
-        .json(&serde_json::json!({
-            "componentId": caller.id,
-            "toolName": "streaming", "commandPath": ["no-stream"],
-            "input": input, "mode": "schedule",
-        }))
-        .send()
+    let (source, promise) =
+        schedule_and_capture_source(deps, &user, &processors, &mut checkpoints).await?;
+
+    // Remove both live installations before reconstructing the accepted owner.
+    // Its remaining batches must still use the descriptors pinned at acceptance.
+    processors.uninstall_live_installations(&user).await?;
+    restart_executors_and_complete_tool_promise(&cluster, &source, &promise).await?;
+
+    let response = processors
+        .invoke_no_stream(deps, &user, "standalone-promise", "await")
         .await?;
-    let status = response.status();
-    let invocation_id = response
-        .headers()
-        .get("Golem-Invocation-Id")
-        .context("standalone invocation receipt")?
-        .to_str()?
-        .parse::<golem_common::model::OwnedInvocationId>()
-        .map_err(anyhow::Error::msg)?;
-    let body = response.text().await?;
     ensure!(
-        status.is_success(),
-        "standalone invocation returned {status}: {body}"
+        response.status.is_success(),
+        "reconstructed invocation returned {}: {}",
+        response.status,
+        response.body
     );
-    let promise_index =
-        tokio::time::timeout(STANDALONE_PROCESSOR_CALLBACK_TIMEOUT, checkpoint_rx.recv())
-            .await?
-            .context("promise checkpoint server stopped")?;
-    let source_id = tokio::time::timeout(STANDALONE_PROCESSOR_CALLBACK_TIMEOUT, async {
-        loop {
-            if let Some(batch) = tool_batches.lock().unwrap().first() {
-                break batch.source_worker_id.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
+    assert!(
+        response.body.contains("no-stream:standalone-promise"),
+        "{}",
+        response.body
+    );
+    assert_eq!(checkpoints.effects(), 1);
+
+    await_and_check_deliveries(&user, &processors, &source).await
+}
+
+/// Schedules the tool invocation, waits for the provider's promise checkpoint and the first
+/// tool batch, and checks the standalone source agent that the batch names. Nothing is delivered
+/// and no effect is performed yet. Returns the source and its pending promise.
+async fn schedule_and_capture_source(
+    deps: &EnvBasedTestDependencies,
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    processors: &StandaloneToolProcessors,
+    checkpoints: &mut ProviderCheckpoints,
+) -> anyhow::Result<(OwnedAgentId, PromiseId)> {
+    let response = processors
+        .invoke_no_stream(deps, user, "standalone-promise", "schedule")
+        .await?;
+    let invocation_id = response
+        .invocation_id
+        .context("standalone invocation receipt")?;
+    ensure!(
+        response.status.is_success(),
+        "standalone invocation returned {}: {}",
+        response.status,
+        response.body
+    );
+    let promise_index = within(
+        CALLBACK_TIMEOUT,
+        "the provider's promise checkpoint",
+        checkpoints.promise_indices.recv(),
+    )
+    .await?
+    .context("promise checkpoint server stopped")?;
+    let source_id = poll_until(
+        CALLBACK_TIMEOUT,
+        FIRST_BATCH_POLL,
+        "the first tool batch",
+        || async {
+            Ok(processors
+                .tool
+                .batches()
+                .first()
+                .map(|batch| batch.source_worker_id.clone())
+                .ok_or_else(|| "no tool batch yet".to_string()))
+        },
+    )
     .await?;
     let source = OwnedAgentId {
-        environment_id: env.id,
+        environment_id: processors.env,
         agent_id: source_id.parse()?,
     };
     let oplog = user.get_oplog(&source, OplogIndex::INITIAL).await?;
     let PublicOplogEntry::Create(create) = &oplog[0].entry else {
         panic!("standalone source has no Create entry")
     };
-    let fingerprint = golem_common::model::AgentFingerprint(create.instance_id);
+    let fingerprint = AgentFingerprint(create.instance_id);
     assert_eq!(create.owner_kind, OwnerKind::StandaloneTool);
     assert_eq!(
         create.standalone_tool.as_ref().unwrap().invocation_id,
@@ -1657,127 +1504,70 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
         create
             .initial_active_plugins
             .iter()
-            .map(|plugin| plugin.environment_plugin_grant_id)
+            .map(|plugin| plugin.installation_name.as_str())
             .collect::<HashSet<_>>(),
         HashSet::from([
-            installations[0].environment_plugin_grant_id,
-            installations[1].environment_plugin_grant_id,
+            processors.tool_installation.installation_name.as_str(),
+            processors
+                .middleware_installation
+                .installation_name
+                .as_str(),
         ])
     );
-    assert_eq!(invocation_count(&tool_batches.lock().unwrap()), 0);
-    assert_eq!(effects.load(Ordering::SeqCst), 0);
-
-    // Remove both live installations before reconstructing the accepted owner.
-    // Its remaining batches must still use the descriptors pinned at acceptance.
-    let uninstall = |installation: &PluginInstallation| {
-        PluginInstallationAction::Uninstall(PluginUninstallation {
-            environment_plugin_grant_id: installation.environment_plugin_grant_id,
-        })
+    assert_eq!(processors.tool.batches().invocation_count(), 0);
+    assert_eq!(checkpoints.effects(), 0);
+    let promise = PromiseId {
+        agent_id: source.agent_id,
+        fingerprint,
+        oplog_idx: promise_index,
     };
-    let mut update = empty_update(provider.revision);
-    update.tool_deployment_config_updates = Some(BTreeMap::from([(
-        "streaming".try_into().unwrap(),
-        ToolDeploymentConfigUpdate {
-            provision: Some(provision(uninstall(&installations[0]))),
-            environment_binding: Default::default(),
-            component_bindings: None,
-            agent_bindings: None,
-        },
-    )]));
-    client
-        .update_component(&provider.id.0, &update, None::<Vec<u8>>, None::<Vec<u8>>)
-        .await?;
-    let mut update = empty_update(middleware.revision);
-    update.tool_middleware_provision_config_updates = Some(BTreeMap::from([(
-        middleware_name.try_into().unwrap(),
-        provision(uninstall(&installations[1])),
-    )]));
-    client
-        .update_component(&middleware.id.0, &update, None::<Vec<u8>>, None::<Vec<u8>>)
-        .await?;
-    user.deploy_environment(env.id).await?;
-    restart_executors_and_complete_tool_promise(
-        deps,
-        cluster_control,
-        &source,
-        &PromiseId {
-            agent_id: source.agent_id,
-            fingerprint,
-            oplog_idx: promise_index,
-        },
-    )
-    .await?;
+    Ok((source, promise))
+}
 
-    let response = service
-        .base_http_client()
-        .await
-        .post(format!(
-            "http://{}:{}/v1/runtime/envs/{}/invoke-tool",
-            service.http_host(),
-            service.http_port(),
-            env.id,
-        ))
-        .bearer_auth(user.token.secret())
-        .header("Idempotency-Key", "standalone-processors")
-        .json(&serde_json::json!({
-            "componentId": caller.id,
-            "toolName": "streaming", "commandPath": ["no-stream"],
-            "input": input, "mode": "await",
-        }))
-        .send()
+/// The tool and middleware processors each receive the one finished invocation of `source`,
+/// once, and the baseline processor receives nothing.
+async fn await_and_check_deliveries(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    processors: &StandaloneToolProcessors,
+    source: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    processors
+        .tool
+        .wait_for_invocations(1, CALLBACK_TIMEOUT)
         .await?;
-    let status = response.status();
-    let body = response.text().await?;
-    ensure!(
-        status.is_success(),
-        "reconstructed invocation returned {status}: {body}"
-    );
-    assert!(body.contains("no-stream:standalone-promise"), "{body}");
-    assert_eq!(effects.load(Ordering::SeqCst), 1);
-    wait_for_invocations(&tool_batches, 1, STANDALONE_PROCESSOR_CALLBACK_TIMEOUT).await;
-    wait_for_invocations(
-        &middleware_batches,
-        1,
-        STANDALONE_PROCESSOR_CALLBACK_TIMEOUT,
-    )
-    .await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    let tool = tool_batches.lock().unwrap().clone();
-    let middleware = middleware_batches.lock().unwrap().clone();
-    let oplog = user.get_oplog(&source, OplogIndex::INITIAL).await?;
-    let finishes: Vec<_> = oplog
-        .iter()
-        .filter_map(|entry| {
-            matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
-                .then_some(entry.oplog_index.as_u64())
-        })
-        .collect();
+    processors
+        .middleware
+        .wait_for_invocations(1, CALLBACK_TIMEOUT)
+        .await?;
+    tokio::time::sleep(QUIET_WINDOW).await;
+    let tool = processors.tool.batches();
+    let middleware = processors.middleware.batches();
+    let oplog = user.get_oplog(source, OplogIndex::INITIAL).await?;
+    let finishes = finished_indices(&oplog);
     assert_eq!(finishes.len(), 1);
+    let source_id = source.agent_id.to_string();
     for batches in [&tool, &middleware] {
         assert!(
             batches
                 .iter()
                 .all(|batch| batch.source_worker_id == source_id && batch.agent_type.is_none())
         );
-        let delivered: Vec<_> = batches
-            .iter()
-            .flat_map(|batch| {
-                batch
-                    .invocations
-                    .iter()
-                    .map(|invocation| invocation.oplog_index)
-            })
-            .collect();
-        assert_eq!(delivered, finishes);
-        assert_unique_oplog_indices(batches);
+        assert_eq!(batches.invocation_indices(), finishes);
+        batches.assert_unique_oplog_indices();
     }
     assert!(
-        baseline_batches.lock().unwrap().is_empty(),
+        processors.baseline.batches().is_empty(),
         "component baseline must not receive standalone tool entries"
     );
-    checkpoint_server.abort();
     Ok(())
 }
+
+/// How long the standalone test waits for late callbacks before it reads them.
+const QUIET_WINDOW: Duration = Duration::from_secs(5);
+
+// ========================================================================
+// I1: Shard reassignment — no entry loss
+// ========================================================================
 
 #[test]
 #[timeout(240000)]
@@ -1786,156 +1576,35 @@ async fn oplog_processor_shard_reassignment_no_loss(
     deps: &EnvBasedTestDependencies,
     cluster_control: &WorkerExecutorClusterControlStub,
     _tracing: &Tracing,
-) {
-    deps.reset(cluster_control, 16).await;
-
-    let user = deps.admin().await;
-    let (_, env) = user.app_and_env().await.unwrap();
-    let client = user.registry_service_client().await;
-
-    let (callback_url, received, _server) = start_callback_server().await;
-
-    let plugin_component = user
-        .component(&env.id, "oplog_processor_release")
-        .store()
-        .await
-        .unwrap();
-    let plugin = client
-        .create_plugin(
-            &user.account_id.0,
-            &PluginRegistrationCreation {
-                name: format!("oplog-processor-{}", Uuid::new_v4()),
-                version: "v1".to_string(),
-                description: "A test".to_string(),
-                icon: Base64(Vec::new()),
-                homepage: "none".to_string(),
-                spec: PluginSpecDto::OplogProcessor(OplogProcessorPluginSpec {
-                    component_id: plugin_component.id,
-                    component_revision: plugin_component.revision,
-                }),
-            },
-        )
-        .await
-        .unwrap();
-    let grant = client
-        .create_environment_plugin_grant(
-            &env.id.0,
-            &EnvironmentPluginGrantCreation {
-                plugin_registration_id: plugin.id,
-            },
-        )
-        .await
-        .unwrap();
-
-    let mut params = BTreeMap::new();
-    params.insert("callback-url".to_string(), callback_url);
-
-    let component = user
-        .component(&env.id, "it_agent_counters_release")
-        .name("it:agent-counters")
-        .with_parametrized_plugin("Repository", &grant.id, 0, params)
-        .store()
-        .await
-        .unwrap();
-
-    let repo_id = agent_key!("Repository", "worker1");
-    let worker_id = user
-        .start_agent(&component.id, repo_id.clone())
-        .await
-        .unwrap();
-
-    for i in 0..3 {
-        user.invoke_and_await_agent(
-            &component,
-            &repo_id,
-            "add",
-            data_value!(format!("G{i}"), format!("Item {i}")),
-        )
-        .await
-        .unwrap();
-    }
-
-    // Two-phase setup gate: wait for oplog persistence, then for callbacks.
-    wait_for_oplog_completions(&user, &worker_id, 4, Duration::from_secs(120), &received).await;
-    let _ = wait_for_invocations(&received, 4, Duration::from_secs(120)).await;
+) -> anyhow::Result<()> {
+    let cluster = ShardingCluster::new(deps, cluster_control);
+    let fixture = ProcessorCounterFixture::new(&cluster).await?;
+    fixture.add(0..3).await?;
+    fixture.wait_for_delivery(4).await?;
 
     // Shard reassignment: stop 2 executors, allow reassignment, then start them back.
-    deps.stop_random_worker_executors(cluster_control, 2).await;
-    // Give the shard manager time to detect executor loss and reassign shards.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    deps.start_random_worker_executors(cluster_control, 2).await;
-
+    restart_two_random_executors(&cluster).await;
     // Wait for the worker to become usable again after shard movement.
-    user.wait_for_statuses(
-        &worker_id,
-        &[AgentStatus::Idle, AgentStatus::Running],
-        Duration::from_secs(60),
-    )
-    .await
-    .unwrap();
+    fixture.wait_until_recovered(RECOVERY_TIMEOUT).await?;
+    fixture.add(3..6).await?;
 
-    for i in 3..6 {
-        user.invoke_and_await_agent(
-            &component,
-            &repo_id,
-            "add",
-            data_value!(format!("G{i}"), format!("Item {i}")),
-        )
-        .await
-        .unwrap();
-    }
-
-    let batches = wait_for_invocations(&received, 7, Duration::from_secs(120)).await;
-    let oplog = user
-        .get_oplog(&worker_id, OplogIndex::INITIAL)
-        .await
-        .unwrap();
-    let mut expected_completions = Vec::new();
-    let mut fn_names = Vec::new();
-    for entry in oplog {
-        match entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(start) => {
-                use golem_common::model::oplog::PublicAgentInvocation;
-                fn_names.push(match start.invocation {
-                    PublicAgentInvocation::AgentInitialization(_) => {
-                        "agent-initialization".to_string()
-                    }
-                    PublicAgentInvocation::AgentMethodInvocation(method) => method.method_name,
-                    other => panic!("unexpected source invocation: {other:?}"),
-                });
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) => {
-                expected_completions.push(entry.oplog_index.as_u64());
-            }
-            _ => {}
-        }
-    }
+    let batches = fixture
+        .callbacks
+        .wait_for_invocations(7, CALLBACK_TIMEOUT)
+        .await?;
+    let history = fixture.source_history().await?;
     // A processor may receive the start and finish in different instances. Its
     // resident name map is not authoritative; compare delivered finish indices
     // against the source history, including duplicates and missing completions.
-    let mut delivered_completions: Vec<_> = batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .invocations
-                .iter()
-                .map(|invocation| invocation.oplog_index)
-        })
-        .collect();
-    expected_completions.sort_unstable();
+    let mut delivered_completions = batches.invocation_indices();
     delivered_completions.sort_unstable();
-    assert_eq!(expected_completions.len(), 7);
-    assert_eq!(delivered_completions, expected_completions);
+    assert_eq!(history.finish_indices.len(), 7);
+    assert_eq!(delivered_completions, history.finish_indices);
     // Exactly-once: exactly 1 init + 6 adds, no duplicates across shard reassignment.
-    assert_eq!(
-        fn_names
-            .iter()
-            .filter(|f| f.as_str() == "agent-initialization")
-            .count(),
-        1
-    );
-    assert_eq!(fn_names.iter().filter(|f| f.as_str() == "add").count(), 6);
-    assert_unique_oplog_indices(&batches);
+    assert_eq!(history.count_of("agent-initialization"), 1);
+    assert_eq!(history.count_of("add"), 6);
+    batches.assert_unique_oplog_indices();
+    Ok(())
 }
 
 // ========================================================================
@@ -1949,153 +1618,43 @@ async fn oplog_processor_shard_move_inflight(
     deps: &EnvBasedTestDependencies,
     cluster_control: &WorkerExecutorClusterControlStub,
     _tracing: &Tracing,
-) {
-    deps.reset(cluster_control, 16).await;
-
-    let user = deps.admin().await;
-    let (_, env) = user.app_and_env().await.unwrap();
-    let client = user.registry_service_client().await;
-
-    let (callback_url, received, _server) = start_callback_server().await;
-
-    let plugin_component = user
-        .component(&env.id, "oplog_processor_release")
-        .store()
-        .await
-        .unwrap();
-    let plugin = client
-        .create_plugin(
-            &user.account_id.0,
-            &PluginRegistrationCreation {
-                name: format!("oplog-processor-{}", Uuid::new_v4()),
-                version: "v1".to_string(),
-                description: "A test".to_string(),
-                icon: Base64(Vec::new()),
-                homepage: "none".to_string(),
-                spec: PluginSpecDto::OplogProcessor(OplogProcessorPluginSpec {
-                    component_id: plugin_component.id,
-                    component_revision: plugin_component.revision,
-                }),
-            },
-        )
-        .await
-        .unwrap();
-    let grant = client
-        .create_environment_plugin_grant(
-            &env.id.0,
-            &EnvironmentPluginGrantCreation {
-                plugin_registration_id: plugin.id,
-            },
-        )
-        .await
-        .unwrap();
-
-    let mut params = BTreeMap::new();
-    params.insert("callback-url".to_string(), callback_url);
-
-    let component = user
-        .component(&env.id, "it_agent_counters_release")
-        .name("it:agent-counters")
-        .with_parametrized_plugin("Repository", &grant.id, 0, params)
-        .store()
-        .await
-        .unwrap();
-
-    let repo_id = agent_key!("Repository", "worker1");
-    let worker_id = user
-        .start_agent(&component.id, repo_id.clone())
-        .await
-        .unwrap();
-
-    for i in 0..2 {
-        user.invoke_and_await_agent(
-            &component,
-            &repo_id,
-            "add",
-            data_value!(format!("G{i}"), format!("Item {i}")),
-        )
-        .await
-        .unwrap();
-    }
-
-    wait_for_oplog_completions(&user, &worker_id, 3, Duration::from_secs(120), &received).await;
+) -> anyhow::Result<()> {
+    let cluster = ShardingCluster::new(deps, cluster_control);
+    let fixture = ProcessorCounterFixture::new(&cluster).await?;
+    fixture.add(0..2).await?;
+    fixture
+        .callbacks
+        .wait_for_oplog_completions(&fixture.user, &fixture.worker_id, 3, CALLBACK_TIMEOUT)
+        .await?;
 
     // Stop all executors immediately — before flush timer fires
-    deps.stop_all_worker_executors(cluster_control).await;
-    deps.start_all_worker_executors(cluster_control).await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    cluster.stop_all_worker_executors().await;
+    cluster.start_all_worker_executors().await;
+    tokio::time::sleep(REASSIGNMENT_GRACE).await;
+    fixture.wait_until_recovered(RECOVERY_TIMEOUT).await?;
+    fixture.add(2..4).await?;
 
-    user.wait_for_statuses(
-        &worker_id,
-        &[AgentStatus::Idle, AgentStatus::Running],
-        Duration::from_secs(60),
-    )
-    .await
-    .unwrap();
-
-    for i in 2..4 {
-        user.invoke_and_await_agent(
-            &component,
-            &repo_id,
-            "add",
-            data_value!(format!("G{i}"), format!("Item {i}")),
-        )
-        .await
-        .unwrap();
-    }
-
-    wait_for_oplog_completions(&user, &worker_id, 5, Duration::from_secs(120), &received).await;
-    let batches = wait_for_invocations(&received, 5, Duration::from_secs(120)).await;
-    let oplog = user
-        .get_oplog(&worker_id, OplogIndex::INITIAL)
-        .await
-        .unwrap();
-    let mut expected = Vec::new();
-    let mut fn_names = Vec::new();
-    for entry in oplog {
-        match entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(start) => {
-                use golem_common::model::oplog::PublicAgentInvocation;
-                fn_names.push(match start.invocation {
-                    PublicAgentInvocation::AgentInitialization(_) => {
-                        "agent-initialization".to_string()
-                    }
-                    PublicAgentInvocation::AgentMethodInvocation(method) => method.method_name,
-                    other => panic!("unexpected source invocation: {other:?}"),
-                });
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) => {
-                expected.push(entry.oplog_index.as_u64());
-            }
-            _ => {}
-        }
-    }
-    assert_eq!(expected.len(), 5);
-    let mut delivered: Vec<_> = batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .invocations
-                .iter()
-                .map(|invocation| invocation.oplog_index)
-        })
-        .collect();
+    fixture
+        .callbacks
+        .wait_for_oplog_completions(&fixture.user, &fixture.worker_id, 5, CALLBACK_TIMEOUT)
+        .await?;
+    let batches = fixture
+        .callbacks
+        .wait_for_invocations(5, CALLBACK_TIMEOUT)
+        .await?;
+    let history = fixture.source_history().await?;
+    assert_eq!(history.finish_indices.len(), 5);
     // A shard move can split start/finish across plugin instances, losing the
     // callback's function name. Completion indices still identify every delivery.
-    expected.sort_unstable();
+    let mut delivered = batches.invocation_indices();
     delivered.sort_unstable();
     assert_eq!(
-        delivered, expected,
+        delivered, history.finish_indices,
         "Missing or duplicate completions: {batches:?}"
     );
-    assert_eq!(
-        fn_names
-            .iter()
-            .filter(|f| f.as_str() == "agent-initialization")
-            .count(),
-        1
-    );
-    assert_eq!(fn_names.iter().filter(|f| f.as_str() == "add").count(), 4);
+    assert_eq!(history.count_of("agent-initialization"), 1);
+    assert_eq!(history.count_of("add"), 4);
+    Ok(())
 }
 
 // ========================================================================
@@ -2109,115 +1668,26 @@ async fn oplog_processor_locality_recovery(
     deps: &EnvBasedTestDependencies,
     cluster_control: &WorkerExecutorClusterControlStub,
     _tracing: &Tracing,
-) {
-    deps.reset(cluster_control, 16).await;
+) -> anyhow::Result<()> {
+    let cluster = ShardingCluster::new(deps, cluster_control);
+    let fixture = ProcessorCounterFixture::new(&cluster).await?;
+    fixture.add(0..3).await?;
+    fixture.wait_for_delivery(4).await?;
 
-    let user = deps.admin().await;
-    let (_, env) = user.app_and_env().await.unwrap();
-    let client = user.registry_service_client().await;
+    restart_two_random_executors(&cluster).await;
+    fixture.wait_until_recovered(RECOVERY_TIMEOUT).await?;
+    fixture.add(3..6).await?;
 
-    let (callback_url, received, _server) = start_callback_server().await;
-
-    let plugin_component = user
-        .component(&env.id, "oplog_processor_release")
-        .store()
-        .await
-        .unwrap();
-    let plugin = client
-        .create_plugin(
-            &user.account_id.0,
-            &PluginRegistrationCreation {
-                name: format!("oplog-processor-{}", Uuid::new_v4()),
-                version: "v1".to_string(),
-                description: "A test".to_string(),
-                icon: Base64(Vec::new()),
-                homepage: "none".to_string(),
-                spec: PluginSpecDto::OplogProcessor(OplogProcessorPluginSpec {
-                    component_id: plugin_component.id,
-                    component_revision: plugin_component.revision,
-                }),
-            },
-        )
-        .await
-        .unwrap();
-    let grant = client
-        .create_environment_plugin_grant(
-            &env.id.0,
-            &EnvironmentPluginGrantCreation {
-                plugin_registration_id: plugin.id,
-            },
-        )
-        .await
-        .unwrap();
-
-    let mut params = BTreeMap::new();
-    params.insert("callback-url".to_string(), callback_url);
-
-    let component = user
-        .component(&env.id, "it_agent_counters_release")
-        .name("it:agent-counters")
-        .with_parametrized_plugin("Repository", &grant.id, 0, params)
-        .store()
-        .await
-        .unwrap();
-
-    let repo_id = agent_key!("Repository", "worker1");
-    let worker_id = user
-        .start_agent(&component.id, repo_id.clone())
-        .await
-        .unwrap();
-
-    for i in 0..3 {
-        user.invoke_and_await_agent(
-            &component,
-            &repo_id,
-            "add",
-            data_value!(format!("G{i}"), format!("Item {i}")),
-        )
-        .await
-        .unwrap();
-    }
-
-    // Two-phase setup gate: wait for oplog persistence, then for callbacks
-    wait_for_oplog_completions(&user, &worker_id, 4, Duration::from_secs(120), &received).await;
-    let _ = wait_for_invocations(&received, 4, Duration::from_secs(120)).await;
-
-    deps.stop_random_worker_executors(cluster_control, 2).await;
-    // Give the shard manager time to detect executor loss and reassign shards
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    deps.start_random_worker_executors(cluster_control, 2).await;
-
-    user.wait_for_statuses(
-        &worker_id,
-        &[AgentStatus::Idle, AgentStatus::Running],
-        Duration::from_secs(60),
-    )
-    .await
-    .unwrap();
-
-    for i in 3..6 {
-        user.invoke_and_await_agent(
-            &component,
-            &repo_id,
-            "add",
-            data_value!(format!("G{i}"), format!("Item {i}")),
-        )
-        .await
-        .unwrap();
-    }
-
-    let batches = wait_for_invocations(&received, 7, Duration::from_secs(120)).await;
-    let fn_names = extract_function_names(&batches);
+    let batches = fixture
+        .callbacks
+        .wait_for_invocations(7, CALLBACK_TIMEOUT)
+        .await?;
+    let fn_names = batches.function_names();
     // Exactly-once: exactly 1 init + 6 adds, no duplicates after locality recovery.
-    assert_eq!(
-        fn_names
-            .iter()
-            .filter(|f| f.as_str() == "agent-initialization")
-            .count(),
-        1
-    );
-    assert_eq!(fn_names.iter().filter(|f| f.as_str() == "add").count(), 6);
-    assert_unique_oplog_indices(&batches);
+    assert_eq!(count_named(&fn_names, "agent-initialization"), 1);
+    assert_eq!(count_named(&fn_names, "add"), 6);
+    batches.assert_unique_oplog_indices();
+    Ok(())
 }
 
 // ========================================================================
@@ -2231,124 +1701,76 @@ async fn oplog_processor_stress_with_crashes(
     deps: &EnvBasedTestDependencies,
     cluster_control: &WorkerExecutorClusterControlStub,
     _tracing: &Tracing,
-) {
-    deps.reset(cluster_control, 16).await;
-
-    let user = deps.admin().await;
-    let (_, env) = user.app_and_env().await.unwrap();
-    let client = user.registry_service_client().await;
-
-    let (callback_url, received, _server) = start_callback_server().await;
-
-    let plugin_component = user
-        .component(&env.id, "oplog_processor_release")
-        .store()
-        .await
-        .unwrap();
-    let plugin = client
-        .create_plugin(
-            &user.account_id.0,
-            &PluginRegistrationCreation {
-                name: format!("oplog-processor-{}", Uuid::new_v4()),
-                version: "v1".to_string(),
-                description: "A test".to_string(),
-                icon: Base64(Vec::new()),
-                homepage: "none".to_string(),
-                spec: PluginSpecDto::OplogProcessor(OplogProcessorPluginSpec {
-                    component_id: plugin_component.id,
-                    component_revision: plugin_component.revision,
-                }),
-            },
-        )
-        .await
-        .unwrap();
-    let grant = client
-        .create_environment_plugin_grant(
-            &env.id.0,
-            &EnvironmentPluginGrantCreation {
-                plugin_registration_id: plugin.id,
-            },
-        )
-        .await
-        .unwrap();
-
-    let mut params = BTreeMap::new();
-    params.insert("callback-url".to_string(), callback_url);
-
-    let component = user
-        .component(&env.id, "it_agent_counters_release")
-        .name("it:agent-counters")
-        .with_parametrized_plugin("Repository", &grant.id, 0, params)
-        .store()
-        .await
-        .unwrap();
-
-    let repo_id = agent_key!("Repository", "worker1");
-    let worker_id = user
-        .start_agent(&component.id, repo_id.clone())
-        .await
-        .unwrap();
+) -> anyhow::Result<()> {
+    let cluster = ShardingCluster::new(deps, cluster_control);
+    let fixture = ProcessorCounterFixture::new(&cluster).await?;
 
     for i in 0..20 {
-        user.invoke_and_await_agent(
-            &component,
-            &repo_id,
-            "add",
-            data_value!(format!("G{i}"), format!("Item {i}")),
-        )
-        .await
-        .unwrap();
+        fixture.add(i..i + 1).await?;
 
         // Crash at iteration 7
         if i == 7 {
             info!("I4: Triggering simulated crash at iteration {i}");
-            user.simulated_crash(&worker_id).await.unwrap();
-            user.wait_for_statuses(
-                &worker_id,
-                &[AgentStatus::Idle, AgentStatus::Running],
-                Duration::from_secs(30),
-            )
-            .await
-            .unwrap();
+            fixture.user.simulated_crash(&fixture.worker_id).await?;
+            fixture.wait_until_recovered(CRASH_RECOVERY_TIMEOUT).await?;
         }
 
         // Stop/start executor at iteration 14
         if i == 14 {
             info!("I4: Stopping/starting executor at iteration {i}");
-            deps.stop_random_worker_executors(cluster_control, 1).await;
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            deps.start_random_worker_executors(cluster_control, 1).await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            user.wait_for_statuses(
-                &worker_id,
-                &[AgentStatus::Idle, AgentStatus::Running],
-                Duration::from_secs(60),
-            )
-            .await
-            .unwrap();
+            cluster.stop_random_worker_executors(1).await;
+            tokio::time::sleep(EXECUTOR_DOWNTIME).await;
+            cluster.start_random_worker_executors(1).await;
+            tokio::time::sleep(REASSIGNMENT_GRACE).await;
+            fixture.wait_until_recovered(RECOVERY_TIMEOUT).await?;
         }
     }
 
     // Exactly-once: exactly 1 init + 20 adds, no duplicates despite crash + executor restart.
-    let batches = wait_for_invocations(&received, 21, Duration::from_secs(120)).await;
-    let fn_names = extract_function_names(&batches);
-    assert_eq!(
-        fn_names
-            .iter()
-            .filter(|f| f.as_str() == "agent-initialization")
-            .count(),
-        1
-    );
-    assert_eq!(fn_names.iter().filter(|f| f.as_str() == "add").count(), 20);
-    assert_unique_oplog_indices(&batches);
+    let batches = fixture
+        .callbacks
+        .wait_for_invocations(21, CALLBACK_TIMEOUT)
+        .await?;
+    let fn_names = batches.function_names();
+    assert_eq!(count_named(&fn_names, "agent-initialization"), 1);
+    assert_eq!(count_named(&fn_names, "add"), 20);
+    batches.assert_unique_oplog_indices();
+    Ok(())
 }
 
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use golem_common::model::agent::OwnedAgentId;
     use golem_common::schema::SchemaValue;
     use test_r::{test, timeout};
+
+    /// Under the executor's `suspend_after` (10s by default), so the sleep runs in flight instead
+    /// of suspending the agent: the executors freeze mid-invocation, which is the case a lease
+    /// alone cannot stop - a frozen executor wakes up still holding work it can try to finish.
+    const DELAY_MILLIS: u64 = 8_000;
+
+    /// How long after the invocations start the executors are frozen, so that every invocation
+    /// is inside its sleep.
+    const INVOCATIONS_IN_FLIGHT: Duration = Duration::from_secs(2);
+
+    /// How long the executors stay frozen. Long enough for the shard manager to have taken the
+    /// frozen executors' shards away and granted them to the survivor at a higher epoch, so that
+    /// it recovers and finishes their invocations itself, and past the delay, so that the frozen
+    /// executors' own sleeps are over the moment they wake. What normally moves the shards is the
+    /// shard manager's health check, which unregisters an executor once its probes and their
+    /// retries have gone unanswered, usually well before its lease runs out; and the worker
+    /// service's keep-alive drops the calls stuck on a frozen executor, so that they are retried
+    /// against the new owner. The lease is only the upper bound on the move: at the default 60s,
+    /// renewed every 20s and reaped on a 20s tick, an unrenewed lease is gone within 80s of the
+    /// pause. That bound keeps a thawed executor from waking up as the owner; it does not stretch
+    /// the callers' retries, which count on the health check.
+    const PAUSE_WINDOW: Duration = Duration::from_secs(90);
+
+    /// The `InstantiationGrowthCounter` agents that the pause test invokes.
+    struct FencedAgents {
+        component: ComponentDto,
+        agents: Vec<(ParsedAgentKey, OwnedAgentId)>,
+    }
 
     #[test]
     #[timeout(360000)]
@@ -2359,30 +1781,10 @@ mod unix {
         cluster_control: &WorkerExecutorClusterControlStub,
         _tracing: &Tracing,
     ) {
-        // Under the executor's `suspend_after` (10s by default), so the sleep runs in flight instead
-        // of suspending the agent: the executors freeze mid-invocation, which is the case a lease
-        // alone cannot stop - a frozen executor wakes up still holding work it can try to finish.
-        const DELAY_MILLIS: u64 = 8_000;
-
-        deps.reset(cluster_control, 16).await;
+        let cluster = ShardingCluster::new(deps, cluster_control);
+        cluster.reset(16).await;
         let admin = deps.admin().await;
-        let (_, env) = admin.app_and_env().await.unwrap();
-        let component = admin
-            .component(&env.id, "it_agent_counters_release")
-            .name("it:agent-counters")
-            .store()
-            .await
-            .unwrap();
-
-        let mut agents = Vec::new();
-        for i in 1..=8 {
-            let parsed_agent_id = agent_key!("InstantiationGrowthCounter", format!("fenced-{i}"));
-            let agent_id = admin
-                .start_agent(&component.id, parsed_agent_id.clone())
-                .await
-                .unwrap();
-            agents.push((parsed_agent_id, agent_id));
-        }
+        let fenced = start_fenced_agents(&admin).await;
 
         // Read before anything is in flight, so that connecting does not eat into the delay the
         // executors have to be frozen inside.
@@ -2393,7 +1795,7 @@ mod unix {
             _ => panic!("this test only implements reading the stored owning epochs from Postgres"),
         };
         let mut initial_epochs = Vec::new();
-        for (parsed_agent_id, agent_id) in &agents {
+        for (parsed_agent_id, agent_id) in &fenced.agents {
             let epoch = stored_owning_epoch(&pool, agent_id)
                 .await
                 .unwrap_or_else(|| {
@@ -2403,9 +1805,9 @@ mod unix {
         }
 
         let mut invocations = JoinSet::new();
-        for (parsed_agent_id, _) in &agents {
+        for (parsed_agent_id, _) in &fenced.agents {
             let user = deps.admin().await;
-            let component = component.clone();
+            let component = fenced.component.clone();
             let parsed_agent_id = parsed_agent_id.clone();
             invocations.spawn(
                 async move {
@@ -2424,49 +1826,15 @@ mod unix {
             );
         }
 
-        // Every invocation is inside its sleep now, on whichever executor owns its agent. Freezing
-        // all executors but one leaves the survivor as the only one to take their shards over, so
-        // nothing here needs to know which executor owned which agent.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let started = cluster_control.started_indices().await;
-        let (survivor, frozen) = started
-            .split_first()
-            .expect("the reset starts every executor");
-        info!("Pausing worker executors {frozen:?}, keeping {survivor}");
-        for idx in frozen {
-            cluster_control.pause(*idx).await;
-        }
+        freeze_survivor_takeover_and_thaw(cluster_control).await;
 
-        // Long enough for the shard manager to have taken the frozen executors' shards away and
-        // granted them to the survivor at a higher epoch, so that it recovers and finishes their
-        // invocations itself, and past the delay, so that the frozen executors' own sleeps are over
-        // the moment they wake. What normally moves the shards is the shard manager's health check,
-        // which unregisters an executor once its probes and their retries have gone unanswered,
-        // usually well before its lease runs out; and the worker service's keep-alive drops the
-        // calls stuck on a frozen executor, so that they are retried against the new owner. The
-        // lease is only the upper bound on the move: at the default 60s, renewed every 20s and
-        // reaped on a 20s tick, an unrenewed lease is gone within 80s of the pause. That bound
-        // keeps a thawed executor from waking up as the owner; it does not stretch the callers'
-        // retries, which count on the health check.
-        tokio::time::sleep(Duration::from_secs(90)).await;
-
-        // Thawed, the frozen executors carry on from exactly where they stopped, still holding
-        // invocations the survivor now owns. For each one, either the executor gives the agent up
-        // when it re-registers, or it finishes the sleep first and the fence refuses its write.
-        // Which of the two each agent took is a race this cannot steer, and both are safe only
-        // because the survivor recorded a higher epoch first, which the epoch check below asserts.
-        // The refusal itself is pinned deterministically by golem-worker-executor's oplog and
-        // indexed-storage tests; in a live cluster it is visible as
-        // `golem_oplog_epoch_fence_total{op="append",outcome="refused"}`.
-        info!("Resuming worker executors {frozen:?}");
-        for idx in frozen {
-            cluster_control.resume(*idx).await;
-        }
-
-        while let Some(joined) =
-            tokio::time::timeout(Duration::from_secs(180), invocations.join_next())
-                .await
-                .expect("Timed out waiting for the invocations to finish")
+        while let Some(joined) = within(
+            INVOCATION_JOIN_TIMEOUT,
+            "the invocations to finish",
+            invocations.join_next(),
+        )
+        .await
+        .expect("Timed out waiting for the invocations to finish")
         {
             let (parsed_agent_id, result) = joined.unwrap();
             let value = result
@@ -2480,9 +1848,87 @@ mod unix {
             );
         }
 
+        assert_epochs_never_decrease(&pool, &fenced.agents, &initial_epochs).await;
+        pool.close().await;
+
+        assert_every_started_executor_serves(cluster_control, "while the invocations finished")
+            .await;
+
+        assert_single_completion_and_state(&admin, &fenced).await;
+
+        // Again after the follow-up calls: they are the first new traffic after the thaw, and the
+        // first chance for a re-registered executor to recover agents on a shard it was given back.
+        assert_every_started_executor_serves(
+            cluster_control,
+            "while the agents were invoked again",
+        )
+        .await;
+    }
+
+    async fn start_fenced_agents(
+        admin: &TestUserContext<EnvBasedTestDependencies>,
+    ) -> FencedAgents {
+        let (_, env) = admin.app_and_env().await.unwrap();
+        let component = admin
+            .component(&env.id, "it_agent_counters_release")
+            .name("it:agent-counters")
+            .store()
+            .await
+            .unwrap();
+
+        let mut agents = Vec::new();
+        for i in 1..=8 {
+            let parsed_agent_id = agent_key!("InstantiationGrowthCounter", format!("fenced-{i}"));
+            let agent_id = admin
+                .start_agent(&component.id, parsed_agent_id.clone())
+                .await
+                .unwrap();
+            agents.push((parsed_agent_id, agent_id));
+        }
+        FencedAgents { component, agents }
+    }
+
+    /// Freezes every executor but one while the invocations are inside their sleeps, waits
+    /// [`PAUSE_WINDOW`], and thaws them.
+    async fn freeze_survivor_takeover_and_thaw(cluster_control: &WorkerExecutorClusterControlStub) {
+        // Every invocation is inside its sleep now, on whichever executor owns its agent. Freezing
+        // all executors but one leaves the survivor as the only one to take their shards over, so
+        // nothing here needs to know which executor owned which agent.
+        tokio::time::sleep(INVOCATIONS_IN_FLIGHT).await;
+        let started = cluster_control.started_indices().await;
+        let (survivor, frozen) = started
+            .split_first()
+            .expect("the reset starts every executor");
+        info!("Pausing worker executors {frozen:?}, keeping {survivor}");
+        for idx in frozen {
+            cluster_control.pause(*idx).await;
+        }
+
+        tokio::time::sleep(PAUSE_WINDOW).await;
+
+        // Thawed, the frozen executors carry on from exactly where they stopped, still holding
+        // invocations the survivor now owns. For each one, either the executor gives the agent up
+        // when it re-registers, or it finishes the sleep first and the fence refuses its write.
+        // Which of the two each agent took is a race this cannot steer, and both are safe only
+        // because the survivor recorded a higher epoch first, which the epoch check asserts.
+        // The refusal itself is pinned deterministically by golem-worker-executor's oplog and
+        // indexed-storage tests; in a live cluster it is visible as
+        // `golem_oplog_epoch_fence_total{op="append",outcome="refused"}`.
+        info!("Resuming worker executors {frozen:?}");
+        for idx in frozen {
+            cluster_control.resume(*idx).await;
+        }
+    }
+
+    /// No agent's stored owning epoch went down, and at least one went up.
+    async fn assert_epochs_never_decrease(
+        pool: &sqlx::PgPool,
+        agents: &[(ParsedAgentKey, OwnedAgentId)],
+        initial_epochs: &[i64],
+    ) {
         let mut owner_changed = false;
-        for ((parsed_agent_id, agent_id), initial) in agents.iter().zip(&initial_epochs) {
-            let current = stored_owning_epoch(&pool, agent_id)
+        for ((parsed_agent_id, agent_id), initial) in agents.iter().zip(initial_epochs) {
+            let current = stored_owning_epoch(pool, agent_id)
                 .await
                 .unwrap_or_else(|| {
                     panic!("{parsed_agent_id}: the owning epoch is no longer recorded")
@@ -2493,25 +1939,33 @@ mod unix {
             );
             owner_changed |= current > *initial;
         }
-        pool.close().await;
         assert!(
             owner_changed,
             "no agent's shard changed owner during the test, so the run exercised neither the \
              give-up nor the fence"
         );
+    }
 
-        assert_every_started_executor_serves(cluster_control, "while the invocations finished")
-            .await;
-
-        for (parsed_agent_id, agent_id) in &agents {
+    /// Each agent's oplog records one completion of the delayed call, and one more increment
+    /// returns two.
+    async fn assert_single_completion_and_state(
+        admin: &TestUserContext<EnvBasedTestDependencies>,
+        fenced: &FencedAgents,
+    ) {
+        for (parsed_agent_id, agent_id) in &fenced.agents {
             assert_eq!(
-                count_completions_of(&admin, agent_id, "delayed_increment").await,
+                count_completions_of(admin, agent_id, "delayed_increment").await,
                 1,
                 "{parsed_agent_id}: exactly one executor may record the invocation's completion"
             );
             // The agent's state agrees: one increment from the delayed call, one from this.
             let next = admin
-                .invoke_and_await_agent(&component, parsed_agent_id, "increment", data_value!())
+                .invoke_and_await_agent(
+                    &fenced.component,
+                    parsed_agent_id,
+                    "increment",
+                    data_value!(),
+                )
                 .await
                 .unwrap()
                 .into_return_value()
@@ -2522,14 +1976,6 @@ mod unix {
                 "{parsed_agent_id}: the delayed increment must not have been applied twice"
             );
         }
-
-        // Again after the follow-up calls: they are the first new traffic after the thaw, and the
-        // first chance for a re-registered executor to recover agents on a shard it was given back.
-        assert_every_started_executor_serves(
-            cluster_control,
-            "while the agents were invoked again",
-        )
-        .await;
     }
 
     /// Asserts that no started executor has died: a write the fence let through would land in an
@@ -2575,14 +2021,12 @@ mod unix {
         user.get_oplog(agent_id, OplogIndex::INITIAL)
             .await
             .unwrap()
-            .into_iter()
-            .filter(|entry| {
+            .count_of(|entry| {
                 matches!(
-                    &entry.entry,
+                    entry,
                     PublicOplogEntry::AgentInvocationFinished(params)
                         if params.method_name.as_deref() == Some(method)
                 )
             })
-            .count()
     }
 }

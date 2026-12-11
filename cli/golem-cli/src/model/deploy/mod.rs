@@ -356,8 +356,11 @@ pub fn build_environment_setup_plan(
     current_agent_secrets: Vec<AgentSecretDto>,
     current_retry_policies: Vec<RetryPolicyDto>,
     current_resources: Vec<ResourceDefinition>,
-    secret_types_by_path: &BTreeMap<String, golem_common::schema::schema_type::SchemaType>,
-    secret_value_schemas_by_path: &BTreeMap<String, SchemaGraph>,
+    secret_types_by_path: &BTreeMap<
+        CanonicalAgentSecretPath,
+        golem_common::schema::schema_type::SchemaType,
+    >,
+    secret_value_schemas_by_path: &BTreeMap<CanonicalAgentSecretPath, SchemaGraph>,
     source_language: &SourceLanguage,
 ) -> anyhow::Result<EnvironmentSetupPlan> {
     let mut display = EnvironmentSetupDisplay::default();
@@ -366,12 +369,11 @@ pub fn build_environment_setup_plan(
         .iter()
         .map(|default| {
             let canonical_path = CanonicalAgentSecretPath::from(default.path.clone());
-            let canonical_path_str = canonical_path.to_string();
             Ok((
-                canonical_path_str.clone(),
+                canonical_path.clone(),
                 EnvironmentSetupSecretValueDisplay {
                     secret_type: secret_types_by_path
-                        .get(&canonical_path_str)
+                        .get(&canonical_path)
                         .map(|typ| render_schema_type_for_language(source_language, typ))
                         .unwrap_or_else(|| "unknown".to_string()),
                     value: mask_json_secret_for_deploy_diff(masking, &default.secret_value)?,
@@ -382,14 +384,14 @@ pub fn build_environment_setup_plan(
 
     let current_secrets_by_path = current_agent_secrets
         .iter()
-        .map(|secret| (secret.path.to_string(), secret))
+        .map(|secret| (&secret.path, secret))
         .collect::<BTreeMap<_, _>>();
 
     let secret_defaults_by_path = agent_secret_defaults
         .iter()
         .map(|default| {
             (
-                CanonicalAgentSecretPath::from(default.path.clone()).to_string(),
+                CanonicalAgentSecretPath::from(default.path.clone()),
                 default,
             )
         })
@@ -406,11 +408,11 @@ pub fn build_environment_setup_plan(
             continue;
         };
         match current_secrets_by_path.get(&key) {
-            Some(current) if current.secret_value.is_some() => {
+            Some(current) if current.has_value => {
                 display
                     .skipped_already_exists
                     .secret_values
-                    .insert(key.clone());
+                    .insert(key.to_string());
                 let incompatible = secret_value_schemas_by_path
                     .get(&key)
                     .is_some_and(|declared| {
@@ -426,7 +428,10 @@ pub fn build_environment_setup_plan(
                 }
             }
             _ => {
-                display.to_be_applied.secret_values.insert(key, value);
+                display
+                    .to_be_applied
+                    .secret_values
+                    .insert(key.to_string(), value);
                 to_be_applied_agent_secret_defaults.push((*default).clone());
             }
         }
@@ -594,6 +599,10 @@ pub struct DeploymentDisplayAgentFile {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentDisplayPlugin {
+    pub name: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<uuid::Uuid>,
     pub priority: i32,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, String>,
@@ -1090,10 +1099,9 @@ fn display_plugins(
     provision_config: &diff::AgentTypeProvisionConfig,
 ) -> BTreeMap<String, DeploymentDisplayPlugin> {
     provision_config
-        .plugins_by_grant_id
-        .values()
-        .map(|plugin| {
-            let key = format!("{}@{}", plugin.name, plugin.version);
+        .plugins_by_installation_name
+        .iter()
+        .map(|(key, plugin)| {
             let parameters = plugin
                 .parameters
                 .iter()
@@ -1106,8 +1114,11 @@ fn display_plugins(
                 .collect();
 
             (
-                key,
+                key.clone(),
                 DeploymentDisplayPlugin {
+                    name: plugin.name.clone(),
+                    version: plugin.version.clone(),
+                    grant_id: plugin.grant_id,
                     priority: plugin.priority,
                     parameters,
                 },
@@ -2085,11 +2096,15 @@ fn log_provision_config_diff(diff: &AgentTypeProvisionConfigDiff) {
         }
     }
     if !diff.plugin_changes.is_empty() {
-        // TODO: show plugin name/version once grant ID → name mapping is available
-        logln(format!(
-            "        - plugins ({} change(s))",
-            diff.plugin_changes.len()
-        ));
+        logln("        - plugins:");
+        for (name, change) in &diff.plugin_changes {
+            let action = match change {
+                BTreeMapDiffValue::Create => "create",
+                BTreeMapDiffValue::Delete => "delete",
+                BTreeMapDiffValue::Update(_) => "update",
+            };
+            logln(format!("          - {name} ({action})"));
+        }
     }
     if diff.initial_permission_changed {
         logln("        - initial permissions");
@@ -2124,10 +2139,38 @@ impl Serialize for EnvironmentSetupPlanView<'_> {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentUploadSize {
+    pub wasm_bytes: u64,
+    pub file_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadSizes {
+    pub components: BTreeMap<String, ComponentUploadSize>,
+    pub total_bytes: u64,
+}
+
+impl From<BTreeMap<String, ComponentUploadSize>> for UploadSizes {
+    fn from(components: BTreeMap<String, ComponentUploadSize>) -> Self {
+        let total_bytes = components
+            .values()
+            .map(|size| size.wasm_bytes + size.file_bytes)
+            .sum();
+        Self {
+            components,
+            total_bytes,
+        }
+    }
+}
+
 pub struct DeployPlanView<'a> {
     pub deployment_diff: &'a DeploymentDiff,
     pub tool_publications: &'a ToolPublicationPlan,
     pub environment_setup: Option<&'a EnvironmentSetupPlan>,
+    pub upload_sizes: &'a UploadSizes,
 }
 
 #[derive(Serialize)]
@@ -2136,6 +2179,7 @@ struct DeployPlanFields<'a> {
     deployment_diff: &'a DeploymentDiff,
     tool_publications: &'a ToolPublicationPlan,
     environment_setup: Option<&'a EnvironmentSetupDisplay>,
+    upload_sizes: &'a UploadSizes,
 }
 
 impl Serialize for DeployPlanView<'_> {
@@ -2153,6 +2197,7 @@ impl Serialize for DeployPlanView<'_> {
             deployment_diff: &deployment_diff,
             tool_publications: self.tool_publications,
             environment_setup: self.environment_setup.map(|setup| &setup.display),
+            upload_sizes: self.upload_sizes,
         }
         .serialize(serializer)
     }
@@ -2170,6 +2215,20 @@ impl TextOutput for DeployPlanView<'_> {
         if has_deployment_request_changes {
             self.deployment_diff.log();
         }
+
+        logln(
+            "Component uploads (raw artifact bytes):"
+                .log_color_help_group()
+                .to_string(),
+        );
+        for (component, size) in &self.upload_sizes.components {
+            logln(format!(
+                "  - {component}: Wasm {} bytes, Files {} bytes",
+                size.wasm_bytes, size.file_bytes
+            ));
+        }
+        logln(format!("  Total: {} bytes", self.upload_sizes.total_bytes));
+        logln("");
 
         if !self.tool_publications.entries.is_empty() {
             logln("Tool publication plan:".log_color_help_group().to_string());
@@ -2225,6 +2284,7 @@ impl StructuredOutput for DeployPlanView<'_> {
             deployment_diff: &deployment_diff,
             tool_publications: self.tool_publications,
             environment_setup: self.environment_setup.map(|setup| &setup.display),
+            upload_sizes: self.upload_sizes,
         }
         .serialize(serializer)
     }

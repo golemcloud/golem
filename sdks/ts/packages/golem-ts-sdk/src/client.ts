@@ -19,20 +19,17 @@
 // symmetric by construction. Reuses the host `WasmRpc` resource (no decorator
 // `Type.Type`/metadata).
 
-import {
-  getAgentTypeByAgentId,
-  type Datetime,
-  type CancellationToken,
-} from 'golem:agent/host@2.0.0';
-import type { CancelableScheduledInvocationReceipt, InvocationMetadata } from './invocationId';
+import { getAgentTypeByAgentId, type Datetime } from 'golem:agent/host@2.0.0';
+import type { InvocationMetadata } from './invocationId';
 import {
   encodeChild,
+  schemaContainsStream,
   v,
   withIsolatedCapabilityAdoptionTransaction,
   schemaValueFromWit,
 } from './internal/schema-model';
-import type { SchemaGraph, SchemaType, SchemaValue } from './internal/schema-model';
-import { compileConfig, ConfigDeclaration } from './config';
+import type { SchemaValue } from './internal/schema-model';
+import { compileConfigTree, ConfigGroupNode, type ConfigObjectShapeOf } from './config';
 import { AgentId } from './agentId';
 import { compileSchema } from './schema/adapter';
 import { SchemaCodec, SchemaValueWriter, SchemaValueReader } from './schema/codec';
@@ -55,10 +52,16 @@ import {
   getRemoteAgentById,
   bindSelfRemoteAgent,
   wireRemoteAgent,
+  decodeRemoteOutput,
+  mapInvocation,
+  remoteOutputCodec,
+  streamingMethodNotAwaitedError,
   RemoteCallError,
   RemoteOutputError,
   type AgentConfigEntry,
+  type Invocation,
   type RemoteAgentHandle,
+  type RemoteOutputCodec,
 } from './bridge/agent';
 export type { AgentConfigEntry } from './bridge/agent';
 
@@ -80,20 +83,21 @@ type DurableRemoteMethodFor<M> =
     ? keyof Input extends never
       ? {
           (options?: RemoteCallOptions): Promise<Output>;
-          /** Fire-and-forget; no result is awaited. */
-          trigger(): void;
-          /** Enqueue at `at`, returning a token to cancel it before it runs. */
-          schedule(at: Datetime): CancellationToken;
+          /** Starts the invocation without awaiting its result, and resolves to its handle. */
+          trigger(): Promise<Invocation<Output>>;
+          /** Enqueues the invocation at `at`, and resolves to its handle. */
+          schedule(at: Datetime): Promise<Invocation<Output>>;
         }
       : {
           (input: InferRecord<Input>, options?: RemoteCallOptions): Promise<Output>;
-          trigger(input: InferRecord<Input>): void;
-          /** Enqueue at `at`, returning a token to cancel it before it runs. */
-          schedule(at: Datetime, input: InferRecord<Input>): CancellationToken;
+          /** Starts the invocation without awaiting its result, and resolves to its handle. */
+          trigger(input: InferRecord<Input>): Promise<Invocation<Output>>;
+          /** Enqueues the invocation at `at`, and resolves to its handle. */
+          schedule(at: Datetime, input: InferRecord<Input>): Promise<Invocation<Output>>;
         }
     : never;
 
-/** Result of invoking an ephemeral agent, including its per-invocation identity. */
+/** Result of an awaited call of an ephemeral agent, including its per-invocation identity. */
 export interface EphemeralInvocationResult<T> {
   metadata: InvocationMetadata;
   value: T;
@@ -105,21 +109,26 @@ type EphemeralRemoteMethodFor<M> =
     ? keyof Input extends never
       ? {
           (options?: RemoteCallOptions): Promise<EphemeralInvocationResult<Output>>;
-          trigger(): InvocationMetadata;
-          schedule(at: Datetime): CancelableScheduledInvocationReceipt;
+          trigger(): Promise<Invocation<Output>>;
+          schedule(at: Datetime): Promise<Invocation<Output>>;
         }
       : {
           (
             input: InferRecord<Input>,
             options?: RemoteCallOptions,
           ): Promise<EphemeralInvocationResult<Output>>;
-          trigger(input: InferRecord<Input>): InvocationMetadata;
-          schedule(at: Datetime, input: InferRecord<Input>): CancelableScheduledInvocationReceipt;
+          trigger(input: InferRecord<Input>): Promise<Invocation<Output>>;
+          schedule(at: Datetime, input: InferRecord<Input>): Promise<Invocation<Output>>;
         }
     : never;
 
 /** Options for an awaited remote call. */
 export interface RemoteCallOptions {
+  /**
+   * Stops the call when the signal aborts: the returned promise rejects with the signal's reason.
+   * A signal that is already aborted starts no invocation. An abort after the call started drops
+   * the call, which withdraws the invocation on a best-effort basis while it has not started.
+   */
   signal?: AbortSignal;
   /**
    * A scope card for this call. It replaces the client's default scope card;
@@ -164,27 +173,28 @@ export type RemoteClient<
     : DurableRemoteMethodFor<Methods[K]>;
 } & (Mode extends 'ephemeral' ? unknown : RemoteAgentIdAccessor);
 
-type ConfigObjectShapeOf<S> = S extends { readonly shape: infer Shape }
-  ? Shape
-  : S extends { readonly entries: infer Shape }
-    ? Shape
-    : S extends { readonly fields: infer Shape }
-      ? Shape
+type ConfigSecretFields<S> =
+  MarkerKindOf<S> extends 'secret'
+    ? S
+    : ConfigObjectShapeOf<S> extends infer Shape
+      ? Shape extends ConfigSpec
+        ? { [K in keyof Shape]: ConfigSecretFields<Shape[K]> }[keyof Shape]
+        : never
       : never;
 
 type ConfigOverrideField<S> =
   MarkerKindOf<S> extends 'secret'
     ? never
-    : [ConfigObjectShapeOf<S>] extends [never]
+    : [ConfigSecretFields<S>] extends [never]
       ? S extends StandardSchemaV1
         ? StandardSchemaV1.InferOutput<S>
         : never
       : ConfigOverrides<Extract<ConfigObjectShapeOf<S>, ConfigSpec>>;
 
-/** Typed, partial non-secret configuration values that `create` sets on the new agent. */
-export type ConfigOverrides<Config extends ConfigSpec> = {
-  readonly [K in keyof Config]?: ConfigOverrideField<Config[K]>;
-};
+/** Partial non-secret declarations; each static record value remains complete. */
+export type ConfigOverrides<Config extends ConfigSpec> = Config extends ConfigSpec
+  ? { readonly [K in keyof Config]?: ConfigOverrideField<Config[K]> }
+  : never;
 
 /** Options of `create`. */
 export interface RemoteCreateOptions<Config extends ConfigSpec = {}> extends RemoteClientOptions {
@@ -373,7 +383,8 @@ interface NamedCodec {
 interface CompiledRemoteMethod {
   name: string;
   inputCodecs: NamedCodec[];
-  output: { tag: 'unit' } | { tag: 'single'; codec: SchemaCodec };
+  output: RemoteOutputCodec;
+  streaming: boolean;
 }
 
 /** Encode a method/constructor input record (positional, declaration order). */
@@ -383,40 +394,6 @@ function encodeRecord(codecs: NamedCodec[], input: Record<string, unknown>) {
   );
 }
 
-function assertValueMatchesType(value: SchemaValue, type: SchemaType, graph: SchemaGraph): void {
-  let body = type.body;
-  const seenRefs = new Set<string>();
-  while (body.tag === 'ref') {
-    if (seenRefs.has(body.id)) throw new Error(`Cyclic schema reference ${body.id}`);
-    seenRefs.add(body.id);
-    const def = graph.defs.get(body.id);
-    if (!def) throw new Error(`Missing schema definition ${body.id}`);
-    body = def.body.body;
-  }
-
-  if (value.tag !== body.tag) {
-    throw new Error(`Expected schema value ${body.tag}, got ${value.tag}`);
-  }
-}
-
-/** Walk a nested object by path; `present` is false if any segment is missing. */
-function getAtPath(
-  obj: Record<string, unknown>,
-  path: string[],
-): { present: boolean; value?: unknown } {
-  let cur: unknown = obj;
-  for (const seg of path) {
-    if (cur === null || typeof cur !== 'object') {
-      throw new Error(`Expected object while traversing config path ${path.join('.')}`);
-    }
-    if (!Object.prototype.hasOwnProperty.call(cur, seg)) {
-      return { present: false };
-    }
-    cur = (cur as Record<string, unknown>)[seg];
-  }
-  return { present: true, value: cur };
-}
-
 /**
  * Encode config overrides (a nested object mirroring the agent's config shape)
  * into the `TypedAgentConfigValue[]` a remote `WasmRpc` accepts. Only `local`
@@ -424,50 +401,42 @@ function getAtPath(
  * leaf over RPC is rejected (secrets are provisioned host-side).
  */
 function encodeConfigOverrides(
-  declarations: ConfigDeclaration[],
+  tree: ConfigGroupNode,
   overrides: Record<string, unknown>,
 ): AgentConfigEntry[] {
-  const paths = declarations.map((decl) => decl.path);
-  const checkPaths = (value: unknown, prefix: string[]): void => {
+  const out: AgentConfigEntry[] = [];
+  const walk = (group: ConfigGroupNode, value: unknown, prefix: string[]): void => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) {
       throw new TypeError(`Expected object at config path '${prefix.join('.')}'`);
     }
-    for (const [key, child] of Object.entries(value)) {
-      const path = [...prefix, key];
-      if (
-        paths.some(
-          (declared) =>
-            declared.length === path.length && declared.every((part, i) => part === path[i]),
-        )
-      ) {
-        continue;
+    const children = new Map(
+      group.children.map((node) => [node.kind === 'group' ? node.name : node.decl.name, node]),
+    );
+    for (const key of Object.keys(value)) {
+      if (!children.has(key)) {
+        throw new TypeError(`Unknown config path '${[...prefix, key].join('.')}'`);
       }
-      if (
-        !paths.some(
-          (declared) =>
-            declared.length > path.length && path.every((part, i) => declared[i] === part),
-        )
-      ) {
-        throw new TypeError(`Unknown config path '${path.join('.')}'`);
+    }
+    for (const [name, node] of children) {
+      if (!Object.prototype.hasOwnProperty.call(value, name)) continue;
+      const child = (value as Record<string, unknown>)[name];
+      if (node.kind === 'group') {
+        walk(node, child, [...prefix, name]);
+      } else {
+        const decl = node.decl;
+        if (decl.source === 'secret') {
+          throw new Error(
+            `Cannot override secret config field '${decl.path.join('.')}' over RPC; secrets are provisioned host-side.`,
+          );
+        }
+        out.push({
+          path: [...decl.path],
+          value: { graph: decl.graph, value: decl.codec.toValue(child) },
+        });
       }
-      checkPaths(child, path);
     }
   };
-  checkPaths(overrides, []);
-  const out: AgentConfigEntry[] = [];
-  for (const decl of declarations) {
-    const found = getAtPath(overrides, decl.path);
-    if (!found.present) continue;
-    if (decl.source === 'secret') {
-      throw new Error(
-        `Cannot override secret config field '${decl.path.join('.')}' over RPC; secrets are provisioned host-side.`,
-      );
-    }
-    out.push({
-      path: [...decl.path],
-      value: { graph: decl.graph, value: decl.codec.toValue(found.value) },
-    });
-  }
+  walk(tree, overrides, []);
   return out;
 }
 
@@ -477,13 +446,14 @@ function compileRemoteMethods(methods: MethodsRecord): CompiledRemoteMethod[] {
       name: key,
       codec: compileSchema(spec.input[key]),
     }));
-    const returnCodec = compileSchema(spec.returns);
+    const output = remoteOutputCodec(compileSchema(spec.returns));
     return {
       name,
       inputCodecs,
-      output: returnCodec.isUnit
-        ? ({ tag: 'unit' } as const)
-        : ({ tag: 'single', codec: returnCodec } as const),
+      output,
+      streaming:
+        inputCodecs.some((entry) => schemaContainsStream(entry.codec.graph)) ||
+        (output.tag === 'single' && schemaContainsStream(output.codec.graph)),
     };
   });
 }
@@ -496,31 +466,12 @@ function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable
 ): RemoteClient<Methods, Mode> {
   const wire = wireRemoteAgent(remote);
   const defaultScopeCard = clientOptions.scopeCard;
-  const decodeOutput = (method: CompiledRemoteMethod, value: unknown): unknown => {
-    if (method.output.tag === 'unit') {
-      if (value !== undefined) {
-        throw new RemoteOutputError(
-          `Remote agent ${remote.target}.${method.name} returned a value for a unit output`,
-        );
-      }
-      return undefined;
-    }
-    if (value === undefined) {
-      throw new RemoteOutputError(
-        `Remote agent ${remote.target}.${method.name} returned no value for a non-unit output`,
-      );
-    }
-    try {
-      const decoded = value as SchemaValue;
-      assertValueMatchesType(decoded, method.output.codec.graph.root, method.output.codec.graph);
-      return method.output.codec.fromValue(decoded);
-    } catch (error) {
-      throw new RemoteOutputError(
-        `Remote agent ${remote.target}.${method.name} returned an invalid output: ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error },
-      );
-    }
-  };
+  const decodeOutput = (method: CompiledRemoteMethod, value: unknown): unknown =>
+    decodeRemoteOutput(
+      `Remote agent ${remote.target}.${method.name}`,
+      method.output,
+      value as SchemaValue | undefined,
+    );
 
   const client: Record<string, unknown> = {};
   for (const method of methodCodecs) {
@@ -590,22 +541,29 @@ function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable
       method.inputCodecs.length === 0
         ? (options?: RemoteCallOptions) => invoke({}, options)
         : (input: Record<string, unknown>, options?: RemoteCallOptions) => invoke(input, options);
+    const rejectStreaming = () => {
+      if (method.streaming) {
+        throw streamingMethodNotAwaitedError(`Remote agent ${remote.target}.${method.name}`);
+      }
+    };
     client[method.name] = Object.assign(methodFn, {
-      trigger: (input: Record<string, unknown> = {}) => {
-        const metadata = direct
-          ? wire!.invokeWithMetadata(method.name, encodeWire(input))
-          : remote.invokeWithMetadata(method.name, encodeRecord(method.inputCodecs, input));
-        return mode === 'ephemeral' ? metadata : undefined;
-      },
-      schedule: (at: Datetime, input: Record<string, unknown> = {}) => {
-        const receipt = direct
-          ? wire!.scheduleCancelableWithMetadata(at, method.name, encodeWire(input))
-          : remote.scheduleCancelableWithMetadata(
-              at,
-              method.name,
-              encodeRecord(method.inputCodecs, input),
+      trigger: async (input: Record<string, unknown> = {}) => {
+        rejectStreaming();
+        return direct
+          ? mapInvocation(await wire!.trigger(method.name, encodeWire(input)), decodeWire)
+          : mapInvocation(
+              await remote.trigger(method.name, encodeRecord(method.inputCodecs, input)),
+              (value) => decodeOutput(method, value),
             );
-        return mode === 'ephemeral' ? receipt : receipt.cancellationToken;
+      },
+      schedule: async (at: Datetime, input: Record<string, unknown> = {}) => {
+        rejectStreaming();
+        return direct
+          ? mapInvocation(await wire!.schedule(at, method.name, encodeWire(input)), decodeWire)
+          : mapInvocation(
+              await remote.schedule(at, method.name, encodeRecord(method.inputCodecs, input)),
+              (value) => decodeOutput(method, value),
+            );
       },
     });
   }
@@ -641,7 +599,7 @@ export function buildAgentClientSurface<
   }));
   const methodCodecs = compileRemoteMethods(def.methods);
 
-  const configDecls: ConfigDeclaration[] = compileConfig(def.config);
+  const configTree = compileConfigTree(def.config);
 
   const encodeId = (id: InferRecord<Id>) => encodeRecord(idCodecs, id as Record<string, unknown>);
 
@@ -664,7 +622,7 @@ export function buildAgentClientSurface<
       upsert: (id, options) => upsert(id, options) as RemoteClient<Methods>,
       create: async (id, options = {}) => {
         const config = options.config
-          ? encodeConfigOverrides(configDecls, options.config as Record<string, unknown>)
+          ? encodeConfigOverrides(configTree, options.config as Record<string, unknown>)
           : [];
         const remote = await createRemoteAgent(def.name, encodeId(id), {
           keyed: options.keyed ?? false,

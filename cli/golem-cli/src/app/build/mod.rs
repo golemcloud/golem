@@ -52,6 +52,7 @@ pub mod go_toolchain;
 mod inspect;
 pub mod plan;
 pub mod preparation;
+pub mod sizes;
 pub mod task_result_marker;
 pub mod up_to_date_check;
 
@@ -67,6 +68,10 @@ pub struct BuildExecution {
 impl BuildExecution {
     fn progress(&self) -> plan::BuildProgress {
         self.progress.lock().unwrap().clone()
+    }
+
+    pub(crate) fn completed_components(&self) -> BTreeSet<ComponentName> {
+        self.progress.lock().unwrap().completed.clone()
     }
 
     pub(crate) fn extracted_metadata(&self) -> BTreeMap<ComponentName, ExtractedComponentMetadata> {
@@ -1922,6 +1927,7 @@ bridge:
             http_mount: None,
             snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
             config: vec![],
+            a2a: None,
         }
     }
 }

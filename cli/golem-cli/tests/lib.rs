@@ -26,6 +26,7 @@ mod app;
 mod benchmark_analysis;
 mod bridge_gen;
 mod build_plan;
+mod config_conformance;
 #[cfg(unix)]
 mod git_remote;
 mod package;

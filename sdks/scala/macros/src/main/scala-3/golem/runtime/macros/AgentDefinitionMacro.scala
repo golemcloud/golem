@@ -78,7 +78,7 @@ object AgentDefinitionMacro {
   inline def generate[T]: AgentMetadata         = ${ impl[T] }
   inline def generateWire[T]: WireAgentMetadata = ${ wireImpl[T] }
 
-  private def wireImpl[T: Type](using Quotes): Expr[WireAgentMetadata] = {
+  private def wireImpl[T: Type](using Quotes): Expr[WireAgentMetadata] = ConfigMacro.checked {
     import quotes.reflect.*
     val core      = new ToolMacroCore
     val compiled  = new CompiledWireMetadata[core.type](core)
@@ -177,9 +177,20 @@ object AgentDefinitionMacro {
           readonly
         )
     }
-    def config(tpe: TypeRepr, path: List[String]): List[AgentConfigDeclaration] = tpe.dealias.asType match {
+    val defaultChecks = List.newBuilder[Expr[Unit]]
+    def config(
+      tpe: TypeRepr,
+      path: List[String],
+      root: Boolean = false,
+      default: Option[String] = None
+    ): List[AgentConfigDeclaration] = tpe.dealias.asType match {
+      case _
+          if (root || ConfigMacro
+            .containsSecret(tpe)) && golem.schema.WrapperMappingMacro.representation(tpe).nonEmpty =>
+        config(golem.schema.WrapperMappingMacro.representation(tpe).get, path, root, default)
       case '[Secret[a]] =>
-        val inner = graph(TypeRepr.of[a])
+        if (default.nonEmpty) report.errorAndAbort(s"Code default on managed config ${path.mkString(".")}")
+        val inner = ConfigSchema.canonicalGraph(graph(TypeRepr.of[a]))
         List(
           AgentConfigDeclaration(
             AgentConfigSource.Secret,
@@ -189,9 +200,41 @@ object AgentDefinitionMacro {
             )
           )
         )
-      case _ if tpe.typeSymbol.caseFields.nonEmpty && !(tpe <:< TypeRepr.of[Tuple]) =>
-        tpe.typeSymbol.caseFields.flatMap(f => config(tpe.memberType(f), path :+ f.name))
-      case _ => List(AgentConfigDeclaration(AgentConfigSource.Local, path, graph(tpe)))
+      case _
+          if tpe.typeSymbol.caseFields.nonEmpty && !(tpe <:< TypeRepr
+            .of[Tuple]) && (root || ConfigMacro.containsSecret(tpe)) =>
+        if (default.nonEmpty)
+          report.errorAndAbort(s"Code default on config group ${path.mkString(".")}; default its static fields")
+        val names = tpe.typeSymbol.caseFields.map(f => ConfigSchema.canonicalName(f.name))
+        if (names.distinct.size != names.size) report.errorAndAbort("Duplicate canonical config fields")
+        tpe.typeSymbol.caseFields.flatMap { f =>
+          if (f.name.startsWith("$") || f.name.contains(".")) report.errorAndAbort(s"Invalid config field ${f.name}")
+          config(tpe.memberType(f), path :+ ConfigSchema.canonicalName(f.name), default = ConfigMacro.default(tpe, f))
+        }
+      case _ =>
+        ConfigMacro.checkStaticFields(tpe, path)
+        val schema = ConfigSchema.canonicalGraph(graph(tpe))
+        val value  = default.map { json =>
+          try ConfigSchema.defaultValue(schema, json)
+          catch {
+            case error: IllegalArgumentException => report.errorAndAbort(s"${path.mkString(".")}: ${error.getMessage}")
+          }
+        }
+        value.foreach { value =>
+          val wireValue = compiled.literal(golem.schema.wire.SchemaWire.schemaValueToWit(value))
+          val message   = Expr(s"Invalid config default at ${path.mkString(".")}")
+          tpe.asType match {
+            case '[a] =>
+              defaultChecks += '{
+                try {
+                  val _ = golem.schema.wire.ConcreteCodec.derived[a].decode($wireValue)
+                } catch {
+                  case scala.util.control.NonFatal(error) => throw new IllegalArgumentException($message, error)
+                }
+              }
+          }
+        }
+        List(AgentConfigDeclaration(AgentConfigSource.Local, path, schema, value))
     }
     val configTypes = traitType.baseClasses.filter(_.fullName == "golem.config.AgentConfig").flatMap { base =>
       traitType.baseType(base).typeArgs
@@ -211,8 +254,9 @@ object AgentDefinitionMacro {
       methods,
       constructor,
       mount,
-      configTypes.flatMap(tpe => config(tpe, Nil)),
-      snapshotting
+      configTypes.flatMap(tpe => config(tpe, Nil, root = true)),
+      snapshotting,
+      if (router) None else extractA2a(sym)
     )
     mount.filter(_.agentIdBinding.isEmpty).foreach { m =>
       HttpValidation
@@ -227,7 +271,7 @@ object AgentDefinitionMacro {
     try HttpValidation.validateHttpMountFromMetadata(metadata)
     catch { case error: IllegalArgumentException => report.errorAndAbort(error.getMessage) }
     HttpAgentValidation.validate(metadata).left.foreach(error => report.errorAndAbort(error))
-    compiled.literal(WireAgentMetadata.fromModel(metadata))
+    Expr.block(defaultChecks.result(), compiled.literal(WireAgentMetadata.fromModel(metadata)))
   }
 
   private def impl[T: Type](using Quotes): Expr[AgentMetadata] = {
@@ -340,6 +384,7 @@ object AgentDefinitionMacro {
     }
 
     val kindExpr = if (router) '{ AgentTypeKind.HttpRouter } else '{ AgentTypeKind.Regular }
+    val a2aExpr  = literal[Option[golem.runtime.A2aDetails]](if (router) None else extractA2a(typeSymbol))
     '{
       HttpAgentValidation.checked(
         AgentMetadata(
@@ -359,7 +404,8 @@ object AgentDefinitionMacro {
           constructor = $idSchema,
           httpMount = $httpMountExpr,
           config = $configExpr,
-          snapshotting = $snapshottingExpr
+          snapshotting = $snapshottingExpr,
+          a2a = $a2aExpr
         )
       )
     }
@@ -850,6 +896,82 @@ object AgentDefinitionMacro {
           else None
         }
     }.flatten.map(value => if (trim) value.trim else value).filter(_.nonEmpty)
+  }
+
+  /**
+   * Extract `a2a = A2a(...)` from @agentDefinition. Each argument of `A2a` and
+   * `A2aSkill` must be a literal; omitted arguments take their defaults.
+   */
+  private def extractA2a(using Quotes)(symbol: quotes.reflect.Symbol): Option[golem.runtime.A2aDetails] = {
+    import quotes.reflect.*
+    def strip(term: Term): Term = term match {
+      case Inlined(_, Nil, inner) => strip(inner)
+      case Typed(inner, _)        => strip(inner)
+      case NamedArg(_, inner)     => strip(inner)
+      case other                  => other
+    }
+    def isDefault(term: Term): Boolean = term.symbol.name.contains("default$")
+    // A constructor call with literal arguments, by parameter name.
+    def construct(term: Term, className: String): Map[String, Term] = strip(term) match {
+      case Block(stats, expr) =>
+        val bound = stats.collect { case v: ValDef if v.rhs.nonEmpty => v.symbol -> v.rhs.get }.toMap
+        construct(expr, className).map { case (name, value) =>
+          name -> (strip(value) match {
+            case ref: Ident if bound.contains(ref.symbol) => strip(bound(ref.symbol))
+            case other                                    => other
+          })
+        }.filterNot { case (_, value) => isDefault(value) }
+      case call @ Apply(Select(New(tpt), _), args) if tpt.tpe.dealias.typeSymbol.fullName == className =>
+        val names = call.symbol.paramSymss.flatten.filter(_.isTerm).map(_.name)
+        names.zip(args).collect { case (name, arg) if !isDefault(strip(arg)) => name -> strip(arg) }.toMap
+      case other =>
+        report.errorAndAbort(
+          s"@agentDefinition a2a requires a literal ${className.split('.').last}(...): ${other.show}"
+        )
+    }
+    def string(args: Map[String, Term], name: String, what: String): Option[String] = args.get(name).map {
+      case Literal(StringConstant(value)) => value
+      case other                          => report.errorAndAbort(s"$what $name must be a string literal: ${other.show}")
+    }
+    def elements(term: Term): List[Term] = strip(term) match {
+      case Apply(inner @ Apply(_, _), _)                                             => elements(inner)
+      case Apply(_, List(Typed(Repeated(values, _), _)))                             => values.map(strip)
+      case Apply(TypeApply(function, _), Nil) if function.symbol.name == "apply"     => Nil
+      case TypeApply(function, _) if function.symbol.fullName == "scala.Array.empty" => Nil
+      case Repeated(values, _)                                                       => values.map(strip)
+      case other                                                                     => report.errorAndAbort(s"@agentDefinition a2a requires literal Array(...) arguments: ${other.show}")
+    }
+    def strings(args: Map[String, Term], name: String, what: String): List[String] =
+      args.get(name).toList.flatMap(elements).map {
+        case Literal(StringConstant(value)) => value
+        case other                          => report.errorAndAbort(s"$what $name must hold string literals: ${other.show}")
+      }
+    symbol.annotations.collectFirst {
+      case Apply(Select(New(tpt), _), args)
+          if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.agentDefinition" =>
+        args.collectFirst { case NamedArg("a2a", value) => value }.orElse(args.lift(13)).map(strip).filterNot {
+          case Literal(NullConstant()) => true
+          case value                   => isDefault(value)
+        }
+    }.flatten.map { term =>
+      val a2a     = construct(term, "golem.runtime.annotations.A2a")
+      val handler = string(a2a, "handler", "A2a").map(_.trim).filter(_.nonEmpty).getOrElse {
+        report.errorAndAbort("@agentDefinition a2a requires a nonempty handler")
+      }
+      val skills = a2a.get("skills").toList.flatMap(elements).map { skillTerm =>
+        val skill                  = construct(skillTerm, "golem.runtime.annotations.A2aSkill")
+        def required(name: String) =
+          string(skill, name, "A2aSkill").getOrElse(report.errorAndAbort(s"A2aSkill requires $name"))
+        golem.runtime.A2aSkillDetails(
+          required("id"),
+          required("name"),
+          string(skill, "description", "A2aSkill").filter(_.nonEmpty),
+          strings(skill, "tags", "A2aSkill"),
+          strings(skill, "examples", "A2aSkill")
+        )
+      }
+      golem.runtime.A2aDetails(handler, strings(a2a, "accepts", "A2a"), strings(a2a, "produces", "A2a"), skills)
+    }
   }
 
   /**

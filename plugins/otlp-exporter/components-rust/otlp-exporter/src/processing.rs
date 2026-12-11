@@ -251,9 +251,6 @@ pub(crate) fn process_entries_from(
             OplogEntry::Revert(params) => {
                 discard_openings_in_region(state, &params.dropped_region);
             }
-            OplogEntry::Jump(params) => {
-                discard_openings_in_region(state, &params.jump);
-            }
             _ => {} // ignore all other entry types
         }
     }
@@ -607,6 +604,7 @@ fn handle_create(
             OwnerKind::OplogProcessor => "oplog-processor",
             OwnerKind::StandaloneTool => "standalone-tool",
         },
+        tool_name: params.standalone_tool.map(|tool| tool.tool_name),
     });
 
     metrics.push(gauge_metric(
@@ -1136,7 +1134,7 @@ mod tests {
     use super::*;
     use golem_rust::bindings::golem::api::context::{Attribute, AttributeValue};
     use golem_rust::bindings::golem::api::oplog::{
-        EnvironmentId, JumpParameters, LocalSpanData, OplogErrorKind, OplogPayload, OplogRegion,
+        EnvironmentId, LocalSpanData, OplogErrorKind, OplogPayload, OplogRegion,
         RawAgentInvocationSettledParameters, RawCreateResourceParameters, RawErrorParameters,
         RawInvocationRequestOperation, RawInvocationWalletPin, RawSpanClosedParameters,
         ResourceTypeId, RevertParameters, SpanLink, Timestamp, WalletVersionToken, WorkerError,
@@ -1620,6 +1618,7 @@ mod tests {
         OplogEntry::Revert(RevertParameters {
             timestamp: instant(19, 0),
             dropped_region: OplogRegion { start: 1, end: 1 },
+            restored_revision: 0,
         })
     }
 
@@ -1801,6 +1800,108 @@ mod tests {
     }
 
     #[test]
+    fn standalone_tool_resource_names_the_tool_as_its_target() {
+        use crate::config::{ExporterConfig, ServiceNameMode, SignalConfig};
+        use golem_rust::bindings::golem::api::oplog::RawStandaloneToolInvocation;
+
+        let OplogEntry::Create(mut create) = create(10, 64) else {
+            unreachable!()
+        };
+        create.owner_kind = OwnerKind::StandaloneTool;
+        create.agent_type_name = None;
+        create.standalone_tool = Some(RawStandaloneToolInvocation {
+            tool_name: "weather".to_string(),
+            command_path: vec!["forecast".to_string()],
+            invocation_id: Uuid {
+                high_bits: 0,
+                low_bits: 4,
+            },
+            caller: Vec::new(),
+        });
+        let owner = create.agent_id;
+        let mut state = state();
+        process_entries(&mut state, vec![OplogEntry::Create(create)]);
+
+        let attributes = crate::export::build_resource_attributes(
+            &ExporterConfig {
+                endpoint: "http://localhost:4318".to_string(),
+                headers: Vec::new(),
+                service_name_mode: ServiceNameMode::AgentId,
+                signals: SignalConfig {
+                    traces: true,
+                    logs: false,
+                    metrics: false,
+                },
+            },
+            &owner,
+            None,
+            1,
+            state.resource_identity.as_ref(),
+        );
+        let value = |key: &str| {
+            attributes
+                .iter()
+                .find(|attribute| attribute.key == key)
+                .map(|attribute| attribute.value.string_value.as_str())
+        };
+
+        assert_eq!(value("golem.tool.name"), Some("weather"));
+        assert_eq!(
+            value("golem.agent.id"),
+            None,
+            "the owner's agent ID is not a target that `golem invocation` accepts"
+        );
+    }
+
+    #[test]
+    fn exported_invocation_span_leads_to_the_invocation_of_an_agent_or_a_tool() {
+        for (target_key, target, invocation_id) in [
+            (
+                "golem.agent.id",
+                "6f1c9a3e-2b7d-4e58-9a61-0c3d5e7f8a92",
+                "6f1c9a3e-2b7d-4e58-9a61-0c3d5e7f8a92.00000000-0000-0000-0000-000000000001",
+            ),
+            (
+                "golem.tool.name",
+                "weather",
+                "weather.00000000-0000-0000-0000-000000000001",
+            ),
+        ] {
+            let mut state = state();
+            let SpanData::LocalSpan(mut invocation_span) = local_span("invocation", None, false)
+            else {
+                unreachable!()
+            };
+            invocation_span.attributes = vec![
+                attribute("name", "invoke-exported-function"),
+                attribute("golem.invocation.id", invocation_id),
+                attribute(target_key, target),
+            ];
+            let started = process_entries(
+                &mut state,
+                vec![invocation_started(
+                    "trace-a",
+                    vec![SpanData::LocalSpan(invocation_span)],
+                )],
+            );
+            assert!(started.spans.is_empty());
+
+            let finished = process_entries(&mut state, vec![invocation_finished()]);
+            let [span] = finished.spans.as_slice() else {
+                panic!("expected one exported span, got {:?}", finished.spans.len())
+            };
+            let value = |key: &str| {
+                span.attributes
+                    .iter()
+                    .find(|attribute| attribute.key == key)
+                    .map(|attribute| attribute.value.string_value.as_str())
+            };
+            assert_eq!(value("golem.invocation.id"), Some(invocation_id));
+            assert_eq!(value(target_key), Some(target));
+        }
+    }
+
+    #[test]
     fn replacement_create_cannot_inherit_previous_incarnation_state() {
         let mut state = state();
         process_entries(&mut state, vec![create(10, 64)]);
@@ -1955,7 +2056,7 @@ mod tests {
     }
 
     #[test]
-    fn jump_discards_openings_at_both_region_edges_and_keeps_outside_opening() {
+    fn revert_discards_openings_at_both_region_edges_and_keeps_outside_opening() {
         let mut state = state();
         for (span_id, opening_index) in [("implicit-outside", 39), ("implicit-inside", 40)] {
             state.implicit_spans.push(PendingSpan {
@@ -1977,9 +2078,10 @@ mod tests {
                 start("internal", Some(opening("outside"))),
                 start("internal", Some(opening("left-edge"))),
                 start("internal", Some(opening("right-edge"))),
-                OplogEntry::Jump(JumpParameters {
+                OplogEntry::Revert(RevertParameters {
                     timestamp: instant(12, 0),
-                    jump: OplogRegion { start: 40, end: 41 },
+                    dropped_region: OplogRegion { start: 40, end: 41 },
+                    restored_revision: 0,
                 }),
             ],
         );
@@ -2011,6 +2113,7 @@ mod tests {
                 OplogEntry::Revert(RevertParameters {
                     timestamp: instant(12, 0),
                     dropped_region: OplogRegion { start: 40, end: 40 },
+                    restored_revision: 0,
                 }),
             ],
         );

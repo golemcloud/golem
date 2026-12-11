@@ -38,6 +38,37 @@ object SchemaRefSpec extends ZIOSpecDefault {
   )
 
   def spec = suite("SchemaRef")(
+    test("JSON Schema renders root, field and case examples as JSON values") {
+      val example = Json.Object("choice" -> Json.String("disabled"))
+      val choice  = t.variant(
+        List(
+          VariantCaseType("disabled", metadata = MetadataEnvelope(examples = List("\"disabled\"")))
+        )
+      )
+      val root = t
+        .record(
+          List(
+            NamedFieldType("choice", choice, MetadataEnvelope(examples = List("\"disabled\"")))
+          )
+        )
+        .copy(metadata = MetadataEnvelope(examples = List("{\"choice\":\"disabled\"}")))
+      val ref      = SchemaRef(SchemaGraph(ListMap.empty, root))
+      val rendered = ref.toJsonSchema()
+      val field    = rendered.get("properties").one.flatMap(_.get("choice").one)
+      assertTrue(
+        ref.validateJson(example).isRight,
+        rendered.get("examples").one == Right(Json.Array(example)),
+        field.flatMap(_.get("examples").one) == Right(Json.Array(Json.String("disabled"))),
+        field.flatMap(_.get("oneOf").one) == Right(
+          Json.Array(
+            Json.Object(
+              "const"    -> Json.String("disabled"),
+              "examples" -> Json.Array(Json.String("disabled"))
+            )
+          )
+        )
+      )
+    },
     test("JSON projection and root defaults enforce the leaf depth boundary") {
       val ref     = SchemaRef(SchemaGraph(ListMap.empty, t.json))
       val record  = SchemaRef(SchemaGraph(ListMap.empty, t.record(List(NamedFieldType("payload", t.json)))))
@@ -547,12 +578,14 @@ object SchemaRefSpec extends ZIOSpecDefault {
       val single = AgentMethod("single", "", None, input, Some(output))
 
       assertTrue(
-        ReflectionInternals.validateInvocationOutput(unit, Invocation(metadata, None)).isRight,
-        ReflectionInternals.validateInvocationOutput(unit, Invocation(metadata, Some(StringValue("extra")))).isLeft,
-        ReflectionInternals.validateInvocationOutput(single, Invocation(metadata, None)).isLeft,
-        ReflectionInternals.validateInvocationOutput(single, Invocation(metadata, Some(U32Value(1)))).isLeft,
+        ReflectionInternals.validateInvocationOutput(unit, InvocationOutput(metadata, None)).isRight,
         ReflectionInternals
-          .validateInvocationOutput(single, Invocation(metadata, Some(StringValue("ok"))))
+          .validateInvocationOutput(unit, InvocationOutput(metadata, Some(StringValue("extra"))))
+          .isLeft,
+        ReflectionInternals.validateInvocationOutput(single, InvocationOutput(metadata, None)).isLeft,
+        ReflectionInternals.validateInvocationOutput(single, InvocationOutput(metadata, Some(U32Value(1)))).isLeft,
+        ReflectionInternals
+          .validateInvocationOutput(single, InvocationOutput(metadata, Some(StringValue("ok"))))
           .isRight
       )
     },

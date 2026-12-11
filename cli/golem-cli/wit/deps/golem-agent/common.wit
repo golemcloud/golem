@@ -1,7 +1,7 @@
 package golem:agent@2.0.0;
 
 interface common {
-  use golem:core/types@2.0.0.{schema-graph, type-node-index, typed-schema-value,
+  use golem:core/types@2.0.0.{schema-graph, type-node-index, typed-schema-value, schema-value-tree,
     metadata-envelope, agent-id, account-id, environment-id, uuid, datetime};
   use golem:core/http@2.0.0.{http-route-mode, durable-stream-route-options,
     http-method as concrete-http-method, path-segment as neutral-path-segment,
@@ -35,6 +35,28 @@ interface common {
     http-mount:      option<http-mount-details>,
     snapshotting:    snapshotting,
     config:       list<agent-config-declaration>,
+    /// The agent type's A2A handler. Present only when the type declares one.
+    a2a:          option<a2a-details>,
+  }
+
+  /// The A2A handler declaration of an agent type.
+  record a2a-details {
+    /// Name of the method that handles A2A messages.
+    handler:  string,
+    /// Media types the handler accepts. Empty when not declared.
+    accepts:  list<string>,
+    /// Media types the handler produces. Empty when not declared.
+    produces: list<string>,
+    skills:   list<a2a-skill>,
+  }
+
+  /// One skill listed on the agent type's A2A Agent Card.
+  record a2a-skill {
+    id:          string,
+    name:        string,
+    description: option<string>,
+    tags:        list<string>,
+    examples:    list<string>,
   }
 
   enum agent-type-kind {
@@ -257,6 +279,8 @@ interface common {
     path: list<string>,
     /// Index into the owning agent-type `schema` graph.
     value-type: type-node-index,
+    /// Static data in the declared value type. Absence differs from an option-none value.
+    default-value: option<schema-value-tree>,
   }
 
   record typed-agent-config-value {

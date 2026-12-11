@@ -33,7 +33,7 @@ use golem_common::schema::multimodal::is_multimodal_schema_type;
 use golem_common::schema::render::{input_schema_to_json_schema, output_schema_to_json_schema};
 use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::unstructured::unstructured_or_raw_kind;
-use golem_schema::schema::render::JsonSchemaConfig;
+use golem_schema::schema::render::{JsonSchemaConfig, RenderError};
 use rmcp::model::JsonObject;
 use serde_json::{Value, json};
 
@@ -51,20 +51,23 @@ pub fn get_mcp_tool_schema(
     graph: &SchemaGraph,
     constructor: &AgentConstructorSchema,
     method: &AgentMethodSchema,
-) -> McpToolSchema {
-    McpToolSchema {
-        input_schema: combined_input_schema(graph, constructor, method),
-        output_schema: structured_output_schema(graph, &method.output_schema),
-    }
+) -> Result<McpToolSchema, RenderError> {
+    Ok(McpToolSchema {
+        input_schema: combined_input_schema(graph, constructor, method)?,
+        output_schema: structured_output_schema(graph, &method.output_schema)?,
+    })
 }
 
 /// Render an input schema (constructor or method) to an MCP JSON object schema.
-pub fn input_schema_to_mcp(graph: &SchemaGraph, input: &InputSchema) -> JsonObject {
-    rmcp::model::object(input_schema_to_json_schema(
+pub fn input_schema_to_mcp(
+    graph: &SchemaGraph,
+    input: &InputSchema,
+) -> Result<JsonObject, RenderError> {
+    Ok(rmcp::model::object(input_schema_to_json_schema(
         graph,
         input,
         JsonSchemaConfig::WITHOUT_DRAFT_MARKER,
-    ))
+    )?))
 }
 
 /// Merge the constructor's user-supplied parameters with the method's and
@@ -80,7 +83,7 @@ pub fn combined_input_schema(
     graph: &SchemaGraph,
     constructor: &AgentConstructorSchema,
     method: &AgentMethodSchema,
-) -> JsonObject {
+) -> Result<JsonObject, RenderError> {
     let mapping = field_name_mapping(constructor, method);
     let mut fields: Vec<NamedField> =
         mapping.apply_to_constructor_fields(constructor.input_schema.fields());
@@ -93,15 +96,21 @@ pub fn combined_input_schema(
 /// (component-model) single outputs get an output schema. `Unit`, unstructured
 /// (text/binary), and multimodal outputs return `None` so MCP clients render
 /// the content array instead of validating structured content.
-fn structured_output_schema(graph: &SchemaGraph, output: &OutputSchema) -> Option<JsonObject> {
+fn structured_output_schema(
+    graph: &SchemaGraph,
+    output: &OutputSchema,
+) -> Result<Option<JsonObject>, RenderError> {
     let OutputSchema::Single(ty) = output else {
-        return None;
+        return Ok(None);
     };
     if is_unstructured_output(graph, ty) || renders_as_resource_link(graph, ty) {
-        return None;
+        return Ok(None);
     }
-    let mut inner =
-        output_schema_to_json_schema(graph, output, JsonSchemaConfig::WITHOUT_DRAFT_MARKER)?;
+    let Some(mut inner) =
+        output_schema_to_json_schema(graph, output, JsonSchemaConfig::WITHOUT_DRAFT_MARKER)?
+    else {
+        return Ok(None);
+    };
     // The rendered output is a self-contained JSON Schema document: any named
     // definitions live in a `$defs` object at *its* root and every `$ref`
     // points at `#/$defs/<id>` (document-root relative). Because we re-root the
@@ -130,7 +139,7 @@ fn structured_output_schema(graph: &SchemaGraph, output: &OutputSchema) -> Optio
             .expect("wrapper is a JSON object literal")
             .insert("$defs".to_string(), defs);
     }
-    Some(rmcp::model::object(wrapper))
+    Ok(Some(rmcp::model::object(wrapper)))
 }
 
 /// Whether the output type is unstructured — a raw `Text` / `Binary` rich
@@ -195,6 +204,37 @@ mod tests {
     }
 
     #[test]
+    fn malformed_examples_fail_tool_schema_export() {
+        let graph = SchemaGraph::empty();
+        let malformed =
+            SchemaType::string().with_metadata(golem_common::schema::MetadataEnvelope {
+                examples: vec!["Ada".into()],
+                ..Default::default()
+            });
+        let mut parameter = NamedField::user_supplied("name", SchemaType::string());
+        parameter.metadata.examples = vec!["Ada".into()];
+        for (ctor, meth) in [
+            (
+                constructor(vec![parameter.clone()]),
+                method(vec![], OutputSchema::Unit),
+            ),
+            (
+                constructor(vec![]),
+                method(vec![parameter], OutputSchema::Unit),
+            ),
+            (
+                constructor(vec![]),
+                method(vec![], OutputSchema::Single(Box::new(malformed))),
+            ),
+        ] {
+            assert!(matches!(
+                get_mcp_tool_schema(&graph, &ctor, &meth),
+                Err(RenderError::Json(_))
+            ));
+        }
+    }
+
+    #[test]
     fn combined_input_merges_constructor_and_method_params() {
         let graph = SchemaGraph::empty();
         let ctor = constructor(vec![NamedField::user_supplied(
@@ -205,7 +245,7 @@ mod tests {
             vec![NamedField::user_supplied("city", SchemaType::string())],
             OutputSchema::Single(Box::new(SchemaType::string())),
         );
-        let schema = get_mcp_tool_schema(&graph, &ctor, &meth);
+        let schema = get_mcp_tool_schema(&graph, &ctor, &meth).unwrap();
         let props = schema.input_schema["properties"].as_object().unwrap();
         assert!(props.contains_key("name"));
         assert!(props.contains_key("city"));
@@ -222,7 +262,7 @@ mod tests {
             vec![NamedField::user_supplied("id", SchemaType::u32())],
             OutputSchema::Single(Box::new(SchemaType::string())),
         );
-        let schema = get_mcp_tool_schema(&graph, &ctor, &meth);
+        let schema = get_mcp_tool_schema(&graph, &ctor, &meth).unwrap();
         let props = schema.input_schema["properties"].as_object().unwrap();
 
         // The shared `id` name must not collapse: both sides are present under
@@ -250,7 +290,7 @@ mod tests {
             vec![NamedField::user_supplied("city", SchemaType::string())],
             OutputSchema::Single(Box::new(SchemaType::u32())),
         );
-        let schema = get_mcp_tool_schema(&graph, &ctor, &meth);
+        let schema = get_mcp_tool_schema(&graph, &ctor, &meth).unwrap();
         let out = schema.output_schema.expect("structured output schema");
         assert_eq!(out["type"], json!("object"));
         assert_eq!(out["properties"]["value"]["type"], json!("integer"));
@@ -265,7 +305,7 @@ mod tests {
             vec![NamedField::user_supplied("city", SchemaType::string())],
             OutputSchema::Single(Box::new(SchemaType::text(TextRestrictions::default()))),
         );
-        let schema = get_mcp_tool_schema(&graph, &ctor, &meth);
+        let schema = get_mcp_tool_schema(&graph, &ctor, &meth).unwrap();
         assert!(schema.output_schema.is_none());
     }
 
@@ -278,7 +318,7 @@ mod tests {
             vec![NamedField::user_supplied("city", SchemaType::string())],
             OutputSchema::Single(Box::new(SchemaType::url(UrlRestrictions::default()))),
         );
-        let schema = get_mcp_tool_schema(&graph, &ctor, &meth);
+        let schema = get_mcp_tool_schema(&graph, &ctor, &meth).unwrap();
         assert!(schema.output_schema.is_none());
     }
 
@@ -296,7 +336,7 @@ mod tests {
                 allowed_extensions: None,
             }))),
         );
-        let schema = get_mcp_tool_schema(&graph, &ctor, &meth);
+        let schema = get_mcp_tool_schema(&graph, &ctor, &meth).unwrap();
         assert!(schema.output_schema.is_none());
     }
 
@@ -308,7 +348,7 @@ mod tests {
             vec![NamedField::user_supplied("city", SchemaType::string())],
             OutputSchema::Unit,
         );
-        let schema = get_mcp_tool_schema(&graph, &ctor, &meth);
+        let schema = get_mcp_tool_schema(&graph, &ctor, &meth).unwrap();
         assert!(schema.output_schema.is_none());
     }
 
@@ -320,7 +360,7 @@ mod tests {
             vec![NamedField::user_supplied("city", SchemaType::string())],
             OutputSchema::Single(Box::new(SchemaType::option(SchemaType::u32()))),
         );
-        let schema = get_mcp_tool_schema(&graph, &ctor, &meth);
+        let schema = get_mcp_tool_schema(&graph, &ctor, &meth).unwrap();
         let out = schema.output_schema.expect("output schema");
         assert_eq!(out["required"], json!([]));
     }
@@ -348,7 +388,7 @@ mod tests {
             vec![NamedField::user_supplied("city", SchemaType::string())],
             OutputSchema::Single(Box::new(SchemaType::ref_to(id))),
         );
-        let schema = get_mcp_tool_schema(&graph, &ctor, &meth);
+        let schema = get_mcp_tool_schema(&graph, &ctor, &meth).unwrap();
         let out = schema.output_schema.expect("structured output schema");
 
         // `$defs` hoisted to the wrapper root, and the value is a `$ref`.
@@ -436,7 +476,7 @@ mod tests {
                 vec![NamedField::user_supplied("arg", ref_ty.clone())],
                 OutputSchema::Single(Box::new(ref_ty)),
             );
-            let schema = get_mcp_tool_schema(&graph, &ctor, &meth);
+            let schema = get_mcp_tool_schema(&graph, &ctor, &meth).unwrap();
 
             let input_doc = Value::Object(schema.input_schema);
             prop_assert!(

@@ -45,8 +45,8 @@ use crate::services::{HasAll, HasOplog, HasWorker, worker_enumeration};
 use crate::worker::instance::{OwnerExecution, OwnerRuntimeResources};
 use crate::worker::{InvocationFailureDecision, RetryDecision, Worker, WorkerDeletionHook};
 use async_trait::async_trait;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
@@ -185,6 +185,9 @@ pub trait ReplayAdmissionHook: Send + Sync {
     /// Runs synchronously on the Store-holding direct path right before a positional replay
     /// read expecting the `expected` marker entry.
     fn before_positional_replay_read(&self, expected: &str);
+
+    /// Runs synchronously while the Store queues an intercepted HTTP write acknowledgement.
+    fn http_request_write_ready(&self, _function: &'static str) {}
 }
 
 /// WorkerCtx is the primary customization and extension point of worker executor. It is the context
@@ -593,7 +596,7 @@ pub trait UpdateManagement {
         &self,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+        new_active_plugins: HashSet<PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
         bootstrap: Option<OplogRegion>,
     ) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send;

@@ -207,7 +207,7 @@ fn guest_streams_compile_and_run_occurrence_codecs() {
     ] {
         assert!(!source.contains(&format!("::trigger_{name}(")));
         assert!(!source.contains(&format!("::schedule_{name}(")));
-        assert!(!source.contains(&format!("::schedule_cancelable_{name}(")));
+        assert!(!source.contains(&format!("::get_{name}_invocation(")));
     }
     assert!(source.contains("::trigger_status("));
     assert!(source.contains("@agents.encode_invocation_input_async"));
@@ -951,6 +951,7 @@ fn guest_mode_emits_native_agent_client_and_exact_config_graph() {
     );
     agent_type.config = vec![AgentConfigDeclarationSchema {
         source: AgentConfigSource::Local,
+        default_value: None,
         path: vec!["limits".into(), "retries".into()],
         value_type: SchemaType::S64 {
             restrictions: Some(NumericRestrictions {
@@ -997,15 +998,21 @@ fn guest_mode_emits_native_agent_client_and_exact_config_graph() {
     let encode = read_body.find("@agents.encode_invocation_input").unwrap();
     assert!(check < encode);
     assert!(!source.contains("self.client.invoke(\"read\", input, scope_card"));
-    assert!(source.contains("let _ = self.client.invoke(\"read\", input)"));
-    assert!(
-        source.contains("let _ = self.client.schedule_invocation(scheduled_at, \"read\", input)")
-    );
-    assert!(
-        source.contains(
-            "self.client.schedule_cancelable_invocation(scheduled_at, \"read\", input).cancellation_token"
-        )
-    );
+    assert!(source.contains(
+        "pub async fn ConfiguredCounterClient::trigger_read(self : ConfiguredCounterClient, delta : Int) -> @rpc.Invocation[Int64] {"
+    ));
+    assert!(source.contains(
+        "pub async fn ConfiguredCounterClient::schedule_read(self : ConfiguredCounterClient, scheduled_at : @systemClock.Instant, delta : Int) -> @rpc.Invocation[Int64] {"
+    ));
+    assert!(source.contains(
+        "pub fn ConfiguredCounterClient::get_read_invocation(id : @rpc.InvocationId) -> @rpc.Invocation[Int64] {"
+    ));
+    assert!(source.contains("self.client.trigger(\"read\", input,"));
+    assert!(source.contains("self.client.schedule(scheduled_at, \"read\", input,"));
+    assert!(source.contains("@rpc.Invocation::get(id,"));
+    assert!(!source.contains("self.client.invoke("));
+    assert!(!source.contains("schedule_invocation"));
+    assert!(!source.contains("schedule_cancelable"));
     assert!(source.contains("@types.Signed(1L)"));
     assert!(source.contains("@types.Signed(9L)"));
     assert!(source.contains("Some(\"attempts\")"));
@@ -1428,7 +1435,7 @@ fn guest_mode_handles_helper_wrapper_and_local_name_collisions() {
                 ],
                 None,
             ),
-            method("schedule-cancelable-drop", vec![], None),
+            method("get-drop-2-invocation", vec![], None),
             method("agent-id", vec![], Some(SchemaType::string())),
             method("get-by-id", vec![], None),
         ],
@@ -1441,7 +1448,11 @@ fn guest_mode_handles_helper_wrapper_and_local_name_collisions() {
     assert!(source.contains("pub async fn CollisionAgentClient::drop_2("));
     assert!(source.contains("pub async fn CollisionAgentClient::agent_id_2("));
     assert!(source.contains("pub async fn CollisionAgentClient::get_by_id_2("));
-    assert!(source.contains("pub fn CollisionAgentClient::schedule_cancelable_drop_2("));
+    assert!(
+        source
+            .contains("pub fn CollisionAgentClient::get_drop_2_invocation(id : @rpc.InvocationId)")
+    );
+    assert!(source.contains("pub async fn CollisionAgentClient::get_drop_2_invocation_2("));
     assert!(source.contains("client_2 : String"));
     assert!(source.contains("constructor_input_2 : String"));
     assert!(source.contains("input_2 : String"));
@@ -1570,9 +1581,10 @@ fn ephemeral_guest_client_offers_only_upsert() {
     assert!(!source.contains("@rpc.AgentClient::get_by_id("));
     assert!(source.contains("-> @rpc.InvocationResult[Unit]"));
     assert!(source.contains("-> @rpc.InvocationResult[String]"));
-    assert!(source.contains("-> @rpc.InvocationMetadata"));
-    assert!(source.contains("-> @rpc.ScheduledInvocationReceipt"));
-    assert!(source.contains("-> @rpc.CancelableScheduledInvocationReceipt"));
+    assert!(source.contains("-> @rpc.Invocation[Unit]"));
+    assert!(source.contains("-> @rpc.Invocation[String]"));
+    assert!(!source.contains("@rpc.InvocationMetadata"));
+    assert!(!source.contains("Receipt"));
     assert!(source.contains("{ metadata: response.metadata, value: () }"));
     assert!(source.contains("let decoded ="));
     assert!(source.contains("{ metadata: response.metadata, value: decoded }"));
@@ -1611,6 +1623,7 @@ fn ephemeral_guest_methods_keep_names_of_absent_lifecycle_helpers() {
     );
     agent_type.config = vec![AgentConfigDeclarationSchema {
         source: AgentConfigSource::Local,
+        default_value: None,
         path: vec!["region".into()],
         value_type: SchemaType::string(),
     }];
@@ -1738,6 +1751,15 @@ fn guest_mode_moon_checks_result_nested_in_list() {
 #[test]
 fn native_json_clients_compile_in_both_modes() {
     let agent = crate::bridge_gen::fixtures::json_agent("moonbit");
+    let external = GeneratedPackage::new(agent.clone());
+    external.test_native();
+    let guest = generate_without_check(agent, MoonBitBridgeMode::GuestWasmRpc);
+    moon_check_wasm(guest.path());
+}
+
+#[test]
+fn a2a_handler_clients_compile_in_both_modes() {
+    let agent = crate::bridge_gen::fixtures::a2a_handler_agent("moonbit");
     let external = GeneratedPackage::new(agent.clone());
     external.test_native();
     let guest = generate_without_check(agent, MoonBitBridgeMode::GuestWasmRpc);
@@ -2316,7 +2338,7 @@ fn generated_project_layout_is_correct(#[tagged_as("counter_agent")] pkg: &Gener
     let manifest = std::fs::read_to_string(dir.join("moon.mod")).unwrap();
     assert!(manifest.contains("name = \"counter-agent-client\""));
     assert!(manifest.contains("preferred_target = \"native\""));
-    assert!(manifest.contains("\"moonbitlang/async@0.21.2\""));
+    assert!(manifest.contains("\"moonbitlang/async@0.22.11\""));
 
     for runtime_file in [
         "schema_value.mbt",
@@ -2638,17 +2660,20 @@ fn config_constructors_are_generated() {
     agent_type.config = vec![
         AgentConfigDeclarationSchema {
             source: AgentConfigSource::Local,
+            default_value: None,
             path: vec!["api-key".to_string()],
             value_type: SchemaType::string(),
         },
         AgentConfigDeclarationSchema {
             source: AgentConfigSource::Local,
+            default_value: None,
             path: vec!["max".to_string(), "retries".to_string()],
             value_type: SchemaType::u32(),
         },
         // A secret-sourced config must not be exposed as an override parameter.
         AgentConfigDeclarationSchema {
             source: AgentConfigSource::Secret,
+            default_value: None,
             path: vec!["secret".to_string()],
             value_type: SchemaType::string(),
         },
@@ -2685,7 +2710,7 @@ fn reflection_corpus_drives_generated_runtime_wire_regressions() {
         &std::fs::read_to_string(
             workspace_root()
                 .unwrap()
-                .join("test-data/reflection-conformance/v1.json"),
+                .join("test-data/schema-conformance/model-v1.json"),
         )
         .unwrap(),
     )
@@ -2814,6 +2839,7 @@ fn ephemeral_config_agent_offers_only_upsert() {
     );
     agent_type.config = vec![AgentConfigDeclarationSchema {
         source: AgentConfigSource::Local,
+        default_value: None,
         path: vec!["region".to_string()],
         value_type: SchemaType::string(),
     }];
@@ -2843,6 +2869,7 @@ fn config_param_names_are_deconflicted() {
     );
     agent_type.config = vec![AgentConfigDeclarationSchema {
         source: AgentConfigSource::Local,
+        default_value: None,
         path: vec!["api-key".to_string()],
         value_type: SchemaType::string(),
     }];
@@ -3650,9 +3677,9 @@ fn external_rich_kinds_round_trip_check_units_and_leave_languages_to_the_server(
     let pkg = GeneratedPackage::new(rich_agent());
     let client = pkg.client_source();
     for expected in [
-        "pub(all) struct UnitKg {} derive(Debug, Eq)",
+        "#derive(Debug, Eq)\npub(all) struct UnitKg {}",
         "pub impl @runtime.QuantityUnit for UnitKg with fn allowed_suffixes() {",
-        "pub(all) struct UnitM {} derive(Debug, Eq)",
+        "#derive(Debug, Eq)\npub(all) struct UnitM {}",
         "pub impl @runtime.TextSpec for TextSpec1 with fn languages() {",
         "weight : @runtime.Quantity[UnitKg]",
         "distance : @runtime.Quantity[UnitM]",

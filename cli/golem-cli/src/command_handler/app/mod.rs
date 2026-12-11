@@ -36,6 +36,7 @@ use crate::command_handler::app::tool_middleware::{
     ResolvedToolMiddlewareGrants, grant_execution_decision,
 };
 use crate::command_handler::app::version_strategy::{ResolvedAppVersionSource, compute_version};
+use crate::command_handler::component::staging::ComponentStager;
 use crate::command_handler::template::EnvVarRenderer;
 use crate::context::Context;
 use crate::error::service::{MapServiceError, ServiceError};
@@ -51,12 +52,12 @@ use crate::model::agent::AgentTypeListView;
 use crate::model::agent::AgentTypeView;
 use crate::model::agent::AgentUpdateMode;
 use crate::model::app::{
-    AppBuildStep, ApplicationComponentSelectMode, BuildConfig, CleanMode, DynamicHelpSections,
-    EnvironmentToolBridgeRequests, WithSource,
+    AppBuildStep, ApplicationComponentSelectMode, BuildConfig, BuildResult, BuildSizeReport,
+    CleanMode, DynamicHelpSections, EnvironmentToolBridgeRequests, WithSource,
 };
 use crate::model::component::{
     PendingRemoteInitialFile, RemoteToolMiddlewareDeploymentPlan,
-    ResolvedManifestComponentsAndTools, ToolManifestProvisionConfig,
+    ResolvedManifestComponentsAndTools, ToolManifestProvisionConfig, processor_staging_order,
 };
 use crate::model::config::{collect_unused_leaf_paths, value_at_path};
 use crate::model::deploy::{
@@ -65,7 +66,9 @@ use crate::model::deploy::{
     PostDeployError, PostDeployResult, PostDeploySummary, ToolPublicationPlan,
     UpdateStagedComponentError, build_environment_setup_plan, preferred_source_language_for_setup,
 };
-use crate::model::deploy::{DeployPlanView, log_unified_diff, log_unified_diff_for_path};
+use crate::model::deploy::{
+    DeployPlanView, UploadSizes, log_unified_diff, log_unified_diff_for_path,
+};
 use crate::model::deploy::{DeploymentListView, DeploymentNewView};
 use crate::model::environment::{EnvironmentResolveMode, ResolvedEnvironmentIdentity};
 use crate::model::help::AvailableComponentNamesHelp;
@@ -112,9 +115,9 @@ use golem_common::model::tool_middleware_release::{
     ToolMiddlewareReleaseReference,
 };
 use golem_common::model::tool_release::{ToolPublication, ToolReleaseReference};
-use golem_common::schema::agent::agent_secret_value_schema;
+use golem_common::schema::agent::{AgentConfigDeclarationSchema, agent_secret_value_schema};
 use golem_common::schema::graph::SchemaGraph;
-use golem_common::schema::schema_type::SchemaType;
+use golem_common::schema::validation::is_equivalent_cross_graph;
 use itertools::Itertools;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -528,7 +531,8 @@ impl AppCommandHandler {
             let mut build_config = BuildConfig::new()
                 .with_steps_filter(build_args.step.into_iter().collect())
                 .with_skip_up_to_date_checks(build_args.force_build.force_build)
-                .with_skip_check(build_args.skip_check);
+                .with_skip_check(build_args.skip_check)
+                .with_size_report(build_args.gzip_size);
 
             if let Some(repl_bridge_sdk_target) = build_args.repl_bridge_sdk_target {
                 let app_ctx = self.ctx.app_context_lock().await;
@@ -550,13 +554,13 @@ impl AppCommandHandler {
             .await;
 
         logln("");
-        let outcome = logged_finished_or_failed_to(result, "building", "build application");
-        if outcome.is_ok() {
-            self.ctx
-                .log_handler()
-                .log_output(crate::model::app::BuildResult { built: true })?;
+        match result {
+            Ok(summary) => {
+                logged_finished_or_failed_to(Ok(()), "building", "build application")?;
+                self.ctx.log_handler().log_output(summary)
+            }
+            Err(error) => logged_finished_or_failed_to(Err(error), "building", "build application"),
         }
-        outcome
     }
 
     pub async fn cmd_clean(&self, component_name: OptionalComponentNames) -> anyhow::Result<()> {
@@ -1526,6 +1530,36 @@ impl AppCommandHandler {
             return Ok(None);
         }
 
+        let mut component_upload_sizes = BTreeMap::new();
+        if deploy_diff.has_apply_work()
+            && let Some(diff_stage) = &deploy_diff.diff_stage
+        {
+            for (name, change) in &diff_stage.components {
+                let component_diff = match change {
+                    diff::BTreeMapDiffValue::Create => None,
+                    diff::BTreeMapDiffValue::Update(diff) => Some(diff),
+                    diff::BTreeMapDiffValue::Delete => continue,
+                };
+                let component_name = ComponentName(name.clone());
+                let stager = ComponentStager::new(
+                    self.ctx.file_download_client().clone(),
+                    deploy_diff.deployable_manifest_component(&component_name),
+                    HashMap::new(),
+                    component_diff,
+                )?;
+                if let Some(size) = stager
+                    .upload_size(&deploy_diff.file_sizes[&component_name])
+                    .await
+                    .with_context(|| {
+                        format!("Failed to calculate upload sizes for component {name}")
+                    })?
+                {
+                    component_upload_sizes.insert(name.clone(), size);
+                }
+            }
+        }
+        let upload_sizes = UploadSizes::from(component_upload_sizes);
+
         let deployment_version = self.compute_deploy_version().await?;
 
         let (stage_is_same_as_current, deploy_diff) = {
@@ -1624,6 +1658,7 @@ impl AppCommandHandler {
                         deployment_diff: &deploy_diff.diff,
                         tool_publications: &deploy_diff.tool_publication_plan,
                         environment_setup: deploy_diff.environment_setup.as_ref(),
+                        upload_sizes: &upload_sizes,
                     })?;
                 }
                 if deploy_diff.has_deployment_request_changes() && !deployment_version.0.is_empty()
@@ -1754,19 +1789,36 @@ impl AppCommandHandler {
             .map(|(index, import)| resolve_mcp_import_env_vars(import, index))
             .collect::<anyhow::Result<Vec<_>>>()?;
 
+        let mut file_sizes = BTreeMap::new();
         let diffable_local_components = {
+            let component_handler = self.ctx.component_handler();
+            let wasm_hashes = components
+                .iter()
+                .map(|(component_name, properties)| {
+                    Ok((
+                        component_name.clone(),
+                        component_handler.component_wasm_hash(component_name, properties)?,
+                    ))
+                })
+                .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
             let mut diffable_components = BTreeMap::<String, diff::HashOf<diff::Component>>::new();
-            for (component_name, component_deploy_properties) in &components {
-                let diffable_component = self
-                    .ctx
-                    .component_handler()
+            // A processor component comes before the components that install it, because an
+            // installation compares the deployment hash of the whole processor component.
+            let mut component_hashes = BTreeMap::<ComponentName, diff::Hash>::new();
+            for component_name in processor_staging_order(&components)? {
+                let (diffable_component, component_file_sizes) = component_handler
                     .diffable_local_component(
                         &environment,
                         component_name,
-                        component_deploy_properties,
+                        &components[component_name],
+                        &wasm_hashes,
+                        &component_hashes,
                     )
                     .await?;
-                diffable_components.insert(component_name.0.clone(), diffable_component.into());
+                file_sizes.insert(component_name.clone(), component_file_sizes);
+                let diffable_component: diff::HashOf<diff::Component> = diffable_component.into();
+                component_hashes.insert(component_name.clone(), diffable_component.hash()?);
+                diffable_components.insert(component_name.0.clone(), diffable_component);
             }
             diffable_components
         };
@@ -1872,6 +1924,7 @@ impl AppCommandHandler {
                 environment_tool_middleware_bindings: dynamic_environment_bindings,
                 agent_tool_middleware_bindings: dynamic_agent_bindings,
             },
+            file_sizes,
             diffable_local_deployment,
             local_deployment_hash,
             tool_publication_plan,
@@ -2062,6 +2115,7 @@ impl AppCommandHandler {
         Ok(DeployDiff {
             environment: deploy_quick_diff.environment,
             deployable_manifest: deploy_quick_diff.deployable_manifest,
+            file_sizes: deploy_quick_diff.file_sizes,
             diffable_local_deployment: deploy_quick_diff.diffable_local_deployment,
             local_deployment_hash: deploy_quick_diff.local_deployment_hash,
             current_deployment,
@@ -2127,10 +2181,25 @@ impl AppCommandHandler {
             .application()
             .deployment_agent_secret_defaults(&deploy_diff.environment.environment_name);
 
-        let declared_secret_types = collect_declared_agent_secret_types(deploy_diff)?;
-        let declared_secret_paths = declared_secret_types
+        let declarations = deploy_diff
+            .deployable_manifest
+            .components
+            .values()
+            .flat_map(|component| &component.agent_types)
+            .flat_map(|agent| {
+                agent
+                    .config
+                    .iter()
+                    .map(move |config| (&agent.schema, config))
+            });
+        let declared_secret_value_schemas = collect_declared_secret_value_schemas(declarations)?;
+        let declared_secret_paths = declared_secret_value_schemas
             .keys()
-            .map(|path| path.split('.').map(str::to_string).collect())
+            .map(|path| path.0.clone())
+            .collect();
+        let declared_secret_types = declared_secret_value_schemas
+            .iter()
+            .map(|(path, schema)| (path.clone(), schema.root.clone()))
             .collect();
 
         let (agent_secret_defaults, unused_secret_default_paths) =
@@ -2178,16 +2247,14 @@ impl AppCommandHandler {
             .values;
         let secret_paths_with_value = current_agent_secrets
             .iter()
-            .filter(|secret| secret.secret_value.is_some())
-            .map(|secret| secret.path.to_string())
+            .filter(|secret| secret.has_value)
+            .map(|secret| secret.path.clone())
             .collect::<BTreeSet<_>>();
         let agent_secret_defaults = resolve_agent_secret_defaults_without_value(
             agent_secret_defaults,
             &secret_paths_with_value,
             &EnvVarRenderer::new(),
         )?;
-        let declared_secret_value_schemas =
-            collect_declared_agent_secret_value_schemas(deploy_diff);
         let current_retry_policies = clients
             .retry_policies
             .list_environment_retry_policies(&deploy_diff.environment.environment_id.0)
@@ -3234,7 +3301,16 @@ impl AppCommandHandler {
             Ok(())
         };
 
-        for (component_name, component_diff) in &diff_stage.components {
+        // Components that the manifest no longer has (deletions) go first.
+        let staging_rank = deploy_diff
+            .staging_order()?
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name.0.as_str(), index + 1))
+            .collect::<HashMap<_, _>>();
+        let mut staged_components = diff_stage.components.iter().collect::<Vec<_>>();
+        staged_components.sort_by_key(|(name, _)| staging_rank.get(name.as_str()).copied());
+        for (component_name, component_diff) in staged_components {
             approve(staging_operation(component_diff), component_name)?;
 
             let component_name = ComponentName(component_name.to_string());
@@ -3893,7 +3969,11 @@ impl AppCommandHandler {
         build_config: &BuildConfig,
         component_names: Vec<ComponentName>,
         default_component_select_mode: &ApplicationComponentSelectMode,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<BuildResult> {
+        let result = BuildResult {
+            built: true,
+            components: Vec::new(),
+        };
         self.must_select_components(component_names, default_component_select_mode)
             .await?;
         let execute = build_config.should_run_step(AppBuildStep::Build)
@@ -3907,15 +3987,29 @@ impl AppCommandHandler {
             None
         };
         let Some(checked_plan) = self.prepare_build_project(build_config).await? else {
-            return Ok(());
+            return Ok(result);
         };
         if !build_config.should_run_step(AppBuildStep::Build)
             && !build_config.should_run_step(AppBuildStep::GenBridge)
         {
-            return Ok(());
+            return Ok(result);
         }
-        self.execute_build_plan(build_config, &checked_plan, &mut Default::default())
-            .await
+        let mut execution = crate::app::build::BuildExecution::default();
+        self.execute_build_plan(build_config, &checked_plan, &mut execution)
+            .await?;
+        if build_config.should_run_step(AppBuildStep::Build)
+            && let Some(report) = &build_config.size_report
+        {
+            let app_ctx = self.ctx.app_context_lock().await;
+            let app_ctx = app_ctx.some_or_err()?;
+            return crate::app::build::sizes::record(
+                app_ctx.application(),
+                &execution.completed_components(),
+                matches!(report, BuildSizeReport::RawAndGzip),
+            )
+            .await;
+        }
+        Ok(result)
     }
 
     async fn build_with_resolved_tool_grants(
@@ -3953,6 +4047,7 @@ impl AppCommandHandler {
             &execution,
         ))
         .await
+        .map(|_| ())
     }
 
     async fn prepare_build_project(
@@ -4678,13 +4773,13 @@ impl AppCommandHandler {
 /// environment variables to be set.
 fn resolve_agent_secret_defaults_without_value(
     defaults: Vec<DeploymentAgentSecretDefault>,
-    secret_paths_with_value: &BTreeSet<String>,
+    secret_paths_with_value: &BTreeSet<CanonicalAgentSecretPath>,
     renderer: &EnvVarRenderer,
 ) -> anyhow::Result<Vec<DeploymentAgentSecretDefault>> {
     defaults
         .into_iter()
         .map(|default| {
-            let path = CanonicalAgentSecretPath::from(default.path.clone()).to_string();
+            let path = CanonicalAgentSecretPath::from(default.path.clone());
             if secret_paths_with_value.contains(&path) {
                 Ok(default)
             } else {
@@ -4722,78 +4817,33 @@ fn resolve_secret_default(
     })
 }
 
-fn collect_declared_agent_secret_types(
-    deploy_diff: &DeployDiff,
-) -> anyhow::Result<BTreeMap<String, SchemaType>> {
-    let mut declared_secret_types = BTreeMap::<Vec<String>, (SchemaType, String)>::new();
-
-    for component in deploy_diff.deployable_manifest.components.values() {
-        for agent_type in &component.agent_types {
-            for config in &agent_type.config {
-                if config.source != AgentConfigSource::Secret {
-                    continue;
-                }
-
-                if let Some((existing_type, existing_agent_type)) =
-                    declared_secret_types.get(&config.path)
-                {
-                    if existing_type != &config.value_type {
-                        bail!(
-                            "Conflicting secret declaration for path '{}' across agents '{}' and '{}': declared types differ ({:?} vs {:?}).",
-                            config.path.join(".").log_color_error_highlight(),
-                            existing_agent_type.log_color_highlight(),
-                            agent_type.type_name.0.log_color_highlight(),
-                            existing_type,
-                            config.value_type,
-                        );
-                    }
-                } else {
-                    declared_secret_types.insert(
-                        config.path.clone(),
-                        (config.value_type.clone(), agent_type.type_name.0.clone()),
+fn collect_declared_secret_value_schemas<'a>(
+    declarations: impl IntoIterator<Item = (&'a SchemaGraph, &'a AgentConfigDeclarationSchema)>,
+) -> anyhow::Result<BTreeMap<CanonicalAgentSecretPath, SchemaGraph>> {
+    let mut schemas = BTreeMap::new();
+    for (graph, config) in declarations {
+        if config.source != AgentConfigSource::Secret {
+            continue;
+        }
+        let path = CanonicalAgentSecretPath::from_segments(&config.path);
+        let schema = agent_secret_value_schema(graph, &config.value_type)
+            .ok_or_else(|| anyhow!("Invalid secret declaration for path '{path}'."))?;
+        match schemas.entry(path) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(schema);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let existing: &SchemaGraph = entry.get();
+                if !is_equivalent_cross_graph(existing, &existing.root, &schema, &schema.root) {
+                    bail!(
+                        "Conflicting secret declaration for path '{}': declared types differ.",
+                        entry.key()
                     );
                 }
             }
         }
     }
-
-    Ok(declared_secret_types
-        .into_iter()
-        .map(|(path, (typ, _))| {
-            (
-                CanonicalAgentSecretPath::from(AgentSecretPath(path))
-                    .0
-                    .join("."),
-                typ,
-            )
-        })
-        .collect())
-}
-
-/// Value schemas of the declared secrets by canonical path, in the form the server stores
-/// and compares them with the environment's existing secrets.
-fn collect_declared_agent_secret_value_schemas(
-    deploy_diff: &DeployDiff,
-) -> BTreeMap<String, SchemaGraph> {
-    let mut schemas = BTreeMap::new();
-    for component in deploy_diff.deployable_manifest.components.values() {
-        for agent_type in &component.agent_types {
-            for config in &agent_type.config {
-                if config.source != AgentConfigSource::Secret {
-                    continue;
-                }
-                let path = CanonicalAgentSecretPath::from(AgentSecretPath(config.path.clone()))
-                    .0
-                    .join(".");
-                if let Some(schema) =
-                    agent_secret_value_schema(&agent_type.schema, &config.value_type)
-                {
-                    schemas.entry(path).or_insert(schema);
-                }
-            }
-        }
-    }
-    schemas
+    Ok(schemas)
 }
 
 fn materialize_agent_secret_defaults(
@@ -4913,6 +4963,52 @@ mod tests {
     use jiff::Timestamp;
     use std::collections::{BTreeSet, HashMap};
     use test_r::test;
+
+    #[test]
+    fn secret_defaults_use_exact_paths_and_the_shared_plaintext_type() {
+        use super::{
+            AgentConfigDeclarationSchema, AgentConfigSource, WithSource,
+            collect_declared_secret_value_schemas, materialize_agent_secret_defaults,
+        };
+        use golem_common::schema::schema_type::{SchemaType, SecretSpec};
+        use serde_json::json;
+
+        let plaintext = SchemaType::string();
+        let secret = SchemaType::secret(SecretSpec {
+            inner: Box::new(plaintext.clone()),
+            category: None,
+        });
+        let optional_config = AgentConfigDeclarationSchema {
+            source: AgentConfigSource::Secret,
+            path: vec!["api_key".into()],
+            value_type: SchemaType::option(secret.clone()),
+            default_value: None,
+        };
+        let required_config = AgentConfigDeclarationSchema {
+            value_type: secret,
+            ..optional_config.clone()
+        };
+        let graph = SchemaGraph::empty();
+        let schemas = collect_declared_secret_value_schemas([
+            (&graph, &optional_config),
+            (&graph, &required_config),
+        ])
+        .unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas.values().next().unwrap().root, plaintext);
+
+        let defaults = json!({"api_key": "fixture", "apiKey": "wrong spelling"});
+        let (used, unused) = materialize_agent_secret_defaults(
+            Some(&WithSource::new(
+                Default::default(),
+                defaults.as_object().unwrap().clone(),
+            )),
+            &schemas.into_keys().map(|path| path.0).collect(),
+        );
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].path, AgentSecretPath(vec!["api_key".into()]));
+        assert_eq!(unused, vec![vec!["apiKey".to_string()]]);
+    }
 
     #[test]
     fn mcp_resolution_is_skipped_when_ambient_tools_satisfy_explicit_requests() {
@@ -5496,11 +5592,8 @@ mod tests {
         }
     }
 
-    fn canonical_secret_path(path: &[&str]) -> String {
-        CanonicalAgentSecretPath::from(AgentSecretPath(
-            path.iter().map(|s| s.to_string()).collect(),
-        ))
-        .to_string()
+    fn canonical_secret_path(path: &[&str]) -> CanonicalAgentSecretPath {
+        CanonicalAgentSecretPath(path.iter().map(|s| s.to_string()).collect())
     }
 
     fn renderer(vars: &[(&str, &str)]) -> EnvVarRenderer {

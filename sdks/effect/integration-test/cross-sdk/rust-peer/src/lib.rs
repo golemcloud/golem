@@ -95,9 +95,10 @@ impl RustPeer for RustPeerImpl {
             let tenant = format!("principal-rust-{}", self.name);
             let owner = PrincipalRef::new("https://cross-sdk.example", "rust");
             let agent_type = get_agent_type("TsPrincipalPeer")?;
-            let reflected = agent_type
-                .client()
-                .upsert_json(&serde_json::json!({ "tenant": tenant }))?;
+            let reflected = agent_type.client().upsert_json(&serde_json::json!({
+                "tenant": tenant,
+                "owner": { "issuer": owner.issuer(), "subject": owner.subject() },
+            }))?;
             let first = reflected
                 .method("value")?
                 .invoke_json(&serde_json::json!({}))
@@ -114,6 +115,7 @@ impl RustPeer for RustPeerImpl {
             let local_id = full
                 .upsert(&PrincipalPeerId {
                     tenant: tenant.clone(),
+                    owner,
                 })?
                 .agent_id()
                 .await?;

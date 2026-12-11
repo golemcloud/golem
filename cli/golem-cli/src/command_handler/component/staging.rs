@@ -18,7 +18,6 @@ use crate::command_handler::component::ifs::{
     ComponentFilesArchive, IfsFileManager, expand_component_files,
     resolve_archive_paths_for_sources,
 };
-use crate::context::Context;
 use crate::log::LogColorize;
 use crate::model::app::{
     Agents, BuildConfig, CanonicalFilePathWithPermissions, InitialComponentFile,
@@ -30,6 +29,7 @@ use crate::model::component::{
     component_initial_permission_recipient_context, initial_permission_recipient_context,
     resolve_component_initial_permission,
 };
+use crate::model::deploy::ComponentUploadSize;
 use crate::model::environment::ResolvedEnvironmentIdentity;
 use crate::model::plugin::PluginGrantKey;
 use anyhow::{Context as AnyhowContext, anyhow};
@@ -38,19 +38,19 @@ use golem_common::model::agent::AgentTypeName;
 use golem_common::model::component::{
     AgentFileOptions, AgentFilePath, AgentFilePermissions, AgentTypeInitialPermissions,
     AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate, ArchiveFilePath,
-    ComponentName, ComponentProvisionConfigCreation, PluginInstallation, PluginInstallationAction,
+    ComponentName, ComponentProvisionConfigCreation, InstalledPlugin, PluginComponentSource,
+    PluginGrantSource, PluginInstallation, PluginInstallationAction, PluginInstallationSource,
     PluginInstallationUpdate, PluginPriority, PluginUninstallation, ToolDeploymentConfigCreation,
     ToolDeploymentConfigUpdate, ToolProvisionConfigCreation, ToolProvisionConfigUpdate,
 };
 use golem_common::model::diff::{self, AgentFileDiff, AgentTypeProvisionConfigDiff};
-use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::{ToolMiddlewareDeploymentMetadata, ToolMiddlewareName};
 use golem_common::schema::agent::AgentTypeSchema;
 use golem_common::schema::tool::{Tool, ToolMiddleware};
+use golem_package::PluginSource;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
 use tokio::fs::File;
 use tokio::sync::OnceCell;
 
@@ -187,6 +187,31 @@ impl ComponentDiff {
         }
     }
 
+    /// Whether the installation of a processor component in a middleware must refresh its pinned
+    /// revision. An unchanged middleware keeps it. A middleware that changed keeps it when the
+    /// diff shows the installed version. A middleware without a value diff refreshes.
+    fn middleware_plugin_changed(
+        &self,
+        middleware: &str,
+        installation: &str,
+        installed_version: &str,
+    ) -> bool {
+        let ComponentDiff::Diff { diff } = self else {
+            return true;
+        };
+        match diff
+            .tool_middleware_deployment_config_changes
+            .get(middleware)
+        {
+            None => false,
+            Some(diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff })) => diff
+                .plugins_by_installation_name
+                .get(installation)
+                .is_none_or(|plugin| plugin.version != installed_version),
+            Some(_) => true,
+        }
+    }
+
     pub fn tool_middlewares_changed(&self) -> bool {
         match self {
             ComponentDiff::All => true,
@@ -285,8 +310,155 @@ impl ChangedComponentFiles {
     }
 }
 
+/// Whether the requested installation installs the plugin or processor component that the
+/// current installation already installs.
+fn installs_same_source(current: &InstalledPlugin, requested: &PluginInstallation) -> bool {
+    match &requested.source {
+        PluginInstallationSource::Grant(source) => {
+            current.environment_plugin_grant_id == Some(source.environment_plugin_grant_id)
+        }
+        PluginInstallationSource::Component(source) => {
+            current.environment_plugin_grant_id.is_none()
+                && current.plugin_name == source.component_name.0
+        }
+    }
+}
+
+/// The plugin actions that bring the installations of a tool middleware to the resolved ones.
+/// `plugin_changed` tells whether an installation from a processor component refreshes its
+/// pinned revision, given the installation name and the installed version. A refresh needs the
+/// right to view the processor component, which a change that leaves the processor alone must
+/// not need.
+fn middleware_plugin_updates(
+    current_plugins: &BTreeMap<&str, &InstalledPlugin>,
+    resolved_plugins: Vec<PluginInstallation>,
+    plugin_changed: impl Fn(&str, &str) -> bool,
+) -> Vec<PluginInstallationAction> {
+    let mut plugin_updates = Vec::new();
+    for (name, current) in current_plugins {
+        if !resolved_plugins.iter().any(|plugin| {
+            plugin.installation_name == *name && installs_same_source(current, plugin)
+        }) {
+            plugin_updates.push(PluginInstallationAction::Uninstall(PluginUninstallation {
+                installation_name: (*name).to_string(),
+            }));
+        }
+    }
+    for plugin in resolved_plugins {
+        match current_plugins.get(plugin.installation_name.as_str()) {
+            Some(current) if installs_same_source(current, &plugin) => {
+                let new_priority = (current.priority != plugin.priority).then_some(plugin.priority);
+                let new_parameters =
+                    (current.parameters != plugin.parameters).then_some(plugin.parameters);
+                let refresh_component =
+                    matches!(plugin.source, PluginInstallationSource::Component(_))
+                        && plugin_changed(&plugin.installation_name, &current.plugin_version);
+                if new_priority.is_some() || new_parameters.is_some() || refresh_component {
+                    plugin_updates.push(PluginInstallationAction::Update(
+                        PluginInstallationUpdate {
+                            installation_name: plugin.installation_name,
+                            new_priority,
+                            new_parameters,
+                            refresh_component,
+                        },
+                    ));
+                }
+            }
+            _ => plugin_updates.push(PluginInstallationAction::Install(plugin)),
+        }
+    }
+    plugin_updates
+}
+
+/// The creation request for the installation at `index` of an installation list, which sets its priority.
+pub fn resolve_plugin_installation(
+    plugin_grants: &HashMap<PluginGrantKey, EnvironmentPluginGrantWithDetails>,
+    index: usize,
+    plugin: &app_raw::PluginInstallation,
+) -> anyhow::Result<PluginInstallation> {
+    let source = match plugin.source()? {
+        PluginSource::Grant {
+            account,
+            name,
+            version,
+        } => {
+            let grant = PluginGrantKey::resolve(plugin_grants, account, name, version)?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Plugin {name}/{version} is not available in this environment. \
+                         Use 'golem plugin list' to see available plugins, \
+                         or grant the plugin to this environment first."
+                    )
+                })?;
+            PluginInstallationSource::Grant(PluginGrantSource {
+                environment_plugin_grant_id: grant.id,
+            })
+        }
+        PluginSource::Component(component_name) => {
+            PluginInstallationSource::Component(PluginComponentSource {
+                component_name: component_name.clone(),
+            })
+        }
+    };
+    Ok(PluginInstallation {
+        installation_name: plugin.installation_name.clone(),
+        source,
+        priority: PluginPriority(index as i32),
+        parameters: plugin
+            .parameters
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    })
+}
+
+/// The deployment diff entry for the installation at `index` of an installation list.
+/// `processor_versions` holds the deployment hash of each component of the application that an
+/// installation can name. It covers the whole component, not only its Wasm, so a change of the
+/// environment, the files, the configuration or the permissions of a processor component changes
+/// the installation too.
+pub fn plugin_installation_diff(
+    plugin_grants: &HashMap<PluginGrantKey, EnvironmentPluginGrantWithDetails>,
+    processor_versions: &BTreeMap<ComponentName, diff::Hash>,
+    index: usize,
+    plugin: &app_raw::PluginInstallation,
+) -> anyhow::Result<(String, diff::PluginInstallation)> {
+    let (name, version, grant_id) = match plugin.source()? {
+        PluginSource::Grant {
+            account,
+            name,
+            version,
+        } => {
+            let grant = PluginGrantKey::resolve(plugin_grants, account, name, version)?
+                .ok_or_else(|| anyhow!("Plugin {name}/{version} is not available"))?;
+            (name.to_string(), version.to_string(), Some(grant.id.0))
+        }
+        PluginSource::Component(component_name) => {
+            let hash = processor_versions.get(component_name).ok_or_else(|| {
+                anyhow!(
+                    "Processor component {} of installation {} is not a component of this application",
+                    component_name,
+                    plugin.installation_name
+                )
+            })?;
+            (component_name.0.clone(), hash.to_string(), None)
+        }
+    };
+    Ok((
+        plugin.installation_name.clone(),
+        diff::PluginInstallation {
+            installation_name: plugin.installation_name.clone(),
+            priority: index as i32,
+            name,
+            version,
+            grant_id,
+            parameters: plugin.parameters.clone().into_iter().collect(),
+        },
+    ))
+}
+
 pub struct ComponentStager<'a> {
-    ctx: Arc<Context>,
+    file_download_client: reqwest::Client,
     component_deploy_properties: &'a ComponentDeployProperties,
     diff: ComponentDiff,
     plugin_grants: HashMap<PluginGrantKey, EnvironmentPluginGrantWithDetails>,
@@ -302,14 +474,14 @@ impl<'a> ComponentStager<'a> {
         self.diff.component_config_changed()
     }
     pub fn new(
-        ctx: Arc<Context>,
+        file_download_client: reqwest::Client,
         component_deploy_properties: &'a ComponentDeployProperties,
         plugin_grants: HashMap<PluginGrantKey, EnvironmentPluginGrantWithDetails>,
         // NOTE: none means ALL changed (e.g. new component)
         diff: Option<&diff::DiffForHashOf<diff::Component>>,
     ) -> anyhow::Result<Self> {
         Ok(Self {
-            ctx,
+            file_download_client,
             component_deploy_properties,
             diff: ComponentDiff::new(diff)?,
             plugin_grants,
@@ -501,22 +673,24 @@ impl<'a> ComponentStager<'a> {
                 &component_initial_permission_recipient_context(environment, component_name),
             ),
             env: self.component_deploy_properties.component_env.clone(),
-            config: self.component_deploy_properties.component_config.clone(),
             plugin_installations: self
                 .resolve_plugins(&self.component_deploy_properties.component_plugins)?,
             files,
         })
     }
 
-    async fn changed_manifest_files(&self) -> anyhow::Result<Vec<InitialComponentFile>> {
+    async fn changed_agent_manifest_files(&self) -> anyhow::Result<Vec<InitialComponentFile>> {
         if matches!(self.diff, ComponentDiff::All) {
-            return self.all_manifest_files().await;
+            return Ok(self
+                .manifest_files_by_agent()
+                .await?
+                .values()
+                .flatten()
+                .cloned()
+                .collect());
         }
 
         let mut result = Vec::new();
-        if self.diff.component_config_changed() {
-            result.extend(self.manifest_component_files().await?.clone());
-        }
         if let Some(changed) = self.diff.changed_agent_types()
             && !changed.is_empty()
         {
@@ -559,6 +733,63 @@ impl<'a> ComponentStager<'a> {
                 }
             }
         }
+
+        Ok(result)
+    }
+
+    pub async fn upload_size(
+        &self,
+        file_sizes: &BTreeMap<String, u64>,
+    ) -> anyhow::Result<Option<ComponentUploadSize>> {
+        let wasm = self.open_wasm_if_changed().await?;
+        let files = self.changed_manifest_files().await?;
+        if wasm.is_none() && files.is_empty() {
+            return Ok(None);
+        }
+
+        let wasm_bytes = match wasm {
+            Some(wasm) => wasm.metadata().await?.len(),
+            None => 0,
+        };
+        let sources = files
+            .into_iter()
+            .map(|file| file.source.into_url())
+            .collect::<BTreeSet<_>>();
+        let mut file_bytes = 0;
+        for source in sources {
+            let key = if source.scheme() == "file" {
+                let path = source
+                    .to_file_path()
+                    .map_err(|_| anyhow!("Invalid local initial-file URL: {source}"))?;
+                url::Url::from_file_path(&path).map_err(|_| {
+                    anyhow!(
+                        "Failed to convert local IFS file path to URL: {}",
+                        path.display()
+                    )
+                })?
+            } else {
+                source.clone()
+            };
+            file_bytes += file_sizes
+                .get(key.as_str())
+                .ok_or_else(|| anyhow!("Missing hashed file size for source {source}"))?;
+        }
+        Ok(Some(ComponentUploadSize {
+            wasm_bytes,
+            file_bytes,
+        }))
+    }
+
+    async fn changed_manifest_files(&self) -> anyhow::Result<Vec<InitialComponentFile>> {
+        if matches!(self.diff, ComponentDiff::All) {
+            return self.all_manifest_files().await;
+        }
+
+        let mut result = Vec::new();
+        if self.diff.component_config_changed() {
+            result.extend(self.manifest_component_files().await?.clone());
+        }
+        result.extend(self.changed_agent_manifest_files().await?);
 
         if let Some(changed_tools) = self.diff.changed_tool_names() {
             for raw_name in changed_tools {
@@ -612,7 +843,7 @@ impl<'a> ComponentStager<'a> {
             return Ok(None);
         }
         Ok(Some(
-            IfsFileManager::new(self.ctx.file_download_client().clone())
+            IfsFileManager::new(self.file_download_client.clone())
                 .build_files_archive(&files)
                 .await?,
         ))
@@ -645,7 +876,7 @@ impl<'a> ComponentStager<'a> {
             None
         } else {
             Some(
-                IfsFileManager::new(self.ctx.file_download_client().clone())
+                IfsFileManager::new(self.file_download_client.clone())
                     .build_files_archive(&files_to_archive)
                     .await?,
             )
@@ -894,27 +1125,21 @@ impl<'a> ComponentStager<'a> {
         {
             let current_provision = current.get(name).map(|metadata| &metadata.provision);
             let resolved_plugins = self.resolve_plugins(&config.plugins)?;
-            let current_plugin_ids = current_provision
+            let current_plugins = current_provision
                 .into_iter()
                 .flat_map(|provision| &provision.plugins)
-                .map(|plugin| plugin.environment_plugin_grant_id)
-                .collect::<BTreeSet<_>>();
-            let new_plugin_ids = resolved_plugins
-                .iter()
-                .map(|plugin| plugin.environment_plugin_grant_id)
-                .collect::<BTreeSet<_>>();
-            let mut plugin_updates = current_plugin_ids
-                .difference(&new_plugin_ids)
-                .map(|id| {
-                    PluginInstallationAction::Uninstall(PluginUninstallation {
-                        environment_plugin_grant_id: *id,
-                    })
-                })
-                .collect::<Vec<_>>();
-            plugin_updates.extend(
-                resolved_plugins
-                    .into_iter()
-                    .map(PluginInstallationAction::Install),
+                .map(|plugin| (plugin.installation_name.as_str(), plugin))
+                .collect::<BTreeMap<_, _>>();
+            let plugin_updates = middleware_plugin_updates(
+                &current_plugins,
+                resolved_plugins,
+                |installation, installed_version| {
+                    self.diff.middleware_plugin_changed(
+                        name.as_str(),
+                        installation,
+                        installed_version,
+                    )
+                },
             );
             let files_to_remove = changed_files
                 .removed_per_tool_middleware
@@ -1030,8 +1255,8 @@ impl<'a> ComponentStager<'a> {
                         ));
                     }
                     diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff }) => (
-                        self.plugin_updates_for_tool_change(
-                            &tool_name,
+                        Self::plugin_updates_for_change(
+                            tool_name.as_str(),
                             &diff.plugin_changes,
                             &resolved_plugins,
                         )?,
@@ -1093,32 +1318,7 @@ impl<'a> ComponentStager<'a> {
         plugins
             .iter()
             .enumerate()
-            .map(|(idx, p)| {
-                let grant = PluginGrantKey::resolve(
-                    &self.plugin_grants,
-                    p.account.as_deref(),
-                    &p.name,
-                    &p.version,
-                )?
-                .ok_or_else(|| {
-                    anyhow!(
-                        "Plugin {}/{} is not available in this environment. \
-                             Use 'golem plugin list' to see available plugins, \
-                             or grant the plugin to this environment first.",
-                        p.name,
-                        p.version
-                    )
-                })?;
-                Ok(PluginInstallation {
-                    environment_plugin_grant_id: grant.id,
-                    priority: PluginPriority(idx as i32),
-                    parameters: p
-                        .parameters
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                })
-            })
+            .map(|(idx, plugin)| resolve_plugin_installation(&self.plugin_grants, idx, plugin))
             .collect()
     }
 
@@ -1501,52 +1701,43 @@ impl<'a> ComponentStager<'a> {
         }
     }
 
-    fn plugin_updates_for_tool_change(
-        &self,
-        tool_name: &ToolName,
-        plugin_changes: &diff::BTreeMapDiff<uuid::Uuid, diff::PluginInstallation>,
+    fn plugin_updates_for_change(
+        owner_name: &str,
+        plugin_changes: &diff::BTreeMapDiff<String, diff::PluginInstallation>,
         plugin_installations: &[PluginInstallation],
     ) -> anyhow::Result<Vec<PluginInstallationAction>> {
-        let resolved_by_grant = plugin_installations
-            .iter()
-            .map(|plugin| (plugin.environment_plugin_grant_id.0, plugin))
-            .collect::<HashMap<_, _>>();
-        plugin_changes
-            .iter()
-            .map(|(grant_id, change)| match change {
-                diff::BTreeMapDiffValue::Create => resolved_by_grant
-                    .get(grant_id)
-                    .map(|plugin| PluginInstallationAction::Install((*plugin).clone()))
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Missing resolved plugin grant {} for tool {}",
-                            grant_id,
-                            tool_name.as_str().log_color_highlight()
-                        )
-                    }),
-                diff::BTreeMapDiffValue::Delete => {
-                    Ok(PluginInstallationAction::Uninstall(PluginUninstallation {
-                        environment_plugin_grant_id: EnvironmentPluginGrantId(*grant_id),
-                    }))
+        let mut updates = Vec::new();
+        for (name, change) in plugin_changes.iter() {
+            let uninstall = || {
+                PluginInstallationAction::Uninstall(PluginUninstallation {
+                    installation_name: name.clone(),
+                })
+            };
+            if matches!(change, diff::BTreeMapDiffValue::Delete) {
+                updates.push(uninstall());
+                continue;
+            }
+            let plugin = plugin_installations
+                .iter()
+                .find(|plugin| &plugin.installation_name == name)
+                .ok_or_else(|| {
+                    anyhow!("Missing resolved plugin installation {name} for {owner_name}")
+                })?;
+            if let diff::BTreeMapDiffValue::Update(diff) = change {
+                if !diff.source_changed {
+                    updates.push(PluginInstallationAction::Update(PluginInstallationUpdate {
+                        installation_name: name.clone(),
+                        new_priority: diff.priority_changed.then_some(plugin.priority),
+                        new_parameters: diff.parameters_changed.then(|| plugin.parameters.clone()),
+                        refresh_component: diff.version_changed,
+                    }));
+                    continue;
                 }
-                diff::BTreeMapDiffValue::Update(plugin_diff) => {
-                    let plugin = resolved_by_grant.get(grant_id).ok_or_else(|| {
-                        anyhow!(
-                            "Missing resolved plugin grant {} for tool {}",
-                            grant_id,
-                            tool_name.as_str().log_color_highlight()
-                        )
-                    })?;
-                    Ok(PluginInstallationAction::Update(PluginInstallationUpdate {
-                        environment_plugin_grant_id: plugin.environment_plugin_grant_id,
-                        new_priority: plugin_diff.priority_changed.then_some(plugin.priority),
-                        new_parameters: plugin_diff
-                            .parameters_changed
-                            .then(|| plugin.parameters.clone()),
-                    }))
-                }
-            })
-            .collect()
+                updates.push(uninstall());
+            }
+            updates.push(PluginInstallationAction::Install(plugin.clone()));
+        }
+        Ok(updates)
     }
 
     fn plugin_updates_for_agent(
@@ -1580,42 +1771,7 @@ impl<'a> ComponentStager<'a> {
                 name.0.log_color_highlight()
             )),
             diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff }) => {
-                if diff.plugin_changes.is_empty() {
-                    return Ok(Vec::new());
-                }
-
-                let resolved_by_grant: HashMap<uuid::Uuid, &PluginInstallation> =
-                    plugin_installations
-                        .iter()
-                        .map(|p| (p.environment_plugin_grant_id.0, p))
-                        .collect();
-                Ok(diff
-                    .plugin_changes
-                    .iter()
-                    .filter_map(|(grant_id, change)| match change {
-                        diff::BTreeMapDiffValue::Create => resolved_by_grant
-                            .get(grant_id)
-                            .map(|&p| PluginInstallationAction::Install(p.clone())),
-                        diff::BTreeMapDiffValue::Delete => {
-                            Some(PluginInstallationAction::Uninstall(PluginUninstallation {
-                                environment_plugin_grant_id: EnvironmentPluginGrantId(*grant_id),
-                            }))
-                        }
-                        diff::BTreeMapDiffValue::Update(plugin_diff) => {
-                            resolved_by_grant.get(grant_id).map(|&p| {
-                                PluginInstallationAction::Update(PluginInstallationUpdate {
-                                    environment_plugin_grant_id: p.environment_plugin_grant_id,
-                                    new_priority: plugin_diff
-                                        .priority_changed
-                                        .then_some(p.priority),
-                                    new_parameters: plugin_diff
-                                        .parameters_changed
-                                        .then_some(p.parameters.clone()),
-                                })
-                            })
-                        }
-                    })
-                    .collect())
+                Self::plugin_updates_for_change(&name.0, &diff.plugin_changes, plugin_installations)
             }
         }
     }
@@ -1683,8 +1839,417 @@ fn content_changed_tool_file_paths(diff: &diff::ToolDeploymentConfigDiff) -> BTr
 mod tests {
     use super::*;
     use golem_common::model::diff::Hash;
+    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
     use std::path::Path;
     use test_r::test;
+
+    #[test]
+    async fn upload_sizes_count_selected_wasm_and_deduplicate_file_contents() -> anyhow::Result<()>
+    {
+        use crate::model::app::ProvisionFile;
+        use crate::model::component::{ToolManifestDeploymentConfig, ToolManifestProvisionConfig};
+        use crate::model::deploy::UploadSizes;
+        use golem_common::model::json::NormalizedJsonValue;
+
+        let dir = tempfile::tempdir()?;
+        let wasm_path = dir.path().join("component.wasm");
+        std::fs::write(&wasm_path, [0; 137])?;
+        let files = dir.path().join("files");
+        std::fs::create_dir(&files)?;
+        std::fs::write(files.join("a.txt"), [1; 19])?;
+        std::fs::write(files.join("zero.txt"), [])?;
+        let component_only = dir.path().join("component.txt");
+        std::fs::write(&component_only, [4; 11])?;
+        let tool_only = dir.path().join("tool.txt");
+        std::fs::write(&tool_only, [5; 7])?;
+        let middleware_only = dir.path().join("middleware.txt");
+        std::fs::write(&middleware_only, [6; 13])?;
+        let scope_provision = |sources: &[&Path]| ToolManifestProvisionConfig {
+            config: NormalizedJsonValue::new(serde_json::json!({})),
+            env: BTreeMap::new(),
+            files: sources
+                .iter()
+                .map(|source| ProvisionFile {
+                    source: dir.path().join("golem.yaml"),
+                    file: app_raw::InitialComponentFile {
+                        source_path: source.to_str().unwrap().into(),
+                        target_path: AgentFilePath::from_abs_str(&format!(
+                            "/{}",
+                            source.file_name().unwrap().to_str().unwrap()
+                        ))
+                        .unwrap()
+                        .0,
+                        permissions: Some(AgentFilePermissions::ReadOnly),
+                    },
+                })
+                .collect(),
+            plugins: vec![],
+        };
+        let tool_name = ToolName::try_from("test-tool").unwrap();
+        let middleware_name = ToolMiddlewareName::try_from("test-middleware").unwrap();
+        let provision = AgentTypeManifestProvisionConfig {
+            files: vec![ProvisionFile {
+                source: dir.path().join("golem.yaml"),
+                file: app_raw::InitialComponentFile {
+                    source_path: files.to_str().unwrap().into(),
+                    target_path: AgentFilePath::from_abs_str("/data").unwrap().0,
+                    permissions: Some(AgentFilePermissions::ReadOnly),
+                },
+            }],
+            ..Default::default()
+        };
+        let mut properties = ComponentDeployProperties {
+            wasm_path,
+            package_metadata: None,
+            static_config: vec![],
+            component_initial_card: None,
+            component_env: BTreeMap::new(),
+            component_files: vec![manifest_file(
+                url::Url::from_file_path(&component_only).unwrap().as_str(),
+                "/component.txt",
+            )],
+            component_plugins: vec![],
+            agent_types: vec![],
+            tools: vec![],
+            tool_middlewares: vec![],
+            agent_type_configs: BTreeMap::from([
+                (AgentTypeName("First".into()), provision.clone()),
+                (AgentTypeName("Second".into()), provision),
+            ]),
+            tool_deployment_configs: BTreeMap::from([(
+                tool_name.clone(),
+                ToolManifestDeploymentConfig {
+                    provision: scope_provision(&[&tool_only, &component_only]),
+                    environment_binding: None,
+                    component_bindings: BTreeMap::new(),
+                    agent_bindings: BTreeMap::new(),
+                },
+            )]),
+            tool_middleware_provision_configs: BTreeMap::from([(
+                middleware_name.clone(),
+                scope_provision(&[&middleware_only]),
+            )]),
+        };
+        let client = reqwest::Client::new();
+        let stager = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?;
+        let manager = IfsFileManager::new(client.clone());
+        manager
+            .collect_file_hashes("component", stager.manifest_component_files().await?)
+            .await?;
+        for name in properties.agent_type_configs.keys() {
+            manager
+                .collect_file_hashes(&name.0, &stager.manifest_files_for_agent(name).await?)
+                .await?;
+        }
+        manager
+            .collect_file_hashes("tool", &stager.manifest_files_for_tool(&tool_name).await?)
+            .await?;
+        manager
+            .collect_file_hashes(
+                "middleware",
+                &stager.manifest_files_by_tool_middleware().await?[&middleware_name],
+            )
+            .await?;
+        let file_sizes = manager.into_file_sizes();
+        std::fs::write(files.join("a.txt"), [2; 31])?;
+        let created = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?
+            .upload_size(&file_sizes)
+            .await?
+            .unwrap();
+        assert_eq!(
+            created,
+            ComponentUploadSize {
+                wasm_bytes: 137,
+                file_bytes: 50
+            }
+        );
+
+        let mut change = diff::ComponentDiff {
+            wasm_changed: false,
+            package_metadata_changed: true,
+            agent_type_changes: BTreeMap::new(),
+            component_config_changed: true,
+            agent_type_provision_config_changes: BTreeMap::new(),
+            tool_deployment_config_changes: BTreeMap::new(),
+            tool_middleware_deployment_config_changes: BTreeMap::new(),
+        };
+        let mut sizes = BTreeMap::from([("new".into(), created)]);
+        for wasm_changed in [false, true] {
+            change.wasm_changed = wasm_changed;
+            let wrapped = diff::DiffForHashOf::ValueDiff {
+                diff: change.clone(),
+            };
+            let size =
+                ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
+                    .upload_size(&file_sizes)
+                    .await?
+                    .unwrap();
+            assert_eq!(size.wasm_bytes, 137);
+            assert_eq!(size.file_bytes, 11);
+            sizes.insert("changed".into(), size);
+        }
+        let sizes = UploadSizes::from(sizes);
+        assert_eq!(sizes.total_bytes, 335);
+        assert_eq!(sizes.components.len(), 2);
+
+        change.wasm_changed = false;
+        change.package_metadata_changed = false;
+        change.component_config_changed = false;
+        for (file_change, expected_bytes) in [
+            (diff::BTreeMapDiffValue::Create, 19),
+            (
+                diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff {
+                    diff: AgentFileDiff {
+                        content_changed: true,
+                        permissions_changed: false,
+                    },
+                }),
+                19,
+            ),
+            (
+                diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff {
+                    diff: AgentFileDiff {
+                        content_changed: false,
+                        permissions_changed: true,
+                    },
+                }),
+                0,
+            ),
+            (diff::BTreeMapDiffValue::Delete, 0),
+        ] {
+            let mut agent_diff = empty_agent_diff();
+            agent_diff
+                .file_changes
+                .insert("/data/a.txt".into(), file_change);
+            change.agent_type_provision_config_changes = ["First", "Second"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        name.into(),
+                        diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff {
+                            diff: agent_diff.clone(),
+                        }),
+                    )
+                })
+                .collect();
+            let wrapped = diff::DiffForHashOf::ValueDiff {
+                diff: change.clone(),
+            };
+            let size =
+                ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
+                    .upload_size(&file_sizes)
+                    .await?;
+            assert_eq!(
+                size,
+                (expected_bytes != 0).then_some(ComponentUploadSize {
+                    wasm_bytes: 0,
+                    file_bytes: expected_bytes
+                })
+            );
+        }
+        let mut agent_diff = empty_agent_diff();
+        agent_diff
+            .file_changes
+            .insert("/data/zero.txt".into(), diff::BTreeMapDiffValue::Create);
+        change.agent_type_provision_config_changes = BTreeMap::from([(
+            "First".into(),
+            diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff: agent_diff }),
+        )]);
+        let wrapped = diff::DiffForHashOf::ValueDiff {
+            diff: change.clone(),
+        };
+        assert_eq!(
+            ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
+                .upload_size(&file_sizes)
+                .await?,
+            Some(ComponentUploadSize::default())
+        );
+
+        change.agent_type_provision_config_changes.clear();
+        let wrapped = diff::DiffForHashOf::ValueDiff { diff: change };
+        assert_eq!(
+            ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
+                .upload_size(&file_sizes)
+                .await?,
+            None
+        );
+        assert_eq!(UploadSizes::default().total_bytes, 0);
+        std::fs::remove_dir_all(files)?;
+        assert!(
+            ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?
+                .upload_size(&file_sizes)
+                .await
+                .is_err()
+        );
+
+        let local_file = dir.path().join("ü-a.txt");
+        let canonical_source = url::Url::from_file_path(&local_file).unwrap().to_string();
+        properties.component_files.clear();
+        properties.tool_deployment_configs.clear();
+        properties.tool_middleware_provision_configs.clear();
+        for (source, expected_entries) in [
+            (canonical_source.clone(), 1),
+            (canonical_source.replace("%C3%BC", "%c3%bc"), 2),
+            (canonical_source.replace("-a.txt", "%2Da.txt"), 2),
+            (format!("{canonical_source}?download=1"), 2),
+            (format!("{canonical_source}#fragment"), 2),
+        ] {
+            std::fs::write(&local_file, [3; 23])?;
+            properties.agent_type_configs = BTreeMap::from([(
+                AgentTypeName("First".into()),
+                AgentTypeManifestProvisionConfig {
+                    files: [
+                        (source.as_str(), "/first"),
+                        (source.as_str(), "/duplicate"),
+                        (canonical_source.as_str(), "/canonical"),
+                    ]
+                    .into_iter()
+                    .map(|(source, target)| ProvisionFile {
+                        source: dir.path().join("golem.yaml"),
+                        file: app_raw::InitialComponentFile {
+                            source_path: source.into(),
+                            target_path: AgentFilePath::from_abs_str(target).unwrap().0,
+                            permissions: Some(AgentFilePermissions::ReadOnly),
+                        },
+                    })
+                    .collect(),
+                    ..Default::default()
+                },
+            )]);
+            let stager = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?;
+            let manager = IfsFileManager::new(client.clone());
+            manager
+                .collect_file_hashes(
+                    "First",
+                    &stager
+                        .manifest_files_for_agent(&AgentTypeName("First".into()))
+                        .await?,
+                )
+                .await?;
+            let file_sizes = manager.into_file_sizes();
+            assert_eq!(file_sizes, BTreeMap::from([(canonical_source.clone(), 23)]));
+            std::fs::remove_file(&local_file)?;
+            assert_eq!(
+                stager
+                    .upload_size(&file_sizes)
+                    .await
+                    .with_context(|| format!("Upload sizes for {source}"))?,
+                Some(ComponentUploadSize {
+                    wasm_bytes: 137,
+                    file_bytes: 23 * expected_entries,
+                })
+            );
+            std::fs::write(&local_file, [3; 23])?;
+            let archive = stager.all_files().await?.unwrap();
+            let reader = async_zip::tokio::read::seek::ZipFileReader::with_tokio(
+                tokio::io::BufReader::new(archive.open_archive().await?),
+            )
+            .await?;
+            assert_eq!(reader.file().entries().len() as u64, expected_entries);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn upload_sizes_reuse_remote_hash_pass_without_loading_contents() -> anyhow::Result<()> {
+        use crate::model::app::ProvisionFile;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let chunks = if uri.path() == "/empty" {
+                        vec![]
+                    } else {
+                        vec![Ok::<_, std::io::Error>("hello"), Ok(" world!")]
+                    };
+                    axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+                }
+            });
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let dir = tempfile::tempdir()?;
+        let wasm_path = dir.path().join("component.wasm");
+        std::fs::write(&wasm_path, [0; 137])?;
+        let provision = AgentTypeManifestProvisionConfig {
+            files: ["/first", "/second", "/empty"]
+                .into_iter()
+                .map(|target| ProvisionFile {
+                    source: dir.path().join("golem.yaml"),
+                    file: app_raw::InitialComponentFile {
+                        source_path: format!(
+                            "{base}/{}",
+                            if target == "/empty" {
+                                "empty"
+                            } else {
+                                "shared"
+                            }
+                        )
+                        .as_str()
+                        .into(),
+                        target_path: AgentFilePath::from_abs_str(target).unwrap().0,
+                        permissions: Some(AgentFilePermissions::ReadOnly),
+                    },
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let properties = ComponentDeployProperties {
+            wasm_path,
+            package_metadata: None,
+            static_config: vec![],
+            component_initial_card: None,
+            component_env: BTreeMap::new(),
+            component_files: vec![],
+            component_plugins: vec![],
+            agent_types: vec![],
+            tools: vec![],
+            tool_middlewares: vec![],
+            agent_type_configs: BTreeMap::from([
+                (AgentTypeName("First".into()), provision.clone()),
+                (AgentTypeName("Second".into()), provision),
+            ]),
+            tool_deployment_configs: BTreeMap::new(),
+            tool_middleware_provision_configs: BTreeMap::new(),
+        };
+        let client = reqwest::Client::new();
+        let stager = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?;
+        let manager = IfsFileManager::new(client.clone());
+        for name in properties.agent_type_configs.keys() {
+            let hashes = manager
+                .collect_file_hashes(&name.0, &stager.manifest_files_for_agent(name).await?)
+                .await?;
+            assert_eq!(hashes[0].hash, blake3::hash(b"hello world!"));
+            assert_eq!(hashes[1].hash, blake3::hash(b"hello world!"));
+            assert_eq!(hashes[2].hash, blake3::hash(b""));
+        }
+        let file_sizes = manager.into_file_sizes();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            file_sizes,
+            BTreeMap::from([(format!("{base}/shared"), 12), (format!("{base}/empty"), 0)])
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                stager.upload_size(&file_sizes).await?,
+                Some(ComponentUploadSize {
+                    wasm_bytes: 137,
+                    file_bytes: 12,
+                })
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+        }
+        let _archive = stager.all_files().await?.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+        Ok(())
+    }
 
     fn manifest_file(source: &str, target: &str) -> InitialComponentFile {
         InitialComponentFile {
@@ -1754,10 +2319,152 @@ mod tests {
 
     fn plugin_installation(grant_id: uuid::Uuid) -> PluginInstallation {
         PluginInstallation {
-            environment_plugin_grant_id: EnvironmentPluginGrantId(grant_id),
+            installation_name: grant_id.to_string(),
+            source: PluginInstallationSource::Grant(PluginGrantSource {
+                environment_plugin_grant_id: EnvironmentPluginGrantId(grant_id),
+            }),
             priority: PluginPriority(10),
             parameters: BTreeMap::from([("key".to_string(), "value".to_string())]),
         }
+    }
+
+    #[test]
+    fn processor_components_install_in_list_order_under_distinct_names() {
+        let installation = |name: &str, component: &str| app_raw::PluginInstallation {
+            installation_name: name.to_string(),
+            account: None,
+            name: None,
+            version: None,
+            component: Some(ComponentName(component.to_string())),
+            parameters: Default::default(),
+        };
+        let manifest = [
+            installation("metrics", "pkg:exporter"),
+            installation("audit", "pkg:exporter"),
+            installation("trace", "pkg:tracer"),
+        ];
+
+        let resolved = manifest
+            .iter()
+            .enumerate()
+            .map(|(index, plugin)| resolve_plugin_installation(&HashMap::new(), index, plugin))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .unwrap();
+
+        assert_eq!(
+            resolved
+                .iter()
+                .map(|plugin| (plugin.installation_name.as_str(), plugin.priority))
+                .collect::<Vec<_>>(),
+            [
+                ("metrics", PluginPriority(0)),
+                ("audit", PluginPriority(1)),
+                ("trace", PluginPriority(2))
+            ]
+        );
+        assert!(matches!(
+            &resolved[1].source,
+            PluginInstallationSource::Component(source) if source.component_name.0 == "pkg:exporter"
+        ));
+    }
+
+    #[test]
+    fn middleware_refreshes_a_processor_component_only_when_its_version_changed() {
+        let middleware = |name: &str, version: &str| {
+            let plugin = diff::PluginInstallation {
+                installation_name: "audit".to_string(),
+                priority: 0,
+                name: "pkg:processor".to_string(),
+                version: version.to_string(),
+                grant_id: None,
+                parameters: BTreeMap::new(),
+            };
+            (
+                name.to_string(),
+                diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff {
+                    diff: diff::ToolMiddlewareDeploymentConfig {
+                        definition: golem_common::schema::tool::ToolMiddleware {
+                            name: name.to_string(),
+                            version: "1.0.0".to_string(),
+                            aliases: vec![],
+                            doc: Default::default(),
+                            scope: golem_common::schema::tool::ToolMiddlewareScope::Universal,
+                            parameter_schema: golem_common::schema::SchemaGraph::empty(),
+                        },
+                        config: golem_common::model::json::NormalizedJsonValue::new(
+                            serde_json::json!({}),
+                        ),
+                        env: BTreeMap::new(),
+                        files_by_path: BTreeMap::new(),
+                        plugins_by_installation_name: BTreeMap::from([(
+                            "audit".to_string(),
+                            plugin,
+                        )]),
+                    },
+                }),
+            )
+        };
+        // `env-only` keeps the installed processor version, `repinned` has a newer one, and
+        // `untouched` is not in the diff at all.
+        let diff = ComponentDiff::Diff {
+            diff: diff::ComponentDiff {
+                wasm_changed: false,
+                package_metadata_changed: false,
+                agent_type_changes: BTreeMap::new(),
+                component_config_changed: false,
+                agent_type_provision_config_changes: BTreeMap::new(),
+                tool_deployment_config_changes: BTreeMap::new(),
+                tool_middleware_deployment_config_changes: BTreeMap::from([
+                    middleware("env-only", "v1"),
+                    middleware("repinned", "v2"),
+                ]),
+            },
+        };
+
+        assert!(!diff.middleware_plugin_changed("env-only", "audit", "v1"));
+        assert!(diff.middleware_plugin_changed("repinned", "audit", "v1"));
+        assert!(!diff.middleware_plugin_changed("untouched", "audit", "v1"));
+        assert!(ComponentDiff::All.middleware_plugin_changed("untouched", "audit", "v1"));
+    }
+
+    #[test]
+    fn middleware_plugin_updates_refresh_a_processor_component_only_when_told() {
+        let installed = InstalledPlugin {
+            installation_id: Default::default(),
+            installation_name: "audit".to_string(),
+            environment_plugin_grant_id: None,
+            priority: PluginPriority(0),
+            parameters: BTreeMap::new(),
+            plugin_registration_id: None,
+            plugin_name: "pkg:processor".to_string(),
+            plugin_version: "v1".to_string(),
+            oplog_processor_component_id: None,
+            oplog_processor_component_revision: None,
+            installed_by: golem_common::model::account::AccountId(uuid::Uuid::nil()),
+        };
+        let current = BTreeMap::from([("audit", &installed)]);
+        let requested = || {
+            vec![PluginInstallation {
+                installation_name: "audit".to_string(),
+                source: PluginInstallationSource::Component(PluginComponentSource {
+                    component_name: ComponentName("pkg:processor".to_string()),
+                }),
+                priority: PluginPriority(0),
+                parameters: BTreeMap::new(),
+            }]
+        };
+
+        let kept = middleware_plugin_updates(&current, requested(), |_, version| {
+            assert_eq!(version, "v1");
+            false
+        });
+        let refreshed = middleware_plugin_updates(&current, requested(), |_, _| true);
+
+        assert!(kept.is_empty());
+        assert!(matches!(
+            refreshed.as_slice(),
+            [PluginInstallationAction::Update(update)] if update.refresh_component
+        ));
     }
 
     #[test]
@@ -1953,7 +2660,10 @@ mod tests {
         assert!(matches!(
             &updates[0],
             PluginInstallationAction::Install(plugin)
-                if plugin.environment_plugin_grant_id == EnvironmentPluginGrantId(grant_id)
+                if plugin.source
+                    == PluginInstallationSource::Grant(PluginGrantSource {
+                        environment_plugin_grant_id: EnvironmentPluginGrantId(grant_id)
+                    })
         ));
     }
 
@@ -1984,15 +2694,19 @@ mod tests {
         let update_grant_id = uuid::Uuid::from_u128(3);
 
         let mut agent_diff = empty_agent_diff();
-        agent_diff
-            .plugin_changes
-            .insert(install_grant_id, diff::BTreeMapDiffValue::Create);
-        agent_diff
-            .plugin_changes
-            .insert(uninstall_grant_id, diff::BTreeMapDiffValue::Delete);
         agent_diff.plugin_changes.insert(
-            update_grant_id,
+            install_grant_id.to_string(),
+            diff::BTreeMapDiffValue::Create,
+        );
+        agent_diff.plugin_changes.insert(
+            uninstall_grant_id.to_string(),
+            diff::BTreeMapDiffValue::Delete,
+        );
+        agent_diff.plugin_changes.insert(
+            update_grant_id.to_string(),
             diff::BTreeMapDiffValue::Update(diff::PluginInstallationDiff {
+                source_changed: false,
+                version_changed: false,
                 priority_changed: true,
                 parameters_changed: true,
             }),
@@ -2015,19 +2729,75 @@ mod tests {
         assert!(matches!(
             &updates[0],
             PluginInstallationAction::Install(plugin)
-                if plugin.environment_plugin_grant_id == EnvironmentPluginGrantId(install_grant_id)
+                if plugin.source
+                    == PluginInstallationSource::Grant(PluginGrantSource {
+                        environment_plugin_grant_id: EnvironmentPluginGrantId(install_grant_id)
+                    })
         ));
         assert!(matches!(
             &updates[1],
             PluginInstallationAction::Uninstall(plugin)
-                if plugin.environment_plugin_grant_id == EnvironmentPluginGrantId(uninstall_grant_id)
+                if plugin.installation_name == uninstall_grant_id.to_string()
         ));
         assert!(matches!(
             &updates[2],
             PluginInstallationAction::Update(plugin)
-                if plugin.environment_plugin_grant_id == EnvironmentPluginGrantId(update_grant_id)
+                if plugin.installation_name == update_grant_id.to_string()
                     && plugin.new_priority == Some(PluginPriority(10))
                     && plugin.new_parameters == Some(BTreeMap::from([("key".to_string(), "value".to_string())]))
+        ));
+    }
+
+    #[test]
+    fn rebuilt_processor_component_refreshes_the_installation_in_place() {
+        let agent_id = agent_id();
+        let mut agent_diff = empty_agent_diff();
+        agent_diff.plugin_changes.insert(
+            "audit".to_string(),
+            diff::BTreeMapDiffValue::Update(diff::PluginInstallationDiff {
+                source_changed: false,
+                version_changed: true,
+                priority_changed: false,
+                parameters_changed: false,
+            }),
+        );
+        agent_diff.plugin_changes.insert(
+            "metrics".to_string(),
+            diff::BTreeMapDiffValue::Update(diff::PluginInstallationDiff {
+                source_changed: true,
+                version_changed: true,
+                priority_changed: false,
+                parameters_changed: false,
+            }),
+        );
+        let agent_change =
+            diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff: agent_diff });
+        let processor = |name: &str| PluginInstallation {
+            installation_name: name.to_string(),
+            source: PluginInstallationSource::Component(PluginComponentSource {
+                component_name: ComponentName(format!("{name}-processor")),
+            }),
+            priority: PluginPriority(0),
+            parameters: BTreeMap::new(),
+        };
+
+        let updates = ComponentStager::plugin_updates_for_agent_change(
+            &agent_id,
+            Some(&agent_change),
+            &[processor("audit"), processor("metrics")],
+        )
+        .unwrap();
+
+        assert!(matches!(
+            updates.as_slice(),
+            [
+                PluginInstallationAction::Update(refresh),
+                PluginInstallationAction::Uninstall(_),
+                PluginInstallationAction::Install(_),
+            ] if refresh.installation_name == "audit"
+                && refresh.refresh_component
+                && refresh.new_priority.is_none()
+                && refresh.new_parameters.is_none()
         ));
     }
 

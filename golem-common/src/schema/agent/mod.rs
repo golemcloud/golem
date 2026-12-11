@@ -32,15 +32,16 @@
 //! the value tree.
 
 use crate::base_model::agent::{
-    AgentConfigSource, AgentMode, AgentTypeName, HttpEndpointDetails, HttpMountDetails,
+    A2aDetails, AgentConfigSource, AgentMode, AgentTypeName, HttpEndpointDetails, HttpMountDetails,
     ReadOnlyConfig, RegisteredAgentTypeImplementer, Snapshotting,
 };
 use crate::schema::graph::{SchemaGraph, TypedSchemaValue};
-use crate::schema::metadata::MetadataEnvelope;
+use crate::schema::metadata::{MetadataEnvelope, Role};
 use crate::schema::schema_type::{NamedFieldType, SchemaType};
 use crate::schema::schema_value::SchemaValue;
 use crate::schema::validation::placement::validate_agent_type_placement;
 use crate::schema::validation::value::{validate_record_fields, validate_value};
+use crate::schema::validation::{SchemaError, validate_root_type};
 use golem_schema_derive::{FromSchema, IntoSchema};
 use serde::{Deserialize, Serialize};
 
@@ -512,6 +513,9 @@ pub struct AgentTypeSchema {
     pub snapshotting: Snapshotting,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config: Vec<AgentConfigDeclarationSchema>,
+    /// The A2A handler declaration, when the agent type has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a: Option<A2aDetails>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
@@ -536,28 +540,10 @@ pub struct AgentConfigDeclarationSchema {
     pub source: AgentConfigSource,
     pub path: Vec<String>,
     pub value_type: SchemaType,
-}
-
-/// Component-owned configuration declarations. Unlike an agent schema this contract can be
-/// declared and provisioned even when the component exports no agent types.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", derive(golem_schema_derive::PoemSchema))]
-pub struct ComponentConfigSchema {
-    #[serde(default = "SchemaGraph::empty")]
-    pub schema: SchemaGraph,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub declarations: Vec<AgentConfigDeclarationSchema>,
-}
-
-impl Default for ComponentConfigSchema {
-    fn default() -> Self {
-        Self {
-            schema: SchemaGraph::empty(),
-            declarations: Vec::new(),
-        }
-    }
+    /// Static data in `value_type`. `Some(SchemaValue::Option { inner: None })` is an
+    /// explicit optional default; `None` means that no default was declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<SchemaValue>,
 }
 
 /// ID-free projection of an agent declaration and its implementer for discovery
@@ -629,6 +615,13 @@ impl AgentTypeSchema {
                 .join("; ")
         })?;
         validate_schema_definitions(&self.type_name, None, &self.schema, &self.methods)?;
+        validate_metadata(
+            &self.type_name,
+            None,
+            &self.schema,
+            &self.constructor,
+            &self.methods,
+        )?;
         for dependency in &self.dependencies {
             validate_schema_definitions(
                 &self.type_name,
@@ -636,9 +629,101 @@ impl AgentTypeSchema {
                 &dependency.schema,
                 &dependency.methods,
             )?;
+            validate_metadata(
+                &self.type_name,
+                Some(&dependency.type_name),
+                &dependency.schema,
+                &dependency.constructor,
+                &dependency.methods,
+            )?;
         }
+        #[cfg(feature = "full")]
+        crate::schema::config::ConfigSchema::from_declarations(
+            &self.schema,
+            &self.config,
+            &crate::schema::config::ConfigOrigin {
+                file: format!("<{}>", self.type_name).into(),
+                path: vec!["config".into()],
+                layer: "code".into(),
+                package: None,
+            },
+        )
+        .map_err(|error| error.to_string())?;
         Ok(())
     }
+}
+
+/// Rejects malformed JSON examples and misplaced or invalid shape roles.
+/// Hosts render examples and decode values by roles, so invalid metadata must
+/// not deploy.
+fn validate_metadata(
+    agent: &AgentTypeName,
+    dependency: Option<&str>,
+    graph: &SchemaGraph,
+    constructor: &AgentConstructorSchema,
+    methods: &[AgentMethodSchema],
+) -> Result<(), String> {
+    let owner = dependency
+        .map(|name| format!("dependency '{name}' "))
+        .unwrap_or_default();
+    let inputs = std::iter::once(("constructor".to_string(), &constructor.input_schema)).chain(
+        methods
+            .iter()
+            .map(|method| (format!("method '{}'", method.name), &method.input_schema)),
+    );
+    let mut roots: Vec<(String, MetadataEnvelope, &SchemaType)> = Vec::new();
+    for (place, input) in inputs {
+        for field in input.fields() {
+            roots.push((
+                format!("{place} parameter '{}'", field.name),
+                field.metadata.clone(),
+                &field.schema,
+            ));
+        }
+    }
+    for method in methods {
+        if let Some(output) = method.output_schema.schema() {
+            roots.push((
+                format!("method '{}' output", method.name),
+                MetadataEnvelope::default(),
+                output,
+            ));
+        }
+    }
+    for definition in &graph.defs {
+        roots.push((
+            format!("shared type definition '{}'", definition.id),
+            MetadataEnvelope::default(),
+            &definition.body,
+        ));
+    }
+    for (place, field_metadata, ty) in roots {
+        let mut errors: Vec<SchemaError> = Vec::new();
+        if let Some(role @ (Role::StandardMultimodal | Role::TaskUpdate)) = &field_metadata.role {
+            errors.push(SchemaError::MisplacedRole(role.clone()));
+        }
+        for example in &field_metadata.examples {
+            if let Err(error) = serde_json::from_str::<serde_json::Value>(example) {
+                errors.push(SchemaError::InvalidExample {
+                    message: error.to_string(),
+                });
+            }
+        }
+        if let Err(found) = validate_root_type(graph, ty) {
+            errors.extend(found.into_iter().filter(|error| {
+                matches!(
+                    error,
+                    SchemaError::MisplacedRole(_)
+                        | SchemaError::RoleShapeMismatch { .. }
+                        | SchemaError::InvalidExample { .. }
+                )
+            }));
+        }
+        if let Some(error) = errors.first() {
+            return Err(format!("Agent type '{agent}' {owner}{place}: {error}"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_schema_definitions(

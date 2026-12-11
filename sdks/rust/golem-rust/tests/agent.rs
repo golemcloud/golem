@@ -798,8 +798,8 @@ mod tests {
             input: UnstructuredText<MyLang>,
         ) -> UnstructuredText<MyLang>;
         async fn rpc_call(&self, string: String) -> String;
-        fn rpc_call_trigger(&self, string: String);
-        fn rpc_call_schedule(&self, string: String);
+        async fn rpc_call_trigger(&self, string: String) -> String;
+        async fn rpc_call_schedule(&self, string: String) -> String;
     }
 
     struct EchoAsyncImpl {
@@ -867,14 +867,18 @@ mod tests {
             client.echo(string).await
         }
 
-        fn rpc_call_trigger(&self, string: String) {
+        async fn rpc_call_trigger(&self, string: String) -> String {
             let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone());
-            client.trigger_echo(string);
+            let invocation: golem_rust::Invocation<String> = client
+                .trigger_echo(string)
+                .await
+                .expect("trigger accepts a stream-free input");
+            invocation.id().to_string()
         }
 
-        fn rpc_call_schedule(&self, string: String) {
+        async fn rpc_call_schedule(&self, string: String) -> String {
             let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone());
-            client
+            let invocation: golem_rust::Invocation<String> = client
                 .schedule_echo(
                     string,
                     ScheduledTime {
@@ -882,7 +886,9 @@ mod tests {
                         nanoseconds: 1,
                     },
                 )
+                .await
                 .expect("schedule accepts a stream-free input");
+            invocation.id().to_string()
         }
     }
 
@@ -947,6 +953,29 @@ mod tests {
         Image(Vec<u8>),
     }
 
+    #[allow(dead_code)]
+    #[golem_rust::agent_client]
+    trait MultimodalApi {
+        fn echo(&self, input: Multimodal) -> Multimodal;
+        fn echo_advanced(
+            &self,
+            input: MultimodalAdvanced<TextOrImage>,
+        ) -> MultimodalAdvanced<TextOrImage>;
+        fn echo_custom(&self, input: MultimodalCustom<UserId>) -> MultimodalCustom<UserId>;
+    }
+
+    #[allow(dead_code)]
+    #[golem_rust::agent_client(type_name = "MultimodalAgent")]
+    trait FullMultimodalApi {
+        fn new(input: Multimodal) -> Self;
+        fn echo(&self, input: Multimodal) -> Multimodal;
+        fn echo_advanced(
+            &self,
+            input: MultimodalAdvanced<TextOrImage>,
+        ) -> MultimodalAdvanced<TextOrImage>;
+        fn echo_custom(&self, input: MultimodalCustom<UserId>) -> MultimodalCustom<UserId>;
+    }
+
     #[derive(golem_rust::Schema, Clone)]
     struct UserId {
         id: String,
@@ -1007,6 +1036,58 @@ mod tests {
 
         let missing_image = MultimodalAdvanced::new([TextOrImage::Text("only text".to_string())]);
         assert!(missing_image.convert_to_schema_value().is_ok());
+    }
+
+    #[test]
+    fn multimodal_agent_client_schemas_and_values_match_wire() {
+        use golem_rust::agentic::{BasicModality, CustomModality};
+        use golem_rust::schema::wit::{decode_graph, direct};
+
+        fn assert_model_matches_wire<T: IntoSchema + FromSchema + WireSchema + IntoWire>(
+            value: T,
+            role: golem_rust::schema::Role,
+        ) {
+            let model = golem_rust::schema::try_into_schema_graph::<T>().unwrap();
+            assert_eq!(decode_graph(&direct::schema::<T>()).unwrap(), model);
+            assert_eq!(model.root.metadata().role, Some(role));
+
+            let wire_value =
+                golem_rust::decode_schema_value(direct::encode(&value).unwrap()).unwrap();
+            assert_eq!(value.to_value(), wire_value);
+            golem_rust::SchemaRef::new(model)
+                .validate_value(&wire_value)
+                .unwrap();
+            assert_eq!(T::from_value(&wire_value).unwrap().to_value(), wire_value);
+        }
+
+        MultimodalApiClient::client_definition().unwrap();
+        assert_model_matches_wire(
+            Multimodal::new([
+                BasicModality::data(r#"{"pages":3}"#),
+                BasicModality::binary(vec![0, 255, 7], "image/png"),
+                BasicModality::text("caption".to_string()),
+                BasicModality::url("https://example.com/report.pdf"),
+            ]),
+            golem_rust::schema::Role::StandardMultimodal,
+        );
+        assert_model_matches_wire(
+            MultimodalAdvanced::new([
+                TextOrImage::Image(vec![1, 2, 3]),
+                TextOrImage::Text("first".to_string()),
+                TextOrImage::Text("second".to_string()),
+            ]),
+            golem_rust::schema::Role::Multimodal,
+        );
+        assert_model_matches_wire(
+            MultimodalCustom::new([
+                CustomModality::custom(UserId {
+                    id: "user-42".to_string(),
+                }),
+                CustomModality::text("caption".to_string()),
+                CustomModality::binary(vec![3, 2, 1], "image/png"),
+            ]),
+            golem_rust::schema::Role::Multimodal,
+        );
     }
 
     #[test]
@@ -1383,9 +1464,8 @@ mod tests {
         let agent_types = get_all_agent_types();
 
         // Helper to find an agent type by name
-        let find_agent = |name: &str| -> Option<AgentType> {
-            agent_types.iter().find(|a| a.type_name == name).cloned()
-        };
+        let find_agent =
+            |name: &str| -> Option<&AgentType> { agent_types.iter().find(|a| a.type_name == name) };
 
         // Test: default (no attribute) should be Durable
         if let Some(agent) = find_agent("EchoDurableDefault") {
@@ -1560,13 +1640,16 @@ mod tests {
         use golem_rust::golem_agentic::golem::agent::common::HttpMethod;
         use golem_schema::http::wit::wire as http;
         SelectedQueryAgentImpl::__register_agent_type();
-        let mut agent = golem_rust::agentic::get_all_agent_types()
-            .into_iter()
-            .find(|agent| agent.type_name == "SelectedQueryAgent")
-            .unwrap();
+        let get_agent = || {
+            golem_rust::agentic::get_all_agent_types()
+                .into_iter()
+                .find(|agent| agent.type_name == "SelectedQueryAgent")
+                .unwrap()
+        };
+        let mut agent = get_agent();
         assert!(golem_rust::agentic::validate_wire_agent_http(&agent).is_ok());
         let extended =
-            golem_rust::agentic::ExtendedAgentType::from_agent_type(agent.clone()).unwrap();
+            golem_rust::agentic::ExtendedAgentType::from_agent_type(get_agent()).unwrap();
         let stream = extended
             .methods
             .iter()
@@ -1580,7 +1663,7 @@ mod tests {
             )
             .is_ok()
         );
-        let mut explicit = agent.clone();
+        let mut explicit = get_agent();
         explicit
             .methods
             .iter_mut()
@@ -2059,9 +2142,8 @@ mod tests {
 
         let agent_types = get_all_agent_types();
 
-        let find_agent = |name: &str| -> Option<AgentType> {
-            agent_types.iter().find(|a| a.type_name == name).cloned()
-        };
+        let find_agent =
+            |name: &str| -> Option<&AgentType> { agent_types.iter().find(|a| a.type_name == name) };
 
         if let Some(agent) = find_agent("AgentSnapshottingDefault") {
             assert!(
@@ -2403,6 +2485,23 @@ mod tests {
         let agent =
             golem_rust::agentic::get_agent_type_by_name(&agent_name).expect("Agent type not found");
 
+        assert!(
+            agent
+                .config
+                .iter()
+                .all(|entry| entry.default_value.is_none())
+        );
+        let config = <ConfigAgentConfig as golem_rust::agentic::ConfigSchema>::describe_config(&[]);
+        assert!(config.iter().all(|entry| entry.default_value.is_none()));
+        assert_eq!(
+            config.iter().map(|entry| &entry.path).collect::<Vec<_>>(),
+            agent
+                .config
+                .iter()
+                .map(|entry| &entry.path)
+                .collect::<Vec<_>>()
+        );
+
         fn project_for_comparison(
             schema: &golem_rust::schema::wit::wire::SchemaGraph,
             value: AgentConfigDeclaration,
@@ -2447,16 +2546,94 @@ mod tests {
                 ),
                 (
                     AgentConfigSource::Secret,
-                    vec!["nested".to_string(), "nested_secret".to_string(),],
+                    vec!["nested".to_string(), "nestedSecret".to_string(),],
                     "Secret(SchemaTypeBody::BoolType)".to_string()
                 ),
                 (
                     AgentConfigSource::Secret,
-                    vec!["api_key".to_string()],
+                    vec!["apiKey".to_string()],
                     "Secret(SchemaTypeBody::StringType)".to_string()
                 )
             ]
         );
+    }
+
+    #[test]
+    fn test_agent_config_defaults_survive_reflection() {
+        use golem_rust::agentic::{
+            ExtendedAgentType, get_agent_type_by_name, get_enriched_agent_type_by_name,
+            register_agent_type,
+        };
+        use golem_rust::schema::SchemaValue;
+        use golem_rust::schema::wit::direct::WireSchemaBuilder;
+
+        #[derive(IntoSchema, WireSchema)]
+        struct Settings {
+            retry_limit: u32,
+        }
+
+        ConfigAgentImpl::__register_agent_type();
+        let mut wire = get_agent_type_by_name(&AgentTypeName("ConfigAgent".to_string())).unwrap();
+        let mut builder = WireSchemaBuilder::default();
+        let value_type = <Option<Settings> as WireSchema>::append_schema(&mut builder);
+        wire.schema = builder.finish(value_type);
+        let defaults = [
+            None,
+            Some(SchemaValue::Option { inner: None }),
+            Some(SchemaValue::Option {
+                inner: Some(Box::new(SchemaValue::Record {
+                    fields: vec![SchemaValue::U32(7)],
+                })),
+            }),
+        ];
+        let paths: Vec<Vec<String>> = ["NoDefault", "explicit-null", "code_default"]
+            .into_iter()
+            .map(|name| vec!["Exact.Path".to_string(), name.to_string()])
+            .collect();
+        wire.config = paths
+            .iter()
+            .zip(&defaults)
+            .map(|(path, default_value)| AgentConfigDeclaration {
+                source: AgentConfigSource::Local,
+                path: path.clone(),
+                value_type,
+                default_value: default_value
+                    .as_ref()
+                    .map(|value| golem_rust::schema::wit::encode_value(value).unwrap()),
+            })
+            .collect();
+
+        let extended = ExtendedAgentType::from_agent_type(wire).unwrap();
+        for ((entry, path), default) in extended.config.iter().zip(&paths).zip(&defaults) {
+            assert_eq!(&entry.path, path);
+            assert_eq!(&entry.default_value, default);
+            assert!(matches!(entry.source, AgentConfigSource::Local));
+            assert!(!entry.value_type.defs.is_empty());
+        }
+
+        let name = AgentTypeName("RawConfigDefaults".to_string());
+        register_agent_type(AgentTypeName(name.0.clone()), extended.clone());
+        let reflected_wire = get_agent_type_by_name(&name).unwrap();
+        for ((entry, path), default) in reflected_wire.config.into_iter().zip(&paths).zip(&defaults)
+        {
+            assert_eq!(&entry.path, path);
+            assert_eq!(
+                entry
+                    .default_value
+                    .map(|value| golem_rust::schema::wit::decode_value(value).unwrap())
+                    .as_ref(),
+                default.as_ref()
+            );
+        }
+        let reflected = get_enriched_agent_type_by_name(&name).unwrap();
+        for (entry, original) in reflected.config.iter().zip(&extended.config) {
+            assert_eq!(entry.default_value, original.default_value);
+            assert_eq!(entry.value_type, original.value_type);
+        }
+        for (index, expected) in [None, Some(Settings { retry_limit: 7 })].iter().enumerate() {
+            let entry = &reflected.config[index + 1];
+            assert_eq!(entry.default_value.as_ref().unwrap(), &expected.to_value());
+        }
     }
 
     // --- Read-only marker tests ---

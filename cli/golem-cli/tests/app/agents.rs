@@ -53,6 +53,12 @@ pub(super) async fn streaming_invocation_context() -> TestContext {
                 presets:
                   release: {{}}
 
+            agents:
+              ConfiguredRpcTarget:
+                config:
+                  count: 0
+                  label: streaming-fixture
+
             environments:
               local:
                 server: local
@@ -2346,14 +2352,11 @@ async fn test_generated_streaming_bridges_end_to_end() {
     let moonbit_module = "streaming-rpc-target-client";
     let moonbit_main_pkg = formatdoc! {r#"
         import {{
-          "moonbitlang/async",
           "{moonbit_module}/client" @client,
           "{moonbit_module}/runtime" @runtime,
         }}
 
-        options(
-          "is-main": true,
-        )
+        pkgtype(kind: "executable")
         "#};
     let moonbit_driver = formatdoc! {r#"
         fn uint_input(values : Array[UInt]) -> @runtime.AgentStream[UInt] {{
@@ -2508,14 +2511,11 @@ async fn test_generated_streaming_bridges_end_to_end() {
     let moonbit_config_module = "configured-rpc-target-client";
     let moonbit_config_main_pkg = formatdoc! {r#"
         import {{
-          "moonbitlang/async",
           "{moonbit_config_module}/client" @client,
           "{moonbit_config_module}/runtime" @runtime,
         }}
 
-        options(
-          "is-main": true,
-        )
+        pkgtype(kind: "executable")
         "#};
     let moonbit_config_driver = formatdoc! {r#"
         async fn main {{
@@ -3495,12 +3495,12 @@ async fn test_rust_code_first_with_rpc_and_all_types() {
     )
     .await;
 
-    // Multimodal with the built-in unstructured text / binary element types
+    // The standard multimodal value, whose text and binary parts are records
     run_and_assert(
         &ctx,
         "fun_multi_modal_basic",
         &[
-            r#"[Text(Url(Url("https://example.com/foo"))), Binary(Inline(Binary("data:text/plain;base64,Zm9v")))]"#,
+            r#"[Text({ text: "foo", media_type: None, filename: None, metadata: None }), Binary({ content: Inline(Binary("data:text/plain;base64,Zm9v")), media_type: Some("text/plain"), filename: None, metadata: None })]"#,
         ],
     )
     .await;
@@ -4019,8 +4019,8 @@ async fn rust_ambient_native_client_executes_through_golem() {
         .await;
     assert!(denied.success_or_dump());
     assert!(
-        denied.stdout_contains("permission target Tool")
-            && denied.stdout_contains("is not allowed")
+        denied.stdout_contains("Access denied: tool invoke")
+            && !denied.stdout_contains("permission target")
             && !denied.stdout_contains("Evidence { value: \"denied\""),
         "the unauthorized agent must return a tool permission denial without native fixture evidence"
     );
@@ -5414,13 +5414,13 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
         &ctx,
         "funOptional",
         &[
-            r#"{tag: "case0", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"{a: "foo"}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
             r#"{a: "foo"}"#,
             r#""foo""#,
-            r#"{tag: "case1", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
         ],
     )
     .await;
@@ -5443,19 +5443,25 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
 
     // function with a very complex object
     let argument = r#"
-      {a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "case1", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}
+      {a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "text", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}
     "#;
 
     run_and_assert(&ctx, "funObjectComplexType", &[argument]).await;
 
-    // union type that has anonymous terms
-    run_and_assert(&ctx, "funUnionType", &[r#"{tag: "case1", value: "foo"}"#]).await;
+    // Explicitly named cases replace anonymous sum branches.
+    run_and_assert(&ctx, "funUnionType", &[r#"{tag: "text", value: "foo"}"#]).await;
 
     // A complex union type
     run_and_assert(
         &ctx,
         "funUnionComplexType",
-        &[r#"{tag: "case1", value: "foo"}"#],
+        &[r#"{tag: "text", value: "foo"}"#],
+    )
+    .await;
+    run_and_assert(
+        &ctx,
+        "funUnionComplexType",
+        &[r#"{tag: "union", value: {tag: "text", value: "nested"}}"#],
     )
     .await;
 
@@ -5463,7 +5469,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funUnionWithLiterals",
-        &[r#"{tag: "case0", value: "lit1"}"#],
+        &[r#"{tag: "lit1", value: "lit1"}"#],
     )
     .await;
 
@@ -5471,7 +5477,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funUnionWithLiterals",
-        &[r#"{tag: "case3", value: true}"#],
+        &[r#"{tag: "boolean", value: true}"#],
     )
     .await;
 
@@ -5544,12 +5550,8 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     assert!(outputs.success_or_dump());
 
     // A tagged union
-    run_and_assert(
-        &ctx,
-        "funTaggedUnion",
-        &[r#"{tag: "case0", value: {tag: "a", val: "foo"}}"#],
-    )
-    .await;
+    run_and_assert(&ctx, "funTaggedUnion", &[r#"{tag: "a", value: "foo"}"#]).await;
+    run_and_assert(&ctx, "funTaggedUnion", &[r#"{tag: "i"}"#]).await;
 
     assert!(outputs.success_or_dump());
 
@@ -5581,7 +5583,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funResultExact",
-        &[r#"{tag: "case0", value: {tag: "ok", value: "foo"}}"#],
+        &[r#"{tag: "ok", value: {value: "foo"}}"#],
     )
     .await;
 
@@ -5601,13 +5603,13 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funResultLikeWithVoid",
-        &[r#"{tag: "case1", value: {tag: "err", errVal: {}}}"#],
+        &[r#"{tag: "err", value: {errVal: {}}}"#],
     )
     .await;
     run_and_assert(
         &ctx,
         "funResultLikeWithVoid",
-        &[r#"{tag: "case0", value: {tag: "ok", okVal: {}}}"#],
+        &[r#"{tag: "ok", value: {okVal: {}}}"#],
     )
     .await;
 
@@ -5619,9 +5621,9 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
         &ctx,
         "funAll",
         &[
-            r#"{a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "case1", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}"#,
-            r#"{tag: "case1", value: "foo"}"#,
-            r#"{tag: "case1", value: "foo"}"#,
+            r#"{a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "text", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}"#,
+            r#"{tag: "text", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"42"#,
             r#""foo""#,
             r#"true"#,
@@ -5630,16 +5632,16 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
             r#"["foo", 42, true]"#,
             r#"[{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}]"#,
             r#"{a: "foo", b: 42, c: true}"#,
-            r#"{tag: "case0", value: {tag: "okay", value: "foo"}}"#,
+            r#"{tag: "okay", value: {value: "foo"}}"#,
             r#"{ok: "foo", err: "foo"}"#,
-            r#"{tag: "case0", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"{a: "foo"}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
             r#"{a: "foo"}"#,
             r#""foo""#,
-            r#"{tag: "case1", value: "foo"}"#,
-            r#"{tag: "case0", value: {tag: "a", val: "foo"}}"#
+            r#"{tag: "text", value: "foo"}"#,
+            r#"{tag: "a", value: "foo"}"#
         ],
     )
         .await;
@@ -6996,8 +6998,9 @@ async fn test_agent_oplog_served_viewer() {
 
 /// `--show-claims` shows the verified claims of a signed-in user on every output of the oplog
 /// that is not obfuscated: the text output, the JSON output, one page, the HTML export, the live
-/// viewer and the MCP `agent_oplog` tool. Each structured output gives the claims as a JSON
-/// object. Without the flag, no output shows claims.
+/// viewer and the MCP `agent_oplog` tool. `invocation get` also shows them, in its JSON and
+/// text outputs. Each structured output gives the claims as a JSON object. Without the flag, no
+/// output shows claims.
 #[test]
 #[timeout("20 minutes")]
 async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
@@ -7093,13 +7096,19 @@ async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
     let text = ctx.cli([cmd::AGENT, "oplog", agent, "--show-claims"]).await;
     assert!(text.success_or_dump());
     let text = text.stdout_text();
-    assert!(text.contains("original caller:   user ("), "{text}");
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
     assert!(text.contains("claims:"), "{text}");
     assert!(text.contains(r#""sub":"bob""#), "{text}");
     let text = ctx.cli([cmd::AGENT, "oplog", agent]).await;
     assert!(text.success_or_dump());
     let text = text.stdout_text();
-    assert!(text.contains("original caller:   user ("), "{text}");
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
     assert!(!text.contains("claims:"), "{text}");
 
     // JSON output: the stream of entries.
@@ -7213,4 +7222,67 @@ async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
         .cli([cmd::AGENT, "oplog", agent, "--show-claims", "--obfuscate"])
         .await;
     assert!(!refused.success());
+
+    // `invocation get` of the invocation of `bob`.
+    let listed = ctx
+        .cli([
+            flag::FORMAT,
+            "json",
+            "invocation",
+            cmd::LIST,
+            "--agent",
+            agent,
+        ])
+        .await;
+    assert!(listed.success_or_dump());
+    let listed = listed.stdout_json::<serde_json::Value>().remove(0);
+    let invocation_id = listed["invocations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|invocation| invocation["operation"] == "increment")
+        .unwrap_or_else(|| panic!("no increment invocation in {listed}"))["invocationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let invocation_id = invocation_id.as_str();
+    let original_caller = |show_claims: bool| {
+        let ctx = &ctx;
+        async move {
+            let mut args = vec![flag::FORMAT, "json", "invocation", cmd::GET, invocation_id];
+            if show_claims {
+                args.push("--show-claims");
+            }
+            let outputs = ctx.cli(args).await;
+            assert!(outputs.success_or_dump());
+            outputs.stdout_json::<serde_json::Value>().remove(0)["caller"]["original"].clone()
+        }
+    };
+    let shown = original_caller(true).await;
+    assert_eq!(shown["kind"], "user", "{shown}");
+    assert!(shown["claims"].is_object(), "{shown}");
+    assert_eq!(shown["claims"]["sub"], "bob", "{shown}");
+    assert_eq!(shown["claims"]["iss"], "http://test-idp.com", "{shown}");
+    let hidden = original_caller(false).await;
+    assert_eq!(hidden["kind"], "user", "{hidden}");
+    assert!(hidden.get("claims").is_none(), "{hidden}");
+
+    let text = ctx
+        .cli(["invocation", cmd::GET, invocation_id, "--show-claims"])
+        .await;
+    assert!(text.success_or_dump());
+    let text = text.stdout_text();
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
+    assert!(text.contains(r#""sub":"bob""#), "{text}");
+    let text = ctx.cli(["invocation", cmd::GET, invocation_id]).await;
+    assert!(text.success_or_dump());
+    let text = text.stdout_text();
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
+    assert!(!text.contains("claims:"), "{text}");
 }

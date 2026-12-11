@@ -19,7 +19,7 @@ use golem_common::model::agent::{
 use golem_common::model::component::{AgentFilePath, AgentFilePermissions, ComponentName};
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
-use golem_common::schema::agent::{AgentConfigDeclarationSchema, ComponentConfigSchema};
+use golem_common::schema::agent::AgentConfigDeclarationSchema;
 use golem_common::schema::{SchemaGraph, SchemaType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -102,7 +102,6 @@ pub struct PackageConfig {
 pub struct PackageComponent {
     pub wasm: String,
     pub metadata: ExtractedComponentMetadata,
-    pub config_schema: ComponentConfigSchema,
     pub provision: PackageProvision,
     pub agents: BTreeMap<AgentTypeName, PackageProvision>,
     pub tools: BTreeMap<ToolName, PackageProvision>,
@@ -138,15 +137,51 @@ pub struct ManifestInitialCardBound {
     pub negative: Vec<String>,
 }
 
+/// A named oplog processor installation. It names either a plugin that the environment grants
+/// (`name` and `version`, with an optional `account`), or a processor component of the
+/// application (`component`), such as one that an installed package unpacked.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginInstallation {
+    pub installation_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    pub name: String,
-    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<ComponentName>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub parameters: std::collections::HashMap<String, String>,
+}
+
+pub enum PluginSource<'a> {
+    Grant {
+        account: Option<&'a str>,
+        name: &'a str,
+        version: &'a str,
+    },
+    Component(&'a ComponentName),
+}
+
+impl PluginInstallation {
+    pub fn source(&self) -> anyhow::Result<PluginSource<'_>> {
+        match (&self.component, &self.name, &self.version) {
+            (Some(component), None, None) if self.account.is_none() => {
+                Ok(PluginSource::Component(component))
+            }
+            (None, Some(name), Some(version)) => Ok(PluginSource::Grant {
+                account: self.account.as_deref(),
+                name,
+                version,
+            }),
+            _ => bail!(
+                "Plugin installation {:?} must set either 'component', or both 'name' and 'version' (with an optional 'account')",
+                self.installation_name
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -596,26 +631,20 @@ fn layers_for(config: &PackageConfig) -> anyhow::Result<Vec<(&str, String)>> {
     let mut middlewares = BTreeSet::new();
     for (name, component) in &config.components {
         layers.push((WASM, component.wasm.clone()));
-        layers.extend(file_layers(
-            &component.provision,
-            file_default_paths(
-                &component.provision.config,
-                &component.config_schema.schema,
-                &component.config_schema.declarations,
-            )?,
-        )?);
-        reject_secret_defaults(
-            &component.provision.config,
-            &component.config_schema.schema,
-            &component.config_schema.declarations,
-        )
-        .with_context(|| format!("Invalid default in component {name}"))?;
+        layers.extend(file_layers(&component.provision, BTreeSet::new())?);
         for agent in &component.metadata.agent_types {
             ensure!(
                 agents.insert(&agent.type_name),
                 "Duplicate agent type {} in component {name}",
                 agent.type_name
             );
+            reject_secret_defaults(&component.provision.config, &agent.schema, &agent.config)
+                .with_context(|| {
+                    format!(
+                        "Invalid inherited default in agent {} of {name}",
+                        agent.type_name
+                    )
+                })?;
             if let Some(provision) = component.agents.get(&agent.type_name) {
                 layers.extend(file_layers(
                     provision,

@@ -233,12 +233,6 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             let _ = writeln!(result, "RECOVERY SUCCEEDED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
         }
-        PublicOplogEntry::Jump(params) => {
-            let _ = writeln!(result, "JUMP");
-            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
-            let _ = writeln!(result, "{pad}from:              {}", params.jump.start);
-            let _ = writeln!(result, "{pad}to:                {}", params.jump.end);
-        }
         PublicOplogEntry::Interrupted(params) => {
             let _ = writeln!(result, "INTERRUPTED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
@@ -506,6 +500,32 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 let _ = writeln!(result, "{pad}resource start:    {start_index}");
             }
             let _ = writeln!(result, "{pad}span finished:     {:?}", params.span_finished);
+        }
+        PublicOplogEntry::SecretStandInCreated(params) => {
+            let _ = writeln!(result, "SECRET STAND-IN CREATED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}secret:            {}", params.secret);
+        }
+        PublicOplogEntry::RpcWaiterRegistered(params) => {
+            let _ = writeln!(result, "RPC WAITER REGISTERED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
+            let _ = writeln!(result, "{pad}waiter:            {}", params.waiter_agent_id);
+            let _ = writeln!(
+                result,
+                "{pad}waiter env:        {}",
+                params.waiter_environment_id
+            );
+            let _ = writeln!(
+                result,
+                "{pad}waiter fingerprint: {}",
+                params.waiter_fingerprint
+            );
+        }
+        PublicOplogEntry::RpcWaitersWoken(params) => {
+            let _ = writeln!(result, "RPC WAITERS WOKEN");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
         }
         PublicOplogEntry::OplogProcessorCheckpoint(params) => {
             let _ = writeln!(result, "OPLOG PROCESSOR CHECKPOINT");

@@ -26,8 +26,8 @@ use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::TypedAgentConfigEntry;
 use crate::model::card::{CardId, ReceivedCardTransferIndex, SourceCardTransferIndex};
 use crate::model::component::ComponentRevision;
+use crate::model::component::PluginInstallationId;
 use crate::model::environment::EnvironmentId;
-use crate::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use crate::model::oplog::{
     self, AgentResourceId, FilesystemSnapshotName, OplogEntry, OplogIndex, QueuedCardEvent,
 };
@@ -418,6 +418,14 @@ pub enum RunningPhase {
     Settling { result: InvocationResultPosition },
 }
 
+/// An agent incarnation that waits, suspended, on the result of one of this agent's invocations.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub struct RpcWaiter {
+    pub owned_agent_id: OwnedAgentId,
+    pub fingerprint: AgentFingerprint,
+}
+
 /// The invocations that started and have not settled, by their `AgentInvocationStarted` entry.
 /// The agent runs while it holds one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, BinaryCodec)]
@@ -515,8 +523,7 @@ impl RunningInvocations {
     }
 
     /// Records that the entry at `index`, written at `changed_at`, changed the state of every
-    /// executing invocation: a trap of the agent, an interruption, a suspension, a resumption or
-    /// a jump.
+    /// executing invocation: a trap of the agent, an interruption, a suspension or a resumption.
     pub fn record_change_of_all(&mut self, index: OplogIndex, changed_at: Timestamp) {
         for running in self.by_start.values_mut() {
             running.record_change(index, changed_at);
@@ -961,9 +968,16 @@ pub struct AgentStatusRecord {
     pub pending_updates: VecDeque<PendingUpdateRef>,
     pub failed_updates: Vec<FailedUpdateRecord>,
     pub successful_updates: Vec<SuccessfulUpdateRecord>,
+    /// The index and the revision of each entry at which a read of the oplog switches the
+    /// component revision that it decodes the next entries with
+    /// (`OplogEntry::specifies_component_revision`), in oplog order. Unlike `successful_updates`,
+    /// it keeps the entries in deleted regions, because a read returns these entries too. A read
+    /// that starts after index 1 takes the revision at its start from it.
+    pub component_revision_switches: Vec<(OplogIndex, ComponentRevision)>,
     pub invocation_results: InvocationResultMembership,
     pub received_card_transfers: ReceivedCardTransferIndex,
     pub source_card_transfers: SourceCardTransferIndex,
+    pub secret_stand_ins: Vec<crate::base_model::oplog::secret::SecretStandInMapping>,
     pub entity_replay_progress: EntityReplayProgress,
     /// The links from addresses to the hostnames that the address lookups of the primary Store
     /// returned them for. A Store that starts takes them, so its hostname grants match the same
@@ -985,6 +999,10 @@ pub struct AgentStatusRecord {
     >,
     /// The invocations that started and have not settled.
     pub running: RunningInvocations,
+    /// The waiters that registered on each invocation, until the agent records that it woke them.
+    /// A registration recorded after a result position that the invocation results still hold is
+    /// not added: the waiter learns the result from its registration.
+    pub rpc_waiters: HashMap<InvocationId, Vec<RpcWaiter>>,
     /// The last invocation cancelled again while it was neither pending nor running. A rejection
     /// `Error` that follows it in a later fold does not replace its earlier cancellation.
     pub withdrawn_again: Option<InvocationId>,
@@ -993,13 +1011,13 @@ pub struct AgentStatusRecord {
     pub total_linear_memory_size: u64,
     pub owned_resources: HashMap<AgentResourceId, AgentResourceDescription>,
     pub oplog_idx: OplogIndex,
-    /// The index of the latest entry other than `AgentInvocationSettled`. A settlement only marks
-    /// the end of the background work that follows a recorded result, so the agent state that the
-    /// result describes stays at this index. Read-only HTTP validators name it.
+    /// The index of the latest entry other than `AgentInvocationSettled`, `RpcWaiterRegistered` and
+    /// `RpcWaitersWoken`. A settlement only marks the end of the background work that follows a
+    /// recorded result, and the waiter entries record other agents' waits, so the agent state stays
+    /// at this index. Read-only HTTP validators name it.
     pub state_oplog_idx: OplogIndex,
-    pub active_plugins: HashSet<EnvironmentPluginGrantId>,
-    pub oplog_processor_checkpoints:
-        HashMap<EnvironmentPluginGrantId, OplogProcessorCheckpointState>,
+    pub active_plugins: HashSet<PluginInstallationId>,
+    pub oplog_processor_checkpoints: HashMap<PluginInstallationId, OplogProcessorCheckpointState>,
     pub revoked_cards: HashSet<CardId>,
     pub deleted_regions: DeletedRegions,
     /// Historical component revision used for replay metadata at the recovery baseline.
@@ -1033,6 +1051,10 @@ pub struct AgentStatusRecord {
     /// when the last entry does not load or restore. A successful update clears it together with
     /// the last automatic snapshot entry.
     pub previous_usable_automatic_snapshot: Option<UsableAutomaticSnapshot>,
+    /// Completed external invocations since the last written `Snapshot` entry, including
+    /// constructors, returned method errors and pre-execution rejections. Traps, entity-body
+    /// failures and rejections after a user cancellation do not count.
+    pub invocations_since_snapshot: u64,
     /// The agent mode the worker was created with. Decided at create time and persisted in the
     /// `Create` oplog entry; immutable for the life of the worker. `#[transient]`: it is not part
     /// of the serialized record (it is persisted separately) and defaults to `Durable` on
@@ -1055,9 +1077,11 @@ impl Default for AgentStatusRecord {
             pending_updates: VecDeque::new(),
             failed_updates: Vec::new(),
             successful_updates: Vec::new(),
+            component_revision_switches: Vec::new(),
             invocation_results: InvocationResultMembership::default(),
             received_card_transfers: ReceivedCardTransferIndex::default(),
             source_card_transfers: SourceCardTransferIndex::default(),
+            secret_stand_ins: Vec::new(),
             entity_replay_progress: EntityReplayProgress::default(),
             resolved_names: super::ResolvedNameIndex::default(),
             durable_stream_sessions: DurableStreamSessionIndex::default(),
@@ -1067,6 +1091,7 @@ impl Default for AgentStatusRecord {
             never_live: false,
             pending_durable_stream_cancellations: HashMap::new(),
             running: RunningInvocations::default(),
+            rpc_waiters: HashMap::new(),
             withdrawn_again: None,
             component_revision: ComponentRevision::INITIAL,
             component_size: 0,
@@ -1085,6 +1110,7 @@ impl Default for AgentStatusRecord {
             authoritative_snapshot: None,
             last_automatic_snapshot: None,
             previous_usable_automatic_snapshot: None,
+            invocations_since_snapshot: 0,
             agent_mode: AgentMode::Durable,
         }
     }
@@ -1730,6 +1756,12 @@ impl AgentStatusRecord {
     /// Whether the invocation `key` started and has no result yet.
     pub fn is_executing(&self, key: &InvocationId) -> bool {
         self.running.is_executing(key)
+    }
+
+    /// Whether a start of the agent may run. A never-live agent runs only to replay its history
+    /// for a pending update; every other agent may run.
+    pub fn may_start(&self) -> bool {
+        !self.never_live || !self.pending_updates.is_empty()
     }
 
     pub fn has_pending_work(&self, now: Timestamp) -> bool {

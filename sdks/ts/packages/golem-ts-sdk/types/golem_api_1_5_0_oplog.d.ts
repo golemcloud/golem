@@ -10,23 +10,29 @@ declare module 'golem:api/oplog@1.5.0' {
   import * as wasiClocks030Types from 'wasi:clocks/types@0.3.0';
   /**
    * Enriches raw oplog entries into public oplog entries by resolving oplog payloads
-   * and augmenting entries with component metadata.
+   * and augmenting entries with component metadata and attribution. The attribution can read
+   * the `start` entries of the entity invocations that own an entry, also when they are not
+   * in `entries`, so the oplog grant of the caller must cover them.
    * @throws string
    */
-  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): PublicOplogEntry[];
+  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): AttributedPublicOplogEntry[];
   export class GetOplog {
     constructor(agentId: AgentId, start: OplogIndex);
     /**
+     * A batch is refused with `permission-denied` when the oplog grant of the caller does
+     * not cover an entry that the batch reads, also a `start` entry outside the batch that
+     * the attribution of an entry reads.
      * @throws OplogReadError
      */
-    getNext(): PublicOplogEntry[] | undefined;
+    getNext(): AttributedPublicOplogEntry[] | undefined;
   }
   export class SearchOplog {
     constructor(agentId: AgentId, text: string);
     /**
+     * A batch is refused with `permission-denied` like a batch of `get-oplog`.
      * @throws OplogReadError
      */
-    getNext(): [OplogIndex, PublicOplogEntry][] | undefined;
+    getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined;
   }
   export type Datetime = wasiClocks030SystemClock.Instant;
   export type AccountId = golemCore200Types.AccountId;
@@ -107,7 +113,7 @@ declare module 'golem:api/oplog@1.5.0' {
   export type RetryPolicyState = {
     nodes: StateNode[];
   };
-  export type EnvironmentPluginGrantId = {
+  export type PluginInstallationId = {
     uuid: Uuid;
   };
   export type WrappedFunctionType =
@@ -131,7 +137,8 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'write-remote'
   };
   export type PluginInstallationDescription = {
-    environmentPluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
+    installationName: string;
     pluginPriority: number;
     pluginName: string;
     pluginVersion: string;
@@ -340,10 +347,6 @@ declare module 'golem:api/oplog@1.5.0' {
   export type OplogRegion = {
     start: OplogIndex;
     end: OplogIndex;
-  };
-  export type JumpParameters = {
-    timestamp: Datetime;
-    jump: OplogRegion;
   };
   /**
    * Parameters for a set-retry-policy oplog entry.
@@ -832,6 +835,11 @@ declare module 'golem:api/oplog@1.5.0' {
   export type RevertParameters = {
     timestamp: Datetime;
     droppedRegion: OplogRegion;
+    /**
+     * The component revision that the agent runs the entries after the revert with: the
+     * revision in effect at the end of the retained history.
+     */
+    restoredRevision: ComponentRevision;
   };
   export type CancelPendingInvocationParameters = {
     timestamp: Datetime;
@@ -954,6 +962,26 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     resourceStartIndex?: OplogIndex;
     spanFinished: SpanFinished;
+  };
+  /**
+   * An agent waiting on the result of `invocation-id` asked to be woken when it is committed.
+   * `waiter-fingerprint` names the waiter's incarnation.
+   */
+  export type RpcWaiterRegisteredParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    waiterAgentId: AgentId;
+    waiterEnvironmentId: EnvironmentId;
+    waiterFingerprint: Uuid;
+  };
+  /**
+   * The waiters registered on `invocation-id` before this entry are no longer registered: they
+   * were woken after its result was committed, or the entry replaces a registration that a fork
+   * copied.
+   */
+  export type RpcWaitersWokenParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
   };
   export type OplogProcessorCheckpointParameters = {
     timestamp: Datetime;
@@ -1087,7 +1115,7 @@ declare module 'golem:api/oplog@1.5.0' {
     parent?: AgentId;
     componentSize: bigint;
     initialTotalLinearMemorySize: bigint;
-    initialActivePlugins: EnvironmentPluginGrantId[];
+    initialActivePlugins: PluginInstallationId[];
     localAgentConfig: RawLocalAgentConfigEntry[];
     instanceId: Uuid;
     /**
@@ -1359,7 +1387,8 @@ declare module 'golem:api/oplog@1.5.0' {
     updateAttemptIndex?: OplogIndex;
     /**
      * Who requested the update, in the oplog's binary encoding, as an `oplog-payload` holds the
-     * caller of an invocation. `enrich-oplog-entries` gives it as a `public-caller`.
+     * caller of an invocation, without a user's verified claims. `enrich-oplog-entries` gives
+     * it as a `public-caller`.
      */
     requester: Uint8Array;
   };
@@ -1367,7 +1396,7 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     targetRevision: ComponentRevision;
     newComponentSize: bigint;
-    newActivePlugins: EnvironmentPluginGrantId[];
+    newActivePlugins: PluginInstallationId[];
     snapshotAssistedDetails?: SnapshotAssistedUpdateDetails;
     /** The entries of the durable calls that the target revision's initializer made, if any */
     bootstrap?: OplogRegion;
@@ -1388,11 +1417,11 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type RawActivatePluginParameters = {
     timestamp: Datetime;
-    pluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
   };
   export type RawDeactivatePluginParameters = {
     timestamp: Datetime;
-    pluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
   };
   export type RawBeginRemoteTransactionParameters = {
     timestamp: Datetime;
@@ -1411,13 +1440,21 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type RawOplogProcessorCheckpointParameters = {
     timestamp: Datetime;
-    pluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
     sourceComponentRevision: ComponentRevision;
     targetAgentId: AgentId;
     confirmedUpTo: OplogIndex;
     sendingUpTo: OplogIndex;
     lastBatchStart: OplogIndex;
     delivery?: Uint8Array;
+  };
+  export type RawSecretStandInCreatedParameters = {
+    timestamp: Datetime;
+    mapping: Uint8Array;
+  };
+  export type SecretStandInCreatedParameters = {
+    timestamp: Datetime;
+    secret: string;
   };
   export type OplogEntry =
   /** The initial agent oplog entry */
@@ -1480,16 +1517,6 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'recovery-succeeded'
     val: Timestamp
-  } |
-  /**
-   * The agent needs to recover up to the given target oplog index and continue running from
-   * the source oplog index from there
-   * `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-   * ignore all recorded operations in between.
-   */
-  {
-    tag: 'jump'
-    val: JumpParameters
   } |
   /**
    * Indicates that the agent has been interrupted at this point.
@@ -1715,6 +1742,20 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'filesystem-ordering-point'
     val: RawFilesystemOrderingPointParameters
+  } |
+  {
+    tag: 'secret-stand-in-created'
+    val: RawSecretStandInCreatedParameters
+  } |
+  /** An agent waiting on one of this agent's invocations asked to be woken when its result is committed */
+  {
+    tag: 'rpc-waiter-registered'
+    val: RpcWaiterRegisteredParameters
+  } |
+  /** The waiters of an invocation are no longer registered: they were woken, or a fork dropped them */
+  {
+    tag: 'rpc-waiters-woken'
+    val: RpcWaitersWokenParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -1777,16 +1818,6 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'recovery-succeeded'
     val: Timestamp
-  } |
-  /**
-   * The agent needs to recover up to the given target oplog index and continue running from
-   * the source oplog index from there
-   * `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-   * ignore all recorded operations in between.
-   */
-  {
-    tag: 'jump'
-    val: JumpParameters
   } |
   /**
    * Indicates that the agent has been interrupted at this point.
@@ -2012,6 +2043,95 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'filesystem-ordering-point'
     val: FilesystemOrderingPointParameters
+  } |
+  {
+    tag: 'secret-stand-in-created'
+    val: SecretStandInCreatedParameters
+  } |
+  /** An agent waiting on one of this agent's invocations asked to be woken when its result is committed */
+  {
+    tag: 'rpc-waiter-registered'
+    val: RpcWaiterRegisteredParameters
+  } |
+  /** The waiters of an invocation are no longer registered: they were woken, or a fork dropped them */
+  {
+    tag: 'rpc-waiters-woken'
+    val: RpcWaitersWokenParameters
+  };
+  /**
+   * The kind of an entity that runs inside an agent
+   */
+  export type PublicAgentEntityKind = "tool" | "tool-middleware";
+  /**
+   * An entity that runs inside an agent
+   */
+  export type PublicAgentEntity = {
+    kind: PublicAgentEntityKind;
+    name: string;
+  };
+  /**
+   * How the agent called an entity
+   */
+  export type PublicEntityCallMode = "synchronous" | "asynchronous" | "fire-and-forget";
+  /**
+   * The tool command that an entity invocation ran
+   */
+  export type PublicToolInvocationOperation = {
+    commandPath: string[];
+    /** Whether a live stdin attachment was requested */
+    hasStdin: boolean;
+    /** Whether a live stdout attachment was requested. Stdout bytes are not recorded in the oplog. */
+    hasStdout: boolean;
+    /** Whether the tool declares stdout support. Stdout bytes are not recorded in the oplog. */
+    declaresStdout: boolean;
+    /** Whether a live stderr attachment was requested. Stderr bytes are not recorded in the oplog. */
+    hasStderr: boolean;
+    /** Whether the tool declares stderr support. Stderr bytes are not recorded in the oplog. */
+    declaresStderr: boolean;
+  };
+  /**
+   * The operation that an entity invocation ran
+   */
+  export type PublicEntityInvocationOperation =
+  {
+    tag: 'tool'
+    val: PublicToolInvocationOperation
+  };
+  /**
+   * One entity invocation in an owner-oplog execution chain
+   */
+  export type PublicEntityInvocation = {
+    entity: PublicAgentEntity;
+    /** The index of the `start` entry of the invocation */
+    startIndex: OplogIndex;
+    callMode: PublicEntityCallMode;
+    operation?: PublicEntityInvocationOperation;
+  };
+  /**
+   * The entity invocation that executed an entry, and its ancestors, ordered from the root
+   * entity invocation to the immediate parent of `invocation`
+   */
+  export type PublicEntityInvocationContext = {
+    invocation: PublicEntityInvocation;
+    ancestors: PublicEntityInvocation[];
+  };
+  /**
+   * What executed an oplog entry: the agent itself, or an entity that runs inside it
+   */
+  export type PublicOplogEntryAttribution =
+  {
+    tag: 'agent'
+  } |
+  {
+    tag: 'entity'
+    val: PublicEntityInvocationContext
+  };
+  /**
+   * A public oplog entry with what executed it
+   */
+  export type AttributedPublicOplogEntry = {
+    attribution: PublicOplogEntryAttribution;
+    entry: PublicOplogEntry;
   };
   export type OplogReadError =
   {

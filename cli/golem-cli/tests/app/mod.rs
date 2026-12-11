@@ -43,6 +43,7 @@ mod mcp_import;
 #[cfg(target_os = "linux")]
 mod mcp_oauth;
 mod mcp_serve;
+mod moonbit_config;
 mod moonbit_guest_streams;
 mod moonbit_http_router;
 mod moonbit_mcp_import;
@@ -51,6 +52,7 @@ mod moonbit_reflection;
 mod moonbit_tool_middleware;
 mod multipart_snapshot;
 mod oplog_export;
+mod processor_package;
 mod quantity_interop;
 mod remote_releases;
 mod rust_http_router;
@@ -73,6 +75,7 @@ mod server_restart;
 mod service_config_failure;
 mod size_fixtures;
 mod ssh;
+mod volumes;
 // The platform TLS verifier honours SSL_CERT_FILE on Linux.
 #[cfg(target_os = "linux")]
 mod tls_endpoint;
@@ -80,6 +83,7 @@ mod tool_metadata_conformance;
 mod tool_middleware;
 mod tool_middleware_conformance;
 mod trusted_ingress;
+mod typescript_a2a_handler;
 mod typescript_guest_streams;
 mod typescript_http_router;
 mod typescript_native_source;
@@ -153,6 +157,8 @@ tag_suite!(chunk_f_policy_boundary, deploy);
 tag_suite!(deploy_staging, deploy);
 // `mcp_serve` deploys the prebuilt agent-counters fixture, which only the `agents` shard restores.
 tag_suite!(mcp_serve, agents);
+// `processor_package` also deploys the prebuilt oplog-processor fixture, which the same shard restores.
+tag_suite!(processor_package, agents);
 tag_suite!(directory_source_ifs, deploy);
 tag_suite!(effect_source_conformance, agents_guest_bridge);
 tag_suite!(effect_http_router, deploy);

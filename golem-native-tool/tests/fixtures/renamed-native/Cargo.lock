@@ -1754,6 +1754,7 @@ dependencies = [
  "bytes",
  "combine",
  "console-subscriber",
+ "data-encoding",
  "derive_more",
  "desert_rust",
  "figment",
@@ -1769,6 +1770,7 @@ dependencies = [
  "humantime-serde",
  "ident-mash",
  "im",
+ "ipnet",
  "iso8601-timestamp",
  "itertools 0.14.0",
  "jiff 1.0.2",
@@ -1783,6 +1785,7 @@ dependencies = [
  "poem",
  "poem-openapi",
  "prometheus",
+ "prost",
  "prost-types",
  "rand 0.9.5",
  "range-set-blaze",
@@ -1886,6 +1889,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
+ "serde_json",
  "syn 2.0.119",
 ]
 
@@ -2397,6 +2401,9 @@ name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "ipnetwork"

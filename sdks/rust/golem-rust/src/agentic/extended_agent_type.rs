@@ -15,12 +15,12 @@
 use crate::agentic::schema_graph_root;
 use crate::golem_agentic::golem::agent::common::AgentConfigDeclaration;
 use crate::golem_agentic::golem::agent::common::{
-    AgentConfigSource, AgentConstructor, AgentDependency, AgentMethod, AgentMode, AgentType,
-    AgentTypeKind, FieldSource, HttpEndpointDetails, HttpMountDetails, InputSchema, NamedField,
-    OutputSchema, ReadOnlyConfig, Snapshotting,
+    A2aDetails, AgentConfigSource, AgentConstructor, AgentDependency, AgentMethod, AgentMode,
+    AgentType, AgentTypeKind, FieldSource, HttpEndpointDetails, HttpMountDetails, InputSchema,
+    NamedField, OutputSchema, ReadOnlyConfig, Snapshotting,
 };
 use crate::schema::wit::GraphEncoder;
-use crate::schema::{MetadataEnvelope, SchemaGraph, merge_agent_graphs};
+use crate::schema::{MetadataEnvelope, SchemaGraph, SchemaValue, merge_agent_graphs};
 
 // An enriched representation is a different view of the agent type that decodes each schema
 // graph once. The agent registry holds it for the generated `initiate`, `invoke` and rpc calls.
@@ -36,6 +36,7 @@ pub struct ExtendedAgentType {
     pub mode: AgentMode,
     pub serial: bool,
     pub http_mount: Option<HttpMountDetails>,
+    pub a2a: Option<A2aDetails>,
     pub snapshotting: Snapshotting,
     pub config: Vec<ExtendedAgentConfigDeclaration>,
     /// Maps from a name-sorted method index to the original index in `methods`.
@@ -49,6 +50,8 @@ pub struct ExtendedAgentConfigDeclaration {
     pub source: AgentConfigSource,
     pub path: Vec<String>,
     pub value_type: SchemaGraph,
+    /// Native static data. An absent default differs from an option-none value.
+    pub default_value: Option<SchemaValue>,
 }
 
 impl ExtendedAgentType {
@@ -118,6 +121,7 @@ impl ExtendedAgentType {
             mode: agent.mode,
             serial: agent.serial,
             http_mount: agent.http_mount,
+            a2a: agent.a2a,
             snapshotting: agent.snapshotting,
             config: agent
                 .config
@@ -127,6 +131,10 @@ impl ExtendedAgentType {
                         source: config.source,
                         path: config.path,
                         value_type: graph(config.value_type)?,
+                        default_value: config
+                            .default_value
+                            .map(crate::schema::wit::decode_value)
+                            .transpose()?,
                     })
                 })
                 .collect::<Result<_, crate::schema::wit::DecodeError>>()?,
@@ -160,6 +168,7 @@ impl ExtendedAgentType {
             mode: self.mode,
             serial: self.serial,
             http_mount: self.http_mount.clone(),
+            a2a: self.a2a.clone(),
             snapshotting: self.snapshotting,
             config: self
                 .config
@@ -169,6 +178,10 @@ impl ExtendedAgentType {
                     source: config.source,
                     path: config.path.clone(),
                     value_type,
+                    default_value: config.default_value.as_ref().map(|value| {
+                        crate::schema::wit::encode_value(value)
+                            .expect("invalid static config default")
+                    }),
                 })
                 .collect(),
         }
@@ -431,6 +444,7 @@ mod tests {
             snapshotting: Snapshotting::Disabled,
             config: vec![],
             sorted_method_indices: vec![],
+            a2a: None,
         };
 
         let converted = extended.to_agent_type();

@@ -127,17 +127,31 @@ RPC preparation does not acquire target execution capacity. An execution-needing
 invocation durably enqueues its acceptance prefix before reporting acceptance, and caller
 cancellation must not split that prefix. Settled read-only cache hits and coalesced followers do
 not persist a separate invocation, result, or alias; only the miss owner follows normal durable
-admission. Ephemeral targets are fail-stop; do not build resumption for them.
+admission. A trigger returns a handle that observes its invocation by ID, so it admits with
+`requires_own_record`, which skips the cache hit and keeps the read-only classification. Ephemeral targets are fail-stop; do not build resumption for them.
 
 Owned asynchronous RPC operations register with the owner's suspension coordinator when the
-operation starts, including before the guest consumes the result. Their passive remote waits
-can qualify after `rpc_suspend_after`, but every owner participant must also be eligible and
-runtime-blocked. Active work and borrowed synchronous RPC/preparation veto automatic suspension.
-The coordinator rechecks after `wait_suspend_check_interval`, durably schedules a wakeup
-`rpc_resume_after` later (or the earliest wakeup among mixed waits), then revalidates eligibility
-before suspending. Ordinary reconstruction uses the same logical RPC key. This is proactive
-scheduling only: never gate explicit interruption or arbitrary Store loss on eligibility, and do
-not add a feature-specific recovery path or immediate restart.
+operation starts, including before the guest consumes the result. Their passive remote waits can
+qualify after `rpc_suspend_after`, but every owner participant must also be eligible and
+runtime-blocked. Active work and borrowed synchronous RPC/preparation veto automatic suspension. The
+coordinator rechecks after `wait_suspend_check_interval`. Before it suspends the owner, each
+eligible RPC wait on an invocation (an awaited call's task, a handle `await`) registers the waiting
+agent with the invocation's owner (`RegisterWaiter`), again at every attempt. That owner records the
+waiter in its oplog (`RpcWaiterRegistered`, folded into the status), wakes it when the invocation
+has a result (`publish_completion`, and every start of the owner for results whose wake is not
+recorded), retries a wake that fails a few times, and records the wake (`RpcWaitersWoken`). The
+registry has no other storage. So a registered wait schedules its wakeup only
+`rpc_wake_fallback_after` later, a fallback for a lost wake; a wait that did not register, or whose
+registration did not answer within the registration timeout (5 s), polls every `rpc_poll_after`, so
+a slow target delays the suspension by at most that timeout. A registration that finds the result
+already committed holds off the suspension. The guest import's wait of an awaited call follows its
+task and adds no deadline of its own. The coordinator durably schedules the earliest wakeup among
+the waits, then revalidates eligibility before suspending. A resume that arrives after the
+invocation loop decided to suspend is repeated once the worker stopped. Ordinary reconstruction uses
+the same logical RPC key; a wake is only a hint and never replaces replay. This is proactive
+scheduling only: never gate explicit interruption or arbitrary Store loss on eligibility, and do not
+add a feature-specific recovery path or immediate restart beyond `stop_suspended`'s repeat of a
+resume that arrived during the stop.
 
 ## Filesystem effects
 
@@ -264,7 +278,10 @@ rather than replaced by a recorded result.
 
 Snapshot save/load runs in snapshotting mode (`durability_is_suppressed` ==
 `snapshotting_mode`): durable calls neither append nor consume entries (`DurableCallSession` with
-`persisted: false`). Snapshot admission is governed by `SnapshotBoundaryConditions`; do not add
+`persisted: false`). For now, both hooks run read-only (`read_only_method` of `save-snapshot`
+and `load-snapshot`), so write calls and the tool-attachment constructors are refused before they
+open or create anything. This is an interim restriction, not the permanent contract of the hooks;
+until it changes, do not add write paths for snapshotting mode. Snapshot admission is governed by `SnapshotBoundaryConditions`; do not add
 parallel boundary predicates.
 Automatic snapshots are revision-scoped baselines chosen at instance creation
 (`worker/snapshot_selection.rs`): the last usable entry, else the previous usable entry that the
