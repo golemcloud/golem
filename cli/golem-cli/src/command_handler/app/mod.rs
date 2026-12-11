@@ -22,6 +22,7 @@ use crate::app::error::CustomCommandError;
 use crate::app::template::AppTemplateName;
 use crate::app::template::TemplateDescription;
 use crate::app::template::TemplateListView;
+use crate::app::version_source::{ResolvedAppVersionSource, compute_version};
 use crate::command::builtin_exec_subcommands;
 use crate::command::exec::ExecSubcommand;
 use crate::command::shared_args::{
@@ -37,7 +38,6 @@ use crate::command_handler::app::tool_middleware::{
     GrantExecutionDecision, ReconciliationPlan as ToolMiddlewareGrantPlan,
     ResolvedToolMiddlewareGrants, grant_execution_decision,
 };
-use crate::command_handler::app::version_strategy::{ResolvedAppVersionSource, compute_version};
 use crate::command_handler::component::staging::ComponentStager;
 use crate::command_handler::template::EnvVarRenderer;
 use crate::context::Context;
@@ -130,7 +130,6 @@ use tracing::debug;
 mod deploy_diff;
 mod template;
 pub(crate) mod tool_middleware;
-pub mod version_strategy;
 
 pub(crate) fn resolve_mcp_import_env_vars(
     import: McpImportDeployment,

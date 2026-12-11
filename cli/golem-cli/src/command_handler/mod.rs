@@ -72,7 +72,6 @@ use std::sync::Arc;
 use tracing::debug;
 
 pub(crate) use app::tool_middleware::ResolvedToolMiddlewareGrants;
-pub use app::version_strategy;
 
 mod account;
 mod agent;
