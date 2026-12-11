@@ -47,18 +47,32 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
   // Concurrent activities across a crash of the runner.
   const fanOutId = `fan-out-${session.stamp}`
   const fanOut = yield* runScenario("fan-out-start", fanOutId)
-  const executionId = fanOut.answer.startsWith("ok:") ? fanOut.answer.slice(3) : undefined
-  if (executionId === undefined) results.push(fanOut)
+  const executionId = /^ok:([0-9a-f]{32})$/.exec(fanOut.answer)?.[1]
+  if (executionId === undefined)
+    results.push({ scenario: "fan-out-crash", answer: `fail: fan-out-start: ${fanOut.answer}` })
   else {
-    yield* liftCliError(
-      cli.run([
-        "--local",
-        "agent",
-        "simulate-crash",
-        `ConfFanOutWorkflow(${JSON.stringify(executionId)})`,
-      ]),
+    const runner = `ConfFanOutWorkflow(${JSON.stringify(executionId)})`
+    yield* liftCliError(cli.run(["--local", "agent", "simulate-crash", runner]))
+    // Golem restarts a crashed agent only when an invocation runs; it ignores a crash of an idle
+    // agent. The activities wait for `release`, so the `run` invocation must still run here.
+    const oplog = yield* liftCliError(cli.run(["--local", "-F", "json", "agent", "oplog", runner]))
+    const entries = oplog.stdout
+      .split("\n")
+      .filter((line) => line.trim().startsWith("{"))
+      .map((line) => (JSON.parse(line) as { readonly entry?: { readonly type?: string } }).entry)
+    const count = (type: string) => entries.filter((entry) => entry?.type === type).length
+    const running = count("AgentInvocationStarted") - count("AgentInvocationFinished")
+    const release = yield* runScenario("fan-out-release", fanOutId)
+    results.push(
+      running !== 1
+        ? {
+            scenario: "fan-out-crash",
+            answer: `fail: expected 1 running invocation at the crash, got ${running}`,
+          }
+        : release.answer === "ok"
+          ? { ...(yield* runScenario("fan-out-check", fanOutId)), scenario: "fan-out-crash" }
+          : { scenario: "fan-out-crash", answer: `fail: fan-out-release: ${release.answer}` },
     )
-    results.push({ ...(yield* runScenario("fan-out-check", fanOutId)), scenario: "fan-out-crash" })
   }
 
   // WorkflowProxy: the workflows' HttpApi group, served by a Golem HTTP router.

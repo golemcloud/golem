@@ -28,6 +28,7 @@ import {
   Result,
   Schema,
 } from "effect"
+import * as EffectRoot from "effect"
 import { Etag, HttpPlatform, HttpRouter as Routes } from "effect/http"
 import { HttpApi, HttpApiBuilder } from "effect/http-api"
 import {
@@ -811,6 +812,8 @@ const FanOutWorkflow = Workflow.make("ConfFanOut", {
   idempotencyKey: ({ id }) => id,
 })
 
+// The activities wait for the harness to set the `release` flag, which it does only after the
+// crash, so the crash always lands while all three run.
 GolemWorkflow.implement(FanOutWorkflow, ({ id }) => {
   const flags = flagsOf(id)
   return Effect.forEach(
@@ -822,13 +825,104 @@ GolemWorkflow.implement(FanOutWorkflow, ({ id }) => {
         execute: flags
           .increment(`start-${index}`)
           .pipe(
-            Effect.andThen(Effect.sleep("8 seconds")),
+            Effect.andThen(Effect.orDie(waitFlag(id, "release", 300))),
             Effect.andThen(flags.increment(`end-${index}`)),
             Effect.as(index * 10),
           ),
       }),
     { concurrency: "unbounded" },
   )
+})
+
+// ---------------------------------------------------------------------------
+// Golem: engine regressions
+// ---------------------------------------------------------------------------
+
+// Two concurrent awaits of one deferred, completed after both wait.
+const SharedGate = DurableDeferred.make("SharedGate", { success: Schema.String })
+
+const ConcurrentAwaitWorkflow = Workflow.make("ConfConcurrentAwait", {
+  payload: { id: Schema.String },
+  success: Schema.Array(Schema.String),
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(ConcurrentAwaitWorkflow, () =>
+  Effect.all([DurableDeferred.await(SharedGate), DurableDeferred.await(SharedGate)], {
+    concurrency: 2,
+  }),
+)
+
+// A workflow finalizer that the first run adds and the second run, after a resume, does not.
+const ScopeAcrossResumeWorkflow = Workflow.make("ConfScopeAcrossResume", {
+  payload: { id: Schema.String },
+  error: Schema.String,
+  idempotencyKey: ({ id }) => id,
+}).annotate(Workflow.SuspendOnFailure, true)
+
+GolemWorkflow.implement(ScopeAcrossResumeWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    const flags = flagsOf(id)
+    if ((yield* flags.increment("attempt")) > 1) return
+    yield* Workflow.addFinalizer(() => Effect.asVoid(flags.increment("finalizer")))
+    return yield* Effect.fail("first attempt fails")
+  }),
+)
+
+// A child that suspends on its first run and completes after a resume.
+const ResumedChildWorkflow = Workflow.make("ConfResumedChild", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  error: Schema.String,
+  idempotencyKey: ({ id }) => id,
+}).annotate(Workflow.SuspendOnFailure, true)
+
+GolemWorkflow.implement(ResumedChildWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    if ((yield* flagsOf(id).increment("child-attempt")) === 1)
+      return yield* Effect.fail("first attempt fails")
+    return "child-done"
+  }),
+)
+
+const ResumedParentWorkflow = Workflow.make("ConfResumedParent", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  error: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(ResumedParentWorkflow, ({ id }) => ResumedChildWorkflow.execute({ id }))
+
+// Tags that differ only in characters other than letters and digits run on distinct agents.
+const SlashNameWorkflow = Workflow.make("ConfName/Collide", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+GolemWorkflow.implement(SlashNameWorkflow, () => Effect.succeed("slash"))
+
+const PlainNameWorkflow = Workflow.make("ConfNameCollide", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+GolemWorkflow.implement(PlainNameWorkflow, () => Effect.succeed("plain"))
+
+// A client of the control agent's runner-only methods, used by an agent that is not the runner.
+const ForgedControl = defineAgent({
+  name: "ConfNameCollideWorkflowControl",
+  description: "Calls runner-only methods of a workflow control agent",
+  mode: "durable",
+  id: { executionId: Schema.String },
+  methods: {
+    reportResult: method({
+      input: { result: Schema.String },
+      success: Schema.Void,
+      error: Schema.String,
+    }),
+    poll: method({ input: {}, success: Schema.NullOr(Schema.String) }),
+  },
 })
 
 // ---------------------------------------------------------------------------
@@ -1327,14 +1421,87 @@ const scenarios = {
       )
     }),
 
-  // Golem: starts three concurrent activities and returns once all of them run, so that the
-  // harness can crash the runner in the middle of them.
+  // Golem: concurrent awaits of one deferred all wake when it completes after both wait.
+  "concurrent-await": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* ConcurrentAwaitWorkflow.execute({ id }, { discard: true })
+      yield* Effect.sleep("3 seconds")
+      yield* succeedGate(SharedGate, ConcurrentAwaitWorkflow, executionId, "go")
+      yield* expectComplete(
+        yield* pollUntil(ConcurrentAwaitWorkflow, executionId, "Complete", 30),
+        ["go", "go"],
+      )
+    }),
+
+  // Golem: a workflow finalizer added before a suspension runs when a later run completes.
+  "scope-across-resume": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* ScopeAcrossResumeWorkflow.execute({ id }, { discard: true })
+      yield* pollUntil(ScopeAcrossResumeWorkflow, executionId, "Suspended")
+      yield* expectEqual(yield* flagsOf(id).get("finalizer"), null, "finalizer before resume")
+      yield* ScopeAcrossResumeWorkflow.resume(executionId)
+      yield* expectComplete(
+        yield* pollUntil(ScopeAcrossResumeWorkflow, executionId, "Complete"),
+        undefined,
+      )
+      yield* expectEqual(yield* flagsOf(id).get("finalizer"), "1", "finalizer runs")
+    }),
+
+  // Golem: a parent suspended on a child resumes when the resumed child completes.
+  "parent-wakes-on-child": (id: string) =>
+    Effect.gen(function* () {
+      const parentId = yield* ResumedParentWorkflow.execute({ id }, { discard: true })
+      const childId = yield* ResumedChildWorkflow.executionId({ id })
+      yield* pollUntil(ResumedChildWorkflow, childId, "Suspended")
+      yield* pollUntil(ResumedParentWorkflow, parentId, "Suspended")
+      yield* ResumedChildWorkflow.resume(childId)
+      yield* expectComplete(
+        yield* pollUntil(ResumedParentWorkflow, parentId, "Complete", 30),
+        "child-done",
+      )
+    }),
+
+  // Golem: `ConfName/Collide` and `ConfNameCollide` run on distinct agents.
+  "distinct-agent-names": (id: string) =>
+    Effect.gen(function* () {
+      yield* expectEqual(yield* SlashNameWorkflow.execute({ id }), "slash", "ConfName/Collide")
+      yield* expectEqual(yield* PlainNameWorkflow.execute({ id }), "plain", "ConfNameCollide")
+    }),
+
+  // Golem: the control agent rejects a runner-only call from an agent that is not the runner.
+  "control-rejects-other-callers": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* PlainNameWorkflow.executionId({ id })
+      const control = yield* ForgedControl.client.get({ executionId })
+      const forged = yield* Effect.flip(
+        control
+          .reportResult({ result: "forged" })
+          .pipe(Effect.mapError((error) => (typeof error === "string" ? error : String(error)))),
+      ).pipe(Effect.orElseSucceed(() => "accepted"))
+      yield* check(forged.includes("only the runner"), `forged reportResult: ${forged}`)
+      yield* expectEqual(yield* Effect.orDie(control.poll({})), null, "result after forged call")
+    }).pipe(Effect.scoped),
+
+  // Golem: this module imports `effect/workflow` by name, and the runtime resolves it to the
+  // embedded facade over Effect's shared `GolemWorkflow` namespace.
+  "embedded-workflow-module": () =>
+    check(
+      (EffectRoot as unknown as { readonly GolemWorkflow: { readonly Workflow: unknown } })
+        .GolemWorkflow.Workflow === Workflow,
+      "effect/workflow is not the embedded GolemWorkflow namespace",
+    ),
+
+  // Golem: starts three concurrent activities and returns once all of them run. They wait for
+  // the `release` flag, so the harness can crash the runner in the middle of them.
   "fan-out-start": (id: string) =>
     Effect.gen(function* () {
       const executionId = yield* FanOutWorkflow.execute({ id }, { discard: true })
       for (const index of [0, 1, 2]) yield* waitFlag(id, `start-${index}`)
       return executionId
     }),
+
+  // Golem: lets the fan-out activities finish, after the harness crashed the runner.
+  "fan-out-release": (id: string) => flagsOf(id).set("release", true),
 
   // Golem: after the crash, the run completes and each activity's side effects happened once.
   "fan-out-check": (id: string) =>

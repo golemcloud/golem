@@ -25,33 +25,29 @@
  * `DurableQueue.process` works unchanged in a workflow. {@link queueWorker} registers the
  * queue's worker agents in place of `DurableQueue.worker`.
  *
- * Agent type names come from the workflow tag or queue name without its non-alphanumeric
- * characters: the workflow `Orders/Checkout` runs on `OrdersCheckoutWorkflow`.
+ * Agent type names come from the workflow tag or queue name, with each character other than a
+ * letter or digit, and each `Z`, escaped as `Z` and four hex digits: the workflow
+ * `Orders/Checkout` runs on `OrdersZ002FCheckoutWorkflow`, and the queue `emails` on
+ * `emailsQueueWorker`.
+ *
+ * Only the execution's runner may call the control agent's runner methods (`awaitDeferred`,
+ * `deferredExit` and `reportResult`); the control agent rejects other callers.
  *
  * @since 1.6.0
  */
-import {
-  Clock,
-  Context,
-  Duration,
-  Effect,
-  Exit,
-  Fiber,
-  Layer,
-  Option,
-  Schema,
-  type Scope,
-} from "effect"
+import { Clock, Context, Duration, Effect, Exit, Fiber, Layer, Option, Schema, Scope } from "effect"
 import type { PersistedQueue } from "effect/persistence"
 import { DurableDeferred, type DurableQueue, Workflow, WorkflowEngine } from "effect/workflow"
 import type * as ApiHost from "golem:api/host@1.5.0"
 import { defineAgent } from "./Agent.js"
 import { Promises } from "./Agents.js"
+import { AgentHostClient } from "./host/AgentHostClient.js"
 import type { HostServices } from "./host/HostLive.js"
 import type { PromiseClient } from "./host/PromiseClient.js"
 import type { RpcClient } from "./host/RpcClient.js"
 import { strictTextDecoder } from "./internal/textDecoder.js"
 import { method } from "./Method.js"
+import { Principal } from "./Principal.js"
 
 type AnyWorkflow = Workflow.Workflow<string, Workflow.AnyStructSchema, Schema.Top, Schema.Top>
 type EngineServices = RpcClient | PromiseClient
@@ -129,14 +125,19 @@ const decodeWith = <A>(codec: Schema.Codec<unknown, unknown>, text: string) =>
   Effect.orDie(Schema.decodeUnknownEffect(codec)(JSON.parse(text))) as Effect.Effect<A>
 
 /**
- * Turns a workflow tag or queue name, such as `Orders/Checkout`, into an agent type name
- * prefix, such as `OrdersCheckout`.
+ * Turns a workflow tag or queue name into an agent type name prefix. Letters and digits stay,
+ * and every other UTF-16 code unit, and the escape letter `Z`, becomes `Z` and four hex digits,
+ * so that distinct names stay distinct: `Orders/Checkout` becomes `OrdersZ002FCheckout`.
  */
 const agentName = (name: string) =>
-  name
-    .split(/[^A-Za-z0-9]+/)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join("")
+  name.replace(
+    /[^A-Ya-z0-9]/g,
+    (char) => `Z${char.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`,
+  )
+
+/** The workflow that started an execution and waits for its result. */
+const Parent = Schema.Struct({ workflow: Schema.String, executionId: Schema.String })
+type Parent = typeof Parent.Type
 
 const makeSpecs = (tag: string) => ({
   runner: defineAgent({
@@ -145,7 +146,10 @@ const makeSpecs = (tag: string) => ({
     mode: "durable",
     id: { executionId: Schema.String },
     methods: {
-      run: method({ input: { payload: Schema.String }, success: Schema.String }),
+      run: method({
+        input: { payload: Schema.String, parent: Schema.NullOr(Parent) },
+        success: Schema.String,
+      }),
       resume: method({ input: {}, success: Schema.Void }),
     },
   }),
@@ -155,13 +159,16 @@ const makeSpecs = (tag: string) => ({
     mode: "durable",
     id: { executionId: Schema.String },
     methods: {
+      // Only the execution's runner may call `awaitDeferred`, `deferredExit` and `reportResult`.
       awaitDeferred: method({
         input: { name: Schema.String, promiseId: Schema.String },
         success: Schema.NullOr(Schema.String),
+        error: Schema.String,
       }),
       deferredExit: method({
         input: { name: Schema.String },
         success: Schema.NullOr(Schema.String),
+        error: Schema.String,
       }),
       deferredDone: method({
         input: { name: Schema.String, exit: Schema.String },
@@ -169,7 +176,11 @@ const makeSpecs = (tag: string) => ({
       }),
       begin: method({ input: {}, success: Schema.Boolean }),
       interrupt: method({ input: {}, success: Schema.Void }),
-      reportResult: method({ input: { result: Schema.String }, success: Schema.Void }),
+      reportResult: method({
+        input: { result: Schema.String },
+        success: Schema.Void,
+        error: Schema.String,
+      }),
       poll: method({ input: {}, success: Schema.NullOr(Schema.String) }),
     },
   }),
@@ -201,7 +212,14 @@ interface RunnerState {
   readonly clocks: Set<string>
   /** Promises of the current run that nobody completed yet, by encoded promise ID. */
   readonly outstanding: Map<string, ApiHost.PromiseId>
+  /**
+   * The workflow's lifetime scope. It stays open while the execution is suspended, so that a
+   * finalizer that one run added runs when a later run completes the execution.
+   */
+  readonly scope: Scope.Closeable
   payload: string | undefined
+  /** The parent workflow, which resumes when this execution completes. */
+  parent: Parent | undefined
   result: string | undefined
   /** Set when the run learns of an interrupt, which takes effect when the run suspends. */
   interruptRequested: boolean
@@ -211,8 +229,11 @@ interface ControlState {
   readonly executionId: string
   /** Encoded exits of completed deferreds. The first completion wins. */
   readonly deferreds: Map<string, string>
-  /** Encoded promise IDs on which the runner waits for a deferred. */
-  readonly waiters: Map<string, string>
+  /**
+   * Encoded promise IDs on which the runner waits for a deferred, by deferred name. Concurrent
+   * awaits of one deferred each wait on their own promise.
+   */
+  readonly waiters: Map<string, Set<string>>
   /** Whether the execution was started. An interrupt before `execute` does nothing. */
   started: boolean
   interrupted: boolean
@@ -243,7 +264,7 @@ const makeEngine = (
               ),
             ),
 
-      execute: (workflow, { executionId, payload, discard }) =>
+      execute: (workflow, { executionId, payload, discard, parent }) =>
         run(
           Effect.gen(function* () {
             const encoded = yield* encodeWith(codecsOf(workflow).payload, payload)
@@ -252,11 +273,18 @@ const makeEngine = (
             const control = yield* controlOf(workflow._tag, executionId)
             yield* control.begin({})
             const target = yield* runnerOf(workflow._tag, executionId)
+            const input = {
+              payload: encoded,
+              parent:
+                parent === undefined
+                  ? null
+                  : { workflow: parent.workflow._tag, executionId: parent.executionId },
+            }
             if (discard) {
-              yield* target.run.trigger({ payload: encoded })
+              yield* target.run.trigger(input)
               return undefined
             }
-            const result = yield* target.run({ payload: encoded })
+            const result = yield* target.run(input)
             return yield* decodeWith<Workflow.Result<unknown, unknown>>(
               codecsOf(workflow).result,
               result,
@@ -467,7 +495,7 @@ export const queueWorker = <
   options?: { readonly concurrency?: number | undefined },
 ): void => {
   const name = `DurableQueue/${queue.name}`
-  const spec = makeQueueWorkerSpec(name)
+  const spec = makeQueueWorkerSpec(queue.name)
   queueWorkers.set(name, { concurrency: Math.max(1, options?.concurrency ?? 1), spec })
   const item = Schema.toCodecJson(
     Schema.Struct({ token: DurableDeferred.Token, payload: queue.payloadSchema }),
@@ -512,7 +540,11 @@ const runOnce = <R>(
     Effect.gen(function* () {
       const engine = yield* makeEngine(runner)
       const control = yield* Effect.orDie(controlOf(workflow._tag, runner.executionId))
-      const instance = WorkflowEngine.WorkflowInstance.initial(workflow, runner.executionId)
+      const instance = WorkflowEngine.WorkflowInstance.initial(
+        workflow,
+        runner.executionId,
+        runner.scope,
+      )
       if (yield* Effect.orDie(control.begin({}))) runner.interruptRequested = true
 
       const payload = yield* decodeWith(codecsOf(workflow).payload, runner.payload!)
@@ -536,6 +568,16 @@ const runOnce = <R>(
       const encoded = yield* encodeWith(codecsOf(workflow).result, result)
       runner.result = encoded
       yield* Effect.orDie(control.reportResult({ result: encoded }))
+      // A parent that waited for this execution suspended when it saw it suspended. Golem runs
+      // the parent's `resume` after the parent's current invocation, so the wake also works while
+      // the parent still records its suspension.
+      const parent = runner.parent
+      if (parent !== undefined && result._tag === "Complete")
+        yield* Effect.orDie(
+          Effect.flatMap(runnerOf(parent.workflow, parent.executionId), (r) =>
+            r.resume.trigger({}),
+          ),
+        )
       return encoded
     }),
   )
@@ -593,15 +635,18 @@ export const implement = <
         activities: new Map(),
         clocks: new Set(),
         outstanding: new Map(),
+        scope: Scope.makeUnsafe(),
         payload: undefined,
+        parent: undefined,
         result: undefined,
         interruptRequested: false,
       }),
     methods: (state) => ({
-      run: ({ payload }) =>
+      run: ({ payload, parent }) =>
         Effect.suspend(() => {
           if (state.result !== undefined) return Effect.succeed(state.result)
           state.payload ??= payload
+          state.parent ??= parent ?? undefined
           return runOnce(self, run, state)
         }),
       resume: () =>
@@ -614,73 +659,107 @@ export const implement = <
     }),
   })
 
+  const complete = (waiters: Iterable<string>, payload: string) =>
+    Effect.forEach(
+      waiters,
+      (waiter) => Effect.ignore(Promises.complete(decodePromiseId(waiter), toBytes(payload))),
+      { discard: true },
+    )
+
   control.implement({
     init: ({ executionId }) =>
-      Effect.succeed<ControlState>({
-        executionId,
-        deferreds: new Map(),
-        waiters: new Map(),
-        started: false,
-        interrupted: false,
-        result: undefined,
+      Effect.gen(function* () {
+        // The runner has the same constructor value as its control agent, in the same component.
+        const host = yield* AgentHostClient
+        const self = host.getSelfMetadata().agentId
+        const [, constructor] = host.parseAgentId(self.agentId)
+        const owner: ApiHost.AgentId = {
+          componentId: self.componentId,
+          agentId: host.makeAgentId(runner.name, constructor.value, undefined),
+        }
+        const state: ControlState = {
+          executionId,
+          deferreds: new Map(),
+          waiters: new Map(),
+          started: false,
+          interrupted: false,
+          result: undefined,
+        }
+        return { owner, state }
       }),
-    methods: (state) => ({
-      awaitDeferred: ({ name, promiseId }) =>
-        Effect.sync(() => {
-          const exit = state.deferreds.get(name)
-          if (exit !== undefined) return exit
-          if (state.interrupted) return InterruptSignal
-          state.waiters.set(name, promiseId)
-          return null
-        }),
-      deferredExit: ({ name }) => Effect.sync(() => state.deferreds.get(name) ?? null),
-      deferredDone: ({ name, exit }) =>
-        Effect.suspend(() => {
-          if (state.deferreds.has(name)) return Effect.void
-          state.deferreds.set(name, exit)
-          const waiter = state.waiters.get(name)
-          if (waiter === undefined) return Effect.void
-          state.waiters.delete(name)
-          return Effect.ignore(Promises.complete(decodePromiseId(waiter), toBytes(exit)))
-        }),
-      begin: () =>
-        Effect.sync(() => {
-          state.started = true
-          return state.interrupted
-        }),
-      // As in Effect's engines, an interrupt of an execution that was never started, or that
-      // completed, does nothing. A suspended execution runs again, so that it can record the interrupt.
-      interrupt: () =>
-        Effect.suspend(() => {
-          if (!state.started || state.interrupted) return Effect.void
-          const suspended =
-            state.result !== undefined && JSON.parse(state.result)._tag === "Suspended"
-          if (state.result !== undefined && !suspended) return Effect.void
-          state.interrupted = true
-          const waiters = Array.from(state.waiters.values())
-          state.waiters.clear()
-          return Effect.forEach(
-            waiters,
-            (waiter) =>
-              Effect.ignore(Promises.complete(decodePromiseId(waiter), toBytes(InterruptSignal))),
-            { discard: true },
-          ).pipe(
-            Effect.andThen(
-              suspended
-                ? Effect.scoped(
-                    Effect.flatMap(runnerOf(workflow._tag, state.executionId), (r) =>
-                      r.resume.trigger({}),
-                    ),
-                  ).pipe(Effect.orDie)
-                : Effect.void,
-            ),
-          )
-        }),
-      reportResult: ({ result }) =>
-        Effect.sync(() => {
-          state.result = result
-        }),
-      poll: () => Effect.sync(() => state.result ?? null),
-    }),
+    methods: ({ owner, state }) => {
+      const fromRunner = <A>(operation: string, f: () => Effect.Effect<A>) =>
+        Effect.flatMap(Principal, (caller) =>
+          caller.tag === "agent" &&
+          caller.val.agentId.agentId === owner.agentId &&
+          caller.val.agentId.componentId.uuid.highBits === owner.componentId.uuid.highBits &&
+          caller.val.agentId.componentId.uuid.lowBits === owner.componentId.uuid.lowBits
+            ? f()
+            : Effect.fail(
+                `GolemWorkflow: only the runner of execution ${state.executionId} may call ${operation}`,
+              ),
+        )
+      return {
+        awaitDeferred: ({ name, promiseId }) =>
+          fromRunner("awaitDeferred", () =>
+            Effect.sync(() => {
+              const exit = state.deferreds.get(name)
+              if (exit !== undefined) return exit
+              if (state.interrupted) return InterruptSignal
+              const waiters = state.waiters.get(name) ?? new Set<string>()
+              waiters.add(promiseId)
+              state.waiters.set(name, waiters)
+              return null
+            }),
+          ),
+        deferredExit: ({ name }) =>
+          fromRunner("deferredExit", () => Effect.sync(() => state.deferreds.get(name) ?? null)),
+        deferredDone: ({ name, exit }) =>
+          Effect.suspend(() => {
+            if (state.deferreds.has(name)) return Effect.void
+            state.deferreds.set(name, exit)
+            const waiters = state.waiters.get(name)
+            if (waiters === undefined) return Effect.void
+            state.waiters.delete(name)
+            return complete(waiters, exit)
+          }),
+        begin: () =>
+          Effect.sync(() => {
+            state.started = true
+            return state.interrupted
+          }),
+        // As in Effect's engines, an interrupt of an execution that was never started, or that
+        // completed, does nothing. A suspended execution runs again, so that it can record the
+        // interrupt.
+        interrupt: () =>
+          Effect.suspend(() => {
+            if (!state.started || state.interrupted) return Effect.void
+            const suspended =
+              state.result !== undefined && JSON.parse(state.result)._tag === "Suspended"
+            if (state.result !== undefined && !suspended) return Effect.void
+            state.interrupted = true
+            const waiters = Array.from(state.waiters.values(), (set) => Array.from(set)).flat()
+            state.waiters.clear()
+            return complete(waiters, InterruptSignal).pipe(
+              Effect.andThen(
+                suspended
+                  ? Effect.scoped(
+                      Effect.flatMap(runnerOf(workflow._tag, state.executionId), (r) =>
+                        r.resume.trigger({}),
+                      ),
+                    ).pipe(Effect.orDie)
+                  : Effect.void,
+              ),
+            )
+          }),
+        reportResult: ({ result }) =>
+          fromRunner("reportResult", () =>
+            Effect.sync(() => {
+              state.result = result
+            }),
+          ),
+        poll: () => Effect.sync(() => state.result ?? null),
+      }
+    },
   })
 }
