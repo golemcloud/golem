@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use async_trait::async_trait;
 use bytes::Bytes;
 use golem_client::model::{
@@ -40,13 +41,14 @@ use golem_common::model::oplog::public_oplog_entry::{
 use golem_common::model::oplog::{
     AgentMethodInvocationParameters, DurableInvocationId, ExternalToolInvocationParameters,
     HostRequest, HostRequestGolemRpcInvoke, HostResponse, HostResponseGolemRpcInvocationAccepted,
-    OplogScan, PublicDurableFunctionType,
+    OmittedOplogEntry, OplogScan, PublicDurableFunctionType,
 };
 use golem_common::model::{
     IdempotencyKey, InvocationId, InvocationRequestKey, OplogIndex, Timestamp,
 };
 use golem_common::schema::{IntoTypedSchemaValue, SchemaValue, TypedSchemaValue};
 use golem_schema::Empty;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use test_r::test;
 
@@ -87,6 +89,8 @@ struct Oplog {
     /// entry gives it; then the agent is deleted and created again with this oplog.
     earlier_fingerprint: Option<Uuid>,
     create_reads: AtomicUsize,
+    /// The size in bytes of each entry that pages omit, by its index.
+    omitted: HashMap<u64, u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -103,6 +107,7 @@ impl Oplog {
             refused: None,
             earlier_fingerprint: None,
             create_reads: AtomicUsize::new(0),
+            omitted: HashMap::new(),
         };
         oplog.push(PublicOplogEntry::Create(CreateParams {
             timestamp: Timestamp::from(0),
@@ -138,6 +143,21 @@ impl Oplog {
 
     fn last_index(&self) -> u64 {
         self.entries.len() as u64
+    }
+
+    /// The entry as a page gives it: omitted when `omitted` has its size.
+    fn page_entry(&self, entry: &PublicOplogEntryWithIndex) -> PublicOplogPageEntry {
+        match self.omitted.get(&entry.oplog_index.as_u64()) {
+            Some(size) => PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+                oplog_index: entry.oplog_index,
+                attribution: entry.attribution.clone(),
+                timestamp: entry.entry.timestamp(),
+                entry_type: entry.entry.entry_type().to_string(),
+                size: *size,
+                component_revision: ComponentRevision::new(0).unwrap(),
+            }),
+            None => PublicOplogPageEntry::Included(entry.clone()),
+        }
     }
 
     /// Refuses a read that expects another incarnation, as the server does.
@@ -354,6 +374,10 @@ struct FakeServer {
     oplogs: HashMap<Uuid, Oplog>,
     scan_entries: u64,
     search_entries: u64,
+    /// The `max_entry_bytes` of the walk.
+    max_entry_bytes: u64,
+    /// The agent and the index of every entry that the walk read alone.
+    entry_reads: Mutex<Vec<(Uuid, u64)>>,
 }
 
 impl FakeServer {
@@ -365,6 +389,8 @@ impl FakeServer {
                 .collect(),
             scan_entries: 1000,
             search_entries: 1000,
+            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+            entry_reads: Mutex::new(vec![]),
         }
     }
 
@@ -379,6 +405,7 @@ impl FakeServer {
             environment_id: ENVIRONMENT,
             max_nodes,
             page_size: 100,
+            max_entry_bytes: self.max_entry_bytes,
         }
         .walk(root)
         .await
@@ -437,7 +464,7 @@ impl WorkerClient for FakeServer {
             {
                 let entry = &oplog.entries[(index - 1) as usize];
                 if entry.entry.matches(&query) {
-                    entries.push(PublicOplogPageEntry::Included(entry.clone()));
+                    entries.push(oplog.page_entry(entry));
                 }
                 index += 1;
             }
@@ -491,8 +518,7 @@ impl WorkerClient for FakeServer {
         Ok(page(
             entries_from(start)
                 .take(read as usize)
-                .cloned()
-                .map(PublicOplogPageEntry::Included)
+                .map(|entry| oplog.page_entry(entry))
                 .collect(),
             (!complete).then(|| cursor_at(end, None)),
             prefix + read,
@@ -510,6 +536,10 @@ impl WorkerClient for FakeServer {
         expected_fingerprint: Option<&Uuid>,
     ) -> Result<PublicOplogEntryWithIndex, golem_client::Error<WorkerError>> {
         assert_eq!(*environment_id, ENVIRONMENT);
+        self.entry_reads
+            .lock()
+            .unwrap()
+            .push((*agent_id, oplog_index));
         let oplog = self.oplog(agent_id)?;
         oplog.check_fingerprint(expected_fingerprint)?;
         if oplog_index == 1
@@ -1106,5 +1136,86 @@ async fn the_calls_of_the_tool_body_of_an_external_tool_invocation_are_in_the_tr
             Some(awaited_id(billing, "charge", 0x20).to_string()),
             CallTreeNodeState::Read
         )]
+    );
+}
+
+/// The largest entry that the walk reads in full in the entry-limit tests.
+const ENTRY_LIMIT: u64 = 1000;
+
+/// The walk reads an omitted entry up to its entry limit. A larger entry can be a call of the
+/// invocation, so the walk does not read it and leaves the node partial.
+#[test]
+async fn an_omitted_entry_over_the_entry_limit_is_not_read_and_leaves_its_node_partial() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    let call = oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+    let large = oplog.host_call(Owner::Anchor(started), "a large unrelated request");
+    oplog.settled(invocation);
+    oplog.omitted = HashMap::from([(call, ENTRY_LIMIT), (large, ENTRY_LIMIT + 1)]);
+    let mut server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, callee_oplog(billing, "charge", 0x20)),
+    ]);
+    server.max_entry_bytes = ENTRY_LIMIT;
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    let reads = server.entry_reads.lock().unwrap().clone();
+    assert!(
+        reads.contains(&(root_agent.0, call)),
+        "the entry at the limit is read: {reads:?}"
+    );
+    assert!(
+        !reads.contains(&(root_agent.0, large)),
+        "the entry over the limit is not read: {reads:?}"
+    );
+    assert_eq!(
+        tree.root
+            .children
+            .iter()
+            .map(|child| (child.agent_id, child.state))
+            .collect::<Vec<_>>(),
+        vec![(billing, CallTreeNodeState::Read)]
+    );
+    assert_eq!(
+        tree.root.state,
+        CallTreeNodeState::Partial,
+        "the unread entry can be a call"
+    );
+}
+
+/// The search finds the start of the invocation only as an omitted entry over the entry limit.
+/// The walk does not read it, so it cannot tell whether the invocation started.
+#[test]
+async fn a_start_entry_over_the_entry_limit_leaves_its_node_partial() {
+    let root_agent = agent(1);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    oplog.settled(invocation);
+    oplog.omitted = HashMap::from([(started, ENTRY_LIMIT + 1)]);
+    let mut server = FakeServer::new([(root_agent, oplog)]);
+    server.max_entry_bytes = ENTRY_LIMIT;
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    let reads = server.entry_reads.lock().unwrap().clone();
+    assert!(!reads.contains(&(root_agent.0, started)), "{reads:?}");
+    assert_eq!(
+        (tree.root.state, tree.root.start_index),
+        (CallTreeNodeState::Partial, None)
     );
 }

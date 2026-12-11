@@ -27,6 +27,7 @@ use crate::model::invocation::{
     InvocationCancelView, InvocationGetMatchesView, InvocationGetView, InvocationListView,
     InvocationTraceView,
 };
+use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use anyhow::{anyhow, bail};
 use golem_client::api::InvocationClient;
 use golem_client::model::{InvocationKind, InvocationState};
@@ -92,6 +93,7 @@ impl InvocationCommandHandler {
             environment_id: environment.environment_id.0,
             max_nodes: max_nodes as usize,
             page_size: self.ctx.http_batch_size(),
+            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
         }
         .walk(&invocation_id)
         .await?;

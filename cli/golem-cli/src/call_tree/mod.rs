@@ -89,7 +89,8 @@ pub enum CallTreeNodeState {
     /// The walk read the node and every call it made.
     Read,
     /// The scan budget of the server ran out before the walk found the invocation or read all
-    /// of its calls, or before it read whether the callee accepted a trigger or a schedule.
+    /// of its calls, or before it read whether the callee accepted a trigger or a schedule; or
+    /// the walk needed an entry larger than its entry limit.
     Partial,
     /// The reader may not read the oplog of the node's agent, or the agent does not exist.
     Opaque,
@@ -109,6 +110,10 @@ pub struct CallTreeWalk<'a, C: WorkerClient> {
     pub max_nodes: usize,
     /// The number of oplog entries per page of a range read.
     pub page_size: u64,
+    /// The largest entry, in bytes, that the walk reads in full when a page omits it, as an
+    /// oplog export does (`DEFAULT_MAX_ENTRY_BYTES`). A step that needs a larger entry leaves its
+    /// node `partial`.
+    pub max_entry_bytes: u64,
 }
 
 /// What a step needs to read a node.
@@ -253,14 +258,21 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // The search matches its terms in any text of an entry, such as the request of a host
         // call, so the walk takes only the start entry with the invocation's ID.
         let mut started = None;
+        // A start entry that the walk did not read can be the invocation's.
+        let mut unread = false;
         for page_entry in &search.entries {
             if let PublicOplogPageEntry::Omitted(omitted) = page_entry
                 && omitted.entry_type != "AgentInvocationStarted"
             {
                 continue;
             }
-            let Ok(entry) = self.full_entry(&incarnation, page_entry).await? else {
-                return Ok(Err(Denied));
+            let entry = match self.full_entry(&incarnation, page_entry).await? {
+                Ok(Some(entry)) => entry,
+                Ok(None) => {
+                    unread = true;
+                    continue;
+                }
+                Err(Denied) => return Ok(Err(Denied)),
             };
             if let PublicOplogEntry::AgentInvocationStarted(params) = &entry.entry
                 && let Some((id, operation)) = started_invocation(&params.invocation)
@@ -271,7 +283,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             }
         }
         let Some((start_index, operation)) = started else {
-            return Ok(Ok(if search.next.is_some() {
+            return Ok(Ok(if unread || search.next.is_some() {
                 CallTreeNodeState::Partial
             } else {
                 CallTreeNodeState::NotStarted
@@ -315,6 +327,15 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         let mut unresolved = HashMap::<u64, (usize, AgentCall)>::new();
         let mut allowance: Option<OplogScanAllowance> = None;
         let mut cursor: Option<OplogCursor> = None;
+        // An entry that the walk needed but did not read can be a call of the invocation.
+        let mut unread = false;
+        let read = |unread: bool| {
+            if unread {
+                CallTreeNodeState::Partial
+            } else {
+                CallTreeNodeState::Read
+            }
+        };
         loop {
             let Ok(page) = self
                 .range_reads
@@ -351,8 +372,13 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 if !needed {
                     continue;
                 }
-                let Ok(entry) = self.full_entry(incarnation, page_entry).await? else {
-                    return Ok(Err(Denied));
+                let entry = match self.full_entry(incarnation, page_entry).await? {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => {
+                        unread = true;
+                        continue;
+                    }
+                    Err(Denied) => return Ok(Err(Denied)),
                 };
                 let entry_index = entry.oplog_index.as_u64();
                 match &entry.entry {
@@ -425,7 +451,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     PublicOplogEntry::AgentInvocationSettled(settled)
                         if settled.invocation_id == invocation_id.id() =>
                     {
-                        return Ok(Ok(CallTreeNodeState::Read));
+                        return Ok(Ok(read(unread)));
                     }
                     _ => {}
                 }
@@ -440,7 +466,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             let remaining = granted.after(&scan);
             match page.next {
                 None if scan.exhausted => return Ok(Ok(CallTreeNodeState::Partial)),
-                None => return Ok(Ok(CallTreeNodeState::Read)),
+                None => return Ok(Ok(read(unread))),
                 Some(_) if scan.exhausted || remaining.is_spent() => {
                     return Ok(Ok(CallTreeNodeState::Partial));
                 }
@@ -474,14 +500,18 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         }
     }
 
-    /// The full form of an entry that a page includes or omits.
+    /// The full form of an entry that a page includes or omits, or `None` for an omitted entry
+    /// larger than `max_entry_bytes`, which the walk does not read.
     async fn full_entry(
         &self,
         incarnation: &Incarnation,
         entry: &PublicOplogPageEntry,
-    ) -> anyhow::Result<Result<PublicOplogEntryWithIndex, Denied>> {
+    ) -> anyhow::Result<Result<Option<PublicOplogEntryWithIndex>, Denied>> {
         match entry {
-            PublicOplogPageEntry::Included(entry) => Ok(Ok(entry.clone())),
+            PublicOplogPageEntry::Included(entry) => Ok(Ok(Some(entry.clone()))),
+            PublicOplogPageEntry::Omitted(omitted) if omitted.size > self.max_entry_bytes => {
+                Ok(Ok(None))
+            }
             PublicOplogPageEntry::Omitted(omitted) => self
                 .reads
                 .get_oplog_entry(
@@ -493,7 +523,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     Some(&incarnation.fingerprint),
                 )
                 .await
-                .map(Ok)
+                .map(|entry| Ok(Some(entry)))
                 .or_else(denied),
         }
     }

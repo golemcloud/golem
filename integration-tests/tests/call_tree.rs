@@ -17,6 +17,7 @@
 
 use crate::Tracing;
 use golem_cli::call_tree::{CallTree, CallTreeCall, CallTreeNode, CallTreeNodeState, CallTreeWalk};
+use golem_cli::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use golem_client::api::{InvocationClient, RegistryServiceClient};
 use golem_client::model::InvocationState;
 use golem_common::model::auth::TokenSecret;
@@ -169,6 +170,7 @@ async fn trace(
         environment_id: fixture.env.id.0,
         max_nodes: MAX_NODES,
         page_size: PAGE_SIZE,
+        max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
     }
     .walk(&fixture.root)
     .await
