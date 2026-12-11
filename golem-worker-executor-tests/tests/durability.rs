@@ -2451,6 +2451,7 @@ async fn oplog_returns_host_call_entries_larger_than_the_page_entry_limit(
             claims: ClaimVisibility::Hidden.to_protobuf(),
             to_oplog_index: None,
             scan_allowance: None,
+            expected_fingerprint: None,
         })
         .await?
         .into_inner();

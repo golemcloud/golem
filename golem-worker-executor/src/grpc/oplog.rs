@@ -13,15 +13,16 @@
 // limitations under the License.
 
 use super::{
-    GetAgentLogRequest, GetAgentLogResponse, GetOplogEntryRequest, GetOplogEntryResponse,
-    GetOplogRequest, GetOplogResponse, HasAll, HasComponentService, HasOplogService,
-    HasWorkerService, LOG_PAGE_CURSOR_QUERY, OplogIndex, OwnedSemaphorePermit,
-    PublicOplogPageLimits, SearchOplogRequest, SearchOplogResponse, Status, Stream, UsesAllDeps,
-    WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, check_oplog_cursor_query,
-    extract_owned_agent_id, get_public_log_page, get_public_oplog_entry, get_public_oplog_page,
-    get_public_oplog_range_page, golem, min, oplog_page_cursor, oplog_page_start,
-    oplog_range_allowance, search_public_oplog_page,
+    AgentFingerprint, GetAgentLogRequest, GetAgentLogResponse, GetOplogEntryRequest,
+    GetOplogEntryResponse, GetOplogRequest, GetOplogResponse, HasAll, HasComponentService,
+    HasOplogService, HasWorkerService, LOG_PAGE_CURSOR_QUERY, OplogIndex, OwnedAgentId,
+    OwnedSemaphorePermit, PublicOplogPageLimits, SearchOplogRequest, SearchOplogResponse, Status,
+    Stream, UsesAllDeps, WorkerCtx, WorkerExecutorError, WorkerExecutorImpl,
+    check_oplog_cursor_query, extract_owned_agent_id, get_public_log_page, get_public_oplog_entry,
+    get_public_oplog_page, get_public_oplog_range_page, golem, min, oplog_page_cursor,
+    oplog_page_start, oplog_range_allowance, search_public_oplog_page,
 };
+use crate::services::worker::ResolvedAgentIdentity;
 use golem_common::base_model::caller::ClaimVisibility;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -51,6 +52,34 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         })
     }
 
+    /// The identity of the agent whose oplog a read reads. A read that names the fingerprint of
+    /// the incarnation that its caller authorized fails as not found when the agent is another
+    /// incarnation, as a management call does: the agent may have been deleted and created again
+    /// under the same ID after the caller checked it.
+    async fn read_identity(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<golem_schema::proto::golem::common::Uuid>,
+    ) -> Result<ResolvedAgentIdentity, WorkerExecutorError> {
+        let identity = self
+            .worker_service()
+            .resolve_agent_identity(owned_agent_id)
+            .await?
+            .ok_or_else(|| {
+                WorkerExecutorError::invalid_request(format!(
+                    "agent {owned_agent_id} does not exist"
+                ))
+            })?;
+        if expected_fingerprint
+            .is_some_and(|expected| AgentFingerprint(expected.into()) != identity.fingerprint)
+        {
+            return Err(WorkerExecutorError::worker_not_found(
+                owned_agent_id.agent_id(),
+            ));
+        }
+        Ok(identity)
+    }
+
     pub(super) async fn get_oplog_internal(
         &self,
         request: GetOplogRequest,
@@ -63,14 +92,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         let component_service = self.component_service();
         let identity = self
-            .worker_service()
-            .resolve_agent_identity(&owned_agent_id)
-            .await?
-            .ok_or_else(|| {
-                WorkerExecutorError::invalid_request(format!(
-                    "agent {owned_agent_id} does not exist"
-                ))
-            })?;
+            .read_identity(&owned_agent_id, request.expected_fingerprint)
+            .await?;
         let agent_mode = identity.agent_mode;
         let agent_type_name = &identity.create_parameters().agent_type_name;
 
@@ -174,14 +197,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
 
         let identity = self
-            .worker_service()
-            .resolve_agent_identity(&owned_agent_id)
-            .await?
-            .ok_or_else(|| {
-                WorkerExecutorError::invalid_request(format!(
-                    "agent {owned_agent_id} does not exist"
-                ))
-            })?;
+            .read_identity(&owned_agent_id, request.expected_fingerprint)
+            .await?;
         let agent_type_name = &identity.create_parameters().agent_type_name;
 
         let component_revision = request
@@ -230,14 +247,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         let component_service = self.component_service();
         let identity = self
-            .worker_service()
-            .resolve_agent_identity(&owned_agent_id)
-            .await?
-            .ok_or_else(|| {
-                WorkerExecutorError::invalid_request(format!(
-                    "agent {owned_agent_id} does not exist"
-                ))
-            })?;
+            .read_identity(&owned_agent_id, request.expected_fingerprint)
+            .await?;
         let agent_mode = identity.agent_mode;
         let agent_type_name = &identity.create_parameters().agent_type_name;
 

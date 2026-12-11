@@ -292,6 +292,7 @@ impl TestWorkerExecutor {
                 oplog_index: oplog_index.into(),
                 component_revision: component_revision.map(Into::into),
                 claims: claims.to_protobuf(),
+                expected_fingerprint: None,
             })
             .await?
             .into_inner();
@@ -917,6 +918,7 @@ impl TestDsl for TestWorkerExecutor {
                 to_oplog_index: None,
                 scan_allowance: None,
                 claims: ClaimVisibility::Hidden.to_protobuf(),
+                expected_fingerprint: None,
             })
             .await?
             .into_inner();
@@ -950,6 +952,7 @@ impl TestDsl for TestWorkerExecutor {
                     query: query.to_string(),
                     auth_ctx: Some(self.auth_ctx().into()),
                     claims: ClaimVisibility::Hidden.to_protobuf(),
+                    expected_fingerprint: None,
                 })
                 .await?
                 .into_inner();
@@ -1800,6 +1803,7 @@ impl TestWorkerExecutor {
                     to_oplog_index: None,
                     scan_allowance: None,
                     claims: claims.to_protobuf(),
+                    expected_fingerprint: None,
                 })
                 .await?
                 .into_inner();

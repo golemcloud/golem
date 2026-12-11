@@ -752,6 +752,7 @@ pub trait WorkerClient: Send + Sync {
         range: Option<OplogRangeRead>,
         claims: ClaimVisibility,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> Result<GetOplogResponse, WorkerServiceError>;
 
@@ -764,6 +765,7 @@ pub trait WorkerClient: Send + Sync {
         query: String,
         claims: ClaimVisibility,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> Result<GetOplogResponse, WorkerServiceError>;
 
@@ -788,6 +790,7 @@ pub trait WorkerClient: Send + Sync {
         component_revision: Option<ComponentRevision>,
         claims: ClaimVisibility,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError>;
 
@@ -1783,6 +1786,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         range: Option<OplogRangeRead>,
         claims: ClaimVisibility,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> Result<GetOplogResponse, WorkerServiceError> {
         let agent_id = *agent_id;
@@ -1806,6 +1810,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     to_oplog_index: range.map(|range| range.to.into()),
                     scan_allowance: range.and_then(|range| range.allowance).map(Into::into),
                     claims: claims.to_protobuf(),
+                    expected_fingerprint: Some(expected_fingerprint.0.into()),
                 };
                 Box::pin(worker_executor_client.get_oplog(request))
             },
@@ -1866,6 +1871,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         component_revision: Option<ComponentRevision>,
         claims: ClaimVisibility,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError> {
         let _admission = self
@@ -1885,6 +1891,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     oplog_index: oplog_index.into(),
                     component_revision: component_revision.map(Into::into),
                     claims: claims.to_protobuf(),
+                    expected_fingerprint: Some(expected_fingerprint.0.into()),
                 };
                 Box::pin(async move {
                     use workerexecutor::v1::get_oplog_entry_response::Result as Frame;
@@ -1932,6 +1939,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         query: String,
         claims: ClaimVisibility,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> Result<GetOplogResponse, WorkerServiceError> {
         let agent_id = *agent_id;
@@ -1950,6 +1958,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
                         claims: claims.to_protobuf(),
+                        expected_fingerprint: Some(expected_fingerprint.0.into()),
                     }),
                 )
             },
@@ -5630,6 +5639,7 @@ mod rejection_mapping_tests {
                         None,
                         ClaimVisibility::Hidden,
                         EnvironmentId::new(),
+                        golem_common::model::AgentFingerprint(uuid::Uuid::new_v4()),
                         AuthCtx::System,
                     )
                     .await

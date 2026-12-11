@@ -429,6 +429,9 @@ message GetOplogRequest {
   optional golem.worker.OplogScanAllowance scan_allowance = 9;
   // Whether the callers in the entries hold the users' verified claims.
   ClaimVisibility claims = 10;
+  // The fingerprint of the incarnation of the agent that the caller authorized. With it, the
+  // read fails as not found when the agent is another incarnation.
+  golem.common.UUID expected_fingerprint = 11;
 }
 
 message GetOplogResponse {
@@ -460,6 +463,9 @@ message GetOplogEntryRequest {
   optional uint64 component_revision = 5;
   // Whether the callers in the entries hold the users' verified claims.
   ClaimVisibility claims = 6;
+  // The fingerprint of the incarnation of the agent that the caller authorized. With it, the
+  // read fails as not found when the agent is another incarnation.
+  golem.common.UUID expected_fingerprint = 7;
 }
 
 message GetOplogEntryResponse {
@@ -478,6 +484,9 @@ message SearchOplogRequest {
   golem.auth.AuthCtx auth_ctx = 6;
   // Whether the callers in the entries hold the users' verified claims.
   ClaimVisibility claims = 7;
+  // The fingerprint of the incarnation of the agent that the caller authorized. With it, the
+  // read fails as not found when the agent is another incarnation.
+  golem.common.UUID expected_fingerprint = 8;
 }
 
 message SearchOplogResponse {
