@@ -2033,6 +2033,61 @@ fn the_principal_limits_cap_the_invocation_wallet() {
 }
 
 #[test]
+fn the_invocation_wallet_is_observed_only_for_a_part_that_needs_it() {
+    let w = world();
+    let me = w.agent_pair(0);
+    let id = w.id(0);
+    let i7 = invocation_of(&w, 0, 7);
+    let own = w.card(
+        1,
+        &[&format!("filesystem({id}) @ {id} : read : /data/**")],
+        &[],
+    );
+    let child = lent_child(
+        &w,
+        &i7,
+        &[&format!("filesystem({id}) @ {id} : * : /data/**")],
+    );
+    let lent = InvocationWallet::new(i7, Some(child.clone()), vec![], vec![]).unwrap();
+    let facts = Facts {
+        failing_cards: vec![child.id.clone()],
+        ..Facts::of(&w)
+    };
+    let candidates = [wallet(&own)];
+
+    assert_eq!(
+        support_ids(&run_in(
+            &w,
+            &facts,
+            &me,
+            &candidates,
+            &lent,
+            &[],
+            &[w.files(0, "read", "/data/x"), w.files(0, "read", "/data/y")]
+        )),
+        vec![(own.id.clone(), None)]
+    );
+    assert!(!facts.failed.get());
+    assert_eq!(
+        run_in(
+            &w,
+            &facts,
+            &me,
+            &candidates,
+            &lent,
+            &[],
+            &[
+                w.files(0, "read", "/data/x"),
+                w.files(0, "write", "/data/x")
+            ]
+        ),
+        Evaluation::Deny(Refusal::Error(EvaluationError::Observation(
+            ObservationError("unavailable".into())
+        )))
+    );
+}
+
+#[test]
 fn an_invocation_wallet_holds_only_the_cards_of_its_invocation() {
     let w = world();
     let id = w.id(0);

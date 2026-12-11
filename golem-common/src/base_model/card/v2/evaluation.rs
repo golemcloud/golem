@@ -184,8 +184,8 @@ pub enum EvaluationError {
 /// Evaluates the check. The request authority is the union of the usable candidates and the
 /// usable cards of the invocation wallet, each after its own `except`, intersected with every
 /// limit. A part that a candidate covers is supported by candidates only, so an invocation
-/// wallet card supports only the parts that the candidates do not cover. An error in any step
-/// denies.
+/// wallet card supports only the parts that the candidates do not cover, and the invocation
+/// wallet is observed only when such a part exists. An error in any step denies.
 pub fn evaluate<'a>(
     check: &Check<'a>,
     directory: &dyn Directory,
@@ -219,18 +219,7 @@ fn try_evaluate<'a>(
             usable.push(*candidate);
         }
     }
-    let mut lent = Vec::new();
-    if let Some(wallet) = check.invocation {
-        for card in wallet.cards() {
-            let candidate = Candidate {
-                card,
-                provenance: Provenance::Wallet,
-            };
-            if is_usable(&candidate, Some(wallet.invocation()), check, observations)? {
-                lent.push(candidate);
-            }
-        }
-    }
+    let mut lent: Option<Vec<Candidate<'a>>> = None;
     let recipient = match check.principal {
         Some(pair) => Recipient::Set(vec![PrincipalPattern::Pair(PairPattern {
             issuer: PairPart::Text(pair.issuer.clone()),
@@ -279,7 +268,12 @@ fn try_evaluate<'a>(
             }
             Ok(covered)
         };
-        let covered = cover(&usable)? || cover(&lent)?;
+        let covered = cover(&usable)? || {
+            if lent.is_none() {
+                lent = Some(usable_lent(check, observations)?);
+            }
+            cover(lent.as_deref().unwrap_or_default())?
+        };
         let mut capped = true;
         for limit in check.limits {
             capped &= allowed_by(
@@ -296,6 +290,27 @@ fn try_evaluate<'a>(
         }
     }
     Ok(Evaluation::Allow(supports))
+}
+
+/// The usable cards of the invocation wallet. A card confined to the wallet's own invocation is
+/// usable here.
+fn usable_lent<'a>(
+    check: &Check<'a>,
+    observations: &dyn Observations,
+) -> Result<Vec<Candidate<'a>>, EvaluationError> {
+    let mut lent = Vec::new();
+    if let Some(wallet) = check.invocation {
+        for card in wallet.cards() {
+            let candidate = Candidate {
+                card,
+                provenance: Provenance::Wallet,
+            };
+            if is_usable(&candidate, Some(wallet.invocation()), check, observations)? {
+                lent.push(candidate);
+            }
+        }
+    }
+    Ok(lent)
 }
 
 /// Whether the part's resource is in the form that matching assumes: the resource kind of the
