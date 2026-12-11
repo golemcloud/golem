@@ -658,18 +658,22 @@ async fn ensure_moon_dependencies(
 }
 
 async fn run_moon_sync(app_root_dir: &Path) -> anyhow::Result<()> {
-    // Dependency resolution needs the registry index on a fresh installation.
-    Command::new(which("moon")?)
+    // Resolve cached sources without requiring access to the registry.
+    let moon = which("moon")?;
+    let mut tree = Command::new(&moon);
+    tree.args(["tree", "--package", "--target", "wasm"])
+        .current_dir(app_root_dir);
+    if tree.stream_and_wait_for_status("moon").await?.success() {
+        return Ok(());
+    }
+
+    // A missing or stale registry index can prevent dependency resolution.
+    Command::new(&moon)
         .args(["update"])
         .current_dir(app_root_dir)
         .stream_and_run("moon")
         .await?;
-    // Resolve SDK sources before code generation without compiling packages.
-    Command::new(which("moon")?)
-        .args(["tree", "--package", "--target", "wasm"])
-        .current_dir(app_root_dir)
-        .stream_and_run("moon")
-        .await
+    tree.stream_and_run("moon").await
 }
 
 async fn ensure_go_dependencies(

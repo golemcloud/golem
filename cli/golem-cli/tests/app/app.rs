@@ -1177,15 +1177,18 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
             set -eu
             case "${1:-}" in
               update)
+                test ! -f registry-index
                 : > registry-index
                 ;;
               tree)
                 test -f registry-index
+                test ! -f preparation-forbidden
                 mkdir -p .mooncakes
                 : > .mooncakes/prepared
                 ;;
               build)
                 test -f .mooncakes/prepared
+                : > "build-ran${2:-}"
                 ;;
               *)
                 exit 2
@@ -1214,6 +1217,7 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
         fs::write_str(ctx.cwd_path_join(format!("{module}/moon.mod")), moon_mod).unwrap();
     }
     fs::create_dir_all(ctx.cwd_path_join("b/.mooncakes")).unwrap();
+    fs::write_str(ctx.cwd_path_join("b/registry-index"), "cached index").unwrap();
 
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
@@ -1233,6 +1237,8 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
                 customCommands:
                   verify-module-preparation:
                     - command: moon build
+                  verify-cached-preparation:
+                    - command: moon build --release
 
               app:b:
                 dir: b
@@ -1240,6 +1246,8 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
                 customCommands:
                   verify-module-preparation:
                     - command: moon build
+                  verify-cached-preparation:
+                    - command: moon build --release
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
     )
     .unwrap();
@@ -1248,6 +1256,22 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
     assert!(outputs.success_or_dump());
     assert!(ctx.cwd_path_join("a/.mooncakes/prepared").exists());
     assert!(ctx.cwd_path_join("b/.mooncakes/prepared").exists());
+
+    for module in ["a", "b"] {
+        fs::write_str(
+            ctx.cwd_path_join(format!("{module}/preparation-forbidden")),
+            "",
+        )
+        .unwrap();
+    }
+    let outputs = ctx.cli(["exec", "verify-cached-preparation"]).await;
+    assert!(outputs.success_or_dump());
+    for module in ["a", "b"] {
+        assert!(
+            ctx.cwd_path_join(format!("{module}/build-ran--release"))
+                .exists()
+        );
+    }
 }
 
 #[cfg(unix)]
