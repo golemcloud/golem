@@ -28,6 +28,7 @@ use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{Pool, PoolApi};
 use golem_service_base::repo::{Blob, RepoError, RepoResult, ResultExt, SqlDateTime};
 use indoc::indoc;
+use sha2::{Digest, Sha256};
 use sqlx::QueryBuilder;
 use tracing::{Instrument, info_span};
 use uuid::Uuid;
@@ -93,6 +94,12 @@ fn sql_date_time(timestamp: Timestamp) -> Result<SqlDateTime, CardStoreRepoError
     let utc = jiff::Timestamp::from_millisecond(timestamp.to_millis() as i64)
         .map_err(anyhow::Error::from)?;
     Ok(SqlDateTime::new(utc))
+}
+
+/// The fixed-width index key of a text that has no size limit, such as a holder pair or an
+/// initial card ID: its SHA-256. Every read also compares the text itself.
+fn text_key(text: &str) -> Vec<u8> {
+    Sha256::digest(text.as_bytes()).to_vec()
 }
 
 fn stored_id(card_id: &CardId) -> Result<Uuid, CardStoreRepoError> {
@@ -238,14 +245,32 @@ impl DbCardStoreRepo<PostgresPool> {
         revoked_at: &SqlDateTime,
     ) -> RepoResult<bool> {
         let statement = format!(
-            "INSERT INTO {table} (card_id, revoked_at) VALUES ($1, $2) ON CONFLICT (card_id) DO NOTHING"
+            "INSERT INTO {table} (card_key, card_id, revoked_at) VALUES ($1, $2, $3) ON CONFLICT (card_key) DO NOTHING"
         );
+        let text = card_id.to_string();
         let result = self
             .with_rw("revoke")
             .execute(
                 sqlx::query(&statement)
-                    .bind(card_id.to_string())
+                    .bind(text_key(&text))
+                    .bind(text)
                     .bind(revoked_at),
+            )
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Sets the tombstone of a live stored card, and returns whether it was live.
+    async fn set_revoked_at(&self, card_id: Uuid, revoked_at: &SqlDateTime) -> RepoResult<bool> {
+        let result = self
+            .with_rw("revoke")
+            .execute(
+                sqlx::query(indoc! { r#"
+                    UPDATE stored_cards SET revoked_at = $2
+                    WHERE card_id = $1 AND revoked_at IS NULL
+                "#})
+                .bind(card_id)
+                .bind(revoked_at),
             )
             .await?;
         Ok(result.rows_affected() == 1)
@@ -259,18 +284,22 @@ impl DbCardStoreRepo<PostgresPool> {
         let mut revoked = Vec::new();
         for chunk in card_ids.chunks(TOMBSTONE_QUERY_SIZE) {
             let mut query = QueryBuilder::<<PostgresPool as Pool>::Db>::new(format!(
-                "SELECT card_id FROM {table} WHERE card_id IN ("
+                "SELECT card_id FROM {table} WHERE card_key IN ("
             ));
-            let mut ids = query.separated(", ");
+            let mut keys = query.separated(", ");
             for card_id in chunk {
-                ids.push_bind(card_id);
+                keys.push_bind(text_key(card_id));
             }
             query.push(")");
             let rows: Vec<(String,)> = self
                 .with_ro("revoked")
                 .fetch_all_as(query.build_query_as())
                 .await?;
-            revoked.extend(rows.into_iter().map(|(card_id,)| card_id));
+            revoked.extend(
+                rows.into_iter()
+                    .map(|(card_id,)| card_id)
+                    .filter(|card_id| chunk.contains(card_id)),
+            );
         }
         Ok(revoked)
     }
@@ -334,22 +363,37 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
             .await?)
     }
 
+    /// The insert reads the card's record itself, so an unknown card adds no row even when the
+    /// database does not enforce foreign keys.
     async fn install(&self, holder: &Pair, card_id: &CardId) -> Result<(), CardStoreRepoError> {
         let stored = stored_id(card_id)?;
-        self.with_rw("install")
+        let result = self
+            .with_rw("install")
             .execute(
                 sqlx::query(indoc! { r#"
-                    INSERT INTO wallet_entries (holder_issuer, holder_subject, card_id)
-                    VALUES ($1, $2, $3)
-                    ON CONFLICT (holder_issuer, holder_subject, card_id) DO NOTHING
+                    INSERT INTO wallet_entries (holder_key, holder_issuer, holder_subject, card_id)
+                    SELECT $1, $2, $3, card_id FROM stored_cards WHERE card_id = $4
+                    ON CONFLICT (holder_key, card_id) DO NOTHING
                 "#})
+                .bind(text_key(&holder.to_string()))
                 .bind(&holder.issuer)
                 .bind(&holder.subject)
                 .bind(stored),
             )
-            .await
-            .to_error_on_foreign_key_violation(CardStoreRepoError::UnknownCard(card_id.clone()))?;
-        Ok(())
+            .await?;
+        if result.rows_affected() == 1 {
+            return Ok(());
+        }
+        let record: Option<(Uuid,)> = self
+            .with_ro("install")
+            .fetch_optional_as(
+                sqlx::query_as("SELECT card_id FROM stored_cards WHERE card_id = $1").bind(stored),
+            )
+            .await?;
+        match record {
+            Some(_) => Ok(()),
+            None => Err(CardStoreRepoError::UnknownCard(card_id.clone())),
+        }
     }
 
     async fn uninstall(&self, holder: &Pair, card_id: &CardId) -> Result<bool, CardStoreRepoError> {
@@ -359,8 +403,10 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
             .execute(
                 sqlx::query(indoc! { r#"
                     DELETE FROM wallet_entries
-                    WHERE holder_issuer = $1 AND holder_subject = $2 AND card_id = $3
+                    WHERE holder_key = $1 AND holder_issuer = $2 AND holder_subject = $3
+                        AND card_id = $4
                 "#})
+                .bind(text_key(&holder.to_string()))
                 .bind(&holder.issuer)
                 .bind(&holder.subject)
                 .bind(card_id),
@@ -376,9 +422,10 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
                     SELECT c.card_id, c.data, c.created_at, c.revoked_at
                     FROM wallet_entries w
                     JOIN stored_cards c ON c.card_id = w.card_id
-                    WHERE w.holder_issuer = $1 AND w.holder_subject = $2
+                    WHERE w.holder_key = $1 AND w.holder_issuer = $2 AND w.holder_subject = $3
                     ORDER BY c.card_id
                 "#})
+                .bind(text_key(&holder.to_string()))
                 .bind(&holder.issuer)
                 .bind(&holder.subject),
             )
@@ -392,23 +439,24 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
     ) -> Result<bool, CardStoreRepoError> {
         match card_id {
             CardId::Stored(stored) => {
-                let result = self
-                    .with_rw("revoke")
-                    .execute(
-                        sqlx::query(indoc! { r#"
-                            UPDATE stored_cards SET revoked_at = $2
-                            WHERE card_id = $1 AND revoked_at IS NULL
-                        "#})
-                        .bind(*stored)
-                        .bind(revoked_at),
-                    )
-                    .await?;
-                if result.rows_affected() == 1 {
+                if self.set_revoked_at(*stored, revoked_at).await? {
                     return Ok(true);
                 }
-                match self.get(card_id).await? {
-                    Some(_) => Ok(false),
+                // The update found no live record. Either the card is unknown, already revoked,
+                // or stored after the update ran. A record is never deleted and its revoked_at
+                // only goes from null to set, so after this read finds a live record, a second
+                // update decides.
+                let record: Option<(Option<SqlDateTime>,)> = self
+                    .with_ro("revoke")
+                    .fetch_optional_as(
+                        sqlx::query_as("SELECT revoked_at FROM stored_cards WHERE card_id = $1")
+                            .bind(*stored),
+                    )
+                    .await?;
+                match record {
                     None => Err(CardStoreRepoError::UnknownCard(card_id.clone())),
+                    Some((Some(_),)) => Ok(false),
+                    Some((None,)) => Ok(self.set_revoked_at(*stored, revoked_at).await?),
                 }
             }
             CardId::Initial { .. } => Ok(self

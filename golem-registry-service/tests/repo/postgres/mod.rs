@@ -504,6 +504,20 @@ async fn test_card_store_writes_no_row_per_agent(#[dimension(postgres_variant)] 
 }
 
 #[test]
+async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_store_accepts_holders_and_initial_cards_of_any_size(deps).await;
+}
+
+#[test]
+async fn test_card_store_revoke_racing_store_leaves_a_tombstone(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_store_revoke_racing_store_leaves_a_tombstone(deps).await;
+}
+
+#[test]
 async fn test_runtime_card_parent_integrity(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::test_runtime_card_parent_integrity(deps).await;
 }

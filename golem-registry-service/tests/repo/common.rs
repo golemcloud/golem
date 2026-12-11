@@ -2034,6 +2034,76 @@ pub async fn test_card_store_writes_no_row_per_agent(deps: &Deps) {
     assert!(store.is_revoked(&derived).await.unwrap());
 }
 
+pub async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    // Random text, so that no backend can compress it below its index entry limit.
+    let long = |prefix: &str| {
+        let mut text = prefix.to_string();
+        for _ in 0..250 {
+            text.push_str(&Uuid::new_v4().to_string());
+        }
+        text
+    };
+    let holder = Pair::new(long("https://login."), long(""));
+    let neighbour = Pair::new(holder.issuer.clone(), format!("{}-", holder.subject));
+    let card = stored_card_v2(Vec::new());
+    store.store(card.clone()).await.unwrap();
+
+    store.install(&holder, &card.id).await.unwrap();
+    assert_eq!(store.wallet(&holder).await.unwrap(), vec![card.clone()]);
+    assert_eq!(store.wallet(&neighbour).await.unwrap(), Vec::new());
+    assert!(!store.uninstall(&neighbour, &card.id).await.unwrap());
+    assert!(store.uninstall(&holder, &card.id).await.unwrap());
+
+    let initial = v2::CardId::Initial {
+        holder: holder.clone(),
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let other_initial = v2::CardId::Initial {
+        holder: neighbour,
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let derived = stored_card_v2(vec![initial.clone()]);
+    assert!(store.revoke(&initial).await.unwrap());
+    assert!(!store.revoke(&initial).await.unwrap());
+    assert!(store.is_revoked(&derived).await.unwrap());
+    assert!(
+        !store
+            .is_revoked(&stored_card_v2(vec![other_initial]))
+            .await
+            .unwrap()
+    );
+}
+
+pub async fn test_card_store_revoke_racing_store_leaves_a_tombstone(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    for _ in 0..200 {
+        let card = stored_card_v2(Vec::new());
+        // Polling the revoke first sends its update before the insert, which opens the window
+        // where the update finds no record and the follow-up read finds a live one.
+        let (revoked, stored) = tokio::join!(store.revoke(&card.id), store.store(card.clone()));
+        stored.unwrap();
+        match revoked {
+            Ok(_) => {
+                let record = store.get(&card.id).await.unwrap().unwrap();
+                assert!(
+                    record.revoked_at.is_some(),
+                    "revoke of {} returned Ok but left the card live",
+                    card.id
+                );
+            }
+            Err(CardStoreError::Store(CardStoreRepoError::UnknownCard(_))) => {}
+            Err(other) => panic!("unexpected revoke error: {other}"),
+        }
+    }
+}
+
 pub async fn test_component_deletion_racing_runtime_derivation(deps: &Deps) {
     let TestDb::Postgres(pool) = &deps.test_db else {
         panic!("this race depends on PostgreSQL row-lock and statement-snapshot semantics");
