@@ -218,6 +218,31 @@ async fn an_allowed_management_read_writes_one_record_before_it_answers() {
 }
 
 #[test]
+async fn an_agent_type_limit_change_requires_an_audit_record() {
+    let target = Target::AgentType(golem_common::model::authority::AgentTypeTarget {
+        environment_id: environment_id(),
+        agent_type: AgentTypeName("Support".to_string()),
+    });
+    let request = AuthorizationRequest::new(
+        account_caller(),
+        Operation::single(CatalogOperation::LimitAgentType, Resource::None, target).unwrap(),
+    );
+    let sink = Arc::new(RecordingSink::default());
+    let authorizer = audited(Decision::Allow(grantors()), sink.clone());
+    assert!(authorizer.decide(&request, &rest()).await.is_ok());
+    let records = sink.records();
+    assert!(records.len() == 1);
+    assert!(records[0].operation == "limit-agent-type");
+    let json = serde_json::to_value(&records[0]).unwrap();
+    let target = &json["parts"][0]["target"];
+    assert!(target["kind"] == "agent-type");
+    assert!(target["id"] == "Support");
+    assert!(target["environmentId"] == environment_id().to_string());
+    let unavailable = audited(Decision::Allow(grantors()), Arc::new(FailingSink));
+    assert!(unavailable.decide(&request, &rest()).await.is_err());
+}
+
+#[test]
 async fn an_allowed_invocation_writes_no_record() {
     let sink = Arc::new(RecordingSink::default());
     let authorizer = audited(Decision::Allow(grantors()), sink.clone());

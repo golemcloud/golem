@@ -504,6 +504,35 @@ async fn test_card_store_writes_no_row_per_agent(#[dimension(postgres_variant)] 
 }
 
 #[test]
+async fn test_limit_store_roundtrip_and_target_isolation(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_limit_store_roundtrip_and_target_isolation(deps).await;
+}
+
+#[test]
+async fn test_limit_changes_require_owner_scope(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_limit_changes_require_owner_scope(deps).await;
+}
+
+#[test]
+async fn test_limit_changes_refuse_self_and_enclosing_targets(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_limit_changes_refuse_self_and_enclosing_targets(deps).await;
+}
+
+#[test]
+async fn test_limit_survives_redeployment(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_limit_survives_redeployment(deps).await;
+}
+
+#[test]
+async fn test_limit_store_refuses_agent_rows(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_limit_store_refuses_agent_rows(deps).await;
+}
+
+#[test]
 async fn test_runtime_card_parent_integrity(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::test_runtime_card_parent_integrity(deps).await;
 }

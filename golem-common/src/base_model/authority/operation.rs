@@ -556,6 +556,7 @@ catalog! {
     ReadAgentOutput("read-agent-output") => [
         (Verb::Invocation(InvocationVerb::Read), None, [Agent]),
     ],
+    LimitAgentType("limit-agent-type") => [(Verb::Agent(AgentVerb::Limit), None, [AgentType])],
 }
 
 /// One part of an operation: a verb, the resource it asks for, and the target it names. The class

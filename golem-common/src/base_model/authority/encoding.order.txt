@@ -156,3 +156,4 @@ inspect-tool-env-vars
 view-tool
 view-hosted-tool
 read-agent-output
+limit-agent-type
