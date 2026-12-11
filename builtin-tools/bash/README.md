@@ -111,8 +111,7 @@ The component does not depend on it.
 ## Contract
 
 ```text
-run(cwd: string = "", script: string, timeout: u32 = 600, stdin?: stream, stdout: stream,
-    stderr: stream)
+run(cwd: string = "", script: string, timeout: u32 = 600, stdout: stream, stderr: stream)
   -> { exit_code: u8, cwd: string }
 ```
 
@@ -122,12 +121,13 @@ error, before anything runs) is stopped as `timeout(1)` stops a command: TERM to
 everything it started, so its TERM trap runs, and KILL a second later. The call then writes
 `bash: the call exceeded its 600 s time limit` on stderr and returns exit code 124.
 
-`stdin` is the call's optional input stream. It is not the script's input: a script reads an empty
-input, and data sent on the stream is dropped. A caller that fails or cancels the stream stops the
-script as Ctrl+C stops a command at a terminal: INT to the script and everything it started, so
-its INT trap runs, and KILL a second later. The call then returns exit code 130; the stop adds no
-line to stderr. Clean EOF and other terminal kinds stop nothing, and
-without a stream only the time limit stops a script.
+A script reads an empty input. The shell acts on control items, which a caller sends apart from
+the input: `cancel` (Ctrl+C), `end-of-input` (Ctrl+D on an empty line) and `hang-up`. Golem does
+not deliver them to a call yet, so today only the time limit stops a script. A `cancel` sends INT
+to the script and everything it started, as Ctrl+C does at a terminal. A script without an INT trap
+ends with exit code 130, and the cancel adds no line to stderr. A script with an INT trap runs it
+and goes on, so the call returns the script's own status. A cancel never cancels the call itself.
+`hang-up` has no effect yet.
 
 Each call creates a fresh shell, as `bash -c`
 does, and completes all owned tasks before returning. The script's output reaches the call's
@@ -201,6 +201,13 @@ An error ends its command, not the shell, as in `bash -i`. The shell exits on `e
 command, after a failure under `set -e`, or at the end of `stdin`. On `exit` and at the end of
 `stdin` it writes `exit` to stderr, as bash does. It then runs its EXIT trap, and the call returns
 the exit status. `bash session` in a script is refused with exit code 2.
+
+Control items (see [Contract](#contract)) act on the whole session. A `cancel` sends INT to the
+command that runs, and only to it: the command stops, the shell keeps its state, the input queued
+behind the command is dropped, and the prompt returns. At the prompt a `cancel` does nothing.
+`end-of-input` ends the input of the command that runs, once; the next command reads `stdin` as
+before. An `end-of-input` that no command of the line reads is dropped when the line ends. At
+the prompt `end-of-input` ends the shell as the end of `stdin` does.
 
 ## Implementation
 
@@ -560,15 +567,14 @@ pipe. What a call returns is bounded lower, by what Golem can carry (see Output)
   that only waits (a `sleep`, a polling loop, a bound tool that sleeps) can be suspended by Golem
   in the middle of the call (see Implementation). At this Golem version the replay that resumes
   it can hang or permanently fail the owner; that is for Golem to fix.
-- **Stop.** A caller that fails or cancels the call's `stdin` stream stops the script (see
-  [Contract](#contract)). The stop reaches what the time limit reaches, and no more: a loop of
-  commands that never wait is stopped within 64 of its commands, also one that starts a pipeline
-  in each round (see Time), and one command that computes for long without waiting ends
-  first. A script that ignores INT (`trap '' INT`) is killed a second later, and one
-  that catches it runs its handler; the call returns 130 in each case. A stream failed or cancelled
-  before the script starts ends the call before any of the script runs. Background jobs ignore INT, as
-  bash's do without job control, so the end of the run stops and reports them like any leftover
-  job.
+- **Cancel.** A `cancel` control item sends INT (see [Contract](#contract)). It reaches what the
+  time limit reaches, and no more: a loop of commands that never wait is stopped within 64 of its
+  commands, also one that starts a pipeline in each round (see Time), and one command that
+  computes for long without waiting ends first. A script that ignores INT (`trap '' INT`) runs on
+  until its time limit, and one that catches it runs its handler and goes on. A cancel that is
+  there before the script starts ends it before any of the script runs. A bound tool's call in the
+  cancelled command is cancelled. Background jobs ignore INT, as bash's do without job control, so
+  the end of the run stops and reports them like any leftover job.
 - **HTTP.** `curl` and `wget` hold at most 64 MiB of a response body when they must buffer it
   (`curl --compressed` decodes the whole body first): past that they fail with
   `curl: response body exceeded 67108864 bytes` (status 4). `curl -m`/`wget -T` bound the whole

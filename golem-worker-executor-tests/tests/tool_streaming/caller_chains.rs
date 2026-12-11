@@ -17,8 +17,7 @@
 //! appears as a caller.
 
 use super::external_tool_stdio::{
-    ExternalToolSession, StdinClose, start_external_tool_command, stdin_close_request,
-    stdout_of_a_successful_run,
+    ExternalToolSession, start_external_tool_command, stdout_of_a_successful_run,
 };
 use super::support::{
     CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, StreamEvidence, extracted_metadata, merge_deployment,
@@ -624,24 +623,19 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
             ],
         },
     );
-    // `bash run` streams its stdout and stderr, so the call attaches both, as `golem ssh` does.
-    let ExternalToolSession {
-        sender,
-        mut responses,
-        accepted,
-    } = start_external_tool_command(
+    // `bash run` takes no stdin and streams its stdout and stderr, so the call attaches both
+    // output streams, as `golem ssh` does.
+    let ExternalToolSession { mut responses, .. } = start_external_tool_command(
         &harness.executor,
         &harness.context,
         &a.agent_id,
         "bash",
         "run",
         input,
+        false,
         true,
     )
     .await?;
-    sender
-        .send(stdin_close_request(&accepted, StdinClose::End))
-        .await?;
     // Both output streams arrive here; a clean run writes nothing to stderr.
     let output = stdout_of_a_successful_run(&mut responses, "the bash run").await?;
     let a_principal = harness.agent_principal(&a).await?;

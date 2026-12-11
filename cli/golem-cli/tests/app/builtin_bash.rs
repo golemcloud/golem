@@ -325,7 +325,7 @@ fn decode_session_result(session: &Value) -> RunResult {
 }
 
 // RPC success and the script exit code are separate; decode the shell result from its envelope.
-fn decode_result(response: &Value) -> RunResult {
+fn decode_result<T: serde::de::DeserializeOwned>(response: &Value) -> T {
     let result = &response["result"];
     assert_eq!(result["type"], "Success", "{response:#}");
     let typed: ExternalTypedSchemaValue = serde_json::from_value(result["result"].clone()).unwrap();
@@ -492,9 +492,9 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
     });
     let script = format!("curl -s -m 10 http://{address}/count");
     // A component-level call: the server picks the owner agent and the final invocation key.
-    let call = async |seed: &str, stdin: Option<&std::path::Path>| {
+    let call = async |seed: &str| {
         let streamed = Streamed::new(&ctx);
-        let mut args = vec![
+        let args = [
             flag::YES,
             "--format",
             "json",
@@ -510,46 +510,91 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
             "--stderr",
             "--stderr-output",
             streamed.stderr.to_str().unwrap(),
+            "bash",
+            "--",
+            "run",
+            "--timeout",
+            "10",
+            "--",
+            &script,
         ];
-        if let Some(stdin) = stdin {
-            args.extend(["--stdin", stdin.to_str().unwrap()]);
-        }
-        args.extend(["bash", "--", "run", "--timeout", "10", "--", &script]);
         let output = ctx.cli_with_input(args, &[]).await;
         assert!(output.success(), "{}", output.stderr_text());
         let session: Value = serde_json::from_slice(output.stdout()).unwrap();
         let result = streamed.result(decode_session_result(&session));
         (session, result)
     };
+    let seed = "component-tool-final-lookup-not-a-uuid";
+    let (session, result) = call(seed).await;
+    assert_result(&result, "execution=1\n", "", 0);
+    let invocation_id = session["invocationId"]
+        .as_str()
+        .expect("the receipt has its invocation ID");
+    let key = session["idempotencyKey"].as_str().unwrap();
+    uuid::Uuid::parse_str(key).expect("the receipt contains the accepted invocation UUID");
+    assert_eq!(invocation_id, format!("bash.{key}"));
+    assert_ne!(key, seed);
+    for _ in 0..2 {
+        let found = lookup_on(&ctx, "", invocation_id).await;
+        assert_eq!(found["summary"]["invocationId"], invocation_id);
+        let recorded: RunResult = decode_result(&found["result"]);
+        assert_eq!(
+            (recorded.exit_code, recorded.cwd.as_str()),
+            (0, result.cwd.as_str())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    // `run` has no stdin, so the live call is a `session` that reads the script on its stdin.
     let live_input = ctx.cwd_path_join("live-tool-stdin");
-    std::fs::write(&live_input, []).unwrap();
-    for (count, seed, stdin) in [
-        (1, "component-tool-final-lookup-not-a-uuid", None),
-        (
-            2,
-            "component-tool-live-final-lookup-not-a-uuid",
-            Some(live_input.as_path()),
-        ),
-    ] {
-        let (session, result) = call(seed, stdin).await;
-        assert_result(&result, &format!("execution={count}\n"), "", 0);
-        let invocation_id = session["invocationId"]
-            .as_str()
-            .expect("the receipt has its invocation ID");
-        let key = session["idempotencyKey"].as_str().unwrap();
-        uuid::Uuid::parse_str(key).expect("the receipt contains the accepted invocation UUID");
-        assert_eq!(invocation_id, format!("bash.{key}"));
-        assert_ne!(key, seed);
-        for _ in 0..2 {
-            let found = lookup_on(&ctx, "", invocation_id).await;
-            assert_eq!(found["summary"]["invocationId"], invocation_id);
-            let recorded = decode_result(&found["result"]);
-            assert_eq!(
-                (recorded.exit_code, recorded.cwd.as_str()),
-                (0, result.cwd.as_str())
-            );
-            assert_eq!(calls.load(Ordering::SeqCst), count);
-        }
+    let live_output = ctx.cwd_path_join("live-tool-stdout");
+    let live_errors = ctx.cwd_path_join("live-tool-stderr");
+    std::fs::write(&live_input, format!("{script}\n")).unwrap();
+    let output = ctx
+        .cli_with_input(
+            [
+                flag::YES,
+                "--format",
+                "json",
+                cmd::TOOL,
+                cmd::INVOKE,
+                "--component",
+                "builtin-bash:owner",
+                "--idempotency-key",
+                "component-tool-live-final-lookup-not-a-uuid",
+                "--stdin",
+                live_input.to_str().unwrap(),
+                "--stdout",
+                "--output",
+                live_output.to_str().unwrap(),
+                "--stderr",
+                "--stderr-output",
+                live_errors.to_str().unwrap(),
+                "bash",
+                "--",
+                "session",
+            ],
+            &[],
+        )
+        .await;
+    assert!(output.success(), "{}", output.stderr_text());
+    let live: Value = serde_json::from_slice(output.stdout()).unwrap();
+    let invocation_id = live["invocationId"]
+        .as_str()
+        .expect("live receipt has its invocation ID");
+    let key = live["idempotencyKey"].as_str().unwrap();
+    uuid::Uuid::parse_str(key).expect("live receipt contains the accepted invocation UUID");
+    assert_eq!(invocation_id, format!("bash.{key}"));
+    assert_ne!(key, "component-tool-live-final-lookup-not-a-uuid");
+    let streamed = std::fs::read_to_string(&live_output).unwrap();
+    assert!(streamed.contains("execution=2\n"), "{streamed:?}");
+    for _ in 0..2 {
+        let found = lookup_on(&ctx, "", invocation_id).await;
+        assert_eq!(found["summary"]["invocationId"], invocation_id);
+        assert_eq!(found["summary"]["operation"], "tool:bash/session");
+        let status: Value = decode_result(&found["result"]);
+        assert_eq!(status["exit_code"], 0, "{status:#}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
     let _ = stop.send(());
     server.await.unwrap();
@@ -561,7 +606,7 @@ async fn await_completion(ctx: &TestContext, triggered: &Triggered) -> BashResul
 
 // The triggered call's recorded result, with the output its script wrote to its files.
 async fn await_completion_on(ctx: &TestContext, owner: &str, triggered: &Triggered) -> BashResult {
-    let result =
+    let result: RunResult =
         decode_result(&await_completion_response_on(ctx, owner, &triggered.id).await["result"]);
     let output = invoke(
         ctx,

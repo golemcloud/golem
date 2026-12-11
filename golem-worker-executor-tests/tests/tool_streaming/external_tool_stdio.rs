@@ -123,11 +123,14 @@ pub(super) async fn start_external_run_of(
     mode: &str,
 ) -> anyhow::Result<ExternalToolSession> {
     let input = filesystem_tool_input(vec![string_input("mode", mode)]);
-    start_external_tool_command(executor, context, worker_id, tool, "run", input, false).await
+    start_external_tool_command(
+        executor, context, worker_id, tool, "run", input, true, false,
+    )
+    .await
 }
 
-/// Starts `command` of the tool `tool` from outside the agent, with stdin and stdout attached,
-/// and stderr when `stderr` is set.
+/// Starts `command` of the tool `tool` from outside the agent, with stdout attached, and stdin
+/// and stderr when `stdin` and `stderr` are set.
 pub(super) async fn start_external_tool_command(
     executor: &TestWorkerExecutor,
     context: &TestContext,
@@ -135,6 +138,7 @@ pub(super) async fn start_external_tool_command(
     tool: &str,
     command: &str,
     input: TypedSchemaValue,
+    stdin: bool,
     stderr: bool,
 ) -> anyhow::Result<ExternalToolSession> {
     let metadata = executor
@@ -163,7 +167,7 @@ pub(super) async fn start_external_tool_command(
                     tool_name: tool.to_string(),
                     command_path: vec![command.to_string()],
                     input: Some(input.try_into().map_err(anyhow::Error::msg)?),
-                    stdin: true,
+                    stdin,
                     stdout: true,
                     stderr,
                     fresh_owner: false,
@@ -788,6 +792,7 @@ async fn external_tool_stdout_attachment_limit_is_replayed_after_a_restart(
         "capable-streaming",
         "run-capable",
         input,
+        true,
         false,
     )
     .await?;

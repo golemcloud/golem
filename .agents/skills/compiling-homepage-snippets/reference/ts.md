@@ -196,7 +196,7 @@ are copied unchanged from it.
   `node:sqlite` and `node:fs` typed by
   the SDK's `@types/node`.
 - `stubs/bash-tool-guest-client.ts` (import path `bash-tool-guest-client`):
-  declared `BashClient.newClient().run(script, cwd, timeout, stdin?)`
+  declared `BashClient.newClient().run(script, cwd, timeout)`
   returning a `StartedToolInvocation<{ exitCode, cwd }>` (`collect()`
   settles the result, stdout and stderr), standing in for the client
   `golem build` generates for the built-in `bash@0.4.0` release, shaped

@@ -27,7 +27,7 @@ fn reflected_bash_commands_describe_their_purpose_and_constraints() {
         "do not persist between calls",
         "between 1 and 3600 seconds",
         "exit code 124",
-        "exit code 130",
+        "empty input",
         "as the script writes it",
     ] {
         assert!(run.doc.description.contains(constraint), "{constraint}");
@@ -53,7 +53,7 @@ struct Collected {
 
 async fn collect(cwd: &str, script: &str, timeout: u32) -> Result<Collected, BashError> {
     let mut output = bash_shell::session::LineResult::default();
-    let result = run_script(cwd, script, timeout, None, &mut output).await?;
+    let result = run_script(cwd, script, timeout, &mut output).await?;
     Ok(Collected {
         exit_code: result.exit_code,
         cwd: result.cwd,

@@ -19,7 +19,7 @@ Inside an async agent method, call the built-in `bash` release `0.4.0`:
 use bash_tool_guest_client::BashClient;
 
 let client = BashClient::new();
-match client.run("printf 'hello\\n'".into(), "".into(), 600, None).await {
+match client.run("printf 'hello\\n'".into(), "".into(), 600).await {
     Ok(run) => {
         let collected = run.collect().await;
         match (collected.result, collected.stdout) {

@@ -587,7 +587,7 @@ from `Draft` (the Golem macro derives the schema itself) and removing
   compiled `.d.ts` (no npm install in this harness).
 - `ai`/`aisdk`, the bash client and the crm_find_customer client are type-only and throw at runtime; the
   bash stub follows the client generated for bash 0.4.0
-  (`run(script, cwd, timeout, stdin)` returning
+  (`run(script, cwd, timeout)` returning
   `Either[ToolError[BashRunError], ToolInvocation[BashRunError, BashResult]]`),
   but the generated client itself is not compiled.
 - In production `ResearchAgentClient` and `SlackAgentClient` come from the

@@ -80,9 +80,7 @@ pub trait Bash {
     /// continue in that directory; shell variables, functions and jobs do not persist between calls.
     /// `timeout` defaults to 600 seconds and must be between 1 and 3600 seconds.
     /// A script still running after `timeout` seconds is stopped with TERM, then
-    /// KILL a second later, and the call returns exit code 124. `stdin` is not the script's
-    /// input: a caller that fails it stops the script with INT, then KILL a second later, and
-    /// the call returns exit code 130. Clean EOF does not stop the script.
+    /// KILL a second later, and the call returns exit code 124. The script reads empty input.
     ///
     /// The script's output reaches `stdout` and `stderr` as the script writes it, byte for byte.
     /// A caller that stops reading a stream makes the script's later writes to it fail, as writes
@@ -96,7 +94,6 @@ pub trait Bash {
         cwd: String,
         script: String,
         timeout: u32,
-        stdin: Option<InputStream>,
         stdout: OutputStream,
         stderr: OutputStream,
     ) -> Result<BashResult, BashError>;
@@ -127,12 +124,11 @@ impl Bash for BashImpl {
         cwd: String,
         script: String,
         timeout: u32,
-        stdin: Option<InputStream>,
         stdout: OutputStream,
         stderr: OutputStream,
     ) -> Result<BashResult, BashError> {
         let mut output = CallOutput { stdout, stderr };
-        run_script(&cwd, &script, timeout, stdin, &mut output).await
+        run_script(&cwd, &script, timeout, &mut output).await
     }
 
     async fn session(
@@ -235,25 +231,10 @@ pub async fn run_session(
     Ok(ProcessExitStatus { exit_code })
 }
 
-/// Completes when the caller fails or cancels `stdin`. Data is not the script's input and is
-/// dropped; clean EOF and other terminal kinds ask for nothing, so this then never completes.
-#[cfg(target_arch = "wasm32")]
-async fn stop_requested(mut stdin: InputStream) {
-    use golem_rust::golem_agentic::golem::tool::streams::ByteStreamFailure;
-    loop {
-        match stdin.next().await {
-            Some(Ok(_)) => {}
-            Some(Err(ByteStreamFailure::Failed(_) | ByteStreamFailure::Cancelled)) => return,
-            Some(Err(_)) | None => std::future::pending::<()>().await,
-        }
-    }
-}
-
 pub async fn run_script(
     cwd: &str,
     script: &str,
     timeout: u32,
-    stdin: Option<InputStream>,
     output: &mut impl SessionOutput,
 ) -> Result<BashResult, BashError> {
     #[cfg(target_arch = "wasm32")]
@@ -296,13 +277,6 @@ pub async fn run_script(
         session.set_working_dir(cwd).map_err(rejected_cwd)?;
     }
     session.set_time_limit(std::time::Duration::from_secs(u64::from(timeout)));
-    #[cfg(target_arch = "wasm32")]
-    if let Some(stdin) = stdin {
-        session.set_stop_request(stop_requested(stdin));
-    }
-    // Natively nothing stops a script, as nothing limits its time.
-    #[cfg(not(target_arch = "wasm32"))]
-    drop(stdin);
 
     warn_of_shadowed_tools(shadowed, output).await;
     let exit_code = session.run_with_output(script, output).await;

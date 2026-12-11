@@ -1,0 +1,399 @@
+//! The control items of a session or a `run` call: what Ctrl+C and Ctrl+D send, and the hang-up
+//! of an idle session. They arrive apart from the input, so an item never ends the input stream.
+
+/// One control item (see [`super::Session::set_control`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlItem {
+    /// Ctrl+C: INT to the foreground command, and nothing at the prompt.
+    Cancel,
+    /// Ctrl+D on an empty line: the end of the foreground command's input, or at the prompt
+    /// the end of the shell.
+    EndOfInput,
+    /// The hang-up of an idle session. It has no effect yet.
+    HangUp,
+}
+
+/// Acts on `items` as they arrive, for as long as the shell runs. The foreground command runs as
+/// process `$$` of `table`, so `cancel` sends INT to it and everything it started; at the prompt
+/// no such process runs, and `cancel` reaches nothing. A cancel that stops a command also drops
+/// the input queued behind it, as a terminal flushes its input on Ctrl+C. `end-of-input` takes
+/// its place in `input` after the bytes that came before it.
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn follow(
+    mut items: futures::stream::LocalBoxStream<'static, ControlItem>,
+    table: brush_core::process_table::ProcessTable,
+    input: Option<super::SessionInput>,
+) -> std::convert::Infallible {
+    use brush_core::execution::process::{self, signals};
+    use futures::StreamExt;
+    while let Some(item) = items.next().await {
+        match item {
+            ControlItem::Cancel => {
+                if process::signal_process_group(&table, table.shell_pid(), signals::INT)
+                    && let Some(input) = &input
+                {
+                    input.discard();
+                }
+            }
+            ControlItem::EndOfInput => {
+                if let Some(input) = &input {
+                    input.end_of_input();
+                }
+            }
+            ControlItem::HangUp => log::info!("hang-up received; it has no effect"),
+        }
+    }
+    std::future::pending().await
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    use super::ControlItem;
+    use crate::commands::{
+        CommandDescriptor, CommandFuture, CommandInvoker, CommandOutput, OutputWriter,
+        PreparedCommand,
+    };
+    use crate::session::{AgentIdentity, Session, SessionInput, SessionOutput};
+
+    /// One step of what a caller sends a session.
+    enum Step {
+        Input(&'static str),
+        Control(ControlItem),
+        Wait,
+    }
+    use Step::{Control, Input, Wait};
+
+    /// How long a step waits: long enough for the shell to take its turns.
+    const TURN: Duration = Duration::from_millis(100);
+
+    #[derive(Default)]
+    struct Collected {
+        stdout: Vec<Vec<u8>>,
+        stderr: Vec<u8>,
+    }
+
+    impl SessionOutput for Collected {
+        async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+            self.stdout.push(bytes);
+            Ok(())
+        }
+        async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+            self.stderr.extend(bytes);
+            Ok(())
+        }
+    }
+
+    /// A session's exit status, its stdout after the first prompt, and its stderr.
+    struct Outcome {
+        code: u8,
+        stdout: String,
+        stderr: String,
+    }
+
+    /// Runs a session that gets `steps` in order and `PS1='$ '` first. Its input never ends,
+    /// so only the shell ends the session. `setup` runs on the session before it starts.
+    fn session_with(steps: Vec<Step>, setup: impl FnOnce(&mut Session)) -> Outcome {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+            let mut session = Session::new_interactive_with_execution_services(
+                crate::ExecutionServices::default(),
+            )
+            .await
+            .unwrap();
+            setup(&mut session);
+            let (items, control) = futures::channel::mpsc::unbounded();
+            session.set_control(control);
+            let input = SessionInput::default();
+            input.push(b"PS1='$ '\n");
+            let caller = {
+                let input = input.clone();
+                async move {
+                    for step in steps {
+                        match step {
+                            Input(text) => input.push(text.as_bytes()),
+                            Control(item) => items.unbounded_send(item).unwrap(),
+                            Wait => tokio::time::sleep(TURN).await,
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                }
+            };
+            let identity = AgentIdentity::from_env(|_| None);
+            let mut output = Collected::default();
+            let shell = session.interact(input, &identity, &mut output);
+            let code = match futures::future::select(std::pin::pin!(shell), std::pin::pin!(caller))
+                .await
+            {
+                futures::future::Either::Left((code, _)) => code,
+                futures::future::Either::Right(((), _)) => unreachable!(),
+            };
+            Outcome {
+                code,
+                stdout: String::from_utf8(output.stdout[1..].concat()).unwrap(),
+                stderr: String::from_utf8(output.stderr).unwrap(),
+            }
+        }))
+    }
+
+    fn session(steps: Vec<Step>) -> Outcome {
+        session_with(steps, |_| {})
+    }
+
+    /// Ctrl+C during a loop of builtins stops the loop only: the prompt returns, the shell keeps
+    /// its variables, `$?` is 130, and the next command runs to its end, uncancelled.
+    #[test]
+    fn a_cancel_stops_the_running_loop_and_the_session_goes_on() {
+        let run = session(vec![
+            Input("N=5\n"),
+            Input("while true; do :; done\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("echo $N $?\n"),
+            Input("for i in 1 2 3; do echo $i; done\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ $ $ 5 130\n$ 1\n2\n3\n$ ", "exit\n")
+        );
+    }
+
+    /// Ctrl+C at the prompt reaches no command and changes nothing.
+    #[test]
+    fn a_cancel_at_the_prompt_does_nothing() {
+        let run = session(vec![
+            Input("false\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("echo $?\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ $ 1\n$ ", "exit\n")
+        );
+    }
+
+    /// A bound tool whose call never ends; it records when the shell drops the call.
+    struct Waiting(Arc<AtomicBool>);
+
+    struct Dropped(Arc<AtomicBool>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl CommandInvoker for Waiting {
+        fn prepare(
+            &self,
+            _: &str,
+            _: &[String],
+            _: &std::collections::HashMap<String, String>,
+        ) -> Result<Box<dyn PreparedCommand>, CommandOutput> {
+            Ok(Box::new(Waiting(self.0.clone())))
+        }
+    }
+
+    impl PreparedCommand for Waiting {
+        fn takes_stdin(&self) -> bool {
+            false
+        }
+        fn invoke<'a>(
+            &'a self,
+            _: Option<Vec<u8>>,
+            _: OutputWriter<'a>,
+            _: OutputWriter<'a>,
+        ) -> CommandFuture<'a> {
+            let dropped = Dropped(self.0.clone());
+            Box::pin(async move {
+                let _dropped = dropped;
+                std::future::pending().await
+            })
+        }
+    }
+
+    /// Ctrl+C during a pipeline of a bound tool and a builtin loop stops both: the tool's call is
+    /// dropped, which cancels it, and the shell keeps its variables.
+    #[test]
+    fn a_cancel_stops_a_pipeline_of_a_bound_tool_and_a_builtin() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let invoker = Arc::new(Waiting(dropped.clone()));
+        let run = session_with(
+            vec![
+                Input("x=kept\n"),
+                Input("waiting | while :; do :; done\n"),
+                Wait,
+                Control(ControlItem::Cancel),
+                Wait,
+                Input("echo $x\n"),
+                Input("exit\n"),
+            ],
+            |session| {
+                let descriptor = CommandDescriptor {
+                    name: "waiting".into(),
+                    help: String::new(),
+                };
+                let shadowed = session
+                    .register_commands(vec![descriptor], invoker)
+                    .unwrap();
+                assert!(shadowed.is_empty());
+            },
+        );
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ $ $ kept\n$ ", "exit\n")
+        );
+        assert!(dropped.load(Ordering::SeqCst), "the tool's call runs on");
+    }
+
+    /// Ctrl+C drops the input queued behind the command it stops, as a terminal flushes its
+    /// input; what comes after the cancel runs.
+    #[test]
+    fn a_cancel_drops_the_input_queued_behind_the_command() {
+        let run = session(vec![
+            Input("while :; do :; done\n"),
+            Wait,
+            Input("echo typed\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("echo next\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ $ next\n$ ", "exit\n")
+        );
+    }
+
+    /// A cancel inside a function leaves nothing of the function behind: its `local -` options
+    /// come back, as in bash, so `set -u` in it does not outlive it.
+    #[test]
+    fn a_cancel_inside_a_function_restores_its_local_options() {
+        let run = session(vec![
+            Input("f() { local -; set -u; while :; do :; done; }; f\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("echo [$UNSET_X] $?\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ $ [] 130\n$ ", "exit\n")
+        );
+    }
+
+    /// A cancelled loop leaves no loop behind: `break` at the prompt then fails as in a fresh
+    /// session.
+    #[test]
+    fn a_cancelled_loop_leaves_no_loop_behind() {
+        let fresh = session(vec![Input("break; echo st=$?\n"), Input("exit\n")]);
+        let run = session(vec![
+            Input("while :; do :; done\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("break; echo st=$?\n"),
+            Input("exit\n"),
+        ]);
+        assert!(fresh.stderr.contains("break"), "{}", fresh.stderr);
+        assert_eq!(run.stderr, fresh.stderr);
+        assert_eq!(run.stdout, format!("$ {}", fresh.stdout));
+    }
+
+    /// Ctrl+D ends the foreground command's input once: `cat` ends with what it read, and the
+    /// next command reads the session's input as before.
+    #[test]
+    fn end_of_input_ends_the_foreground_command_only() {
+        let file = format!(
+            "/tmp/control-end-of-input-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let cat = format!("cat > {file}\n").leak();
+        let show = format!("cat {file}; rm {file}\n").leak();
+        let run = session(vec![
+            Input(cat),
+            Wait,
+            Input("abc\n"),
+            Wait,
+            Control(ControlItem::EndOfInput),
+            Wait,
+            Input("read x; echo got=$x\n"),
+            Input("hello\n"),
+            Input(show),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ $ got=hello\n$ abc\n$ ", "exit\n")
+        );
+    }
+
+    /// Ctrl+D during a command that does not read its input ends nothing: the command runs to its
+    /// end, and the prompt reads the next commands, as bash does when the terminal's Ctrl+D
+    /// reaches no reader before the command ends.
+    #[test]
+    fn end_of_input_that_no_command_reads_does_not_end_the_shell() {
+        let run = session(vec![
+            Input("echo started; sleep 0.4; echo finished\n"),
+            Wait,
+            Control(ControlItem::EndOfInput),
+            Wait,
+            Wait,
+            Wait,
+            Wait,
+            Input("echo next\n"),
+            Input("exit 37\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (37, "$ started\nfinished\n$ next\n$ ", "exit\n")
+        );
+    }
+
+    /// Ctrl+D at the prompt ends the shell with the last status, as interactive bash does, while
+    /// the session's input stays open.
+    #[test]
+    fn end_of_input_at_the_prompt_exits_with_the_last_status() {
+        let run = session(vec![
+            Input("false\n"),
+            Wait,
+            Control(ControlItem::EndOfInput),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (1, "$ $ ", "exit\n")
+        );
+    }
+
+    /// A hang-up has no effect yet.
+    #[test]
+    fn a_hang_up_changes_nothing() {
+        let run = session(vec![
+            Control(ControlItem::HangUp),
+            Wait,
+            Input("echo still\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ still\n$ ", "exit\n")
+        );
+    }
+}
