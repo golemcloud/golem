@@ -1917,6 +1917,39 @@ impl TestWorkerExecutor {
         (entered_rx, release_tx)
     }
 
+    /// Pauses the next `OplogService::read_exact` of the agent's oplog that starts at the given
+    /// index, before it reads the storage. The executor reads the oplog of an agent that it does
+    /// not load, such as for the public oplog reads and the guest oplog reads, through this call;
+    /// it resolves the identity of an agent with `read_source`, which this gate does not pause.
+    /// Dropping the release sender also unblocks the read.
+    pub fn gate_next_oplog_service_read(
+        &self,
+        agent_id: &AgentId,
+        oplog_index: OplogIndex,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            self.additional_test_deps
+                .oplog_service_read_gates
+                .lock()
+                .unwrap()
+                .insert(
+                    (*agent_id, oplog_index),
+                    OplogReadGate {
+                        entered_tx,
+                        release_rx
+                    }
+                )
+                .is_none(),
+            "an oplog service read gate is already registered for this agent and index"
+        );
+        (entered_rx, release_tx)
+    }
+
     /// Pauses one `OplogService::read_source` of the initial entry before accessing storage.
     /// Only reads for this agent and mode count towards `reads_to_skip`.
     pub fn gate_identity_read_after(
@@ -8398,6 +8431,7 @@ pub struct AdditionalTestDeps {
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
     identity_read_faults: Arc<std::sync::Mutex<IdentityReadFaults>>,
     prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
+    oplog_service_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
     oplog_payload_read_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, Uuid), OplogReadGate>>>,
     oplog_delete_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, AgentMode), OplogReadGate>>>,
     runtime_card_audit_gates:
@@ -8496,6 +8530,7 @@ impl AdditionalTestDeps {
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             identity_read_faults: Arc::default(),
             prepared_session_authority_gates: Arc::default(),
+            oplog_service_read_gates: Arc::default(),
             oplog_payload_read_gates: Arc::default(),
             oplog_delete_gates: Arc::default(),
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
