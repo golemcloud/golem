@@ -1,6 +1,6 @@
 ---
 name: golem-debug-agent-history
-description: "Querying the operation log. Use when dumping or searching the oplog, reading the timeline of an agent or of an invocation, debugging agent behavior from its recorded history, or exporting an obfuscated oplog for a bug report."
+description: "Querying the operation log. Use when dumping or searching the oplog, reading the timeline of an agent or of an invocation, comparing two agents or two invocations, debugging agent behavior from its recorded history, or exporting an obfuscated oplog for a bug report."
 ---
 
 # Debugging Agent History
@@ -169,4 +169,20 @@ Each call reads one page of the oplog and prints its timeline entries. Pass the 
 ```shell
 golem --format json agent timeline <AGENT_ID>
 golem --format json agent timeline <AGENT_ID> --cursor '<cursor-of-previous-page>'
+```
+
+## `agent diff` and `invocation diff` — Where Two Runs Part
+
+Compare two agents, or two invocations, to find where they part, for example two runs of one method, or an agent and its fork after both ran on. The diff aligns the two oplogs item by item from the start; for invocations, it takes only the items of each invocation, as `invocation timeline` attributes them. An item is a host call, from its `Start` with the request to the `End` or `Cancelled` with the result, or one other oplog entry, such as an invocation step. Positions count items, not oplog entries: the worker records the delivery of a completion and the ends of concurrent calls in an order that the code does not decide, so two runs that did the same can have their entries in another order. Items are in the order of their first entry. It reports the length of the common part (`common`), then the items from the first position at which they differ, as pairs. Each item of a pair has its `oplogIndex` (the `Start` of a call), the `endIndex` of a call that ended, its `kind` (for a call, `End`, `Cancelled`, or `Start` while it is open), and its host function (`function`), `request` and `result` where it has them. Open the entries with `agent oplog --from <INDEX>`. Two items are the same when these are the same; oplog indexes, timestamps and IDs do not count, and neither do the completion hints and the request body frames of a call. A pair has `null` on the side that has no item at the position.
+
+```shell
+golem agent diff <AGENT_A> <AGENT_B> [--cursor <CURSOR>]
+golem invocation diff <INVOCATION_A> <INVOCATION_B> [--cursor <CURSOR>]
+```
+
+Each call reads one page of the oplog of each operand, and at most one more page of each to find the end of an open call. Until `invocation diff` finds the first entry of an invocation, a call also searches the oplog of its agent for the invocation ID: at most twice on the first page, and once on a later page. While a call stays open, the page stops at it and the next page goes on looking for its end. A cursor keeps where each operand goes on, so the next page can have another page size, and an operand whose oplog ended stays ended when its agent runs on. Pass the `cursor` of the output back with `--cursor`, with the same operands, to read the next page, until the output has no cursor. A page can have no pairs and still have a cursor while the common part goes on or a call stays open; the first page with pairs shows where the operands part. The diff needs `oplog : read` on both operands; without it on one of them, it shows nothing. In structured formats the output is one `agent.diff` or `invocation.diff` document with `common`, `pairs` and an optional `cursor`.
+
+```shell
+golem --format json invocation diff <INVOCATION_A> <INVOCATION_B>
+golem --format json invocation diff <INVOCATION_A> <INVOCATION_B> --cursor '<cursor-of-previous-page>'
 ```

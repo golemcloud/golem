@@ -25,7 +25,9 @@ use crate::model::environment::EnvironmentResolveMode;
 use crate::model::invocation::{
     InvocationCancelView, InvocationGetMatchesView, InvocationGetView, InvocationListView,
 };
+use crate::model::oplog_diff::InvocationDiffView;
 use crate::model::timeline::InvocationTimelineView;
+use crate::oplog_diff::{DiffCursor, DiffOperand};
 use anyhow::{anyhow, bail};
 use golem_client::api::InvocationClient;
 use golem_client::model::{InvocationKind, InvocationState};
@@ -73,6 +75,7 @@ impl InvocationCommandHandler {
                 invocation_id,
                 cursor,
             } => self.cmd_timeline(invocation_id, cursor).await,
+            InvocationSubcommand::Diff { a, b, cursor } => self.cmd_diff(a, b, cursor).await,
         }
     }
 
@@ -191,6 +194,44 @@ impl InvocationCommandHandler {
         self.ctx
             .log_handler()
             .log_output(InvocationTimelineView(page.into()))
+    }
+
+    async fn cmd_diff(
+        &self,
+        a: String,
+        b: String,
+        cursor: Option<DiffCursor>,
+    ) -> anyhow::Result<()> {
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let mut operands = Vec::new();
+        for invocation_id in [a, b] {
+            let invocation_id = invocation_id
+                .parse::<OwnedInvocationId>()
+                .map_err(|error| anyhow!(error))?;
+            let Some(agent_id) = invocation_id.agent_id() else {
+                bail!("the diff of a standalone tool invocation is not available yet");
+            };
+            operands.push(DiffOperand {
+                environment_id: environment.environment_id,
+                agent_id: *agent_id,
+                invocation: Some(invocation_id.id()),
+            });
+        }
+        let page = crate::oplog_diff::read_diff_page(
+            &self.ctx.golem_clients().await?.worker,
+            &operands[0],
+            &operands[1],
+            cursor.as_ref(),
+            self.ctx.http_batch_size(),
+        )
+        .await?;
+        self.ctx
+            .log_handler()
+            .log_output(InvocationDiffView(page.into()))
     }
 
     /// The environment and the invocation ID that a selector names. A key that several

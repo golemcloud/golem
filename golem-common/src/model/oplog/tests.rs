@@ -4508,6 +4508,43 @@ fn public_invocations_with_caller(caller: PublicCaller) -> Vec<PublicAgentInvoca
     ]
 }
 
+/// A search for the ID of an invocation finds the acceptance and the start of the invocation, for
+/// each kind of invocation that has an ID, and not those of an invocation with another ID.
+#[test]
+fn the_acceptance_and_the_start_of_an_invocation_match_its_id() {
+    let other = CompiledQuery::parse(&format!("\"{}\"", Uuid::from_u128(0x99))).unwrap();
+    for invocation in public_invocations_with_caller(public_sample_caller()) {
+        let id = match &invocation {
+            PublicAgentInvocation::AgentInitialization(params) => params.invocation_id,
+            PublicAgentInvocation::AgentMethodInvocation(params) => params.invocation_id,
+            PublicAgentInvocation::ExternalTool(params) => params.invocation_id,
+            PublicAgentInvocation::ProcessOplogEntries(params) => params.invocation_id,
+            _ => continue,
+        };
+        let query = CompiledQuery::parse(&format!("\"{}\"", id.0)).unwrap();
+        let accepted = PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            timestamp: Timestamp::from(1),
+            not_before: None,
+            invocation: invocation.clone(),
+        });
+        let started = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            timestamp: Timestamp::from(2),
+            invocation,
+            wallet_pin: PublicInvocationWalletPin {
+                wallet_token: WalletVersionToken {
+                    wallet_id_hash: [0; 32],
+                    generation: 0,
+                },
+                scope_card_id: None,
+            },
+        });
+        for entry in [accepted, started] {
+            assert!(entry.matches(&query), "{entry:?}");
+            assert!(!entry.matches(&other), "{entry:?}");
+        }
+    }
+}
+
 #[test]
 fn public_invocation_caller_round_trips_protobuf() {
     for caller in public_callers_of_every_kind() {
