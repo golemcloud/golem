@@ -8350,3 +8350,173 @@ async fn an_automatic_update_from_a_promoted_snapshot_that_the_target_cannot_loa
     assert_eq!(accumulated, 10);
     Ok(())
 }
+
+#[test]
+#[timeout("60s")]
+async fn reconstruction_accepts_an_append_after_its_status_commit(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::PromiseId;
+
+    let context = TestContext::new(last_unique_id);
+    let outage = Arc::new(Outage::default());
+    let wrapper_outage = outage.clone();
+    let overrides = TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new(move |inner| {
+            Arc::new(FlakyComponentService {
+                inner,
+                outage: wrapper_outage.clone(),
+            })
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v1)
+        .store()
+        .await?;
+    let agent = agent_id!("WalletReplayProbe", "replay-horizon");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "create_release_promise", data_value!())
+        .await?;
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+
+    let (entered, release) = outage.gate_component(component.revision);
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let invocation_executor = executor.clone();
+    let invocation_component = component.clone();
+    let invocation = spawn(async move {
+        invocation_executor
+            .invoke_and_await_agent(
+                &invocation_component,
+                &agent,
+                "create_release_promise",
+                data_value!(),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered).await??;
+    let horizon = OplogIndex::from_u64(executor.stored_oplog(&worker_id).await.len() as u64);
+    // The component fetch follows startup's initial drain. Its next commit installs replay.
+    executor.append_after_next_oplog_commit(&worker_id);
+    release.send(()).unwrap();
+    let promise = tokio::time::timeout(Duration::from_secs(10), invocation)
+        .await???
+        .into_typed::<PromiseId>()?;
+    assert!(promise.oplog_idx > horizon.next());
+    let entries = executor.get_oplog(&worker_id, horizon.next()).await?;
+    let entry = entries.first().expect("the post-commit append must remain");
+    assert_eq!(entry.oplog_index, horizon.next());
+    assert!(
+        matches!(entry.entry, PublicOplogEntry::Suspend(_)),
+        "the post-commit append must remain in the oplog: {entry:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("60s")]
+async fn reconstruction_applies_an_automatic_update_appended_after_its_status_commit(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let outage = Arc::new(Outage::default());
+    let wrapper_outage = outage.clone();
+    let overrides = TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new(move |inner| {
+            Arc::new(FlakyComponentService {
+                inner,
+                outage: wrapper_outage.clone(),
+            })
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v1)
+        .store()
+        .await?;
+    let agent = agent_id!("WalletReplayProbe", "replay-horizon-update");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "create_release_promise", data_value!())
+        .await?;
+    let target = executor
+        .update_component(&component.id, "it_agent_update_v2_release")
+        .await?;
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+
+    let (entered, release) = outage.gate_component(component.revision);
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let invocation_executor = executor.clone();
+    let invocation_component = component.clone();
+    let invocation = spawn(async move {
+        invocation_executor
+            .invoke_and_await_agent(
+                &invocation_component,
+                &agent,
+                "create_release_promise",
+                data_value!(),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered).await??;
+    let horizon = OplogIndex::from_u64(executor.stored_oplog(&worker_id).await.len() as u64);
+    // The component fetch follows startup's initial drain. Its next commit installs replay.
+    executor.append_automatic_update_after_next_oplog_commit(&worker_id, target.revision);
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), invocation).await???;
+
+    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+    assert_eq!(metadata.component_revision, target.revision);
+    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let update = entries
+        .iter()
+        .find(|entry| entry.oplog_index == horizon.next())
+        .expect("the post-commit append must remain");
+    assert!(
+        matches!(
+            &update.entry,
+            PublicOplogEntry::PendingUpdate(params)
+                if params.target_revision == target.revision
+                    && matches!(params.description, PublicUpdateDescription::Automatic(_))
+        ),
+        "the automatic update must remain just past the horizon: {update:?}"
+    );
+    // One update writes its admission and, at the head of the queue, its strategy entry. Both
+    // name the admission; a lost or duplicated admission would name another attempt.
+    let attempts: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::PendingUpdate(params) => Some(params.update_attempt_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts, vec![horizon.next(), horizon.next()]);
+    let count = |matches: fn(&PublicOplogEntry) -> bool| {
+        entries.iter().filter(|entry| matches(&entry.entry)).count()
+    };
+    assert_eq!(
+        count(|entry| matches!(entry, PublicOplogEntry::SuccessfulUpdate(_))),
+        1
+    );
+    assert_eq!(
+        count(|entry| matches!(entry, PublicOplogEntry::FailedUpdate(_))),
+        0
+    );
+    // A successful recovery clears the retry count, so only the oplog shows a retried start.
+    assert!(
+        !entries.iter().any(|entry| entry.oplog_index > horizon
+            && matches!(entry.entry, PublicOplogEntry::Error(_)))
+    );
+    Ok(())
+}
