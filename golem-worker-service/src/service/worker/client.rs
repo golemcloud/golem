@@ -4626,6 +4626,8 @@ mod rejection_mapping_tests {
     }
 
     type OneShotResponses = std::collections::VecDeque<Vec<Result<InvocationResponse, Status>>>;
+    /// The RPC and the expected fingerprint of an oplog read.
+    type OplogRead = (&'static str, Option<uuid::Uuid>);
 
     /// Rejects every invocation as `NotFound`, after first rejecting `routing_misses` of them as
     /// having reached an executor that does not own the agent's shard. With `accept` it accepts
@@ -4667,7 +4669,7 @@ mod rejection_mapping_tests {
         listing_pages: BTreeMap<String, GetWorkersMetadataSuccessResponse>,
         /// The RPC and the expected fingerprint of each oplog read, in call order. The first
         /// read of each RPC loses its response, so the client sends a replayable read again.
-        oplog_reads: Arc<std::sync::Mutex<Vec<(&'static str, Option<uuid::Uuid>)>>>,
+        oplog_reads: Arc<std::sync::Mutex<Vec<OplogRead>>>,
     }
 
     impl RejectingExecutor {
