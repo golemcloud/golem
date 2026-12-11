@@ -30,6 +30,7 @@
 
 use crate::error::service::MapServiceError;
 use golem_client::api::{WorkerClient, WorkerError};
+use golem_common::base_model::api;
 use golem_common::model::oplog::call_link::{AgentCall, AgentCallKind};
 use golem_common::model::oplog::host_functions::GolemEntityInvoke;
 use golem_common::model::oplog::{
@@ -89,8 +90,9 @@ pub enum CallTreeNodeState {
     /// The walk read the node and every call it made.
     Read,
     /// The scan budget of the server ran out before the walk found the invocation or read all
-    /// of its calls, or before it read whether the callee accepted a trigger or a schedule; or
-    /// the walk needed an entry larger than its entry limit.
+    /// of its calls, or before it read whether the callee accepted a trigger or a schedule; the
+    /// walk needed an entry larger than its entry limit; or the walk did not find the start of
+    /// the invocation, and entries of the agent's history expired.
     Partial,
     /// The reader may not read the oplog of the node's agent, or the agent does not exist.
     Opaque,
@@ -283,11 +285,19 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             }
         }
         let Some((start_index, operation)) = started else {
-            return Ok(Ok(if unread || search.next.is_some() {
-                CallTreeNodeState::Partial
-            } else {
-                CallTreeNodeState::NotStarted
-            }));
+            if unread || search.next.is_some() {
+                return Ok(Ok(CallTreeNodeState::Partial));
+            }
+            return Ok(
+                match self
+                    .history_expired(&incarnation, search.last_index)
+                    .await?
+                {
+                    Ok(true) => Ok(CallTreeNodeState::Partial),
+                    Ok(false) => Ok(CallTreeNodeState::NotStarted),
+                    Err(Denied) => Err(Denied),
+                },
+            );
         };
         slots[index].node.start_index = Some(start_index);
         if operation.is_some() {
@@ -475,6 +485,45 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     cursor = Some(next);
                 }
             }
+        }
+    }
+
+    /// Whether entries of the agent's history expired. A search without a cursor starts at the
+    /// retained start of the oplog, so it does not find the start of an invocation below it. The
+    /// server keeps the `Create` entry at index 1 readable, so the history expired when the entry
+    /// at index 2 did. The one-entry page omits a large entry.
+    async fn history_expired(
+        &self,
+        incarnation: &Incarnation,
+        last_index: u64,
+    ) -> anyhow::Result<Result<bool, Denied>> {
+        if last_index < 2 {
+            return Ok(Ok(false));
+        }
+        match self
+            .range_reads
+            .get_oplog(
+                &self.environment_id,
+                &incarnation.agent_id.0,
+                Some(2),
+                1,
+                None,
+                None,
+                None,
+                Some(&incarnation.fingerprint),
+                Some(2),
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(_) => Ok(Ok(false)),
+            Err(golem_client::Error::Item(WorkerError::Error400(body)))
+                if body.code == api::error_code::OPLOG_EXPIRED =>
+            {
+                Ok(Ok(true))
+            }
+            Err(error) => denied(error),
         }
     }
 

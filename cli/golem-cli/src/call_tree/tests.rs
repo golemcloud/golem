@@ -1247,3 +1247,50 @@ async fn an_unsettled_invocation_with_an_entry_over_the_entry_limit_is_partial()
         (CallTreeNodeState::Partial, Some(started))
     );
 }
+
+/// The entries of the agent expired up to after the start of the invocation. A search starts at
+/// the retained start of the oplog, so it does not find the start, and the walk cannot tell
+/// whether the invocation started.
+#[test]
+async fn an_invocation_whose_start_expired_is_partial() {
+    let root_agent = agent(1);
+    let invocation = Uuid::from_u128(0x10);
+    let missing = Uuid::from_u128(0x11);
+    let mut oplog = Oplog::new(root_agent);
+    oplog.started(invocation, "run");
+    oplog.settled(invocation);
+    let later = oplog.host_call(Owner::Anchor(1), "later work");
+    oplog.retained_start = later;
+    let server = FakeServer::new([(root_agent, oplog)]);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert_eq!(
+        (tree.root.state, tree.root.start_index),
+        (CallTreeNodeState::Partial, None)
+    );
+
+    // Only the `Create` entry expired, which is not the start of an invocation.
+    let mut oplog = Oplog::new(root_agent);
+    oplog.started(invocation, "run");
+    oplog.settled(invocation);
+    oplog.retained_start = 2;
+    let server = FakeServer::new([(root_agent, oplog)]);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(missing)),
+            10,
+        )
+        .await;
+
+    assert_eq!(
+        (tree.root.state, tree.root.start_index),
+        (CallTreeNodeState::NotStarted, None)
+    );
+}
