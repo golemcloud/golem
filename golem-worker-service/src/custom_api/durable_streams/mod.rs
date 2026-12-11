@@ -4,6 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
+mod access;
 mod append;
 mod encoding;
 mod expiry;
@@ -82,6 +83,7 @@ pub struct DurableStreamsHandler {
     long_poll_timeout: Duration,
     max_append_body_bytes: usize,
     forks: crate::config::DurableStreamsForksConfig,
+    route_authority: Arc<super::route_authority::RouteAuthority>,
 }
 
 impl DurableStreamsHandler {
@@ -90,6 +92,7 @@ impl DurableStreamsHandler {
         worker_service: Arc<WorkerService>,
         call_agent: Arc<CallAgentHandler>,
         config: &DurableStreamsConfig,
+        route_authority: Arc<super::route_authority::RouteAuthority>,
     ) -> Self {
         Self {
             worker_service,
@@ -98,6 +101,7 @@ impl DurableStreamsHandler {
             long_poll_timeout: config.long_poll_timeout,
             max_append_body_bytes: config.max_append_body_bytes,
             forks: config.forks.clone(),
+            route_authority,
         }
     }
 
@@ -671,6 +675,7 @@ mod tests {
             harness.worker_service.clone(),
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
+            crate::custom_api::route_authority::test_route_authority(),
         );
         let mut compiled = test_route(1, "/run", Some("PUT"), "typed");
         let RouteBehaviour::CallAgent(call) = &mut compiled.behavior else {
@@ -737,6 +742,7 @@ mod tests {
                 harness.durable_stream_reads.lock().unwrap().push_back(Some(
                     ReadStreamSlotSuccess {
                         invocation_key: Some(key.into()),
+                        agent_fingerprint: Some(Uuid::from_u128(1).into()),
                         content_type: "application/json".into(),
                         writable: true,
                         ..Default::default()
@@ -789,6 +795,7 @@ mod tests {
                 .unwrap()
                 .push_back(Some(ReadStreamSlotSuccess {
                     invocation_key: Some(key.into()),
+                    agent_fingerprint: Some(Uuid::from_u128(1).into()),
                     content_type: "application/json".into(),
                     writable: true,
                     tombstoned: rejected,
@@ -844,6 +851,7 @@ mod tests {
             harness.worker_service.clone(),
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
+            crate::custom_api::route_authority::test_route_authority(),
         );
         let mut compiled = test_route(1, "/run/invocations/{session}", Some("GET"), "typed");
         let RouteBehaviour::CallAgent(call) = &mut compiled.behavior else {
@@ -904,11 +912,16 @@ mod tests {
              slots: Vec<(&str, bool, bool, Option<ProtoTerminal>)>| {
                 let names = slots.iter().map(|(name, ..)| name.to_string()).collect();
                 let mut reads = harness.durable_stream_reads.lock().unwrap();
-                reads.push_back(Some(ReadStreamSlotSuccess {
+                let session = ReadStreamSlotSuccess {
                     slots: names,
                     outcome: outcome.clone(),
+                    invocation_key: Some(Uuid::from_u128(1).into()),
+                    agent_fingerprint: Some(Uuid::from_u128(2).into()),
                     ..Default::default()
-                }));
+                };
+                // The resolve before the decision, then the touching read.
+                reads.push_back(Some(session.clone()));
+                reads.push_back(Some(session));
                 for (_, closed, tombstoned, terminal) in slots {
                     reads.push_back(Some(ReadStreamSlotSuccess {
                         closed,
@@ -1020,6 +1033,7 @@ mod tests {
             harness.worker_service.clone(),
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
+            crate::custom_api::route_authority::test_route_authority(),
         );
         for (method, path) in [
             ("PUT", "/run"),
@@ -1100,6 +1114,7 @@ mod tests {
             harness.worker_service.clone(),
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
+            crate::custom_api::route_authority::test_route_authority(),
         );
         let valid = "0f8fad5b-d9cb-469f-a165-70867728950e";
         let uppercase = valid.to_uppercase();

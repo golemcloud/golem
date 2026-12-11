@@ -60,13 +60,19 @@ impl DurableStreamsHandler {
             anyhow::anyhow!("request resolved to undeclared stream slot '{slot}'")
         })?;
         if request.underlying.method() == Method::HEAD {
-            let read = self
+            let Some(read) = self
                 .read_slot(route, agent_id, &session, &slot, Vec::new(), 0, 0)
-                .await?;
-            return Ok(read
-                .map(|r| metadata_response(&r, true, declared_slot))
-                .transpose()?
-                .unwrap_or_else(|| response(StatusCode::NOT_FOUND)));
+                .await?
+            else {
+                return Ok(response(StatusCode::NOT_FOUND));
+            };
+            if let Some(denied) = self
+                .decide_read(request, route, behaviour, agent_id, &read, true)
+                .await?
+            {
+                return Ok(denied);
+            }
+            return metadata_response(&read, true, declared_slot);
         }
         if ["offset", "live", "cursor"].iter().any(|key| {
             request
@@ -90,6 +96,20 @@ impl DurableStreamsHandler {
             None => None,
         };
         let offset = single_query_param(request, "offset").unwrap_or("-1");
+        // The decision needs the slot's stream, so a read that changes nothing resolves it
+        // first; a denied read never refreshes the session's TTL.
+        let Some(resolved) = self
+            .read_slot(route, agent_id, &session, &slot, Vec::new(), 0, 0)
+            .await?
+        else {
+            return Ok(response(StatusCode::NOT_FOUND));
+        };
+        if let Some(denied) = self
+            .decide_read(request, route, behaviour, agent_id, &resolved, true)
+            .await?
+        {
+            return Ok(denied);
+        }
         let stream_key = format!("{}:{agent_id}:{session}:{slot}", route.route.environment_id);
         let permit = if live.is_some() {
             let route_key = route_stream_load_key(

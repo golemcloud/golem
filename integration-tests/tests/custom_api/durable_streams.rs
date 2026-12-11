@@ -1742,8 +1742,7 @@ async fn generated_session_location_and_manifest(
     let session = location
         .strip_prefix(&format!("{base}/invocations/"))
         .expect("Location must identify a session below the original method URL");
-    assert!(!session.is_empty());
-    assert!(!session.contains('/'));
+    assert_eq!(Uuid::parse_str(session)?.to_string(), session);
     let stream = format!("{location}/streams/$result");
     wait_for_closed(agent, &stream).await?;
     wait_for_outcome(agent, &location).await?;
@@ -1796,6 +1795,62 @@ async fn generated_session_location_and_manifest(
         conflict.json::<serde_json::Value>().await?["error"],
         "idempotency-key-conflict"
     );
+    assert_eq!(
+        read_json(agent, &stream).await?.value,
+        serde_json::json!(["message-0000", "message-0001"])
+    );
+
+    // A session ID that is not a canonical UUID cannot be created, so it names nothing.
+    for session in [
+        "not-a-uuid".to_string(),
+        Uuid::new_v4().to_string().to_uppercase(),
+    ] {
+        let path = format!("{base}/invocations/{session}");
+        let refused = create(agent, &format!("{path}?delay_ms=0")).await?;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{session}");
+        assert_no_invocation_receipt(&refused);
+        assert_eq!(
+            agent.head(&path).send().await?.status(),
+            StatusCode::NOT_FOUND,
+            "{session}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_re_created_agent_starts_a_new_invocation_for_an_old_session(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let name = format!("re-created-{}", Uuid::new_v4());
+    let session = Uuid::new_v4();
+    let location = format!("/durable-stream-agents/{name}/json/2/invocations/{session}");
+    let stream = format!("{location}/streams/$result");
+
+    let created = create(agent, &format!("{location}?delay_ms=0")).await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let first = assert_invocation_receipt(agent, &created).await?;
+    wait_for_closed(agent, &stream).await?;
+
+    // The session's invocation lives in the agent's oplog, so it goes with the agent.
+    let worker = derive_keyed_agent_id(
+        &agent.user,
+        &agent.component_id,
+        &agent_key!("DurableStreamAgent", name.clone()),
+    )
+    .await?;
+    agent.user.delete_worker(&worker).await?;
+    assert_eq!(
+        agent.head(&location).send().await?.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let created = create(agent, &format!("{location}?delay_ms=0")).await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let second = assert_invocation_receipt(agent, &created).await?;
+    assert_ne!(second, first);
+    wait_for_closed(agent, &stream).await?;
     assert_eq!(
         read_json(agent, &stream).await?.value,
         serde_json::json!(["message-0000", "message-0001"])
@@ -1925,8 +1980,10 @@ async fn scalar_argument_does_not_hide_named_output(
 async fn phantom_and_ephemeral_sessions_have_stable_distinct_identities(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
+    // One session ID on two routes names two sessions, each with its own agent.
+    let session = Uuid::new_v4().to_string();
+    let mut agents = Vec::new();
     for mode in ["phantom", "ephemeral"] {
-        let session = Uuid::new_v4().to_string();
         let base = format!("/{mode}-stream-agents/identity/first");
         let path = format!("{base}/invocations/{session}/streams/$result");
 
@@ -1965,7 +2022,9 @@ async fn phantom_and_ephemeral_sessions_have_stable_distinct_identities(
             first[1], second[1],
             "different sessions must address distinct {mode} agents"
         );
+        agents.push(first[1].clone());
     }
+    assert_ne!(agents[0], agents[1]);
     Ok(())
 }
 

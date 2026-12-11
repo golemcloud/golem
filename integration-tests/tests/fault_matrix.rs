@@ -1092,6 +1092,123 @@ mod rows {
         Ok(())
     }
 
+    /// Creates the session `location` and returns its invocation ID.
+    async fn create_session(
+        context: &HttpTestContext,
+        location: &str,
+        expected: StatusCode,
+    ) -> anyhow::Result<String> {
+        let created = context
+            .client
+            .put(context.base_url.join(location)?)
+            .send()
+            .await?;
+        ensure!(
+            created.status() == expected,
+            "session create returned {}, not {expected}",
+            created.status()
+        );
+        Ok(created
+            .headers()
+            .get("golem-invocation-id")
+            .context("the create has no invocation ID")?
+            .to_str()?
+            .to_string())
+    }
+
+    /// The manifest of the session `location` once its invocation has an outcome.
+    async fn ended_manifest(
+        context: &HttpTestContext,
+        location: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        within(PHASE, "the session outcome", async {
+            loop {
+                let response = context
+                    .client
+                    .get(context.base_url.join(location)?)
+                    .send()
+                    .await?;
+                if response.status() == StatusCode::OK {
+                    let manifest = response.json::<serde_json::Value>().await?;
+                    if !manifest["outcome"].is_null() {
+                        return Ok::<_, anyhow::Error>(manifest);
+                    }
+                }
+                tokio::time::sleep(DURABLE_READ_POLL).await;
+            }
+        })
+        .await?
+    }
+
+    #[test]
+    #[timeout("8 minutes")]
+    async fn durable_streams_create_retry_after_executor_kill_returns_the_same_invocation(
+        matrix: &Matrix,
+    ) -> anyhow::Result<()> {
+        let deps = &matrix.deps;
+        for fixture in durable_fixtures() {
+            let context = durable_context(deps, fixture).await?;
+            let run = next_run();
+            let session = uuid::Uuid::new_v4();
+            let location = format!(
+                "/fault-matrix/{session}/numbered/{run}/{COUNT}/invocations/{session}?delay_ms={PRODUCER_DELAY_MS}"
+            );
+            let first = create_session(&context, &location, StatusCode::CREATED).await?;
+            let before = kill_executors(deps).await?;
+            let effect = restart_executors(deps, before).await?;
+            let retried = within(PHASE, "the creating retry", async {
+                loop {
+                    match create_session(&context, &location, StatusCode::OK).await {
+                        Ok(id) => return id,
+                        Err(error) => {
+                            tracing::info!("the creating retry failed: {error}");
+                            tokio::time::sleep(DURABLE_READ_POLL).await;
+                        }
+                    }
+                }
+            })
+            .await?;
+            effect.ensure_happened()?;
+            ensure!(
+                retried == first,
+                "{}: the retry started invocation {retried}, not {first}",
+                fixture.sdk
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[timeout("8 minutes")]
+    async fn durable_streams_ended_session_keeps_its_manifest_after_executor_kill(
+        matrix: &Matrix,
+    ) -> anyhow::Result<()> {
+        let deps = &matrix.deps;
+        for fixture in durable_fixtures() {
+            let context = durable_context(deps, fixture).await?;
+            let run = next_run();
+            let session = uuid::Uuid::new_v4();
+            let location = format!("/fault-matrix/{session}/failing/{run}/2/invocations/{session}");
+            create_session(&context, &location, StatusCode::CREATED).await?;
+            let ended = ended_manifest(&context, &location).await?;
+            ensure!(
+                ended["streams"][0]["terminal"]["kind"] == "failed",
+                "{}: the failed slot shows {ended}",
+                fixture.sdk
+            );
+            let before = kill_executors(deps).await?;
+            let effect = restart_executors(deps, before).await?;
+            let reopened = ended_manifest(&context, &location).await?;
+            effect.ensure_happened()?;
+            ensure!(
+                reopened == ended,
+                "{}: the manifest changed from {ended} to {reopened}",
+                fixture.sdk
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     #[timeout("8 minutes")]
     async fn durable_streams_read_survives_worker_service_restart(

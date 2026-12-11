@@ -612,6 +612,7 @@ mod mounted_tests {
                     harness.worker_service.clone(),
                     Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
                     &crate::config::DurableStreamsConfig::default(),
+                    crate::custom_api::route_authority::test_route_authority(),
                 )),
                 oidc.clone(),
                 Arc::new(WebhookCallbackHandler::new(
@@ -978,6 +979,7 @@ mod mounted_tests {
             harness.worker_service.clone(),
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &config,
+            crate::custom_api::route_authority::test_route_authority(),
         );
         let mut route = test_route(
             1,

@@ -1956,14 +1956,14 @@ fn durable_stream_routes() -> CompiledRoutes {
             route(
                 route_id_offset + 4,
                 HttpMethod::Method(golem_schema::http::HttpMethod::Delete(Default::default())),
-                slot_path,
+                slot_path.clone(),
                 RequestBodySchema::Unused,
                 behaviour.clone(),
             ),
             route(
                 route_id_offset + 5,
                 HttpMethod::Method(golem_schema::http::HttpMethod::Delete(Default::default())),
-                session_path,
+                session_path.clone(),
                 RequestBodySchema::Unused,
                 behaviour.clone(),
             ),
@@ -1986,6 +1986,58 @@ fn durable_stream_routes() -> CompiledRoutes {
                 HttpMethod::Method(golem_schema::http::HttpMethod::Delete(Default::default())),
                 fork_slot_path,
                 RequestBodySchema::Unused,
+                behaviour.clone(),
+            ),
+            route(
+                route_id_offset + 9,
+                HttpMethod::Method(golem_schema::http::HttpMethod::Put(Default::default())),
+                session_path.clone(),
+                RequestBodySchema::JsonBody {
+                    expected: CompiledSchema {
+                        graph: SchemaGraph::anonymous(SchemaType::record(vec![])),
+                    },
+                },
+                behaviour.clone(),
+            ),
+            route(
+                route_id_offset + 10,
+                HttpMethod::Method(golem_schema::http::HttpMethod::Get(Default::default())),
+                session_path.clone(),
+                RequestBodySchema::Unused,
+                behaviour.clone(),
+            ),
+            route(
+                route_id_offset + 11,
+                HttpMethod::Method(golem_schema::http::HttpMethod::Put(Default::default())),
+                slot_path.clone(),
+                RequestBodySchema::Unused,
+                behaviour.clone(),
+            ),
+            route(
+                route_id_offset + 12,
+                HttpMethod::Method(golem_schema::http::HttpMethod::Head(Default::default())),
+                session_path,
+                RequestBodySchema::Unused,
+                behaviour.clone(),
+            ),
+            route(
+                route_id_offset + 13,
+                HttpMethod::Method(golem_schema::http::HttpMethod::Head(Default::default())),
+                slot_path,
+                RequestBodySchema::Unused,
+                behaviour.clone(),
+            ),
+            route(
+                route_id_offset + 14,
+                HttpMethod::Method(golem_schema::http::HttpMethod::Put(Default::default())),
+                vec![PathSegment::Literal {
+                    value: prefix.into(),
+                }],
+                RequestBodySchema::JsonBody {
+                    expected: CompiledSchema {
+                        graph: SchemaGraph::anonymous(SchemaType::record(vec![])),
+                    },
+                },
                 behaviour,
             ),
         ]
@@ -1996,7 +2048,7 @@ fn durable_stream_routes() -> CompiledRoutes {
     policy.allow_stream_delete = true;
     policy.allow_invocation_delete = true;
     let mut routes = route_family("stream", 0, behaviour);
-    routes.extend(route_family("writable", 10, permissive_behaviour));
+    routes.extend(route_family("writable", 20, permissive_behaviour));
 
     CompiledRoutes {
         account_id: AccountId::new(),
@@ -2009,8 +2061,14 @@ fn durable_stream_routes() -> CompiledRoutes {
 }
 
 fn request_handler_and_harness() -> (RequestHandler, InvocationHarness) {
+    request_handler_and_harness_with(crate::custom_api::route_authority::test_route_authority())
+}
+
+fn request_handler_and_harness_with(
+    route_authority: Arc<crate::custom_api::route_authority::RouteAuthority>,
+) -> (RequestHandler, InvocationHarness) {
     let harness = invocation_harness();
-    let handler = request_handler_with_worker(
+    let handler = request_handler_with_authority(
         RouteResolver::new(
             &RouteResolverConfig {
                 router_cache_max_capacity: 1,
@@ -2024,6 +2082,7 @@ fn request_handler_and_harness() -> (RequestHandler, InvocationHarness) {
             golem_service_base::storage::blob::memory::InMemoryBlobStorage::new(),
         ))),
         harness.worker_service.clone(),
+        route_authority,
     );
     (handler, harness)
 }
@@ -2109,6 +2168,20 @@ fn request_handler_with_worker(
     initial_files: Arc<InitialAgentFilesService>,
     worker_service: Arc<crate::service::worker::WorkerService>,
 ) -> RequestHandler {
+    request_handler_with_authority(
+        route_resolver,
+        initial_files,
+        worker_service,
+        crate::custom_api::route_authority::test_route_authority(),
+    )
+}
+
+fn request_handler_with_authority(
+    route_resolver: RouteResolver,
+    initial_files: Arc<InitialAgentFilesService>,
+    worker_service: Arc<crate::service::worker::WorkerService>,
+    route_authority: Arc<crate::custom_api::route_authority::RouteAuthority>,
+) -> RequestHandler {
     RequestHandler::new(
         Arc::new(route_resolver),
         Arc::new(CallAgentHandler::new(worker_service.clone())),
@@ -2116,6 +2189,7 @@ fn request_handler_with_worker(
             worker_service.clone(),
             Arc::new(CallAgentHandler::new(worker_service.clone())),
             &crate::config::DurableStreamsConfig::default(),
+            route_authority,
         )),
         Arc::new(OidcHandler::new(
             Arc::new(UnusedSessionStore),
@@ -2517,7 +2591,7 @@ async fn durable_stream_operation_policy_is_isolated_per_route_family() {
         .unwrap();
     assert_eq!(environment, expected_environment.to_string());
     assert_eq!(revision, DeploymentRevision::INITIAL.to_string());
-    assert_eq!(route, "11");
+    assert_eq!(route, "21");
 
     let response = handler.handle_request(request("stream")).await.unwrap();
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -2853,6 +2927,8 @@ async fn durable_stream_successful_fork_preserves_partial_utf8_byte_prefix() {
         head_offset: origin.as_bytes().to_vec(),
         stream_identity: "forked-stream".into(),
         writable: true,
+        invocation_key: Some(uuid::Uuid::from_u128(1).into()),
+        agent_fingerprint: Some(uuid::Uuid::from_u128(2).into()),
         ..Default::default()
     };
     let page = ReadStreamSlotSuccess {
@@ -2870,7 +2946,8 @@ async fn durable_stream_successful_fork_preserves_partial_utf8_byte_prefix() {
             sub_offset: 2,
             ..Default::default()
         },
-        vec![metadata, page],
+        // The fork, then the GET's resolve and its read.
+        vec![metadata.clone(), metadata, page],
     );
 
     let fork_path = format!("/writable/forks/{fork}/invocations/{session}/streams/requests");
@@ -3475,4 +3552,342 @@ async fn ordinary_traffic_lazy_openapi_corpus() {
         serde_json::json!(observed),
         case["expect"]["provider_calls"]
     );
+}
+
+/// Records each decision and denies it as an unknown target, as a card model that denies would.
+#[derive(Default)]
+struct RecordingDenier {
+    requests: std::sync::Mutex<Vec<golem_common::model::authority::AuthorizationRequest>>,
+}
+
+#[async_trait]
+impl golem_service_base::model::auth::Authorizer for RecordingDenier {
+    async fn decide(
+        &self,
+        request: &golem_common::model::authority::AuthorizationRequest,
+    ) -> golem_common::model::authority::Decision {
+        self.requests.lock().unwrap().push(request.clone());
+        let kind = request.operation.parts()[0]
+            .target
+            .kind()
+            .designated_kind()
+            .unwrap();
+        golem_common::model::authority::Decision::Deny(
+            golem_common::model::authority::Denial::LooksUnknown { kind },
+        )
+    }
+
+    async fn filter(
+        &self,
+        _: &golem_common::model::authority::AuthorizationRequest,
+        _: Vec<golem_common::model::authority::Target>,
+    ) -> Vec<golem_common::model::authority::Target> {
+        Vec::new()
+    }
+
+    async fn scope(
+        &self,
+        _: &golem_common::model::authority::AuthorizationRequest,
+    ) -> golem_common::model::authority::Scope {
+        golem_common::model::authority::Scope::default()
+    }
+}
+
+/// A request handler whose route authority denies every decision, with the audit records of
+/// those denials.
+fn denying_request_handler() -> (
+    RequestHandler,
+    InvocationHarness,
+    Arc<RecordingDenier>,
+    Arc<crate::service::worker::test_audit::TestAuditSink>,
+) {
+    use crate::service::worker::test_audit::{TestAuditSink, audit_into};
+    let denier = Arc::new(RecordingDenier::default());
+    let sink = TestAuditSink::keeping();
+    let (handler, harness) = request_handler_and_harness_with(Arc::new(
+        crate::custom_api::route_authority::RouteAuthority::new(
+            denier.clone(),
+            audit_into(sink.clone()),
+        ),
+    ));
+    (handler, harness, denier, sink)
+}
+
+fn durable_stream_request(method: http::Method, path: &str) -> poem::RequestBuilder {
+    Request::builder()
+        .method(method)
+        .uri(format!("http://ds.example{path}").parse().unwrap())
+        .header(http::header::HOST, "ds.example")
+        .header("x-golem-session", "{}")
+        .header(http::header::ORIGIN, "https://client.example")
+}
+
+/// The status, the headers except `date`, and the body of `response`.
+async fn answer(response: poem::Response) -> (StatusCode, Vec<(String, String)>, Vec<u8>) {
+    let status = response.status();
+    let mut headers = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| *name != http::header::DATE)
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_string()))
+        .collect::<Vec<_>>();
+    headers.sort();
+    let body = response.into_body().into_bytes().await.unwrap().to_vec();
+    (status, headers, body)
+}
+
+/// A session that the executor knows, with its invocation and the fingerprint of its agent.
+fn resolved_session(
+    stream_id: Option<uuid::Uuid>,
+) -> golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
+    golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
+        invocation_key: Some(uuid::Uuid::from_u128(0x1a).into()),
+        agent_fingerprint: Some(uuid::Uuid::from_u128(0xf1).into()),
+        stream_id: stream_id.map(Into::into),
+        content_type: "application/json".into(),
+        writable: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+async fn a_denied_durable_stream_request_answers_as_a_never_created_session() {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission;
+    let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    let session_path = format!("/stream/invocations/{session}");
+
+    let (handler, harness) = request_handler_and_harness();
+    harness.script_durable_stream_reads(vec![None]);
+    let unknown = answer(
+        handler
+            .handle_request(durable_stream_request(http::Method::GET, &session_path).finish())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+    assert!(
+        unknown
+            .1
+            .iter()
+            .any(|(name, _)| name == "access-control-allow-origin")
+    );
+
+    // A creating request names nothing that exists, so it differs from the never-created
+    // session's read only in the headers that CORS exposes, which come from the route's method.
+    let (handler, harness, _, sink) = denying_request_handler();
+    let created = handler
+        .handle_request(
+            durable_stream_request(http::Method::PUT, &session_path)
+                .content_type("application/json")
+                .body("{}"),
+        )
+        .await
+        .unwrap();
+    let exposed = "access-control-expose-headers";
+    let without_exposed =
+        |(status, headers, body): (StatusCode, Vec<(String, String)>, Vec<u8>)| {
+            let headers = headers
+                .into_iter()
+                .filter(|(name, _)| name != exposed)
+                .collect::<Vec<_>>();
+            (status, headers, body)
+        };
+    let created = answer(created).await;
+    assert!(created.1.contains(&(
+        exposed.to_string(),
+        "Golem-Invocation-Id, Golem-Environment-Id, Allow, Retry-After".to_string()
+    )));
+    assert_eq!(without_exposed(created), without_exposed(unknown.clone()));
+    assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+    let records = sink.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].operation, "invoke-agent");
+
+    // Only the read that changes nothing runs before the decision.
+    harness.script_durable_stream_reads(vec![Some(resolved_session(None))]);
+    let manifest = handler
+        .handle_request(durable_stream_request(http::Method::GET, &session_path).finish())
+        .await
+        .unwrap();
+    assert_eq!(answer(manifest).await, unknown);
+    assert!(harness.durable_stream_reads.lock().unwrap().is_empty());
+    assert_eq!(
+        *harness.durable_stream_read_admissions.lock().unwrap(),
+        vec![StreamSlotReadAdmission::Head as i32]
+    );
+    let records = sink.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].operation, "read-invocation");
+}
+
+#[test]
+async fn each_durable_stream_request_decides_its_own_operation_and_target() {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission;
+    use golem_common::model::authority::{
+        CatalogOperation, InvocationOwner, InvocationTarget, Resource, StreamTarget, Target,
+    };
+    use golem_common::model::durable_stream::StreamId;
+    use golem_common::model::{AgentFingerprint, InvocationId};
+
+    let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    let session_path = format!("/stream/invocations/{session}");
+    let (handler, harness, denier, _) = denying_request_handler();
+    let decided = || {
+        let mut requests = denier.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let operation = requests.pop().unwrap().operation;
+        assert_eq!(operation.parts().len(), 1);
+        let part = operation.parts()[0].clone();
+        (operation.name(), part.resource, part.target)
+    };
+    let create = || async {
+        let response = handler
+            .handle_request(
+                durable_stream_request(http::Method::PUT, &session_path)
+                    .content_type("application/json")
+                    .body("{}"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    };
+
+    // A start names the agent, with no fingerprint while the agent does not exist.
+    create().await;
+    let (name, resource, target) = decided();
+    assert_eq!(name, CatalogOperation::InvokeAgent);
+    assert_eq!(resource, Resource::Method("stream".to_string()));
+    let Target::Agent(agent) = target else {
+        panic!("a start decides on the agent")
+    };
+    assert_eq!(agent.agent_type, AgentTypeName("oracle-agent".to_string()));
+    assert_eq!(agent.fingerprint, None);
+    let agent_id = agent.agent_id;
+
+    // A start on the base route, which generates its session, decides the same way.
+    let response = handler
+        .handle_request(
+            durable_stream_request(http::Method::PUT, "/stream")
+                .content_type("application/json")
+                .body("{}"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let (name, resource, target) = decided();
+    assert_eq!(name, CatalogOperation::InvokeAgent);
+    assert_eq!(resource, Resource::Method("stream".to_string()));
+    assert!(matches!(target, Target::Agent(_)));
+
+    // Once the agent exists, the start names its current fingerprint.
+    let key = golem_common::model::agent::AgentKey::new(
+        AgentTypeName("oracle-agent".into()),
+        golem_common::schema::TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::record(vec![])),
+            golem_common::schema::SchemaValue::Record { fields: vec![] },
+        ),
+    )
+    .unwrap();
+    let keyed = harness.add_keyed_agent(&key);
+    let mut metadata = harness.metadata.lock().unwrap().remove(&keyed).unwrap();
+    metadata.agent_id = agent_id;
+    let fingerprint = metadata.fingerprint;
+    harness.metadata.lock().unwrap().insert(agent_id, metadata);
+    create().await;
+    let (_, _, target) = decided();
+    let Target::Agent(agent) = target else {
+        panic!("a start decides on the agent")
+    };
+    assert_eq!(agent.fingerprint, Some(fingerprint));
+
+    let invocation = InvocationTarget {
+        invocation_id: InvocationId(uuid::Uuid::from_u128(0x1a)),
+        owner: InvocationOwner::Agent(golem_common::model::authority::AgentTarget {
+            fingerprint: Some(AgentFingerprint(uuid::Uuid::from_u128(0xf1))),
+            ..agent
+        }),
+    };
+    let stream_id = uuid::Uuid::from_u128(0x5);
+    let read_stream = Target::Stream(StreamTarget {
+        stream_id: StreamId(stream_id),
+        owner: invocation.clone(),
+    });
+    let read_invocation = Target::Invocation(invocation);
+    let slot_path = format!("{session_path}/streams/requests");
+    for (method, path, stream, operation, target) in [
+        (
+            http::Method::GET,
+            &session_path,
+            Some(stream_id),
+            CatalogOperation::ReadInvocation,
+            &read_invocation,
+        ),
+        (
+            http::Method::HEAD,
+            &session_path,
+            Some(stream_id),
+            CatalogOperation::ReadInvocation,
+            &read_invocation,
+        ),
+        (
+            http::Method::GET,
+            &slot_path,
+            Some(stream_id),
+            CatalogOperation::ReadStream,
+            &read_stream,
+        ),
+        (
+            http::Method::HEAD,
+            &slot_path,
+            Some(stream_id),
+            CatalogOperation::ReadStream,
+            &read_stream,
+        ),
+        (
+            http::Method::PUT,
+            &slot_path,
+            Some(stream_id),
+            CatalogOperation::ReadStream,
+            &read_stream,
+        ),
+        // A value slot, or a slot of a session that never started, has no stream.
+        (
+            http::Method::GET,
+            &slot_path,
+            None,
+            CatalogOperation::ReadInvocation,
+            &read_invocation,
+        ),
+        (
+            http::Method::PUT,
+            &slot_path,
+            None,
+            CatalogOperation::ReadInvocation,
+            &read_invocation,
+        ),
+    ] {
+        harness.script_durable_stream_reads(vec![Some(resolved_session(stream))]);
+        let response = handler
+            .handle_request(
+                durable_stream_request(method.clone(), path)
+                    .content_type("application/json")
+                    .finish(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        assert!(harness.durable_stream_reads.lock().unwrap().is_empty());
+        assert_eq!(
+            std::mem::take(&mut *harness.durable_stream_read_admissions.lock().unwrap()),
+            vec![StreamSlotReadAdmission::Head as i32],
+            "{method} {path}"
+        );
+        assert_eq!(
+            decided(),
+            (operation, Resource::None, target.clone()),
+            "{method} {path} {stream:?}"
+        );
+    }
+    assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
 }

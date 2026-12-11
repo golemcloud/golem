@@ -3412,6 +3412,25 @@ impl WorkerService {
         Ok((registered, component))
     }
 
+    /// The fingerprint of the agent's current lifetime, or `None` when the agent does not exist.
+    /// An internal read, such as for the target of a route's access decision, that is not itself
+    /// decided.
+    pub async fn current_agent_fingerprint(
+        &self,
+        agent_id: &AgentId,
+        environment_id: EnvironmentId,
+    ) -> WorkerResult<Option<AgentFingerprint>> {
+        match self
+            .worker_client
+            .get_metadata(agent_id, environment_id, false, AuthCtx::System)
+            .await
+        {
+            Ok(existing) => Ok(Some(existing.metadata.fingerprint)),
+            Err(error) if is_agent_not_found(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The target of an invocation of `operation` from an internal caller that names the agent
     /// by the component that implements its type and by its constructor, such as an HTTP route
     /// or an MCP tool, with the agent that `binding` selects. Returns the target, the deployed

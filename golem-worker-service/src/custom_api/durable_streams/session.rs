@@ -60,6 +60,22 @@ impl DurableStreamsHandler {
         session: &str,
         expiry_policy: Option<StreamSessionExpiryPolicy>,
     ) -> Result<CreateStreamSessionSuccess, RequestHandlerError> {
+        let start = self
+            .invocation_start(request, route, behaviour, target, session)
+            .await?;
+        self.create_started(request, route, target, session, expiry_policy, start)
+            .await
+    }
+
+    /// The invocation that a creating request starts, from its URL and body.
+    async fn invocation_start(
+        &self,
+        request: &mut RichRequest,
+        route: &ResolvedRouteEntry,
+        behaviour: &CallAgentBehaviour,
+        target: &RoutedTarget,
+        session: &str,
+    ) -> Result<InvocationStart, RequestHandlerError> {
         let body = request.parse_request_body(&behaviour.body).await?;
         let args = self
             .call_agent
@@ -137,6 +153,18 @@ impl DurableStreamsHandler {
             origin_invocation: None,
         };
         target.apply(&mut start);
+        Ok(start)
+    }
+
+    async fn create_started(
+        &self,
+        request: &mut RichRequest,
+        route: &ResolvedRouteEntry,
+        target: &RoutedTarget,
+        session: &str,
+        expiry_policy: Option<StreamSessionExpiryPolicy>,
+        start: InvocationStart,
+    ) -> Result<CreateStreamSessionSuccess, RequestHandlerError> {
         let created = self
             .worker_service
             .create_stream_session(
@@ -175,8 +203,17 @@ impl DurableStreamsHandler {
         session: &str,
         expiry_policy: Option<StreamSessionExpiryPolicy>,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
+        let start = self
+            .invocation_start(request, route, behaviour, target, session)
+            .await?;
+        if let Some(denied) = self
+            .decide_start(request, route, behaviour, &target.agent_id)
+            .await?
+        {
+            return Ok(denied);
+        }
         let created = self
-            .create(request, route, behaviour, target, session, expiry_policy)
+            .create_started(request, route, target, session, expiry_policy, start)
             .await?;
         let mut result = response(created_status(created.replayed));
         result.headers.insert(
@@ -228,6 +265,12 @@ impl DurableStreamsHandler {
                 .read_slot(route, agent_id, session, slot, Vec::new(), 0, 0)
                 .await?
             {
+                if let Some(denied) = self
+                    .decide_read(request, route, behaviour, agent_id, &metadata, true)
+                    .await?
+                {
+                    return Ok(denied);
+                }
                 if !policies_match(&metadata.expiry_policy, &expiry_policy) {
                     return Ok(response(StatusCode::CONFLICT));
                 }
@@ -289,9 +332,22 @@ impl DurableStreamsHandler {
                 return Ok(response(StatusCode::BAD_REQUEST));
             }
         }
-        let created = self
-            .create(request, route, behaviour, target, session, expiry_policy)
-            .await?;
+        let created = if slot.is_some() {
+            self.create(request, route, behaviour, target, session, expiry_policy)
+                .await?
+        } else {
+            let start = self
+                .invocation_start(request, route, behaviour, target, session)
+                .await?;
+            if let Some(denied) = self
+                .decide_start(request, route, behaviour, agent_id)
+                .await?
+            {
+                return Ok(denied);
+            }
+            self.create_started(request, route, target, session, expiry_policy, start)
+                .await?
+        };
         match slot {
             Some(slot) => match self
                 .read_slot_admitted(
@@ -370,25 +426,40 @@ impl DurableStreamsHandler {
         agent_id: &AgentId,
         session: &str,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
-        let read = self
-            .read_slot_admitted(
-                route,
-                agent_id,
-                session,
-                "",
-                Vec::new(),
-                0,
-                0,
-                if request.underlying.method() == Method::HEAD {
-                    StreamSlotReadAdmission::Head
-                } else {
-                    StreamSlotReadAdmission::TouchingOriginGet
-                },
-                None,
-            )
-            .await?;
-        let Some(read) = read else {
+        // The decision needs the session's invocation, so a read that changes nothing resolves
+        // it first; a denied read never refreshes the session's TTL.
+        let Some(resolved) = self
+            .read_slot(route, agent_id, session, "", Vec::new(), 0, 0)
+            .await?
+        else {
             return Ok(response(StatusCode::NOT_FOUND));
+        };
+        if let Some(denied) = self
+            .decide_read(request, route, behaviour, agent_id, &resolved, false)
+            .await?
+        {
+            return Ok(denied);
+        }
+        let read = if request.underlying.method() == Method::HEAD {
+            resolved
+        } else {
+            let Some(read) = self
+                .read_slot_admitted(
+                    route,
+                    agent_id,
+                    session,
+                    "",
+                    Vec::new(),
+                    0,
+                    0,
+                    StreamSlotReadAdmission::TouchingOriginGet,
+                    None,
+                )
+                .await?
+            else {
+                return Ok(response(StatusCode::NOT_FOUND));
+            };
+            read
         };
         let mut streams = Vec::new();
         let mut closed = !read.queued;

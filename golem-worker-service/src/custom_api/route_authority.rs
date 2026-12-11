@@ -73,6 +73,15 @@ impl RouteAuthority {
     }
 }
 
+/// The production route authority, with its audit records kept in memory.
+#[cfg(test)]
+pub(crate) fn test_route_authority() -> Arc<RouteAuthority> {
+    use crate::service::worker::test_audit::{TestAuditSink, audit_into};
+    Arc::new(RouteAuthority::compatibility(audit_into(
+        TestAuditSink::keeping(),
+    )))
+}
+
 /// The compatibility answer for route requests: every route path ran as `AuthCtx::System` in
 /// 1.6, and on such a path the compatibility authorizer allows (A25). The 2.0 card model replaces
 /// it at the switch.

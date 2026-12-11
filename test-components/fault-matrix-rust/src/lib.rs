@@ -67,6 +67,7 @@ pub trait FaultMatrixFixture {
     #[endpoint(put = "/numbered/{run}/{count}?delay_ms={delay_ms}")]
     fn produce_paced(&self, run: u32, count: u32, delay_ms: u64) -> AgentStream<u32>;
 
+    #[endpoint(put = "/failing/{run}/{fail_after}")]
     fn produce_then_fail(&self, run: u32, fail_after: u32) -> AgentStream<u32>;
 
     async fn consume(&self, input: AgentStream<u32>) -> Vec<u32>;
