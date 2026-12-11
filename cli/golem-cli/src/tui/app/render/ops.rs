@@ -4709,7 +4709,7 @@ pub(in crate::tui::app) fn build_ops_agent_details_lines(
         Line::default(),
     ];
     if let Some(agent) = agent {
-        let value_width = width.saturating_sub(12) as usize;
+        let value_width = usize::from(width.saturating_sub(12)).max(1);
         for (label, value) in [
             ("AgentID", agent.agent_id.as_str()),
             ("Key", agent.agent_key.as_deref().unwrap_or("-")),
@@ -4718,7 +4718,17 @@ pub(in crate::tui::app) fn build_ops_agent_details_lines(
             for (index, line) in formatted
                 .lines()
                 .flat_map(|line| {
-                    wrap_styled_line(Line::from(agent_id_line_spans(line)), value_width)
+                    let content = line.trim_start();
+                    let indent = (line.len() - content.len()).min(value_width - 1);
+                    wrap_styled_line(
+                        Line::from(agent_id_line_spans(content)),
+                        value_width - indent,
+                    )
+                    .into_iter()
+                    .map(move |mut line| {
+                        line.spans.insert(0, Span::raw(" ".repeat(indent)));
+                        line
+                    })
                 })
                 .enumerate()
             {

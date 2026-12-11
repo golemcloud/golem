@@ -599,17 +599,19 @@ case-insensitive literal type-ahead over those two fields, keeps the match count
 visible, and uses `ctrl+u` to clear the query. Popup selection rails always use
 the accent foreground independently of the selected-row background.
 
-Agents Overview offers AgentID, Status, Type, Component, Revision, Pending, and
-Created at. AgentID and Status are required; Type and Component are shown by
-default; Revision, Pending, and Created at are optional and initially hidden.
-AgentID ellipsizes in the table and uses the structured full-value formatter in
-Details. Pointer hit testing uses the persisted visible window, so selecting a
-visible row does not move it to a different screen position.
+Agents Overview offers AgentID, Key, Status, Type, Component, Revision, Pending,
+and Created at. AgentID and Status are required; Key, Type and Component are
+shown by default; Revision, Pending, and Created at are optional and initially
+hidden. AgentID is the UUID used for actions. Key is the optional rendered key;
+unkeyed agents show `-`. AgentID and Key ellipsize in the table and use the
+structured full-value formatter in Details. Pointer hit testing uses the
+persisted visible window, so selecting a visible row does not move it to a
+different screen position.
 
 Paged collections show two different query layers in a shared query/status
 bar. `Dataset` names the exact server-side component/type restriction. `Find`
 names a local, case-insensitive literal substring query over one explicit field:
-AgentID by default, Component, or Agent type. There is no ambiguous `All fields`
+AgentID by default, Key, Component, or Agent type. There is no ambiguous `All fields`
 scope, fuzzy subsequence matching, or relevance reordering; matching rows retain
 their loaded order. The bar reports
 the real loaded count and `more available` whenever any server cursor remains;

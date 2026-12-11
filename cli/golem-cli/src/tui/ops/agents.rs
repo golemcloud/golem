@@ -46,7 +46,7 @@ pub(in crate::tui) const AGENT_COLUMNS: [PaneTableColumn<'static>; 8] = [
     PaneTableColumn {
         id: "key",
         title: "Key",
-        minimum_width: 18,
+        minimum_width: 12,
         width: 32,
         alignment: Alignment::Left,
         required: false,

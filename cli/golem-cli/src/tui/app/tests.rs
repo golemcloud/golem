@@ -2175,6 +2175,28 @@ fn agent_key_search_keeps_uuid_identity_and_excludes_unkeyed_agents() {
             line.to_string().split_whitespace().collect::<Vec<_>>() == ["Key", "-"]
         })
     );
+
+    let mut agent = filtered[0].clone();
+    agent.agent_key = Some(
+        r#"ShoppingCart(user: "a-fairly-long-user-identifier", items: ["one", "two", "three"])"#
+            .to_string(),
+    );
+    let details = build_ops_agent_details_lines(Some(&agent), 0, &BTreeMap::new(), None, 52);
+    let key_lines = details
+        .iter()
+        .skip_while(|line| !line.to_string().starts_with("Key"))
+        .take_while(|line| !line.to_string().starts_with("Status"))
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        key_lines,
+        [
+            "Key         ShoppingCart(",
+            "              user: \"a-fairly-long-user-identifier\",",
+            "              items: [\"one\", \"two\", \"three\"]",
+            "            )",
+        ]
+    );
 }
 
 #[test]
@@ -5818,7 +5840,7 @@ fn tight_agent_tables_reserve_more_width_for_agent_id() {
     let resolved = responsive_table_columns(&AGENT_COLUMNS, rows, &state, 48);
 
     assert_eq!(resolved[0].width, 18);
-    assert!(resolved[0].width >= resolved[1].width);
+    assert!(resolved[0].width > resolved[1].width);
     assert!(resolved[0].width > resolved[2].width);
     assert!(resolved[0].width > resolved[3].width);
 }

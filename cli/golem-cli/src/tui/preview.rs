@@ -584,13 +584,14 @@ mod tests {
         assert!(text.contains("Agents"));
         assert!(text.contains("CheckoutAgent(\"cart-17\")"));
         assert!(text.contains("00000007-0000-8000-8000-"));
+        assert!(text.contains("OrderAgent"));
     }
 
     #[test]
     fn destination_fixtures_contain_meaningful_ready_state() {
         for (case_id, expected) in [
-            ("ops-agents-key-search", "CART-17"),
-            ("ops-agents-unkeyed", "OrderAgent"),
+            ("ops-agents-key-search", "1/2 loaded matches"),
+            ("ops-agents-unkeyed", "\"agentKey\": null"),
             ("ops-agent-detail", "Agent type metadata"),
             ("ops-ssh", "logs/agent.log"),
             ("ops-oplog", "payment provider timed out"),
@@ -605,6 +606,10 @@ mod tests {
             let text =
                 buffer_text(&render_preview_buffer(case_id, case.width, case.height).unwrap());
             assert!(text.contains(expected), "{case_id}: {text}");
+            if case_id == "ops-agents-key-search" {
+                assert!(text.contains("CheckoutAgent(\"cart-17\")"), "{text}");
+                assert!(!text.contains("OrderAgent"), "{text}");
+            }
         }
     }
 
