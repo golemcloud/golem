@@ -24,7 +24,7 @@ use golem_api_grpc::proto::golem::worker::{
 use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::card::{CardId, ScopeCard};
+use golem_common::model::card::{CardId, ScopeCard, parse_polymorphic_permission};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::oplog::{
@@ -3847,8 +3847,13 @@ async fn the_late_end_of_a_settled_invocation_keeps_the_caller_of_a_newer_invoca
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
+    // The wallet lists a lent scope card only to an agent that may inspect cards.
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .grant(
+            "SharedTally",
+            [parse_polymorphic_permission("card(*) @ * : inspect : *")?],
+        )
         .store()
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
