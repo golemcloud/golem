@@ -461,6 +461,15 @@ revoked/reassigned shard, or an oplog write refused on the shard epoch), and ins
 reconstructing, that generation is retired — stopped without writing its status, dropped from
 this executor and never restarted — and the executor that now holds the shard reconstructs it.
 
+Memory admission compares the larger of measured usage and granted memory with the usable ceiling.
+After an idle-then-warm eviction pass reports any reclaimed bytes, it rechecks the atomic reservation
+every 10 ms for up to 150 ms, including a final check at the deadline, without another eviction pass.
+The cached probe and resident-page release can lag a stop; the eviction tally never grants capacity.
+No reclamation adds no wait. Persistent pressure returns to the startup backoff, or a growth refusal.
+Cancellation during this observation window owns no new reservation; successful admission returns
+its `MemoryGrant` without another await. The window bounds observation after eviction, not eviction
+duration or scheduler delay. Owner: `services/active_agents/admission/mod.rs`.
+
 Eviction (`EvictionClass::{LoadedIdle, WarmRunnable}`) never unloads a worker that is executing or
 holds non-durable in-memory work. A `WarmRunnable` eviction starts the worker again in a spawned
 task (`stop_if_evictable_with_outcome`): the callers of its pending invocations already started it

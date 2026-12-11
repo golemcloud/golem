@@ -478,6 +478,162 @@ async fn rejects_when_nothing_can_be_freed() {
     assert_eq!(state.lock().unwrap().usage(), 950);
 }
 
+/// Observes reclamation only once its delayed measurement becomes available.
+#[derive(Debug)]
+struct LaggingProbe {
+    observes_release_at: Option<tokio::time::Instant>,
+}
+
+impl MemoryProbe for LaggingProbe {
+    fn snapshot(&self) -> MemorySnapshot {
+        MemorySnapshot {
+            limit_bytes: 1000,
+            current_bytes: if self
+                .observes_release_at
+                .is_some_and(|at| tokio::time::Instant::now() >= at)
+            {
+                100
+            } else {
+                950
+            },
+        }
+    }
+}
+
+struct ReportedEviction {
+    freed: u64,
+    idle_passes: AtomicU64,
+}
+
+#[async_trait::async_trait]
+#[golem_async_trait::region_simple]
+impl EvictionSource for ReportedEviction {
+    async fn evict_at_most(&self, priority: EvictionPriority, _needed_bytes: u64) -> u64 {
+        if priority == EvictionPriority::Idle {
+            self.idle_passes.fetch_add(1, Ordering::Relaxed);
+            self.freed
+        } else {
+            0
+        }
+    }
+}
+
+#[test]
+fn post_eviction_admission_waits_for_observed_headroom_with_a_deadline() {
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            // A one-byte report is deliberately smaller than the 50-byte shortfall:
+            // any positive reclamation warrants waiting, but never authorizes admission.
+            for (release_ms, freed, expected_ms, admitted) in [
+                (Some(35), 100, 40, true),
+                (Some(100), 1, 100, true),
+                (Some(150), 100, 150, true),
+                (Some(151), 100, 150, false),
+                (None, 100, 150, false),
+                (Some(35), 0, 0, false),
+            ] {
+                let start = Instant::now();
+                let controller = Arc::new(AdmissionController::new(
+                    Box::new(LaggingProbe {
+                        observes_release_at: release_ms.map(|ms| start + Duration::from_millis(ms)),
+                    }),
+                    AdmissionPolicy { usable_ratio: 1.0 },
+                ));
+                let source = ReportedEviction {
+                    freed,
+                    idle_passes: AtomicU64::new(0),
+                };
+
+                let grant = controller.admit(100, &source).await;
+                assert_eq!(grant.is_some(), admitted, "release at {release_ms:?}");
+                assert_eq!(start.elapsed(), Duration::from_millis(expected_ms));
+                assert_eq!(source.idle_passes.load(Ordering::Relaxed), 1);
+            }
+        });
+}
+
+#[test]
+fn post_eviction_waiters_reserve_headroom_only_once() {
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let controller = Arc::new(AdmissionController::new(
+                Box::new(LaggingProbe {
+                    observes_release_at: Some(Instant::now() + Duration::from_millis(35)),
+                }),
+                AdmissionPolicy { usable_ratio: 1.0 },
+            ));
+            let source = ReportedEviction {
+                freed: 600,
+                idle_passes: AtomicU64::new(0),
+            };
+
+            let (first, second) = tokio::join!(
+                controller.admit(600, &source),
+                controller.admit(600, &source)
+            );
+            assert_eq!(
+                usize::from(first.is_some()) + usize::from(second.is_some()),
+                1
+            );
+            assert_eq!(controller.headroom_bytes(), 400);
+            drop((first, second));
+            assert_eq!(controller.headroom_bytes(), 900);
+        });
+}
+
+#[test]
+fn cancelling_a_post_eviction_waiter_preserves_existing_grants() {
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let controller = Arc::new(AdmissionController::new(
+                Box::new(LaggingProbe {
+                    observes_release_at: Some(Instant::now() + Duration::from_millis(35)),
+                }),
+                AdmissionPolicy { usable_ratio: 1.0 },
+            ));
+            let existing = controller.admit(20, &NoEvictionSource).await.unwrap();
+            let source = ReportedEviction {
+                freed: 100,
+                idle_passes: AtomicU64::new(0),
+            };
+            {
+                let waiter = controller.admit(100, &source);
+                tokio::pin!(waiter);
+                assert!(futures::poll!(&mut waiter).is_pending());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // The 20-byte grant still owns its reservation; the cancelled waiter
+            // must not have consumed any of the remaining grant capacity.
+            let rest = controller.admit(900, &NoEvictionSource).await.unwrap();
+            let last = controller.admit(80, &NoEvictionSource).await.unwrap();
+            assert!(controller.admit(1, &NoEvictionSource).await.is_none());
+            drop((existing, rest, last));
+            assert!(controller.admit(900, &NoEvictionSource).await.is_some());
+        });
+}
+
 // ── Property tests ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -547,7 +703,8 @@ proptest! {
         (limit, residents) in arb_fitting_state(500..5000, 20),
         ops in arb_ops(),
     ) {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time().start_paused(true).build().unwrap();
         rt.block_on(async move {
             let state = Arc::new(Mutex::new(EnvState {
                 limit,
@@ -617,7 +774,8 @@ proptest! {
         (limit, residents) in arb_fitting_state(500..3000, 25),
         ops in prop::collection::vec((1u64..1500).prop_map(Op::Admit), 1..20),
     ) {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time().start_paused(true).build().unwrap();
         rt.block_on(async move {
             let state = Arc::new(Mutex::new(EnvState {
                 limit,
@@ -684,7 +842,8 @@ proptest! {
         (limit, residents) in arb_fitting_state(500..5000, 20),
         schedule in arb_staggered_schedule(),
     ) {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time().start_paused(true).build().unwrap();
         rt.block_on(async move {
             let state = Arc::new(Mutex::new(EnvState {
                 limit,
