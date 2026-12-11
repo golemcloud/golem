@@ -327,7 +327,7 @@ async fn read_record(
 /// only such a name makes is a directory too. The listing leaves out symlinks and the other kinds
 /// of entries, which a read refuses. A path that names none of these, or that is below a file,
 /// gives `NotFound`. An entry without a saved modification time, such as a left-out file, has the
-/// time 0.
+/// time 0. A path that a read refuses gives `InvalidTarget`, as the read does.
 ///
 /// The listing takes a slot of the reads and a new directory below `scratch`, and holds `work`,
 /// as a read does until it has opened its file. A task of its own holds them until the listing
@@ -339,7 +339,8 @@ pub(crate) async fn list_snapshot_directory<Restore: RestoreFile + 'static>(
     snapshot: Arc<Restore>,
     path: &str,
 ) -> Result<GetFileSystemNodeResult, SnapshotReadFailure> {
-    let relative = PathBuf::from(path.strip_prefix('/').ok_or(FileReadError::InvalidTarget)?);
+    validate_file_read_path(path)?;
+    let relative = PathBuf::from(&path[1..]);
     let slot = snapshot.try_read_slot().ok_or(FileReadError::Busy)?;
     let scratch = scratch.clone();
     tokio::spawn(async move {

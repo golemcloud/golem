@@ -961,6 +961,48 @@ async fn a_listing_gives_the_saved_capture_and_each_listed_file_reads() {
 }
 
 #[test]
+async fn a_listing_of_a_path_that_a_read_refuses_is_an_invalid_target() {
+    let scratch = scratch_directory().await;
+    let restore = CaptureRestore::new(
+        &[
+            ("logs/ordinary.log", b"saved"),
+            ("logs/two\nlines.log", b"other"),
+            ("logs/back\\slash.log", b"other"),
+        ],
+        &record(
+            &[],
+            serde_json::json!([]),
+            serde_json::json!([{ "first": "logs/ordinary.log", "others": ["bad\ndir/x.log"] }]),
+        ),
+        1,
+    );
+    let refused_paths = ["/bad\ndir", "/logs/two\nlines.log", "/logs/back\\slash.log"];
+
+    let mut listed = Vec::new();
+    for path in refused_paths {
+        listed.push((path, list(&scratch, &restore, path).await.map(drop)));
+    }
+    let ordinary = list(&scratch, &restore, "/logs/ordinary.log").await;
+
+    // The snapshot holds each of these paths, and the record makes "/bad\ndir" a directory, but a
+    // listing refuses them before it looks in the snapshot, as a read does.
+    assert_eq!(
+        listed,
+        refused_paths
+            .into_iter()
+            .map(|path| (
+                path,
+                Err(SnapshotReadFailure::Read(FileReadError::InvalidTarget))
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(ordinary, Ok(GetFileSystemNodeResult::File(ref node)) if node.name == "ordinary.log"),
+        "{ordinary:?}"
+    );
+}
+
+#[test]
 async fn a_listing_dropped_before_it_ends_keeps_its_slot_and_directory_until_its_restore_ends() {
     let scratch = scratch_directory().await;
     let restore = CaptureRestore::new(
