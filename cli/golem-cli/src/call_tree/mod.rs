@@ -497,7 +497,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         match terminal_awaits_settlement(&entry, invocation_id.id()) {
                             // A terminal that awaits no settlement comes after all the work of
                             // the invocation.
-                            Some(false) => return Ok(Ok(CallTreeNodeState::Read)),
+                            Some(false) => return Ok(Ok(read(unread))),
                             Some(true) => awaits_settlement = true,
                             None => {}
                         }

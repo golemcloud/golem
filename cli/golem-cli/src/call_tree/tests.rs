@@ -1675,6 +1675,65 @@ async fn an_external_tool_invocation_is_read_at_its_terminal_although_a_long_his
     assert_eq!(tree.root.children[0].children.len(), 1);
 }
 
+/// A terminal that awaits no settlement ends the read, but the walk does not read an entry over
+/// its entry limit. The node stays partial when such an entry comes before the terminal, or when
+/// the terminal itself is over the limit.
+#[test]
+async fn a_terminal_that_awaits_no_settlement_does_not_read_an_entry_over_the_entry_limit() {
+    for large_terminal in [false, true] {
+        let root_agent = agent(1);
+        let billing = agent(2);
+        let invocation = Uuid::from_u128(0x10);
+        let mut oplog = Oplog::new(root_agent);
+        let started = oplog.started(invocation, "run");
+        oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+        let large = oplog.host_call(Owner::Anchor(started), "a large request");
+        let terminal = oplog.finished(invocation, false);
+        for _ in 0..20 {
+            oplog.host_call(Owner::Anchor(1), "later work");
+        }
+        oplog.omitted = if large_terminal {
+            HashMap::from([(terminal, ENTRY_LIMIT + 1)])
+        } else {
+            HashMap::from([(large, ENTRY_LIMIT + 1)])
+        };
+        let mut server = FakeServer::new([
+            (root_agent, oplog),
+            (billing, callee_oplog(billing, "charge", 0x20)),
+        ]);
+        server.max_entry_bytes = ENTRY_LIMIT;
+        // The allowance reaches the terminal, and ends long before the end of the oplog.
+        server.scan_entries = 8;
+
+        let tree = server
+            .trace(
+                &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+                10,
+            )
+            .await;
+
+        let reads = server.entry_reads.lock().unwrap().clone();
+        let unread = if large_terminal { terminal } else { large };
+        assert!(
+            !reads.contains(&(root_agent.0, unread)),
+            "large terminal: {large_terminal}, {reads:?}"
+        );
+        assert_eq!(
+            tree.root.state,
+            CallTreeNodeState::Partial,
+            "large terminal: {large_terminal}"
+        );
+        assert_eq!(
+            tree.root
+                .children
+                .iter()
+                .map(|child| (child.agent_id, child.state))
+                .collect::<Vec<_>>(),
+            vec![(billing, CallTreeNodeState::Read)]
+        );
+    }
+}
+
 #[test]
 async fn an_invocation_that_awaits_its_settlement_and_has_none_is_partial() {
     type Terminal = fn(&mut Oplog, Uuid, bool) -> u64;
