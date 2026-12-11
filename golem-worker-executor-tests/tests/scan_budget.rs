@@ -25,6 +25,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::base_model::worker_filter::StringFilterComparator;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::caller::ClaimVisibility;
+use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
     OplogCursor as CommonOplogCursor, OplogIndex, PublicOplogEntry, PublicOplogPageEntry,
@@ -1140,6 +1141,88 @@ async fn an_oplog_read_of_another_incarnation_is_not_found(
     assert!(
         matches!(&log, get_agent_log_response::Result::Failure(failure) if is_agent_not_found(failure)),
         "a recorded-output read of another incarnation must fail as not found, got {log:?}"
+    );
+    Ok(())
+}
+
+/// A guest read of the oplog of another agent reads one incarnation of that agent. When the agent
+/// is deleted and created again under the same ID after the first batch, the next batch fails
+/// with `agent-not-found`, and does not read the oplog of the new incarnation. The reader keeps
+/// the incarnation of its first batch across a restart, which replays that batch.
+#[test]
+#[timeout("4m")]
+async fn a_guest_read_of_another_incarnation_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(deps, &context, Default::default()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .try_update_agent_provision_config("GolemHostApi", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .push(parse_polymorphic_permission(
+                    "oplog(?env/*/*) @ * : read : *",
+                )?);
+            Ok::<_, golem_common::model::card::CardParseError>(())
+        })?
+        .store()
+        .await?;
+    let target = agent_key!("GolemHostApi", "incarnation-read-target");
+    let reader = agent_key!("GolemHostApi", "incarnation-reader");
+    let target_id = executor.start_agent(&component.id, target.clone()).await?;
+    let first = executor.get_worker_metadata(&target_id).await?.fingerprint;
+    let first_end = executor.get_oplog_last_index(&target_id).await?;
+    executor.start_agent(&component.id, reader.clone()).await?;
+
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &reader,
+            "open_kept_oplog_read",
+            data_value!(target_id.agent_id),
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?
+        .map_err(anyhow::Error::msg)?;
+
+    let executor = executor.restart(Teardown::Shutdown).await?;
+    executor.delete_worker(&target_id).await?;
+    let recreated_id = executor.start_agent(&component.id, target.clone()).await?;
+    let recreated = executor
+        .get_worker_metadata(&recreated_id)
+        .await?
+        .fingerprint;
+    assert_eq!(recreated_id, target_id);
+    assert_ne!(recreated, first);
+    // The new incarnation writes past the end of the first one, so a read that continued in it
+    // would find entries.
+    while executor.get_oplog_last_index(&recreated_id).await? <= first_end {
+        executor
+            .invoke_and_await_agent(&component, &target, KEY_METHOD, data_value!())
+            .await?;
+    }
+
+    let continued = executor
+        .invoke_and_await_agent(
+            &component,
+            &reader,
+            "continue_kept_oplog_read",
+            data_value!(MAX_BATCHES),
+        )
+        .await?
+        .into_typed::<Result<u64, String>>()?;
+    assert_eq!(
+        continued,
+        Err("OplogReadError::AgentNotFound".to_string()),
+        "the read of {} must not continue in the new incarnation {}",
+        first.0,
+        recreated.0
     );
     Ok(())
 }
