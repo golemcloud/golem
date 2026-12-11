@@ -709,6 +709,12 @@ sealed trait JsSnapshotConfirmedParameters extends js.Object {
   def filesystemSnapshot: String = js.native
 }
 
+@js.native
+sealed trait JsPeriodicSnapshotRejectionsParameters extends js.Object {
+  def timestamp: JsDatetime        = js.native
+  def indexes: js.Array[js.BigInt] = js.native
+}
+
 // --- SecretStandInCreatedParameters ---
 
 @js.native

@@ -274,7 +274,7 @@ Process-local observations of how long an executor takes to release the resource
 | `golem_oplog_sweep_truncated_total` | counter | `route` | Oplog sweep ticks that hit a budget or their deadline before reaching the end of the namespace |
 | `golem_oplog_storage_retry_total` | counter | `op` | Oplog storage operation retries due to transient errors or indeterminate writes |
 | `golem_oplog_archive_maintenance_failure_total` | counter | `operation` | Failed background oplog archive maintenance operations |
-| `golem_oplog_epoch_fence_total` | counter | `op`, `outcome` | Oplog operations checked against the shard epoch: `op` is `record` for an open recording its epoch, `append` for a write and `drop_prefix` for a trim after archiving, and `archive_record`, `archive_append`, `archive_drop_prefix` and `archive_delete_empty` for the same on a compressed archive level or a blob level's manifest; `outcome` is `accepted` or `refused` |
+| `golem_oplog_epoch_fence_total` | counter | `op`, `outcome` | Oplog operations checked against the shard epoch: `op` is `record` for an open recording its epoch, `append` for a write and `drop_prefix` for a trim after archiving, `archive_record`, `archive_append`, `archive_drop_prefix` and `archive_delete_empty` for the same on a compressed archive level, `archive_record` for an open of a blob level, and `archive_assert_epoch` for the check a blob level makes before it publishes a chunk or trims; `outcome` is `accepted` or `refused` |
 
 ## Ephemeral agents
 

@@ -274,6 +274,7 @@ const KINDS = {
   ActivatePlugin: ['ACTIVATE PLUGIN', 'plugin', 1], DeactivatePlugin: ['DEACTIVATE PLUGIN', 'plugin', 1],
   OplogProcessorCheckpoint: ['OPLOG PROCESSOR CHECKPOINT', 'plugin', 1],
   Snapshot: ['SNAPSHOT', 'snapshot', 1], SnapshotConfirmed: ['SNAPSHOT CONFIRMED', 'snapshot', 1],
+  PeriodicSnapshotRejections: ['PERIODIC SNAPSHOT REJECTIONS', 'snapshot', 1],
   SpanClosed: ['SPAN CLOSED', 'resource', 1],
   RpcWaiterRegistered: ['RPC WAITER REGISTERED', 'invocation', 1], RpcWaitersWoken: ['RPC WAITERS WOKEN', 'invocation', 1],
   SetRetryPolicy: ['SET RETRY POLICY', 'retry'], RemoveRetryPolicy: ['REMOVE RETRY POLICY', 'retry'],
@@ -785,6 +786,7 @@ function summary(e) {
     case 'Snapshot': return [span('val', snapshotText(p.data)), p.filesystemSnapshot ? span('val', ' · fs ' + fieldText(p.filesystemSnapshot)) : null];
     case 'Omitted': return [span('val', EXPORT ? `${p.entryType} · ${fmtBytes(p.size || 0)} · ${p.reason === 'tooLarge' ? 'too large for --max-entry-bytes' : 'read failed'}` : `${p.entryType} · ${fmtBytes(p.size || 0)} · omitted from the oplog page`)];
     case 'SnapshotConfirmed': return [span('val', 'fs snapshot ' + fieldText(p.filesystemSnapshot))];
+    case 'PeriodicSnapshotRejections': return [span('val', 'indexes ' + (Array.isArray(p.indexes) ? p.indexes.map(idxOf).join(', ') : fieldText(p.indexes)))];
     case 'SpanClosed': return [span('val', 'span ' + fieldText(p.spanFinished.spanId) + ' closed' + (p.resourceStartIndex != null ? ' · opened at #' + idxOf(p.resourceStartIndex) : ''))];
     case 'RpcWaiterRegistered': return [span('val', 'invocation ' + fieldText(p.invocationId) + ' · waiter ' + (EXPORT ? fieldText(p.waiterAgentId) : (p.waiterAgentId.agentId || '')))];
     case 'RpcWaitersWoken': return [span('val', 'invocation ' + fieldText(p.invocationId))];

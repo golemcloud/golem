@@ -101,9 +101,9 @@ use golem_common::model::invocation_context::{InvocationContextStack, SpanId};
 use golem_common::model::oplog::{
     AgentError, DurableFunctionType, HostResponse, HostResponseEntityInvocation,
     HostResponseP3HttpClientConsumeBodyChunk, OplogEntry, OplogPayload, PayloadId, RawOplogPayload,
-    SnapshotAssistedUpdateDetails, host_functions::HostFunctionName, types::ObjectMetadata,
-    types::SerializableEntityBodyExecution, types::SerializableP3HttpBodyChunk,
-    types::SerializableToolOperationTerminal,
+    SnapshotAssistedUpdateDetails, UpdateDescription, host_functions::HostFunctionName,
+    types::ObjectMetadata, types::SerializableEntityBodyExecution,
+    types::SerializableP3HttpBodyChunk, types::SerializableToolOperationTerminal,
 };
 use golem_common::model::regions::OplogRegion;
 mod oplog_fixture;
@@ -1469,28 +1469,13 @@ impl TestWorkerExecutor {
         indexes: impl IntoIterator<Item = OplogIndex>,
     ) -> anyhow::Result<()> {
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
-        let worker_service = self
-            .services
-            .as_ref()
-            .ok_or_else(|| anyhow!("the test service graph is not captured"))?
-            .worker_service();
-        let metadata = worker_service
-            .get(&owned_agent_id)
-            .await?
-            .ok_or_else(|| anyhow!("no metadata for {owned_agent_id}"))?;
         let worker = self
             .additional_test_deps
             .try_get_worker(&owned_agent_id)
             .await
             .ok_or_else(|| anyhow!("worker is not loaded: {owned_agent_id}"))?;
-        let status = worker.get_last_known_status().await;
-        worker_service
-            .reject_periodic_snapshots(
-                &owned_agent_id,
-                metadata.initial_worker_metadata.fingerprint,
-                &status,
-                &indexes.into_iter().collect(),
-            )
+        worker
+            .record_periodic_snapshot_rejections(indexes.into_iter().collect())
             .await?;
         Ok(())
     }
@@ -1524,23 +1509,19 @@ impl TestWorkerExecutor {
         agent_id: &AgentId,
     ) -> anyhow::Result<std::collections::BTreeSet<OplogIndex>> {
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
-        let worker_service = self
-            .services
+        let worker = self
+            .additional_test_deps
+            .try_get_worker(&owned_agent_id)
+            .await
+            .ok_or_else(|| anyhow!("worker is not loaded: {owned_agent_id}"))?;
+        let metadata = worker.get_latest_worker_metadata().await;
+        Ok(metadata
+            .last_known_status
+            .rejected_periodic_snapshots
             .as_ref()
-            .ok_or_else(|| anyhow!("the test service graph is not captured"))?
-            .worker_service();
-        let metadata = worker_service
-            .get(&owned_agent_id)
-            .await?
-            .ok_or_else(|| anyhow!("no metadata for {owned_agent_id}"))?;
-        Ok(worker_service
-            .get_rejected_periodic_snapshots(
-                &owned_agent_id,
-                metadata.initial_worker_metadata.fingerprint,
-            )
-            .await?
-            .into_iter()
-            .collect())
+            .filter(|(owner, _)| *owner == metadata.fingerprint)
+            .map(|(_, indexes)| indexes.iter().copied().collect())
+            .unwrap_or_default())
     }
 
     pub fn fail_next_oplog_download(&self, agent_id: &AgentId) {
@@ -2082,7 +2063,33 @@ impl TestWorkerExecutor {
             .append_after_commit
             .lock()
             .unwrap()
-            .insert(*agent_id);
+            .insert(
+                *agent_id,
+                OplogEntry::Suspend {
+                    timestamp: golem_common::model::Timestamp::now_utc(),
+                },
+            );
+    }
+
+    /// Appends the `PendingUpdate` that an automatic update request writes, buffered after the
+    /// next source commit has flushed.
+    pub fn append_automatic_update_after_next_oplog_commit(
+        &self,
+        agent_id: &AgentId,
+        target_revision: ComponentRevision,
+    ) {
+        self.additional_test_deps
+            .append_after_commit
+            .lock()
+            .unwrap()
+            .insert(
+                *agent_id,
+                OplogEntry::pending_update(
+                    UpdateDescription::Automatic { target_revision },
+                    None,
+                    Box::new(Caller::anonymous()),
+                ),
+            );
     }
 
     pub async fn commit_oplog(&self, agent_id: &AgentId) -> anyhow::Result<()> {
@@ -3685,6 +3692,7 @@ pub async fn truncate_archived_oplog_chunk(
     let truncated = CompressedOplogChunk {
         count: chunk.count,
         compressed_data: zstd::encode_all(&encoded[..encoded.len() / 2], 0)?,
+        pin: chunk.pin,
     };
 
     let storage = sqlite_indexed_storage(deps, context).await?;
@@ -3890,14 +3898,13 @@ pub async fn agent_oplog_length(
         .await?)
 }
 
-/// How many oplog chunks the blob archive `level` holds for the durable agent. The function reads
-/// the count without an executor. It reads the blob storage and the indexed storage of executors
-/// that use the SQLite storage config. The count is the length of the blob manifest, which has one
-/// row for each chunk.
+/// Counts the chunks for this durable agent incarnation in blob archive `level` without an executor.
+/// Uses the blob and indexed storage of executors configured with SQLite.
 pub async fn blob_archived_oplog_length(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
     owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
     level: usize,
 ) -> anyhow::Result<u64> {
     use golem_worker_executor::services::oplog::{BlobOplogArchiveService, OplogArchiveService};
@@ -3912,7 +3919,7 @@ pub async fn blob_archived_oplog_length(
         RetryConfig::default(),
     );
     let archive = service
-        .open(owned_agent_id, AgentMode::Durable, None)
+        .open(owned_agent_id, AgentMode::Durable, fingerprint, None)
         .await
         .map_err(|err| anyhow!(err))?;
     archive.length().await.map_err(|err| anyhow!(err))
@@ -7613,15 +7620,13 @@ impl Oplog for TestOplog {
             .lock()
             .unwrap()
             .remove(&self.owned_agent_id.agent_id);
-        if append {
+        if let Some(entry) = append {
             // The injected entry is the point of the hook, so a refusal fails the test rather
             // than letting it pass against an oplog that never received it.
             self.oplog
-                .add(OplogEntry::Suspend {
-                    timestamp: golem_common::model::Timestamp::now_utc(),
-                })
+                .add(entry)
                 .await
-                .expect("append_after_next_oplog_commit was refused by the oplog");
+                .expect("the entry appended after the next commit was refused by the oplog");
         }
         committed
     }
@@ -8363,7 +8368,7 @@ pub struct AdditionalTestDeps {
         Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
     wallet_install_commit_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     prepared_instance_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
-    append_after_commit: Arc<std::sync::Mutex<HashSet<AgentId>>>,
+    append_after_commit: Arc<std::sync::Mutex<HashMap<AgentId, OplogEntry>>>,
     rdbms_tx_failures: Arc<scc::HashMap<AgentId, scc::HashMap<String, usize>>>,
     /// One-shot gates pausing the first consume-body chunk `End` append of an
     /// agent inside the [`TestOplog`] wrapper — after the entry is durable in
@@ -8458,7 +8463,7 @@ impl AdditionalTestDeps {
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             wallet_install_commit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             prepared_instance_gates: Arc::default(),
-            append_after_commit: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            append_after_commit: Arc::new(std::sync::Mutex::new(HashMap::new())),
             rdbms_tx_failures,
             consume_body_chunk_end_gates: Arc::new(scc::HashMap::new()),
             agent_initialization_enqueue_gates: Arc::new(scc::HashMap::new()),

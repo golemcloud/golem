@@ -88,6 +88,7 @@ message OplogEntry {
     SecretStandInCreatedParameters SecretStandInCreated = 76;
     RpcWaiterRegisteredParameters RpcWaiterRegistered = 77;
     RpcWaitersWokenParameters RpcWaitersWoken = 78;
+    PeriodicSnapshotRejectionsParameters PeriodicSnapshotRejections = 79;
   }
 }
 
@@ -905,6 +906,11 @@ message RpcWaiterRegisteredParameters {
 message RpcWaitersWokenParameters {
   google.protobuf.Timestamp timestamp = 1;
   golem.common.UUID invocation_id = 2;
+}
+
+message PeriodicSnapshotRejectionsParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  repeated uint64 indexes = 2;
 }
 
 // The agent released a host resource whose only durable content is its span, and the span closed.

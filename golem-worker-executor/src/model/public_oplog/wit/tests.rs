@@ -296,6 +296,38 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
 }
 
 #[test]
+fn periodic_snapshot_rejections_wit_preserves_indexes_and_keeps_fingerprint_raw() {
+    use golem_common::model::AgentFingerprint;
+    use golem_common::model::oplog::OplogEnrichmentEntry;
+    use golem_common::model::oplog::public_oplog_entry::PeriodicSnapshotRejectionsParams;
+
+    let timestamp = Timestamp::now_utc().rounded();
+    let indexes = vec![OplogIndex::from_u64(5), OplogIndex::from_u64(19)];
+    let entry = OplogEntry::PeriodicSnapshotRejections {
+        timestamp,
+        fingerprint: AgentFingerprint::new(),
+        indexes: indexes.clone(),
+    };
+    let encoded = oplog::OplogEntry::try_from(entry.clone()).unwrap();
+    let OplogEnrichmentEntry::Other(decoded) = OplogEnrichmentEntry::try_from(encoded).unwrap()
+    else {
+        panic!("expected periodic snapshot rejections");
+    };
+    assert_eq!(decoded, entry);
+
+    let public = PublicOplogEntry::PeriodicSnapshotRejections(PeriodicSnapshotRejectionsParams {
+        timestamp,
+        indexes,
+    });
+    let oplog::PublicOplogEntry::PeriodicSnapshotRejections(params) =
+        oplog::PublicOplogEntry::try_from(public).unwrap()
+    else {
+        panic!("expected public periodic snapshot rejections");
+    };
+    assert_eq!(params.indexes, vec![5, 19]);
+}
+
+#[test]
 fn raw_snapshot_wit_roundtrip_preserves_wallet_state() {
     let card = test_card(CardId::new());
     let entry = OplogEntry::Snapshot {

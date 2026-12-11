@@ -134,6 +134,8 @@ const (
 	// The store holds the named filesystem snapshot; the snapshot entry with the
 	// same name is usable
 	SnapshotConfirmed = oplogwit.PublicOplogEntrySnapshotConfirmed
+	// The replacement list of rejected periodic snapshot indexes.
+	PeriodicSnapshotRejections = oplogwit.PublicOplogEntryPeriodicSnapshotRejections
 	// The agent released a host resource and its span closed; the release is not a
 	// durable call
 	SpanClosed = oplogwit.PublicOplogEntrySpanClosed

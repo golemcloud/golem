@@ -1113,6 +1113,11 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 timestamp,
                 invocation_id,
             })),
+            OplogEntry::PeriodicSnapshotRejections {
+                timestamp, indexes, ..
+            } => Ok(PublicOplogEntry::PeriodicSnapshotRejections(
+                PeriodicSnapshotRejectionsParams { timestamp, indexes },
+            )),
             OplogEntry::SpanClosed {
                 timestamp,
                 resource_start_index,

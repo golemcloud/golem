@@ -403,6 +403,7 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::SetRetryPolicy(_)
         | PublicOplogEntry::Snapshot(_)
         | PublicOplogEntry::SnapshotConfirmed(_)
+        | PublicOplogEntry::PeriodicSnapshotRejections(_)
         | PublicOplogEntry::SpanClosed(_)
         | PublicOplogEntry::RpcWaiterRegistered(_)
         | PublicOplogEntry::RpcWaitersWoken(_)

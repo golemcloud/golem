@@ -4655,6 +4655,7 @@
       "required": [
         "$type",
         "deploymentDiff",
+        "deploymentVersion",
         "environmentSetup",
         "toolPublications",
         "uploadSizes"
@@ -4671,6 +4672,10 @@
         },
         "uploadSizes": {
           "$ref": "#/definitions/UploadSizes"
+        },
+        "deploymentVersion": {
+          "description": "The version that the manifest's version source resolves to, or null when the manifest has no version source or the source resolves to an empty version, such as an empty Git staticFallback.",
+          "type": ["string", "null"]
         },
         "environmentSetup": {
           "oneOf": [
@@ -7974,6 +7979,7 @@
         { "$ref": "#/definitions/PublicOplogEntryRolledBackRemoteTransaction" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshot" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshotConfirmed" },
+        { "$ref": "#/definitions/PublicOplogEntryPeriodicSnapshotRejections" },
         { "$ref": "#/definitions/PublicOplogEntrySpanClosed" },
         { "$ref": "#/definitions/PublicOplogEntryRpcWaiterRegistered" },
         { "$ref": "#/definitions/PublicOplogEntryRpcWaitersWoken" },
@@ -8397,6 +8403,12 @@
       "type": "object",
       "required": ["type", "timestamp", "filesystemSnapshot"],
       "properties": { "type": { "const": "SnapshotConfirmed" }, "timestamp": { "type": "string" }, "filesystemSnapshot": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryPeriodicSnapshotRejections": {
+      "type": "object",
+      "required": ["type", "timestamp", "indexes"],
+      "properties": { "type": { "const": "PeriodicSnapshotRejections" }, "timestamp": { "type": "string" }, "indexes": { "type": "array", "items": { "type": "integer", "minimum": 0 } } },
       "additionalProperties": false
     },
     "PublicOplogEntrySpanClosed": {

@@ -1716,7 +1716,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .get(&self.engine(), self.component_id(), active_revision)
             .await?;
 
-        let selection = self.select_start(status).await?;
+        let selection = self.select_start(status);
         let replay_revision = selection.replay_revision_without_unavailable;
         let replay_component = if active_component.revision == replay_revision {
             active_component.clone()

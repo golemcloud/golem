@@ -428,12 +428,13 @@ async fn range_reads_across_the_oplog_layers_return_every_index_once_in_order(
     } = counter(&archiving, &context, agent_counters, "range-layers").await?;
     increment(&archiving, &component, &agent, 6).await?;
     wait_until_archived_and_idle(deps, &context, &agent_id).await?;
+    let fingerprint = archiving.agent_fingerprint(&agent_id.agent_id).await?;
     let blob_last = archiving.get_oplog_last_index(&agent_id).await?;
     anyhow::ensure!(
         archived_oplog_chunks(deps, &context, &agent_id, 1)
             .await?
             .is_empty()
-            && blob_archived_oplog_length(deps, &context, &agent_id, 0).await? > 0,
+            && blob_archived_oplog_length(deps, &context, &agent_id, fingerprint, 0).await? > 0,
         "expected the history from 1 to {blob_last} in the blob layer only"
     );
     archiving.shutdown_and_wait_for_invocation_loops().await?;
@@ -509,7 +510,7 @@ async fn range_reads_across_the_oplog_layers_return_every_index_once_in_order(
         blob_last < compressed_last
             && compressed_last < last
             && primary == last - compressed_last
-            && blob_archived_oplog_length(deps, &context, agent_id, 0).await? > 0,
+            && blob_archived_oplog_length(deps, &context, agent_id, fingerprint, 0).await? > 0,
         "expected 1 to {blob_last} in the blob layer, {} to {compressed_last} in the compressed \
          layer and the {primary} entries to {last} in the primary oplog",
         blob_last + 1

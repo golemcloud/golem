@@ -493,6 +493,11 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 params.filesystem_snapshot
             );
         }
+        PublicOplogEntry::PeriodicSnapshotRejections(params) => {
+            let _ = writeln!(result, "PERIODIC SNAPSHOT REJECTIONS");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}indexes:           {:?}", params.indexes);
+        }
         PublicOplogEntry::SpanClosed(params) => {
             let _ = writeln!(result, "SPAN CLOSED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);

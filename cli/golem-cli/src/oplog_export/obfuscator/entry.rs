@@ -1779,6 +1779,12 @@ impl Walker<'_, '_> {
             }) => Fields::new()
                 .add("filesystemSnapshot", self.tok(filesystem_snapshot))
                 .build(),
+            PublicOplogEntry::PeriodicSnapshotRejections(PeriodicSnapshotRejectionsParams {
+                timestamp: _,
+                indexes,
+            }) => Fields::new()
+                .add("indexes", tuple(indexes.iter().map(idx).collect()))
+                .build(),
             PublicOplogEntry::SpanClosed(SpanClosedParams {
                 timestamp: _,
                 resource_start_index,

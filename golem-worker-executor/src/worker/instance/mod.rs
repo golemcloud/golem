@@ -36,13 +36,13 @@ use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
 #[cfg(any(test, feature = "test-utils"))]
 use golem_common::model::InterruptKind;
-use golem_common::model::OwnedAgentId;
 use golem_common::model::entity::{
     EntityActivation, EntityInvocationScope, ExecutableTarget, FilesystemCapability,
     InvocationExecutionMode, OwnerRuntime,
 };
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::regions::DeletedRegions;
+use golem_common::model::{AgentStatusRecord, OwnedAgentId};
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component as ComponentMetadata;
 use std::future::Future;
@@ -699,13 +699,13 @@ impl OwnerExecution {
         old_append_tasks.seal_and_wait().await;
         let boundary = self.card_boundary.clone().lock_owned().await;
         self.commit(CommitLevel::Always).await?;
+        let status = self.commit.repaired_status().await?;
         let baseline = self
             .wallet()
             .await?
             .baseline
             .reselect(self.oplog.as_ref(), initial_snapshot_skip_end)
             .await?;
-        let horizon = self.oplog.current_oplog_index().await;
         let overlap = self
             .generation
             .read()
@@ -718,7 +718,7 @@ impl OwnerExecution {
             deleted_regions,
             initial_snapshot_skip_end,
             baseline,
-            horizon,
+            status,
             self.wallet().await?.tasks.clone(),
             overlap,
             &boundary,
@@ -731,7 +731,7 @@ impl OwnerExecution {
         deleted_regions: DeletedRegions,
         initial_snapshot_skip_end: Option<OplogIndex>,
         baseline: WalletBaseline,
-        horizon: OplogIndex,
+        status: Arc<AgentStatusRecord>,
         tasks: super::tasks::WorkerTasks,
         overlap: ReplayOverlap,
         _boundary: &tokio::sync::OwnedMutexGuard<()>,
@@ -750,7 +750,7 @@ impl OwnerExecution {
         .await?;
         self.tool_operations.join_owner_failure_cleanup().await?;
         self.tool_operations.begin_generation()?;
-        let status = self.commit.repaired_status().await?;
+        let horizon = status.oplog_idx;
         let mut generation = self.generation.write().await;
         wallet.activate_interest().await;
         if let Some(old) = generation.as_ref() {
