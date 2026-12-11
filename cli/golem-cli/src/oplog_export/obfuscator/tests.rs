@@ -23,6 +23,9 @@ use base64::Engine;
 use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::host_functions;
+use golem_common::model::oplog::payload::{
+    HostResponseGolemRpcResolvedAgentType, RpcAgentTypeReference,
+};
 use golem_common::model::oplog::public_oplog_entry::*;
 use golem_common::model::oplog::types::{
     FileSystemError, SerializableFsErrorCode, SerializableHttpErrorCode, SerializableHttpMethod,
@@ -1566,8 +1569,11 @@ fn agent_type_only_on_own_reference() {
         4,
         response(HostResponse::GolemRpcCreated(HostResponseGolemRpcCreated {
             result: Ok((same_tag, AgentFingerprint(Uuid::from_u128(0xF1F1)))),
-            agent_type: Some(billing),
-            type_id: None,
+            agent_type: Some(golem_common::model::oplog::payload::RpcAgentTypeReference {
+                agent_type_name: billing.agent_type.type_name,
+                type_id: same_tag.type_id().unwrap(),
+                implemented_by: billing.implemented_by,
+            }),
             target_environment_id: EnvironmentId(other_environment),
         })),
     );
@@ -2910,6 +2916,43 @@ fn registered_agent_type_is_described_on_host_paths() {
 }
 
 #[test]
+fn rpc_reference_keeps_the_type_but_removes_ownership_on_host_paths() {
+    let schema = registered_agent_type();
+    let reference = RpcAgentTypeReference {
+        agent_type_name: schema.agent_type.type_name,
+        type_id: 17u32.try_into().unwrap(),
+        implemented_by: schema.implemented_by,
+    };
+    let entry = end(
+        4,
+        response(HostResponse::GolemRpcResolvedAgentType(
+            HostResponseGolemRpcResolvedAgentType {
+                result: Ok(Some(reference.clone())),
+            },
+        )),
+    );
+    for keep in all_keep() {
+        let out = rendered(
+            keep,
+            &entry,
+            Some(fqfn::<host_functions::GolemRpcResolveAgentType>()),
+        );
+        let output = json(&out.entry);
+        assert!(output.contains("\"counter\""), "{output}");
+        assert!(output.contains("componentRevision"), "{output}");
+        assert_no_marker(&output, "MARKER");
+        assert!(!output.contains(&reference.implemented_by.component_id.to_string()));
+        assert!(!output.contains(&reference.implemented_by.account_id.to_string()));
+    }
+    let typed = reference.into_typed_schema_value().unwrap();
+    let output = json(&render_typed(KeepFlags::default(), &typed));
+    assert!(
+        !output.contains("counter"),
+        "a customer value is not a trusted reference"
+    );
+}
+
+#[test]
 fn rpc_method_and_config_names_kept() {
     let out = rendered(
         KeepFlags::default(),
@@ -3091,7 +3134,6 @@ fn fingerprints_in_clear_on_trusted_paths() {
         response(HostResponse::GolemRpcCreated(HostResponseGolemRpcCreated {
             result: Ok((created_agent, AgentFingerprint(fingerprint))),
             agent_type: None,
-            type_id: None,
             target_environment_id: EnvironmentId(environment),
         })),
     );

@@ -47,6 +47,7 @@ use golem_common::model::durable_stream::{
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::payload::HostRequestGolemRpcInvoke;
+use golem_common::model::oplog::payload::HostResponseGolemRpcResolvedAgentType;
 use golem_common::model::oplog::{
     OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
     PublicSpanOutcome,
@@ -112,6 +113,7 @@ mod kept_handle_deleting_child;
 mod replay_barrier_probe;
 mod task_updates;
 mod transient_remote_failures;
+mod type_resolution;
 mod wake_rpc_waiters;
 mod websocket_crash_probe;
 
@@ -790,7 +792,15 @@ async fn raw_rpc_suspension_case(
 ) -> anyhow::Result<()> {
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let recorded_attempts = attempts.clone();
+    let type_lookups = Arc::new(Mutex::new(Vec::new()));
+    let recorded_type_lookups = type_lookups.clone();
     let overrides = TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new(move |inner| {
+            Arc::new(type_resolution::TypeResolutionComponents {
+                inner,
+                lookups: recorded_type_lookups.clone(),
+            })
+        })),
         configure: Some(Arc::new(|config| {
             config.suspend.rpc_suspend_after = Duration::from_secs(2);
             config.suspend.rpc_poll_after = Duration::from_secs(1);
@@ -901,27 +911,90 @@ async fn raw_rpc_suspension_case(
         let recorded_span_ids = converted_rpc_span_ids(&caller_oplog);
         let attempts_before = attempts.lock().unwrap().len();
 
+        let resolution = caller_oplog.starts_of("golem::rpc::wasm-rpc::resolve-agent-type");
+        assert_eq!(resolution.len(), 1);
+        assert!(
+            caller_oplog
+                .starts_of("golem::agent::get_agent_type")
+                .is_empty(),
+            "typed RPC must not record a reflection call"
+        );
+        let recorded = caller_oplog
+            .call(resolution[0].oplog_index)
+            .end_response::<HostResponseGolemRpcResolvedAgentType>()?
+            .result
+            .map_err(anyhow::Error::msg)?
+            .expect("target type exists");
+        assert_eq!(
+            recorded.agent_type_name,
+            AgentTypeName("RpcBlockingCounter".into())
+        );
+        assert_eq!(recorded.implemented_by.component_id, component.id);
+        assert_eq!(
+            recorded.implemented_by.component_revision,
+            component.revision
+        );
+
+        // Redeploy without changing the caller's revision. Completed resolution must keep
+        // the old selection, while the new invocation resolves the new deployment.
+        let updated = executor
+            .update_component(&component.id, &fixture.wasm_name)
+            .await?;
         let executor = executor.restart(Teardown::Drop).await?;
-        // A fresh invocation forces reconstruction; looking up the original key can return
-        // its stored result without running the caller's guest again.
+        type_lookups.lock().unwrap().clear();
+        // A fresh invocation forces reconstruction rather than returning a stored result.
+        // Address the caller by ID to exclude keyed ingress discovery from the trace.
         let result = within(
             RESULT_TIMEOUT,
             "the fresh invocation on the restarted executor",
-            executor.invoke_and_await_agent(
+            executor.invoke_and_await_agent_by_id(
                 &component,
-                &caller_id,
+                &caller,
+                None,
                 "await_counter",
                 data_value!(target_name, promise),
             ),
         )
         .await;
+        let value = result
+            .map_err(|_| anyhow!("completed caller history did not replay"))??
+            .into_typed::<u64>()?;
+        {
+            use type_resolution::TypeResolutionLookup;
+            let lookups = type_lookups.lock().unwrap();
+            assert_eq!(
+                lookups
+                    .iter()
+                    .filter(|lookup| matches!(lookup, TypeResolutionLookup::Discovery))
+                    .count(),
+                1,
+                "only the fresh invocation may discover the deployed type: {lookups:?}"
+            );
+            let fresh_discovery = lookups
+                .iter()
+                .position(|lookup| matches!(lookup, TypeResolutionLookup::Discovery))
+                .expect("the fresh invocation resolves the current deployment");
+            let historical_revisions: Vec<_> = lookups[..fresh_discovery]
+                .iter()
+                .filter_map(|lookup| match lookup {
+                    TypeResolutionLookup::Metadata(id, revision) if *id == component.id => {
+                        Some(*revision)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(!historical_revisions.is_empty(), "{lookups:?}");
+            assert!(
+                historical_revisions
+                    .iter()
+                    .all(|revision| *revision == Some(component.revision)),
+                "reconstruction must load the recorded revision before fresh discovery: {lookups:?}"
+            );
+        }
         let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
         eprintln!("Caller after fresh invocation on restarted executor:");
         print_rpc_memory_oplog(&oplog);
         eprintln!("RPC attempts after restart: {:?}", attempts.lock().unwrap());
-        let value = result
-            .map_err(|_| anyhow!("completed caller history did not replay"))??
-            .into_typed::<u64>()?;
         let count = executor
             .invoke_and_await_typed::<u64>(&component, &target_id, "get_value", data_value!())
             .await?;
@@ -936,6 +1009,23 @@ async fn raw_rpc_suspension_case(
         assert_eq!(
             count, 14,
             "replaying the completed call must not repeat its effect"
+        );
+        let resolutions = oplog.starts_of("golem::rpc::wasm-rpc::resolve-agent-type");
+        assert_eq!(
+            resolutions.len(),
+            2,
+            "completed replay must not record another resolution"
+        );
+        let fresh = oplog
+            .call(resolutions[1].oplog_index)
+            .end_response::<HostResponseGolemRpcResolvedAgentType>()?
+            .result
+            .map_err(anyhow::Error::msg)?
+            .expect("target type still exists");
+        assert_eq!(fresh.implemented_by.component_revision, updated.revision);
+        assert_ne!(
+            fresh.implemented_by.component_revision,
+            recorded.implemented_by.component_revision
         );
         assert_converted_rpc_span_lifecycle(&oplog, 2);
         assert_eq!(

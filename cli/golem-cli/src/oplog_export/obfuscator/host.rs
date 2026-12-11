@@ -35,7 +35,7 @@ use golem_common::model::oplog::{
     HostRequestGolemRpcBindSelf, HostRequestGolemRpcInvoke, HostRequestGolemRpcScheduledInvocation,
     HostRequestRandomBytes, HostResponseGolemAgentAgentType, HostResponseGolemAgentAgentTypes,
     HostResponseGolemApiPromiseId, HostResponseGolemRpcCreate, HostResponseGolemRpcCreated,
-    HostResponseGolemRpcPrepareInvocation,
+    HostResponseGolemRpcPrepareInvocation, HostResponseGolemRpcResolvedAgentType,
 };
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaGraph, SchemaType, SchemaValue, TypeId, TypedSchemaValue,
@@ -403,6 +403,9 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         }
         HostFunctionName::GolemRpcWasmRpcUpsert => {
             pair::<host_functions::GolemRpcWasmRpcUpsert>(Bare::Neither)
+        }
+        HostFunctionName::GolemRpcResolveAgentType => {
+            pair::<host_functions::GolemRpcResolveAgentType>(Bare::Neither)
         }
         HostFunctionName::GolemRpcWasmRpcGetById => {
             pair::<host_functions::GolemRpcWasmRpcGetById>(Bare::Neither)
@@ -816,6 +819,7 @@ struct RuleIds {
     invoke_and_await: TypeId,
     agent_types: TypeId,
     agent_type: TypeId,
+    rpc_resolved_agent_type: TypeId,
     created_promise: TypeId,
     rpc_bind_self: TypeId,
     rpc_create: TypeId,
@@ -832,6 +836,7 @@ static RULE_IDS: LazyLock<RuleIds> = LazyLock::new(|| RuleIds {
     invoke_and_await: <PublicRpcResponse as IntoSchema>::type_id(),
     agent_types: <HostResponseGolemAgentAgentTypes as IntoSchema>::type_id(),
     agent_type: <HostResponseGolemAgentAgentType as IntoSchema>::type_id(),
+    rpc_resolved_agent_type: <HostResponseGolemRpcResolvedAgentType as IntoSchema>::type_id(),
     created_promise: <HostResponseGolemApiPromiseId as IntoSchema>::type_id(),
     rpc_bind_self: <HostRequestGolemRpcBindSelf as IntoSchema>::type_id(),
     rpc_create: <HostResponseGolemRpcCreate as IntoSchema>::type_id(),
@@ -917,7 +922,11 @@ impl Walker<'_, '_> {
                     self.kept_result(graph, body, value, |walker, _, _, ok| {
                         walker.rpc_value("response.result.ok", ok)
                     })
-                } else if (is(&ids.agent_types) || is(&ids.agent_type)) && name == "result" {
+                } else if (is(&ids.agent_types)
+                    || is(&ids.agent_type)
+                    || is(&ids.rpc_resolved_agent_type))
+                    && name == "result"
+                {
                     self.kept_result(graph, body, value, |walker, graph, ty, ok| {
                         walker.kept_container(graph, ty, ok)
                     })

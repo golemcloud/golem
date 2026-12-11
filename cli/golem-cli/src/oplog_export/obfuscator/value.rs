@@ -26,6 +26,7 @@ use crate::oplog_export::model::{
     TypeDescriptionNode,
 };
 use golem_common::model::AgentId;
+use golem_common::model::oplog::payload::RpcAgentTypeReference;
 use golem_common::model::oplog::types::{
     FileSystemError, PermissionCardDeriveError, PermissionCardRevokeError, SecretRevealError,
     SerializableDnsError, SerializableHttpErrorCode, SerializableHttpMethod,
@@ -69,6 +70,7 @@ pub(super) struct KnownIds {
     pub schema_graph: TypeId,
     pub schema_type: TypeId,
     pub registered_agent_type: TypeId,
+    pub rpc_agent_type_reference: TypeId,
     pub http_method: TypeId,
     pub response_headers: TypeId,
     pub error_types: HashSet<TypeId>,
@@ -81,6 +83,7 @@ pub(super) static KNOWN_IDS: LazyLock<KnownIds> = LazyLock::new(|| KnownIds {
     schema_graph: <SchemaGraph as IntoSchema>::type_id(),
     schema_type: <SchemaType as IntoSchema>::type_id(),
     registered_agent_type: <RegisteredAgentTypeSchema as IntoSchema>::type_id(),
+    rpc_agent_type_reference: <RpcAgentTypeReference as IntoSchema>::type_id(),
     http_method: <SerializableHttpMethod as IntoSchema>::type_id(),
     response_headers: <SerializableResponseHeaders as IntoSchema>::type_id(),
     error_types: HashSet::from([
@@ -203,6 +206,24 @@ impl<'r, 'a> Walker<'r, 'a> {
             if has_id(&ids.registered_agent_type) {
                 return match RegisteredAgentTypeSchema::from_value(value) {
                     Ok(agent_type) => describe_agent_type(&agent_type),
+                    Err(_) => self.schemaless(value, Region::Customer),
+                };
+            }
+            if has_id(&ids.rpc_agent_type_reference) {
+                return match RpcAgentTypeReference::from_value(value) {
+                    Ok(reference) => record(
+                        None,
+                        vec![
+                            ReportField {
+                                name: Some("agentTypeName".into()),
+                                value: text(reference.agent_type_name.0),
+                            },
+                            ReportField {
+                                name: Some("componentRevision".into()),
+                                value: number(reference.implemented_by.component_revision.get()),
+                            },
+                        ],
+                    ),
                     Err(_) => self.schemaless(value, Region::Customer),
                 };
             }
