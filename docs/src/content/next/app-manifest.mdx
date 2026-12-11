@@ -66,7 +66,7 @@ The guard inspects strings in the manifest, not the contents of external scripts
 
 ## Template variables and functions
 
-The _Application Manifest_ renders the `componentWasm`, `build`, `customCommands`, `clean` and `dependencies` fields of components and component templates, and of their presets, as templates. The templates are using [minijinja](https://github.com/mitsuhiko/minijinja), which is a minimal templating engine based on _Jinja2_ syntax. To use literal `{{` or `{%` in these fields, escape it, for example `{{ "{{" }}`.
+The _Application Manifest_ renders the `componentWasm`, `build`, `customCommands`, `clean` and `dependencies` fields of components and component templates, and of their presets, as templates. The templates are using [minijinja](https://github.com/mitsuhiko/minijinja), which is a minimal templating engine based on _Jinja2_ syntax. A string that contains neither `{{` nor `{%` is used unchanged. In a string that contains either, `{#` also starts a comment, so escape literal `{{`, `{%` or `{#` there, for example `{{ "{#" }}`.
 
 Available template variables:
 

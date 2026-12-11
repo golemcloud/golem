@@ -2484,6 +2484,7 @@ impl ComponentLayerApplyContext {
     fn new_template_env() -> minijinja::Environment<'static> {
         let mut env = minijinja::Environment::new();
         env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
+        env.set_keep_trailing_newline(true);
 
         env.add_filter("to_snake_case", |str: &str| str.to_snake_case());
 
@@ -2691,6 +2692,10 @@ impl Layer for ComponentLayer {
             let properties = &input.properties;
             let template_env = ctx.template_env();
             let template_ctx = &ctx.template_context();
+            let render_location = preset
+                .as_deref()
+                .map(|preset| format!(" in preset '{preset}'"))
+                .unwrap_or_default();
 
             if let (Some(current), Some(declared)) = (
                 value.guest_language.value(),
@@ -2726,7 +2731,9 @@ impl Layer for ComponentLayer {
                     .component_wasm
                     .value()
                     .render(template_env, template_ctx)
-                    .map_err(|err| format!("Failed to render componentWasm: {}", err))?,
+                    .map_err(|err| {
+                        format!("Failed to render componentWasm{render_location}: {}", err)
+                    })?,
             );
 
             value.dependency_agents.apply_layer(
@@ -2738,7 +2745,9 @@ impl Layer for ComponentLayer {
                         .dependency_agents
                         .value()
                         .render(template_env, template_ctx)
-                        .map_err(|err| format!("Failed to render dependencies: {}", err))?,
+                        .map_err(|err| {
+                            format!("Failed to render dependencies{render_location}: {}", err)
+                        })?,
                 ),
             );
 
@@ -2751,7 +2760,9 @@ impl Layer for ComponentLayer {
                         .dependency_tools
                         .value()
                         .render(template_env, template_ctx)
-                        .map_err(|err| format!("Failed to render dependencies: {}", err))?,
+                        .map_err(|err| {
+                            format!("Failed to render dependencies{render_location}: {}", err)
+                        })?,
                 ),
             );
 
@@ -2764,7 +2775,9 @@ impl Layer for ComponentLayer {
                         .build
                         .value()
                         .render(template_env, template_ctx)
-                        .map_err(|err| format!("Failed to render build: {}", err))?,
+                        .map_err(|err| {
+                            format!("Failed to render build{render_location}: {}", err)
+                        })?,
                 ),
             );
 
@@ -2777,7 +2790,9 @@ impl Layer for ComponentLayer {
                         .custom_commands
                         .value()
                         .render(template_env, template_ctx)
-                        .map_err(|err| format!("Failed to render customCommands: {}", err))?,
+                        .map_err(|err| {
+                            format!("Failed to render customCommands{render_location}: {}", err)
+                        })?,
                 ),
             );
 
@@ -2790,7 +2805,9 @@ impl Layer for ComponentLayer {
                         .clean
                         .value()
                         .render(template_env, template_ctx)
-                        .map_err(|err| format!("Failed to render clean: {}", err))?,
+                        .map_err(|err| {
+                            format!("Failed to render clean{render_location}: {}", err)
+                        })?,
                 ),
             );
 
@@ -7357,6 +7374,13 @@ mod test {
                 customCommands:
                   copy:
                     - command: cp "{{ golemTempDir }}/{{ componentName | to_snake_case }}.wasm" "{{ appRootDir }}/out.wasm"
+                  shell:
+                    - command: sh -c 'printf "%s" "${#NAME}"'
+                      env:
+                        LITERAL: |
+                          message
+                        RENDERED: |
+                          {{ componentName }}
                 presets:
                   release:
                     componentWasm: "{{ componentDir }}/release.wasm"
@@ -7375,6 +7399,10 @@ mod test {
             component.custom_commands()["copy"][0].command,
             format!("cp \"{app_root}/golem-temp/app_main.wasm\" \"{app_root}/out.wasm\"")
         );
+        let shell = &component.custom_commands()["shell"][0];
+        assert_eq!(shell.command, r#"sh -c 'printf "%s" "${#NAME}"'"#);
+        assert_eq!(shell.env["LITERAL"], "message\n");
+        assert_eq!(shell.env["RENDERED"], "app:main\n");
         assert_eq!(
             component.custom_commands()["stage"][0].command,
             "cp release.wasm \"app-main.wasm\""
@@ -7382,6 +7410,35 @@ mod test {
         assert_eq!(
             component.wasm(),
             app_tmp_dir.path().join("main").join("release.wasm")
+        );
+    }
+
+    #[test]
+    fn test_component_layer_render_error_names_the_preset() {
+        let errors = load_app_errors_with_selector(
+            indoc! { r#"
+                app: hello-app
+
+                environments:
+                  local:
+                    server: local
+
+                components:
+                  app:main:
+                    presets:
+                      first:
+                        componentWasm: first.wasm
+                      second:
+                        componentWasm: "{{ unknownVariable }}"
+            "# },
+            &selector("local", &["first", "second"]),
+        );
+
+        assert!(
+            errors.iter().any(|error| error
+                .contains("Failed to render componentWasm in preset 'second'")
+                && error.contains("unknownVariable")),
+            "unexpected errors: {errors:?}"
         );
     }
 
