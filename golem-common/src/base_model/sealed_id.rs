@@ -139,7 +139,7 @@ fn envelope(kind: SealedIdKind, text: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(feature = "full")]
-pub use sealing::{SealingKeyRing, SealingKeyRingError, UnknownSealedId};
+pub use sealing::{NonIssuedAgentId, SealingKeyRing, SealingKeyRingError, UnknownSealedId};
 
 #[cfg(feature = "full")]
 mod sealing {
@@ -160,6 +160,12 @@ mod sealing {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     #[error("unknown ID")]
     pub struct UnknownSealedId;
+
+    /// An owner whose agent ID is not an issued agent ID. No ID of such an owner would open, so
+    /// the key ring does not seal it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+    #[error("the owner's agent ID is not an issued agent ID")]
+    pub struct NonIssuedAgentId;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     pub enum SealingKeyRingError {
@@ -195,7 +201,10 @@ mod sealing {
         }
 
         /// The text of `id`, sealed with the newest key and a random nonce.
-        pub fn seal(&self, id: &SealedId) -> String {
+        pub fn seal(&self, id: &SealedId) -> Result<String, NonIssuedAgentId> {
+            if !id.owner.agent_id().is_issued() {
+                return Err(NonIssuedAgentId);
+            }
             let (key_id, cipher) = self.keys.last().expect("a sealing key ring has a key");
             let mut nonce = [0u8; NONCE_LEN];
             OsRng
@@ -214,7 +223,7 @@ mod sealing {
             envelope.extend([VERSION, *key_id]);
             envelope.extend(nonce);
             envelope.extend(ciphertext);
-            format!("{}{}", id.kind.prefix(), base62::encode(&envelope))
+            Ok(format!("{}{}", id.kind.prefix(), base62::encode(&envelope)))
         }
 
         /// The sealed ID of `kind` that `text` holds.
@@ -359,7 +368,7 @@ mod tests {
             SealedId::new(tool_owner(), SealedIdKind::Promise, u64::MAX),
             SealedId::new(tool_owner(), SealedIdKind::Webhook, 3),
         ] {
-            let text = ring.seal(&id);
+            let text = ring.seal(&id).unwrap();
             assert_eq!(ring.open(id.kind(), &text), Ok(id), "{text}");
         }
     }
@@ -368,7 +377,7 @@ mod tests {
     fn a_changed_truncated_or_foreign_id_does_not_open() {
         let ring = ring(1, 0x11);
         let id = SealedId::new(agent_owner(), SealedIdKind::Webhook, 7);
-        let text = ring.seal(&id);
+        let text = ring.seal(&id).unwrap();
         let envelope = envelope(SealedIdKind::Webhook, &text).unwrap();
 
         for position in 0..envelope.len() {
@@ -412,7 +421,10 @@ mod tests {
             Err(UnknownSealedId)
         );
         assert_eq!(
-            ring.open(SealedIdKind::Webhook, &other_installation.seal(&id)),
+            ring.open(
+                SealedIdKind::Webhook,
+                &other_installation.seal(&id).unwrap()
+            ),
             Err(UnknownSealedId)
         );
     }
@@ -420,8 +432,12 @@ mod tests {
     #[test]
     fn an_id_of_one_kind_does_not_open_as_the_other() {
         let ring = ring(1, 0x11);
-        let webhook = ring.seal(&SealedId::new(agent_owner(), SealedIdKind::Webhook, 7));
-        let promise = ring.seal(&SealedId::new(agent_owner(), SealedIdKind::Promise, 7));
+        let webhook = ring
+            .seal(&SealedId::new(agent_owner(), SealedIdKind::Webhook, 7))
+            .unwrap();
+        let promise = ring
+            .seal(&SealedId::new(agent_owner(), SealedIdKind::Promise, 7))
+            .unwrap();
 
         assert_eq!(
             ring.open(SealedIdKind::Promise, &webhook),
@@ -456,8 +472,8 @@ mod tests {
         let old_id = SealedId::new(agent_owner(), SealedIdKind::Webhook, 1);
         let new_id = SealedId::new(tool_owner(), SealedIdKind::Promise, 2);
 
-        let old_text = before.seal(&old_id);
-        let new_text = rotated.seal(&new_id);
+        let old_text = before.seal(&old_id).unwrap();
+        let new_text = rotated.seal(&new_id).unwrap();
 
         assert_eq!(envelope(SealedIdKind::Webhook, &old_text).unwrap()[1], 7);
         assert_eq!(envelope(SealedIdKind::Promise, &new_text).unwrap()[1], 3);
@@ -490,11 +506,47 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_with_a_non_issued_agent_id_is_not_sealed() {
+        let ring = ring(1, 0x11);
+        let mut version_8_other_variant = *agent_owner().agent_id().0.as_bytes();
+        version_8_other_variant[8] &= 0x3f;
+        for agent_id in [
+            Uuid::nil(),
+            Uuid::from_u128(0x0a17_0001_0001_4345_8789_abcd_ef01_2345),
+            Uuid::from_bytes(version_8_other_variant),
+        ]
+        .map(AgentId)
+        {
+            assert!(!agent_id.is_issued(), "{:?}", agent_id.0);
+            for owner in [
+                SealedIdOwner::Agent {
+                    environment_id: agent_owner().environment_id(),
+                    agent_id,
+                    fingerprint: AgentFingerprint(Uuid::from_u128(5)),
+                },
+                SealedIdOwner::Tool {
+                    environment_id: tool_owner().environment_id(),
+                    agent_id,
+                    invocation_id: InvocationId(Uuid::from_u128(6)),
+                },
+            ] {
+                assert_eq!(
+                    ring.seal(&SealedId::new(owner, SealedIdKind::Webhook, 1)),
+                    Err(NonIssuedAgentId),
+                    "{owner:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_text_form_shows_no_owner() {
         let ring = ring(1, 0x11);
         let number = 0x0102_0304_0506_0708;
         for owner in [agent_owner(), tool_owner()] {
-            let text = ring.seal(&SealedId::new(owner, SealedIdKind::Webhook, number));
+            let text = ring
+                .seal(&SealedId::new(owner, SealedIdKind::Webhook, number))
+                .unwrap();
             let envelope = envelope(SealedIdKind::Webhook, &text).unwrap();
             let third = match owner {
                 SealedIdOwner::Agent { fingerprint, .. } => fingerprint.0,
@@ -518,8 +570,8 @@ mod tests {
     fn sealing_one_id_twice_gives_two_texts_that_both_open() {
         let ring = ring(1, 0x11);
         let id = SealedId::new(agent_owner(), SealedIdKind::Promise, 9);
-        let first = ring.seal(&id);
-        let second = ring.seal(&id);
+        let first = ring.seal(&id).unwrap();
+        let second = ring.seal(&id).unwrap();
         assert_ne!(first, second);
         assert_eq!(ring.open(SealedIdKind::Promise, &first), Ok(id));
         assert_eq!(ring.open(SealedIdKind::Promise, &second), Ok(id));
@@ -531,7 +583,7 @@ mod tests {
         let mut widths = Vec::new();
         for kind in KINDS {
             for (owner, number) in [(agent_owner(), 0), (tool_owner(), u64::MAX)] {
-                let text = ring.seal(&SealedId::new(owner, kind, number));
+                let text = ring.seal(&SealedId::new(owner, kind, number)).unwrap();
                 let body = text.strip_prefix(kind.prefix()).unwrap();
                 assert!(body.bytes().all(|c| c.is_ascii_alphanumeric()), "{text}");
                 assert_eq!(envelope(kind, &text).unwrap()[1], 0x2a);
@@ -544,7 +596,9 @@ mod tests {
         widths.dedup();
         assert_eq!(widths.len(), 1, "every sealed ID has one width");
 
-        let text = ring.seal(&SealedId::new(agent_owner(), SealedIdKind::Webhook, 1));
+        let text = ring
+            .seal(&SealedId::new(agent_owner(), SealedIdKind::Webhook, 1))
+            .unwrap();
         let mut next_version = envelope(SealedIdKind::Webhook, &text).unwrap();
         next_version[0] += 1;
         let body = text.strip_prefix("webhook_").unwrap();

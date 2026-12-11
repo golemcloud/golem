@@ -15,8 +15,6 @@
 use super::*;
 use crate::base_model::authority::AgentVerb;
 use crate::base_model::caller::Pair;
-use crate::base_model::environment::EnvironmentId;
-use crate::base_model::sealed_id::{SealedId, SealedIdKind, SealedIdOwner, SealingKeyRing};
 use crate::base_model::{AgentFingerprint, AgentId, OplogIndex};
 use goldenfile::Mint;
 use std::io::Write;
@@ -744,15 +742,20 @@ fn star_names_every_verb_except_the_named_only_verbs() {
     assert!(!named.covers_verb(ToolVerb::Invoke.into()));
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn card_takes_a_sealed_webhook_id_as_an_exact_owner() {
+    use crate::base_model::environment::EnvironmentId;
+    use crate::base_model::sealed_id::{SealedId, SealedIdKind, SealedIdOwner, SealingKeyRing};
     let ring = SealingKeyRing::new([(1, [0x5a; 32])]).unwrap();
     let owner = SealedIdOwner::Agent {
         environment_id: EnvironmentId(Uuid::from_u128(5)),
         agent_id: AgentId::from_parts(7, 19),
         fingerprint: AgentFingerprint(Uuid::from_u128(37)),
     };
-    let webhook = ring.seal(&SealedId::new(owner, SealedIdKind::Webhook, 3));
+    let webhook = ring
+        .seal(&SealedId::new(owner, SealedIdKind::Webhook, 3))
+        .unwrap();
 
     let text = format!("card({webhook}) @ * : inspect : *");
     assert_eq!(text.parse::<Grant>().unwrap().to_string(), text);

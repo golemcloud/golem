@@ -264,7 +264,7 @@ async fn promise_of_a_deleted_incarnation_does_not_reach_the_recreated_agent(
         },
         SealedIdKind::Promise,
         new_promise_id.oplog_idx.as_u64(),
-    ));
+    ))?;
     let opened = ring.open(SealedIdKind::Promise, &sealed)?;
     let SealedIdOwner::Agent {
         agent_id: opened_agent_id,
