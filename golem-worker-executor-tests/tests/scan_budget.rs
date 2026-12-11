@@ -1734,17 +1734,16 @@ async fn a_guest_search_batch_that_a_deletion_overtakes_is_not_found(
     Ok(())
 }
 
-/// A first guest batch whose status lookup a deletion of its agent overtakes fails with
-/// `agent-not-found`: the lookup reads the entries after the cached status of the agent for the
-/// component revision at the start of the read, and that read of the deleted oplog fails.
-#[test]
-#[timeout("4m")]
-async fn a_first_guest_batch_whose_status_lookup_a_deletion_overtakes_is_not_found(
-    last_unique_id: &LastUniqueId,
+/// The result of the first guest batch of `batch` that resolved the target before the target was
+/// deleted, and that folds the status of the target after the deletion: the fold reads the
+/// entries after the cached status of the target for the component revision at the start of the
+/// read, and that read of the deleted oplog fails.
+async fn first_guest_batch_whose_status_lookup_a_deletion_overtakes(
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
+    last_unique_id: &LastUniqueId,
+    host_api_tests: &PrecompiledComponent,
+    batch: GuestBatch,
+) -> anyhow::Result<Result<(), String>> {
     let test =
         GuestReadOfAnotherAgent::start(deps, last_unique_id, host_api_tests, Default::default())
             .await?;
@@ -1785,29 +1784,72 @@ async fn a_first_guest_batch_whose_status_lookup_a_deletion_overtakes_is_not_fou
     let (read_entered, release_read) = test
         .executor
         .gate_next_oplog_service_read(&agent_id, unfolded);
+    let (method, params) = match batch {
+        GuestBatch::Read => ("open_kept_oplog_read", data_value!(agent_id, 1u64)),
+        GuestBatch::Search => (
+            "open_kept_oplog_search_of",
+            data_value!(agent_id, RARE_QUERY),
+        ),
+    };
     let opened = tokio::spawn({
         let executor = test.executor.clone();
         let component = test.component.clone();
         let reader = test.reader.clone();
         async move {
             executor
-                .invoke_and_await_typed::<Result<(), String>>(
-                    &component,
-                    &reader,
-                    "open_kept_oplog_read",
-                    data_value!(agent_id, 1u64),
-                )
+                .invoke_and_await_typed::<Result<(), String>>(&component, &reader, method, params)
                 .await
         }
     });
     within(
         GATE_TIMEOUT,
-        "the status lookup of the first batch",
+        format!("the status lookup of the first {batch:?} batch"),
         read_entered,
     )
     .await??;
     test.executor.delete_worker(&test.target_id).await?;
     release_read.send(()).unwrap();
-    assert_eq!(opened.await??, Err(GUEST_AGENT_NOT_FOUND.to_string()));
+    opened.await?
+}
+
+/// The first batch of a guest read whose status lookup a deletion of its agent overtakes fails
+/// with `agent-not-found`.
+#[test]
+#[timeout("4m")]
+async fn a_first_guest_batch_whose_status_lookup_a_deletion_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let result = first_guest_batch_whose_status_lookup_a_deletion_overtakes(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        GuestBatch::Read,
+    )
+    .await?;
+    assert_eq!(result, Err(GUEST_AGENT_NOT_FOUND.to_string()));
+    Ok(())
+}
+
+/// The first batch of a guest search whose status lookup a deletion of its agent overtakes fails
+/// with `agent-not-found`.
+#[test]
+#[timeout("4m")]
+async fn a_first_guest_search_batch_whose_status_lookup_a_deletion_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let result = first_guest_batch_whose_status_lookup_a_deletion_overtakes(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        GuestBatch::Search,
+    )
+    .await?;
+    assert_eq!(result, Err(GUEST_AGENT_NOT_FOUND.to_string()));
     Ok(())
 }
