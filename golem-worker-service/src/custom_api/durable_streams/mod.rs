@@ -381,7 +381,9 @@ pub(super) fn error_response(
     let status = match &error {
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
             WorkerExecutorError::InvalidRequest { details },
-        )) if details.starts_with("IdempotencyConflict:") => StatusCode::UNPROCESSABLE_ENTITY,
+        )) if details.starts_with("IdempotencyConflict:") => {
+            return Ok(idempotency_key_conflict());
+        }
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
             WorkerExecutorError::InvalidRequest { details },
         )) if details.starts_with("NotFound:") => StatusCode::NOT_FOUND,
@@ -609,6 +611,22 @@ pub(crate) fn response(status: StatusCode) -> RouteExecutionResult {
         headers,
         body: ResponseBody::NoBody,
     }
+}
+
+/// A creating request that repeats a session ID with a different request.
+fn idempotency_key_conflict() -> RouteExecutionResult {
+    let status = StatusCode::UNPROCESSABLE_ENTITY;
+    body_response(
+        status,
+        serde_json::json!({
+            "type": "about:blank",
+            "status": status.as_u16(),
+            "error": "idempotency-key-conflict",
+        })
+        .to_string()
+        .into_bytes(),
+        "application/problem+json",
+    )
 }
 
 fn body_response(status: StatusCode, body: Vec<u8>, ct: &'static str) -> RouteExecutionResult {
@@ -1138,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn invocation_identity_conflict_is_unprocessable_but_other_stream_errors_are_unchanged() {
+    async fn invocation_identity_conflict_is_unprocessable_but_other_stream_errors_are_unchanged() {
         for (details, expected) in [
             (
                 "IdempotencyConflict: invocation identity was already accepted with a different request",
@@ -1166,6 +1184,26 @@ mod tests {
             let response = error_response(error).unwrap();
             assert_eq!(response.status, expected, "{details}");
             assert!(!response.headers.contains_key(http::header::RETRY_AFTER));
+            match response.body {
+                ResponseBody::PoemBody { body, content_type }
+                    if expected == StatusCode::UNPROCESSABLE_ENTITY =>
+                {
+                    assert_eq!(content_type, Some("application/problem+json"));
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&body.into_vec().await.unwrap()).unwrap();
+                    assert_eq!(
+                        body,
+                        serde_json::json!({
+                            "type": "about:blank",
+                            "status": 422,
+                            "error": "idempotency-key-conflict",
+                        }),
+                        "{details}"
+                    );
+                }
+                ResponseBody::NoBody if expected != StatusCode::UNPROCESSABLE_ENTITY => {}
+                _ => panic!("unexpected body for {details}"),
+            }
         }
         let running = error_response(RequestHandlerError::AgentInvocationFailed(
             WorkerServiceError::GolemError(WorkerExecutorError::CannotCancelRunningInvocation),

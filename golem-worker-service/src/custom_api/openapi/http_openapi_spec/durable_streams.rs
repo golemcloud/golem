@@ -15,6 +15,7 @@ const SESSION: &str = "GolemDSSessionId";
 const FORK: &str = "GolemDSForkName";
 const MANIFEST: &str = "GolemDSManifest";
 const PROBLEM: &str = "GolemDSProblem";
+const CONFLICT: &str = "GolemDSIdempotencyKeyConflict";
 
 pub(super) fn emit(
     route: &RichCompiledRoute,
@@ -140,18 +141,11 @@ pub(super) fn emit(
     };
 
     let mut create_responses = responses(
-        &[
-            ("201", "Session created"),
-            ("200", "Existing invocation"),
-            ("400", "Invalid arguments"),
-            ("409", "Invocation arguments conflict"),
-        ],
+        &[("201", "Session created"), ("400", "Invalid arguments")],
         false,
     );
-    for code in ["201", "200"] {
-        create_responses[code]["headers"] =
-            json!({"Location": header("Created session URL", string_schema())});
-    }
+    create_responses["201"]["headers"] =
+        json!({"Location": header("Created session URL", string_schema())});
     add_invocation_response_headers(&mut create_responses);
     let mut create_parameters = creation_parameters.clone();
     create_parameters.extend(expiry_parameters());
@@ -172,10 +166,10 @@ pub(super) fn emit(
             ("201", "Session created"),
             ("200", "Existing invocation"),
             ("400", "Invalid arguments"),
-            ("409", "Invocation arguments conflict"),
         ],
         false,
     );
+    add_idempotency_key_conflict(&mut ensure_responses);
     add_invocation_response_headers(&mut ensure_responses);
     operation(
         &session_path,
@@ -620,6 +614,13 @@ fn add_expiry_response_headers(headers: &mut Value) {
     );
 }
 
+fn add_idempotency_key_conflict(responses: &mut Value) {
+    responses["422"] = json!({
+        "description": "The session ID was already used for a different request",
+        "content": {"application/problem+json": {"schema": reference(CONFLICT)}},
+    });
+}
+
 fn responses(entries: &[(&str, &str)], problem: bool) -> Value {
     let mut result = json!({
         "400":{"description":"Invalid request, malformed expiry policy, or conflicting Stream-TTL and Stream-Expires-At headers"},
@@ -676,6 +677,13 @@ fn add_components(components: &mut Map<String, Value>) -> Result<(), String> {
         (
             PROBLEM,
             json!({"type":"object","required":["path","detail"],"properties":{"path":{"type":"string"},"detail":{"type":"string"}}}),
+        ),
+        (
+            CONFLICT,
+            json!({"type":"object","required":["error"],"properties":{
+                "type":{"type":"string"},"status":{"type":"integer"},
+                "error":{"type":"string","const":"idempotency-key-conflict"}
+            }}),
         ),
         (
             MANIFEST,

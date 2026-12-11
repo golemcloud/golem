@@ -36,7 +36,7 @@ For a method mounted at `{base}`, Golem provides:
 
 A session ID is a canonical lowercase UUID, such as `6f1d2c3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f`. A creating `PUT` with any other session ID returns `400`, and every other request returns `404`. Fork names contain 1–128 ASCII letters, digits, `.`, `_`, or `-`. A session identifies one invocation and all of its input, output, and result slots. A direct `stream<T>` result is `$result`; when a result record contains streams, each field is a separate output slot and there is no aggregate `$result`. A non-stream result is a single JSON value in `$result`. Unit results have no result slot.
 
-A session ID is scoped to its route in the deployment that serves it, not to the caller, so every client of the route reads and writes the same session. A creating `PUT` must repeat the original request, including its caller: a `PUT` from a different caller, or with different arguments, returns `422`. A new deployment of the environment serves new routes: session IDs from the previous deployment do not resolve there, and reusing one creates a new session.
+A session ID is scoped to its route in the deployment that serves it, not to the caller, so every client of the route reads and writes the same session. A creating `PUT` that repeats the original method, arguments and attached card returns the same invocation, whichever client sends it. A `PUT` with different arguments returns `422` with an `application/problem+json` body whose `error` is `idempotency-key-conflict`. A new deployment of the environment serves new routes: session IDs from the previous deployment do not resolve there, and reusing one creates a new session.
 
 Top-level `stream<u8>` slots are opaque byte streams. They use `application/octet-stream` by default and offsets advance through bytes. All other slots are typed JSON streams using `application/json`; each array member in a read response is one logical item. A custom opaque MIME type is available only for direct byte streams. Golem has no native `text/plain` mode for `stream<string>`.
 
@@ -177,8 +177,8 @@ The deployment-specific OpenAPI document is authoritative for the concrete slots
 
 | Resource and method | Success | Important failures | Main request / response headers |
 | --- | --- | --- | --- |
-| Base `PUT` | `201`; idempotent existing invocation `200` | `400` arguments/expiry; `409` identity, arguments, or policy conflict | Request expiry; response `Location` |
-| Session `PUT` | `201` / `200` | `400`; `404`; `409`; `422` when the session ID was already used for a different request; `503` | Request expiry; response `Location` when supplied by the concrete contract |
+| Base `PUT` | `201` | `400` arguments/expiry | Request expiry; response `Location` |
+| Session `PUT` | `201` / `200` | `400`; `404`; `422` `idempotency-key-conflict` when the session ID was already used for a different request; `503` | Request expiry; response `Location` when supplied by the concrete contract |
 | Session `GET` / `HEAD` | `200` manifest / bodyless metadata | `404`; `503` | `Stream-Closed`, `Cache-Control`; `HEAD` also expiry policy |
 | Session `DELETE` | First and repeated cancellation `204` | Unknown `404`; disabled `405`; `503` | `Allow`, `Retry-After` when applicable |
 | Slot `PUT` | Created `201`; existing `200` | Invalid lazy create/body `400`; unknown `404`; tombstone/type/policy conflict `409`; lazy create that conflicts with the session `422`; `503` | Request expiry and optional matching `Content-Type`; response metadata |

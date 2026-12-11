@@ -1364,6 +1364,7 @@ async fn create_route_session(
     route_scope: &str,
     session: &str,
     expiry: golem_api_grpc::proto::golem::workerexecutor::v1::stream_session_expiry_policy::Kind,
+    caller: golem_common::base_model::caller::Caller,
 ) -> anyhow::Result<
     golem_api_grpc::proto::golem::workerexecutor::v1::create_stream_session_response::Result,
 > {
@@ -1393,7 +1394,7 @@ async fn create_route_session(
                         .try_into()
                         .map_err(anyhow::Error::msg)?,
                 ),
-                caller: Some(callers::anonymous().into()),
+                caller: Some(caller.into()),
                 ..Default::default()
             }),
         })
@@ -1466,7 +1467,10 @@ async fn a_route_session_resolves_from_its_route_and_session_id_after_restart(
         .await?;
     let session = uuid::Uuid::new_v4().to_string();
     let (first_route, second_route) = (route_scope("first"), route_scope("second"));
-    let create = async |executor: &TestWorkerExecutor, route: &str, session: &str| {
+    let create_as = async |executor: &TestWorkerExecutor,
+                           route: &str,
+                           session: &str,
+                           caller: golem_common::base_model::caller::Caller| {
         match create_route_session(
             executor,
             &component,
@@ -1474,6 +1478,7 @@ async fn a_route_session_resolves_from_its_route_and_session_id_after_restart(
             route,
             session,
             Kind::None(Default::default()),
+            caller,
         )
         .await?
         {
@@ -1484,6 +1489,9 @@ async fn a_route_session_resolves_from_its_route_and_session_id_after_restart(
             Created::Failure(failure) => anyhow::bail!("{failure:?}"),
         }
     };
+    let create = async |executor: &TestWorkerExecutor, route: &str, session: &str| {
+        create_as(executor, route, session, callers::anonymous()).await
+    };
 
     let (original, replayed) = create(&executor, &first_route, &session).await?;
     assert!(!replayed);
@@ -1491,6 +1499,18 @@ async fn a_route_session_resolves_from_its_route_and_session_id_after_restart(
     assert_eq!(
         repeated, original,
         "a repeated creation reaches the same invocation"
+    );
+    assert!(replayed);
+    let (from_another_caller, replayed) = create_as(
+        &executor,
+        &first_route,
+        &session,
+        callers::user("https://issuer.example", "another-caller"),
+    )
+    .await?;
+    assert_eq!(
+        from_another_caller, original,
+        "every caller of a route shares its sessions"
     );
     assert!(replayed);
     let (other_route, _) = create(&executor, &second_route, &session).await?;
@@ -1569,6 +1589,7 @@ async fn an_expired_route_session_is_not_created_again(
         &route,
         &session,
         Kind::ExpiresAtMillis(expires_at_millis),
+        callers::anonymous(),
     )
     .await?;
     let Created::Success(created) = created else {
@@ -1590,6 +1611,7 @@ async fn an_expired_route_session_is_not_created_again(
         &route,
         &session,
         Kind::ExpiresAtMillis(golem_common::model::Timestamp::now_utc().to_millis() + 60_000),
+        callers::anonymous(),
     )
     .await?;
     let Created::Failure(failure) = recreated else {

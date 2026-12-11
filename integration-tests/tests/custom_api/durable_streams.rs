@@ -1780,6 +1780,14 @@ async fn generated_session_location_and_manifest(
     assert_eq!(conflict.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_no_invocation_receipt(&conflict);
     assert_eq!(
+        header(conflict.headers(), "content-type"),
+        "application/problem+json"
+    );
+    assert_eq!(
+        conflict.json::<serde_json::Value>().await?["error"],
+        "idempotency-key-conflict"
+    );
+    assert_eq!(
         read_json(agent, &stream).await?.value,
         serde_json::json!(["message-0000", "message-0001"])
     );

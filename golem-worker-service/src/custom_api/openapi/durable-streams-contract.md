@@ -9,8 +9,8 @@ must not be advertised as implemented operations.
 
 | Resource | Method | Success | Request / response |
 | --- | --- | --- | --- |
-| Method base | PUT | 201 (200 for replay) | Compiled non-stream request body and arguments; optional expiry policy; empty response with session Location |
-| Invocation session | PUT | 201 / 200 | Same compiled body, arguments and optional expiry policy; empty response; conflicting invocation identity or policy is 409 |
+| Method base | PUT | 201 | Compiled non-stream request body and arguments; optional expiry policy; empty response with the Location of a fresh session |
+| Invocation session | PUT | 201 / 200 | Same compiled body, arguments and optional expiry policy; empty response; a different method, arguments, card or policy is 422 with an application/problem+json body whose `error` is `idempotency-key-conflict`; the caller is not compared |
 | Invocation session | HEAD | 200 | No body; JSON Content-Type, Cache-Control: no-store, Stream-Closed: true only when all slots are closed or deleted, and configured expiry policy |
 | Invocation session | GET | 200 | Manifest: session, streams, closed |
 | Invocation session | DELETE | 204 | Cooperative cancellation; repeated cancellation succeeds; history remains readable |

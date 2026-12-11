@@ -5,6 +5,24 @@
         "pattern": "^[A-Za-z0-9._-]{1,128}$",
         "type": "string"
       },
+      "GolemDSIdempotencyKeyConflict": {
+        "properties": {
+          "error": {
+            "const": "idempotency-key-conflict",
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
       "GolemDSManifest": {
         "properties": {
           "closed": {
@@ -158,31 +176,6 @@
           }
         ],
         "responses": {
-          "200": {
-            "description": "Existing invocation",
-            "headers": {
-              "Golem-Environment-Id": {
-                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
-                "required": false,
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Golem-Invocation-Id": {
-                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
-                "required": false,
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Location": {
-                "description": "Created session URL",
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
           "201": {
             "description": "Session created",
             "headers": {
@@ -229,25 +222,6 @@
           },
           "404": {
             "description": "Session or slot not found",
-            "headers": {
-              "Golem-Environment-Id": {
-                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
-                "required": false,
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Golem-Invocation-Id": {
-                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
-                "required": false,
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Invocation arguments conflict",
             "headers": {
               "Golem-Environment-Id": {
                 "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
@@ -2597,8 +2571,15 @@
               }
             }
           },
-          "409": {
-            "description": "Invocation arguments conflict",
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyConflict"
+                }
+              }
+            },
+            "description": "The session ID was already used for a different request",
             "headers": {
               "Golem-Environment-Id": {
                 "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
