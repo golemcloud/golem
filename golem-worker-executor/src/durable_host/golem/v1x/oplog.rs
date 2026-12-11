@@ -469,22 +469,14 @@ async fn status_revision_lookup<Ctx: WorkerCtx>(
     })
 }
 
-/// The agent identity of a guest oplog read, and the lookup of the component revision at its
-/// start for a read without a previous batch (`continued` is `None`). A batch after the first
-/// names the incarnation that the first batch read (`fingerprint`), and fails as not found when
-/// the agent is another incarnation: the agent was deleted and created again under the same ID.
-async fn guest_read_start<Ctx: WorkerCtx>(
+/// The agent identity of a guest oplog read. A batch after the first names the incarnation that
+/// the first batch read (`fingerprint`), and fails as not found when the agent is another
+/// incarnation: the agent was deleted and created again under the same ID.
+async fn guest_read_identity<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     owned_agent_id: &OwnedAgentId,
-    continued: Option<ComponentRevision>,
     fingerprint: Option<AgentFingerprint>,
-) -> Result<
-    (
-        ResolvedAgentIdentity,
-        impl FnOnce(OplogIndex) -> std::future::Ready<Result<ComponentRevision, String>> + use<Ctx>,
-    ),
-    String,
-> {
+) -> Result<ResolvedAgentIdentity, String> {
     let identity = ctx
         .state
         .worker_service
@@ -502,12 +494,12 @@ async fn guest_read_start<Ctx: WorkerCtx>(
     {
         return Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
     }
-    let revision_at = status_revision_lookup(ctx, &identity, owned_agent_id, continued).await?;
-    Ok((identity, revision_at))
+    Ok(identity)
 }
 
 /// The result of a live guest batch that read the oplog of the incarnation `fingerprint`
-/// (`None` when the batch failed before it resolved the agent), after the grant check of the
+/// (`None` when the batch failed before it resolved and authorized the agent, so it read no
+/// oplog of an incarnation, also not for the status of the agent), after the grant check of the
 /// replay divergences outside the batch. The batch fails with `agent-not-found` when the agent is
 /// no longer that incarnation after these reads, also when a read failed: the storage of an oplog
 /// does not name the incarnation, so a batch that the deletion of the agent, and its creation
@@ -560,16 +552,20 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
     ),
     WorkerExecutorError,
 > {
-    let (identity, revision_at) = match guest_read_start(
+    let identity = match guest_read_identity(ctx, &entry.owned_agent_id, entry.fingerprint).await {
+        Ok(identity) => identity,
+        Err(error) => return Ok((Err(error), None)),
+    };
+    let revision_at = match status_revision_lookup(
         ctx,
+        &identity,
         &entry.owned_agent_id,
         entry.continued(),
-        entry.fingerprint,
     )
     .await
     {
-        Ok(start) => start,
-        Err(error) => return Ok((Err(error), None)),
+        Ok(revision_at) => revision_at,
+        Err(error) => return Ok((Err(error), Some(identity.fingerprint))),
     };
     let component_service = ctx.state.component_service.clone();
     let oplog_service = ctx.state.oplog_service();
@@ -605,16 +601,20 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
     ),
     WorkerExecutorError,
 > {
-    let (identity, revision_at) = match guest_read_start(
+    let identity = match guest_read_identity(ctx, &entry.owned_agent_id, entry.fingerprint).await {
+        Ok(identity) => identity,
+        Err(error) => return Ok((Err(error), None)),
+    };
+    let revision_at = match status_revision_lookup(
         ctx,
+        &identity,
         &entry.owned_agent_id,
         entry.continued(),
-        entry.fingerprint,
     )
     .await
     {
-        Ok(start) => start,
-        Err(error) => return Ok((Err(error), None)),
+        Ok(revision_at) => revision_at,
+        Err(error) => return Ok((Err(error), Some(identity.fingerprint))),
     };
     let component_service = ctx.state.component_service.clone();
     let oplog_service = ctx.state.oplog_service();

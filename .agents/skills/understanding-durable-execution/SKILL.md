@@ -4897,11 +4897,13 @@ and `apply` keeps it in the resource, in a live run and in replay; replay of a c
 resolves no agent. A later live batch fails with `agent-not-found` when the agent does not exist or
 is another incarnation: it checks before it reads the entries, and again after its reads, also
 when a read failed, because the oplog storage of an agent that was deleted and created again under
-the same ID has the same key. When the agent is still the incarnation, the batch keeps its own
-error. A failed batch keeps the fingerprint. Tests:
+the same ID has the same key. The reads include the status fold of the first batch, which gives
+the component revision at its start. When the agent is still the incarnation, the batch keeps its
+own error. A failed batch keeps the fingerprint. Tests:
 `tests/scan_budget.rs::a_guest_read_of_another_incarnation_is_not_found`,
 `a_guest_search_of_another_incarnation_is_not_found`,
-`a_guest_read_with_an_empty_first_batch_keeps_its_incarnation`, and the four
+`a_guest_read_with_an_empty_first_batch_keeps_its_incarnation`,
+`a_first_guest_batch_whose_status_lookup_a_deletion_overtakes_is_not_found`, and the four
 `a_guest_{read,search}_batch_that_a_{recreation,deletion}_overtakes_is_not_found` tests.
 A guest batch that starts after index 1 takes the component revision at its start from the latest
 status of the agent, not from a scan of the entries before its start. A `Revert` entry records the

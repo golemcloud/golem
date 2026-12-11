@@ -1476,6 +1476,24 @@ impl TestWorkerExecutor {
         Ok(())
     }
 
+    /// The oplog index of the cached status of the agent, after which a fold of its status reads
+    /// the oplog, or `None` when the agent has no cached status.
+    pub async fn cached_status_index(
+        &self,
+        agent_id: &AgentId,
+    ) -> anyhow::Result<Option<OplogIndex>> {
+        let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
+        Ok(self
+            .services
+            .as_ref()
+            .ok_or_else(|| anyhow!("the test service graph is not captured"))?
+            .worker_service()
+            .get(&owned_agent_id)
+            .await?
+            .and_then(|metadata| metadata.last_known_status)
+            .map(|status| status.oplog_idx))
+    }
+
     /// Evicts the cached status of the agent, and with it its persisted result index, as an
     /// archive does. The oplog stays.
     pub async fn evict_cached_status(&self, agent_id: &AgentId) -> anyhow::Result<()> {
