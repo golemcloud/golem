@@ -230,6 +230,12 @@ pub trait GolemHostApi {
     /// Reads the kept search until it ends, and gives the indexes of the entries that it found.
     /// Fails when the search has not ended after `max_batches` batches.
     fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String>;
+    /// Opens a read of the oplog of `agent_id`, reads its first batch, and keeps the read for
+    /// `continue_kept_oplog_read`.
+    fn open_kept_oplog_read(&mut self, agent_id: AgentId) -> Result<(), String>;
+    /// Reads the kept read until it ends, and gives the number of entries that it read. Fails
+    /// when the read has not ended after `max_batches` batches.
+    fn continue_kept_oplog_read(&self, max_batches: u64) -> Result<u64, String>;
     fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String>;
     /// Reads the first batch of the agent's oplog from `start`, and gives the number of its
     /// entries.
@@ -342,6 +348,7 @@ pub struct GolemHostApiImpl {
     recorded_tools: Option<Vec<ToolSummary>>,
     kept_rpc: Option<WasmRpc>,
     kept_search: Option<SearchOplog>,
+    kept_read: Option<GetOplog>,
 }
 
 impl GolemHostApiImpl {
@@ -404,6 +411,7 @@ impl GolemHostApi for GolemHostApiImpl {
             recorded_tools: None,
             kept_rpc: None,
             kept_search: None,
+            kept_read: None,
         }
     }
 
@@ -899,6 +907,7 @@ impl GolemHostApi for GolemHostApiImpl {
             .map(|_| ())
             .map_err(|error| match error {
                 OplogReadError::PermissionDenied => "permission denied".to_string(),
+                OplogReadError::AgentNotFound => "agent not found".to_string(),
                 OplogReadError::InternalError(message) => message,
             })
     }
@@ -963,6 +972,28 @@ impl GolemHostApi for GolemHostApiImpl {
         Err(format!(
             "the search did not end after {max_batches} batches"
         ))
+    }
+
+    fn open_kept_oplog_read(&mut self, agent_id: AgentId) -> Result<(), String> {
+        let read = GetOplog::new(wire_agent_id(agent_id), 0);
+        read.get_next().map_err(|error| format!("{error:?}"))?;
+        self.kept_read = Some(read);
+        Ok(())
+    }
+
+    fn continue_kept_oplog_read(&self, max_batches: u64) -> Result<u64, String> {
+        let read = self
+            .kept_read
+            .as_ref()
+            .ok_or("open_kept_oplog_read must be called first")?;
+        let mut entries = 0;
+        for _ in 0..max_batches {
+            match read.get_next().map_err(|error| format!("{error:?}"))? {
+                Some(batch) => entries += batch.len() as u64,
+                None => return Ok(entries),
+            }
+        }
+        Err(format!("the read did not end after {max_batches} batches"))
     }
 
     fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String> {

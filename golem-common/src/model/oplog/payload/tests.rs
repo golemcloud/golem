@@ -3020,6 +3020,7 @@ fn durable_oplog_read_payload_pairs_roundtrip() {
             next_oplog_index: OplogIndex::from_u64(41),
             current_component_revision: revision,
             last_oplog_index: None,
+            fingerprint: None,
         },
     );
     assert_host_payload_pair_roundtrip::<host_functions::GolemApiSearchOplogNext>(
@@ -3035,6 +3036,7 @@ fn durable_oplog_read_payload_pairs_roundtrip() {
             next_oplog_index: OplogIndex::from_u64(99),
             current_component_revision: revision,
             last_oplog_index: Some(OplogIndex::from_u64(250)),
+            fingerprint: Some(crate::model::AgentFingerprint(uuid::Uuid::from_u128(250))),
         },
     );
     assert_host_payload_pair_roundtrip::<host_functions::GolemApiEnrichOplogEntries>(

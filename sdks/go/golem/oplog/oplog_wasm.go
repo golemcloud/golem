@@ -84,6 +84,8 @@ func readErrorFromWit(e oplogwit.OplogReadError) error {
 	switch e.Tag() {
 	case oplogwit.OplogReadErrorPermissionDenied:
 		return &golem.AgentOperationError{Kind: golem.AgentOperationPermissionDenied}
+	case oplogwit.OplogReadErrorAgentNotFound:
+		return &golem.AgentOperationError{Kind: golem.AgentOperationAgentNotFound}
 	case oplogwit.OplogReadErrorInternalError:
 		return &golem.AgentOperationError{Kind: golem.AgentOperationBackendError, Message: e.InternalError()}
 	default:

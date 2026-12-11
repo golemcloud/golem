@@ -818,6 +818,9 @@ oplog_payload! {
             /// The last entry that a guest search reads. The first page of the search fixes it
             /// and replay restores it. `None` for a `get-oplog` read.
             last_oplog_index: Option<OplogIndex>,
+            /// The incarnation of the agent that the read reads. The first batch fixes it and
+            /// replay restores it. A later batch of another incarnation fails as not found.
+            fingerprint: Option<AgentFingerprint>,
         },
         GolemApiOplogEntries {
             result: Result<Vec<u8>, String>

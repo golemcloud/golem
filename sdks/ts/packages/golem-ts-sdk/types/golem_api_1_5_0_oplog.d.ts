@@ -21,7 +21,9 @@ declare module 'golem:api/oplog@1.5.0' {
     /**
      * A batch is refused with `permission-denied` when the oplog grant of the caller does
      * not cover an entry that the batch reads, also a `start` entry outside the batch that
-     * the attribution of an entry reads.
+     * the attribution of an entry reads. A batch fails with `agent-not-found` when the
+     * agent does not exist, or when it is another incarnation than the one that the first
+     * batch read.
      * @throws OplogReadError
      */
     getNext(): AttributedPublicOplogEntry[] | undefined;
@@ -29,7 +31,8 @@ declare module 'golem:api/oplog@1.5.0' {
   export class SearchOplog {
     constructor(agentId: AgentId, text: string);
     /**
-     * A batch is refused with `permission-denied` like a batch of `get-oplog`.
+     * A batch is refused with `permission-denied`, and fails with `agent-not-found`, like a
+     * batch of `get-oplog`.
      * @throws OplogReadError
      */
     getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined;
@@ -2109,6 +2112,13 @@ declare module 'golem:api/oplog@1.5.0' {
   export type OplogReadError =
   {
     tag: 'permission-denied'
+  } |
+  /**
+   * The agent does not exist, or it is another incarnation than the one that the first
+   * batch of the read read: the agent was deleted and created again under the same ID.
+   */
+  {
+    tag: 'agent-not-found'
   } |
   {
     tag: 'internal-error'
