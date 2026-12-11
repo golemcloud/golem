@@ -688,6 +688,11 @@ const IncrementWorkflow = Workflow.make("ConfIncrement", {
 
 GolemWorkflow.implement(IncrementWorkflow, ({ value }) => Effect.succeed(value + 1))
 
+const NotImplementedWorkflow = Workflow.make("ConfNotImplemented", {
+  payload: { id: Schema.String },
+  idempotencyKey: ({ id }) => id,
+})
+
 class ClassWorkflow extends Workflow.make("ConfClass", {
   payload: { value: Schema.Number },
   success: Schema.Number,
@@ -1240,6 +1245,32 @@ const scenarios = {
       const executionId = yield* IncrementWorkflow.execute({ value }, { discard: true })
       yield* expectEqual(yield* IncrementWorkflow.execute({ value }), value + 1, "result")
       yield* expectComplete(yield* pollUntil(IncrementWorkflow, executionId, "Complete"), value + 1)
+    }),
+
+  // Workflow.toLayer builds for an implemented workflow, and the handler given to
+  // GolemWorkflow.implement runs, not the one given to toLayer.
+  "to-layer-implemented": (id: string) =>
+    Effect.gen(function* () {
+      const value = Number(id.replace(/\D/g, "").slice(0, 9) || "1") + 3
+      const result = yield* IncrementWorkflow.execute({ value }).pipe(
+        Effect.provide(IncrementWorkflow.toLayer(({ value }) => Effect.succeed(value + 100))),
+      )
+      yield* expectEqual(result, value + 1, "result")
+    }),
+
+  // Workflow.toLayer dies for a workflow that GolemWorkflow.implement did not register.
+  "to-layer-unimplemented": () =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        Layer.build(NotImplementedWorkflow.toLayer(() => Effect.void)).pipe(Effect.scoped),
+      )
+      const defect = Exit.isFailure(exit) ? Cause.findDefect(exit.cause) : undefined
+      yield* check(
+        defect !== undefined &&
+          Result.isSuccess(defect) &&
+          String(defect.success).includes("GolemWorkflow.implement"),
+        `expected a defect that names GolemWorkflow.implement, got ${String(exit)}`,
+      )
     }),
 
   // discard returns the deterministic execution ID

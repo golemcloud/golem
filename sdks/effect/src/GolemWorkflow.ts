@@ -176,6 +176,9 @@ const makeSpecs = (tag: string) => ({
 })
 
 const specs = new Map<string, ReturnType<typeof makeSpecs>>()
+
+/** Tags of the workflows that {@link implement} registered in this component. */
+const implemented = new Set<string>()
 const specsOf = (tag: string) => {
   let entry = specs.get(tag)
   if (!entry) {
@@ -210,7 +213,7 @@ interface ControlState {
   readonly deferreds: Map<string, string>
   /** Encoded promise IDs on which the runner waits for a deferred. */
   readonly waiters: Map<string, string>
-  /** Whether a run of the execution started. An interrupt before the first run does nothing. */
+  /** Whether the execution was started. An interrupt before `execute` does nothing. */
   started: boolean
   interrupted: boolean
   result: string | undefined
@@ -228,17 +231,26 @@ const makeEngine = (
       effect.pipe(Effect.scoped, Effect.orDie, Effect.provideContext(services))
 
     return WorkflowEngine.makeUnsafe({
+      // Golem reads a component's agent types when it loads the component, before any layer is
+      // built, so `Workflow.toLayer` cannot add a workflow. A workflow that `implement` already
+      // registered keeps the handler given to `implement`, and the `toLayer` handler is ignored.
       register: (workflow) =>
-        Effect.die(
-          new Error(
-            `GolemWorkflow: workflow ${workflow._tag} is registered with GolemWorkflow.implement, not toLayer`,
-          ),
-        ),
+        implemented.has(workflow._tag)
+          ? Effect.void
+          : Effect.die(
+              new Error(
+                `GolemWorkflow: Workflow.toLayer cannot register workflow "${workflow._tag}" on Golem; register it at module level with GolemWorkflow.implement(workflow, handler)`,
+              ),
+            ),
 
       execute: (workflow, { executionId, payload, discard }) =>
         run(
           Effect.gen(function* () {
             const encoded = yield* encodeWith(codecsOf(workflow).payload, payload)
+            // The execution exists once `execute` returns, so a later interrupt takes effect even
+            // when the runner has not started the run yet.
+            const control = yield* controlOf(workflow._tag, executionId)
+            yield* control.begin({})
             const target = yield* runnerOf(workflow._tag, executionId)
             if (discard) {
               yield* target.run.trigger({ payload: encoded })
@@ -533,6 +545,11 @@ const runOnce = <R>(
  * workflow body as the handler. It replaces `workflow.toLayer(handler)`: Golem needs every agent
  * type when the component is built.
  *
+ * After `implement`, building `workflow.toLayer(...)` with {@link layer} succeeds and does
+ * nothing, so layers written for Effect's other engines still build. The handler given to
+ * `implement` runs, and the handler given to `toLayer` does not. For a workflow that `implement`
+ * did not register, `toLayer` dies with an error.
+ *
  * The handler runs with the `WorkflowEngine` and `WorkflowInstance` provided, and may use the
  * Golem host services that agent methods use.
  *
@@ -567,6 +584,7 @@ export const implement = <
     executionId: string,
   ) => Effect.Effect<unknown, unknown, HostServices>
   const { runner, control } = specsOf(workflow._tag)
+  implemented.add(workflow._tag)
 
   runner.implement({
     init: ({ executionId }) =>
@@ -630,8 +648,8 @@ export const implement = <
           state.started = true
           return state.interrupted
         }),
-      // As in Effect's engines, an interrupt of an execution that never ran, or that completed,
-      // does nothing. A suspended execution runs again, so that it can record the interrupt.
+      // As in Effect's engines, an interrupt of an execution that was never started, or that
+      // completed, does nothing. A suspended execution runs again, so that it can record the interrupt.
       interrupt: () =>
         Effect.suspend(() => {
           if (!state.started || state.interrupted) return Effect.void
