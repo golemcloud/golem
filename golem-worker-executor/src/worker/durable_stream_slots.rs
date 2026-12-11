@@ -19,12 +19,13 @@ use crate::durable_host::durable_stream::{
     CommittedProducerStreamEventPayload, DurableStreamStore, ExternalAppendOutcome,
     ExternalProducer, SessionError, StreamHandleReadResult, StreamStoreError, StreamWriteAdmission,
 };
+use golem_common::model::AgentFingerprint;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::ScheduledAction;
 use golem_common::model::durable_stream::{
     DURABLE_STREAM_FORMAT_VERSION, DurableStreamHandle, DurableStreamReadRequest,
-    ExternalProducerId, PersistedInvocationTarget, StreamHandleReadRequest, StreamItemsPayload,
-    StreamOffset, StreamRegistrationInvocation, StreamSessionExpiredRecord,
+    ExternalProducerId, PersistedInvocationTarget, StreamHandleReadRequest, StreamId,
+    StreamItemsPayload, StreamOffset, StreamRegistrationInvocation, StreamSessionExpiredRecord,
     StreamSessionExpiryPolicy, StreamSessionExpiryRefreshedRecord, StreamSessionKey,
     StreamTerminal, StreamTerminalAuthor,
 };
@@ -128,6 +129,14 @@ pub struct ReadStreamSlotResult {
     pub invocation_key: InvocationId,
     pub expiry_policy: StreamSessionExpiryPolicy,
     pub expiry_deadline_millis: Option<u64>,
+    pub agent_fingerprint: AgentFingerprint,
+    /// The slot's stream; `None` for a value slot and before the session started.
+    pub stream_id: Option<StreamId>,
+    /// The terminal recorded by the slot's stream once it closed.
+    pub terminal: Option<StreamTerminal>,
+    /// The outcome of the session's invocation, once it ended. A recorded success is `Ok`,
+    /// also when background work failed after it, because the result stands.
+    pub outcome: Option<Result<(), WorkerExecutorError>>,
 }
 
 /// Domain target for cancelling a session or tombstoning one export slot.
@@ -238,6 +247,7 @@ enum SlotSource {
     },
     Pending {
         finished: bool,
+        cancelled: bool,
     },
     Tombstoned,
 }
@@ -904,11 +914,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             if expected_method.is_some_and(|expected| expected != method_name) {
                 return Ok(None);
             }
-            let cancelled = match self.try_lookup_invocation_result(session_key).await? {
-                LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled)) => true,
-                LookupResult::Complete(Err(error)) => return Err(error),
-                _ => false,
-            };
+            let (finished, cancelled) = queued_slot_state(
+                &status,
+                &self.try_lookup_invocation_result(session_key).await?,
+            );
             return Ok(Some(Slot {
                 session: StreamRegistrationInvocation::Local(*session_key).qualify(
                     self.owned_agent_id.environment_id,
@@ -921,7 +930,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 writable: false,
                 bytes: false,
                 source: SlotSource::Pending {
-                    finished: status.expired || status.cancellation_requested || cancelled,
+                    finished,
+                    cancelled,
                 },
                 queued: true,
             }));
@@ -1056,12 +1066,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
             }
         } else {
-            SlotSource::Pending {
-                finished: content_status.finished.is_some()
+            {
+                let finished = content_status.finished.is_some()
                     || status.finished.is_some()
                     || (schema.is_stream
                         && (content_status.cancellation_requested
-                            || status.cancellation_requested)),
+                            || status.cancellation_requested));
+                SlotSource::Pending {
+                    finished,
+                    cancelled: finished,
+                }
             }
         };
         if let SlotSource::Stream(handle) = &source {
@@ -1311,8 +1325,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return Ok(None);
         };
         loop {
-            if !matches!(slot.source, SlotSource::Pending { finished: false })
-                || request.max_items == 0
+            if !matches!(
+                slot.source,
+                SlotSource::Pending {
+                    finished: false,
+                    ..
+                }
+            ) || request.max_items == 0
                 || tokio::time::Instant::now() >= deadline
             {
                 break;
@@ -1334,7 +1353,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 return Ok(None);
             };
             slot = next;
-            if matches!(slot.source, SlotSource::Pending { finished: false }) {
+            if matches!(
+                slot.source,
+                SlotSource::Pending {
+                    finished: false,
+                    ..
+                }
+            ) {
                 let _ = tokio::time::timeout_at(deadline, notified).await;
             }
         }
@@ -1348,6 +1373,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             stream_id,
         ))
         .map_err(WorkerExecutorError::runtime)?;
+        let content_key = self
+            .stream_session_content_key(&binding.invocation_key)
+            .await?;
+        let outcome = match self.try_lookup_invocation_result(&content_key).await? {
+            LookupResult::Complete(Ok(_)) => Some(Ok(())),
+            LookupResult::Complete(Err(error)) => Some(Err(error)),
+            LookupResult::New | LookupResult::Pending | LookupResult::Interrupted => None,
+        };
+        let invocation_failed = matches!(outcome, Some(Err(_)));
         let mut response = ReadStreamSlotResult {
             items: Vec::new(),
             next_offset: after,
@@ -1394,6 +1428,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             invocation_key: binding.invocation_key,
             expiry_policy: binding.expiry_policy,
             expiry_deadline_millis: binding.expiry_deadline_millis,
+            agent_fingerprint: self.initial_worker_metadata.fingerprint,
+            stream_id,
+            terminal: None,
+            outcome,
         };
         match slot.source {
             SlotSource::Stream(handle) => {
@@ -1420,8 +1458,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .map_err(WorkerExecutorError::runtime)?;
                 response.next_offset = read.next_offset;
                 response.head_offset = read.head_offset;
-                response.closed = read.closed;
+                response.closed = read.closed || invocation_failed;
                 response.cancelled = read.cancelled;
+                response.terminal = read.terminal;
                 response.up_to_date = read.next_offset >= read.head_offset;
                 for event in read.events {
                     let content = match event.payload {
@@ -1462,9 +1501,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
                 response.up_to_date = response.next_offset >= response.head_offset;
             }
-            SlotSource::Pending { finished } => {
-                response.closed = finished;
-                response.cancelled = finished;
+            SlotSource::Pending {
+                finished,
+                cancelled,
+            } => {
+                response.closed = finished || invocation_failed;
+                response.cancelled = cancelled;
             }
             SlotSource::Tombstoned => {}
         }
@@ -1975,12 +2017,58 @@ impl From<ExternalAppendOutcome> for AppendStreamSlotOutcome {
     }
 }
 
+/// Whether the slots of a session that never started are finished and cancelled. An expired or
+/// cancelled session, and a cancelled invocation, finish them as cancelled. Any other failure of
+/// the invocation finishes them without cancellation, so they read as closed with the outcome.
+fn queued_slot_state(
+    status: &golem_common::model::agent::DurableStreamSessionStatus,
+    lookup: &LookupResult,
+) -> (bool, bool) {
+    let (cancelled, failed) = match lookup {
+        LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled)) => (true, true),
+        LookupResult::Complete(Err(_)) => (false, true),
+        _ => (false, false),
+    };
+    let cancelled = status.expired || status.cancellation_requested || cancelled;
+    (cancelled || failed, cancelled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use golem_common::schema::{InputSchema, NamedField, NamedFieldType};
     use test_r::test;
     use uuid::Uuid;
+
+    #[test]
+    fn a_session_that_never_started_reads_closed_once_its_invocation_ended() {
+        use golem_common::model::agent::DurableStreamSessionStatus;
+        let open = DurableStreamSessionStatus::default();
+        let failed = LookupResult::Complete(Err(WorkerExecutorError::runtime("trap")));
+        let cancelled = LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled));
+        assert_eq!(queued_slot_state(&open, &failed), (true, false));
+        assert_eq!(queued_slot_state(&open, &cancelled), (true, true));
+        assert_eq!(
+            queued_slot_state(&open, &LookupResult::Pending),
+            (false, false)
+        );
+        assert_eq!(queued_slot_state(&open, &LookupResult::New), (false, false));
+        for status in [
+            DurableStreamSessionStatus {
+                expired: true,
+                ..Default::default()
+            },
+            DurableStreamSessionStatus {
+                cancellation_requested: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                queued_slot_state(&status, &LookupResult::Pending),
+                (true, true)
+            );
+        }
+    }
 
     #[test]
     fn sliding_expiry_refreshes_at_most_ten_times_per_ttl_window() {

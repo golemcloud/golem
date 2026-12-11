@@ -26,6 +26,7 @@ pub struct StreamHead {
     pub offset: Option<StreamOffset>,
     pub closed: bool,
     pub cancelled: bool,
+    pub terminal: Option<StreamTerminal>,
 }
 
 pub(super) struct AppliedWriteBatch {
@@ -110,10 +111,18 @@ impl DurableStreamStore {
                 )
             )
         });
+        let terminal = stream
+            .terminal_event
+            .as_ref()
+            .and_then(|event| match &event.payload {
+                CommittedProducerStreamEventPayload::Terminal(terminal) => Some(terminal.clone()),
+                _ => None,
+            });
         Ok(StreamHead {
             offset: stream.last_offset,
             closed: stream.terminal,
             cancelled,
+            terminal,
         })
     }
 
@@ -130,6 +139,7 @@ impl DurableStreamStore {
             offset: mut head,
             mut closed,
             mut cancelled,
+            mut terminal,
         } = self.stream_head(&request.handle).await?;
         if request.max_items == 0 {
             return Ok(StreamHandleReadResult {
@@ -138,6 +148,7 @@ impl DurableStreamStore {
                 head_offset: head,
                 closed,
                 cancelled,
+                terminal,
             });
         }
         if request.max_bytes == 0 {
@@ -160,6 +171,7 @@ impl DurableStreamStore {
                 head = stream_head.offset;
                 closed = stream_head.closed;
                 cancelled = stream_head.cancelled;
+                terminal = stream_head.terminal;
                 events = if head.is_some() && request.after <= head {
                     self.read_segment(&request.handle, request.after, head)
                         .await?
@@ -202,6 +214,7 @@ impl DurableStreamStore {
             head_offset: head,
             closed,
             cancelled,
+            terminal,
         })
     }
 

@@ -126,9 +126,12 @@ impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
     }
 }
 
-impl From<worker::ReadStreamSlotResult> for proto::ReadStreamSlotSuccess {
-    fn from(value: worker::ReadStreamSlotResult) -> Self {
-        Self {
+impl TryFrom<worker::ReadStreamSlotResult> for proto::ReadStreamSlotSuccess {
+    type Error = WorkerExecutorError;
+
+    fn try_from(value: worker::ReadStreamSlotResult) -> Result<Self, Self::Error> {
+        use proto::stream_slot_invocation_outcome::Outcome;
+        Ok(Self {
             items: value
                 .items
                 .into_iter()
@@ -166,7 +169,22 @@ impl From<worker::ReadStreamSlotResult> for proto::ReadStreamSlotSuccess {
             invocation_key: Some(value.invocation_key.into()),
             expiry_policy: Some(expiry_policy_to_proto(value.expiry_policy)),
             expiry_deadline_millis: value.expiry_deadline_millis,
-        }
+            agent_fingerprint: Some(value.agent_fingerprint.0.into()),
+            stream_id: value.stream_id.map(|stream_id| stream_id.0.into()),
+            terminal: value
+                .terminal
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(WorkerExecutorError::runtime)?,
+            outcome: value
+                .outcome
+                .map(|outcome| proto::StreamSlotInvocationOutcome {
+                    outcome: Some(match outcome {
+                        Ok(()) => Outcome::Completed(Empty {}),
+                        Err(error) => Outcome::Failed(error.into()),
+                    }),
+                }),
+        })
     }
 }
 
@@ -399,7 +417,7 @@ mod tests {
             oplog_index: 23,
             invocation_key: Some(uuid::Uuid::from_u128(906).into()),
         };
-        let result = proto::ReadStreamSlotSuccess::from(worker::ReadStreamSlotResult {
+        let result = proto::ReadStreamSlotSuccess::try_from(worker::ReadStreamSlotResult {
             items: vec![
                 worker::StreamSlotItem {
                     offset: first,
@@ -426,7 +444,27 @@ mod tests {
             invocation_key: uuid::Uuid::from_u128(905).into(),
             expiry_policy: StreamSessionExpiryPolicy::Sliding { ttl_seconds: 30 },
             expiry_deadline_millis: Some(40_000),
-        });
+            agent_fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from_u128(907)),
+            stream_id: Some(golem_common::model::durable_stream::StreamId(
+                uuid::Uuid::from_u128(908),
+            )),
+            terminal: Some(golem_common::model::durable_stream::StreamTerminal::Finished),
+            outcome: Some(Err(WorkerExecutorError::InvocationCancelled)),
+        })
+        .unwrap();
+        assert_eq!(
+            result.agent_fingerprint,
+            Some(uuid::Uuid::from_u128(907).into())
+        );
+        assert_eq!(result.stream_id, Some(uuid::Uuid::from_u128(908).into()));
+        assert!(matches!(
+            result.terminal.and_then(|terminal| terminal.terminal),
+            Some(golem_api_grpc::proto::golem::worker::stream_terminal::Terminal::Finished(_))
+        ));
+        assert!(matches!(
+            result.outcome.and_then(|outcome| outcome.outcome),
+            Some(proto::stream_slot_invocation_outcome::Outcome::Failed(_))
+        ));
         assert_eq!(
             result.items,
             vec![

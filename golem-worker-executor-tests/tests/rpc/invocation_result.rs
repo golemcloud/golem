@@ -1632,3 +1632,200 @@ async fn an_expired_route_session_is_not_created_again(
     );
     Ok(())
 }
+
+/// A slot read reports the owner's fingerprint, the slot's stream and the terminal that stream
+/// recorded, and the invocation's outcome once it ended. A stream method's result is recorded
+/// when its streams end, so a producer trap fails both the output stream and the invocation.
+#[test]
+#[timeout("3 minutes")]
+async fn a_route_session_slot_read_reports_its_terminal_and_the_invocation_outcome(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::worker::stream_error::Error as StreamFailure;
+    use golem_api_grpc::proto::golem::worker::stream_terminal::Terminal;
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        AppendToStreamSlotRequest, CreateStreamSessionRequest, ReadStreamSlotRequest,
+        StreamSessionExpiryPolicy, StreamSlotReadAdmission, TypedStreamSlotItems,
+        append_to_stream_slot_request, append_to_stream_slot_response,
+        create_stream_session_response, read_stream_slot_response, stream_session_expiry_policy,
+        stream_slot_invocation_outcome::Outcome,
+    };
+    use prost::Message;
+    const METHOD: &str = "trapped_output";
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "slot-terminal"),
+        )
+        .await?;
+    let fingerprint = executor.get_worker_metadata(&agent).await?.fingerprint;
+    let session = uuid::Uuid::new_v4().to_string();
+    let route = route_scope("trapped");
+    let created = executor
+        .client
+        .clone()
+        .create_stream_session(CreateStreamSessionRequest {
+            public_session_id: session.clone(),
+            route_scope: route.clone(),
+            expiry_policy: Some(StreamSessionExpiryPolicy {
+                kind: Some(stream_session_expiry_policy::Kind::None(Default::default())),
+            }),
+            invocation: Some(InvocationStart {
+                target: Some(golem_test_framework::dsl::invocation_session::id_target(
+                    &agent,
+                )),
+                environment_id: Some(component.environment_id.into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                component_owner_account_id: Some(component.account_id.into()),
+                idempotency_key: Some(IdempotencyKey::new(session.clone()).into()),
+                method_name: Some(METHOD.into()),
+                input: Some(golem_schema::proto::golem::schema::SchemaValue {
+                    value: Some(schema_value::Value::RecordValue(RecordValue {
+                        fields: vec![golem_schema::proto::golem::schema::SchemaValue {
+                            value: Some(schema_value::Value::StreamReference(
+                                SchemaValueStreamReference { stream_id: 1 },
+                            )),
+                        }],
+                    })),
+                }),
+                caller: Some(callers::anonymous().into()),
+                ..Default::default()
+            }),
+        })
+        .await?
+        .into_inner();
+    let Some(create_stream_session_response::Result::Success(_)) = created.result else {
+        anyhow::bail!("{created:?}")
+    };
+    let read =
+        async |executor: &TestWorkerExecutor, slot: &str, admission: StreamSlotReadAdmission| {
+            let response = executor
+                .client
+                .clone()
+                .read_stream_slot(ReadStreamSlotRequest {
+                    agent_id: Some(agent.agent_id.into()),
+                    environment_id: Some(component.environment_id.into()),
+                    auth_ctx: Some(AuthCtx::System.into()),
+                    session: session.clone(),
+                    slot: slot.into(),
+                    expected_method: METHOD.into(),
+                    admission: admission as i32,
+                    wait_millis: 30_000,
+                    route_scope: route.clone(),
+                    ..Default::default()
+                })
+                .await?
+                .into_inner()
+                .message()
+                .await?
+                .and_then(|response| response.result);
+            match response {
+                Some(read_stream_slot_response::Result::Success(success)) => Ok(success),
+                other => anyhow::bail!("{other:?}"),
+            }
+        };
+
+    let open = read(&executor, "$result", StreamSlotReadAdmission::WaitReady).await?;
+    assert!(!open.closed);
+    assert!(open.terminal.is_none(), "an open stream has no terminal");
+    assert!(
+        open.outcome.is_none(),
+        "a running invocation has no outcome"
+    );
+    assert_eq!(open.agent_fingerprint, Some(fingerprint.0.into()));
+
+    let appended = executor
+        .client
+        .clone()
+        .append_to_stream_slot(AppendToStreamSlotRequest {
+            agent_id: Some(agent.agent_id.into()),
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(AuthCtx::System.into()),
+            session: session.clone(),
+            slot: "input".into(),
+            payload: Some(append_to_stream_slot_request::Payload::Values(
+                TypedStreamSlotItems {
+                    values: vec![
+                        golem_schema::proto::golem::schema::SchemaValue::try_from(
+                            SchemaValue::String("trap".into()),
+                        )
+                        .map_err(anyhow::Error::msg)?
+                        .encode_to_vec(),
+                    ],
+                },
+            )),
+            close: true,
+            expected_method: METHOD.into(),
+            route_scope: route.clone(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert!(
+        matches!(
+            appended.result,
+            Some(append_to_stream_slot_response::Result::Accepted(_))
+        ),
+        "{appended:?}"
+    );
+
+    let assert_trapped = async |executor: &TestWorkerExecutor| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let output = loop {
+            let output = read(executor, "$result", StreamSlotReadAdmission::Head).await?;
+            if output.closed && output.outcome.is_some() {
+                break output;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "the output never closed: {output:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(
+            output.stream_id.is_some(),
+            "a started stream slot reports its stream"
+        );
+        assert_eq!(output.agent_fingerprint, Some(fingerprint.0.into()));
+        assert!(
+            matches!(
+                output.terminal.as_ref().and_then(|terminal| terminal.terminal.as_ref()),
+                Some(Terminal::Failed(failure))
+                    if matches!(&failure.error, Some(StreamFailure::Trapped(message)) if message.contains("trapped_output"))
+            ),
+            "the output reports its own trap terminal: {:?}",
+            output.terminal
+        );
+        assert!(
+            matches!(
+                output
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.outcome.as_ref()),
+                Some(Outcome::Failed(failure)) if matches!(
+                    failure.error,
+                    Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::InvocationFailed(_))
+                )
+            ),
+            "the trap fails the invocation: {:?}",
+            output.outcome
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    assert_trapped(&executor).await?;
+
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    assert_trapped(&executor).await?;
+    Ok(())
+}
