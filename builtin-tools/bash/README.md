@@ -206,7 +206,8 @@ Control items (see [Contract](#contract)) act on the whole session. A `cancel` s
 command that runs, and only to it: the command stops, the shell keeps its state, the input queued
 behind the command is dropped, and the prompt returns. At the prompt a `cancel` does nothing.
 `end-of-input` ends the input of the command that runs, once; the next command reads `stdin` as
-before. At the prompt `end-of-input` ends the shell as the end of `stdin` does.
+before. An `end-of-input` that no command of the line reads is dropped when the line ends. At
+the prompt `end-of-input` ends the shell as the end of `stdin` does.
 
 ## Implementation
 

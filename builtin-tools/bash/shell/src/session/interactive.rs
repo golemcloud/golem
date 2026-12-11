@@ -97,7 +97,9 @@ impl Session {
             if !command.is_empty() {
                 let _ = self.shell.add_to_history(&command);
                 let lines = command.lines().count().max(1);
+                input.line_started();
                 let exit_code = self.run_with_output(&command, output).await;
+                input.line_ended();
                 self.shell.increment_interactive_line_offset(lines);
                 if self.ended {
                     return exit_code;

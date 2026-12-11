@@ -345,6 +345,28 @@ mod tests {
         );
     }
 
+    /// Ctrl+D during a command that does not read its input ends nothing: the command runs to its
+    /// end, and the prompt reads the next commands, as bash does when the terminal's Ctrl+D
+    /// reaches no reader before the command ends.
+    #[test]
+    fn end_of_input_that_no_command_reads_does_not_end_the_shell() {
+        let run = session(vec![
+            Input("echo started; sleep 0.4; echo finished\n"),
+            Wait,
+            Control(ControlItem::EndOfInput),
+            Wait,
+            Wait,
+            Wait,
+            Wait,
+            Input("echo next\n"),
+            Input("exit 37\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (37, "$ started\nfinished\n$ next\n$ ", "exit\n")
+        );
+    }
+
     /// Ctrl+D at the prompt ends the shell with the last status, as interactive bash does, while
     /// the session's input stays open.
     #[test]

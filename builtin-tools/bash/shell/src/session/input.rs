@@ -1,7 +1,8 @@
 //! The standard input of an interactive session: the bytes its caller sends, read in order by the
 //! session's line reader and by the foreground command, as a terminal's input is shared by bash
 //! and the program it runs. An end of input (Ctrl+D) takes its place among the bytes, as a
-//! terminal queues it.
+//! terminal queues it. An end of input that arrives while a line runs belongs to that line: the
+//! line's command reads it, or it is dropped when the line ends.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -9,11 +10,20 @@ use std::task::{Context, Poll, Waker};
 
 use brush_core::openfiles::{OpenFile, Stream};
 
+/// One end of input in the queue.
+struct EndOfInput {
+    /// The number of buffered bytes before it.
+    at: usize,
+    /// Whether it arrived while a line ran.
+    of_line: bool,
+}
+
 #[derive(Default)]
 struct Shared {
     buffer: VecDeque<u8>,
-    /// Where each end of input waits: the number of buffered bytes before it.
-    ends_of_input: VecDeque<usize>,
+    ends_of_input: VecDeque<EndOfInput>,
+    /// Whether a line runs (see [`SessionInput::line_started`]).
+    line_runs: bool,
     ended: bool,
     hung_up: bool,
     readers: Vec<Waker>,
@@ -29,21 +39,21 @@ impl Shared {
     fn readable(&self) -> usize {
         self.ends_of_input
             .front()
-            .copied()
-            .unwrap_or(self.buffer.len())
+            .map_or(self.buffer.len(), |end| end.at)
     }
 
     /// Takes the next `count` readable bytes.
     fn take(&mut self, count: usize) -> std::collections::vec_deque::Drain<'_, u8> {
         for end in &mut self.ends_of_input {
-            *end -= count;
+            end.at -= count;
         }
         self.buffer.drain(..count)
     }
 
     /// Takes the end of input in front of the readable bytes, if there is one.
     fn take_end_of_input(&mut self) -> bool {
-        self.ends_of_input.front() == Some(&0) && self.ends_of_input.pop_front().is_some()
+        self.ends_of_input.front().is_some_and(|end| end.at == 0)
+            && self.ends_of_input.pop_front().is_some()
     }
 }
 
@@ -96,10 +106,16 @@ impl SessionInput {
     }
 
     /// Ends the input once, after the bytes already sent: the read that reaches it reads end of
-    /// file, and later reads wait for more input, as after Ctrl+D at a terminal.
+    /// file, and later reads wait for more input, as after Ctrl+D at a terminal. While a line
+    /// runs, the end of input is that line's: if no command of the line reads it, it is dropped
+    /// when the line ends, and the prompt reads the bytes after it.
     pub fn end_of_input(&self) {
         let readers = self.with(|shared| {
-            shared.ends_of_input.push_back(shared.buffer.len());
+            let end = EndOfInput {
+                at: shared.buffer.len(),
+                of_line: shared.line_runs,
+            };
+            shared.ends_of_input.push_back(end);
             std::mem::take(&mut shared.readers)
         });
         Self::wake(readers);
@@ -110,6 +126,19 @@ impl SessionInput {
         self.with(|shared| {
             shared.buffer.clear();
             shared.ends_of_input.clear();
+        });
+    }
+
+    /// Marks that a line starts to run: an end of input from now on belongs to the line.
+    pub(crate) fn line_started(&self) {
+        self.with(|shared| shared.line_runs = true);
+    }
+
+    /// Marks that the line ended, and drops the ends of input of the line that no command read.
+    pub(crate) fn line_ended(&self) {
+        self.with(|shared| {
+            shared.line_runs = false;
+            shared.ends_of_input.retain(|end| !end.of_line);
         });
     }
 
