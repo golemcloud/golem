@@ -4895,13 +4895,14 @@ A guest read reads one incarnation of its agent. The first successful batch, als
 records the fingerprint of the agent in its response (`HostResponseGolemApiOplogChunk.fingerprint`),
 and `apply` keeps it in the resource, in a live run and in replay; replay of a completed batch
 resolves no agent. A later live batch fails with `agent-not-found` when the agent does not exist or
-is another incarnation: it checks before it reads the entries, and again after it read them,
-because the oplog storage of an agent that was deleted and created again under the same ID has the
-same key. A failed batch keeps the fingerprint. Tests:
+is another incarnation: it checks before it reads the entries, and again after its reads, also
+when a read failed, because the oplog storage of an agent that was deleted and created again under
+the same ID has the same key. When the agent is still the incarnation, the batch keeps its own
+error. A failed batch keeps the fingerprint. Tests:
 `tests/scan_budget.rs::a_guest_read_of_another_incarnation_is_not_found`,
 `a_guest_search_of_another_incarnation_is_not_found`,
-`a_guest_read_with_an_empty_first_batch_keeps_its_incarnation`,
-`a_guest_batch_that_a_recreation_overtakes_is_not_found`.
+`a_guest_read_with_an_empty_first_batch_keeps_its_incarnation`, and the four
+`a_guest_{read,search}_batch_that_a_{recreation,deletion}_overtakes_is_not_found` tests.
 A guest batch that starts after index 1 takes the component revision at its start from the latest
 status of the agent, not from a scan of the entries before its start. A `Revert` entry records the
 revision that the agent runs the entries after it with (`restored_revision`, the revision of the

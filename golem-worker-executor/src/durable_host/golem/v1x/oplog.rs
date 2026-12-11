@@ -506,40 +506,58 @@ async fn guest_read_start<Ctx: WorkerCtx>(
     Ok((identity, revision_at))
 }
 
-/// Fails a guest batch with `agent-not-found` when the agent is no longer the incarnation that
-/// the batch resolved before it read the oplog. The storage of an oplog does not name the
-/// incarnation, so a batch that the deletion of the agent and its creation again under the same
-/// ID overtook can read entries of the new incarnation. Only a live batch reads the oplog, so
-/// replay does not run this check: it restores the recorded response.
-async fn confirm_guest_read_identity<Ctx: WorkerCtx>(
+/// The result of a live guest batch that read the oplog of the incarnation `fingerprint`
+/// (`None` when the batch failed before it resolved the agent), after the grant check of the
+/// replay divergences outside the batch. The batch fails with `agent-not-found` when the agent is
+/// no longer that incarnation after these reads, also when a read failed: the storage of an oplog
+/// does not name the incarnation, so a batch that the deletion of the agent, and its creation
+/// again under the same ID, overtook can read entries of the new incarnation, or fail on the
+/// deleted oplog. When the agent is still that incarnation, the batch keeps its own result and
+/// error. Only a live batch reads the oplog, so replay does not run this check: it restores the
+/// recorded response.
+async fn checked_guest_batch<Ctx: WorkerCtx, T>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     owned_agent_id: &OwnedAgentId,
-    fingerprint: AgentFingerprint,
-) -> Result<(), String> {
-    let current = ctx
-        .state
-        .worker_service
-        .resolve_agent_identity(owned_agent_id)
-        .await
-        .map_err(|err| err.to_string())?;
-    if current.is_some_and(|identity| identity.fingerprint == fingerprint) {
-        Ok(())
-    } else {
-        Err(OPLOG_AGENT_NOT_FOUND.to_string())
+    start: OplogIndex,
+    page_size: usize,
+    mut result: Result<T, String>,
+    entries: impl FnOnce(&mut T) -> &mut Vec<PublicOplogEntryWithIndex>,
+    fingerprint: Option<AgentFingerprint>,
+) -> Result<Result<T, String>, WorkerExecutorError> {
+    let divergences_denied = match &mut result {
+        Ok(batch) => {
+            guest_divergences_denied(ctx, owned_agent_id, entries(batch), start, page_size).await
+        }
+        Err(_) => Ok(false),
+    };
+    if let Some(fingerprint) = fingerprint {
+        let current = match ctx
+            .state
+            .worker_service
+            .resolve_agent_identity(owned_agent_id)
+            .await
+        {
+            Ok(current) => current,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        if current.is_none_or(|identity| identity.fingerprint != fingerprint) {
+            return Ok(Err(OPLOG_AGENT_NOT_FOUND.to_string()));
+        }
     }
+    if divergences_denied? {
+        result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
+    }
+    Ok(result)
 }
 
 async fn get_oplog_chunk<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &GetOplogEntry,
 ) -> Result<
-    Result<
-        (
-            crate::model::public_oplog::PublicOplogChunk,
-            AgentFingerprint,
-        ),
-        String,
-    >,
+    (
+        Result<crate::model::public_oplog::PublicOplogChunk, String>,
+        Option<AgentFingerprint>,
+    ),
     WorkerExecutorError,
 > {
     let (identity, revision_at) = match guest_read_start(
@@ -551,7 +569,7 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
     .await
     {
         Ok(start) => start,
-        Err(error) => return Ok(Err(error)),
+        Err(error) => return Ok((Err(error), None)),
     };
     let component_service = ctx.state.component_service.clone();
     let oplog_service = ctx.state.oplog_service();
@@ -574,20 +592,17 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
     .await;
     access
         .finish(result)
-        .map(|result| result.map(|chunk| (chunk, identity.fingerprint)))
+        .map(|result| (result, Some(identity.fingerprint)))
 }
 
 async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &SearchOplogEntry,
 ) -> Result<
-    Result<
-        (
-            crate::model::public_oplog::PublicOplogSearchResult,
-            AgentFingerprint,
-        ),
-        String,
-    >,
+    (
+        Result<crate::model::public_oplog::PublicOplogSearchResult, String>,
+        Option<AgentFingerprint>,
+    ),
     WorkerExecutorError,
 > {
     let (identity, revision_at) = match guest_read_start(
@@ -599,7 +614,7 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
     .await
     {
         Ok(start) => start,
-        Err(error) => return Ok(Err(error)),
+        Err(error) => return Ok((Err(error), None)),
     };
     let component_service = ctx.state.component_service.clone();
     let oplog_service = ctx.state.oplog_service();
@@ -626,7 +641,7 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
     .await;
     access
         .finish(result)
-        .map(|result| result.map(|chunk| (chunk, identity.fingerprint)))
+        .map(|result| (result, Some(identity.fingerprint)))
 }
 
 impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
@@ -703,27 +718,19 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
                 }
             };
 
-            let mut result = get_oplog_chunk(self, &entry).await?;
-            if let Ok((chunk, _)) = &mut result
-                && guest_divergences_denied(
-                    self,
-                    &entry.owned_agent_id,
-                    &mut chunk.entries,
-                    entry.next_oplog_index,
-                    entry.page_size,
-                )
-                .await?
-            {
-                result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
-            }
-            if let Ok((_, fingerprint)) = &result
-                && let Err(error) =
-                    confirm_guest_read_identity(self, &entry.owned_agent_id, *fingerprint).await
-            {
-                result = Err(error);
-            }
+            let (result, read_fingerprint) = get_oplog_chunk(self, &entry).await?;
+            let result = checked_guest_batch(
+                self,
+                &entry.owned_agent_id,
+                entry.next_oplog_index,
+                entry.page_size,
+                result,
+                |batch| &mut batch.entries,
+                read_fingerprint,
+            )
+            .await?;
             let response = match result {
-                Ok((chunk, fingerprint)) if chunk.next_oplog_index != entry.next_oplog_index => {
+                Ok(chunk) if chunk.next_oplog_index != entry.next_oplog_index => {
                     let entries = chunk
                         .entries
                         .into_iter()
@@ -739,15 +746,15 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
                         next_oplog_index: chunk.next_oplog_index,
                         current_component_revision: chunk.current_component_revision,
                         last_oplog_index: None,
-                        fingerprint: Some(fingerprint),
+                        fingerprint: read_fingerprint,
                     }
                 }
-                Ok((chunk, fingerprint)) => HostResponseGolemApiOplogChunk {
+                Ok(chunk) => HostResponseGolemApiOplogChunk {
                     result: Ok(None),
                     next_oplog_index: chunk.next_oplog_index,
                     current_component_revision: chunk.current_component_revision,
                     last_oplog_index: None,
-                    fingerprint: Some(fingerprint),
+                    fingerprint: read_fingerprint,
                 },
                 Err(error) => HostResponseGolemApiOplogChunk {
                     result: Err(error),
@@ -924,27 +931,19 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
                 }
             };
 
-            let mut result = get_search_oplog_chunk(self, &entry).await?;
-            if let Ok((chunk, _)) = &mut result
-                && guest_divergences_denied(
-                    self,
-                    &entry.owned_agent_id,
-                    &mut chunk.entries,
-                    entry.next_oplog_index,
-                    entry.page_size,
-                )
-                .await?
-            {
-                result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
-            }
-            if let Ok((_, fingerprint)) = &result
-                && let Err(error) =
-                    confirm_guest_read_identity(self, &entry.owned_agent_id, *fingerprint).await
-            {
-                result = Err(error);
-            }
+            let (result, read_fingerprint) = get_search_oplog_chunk(self, &entry).await?;
+            let result = checked_guest_batch(
+                self,
+                &entry.owned_agent_id,
+                entry.next_oplog_index,
+                entry.page_size,
+                result,
+                |batch| &mut batch.entries,
+                read_fingerprint,
+            )
+            .await?;
             let response = match result {
-                Ok((chunk, fingerprint)) if chunk.next_oplog_index != entry.next_oplog_index => {
+                Ok(chunk) if chunk.next_oplog_index != entry.next_oplog_index => {
                     let entries = chunk
                         .entries
                         .into_iter()
@@ -960,15 +959,15 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
                         next_oplog_index: chunk.next_oplog_index,
                         current_component_revision: chunk.current_component_revision,
                         last_oplog_index: Some(chunk.last_index),
-                        fingerprint: Some(fingerprint),
+                        fingerprint: read_fingerprint,
                     }
                 }
-                Ok((chunk, fingerprint)) => HostResponseGolemApiOplogChunk {
+                Ok(chunk) => HostResponseGolemApiOplogChunk {
                     result: Ok(None),
                     next_oplog_index: chunk.next_oplog_index,
                     current_component_revision: chunk.current_component_revision,
                     last_oplog_index: Some(chunk.last_index),
-                    fingerprint: Some(fingerprint),
+                    fingerprint: read_fingerprint,
                 },
                 Err(error) => HostResponseGolemApiOplogChunk {
                     result: Err(error),
