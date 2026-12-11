@@ -52,7 +52,7 @@ use golem_common::model::component::{
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{FileByteSelection, FileReadExtent, FileReadHead};
-use golem_common::model::oplog::{PublicOplogEntryWithIndex, PublicOplogPageEntry};
+use golem_common::model::oplog::{AgentLogLine, PublicOplogEntryWithIndex, PublicOplogPageEntry};
 use golem_common::model::tool::{ToolBindingInput, ToolName};
 use golem_common::model::{AgentFilter, IdempotencyKey, InvocationRequestKey, ScanCursor};
 use golem_common::model::{AgentId, OplogIndex};
@@ -983,10 +983,7 @@ impl TestDsl for TestWorkerExecutor {
         Ok(result)
     }
 
-    async fn get_agent_log(
-        &self,
-        agent_id: &OwnedAgentId,
-    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+    async fn get_agent_log(&self, agent_id: &OwnedAgentId) -> anyhow::Result<Vec<AgentLogLine>> {
         let mut result = Vec::new();
         let mut cursor = None;
 
@@ -1013,7 +1010,9 @@ impl TestDsl for TestWorkerExecutor {
                             page.entries,
                             ClaimVisibility::Hidden,
                         )
-                        .await?,
+                        .await?
+                        .into_iter()
+                        .filter_map(AgentLogLine::from_oplog_entry),
                     );
                     match page.next {
                         Some(next) => cursor = Some(next),

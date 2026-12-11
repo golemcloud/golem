@@ -115,7 +115,9 @@ use golem_service_base::model::auth::{
     AuthCtx, AuthorizationError, Authorizer, CompatibilityAuthorizer, decide_with_todays_checks,
 };
 use golem_service_base::model::component::Component;
-use golem_service_base::model::{ComponentFileSystemNode, FileReadResponse, GetOplogResponse};
+use golem_service_base::model::{
+    AgentLogPage, ComponentFileSystemNode, FileReadResponse, GetOplogResponse,
+};
 use std::pin::Pin;
 use std::{collections::HashMap, sync::Arc};
 
@@ -2422,7 +2424,8 @@ impl WorkerService {
 
     /// Reads a page of the agent's recorded output: the `Log` entries of its oplog, which hold
     /// its stdout, stderr and `wasi:logging` output. It is the output that the live stream
-    /// shows, so it needs the stream's `agent : view`, not an oplog read. The read never loads
+    /// shows, so it needs the stream's `agent : view`, not an oplog read, and it returns only the
+    /// output: not the attribution or the trace context of the entries. The read never loads
     /// the agent.
     pub async fn get_agent_log(
         &self,
@@ -2432,7 +2435,7 @@ impl WorkerService {
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> Result<GetOplogResponse, WorkerServiceError> {
+    ) -> Result<AgentLogPage, WorkerServiceError> {
         self.managed_agent(
             agent_id,
             expected_fingerprint,
@@ -2446,7 +2449,8 @@ impl WorkerService {
         )
         .await?;
 
-        self.worker_client
+        let page = self
+            .worker_client
             .get_agent_log(
                 &agent_id.agent_id,
                 cursor,
@@ -2454,7 +2458,8 @@ impl WorkerService {
                 agent_id.environment_id,
                 auth_ctx,
             )
-            .await
+            .await?;
+        Ok(page.into())
     }
 
     pub async fn get_file_system_node(
@@ -6360,6 +6365,72 @@ mod tests {
 
     type RecordedCardTransfer = (AgentId, EnvironmentId, Uuid, CardId, StoredCard, AuthCtx);
 
+    /// The attribution of the output of the tool `secret-tool`, run as `bin/secret-tool`.
+    fn secret_tool_attribution() -> golem_common::model::oplog::PublicOplogEntryAttribution {
+        use golem_common::model::oplog::{
+            PublicAgentEntity, PublicAgentEntityKind, PublicEntityCallMode, PublicEntityInvocation,
+            PublicEntityInvocationContext, PublicEntityInvocationOperation,
+            PublicOplogEntryAttribution, PublicToolInvocationOperation,
+        };
+        PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
+            invocation: PublicEntityInvocation {
+                entity: PublicAgentEntity {
+                    kind: PublicAgentEntityKind::Tool,
+                    name: "secret-tool".to_string(),
+                },
+                start_index: OplogIndex::from_u64(3),
+                call_mode: PublicEntityCallMode::Synchronous,
+                operation: Some(PublicEntityInvocationOperation::Tool(
+                    PublicToolInvocationOperation {
+                        command_path: vec!["bin".to_string(), "secret-tool".to_string()],
+                        has_stdin: false,
+                        has_stdout: true,
+                        declares_stdout: true,
+                        has_stderr: false,
+                        declares_stderr: false,
+                    },
+                )),
+            },
+            ancestors: Vec::new(),
+        })
+    }
+
+    /// A page of the recorded output of a tool: a line with a trace context, and a line that the
+    /// page leaves out because it is too large.
+    fn entity_log_page_entries() -> Vec<golem_common::model::oplog::PublicOplogPageEntry> {
+        use golem_common::model::invocation_context::{SpanId, TraceId};
+        use golem_common::model::oplog::public_oplog_entry::LogParams;
+        use golem_common::model::oplog::{
+            LogLevel, LogTraceContext, OmittedOplogEntry, PublicOplogEntry,
+            PublicOplogEntryWithIndex, PublicOplogPageEntry,
+        };
+        vec![
+            PublicOplogPageEntry::Included(PublicOplogEntryWithIndex {
+                oplog_index: OplogIndex::from_u64(4),
+                attribution: secret_tool_attribution(),
+                entry: PublicOplogEntry::Log(LogParams {
+                    timestamp: golem_common::model::Timestamp::now_utc(),
+                    invocation_id: None,
+                    level: LogLevel::Stdout,
+                    context: String::new(),
+                    message: "hello\n".to_string(),
+                    trace_context: Some(LogTraceContext {
+                        trace_id: TraceId::generate(),
+                        span_id: SpanId::generate(),
+                    }),
+                }),
+            }),
+            PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+                oplog_index: OplogIndex::from_u64(5),
+                attribution: secret_tool_attribution(),
+                timestamp: golem_common::model::Timestamp::now_utc(),
+                entry_type: "Log".to_string(),
+                size: 1 << 20,
+                component_revision: ComponentRevision::INITIAL,
+            }),
+        ]
+    }
+
     struct RecordingWorkerClient {
         component_id: ComponentId,
         metadata_agent_type_name: Mutex<Option<AgentTypeName>>,
@@ -6840,7 +6911,7 @@ mod tests {
         ) -> Result<GetOplogResponse, super::WorkerServiceError> {
             self.effects.lock().unwrap().push("agent-log");
             Ok(GetOplogResponse {
-                entries: Vec::new(),
+                entries: entity_log_page_entries(),
                 next: None,
                 first_index_in_chunk: 0,
                 last_index: 0,
@@ -8678,7 +8749,7 @@ mod tests {
             AgentVerb::View,
             AgentResourcePattern::Empty,
         )]);
-        read(viewer).await.unwrap();
+        let page = read(viewer).await.unwrap();
         assert!(
             harness
                 .worker_client
@@ -8688,6 +8759,23 @@ mod tests {
                 .contains(&"agent-log"),
             "an allowed recorded-output read did not reach the worker client"
         );
+
+        // The view of the agent shows its output, as the live stream does, and not what only an
+        // oplog read shows: the attribution of a tool's line, also of a line that the page leaves
+        // out, and the trace context.
+        let page = serde_json::to_value(&page).unwrap();
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{page:#}");
+        assert_eq!(entries[0]["message"], "hello\n", "{page:#}");
+        assert_eq!(entries[1]["type"], "Omitted", "{page:#}");
+        assert_eq!(entries[1]["oplogIndex"], 5, "{page:#}");
+        let text = page.to_string();
+        for oplog_only in ["attribution", "secret-tool", "traceContext", "entryType"] {
+            assert!(
+                !text.contains(oplog_only),
+                "the recorded output shows `{oplog_only}`: {page:#}"
+            );
+        }
     }
 
     #[path = "retention/tests.rs"]

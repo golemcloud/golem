@@ -1051,9 +1051,10 @@ paths:
         Returns a page of the agent's recorded stdout, stderr and `wasi:logging` output: the `Log`
         entries of its oplog, in oplog order, from the retained start of the oplog. The read never
         loads the agent, so it also reads an unloaded or failed agent. It needs the permission to
-        view the agent. A page ends early when the server's scan budget ends the read, so a page
-        with a cursor can have fewer entries, or none. Pass the cursor back for the next page.
-        Pages omit large entries as oplog pages do.
+        view the agent, and shows only the output and the invocation that wrote it, not the
+        attribution or the trace context of the oplog entries. A page ends early when the
+        server's scan budget ends the read, so a page with a cursor can have fewer entries, or
+        none. Pass the cursor back for the next page. Pages omit large entries as oplog pages do.
       operationId: get_agent_log
       parameters:
       - in: path
@@ -1104,7 +1105,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/GetOplogResponse'
+                $ref: '#/components/schemas/AgentLogPage'
         '400':
           description: ''
           content:
@@ -18459,6 +18460,96 @@ components:
           $ref: '#/components/schemas/ExternalSchemaValue'
       required:
       - parameters
+    AgentLogLine:
+      title: AgentLogLine
+      description: |-
+        A write of an agent to stdout, stderr or `wasi:logging`, from one `Log` oplog entry. It has
+        the output and the invocation that wrote it, and not the attribution or the trace context
+        of the oplog entry, which need an oplog read.
+      type: object
+      properties:
+        oplogIndex:
+          type: integer
+          format: uint64
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+        level:
+          $ref: '#/components/schemas/LogLevel'
+        context:
+          type: string
+        message:
+          type: string
+      required:
+      - oplogIndex
+      - timestamp
+      - level
+      - context
+      - message
+    AgentLogPage:
+      title: AgentLogPage
+      description: 'A page of an agent''s recorded output: its lines and the cursor of the next page.'
+      type: object
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentLogPageEntry'
+        next:
+          $ref: '#/components/schemas/OplogCursor'
+        lastIndex:
+          description: The last oplog index when the page was read.
+          type: integer
+          format: uint64
+      required:
+      - entries
+      - lastIndex
+    AgentLogPageEntry:
+      description: |-
+        An item of a page of an agent's recorded output: a line, or a line that the page leaves
+        out because its `Log` oplog entry is too large.
+      discriminator:
+        propertyName: type
+        mapping:
+          Line: '#/components/schemas/AgentLogPageEntry_AgentLogLine'
+          Omitted: '#/components/schemas/AgentLogPageEntry_OmittedAgentLogLine'
+      type: object
+      oneOf:
+      - $ref: '#/components/schemas/AgentLogPageEntry_AgentLogLine'
+      - $ref: '#/components/schemas/AgentLogPageEntry_OmittedAgentLogLine'
+    AgentLogPageEntry_AgentLogLine:
+      description: |-
+        An item of a page of an agent's recorded output: a line, or a line that the page leaves
+        out because its `Log` oplog entry is too large.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: Line
+            type: string
+            enum:
+            - Line
+        required:
+        - type
+      - $ref: '#/components/schemas/AgentLogLine'
+    AgentLogPageEntry_OmittedAgentLogLine:
+      description: |-
+        An item of a page of an agent's recorded output: a line, or a line that the page leaves
+        out because its `Log` oplog entry is too large.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: Omitted
+            type: string
+            enum:
+            - Omitted
+        required:
+        - type
+      - $ref: '#/components/schemas/OmittedAgentLogLine'
     AgentMetadataDto:
       title: AgentMetadataDto
       type: object
@@ -21859,6 +21950,27 @@ components:
         unit:
           nullable: true
           type: string
+    OmittedAgentLogLine:
+      title: OmittedAgentLogLine
+      description: |-
+        A line that a page of recorded output leaves out because its encoded `Log` oplog entry is
+        larger than the limit of the server.
+      type: object
+      properties:
+        oplogIndex:
+          type: integer
+          format: uint64
+        timestamp:
+          type: string
+          format: date-time
+        size:
+          description: The size of the encoded entry in bytes.
+          type: integer
+          format: uint64
+      required:
+      - oplogIndex
+      - timestamp
+      - size
     OmittedOplogEntry:
       title: OmittedOplogEntry
       description: |-

@@ -21,8 +21,8 @@ use golem_common::model::caller::{ClaimVisibility, PublicCaller};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
 use golem_common::model::oplog::{
-    LogLevel, OplogIndex, PublicAgentInvocation, PublicAttributeValue, PublicOplogEntry,
-    PublicOplogEntryWithIndex, PublicSpanData, PublicSpanOutcome,
+    AgentLogLine, LogLevel, OplogIndex, PublicAgentInvocation, PublicAttributeValue,
+    PublicOplogEntry, PublicOplogEntryWithIndex, PublicSpanData, PublicSpanOutcome,
 };
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
@@ -1377,17 +1377,11 @@ async fn invocation_context_test(
 
 /// The lines that an agent's recorded output holds at `level`, in oplog order. Every entry of the
 /// output must be a `Log` entry.
-fn recorded_lines(output: &[PublicOplogEntryWithIndex], level: LogLevel) -> Vec<String> {
+fn recorded_lines(output: &[AgentLogLine], level: LogLevel) -> Vec<String> {
     let mut text = String::new();
-    for entry in output {
-        let PublicOplogEntry::Log(log) = &entry.entry else {
-            panic!(
-                "the recorded output holds a non-log entry at {}: {:?}",
-                entry.oplog_index, entry.entry
-            );
-        };
-        if log.level == level {
-            text.push_str(&log.message);
+    for line in output {
+        if line.level == level {
+            text.push_str(&line.message);
         }
     }
     text.lines().map(str::to_string).collect()

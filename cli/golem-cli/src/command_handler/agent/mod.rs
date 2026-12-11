@@ -1347,7 +1347,7 @@ impl AgentCommandHandler {
             entries: page
                 .entries
                 .into_iter()
-                .filter_map(AgentLogEntryView::from_page_entry)
+                .map(AgentLogEntryView::from_page_entry)
                 .collect(),
             cursor: page.next.map(|cursor| cursor.to_string()),
             agent_name: Some(agent_name),

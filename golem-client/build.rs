@@ -636,6 +636,15 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "OmittedOplogEntry",
                 "golem_common::model::oplog::OmittedOplogEntry",
             ),
+            (
+                "AgentLogPageEntry",
+                "golem_common::model::oplog::AgentLogPageEntry",
+            ),
+            ("AgentLogLine", "golem_common::model::oplog::AgentLogLine"),
+            (
+                "OmittedAgentLogLine",
+                "golem_common::model::oplog::OmittedAgentLogLine",
+            ),
             // http_api_deployment
             (
                 "HttpApiDeploymentScheme",

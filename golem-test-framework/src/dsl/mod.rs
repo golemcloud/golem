@@ -813,12 +813,12 @@ pub trait TestDsl {
         query: &str,
     ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>;
 
-    /// Reads every page of the agent's recorded output, its `Log` entries, in oplog order. An
-    /// entry that a page omits is read in full.
+    /// Reads every page of the agent's recorded output, its lines in oplog order. A line that a
+    /// page omits is read in full from the oplog.
     async fn get_agent_log(
         &self,
         agent_id: &OwnedAgentId,
-    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>;
+    ) -> anyhow::Result<Vec<golem_common::model::oplog::AgentLogLine>>;
 
     async fn check_oplog_is_queryable(&self, agent_id: &OwnedAgentId) -> crate::Result<()> {
         let entries = self.get_oplog(agent_id, OplogIndex::INITIAL).await?;

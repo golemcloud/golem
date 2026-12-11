@@ -579,6 +579,70 @@ declare_unions! {
     pub enum PublicEntityInvocationOperation {
         Tool(PublicToolInvocationOperation),
     }
+
+    /// An item of a page of an agent's recorded output: a line, or a line that the page leaves
+    /// out because its `Log` oplog entry is too large.
+    pub enum AgentLogPageEntry {
+        Line(AgentLogLine),
+        Omitted(OmittedAgentLogLine),
+    }
+}
+
+declare_structs! {
+    /// A write of an agent to stdout, stderr or `wasi:logging`, from one `Log` oplog entry. It has
+    /// the output and the invocation that wrote it, and not the attribution or the trace context
+    /// of the oplog entry, which need an oplog read.
+    pub struct AgentLogLine {
+        pub oplog_index: OplogIndex,
+        pub timestamp: Timestamp,
+        pub invocation_id: Option<InvocationId>,
+        pub level: LogLevel,
+        pub context: String,
+        pub message: String,
+    }
+
+    /// A line that a page of recorded output leaves out because its encoded `Log` oplog entry is
+    /// larger than the limit of the server.
+    pub struct OmittedAgentLogLine {
+        pub oplog_index: OplogIndex,
+        pub timestamp: Timestamp,
+        /// The size of the encoded entry in bytes.
+        pub size: u64,
+    }
+}
+
+impl AgentLogLine {
+    /// The line of a `Log` oplog entry; `None` for another entry.
+    pub fn from_oplog_entry(entry: PublicOplogEntryWithIndex) -> Option<Self> {
+        let PublicOplogEntry::Log(log) = entry.entry else {
+            return None;
+        };
+        Some(Self {
+            oplog_index: entry.oplog_index,
+            timestamp: log.timestamp,
+            invocation_id: log.invocation_id,
+            level: log.level,
+            context: log.context,
+            message: log.message,
+        })
+    }
+}
+
+impl AgentLogPageEntry {
+    /// The output of an item of an oplog page of `Log` entries; `None` for an included entry
+    /// that is not a `Log` entry.
+    pub fn from_oplog_page_entry(entry: PublicOplogPageEntry) -> Option<Self> {
+        match entry {
+            PublicOplogPageEntry::Included(entry) => {
+                AgentLogLine::from_oplog_entry(entry).map(Self::Line)
+            }
+            PublicOplogPageEntry::Omitted(entry) => Some(Self::Omitted(OmittedAgentLogLine {
+                oplog_index: entry.oplog_index,
+                timestamp: entry.timestamp,
+                size: entry.size,
+            })),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

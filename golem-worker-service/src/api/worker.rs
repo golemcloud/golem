@@ -500,9 +500,10 @@ impl WorkerApi {
     /// Returns a page of the agent's recorded stdout, stderr and `wasi:logging` output: the `Log`
     /// entries of its oplog, in oplog order, from the retained start of the oplog. The read never
     /// loads the agent, so it also reads an unloaded or failed agent. It needs the permission to
-    /// view the agent. A page ends early when the server's scan budget ends the read, so a page
-    /// with a cursor can have fewer entries, or none. Pass the cursor back for the next page.
-    /// Pages omit large entries as oplog pages do.
+    /// view the agent, and shows only the output and the invocation that wrote it, not the
+    /// attribution or the trace context of the oplog entries. A page ends early when the
+    /// server's scan budget ends the read, so a page with a cursor can have fewer entries, or
+    /// none. Pass the cursor back for the next page. Pages omit large entries as oplog pages do.
     #[oai(
         path = "/:environment_id/agents/:agent_id/log",
         method = "get",
@@ -516,7 +517,7 @@ impl WorkerApi {
         cursor: Query<Option<OplogCursor>>,
         #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
         token: GolemSecurityScheme,
-    ) -> Result<SerdeJson<GetOplogResponse>> {
+    ) -> Result<SerdeJson<AgentLogPage>> {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
         let agent_id = OwnedAgentId::new(environment_id.0, &agent_id.0);
         let record = recorded_http_api_request!("get_agent_log", agent_id = agent_id.to_string());
