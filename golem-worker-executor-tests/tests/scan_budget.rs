@@ -23,7 +23,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     get_oplog_response, search_oplog_response,
 };
 use golem_common::base_model::worker_filter::StringFilterComparator;
-use golem_common::model::agent::AgentTypeName;
+use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
 use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
@@ -31,7 +31,7 @@ use golem_common::model::oplog::{
     OplogCursor as CommonOplogCursor, OplogIndex, PublicOplogEntry, PublicOplogPageEntry,
 };
 use golem_common::model::{AgentFilter, AgentFingerprint, OwnedAgentId, PromiseId, ScanCursor};
-use golem_common::schema::{FromSchema, SchemaValue};
+use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::model::public_oplog::LOG_PAGE_CURSOR_QUERY;
@@ -1197,10 +1197,112 @@ async fn an_oplog_read_of_a_missing_agent_is_not_found(
     Ok(())
 }
 
+/// A reader agent whose guest reads read the oplog of a target agent, with the read permission
+/// for every oplog, and the incarnation of the target when the test started.
+struct GuestReadOfAnotherAgent {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    target: ParsedAgentKey,
+    target_id: OwnedAgentId,
+    reader: ParsedAgentKey,
+    first: AgentFingerprint,
+}
+
+impl GuestReadOfAnotherAgent {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        host_api_tests: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(deps, &context, overrides).await?;
+        let component =
+            executor
+                .component_dep(&context.default_environment_id, host_api_tests)
+                .try_update_agent_provision_config("GolemHostApi", |config| {
+                    config.initial_permissions.lower_bound.positive.push(
+                        parse_polymorphic_permission("oplog(?env/*/*) @ * : read : *")?,
+                    );
+                    Ok::<_, golem_common::model::card::CardParseError>(())
+                })?
+                .store()
+                .await?;
+        let target = agent_key!("GolemHostApi", "incarnation-read-target");
+        let reader = agent_key!("GolemHostApi", "incarnation-reader");
+        let target_id = executor.start_agent(&component.id, target.clone()).await?;
+        let first = executor.get_worker_metadata(&target_id).await?.fingerprint;
+        executor.start_agent(&component.id, reader.clone()).await?;
+        Ok(Self {
+            executor,
+            component,
+            target,
+            target_id,
+            reader,
+            first,
+        })
+    }
+
+    /// Invokes the target until the last index of its oplog is past `end`, and gives that index.
+    async fn grow_target_past(&self, end: u64) -> anyhow::Result<u64> {
+        loop {
+            let last = self.executor.get_oplog_last_index(&self.target_id).await?;
+            if last > end {
+                return Ok(last);
+            }
+            self.executor
+                .invoke_and_await_agent(&self.component, &self.target, KEY_METHOD, data_value!())
+                .await?;
+        }
+    }
+
+    /// Deletes the target and creates it again under the same ID, and makes the oplog of the new
+    /// incarnation longer than `end`, so a read that continued in it would find entries.
+    async fn recreate_target_past(&self, end: u64) -> anyhow::Result<()> {
+        self.executor.delete_worker(&self.target_id).await?;
+        let recreated_id = self
+            .executor
+            .start_agent(&self.component.id, self.target.clone())
+            .await?;
+        assert_eq!(recreated_id, self.target_id);
+        let recreated = self
+            .executor
+            .get_worker_metadata(&recreated_id)
+            .await?
+            .fingerprint;
+        assert_ne!(
+            recreated, self.first,
+            "the target must be a new incarnation"
+        );
+        self.grow_target_past(end).await?;
+        Ok(())
+    }
+
+    /// Calls the reader's `method` with `params`, which gives `Result<T, String>`.
+    async fn reader_call<T: FromSchema + Send>(
+        &self,
+        method: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<Result<T, String>> {
+        self.executor
+            .invoke_and_await_typed::<Result<T, String>>(
+                &self.component,
+                &self.reader,
+                method,
+                params,
+            )
+            .await
+    }
+}
+
+/// The failure of a guest oplog read whose agent is not found.
+const GUEST_AGENT_NOT_FOUND: &str = "OplogReadError::AgentNotFound";
+
 /// A guest read of the oplog of another agent reads one incarnation of that agent. When the agent
 /// is deleted and created again under the same ID after the first batch, the next batch fails
 /// with `agent-not-found`, and does not read the oplog of the new incarnation. The reader keeps
-/// the incarnation of its first batch across a restart, which replays that batch.
+/// the incarnation of its first batch across a restart, which replays that batch, and keeps it
+/// after a failed batch, also when a restart replays the failure.
 #[test]
 #[timeout("4m")]
 async fn a_guest_read_of_another_incarnation_is_not_found(
@@ -1209,72 +1311,113 @@ async fn a_guest_read_of_another_incarnation_is_not_found(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, Default::default()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .try_update_agent_provision_config("GolemHostApi", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(parse_polymorphic_permission(
-                    "oplog(?env/*/*) @ * : read : *",
-                )?);
-            Ok::<_, golem_common::model::card::CardParseError>(())
-        })?
-        .store()
-        .await?;
-    let target = agent_key!("GolemHostApi", "incarnation-read-target");
-    let reader = agent_key!("GolemHostApi", "incarnation-reader");
-    let target_id = executor.start_agent(&component.id, target.clone()).await?;
-    let first = executor.get_worker_metadata(&target_id).await?.fingerprint;
-    let first_end = executor.get_oplog_last_index(&target_id).await?;
-    executor.start_agent(&component.id, reader.clone()).await?;
-
-    executor
-        .invoke_and_await_agent(
-            &component,
-            &reader,
-            "open_kept_oplog_read",
-            data_value!(target_id.agent_id),
-        )
-        .await?
-        .into_typed::<Result<(), String>>()?
-        .map_err(anyhow::Error::msg)?;
-
-    let executor = executor.restart(Teardown::Shutdown).await?;
-    executor.delete_worker(&target_id).await?;
-    let recreated_id = executor.start_agent(&component.id, target.clone()).await?;
-    let recreated = executor
-        .get_worker_metadata(&recreated_id)
-        .await?
-        .fingerprint;
-    assert_eq!(recreated_id, target_id);
-    assert_ne!(recreated, first);
-    // The new incarnation writes past the end of the first one, so a read that continued in it
-    // would find entries.
-    while executor.get_oplog_last_index(&recreated_id).await? <= first_end {
-        executor
-            .invoke_and_await_agent(&component, &target, KEY_METHOD, data_value!())
+    let mut test =
+        GuestReadOfAnotherAgent::start(deps, last_unique_id, host_api_tests, Default::default())
             .await?;
-    }
+    let first_end = test.executor.get_oplog_last_index(&test.target_id).await?;
+    test.reader_call::<()>(
+        "open_kept_oplog_read",
+        data_value!(test.target_id.agent_id, 1u64),
+    )
+    .await?
+    .map_err(anyhow::Error::msg)?;
 
-    let continued = executor
-        .invoke_and_await_agent(
-            &component,
-            &reader,
-            "continue_kept_oplog_read",
-            data_value!(MAX_BATCHES),
-        )
-        .await?
-        .into_typed::<Result<u64, String>>()?;
+    test.executor = test.executor.restart(Teardown::Shutdown).await?;
+    test.recreate_target_past(first_end).await?;
+
+    let continued = test
+        .reader_call::<u64>("continue_kept_oplog_read", data_value!(MAX_BATCHES))
+        .await?;
     assert_eq!(
         continued,
-        Err("OplogReadError::AgentNotFound".to_string()),
-        "the read of {} must not continue in the new incarnation {}",
-        first.0,
-        recreated.0
+        Err(GUEST_AGENT_NOT_FOUND.to_string()),
+        "the read of {} must not continue in the new incarnation",
+        test.first.0
+    );
+
+    test.executor = test.executor.restart(Teardown::Shutdown).await?;
+    let after_replay = test
+        .reader_call::<u64>("continue_kept_oplog_read", data_value!(MAX_BATCHES))
+        .await?;
+    assert_eq!(
+        after_replay,
+        Err(GUEST_AGENT_NOT_FOUND.to_string()),
+        "a replayed agent-not-found batch must keep the incarnation of the read"
+    );
+    Ok(())
+}
+
+/// A guest read whose first batch is empty also reads one incarnation: the empty batch fixes the
+/// incarnation of the agent as a batch with entries does.
+#[test]
+#[timeout("4m")]
+async fn a_guest_read_with_an_empty_first_batch_keeps_its_incarnation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test =
+        GuestReadOfAnotherAgent::start(deps, last_unique_id, host_api_tests, Default::default())
+            .await?;
+    let past_end = test.executor.get_oplog_last_index(&test.target_id).await? + 1;
+    test.reader_call::<()>(
+        "open_kept_oplog_read",
+        data_value!(test.target_id.agent_id, past_end),
+    )
+    .await?
+    .map_err(anyhow::Error::msg)?;
+
+    test.recreate_target_past(past_end).await?;
+
+    let continued = test
+        .reader_call::<u64>("continue_kept_oplog_read", data_value!(MAX_BATCHES))
+        .await?;
+    assert_eq!(
+        continued,
+        Err(GUEST_AGENT_NOT_FOUND.to_string()),
+        "the read must not continue in the new incarnation after an empty first batch"
+    );
+    Ok(())
+}
+
+/// A guest search of the oplog of another agent searches one incarnation of that agent, also
+/// when its first batch found nothing: after the agent is deleted and created again under the
+/// same ID, the next batch fails with `agent-not-found`.
+#[test]
+#[timeout("4m")]
+async fn a_guest_search_of_another_incarnation_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    // With a budget of one entry, the first batch scans only the `Create` entry, which does not
+    // match, and the search does not end with it.
+    let test = GuestReadOfAnotherAgent::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        scan_budget_overrides(entry_budget(1)),
+    )
+    .await?;
+    let first_end = test.executor.get_oplog_last_index(&test.target_id).await?;
+    test.reader_call::<()>(
+        "open_kept_oplog_search_of",
+        data_value!(test.target_id.agent_id, RARE_QUERY),
+    )
+    .await?
+    .map_err(anyhow::Error::msg)?;
+
+    test.recreate_target_past(first_end).await?;
+
+    let continued = test
+        .reader_call::<Vec<u64>>("continue_kept_oplog_search", data_value!(MAX_BATCHES))
+        .await?;
+    assert_eq!(
+        continued,
+        Err(GUEST_AGENT_NOT_FOUND.to_string()),
+        "the search must not continue in the new incarnation"
     );
     Ok(())
 }

@@ -230,9 +230,13 @@ pub trait GolemHostApi {
     /// Reads the kept search until it ends, and gives the indexes of the entries that it found.
     /// Fails when the search has not ended after `max_batches` batches.
     fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String>;
-    /// Opens a read of the oplog of `agent_id`, reads its first batch, and keeps the read for
-    /// `continue_kept_oplog_read`.
-    fn open_kept_oplog_read(&mut self, agent_id: AgentId) -> Result<(), String>;
+    /// Opens a search of the oplog of `agent_id` for `query`, reads its first batch, and keeps the
+    /// search for `continue_kept_oplog_search`.
+    fn open_kept_oplog_search_of(&mut self, agent_id: AgentId, query: String)
+    -> Result<(), String>;
+    /// Opens a read of the oplog of `agent_id` from `start`, reads its first batch, and keeps the
+    /// read for `continue_kept_oplog_read`.
+    fn open_kept_oplog_read(&mut self, agent_id: AgentId, start: u64) -> Result<(), String>;
     /// Reads the kept read until it ends, and gives the number of entries that it read. Fails
     /// when the read has not ended after `max_batches` batches.
     fn continue_kept_oplog_read(&self, max_batches: u64) -> Result<u64, String>;
@@ -974,8 +978,19 @@ impl GolemHostApi for GolemHostApiImpl {
         ))
     }
 
-    fn open_kept_oplog_read(&mut self, agent_id: AgentId) -> Result<(), String> {
-        let read = GetOplog::new(wire_agent_id(agent_id), 0);
+    fn open_kept_oplog_search_of(
+        &mut self,
+        agent_id: AgentId,
+        query: String,
+    ) -> Result<(), String> {
+        let search = SearchOplog::new(wire_agent_id(agent_id), &query);
+        search.get_next().map_err(|error| format!("{error:?}"))?;
+        self.kept_search = Some(search);
+        Ok(())
+    }
+
+    fn open_kept_oplog_read(&mut self, agent_id: AgentId, start: u64) -> Result<(), String> {
+        let read = GetOplog::new(wire_agent_id(agent_id), start);
         read.get_next().map_err(|error| format!("{error:?}"))?;
         self.kept_read = Some(read);
         Ok(())
