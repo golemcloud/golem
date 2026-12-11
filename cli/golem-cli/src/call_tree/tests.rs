@@ -1734,6 +1734,123 @@ async fn a_terminal_that_awaits_no_settlement_does_not_read_an_entry_over_the_en
     }
 }
 
+/// The walk cannot tell from the page whose terminal an omitted terminal entry over the entry
+/// limit is, but such an entry is no call. The settlement of the invocation, or its terminal that
+/// awaits no settlement, still ends the read; only the end of the oplog leaves the node partial,
+/// because the unread terminal can await a settlement. An entity body records no terminal of the
+/// invocation, so the walk does not read its failure.
+#[test]
+async fn a_terminal_over_the_entry_limit_does_not_leave_a_closed_node_partial() {
+    type Terminal = fn(&mut Oplog, Uuid, bool) -> u64;
+    let terminals: [(&str, Terminal); 2] =
+        [("finished", Oplog::finished), ("failed", Oplog::failed)];
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let other = Uuid::from_u128(0x11);
+    let trace = async |oplog: Oplog| {
+        let mut server = FakeServer::new([
+            (root_agent, oplog),
+            (billing, callee_oplog(billing, "charge", 0x20)),
+        ]);
+        server.max_entry_bytes = ENTRY_LIMIT;
+        server.scan_entries = 10;
+        let tree = server
+            .trace(
+                &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+                10,
+            )
+            .await;
+        let reads = server.entry_reads.lock().unwrap().clone();
+        let states = tree
+            .root
+            .children
+            .iter()
+            .map(|child| (child.agent_id, child.state))
+            .collect::<Vec<_>>();
+        (tree.root.state, states, reads)
+    };
+    let called = vec![(billing, CallTreeNodeState::Read)];
+
+    for (kind, terminal) in terminals {
+        // The terminal awaits a settlement, background work makes a call, and the settlement
+        // follows.
+        let mut oplog = Oplog::new(root_agent);
+        let started = oplog.started(invocation, "run");
+        let large = terminal(&mut oplog, invocation, true);
+        oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+        oplog.settled(invocation);
+        oplog.omitted = HashMap::from([(large, ENTRY_LIMIT + 1)]);
+        let (state, children, _) = trace(oplog).await;
+        assert_eq!(
+            (state, children),
+            (CallTreeNodeState::Read, called.clone()),
+            "settled after an unread {kind} terminal"
+        );
+
+        // The terminal of another invocation comes before the terminal of the invocation.
+        let mut oplog = Oplog::new(root_agent);
+        let started = oplog.started(invocation, "run");
+        oplog.started(other, "ping");
+        let large = terminal(&mut oplog, other, true);
+        oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+        oplog.finished(invocation, false);
+        for _ in 0..20 {
+            oplog.host_call(Owner::Anchor(1), "later work");
+        }
+        oplog.omitted = HashMap::from([(large, ENTRY_LIMIT + 1)]);
+        let (state, children, _) = trace(oplog).await;
+        assert_eq!(
+            (state, children),
+            (CallTreeNodeState::Read, called.clone()),
+            "an unread {kind} terminal of another invocation"
+        );
+
+        // The oplog ends after the unread terminal, which can await a settlement.
+        for awaits_settlement in [false, true] {
+            let mut oplog = Oplog::new(root_agent);
+            let started = oplog.started(invocation, "run");
+            oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+            let large = terminal(&mut oplog, invocation, awaits_settlement);
+            oplog.omitted = HashMap::from([(large, ENTRY_LIMIT + 1)]);
+            let (state, children, _) = trace(oplog).await;
+            assert_eq!(
+                (state, children),
+                (CallTreeNodeState::Partial, called.clone()),
+                "the oplog ends after an unread {kind} terminal, awaits: {awaits_settlement}"
+            );
+        }
+    }
+
+    // An entity body fails with a large error, and the oplog ends before the terminal of the
+    // invocation.
+    for size in [ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        let mut oplog = Oplog::new(root_agent);
+        let started = oplog.started_external_tool(invocation, "checkout");
+        let body = oplog.start(
+            GolemEntityInvoke::FQFN,
+            Owner::Scope(started),
+            "tool".to_string().into_typed_schema_value().unwrap(),
+        );
+        oplog.awaited_call(Owner::Anchor(body), billing, "charge", 0x20);
+        let tool_failed = oplog.tool_failed(invocation, body);
+        oplog.omitted = HashMap::from([(tool_failed, size)]);
+        let (state, children, reads) = trace(oplog).await;
+        assert!(
+            !reads.contains(&(root_agent.0, tool_failed)),
+            "size {size}: {reads:?}"
+        );
+        assert_eq!(
+            (state, children),
+            (
+                CallTreeNodeState::Read,
+                vec![(root_agent, CallTreeNodeState::Read)]
+            ),
+            "an entity failure of size {size}"
+        );
+    }
+}
+
 #[test]
 async fn an_invocation_that_awaits_its_settlement_and_has_none_is_partial() {
     type Terminal = fn(&mut Oplog, Uuid, bool) -> u64;

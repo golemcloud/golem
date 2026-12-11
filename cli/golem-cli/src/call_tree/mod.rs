@@ -372,7 +372,8 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             }
         };
         // The invocation recorded its result at the export's return, and its background work can
-        // make more calls until its `AgentInvocationSettled`.
+        // make more calls until its `AgentInvocationSettled`; or the walk did not read a terminal
+        // that can be the one of the invocation.
         let mut awaits_settlement = false;
         loop {
             let Ok(page) = self
@@ -403,7 +404,10 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 let needed = match page_entry {
                     PublicOplogPageEntry::Included(_) => true,
                     PublicOplogPageEntry::Omitted(omitted) => match omitted.entry_type.as_str() {
-                        "Start" | "AgentInvocationFinished" | "AgentInvocationFailed" => true,
+                        "Start" => true,
+                        "AgentInvocationFinished" | "AgentInvocationFailed" => {
+                            matches!(omitted.attribution, PublicOplogEntryAttribution::Agent(_))
+                        }
                         "End" => !unresolved.is_empty(),
                         _ => false,
                     },
@@ -413,6 +417,16 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 }
                 let entry = match self.full_entry(incarnation, page_entry).await? {
                     Ok(Some(entry)) => entry,
+                    // An unread terminal is no call, but it can be the terminal of the
+                    // invocation, and it can await a settlement.
+                    Ok(None)
+                        if matches!(page_entry, PublicOplogPageEntry::Omitted(omitted)
+                            if matches!(omitted.entry_type.as_str(),
+                                "AgentInvocationFinished" | "AgentInvocationFailed")) =>
+                    {
+                        awaits_settlement = true;
+                        continue;
+                    }
                     Ok(None) => {
                         unread = true;
                         continue;
