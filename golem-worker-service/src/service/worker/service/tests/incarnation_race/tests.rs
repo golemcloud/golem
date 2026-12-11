@@ -25,9 +25,12 @@
 //! arrives, as the real executor does with `resolve_agent_identity`, writes that incarnation's
 //! fingerprint into the entry it returns, and refuses a read that names another fingerprint, as
 //! the real executor does.
+//!
+//! An allowed recorded-output read writes no audit record, so its barrier is the metadata read of
+//! the worker service: the fake executor replaces the incarnation right after it.
 
 use super::*;
-use golem_common::model::oplog::{PublicOplogEntry, PublicOplogPageEntry};
+use golem_common::model::oplog::{AgentLogPageEntry, PublicOplogEntry, PublicOplogPageEntry};
 use golem_service_base::model::auth::audit::{
     AuditRecord, AuditSink, AuditSinkError, DecisionAudit,
 };
@@ -70,6 +73,7 @@ enum Read {
     Range,
     Entry,
     Search,
+    Log,
 }
 
 /// When the agent gets a new incarnation under the same ID.
@@ -78,6 +82,7 @@ enum Recreation {
     Never,
     BeforeTheRead,
     WhileTheAuditRecordIsWritten,
+    AfterTheMetadataRead,
 }
 
 struct Outcome {
@@ -96,7 +101,10 @@ async fn read_with_recreation(read: Read, recreation: Recreation) -> Outcome {
     harness.worker_service.audit = DecisionAudit::new(sink.clone(), Duration::from_secs(5));
     let agent_id = harness.keyed_agent_id();
     let owned = harness.owned(&agent_id);
-    let auth = auth_ctx_with_permissions(vec![oplog_target(&agent_id, OplogResourcePattern::Any)]);
+    let auth = auth_ctx_with_permissions(vec![
+        oplog_target(&agent_id, OplogResourcePattern::Any),
+        agent_target(&agent_id, AgentVerb::View, AgentResourcePattern::Empty),
+    ]);
     let expected = harness.worker_client.fingerprint;
 
     // The new incarnation: same agent ID (keyed agents derive it from the key), new fingerprint.
@@ -108,12 +116,42 @@ async fn read_with_recreation(read: Read, recreation: Recreation) -> Outcome {
     if recreation == Recreation::BeforeTheRead {
         recreate();
     }
+    if recreation == Recreation::AfterTheMetadataRead {
+        *harness
+            .worker_client
+            .recreate_after_metadata
+            .lock()
+            .unwrap() = Some(recreated);
+    }
     if recreation != Recreation::WhileTheAuditRecordIsWritten {
         sink.armed.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     let service = &harness.worker_service;
     let reading = async {
+        if let Read::Log = read {
+            return service
+                .get_agent_log(
+                    &owned,
+                    None,
+                    10,
+                    Some(expected),
+                    auth.clone(),
+                    Surface::Rest,
+                )
+                .await
+                .map(|page| {
+                    page.entries
+                        .into_iter()
+                        .map(|entry| match entry {
+                            AgentLogPageEntry::Line(line) => line.message,
+                            AgentLogPageEntry::Omitted(line) => {
+                                format!("omitted {}", line.oplog_index)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                });
+        }
         let entries = match read {
             Read::Page => service
                 .get_oplog(
@@ -171,6 +209,7 @@ async fn read_with_recreation(read: Read, recreation: Recreation) -> Outcome {
                 )
                 .await
                 .map(|entry| vec![PublicOplogPageEntry::Included(entry)]),
+            Read::Log => unreachable!("the recorded-output read returned above"),
         };
         entries.map(|entries| {
             entries
@@ -214,7 +253,11 @@ fn http_status(error: WorkerServiceError) -> poem::http::StatusCode {
 }
 
 async fn assert_not_found_after_a_recreation_in_its_window(read: Read) {
-    let outcome = read_with_recreation(read, Recreation::WhileTheAuditRecordIsWritten).await;
+    let recreation = match read {
+        Read::Log => Recreation::AfterTheMetadataRead,
+        _ => Recreation::WhileTheAuditRecordIsWritten,
+    };
+    let outcome = read_with_recreation(read, recreation).await;
     match outcome.result {
         Err(error) => assert_eq!(
             http_status(error),
@@ -251,18 +294,31 @@ async fn a_search_is_not_found_after_a_recreation_in_its_window() {
     assert_not_found_after_a_recreation_in_its_window(Read::Search).await;
 }
 
-/// Controls: without a recreation the read returns the expected incarnation, and a recreation
-/// before the fingerprint check gives not found.
+#[test]
+async fn a_recorded_output_read_is_not_found_after_a_recreation_in_its_window() {
+    assert_not_found_after_a_recreation_in_its_window(Read::Log).await;
+}
+
+/// Controls: without a recreation the read succeeds, an oplog read returns the expected
+/// incarnation, and a recreation before the fingerprint check gives not found.
 #[test]
 async fn controls_without_the_race() {
-    for read in [Read::Page, Read::Range, Read::Entry, Read::Search] {
+    for read in [
+        Read::Page,
+        Read::Range,
+        Read::Entry,
+        Read::Search,
+        Read::Log,
+    ] {
         let outcome = read_with_recreation(read, Recreation::Never).await;
         let messages = outcome.result.expect("the read succeeds");
         assert!(!messages.is_empty());
+        // The lines of the fake recorded output do not carry the incarnation.
         assert!(
-            messages
-                .iter()
-                .all(|message| *message == outcome.expected.0.to_string()),
+            matches!(read, Read::Log)
+                || messages
+                    .iter()
+                    .all(|message| *message == outcome.expected.0.to_string()),
             "{read:?}: {messages:?}"
         );
 

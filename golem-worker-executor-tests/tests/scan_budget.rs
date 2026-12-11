@@ -574,9 +574,11 @@ async fn search_oplog(
         .ok_or_else(|| anyhow::anyhow!("the oplog search has no result"))
 }
 
+/// A page of the recorded output of the incarnation of `worker_id` that `fingerprint` names.
 async fn get_agent_log(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
     cursor: Option<OplogCursor>,
 ) -> anyhow::Result<get_agent_log_response::Result> {
     executor
@@ -588,6 +590,7 @@ async fn get_agent_log(
             auth_ctx: Some(executor.auth_ctx().into()),
             cursor,
             count: PAGE,
+            expected_fingerprint: Some(fingerprint.0.into()),
         })
         .await?
         .into_inner()
@@ -903,13 +906,13 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
         current_component_revision: 0,
         query_hash: CommonOplogCursor::query_hash(Some(LOG_PAGE_CURSOR_QUERY)),
     };
-    let log = get_agent_log(&executor, &worker_id, Some(log_cursor.clone())).await?;
+    let log = get_agent_log(&executor, &worker_id, fingerprint, Some(log_cursor.clone())).await?;
     assert!(
         matches!(&log, get_agent_log_response::Result::Success(_)),
         "a recorded-output read must continue its own cursor, got {log:?}"
     );
     for cursor in [&search_cursor, &get_cursor] {
-        let log = get_agent_log(&executor, &worker_id, Some(cursor.clone())).await?;
+        let log = get_agent_log(&executor, &worker_id, fingerprint, Some(cursor.clone())).await?;
         assert!(
             matches!(&log, get_agent_log_response::Result::Failure(failure) if is_query_mismatch(failure, cursor)),
             "a recorded-output read must refuse the cursor {cursor:?}, got {log:?}"
@@ -1079,6 +1082,17 @@ async fn an_oplog_read_of_another_incarnation_is_not_found(
     assert!(
         matches!(&search, search_oplog_response::Result::Failure(failure) if is_agent_not_found(failure)),
         "a search of another incarnation must fail as not found, got {search:?}"
+    );
+
+    let log = get_agent_log(&executor, &worker_id, current, None).await?;
+    assert!(
+        matches!(&log, get_agent_log_response::Result::Success(_)),
+        "a recorded-output read of the current incarnation must succeed, got {log:?}"
+    );
+    let log = get_agent_log(&executor, &worker_id, replaced, None).await?;
+    assert!(
+        matches!(&log, get_agent_log_response::Result::Failure(failure) if is_agent_not_found(failure)),
+        "a recorded-output read of another incarnation must fail as not found, got {log:?}"
     );
     Ok(())
 }
