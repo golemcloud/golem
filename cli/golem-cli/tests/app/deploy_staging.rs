@@ -1282,18 +1282,11 @@ async fn plan_reports_the_version_resolved_from_a_git_tag() {
 
     let git = |args: &[&str]| {
         let status = std::process::Command::new("git")
-            .args([
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "user.name=Test",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "tag.gpgsign=false",
-            ])
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
             .args(args)
             .current_dir(ctx.cwd_path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?} failed");
