@@ -41,7 +41,7 @@ use golem_common::model::oplog::public_oplog_entry::{
 use golem_common::model::oplog::{
     AgentMethodInvocationParameters, DurableInvocationId, ExternalToolInvocationParameters,
     HostRequest, HostRequestGolemRpcInvoke, HostResponse, HostResponseGolemRpcInvocationAccepted,
-    OmittedOplogEntry, OplogScan, PublicDurableFunctionType,
+    HostResponseGolemRpcInvokeAndAwait, OmittedOplogEntry, OplogScan, PublicDurableFunctionType,
 };
 use golem_common::model::{
     IdempotencyKey, InvocationId, InvocationRequestKey, OplogIndex, Timestamp,
@@ -271,6 +271,25 @@ impl Oplog {
             method_name,
             key,
         )
+    }
+
+    /// The `End` of the awaited call that started at `start_index`.
+    fn await_end(
+        &mut self,
+        start_index: u64,
+        result: Result<SchemaValue, SerializableRpcError>,
+    ) -> u64 {
+        let response = HostResponse::GolemRpcInvokeAndAwait(HostResponseGolemRpcInvokeAndAwait {
+            result: result.into(),
+        });
+        self.push(PublicOplogEntry::End(EndParams {
+            timestamp: Timestamp::from(0),
+            start_index: OplogIndex::from_u64(start_index),
+            response: Some(response.into_typed_schema_value().unwrap()),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        }))
     }
 
     /// The `End` of the trigger that started at `start_index`.
@@ -1292,5 +1311,80 @@ async fn an_invocation_whose_start_expired_is_partial() {
     assert_eq!(
         (tree.root.state, tree.root.start_index),
         (CallTreeNodeState::NotStarted, None)
+    );
+}
+
+/// Billing was deleted and created again after Chat called it. The walk derives the callee's
+/// invocation ID from Billing's current fingerprint, which is not the fingerprint at the call, so
+/// the derived ID is not the ID of the invocation that the call started.
+#[test]
+async fn an_awaited_callee_created_again_after_the_call_has_no_invocation_id() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    let call = oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+    oplog.await_end(call, Ok(SchemaValue::String("charged".into())));
+    oplog.settled(invocation);
+    // The oplog of the new incarnation of Billing has another invocation only.
+    let later = Uuid::from_u128(0x30);
+    let mut billing_oplog = Oplog::new(billing);
+    billing_oplog.started(later, "charge");
+    billing_oplog.settled(later);
+    let server = FakeServer::new([(root_agent, oplog), (billing, billing_oplog)]);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+    assert_eq!(
+        tree.root
+            .children
+            .iter()
+            .map(|child| (child.agent_id, child.invocation_id.clone(), child.state))
+            .collect::<Vec<_>>(),
+        vec![(billing, None, CallTreeNodeState::Partial)]
+    );
+}
+
+/// The `End` of an awaited call records that the call was denied, so the callee never accepted
+/// it.
+#[test]
+async fn a_denied_awaited_call_is_not_started_and_has_no_invocation_id() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    let call = oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+    oplog.await_end(
+        call,
+        Err(SerializableRpcError::Denied {
+            details: "the policy denies the call".to_string(),
+        }),
+    );
+    oplog.settled(invocation);
+    let server = FakeServer::new([(root_agent, oplog), (billing, Oplog::new(billing))]);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+    assert_eq!(
+        tree.root
+            .children
+            .iter()
+            .map(|child| (child.agent_id, child.invocation_id.clone(), child.state))
+            .collect::<Vec<_>>(),
+        vec![(billing, None, CallTreeNodeState::NotStarted)]
     );
 }
