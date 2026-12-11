@@ -1996,6 +1996,9 @@ Refusal readiness uses `AgentStatusRecord.entity_replay_progress`, folded increm
 the status. Completed entity boundaries freeze the terminal and last required entry; open scopes
 retain the routes needed to continue a later fold. Replay installs horizon-covering evidence
 through the FIFO repaired-status path before exposing its generation or an extended target.
+After the startup commit, both generation installation paths take the replay horizon from the
+same repaired-status snapshot that supplies the entity evidence. They do not sample the mutable
+oplog tip: it can include an append that the status has not folded yet.
 Readiness checks read no oplog entries or payloads: they require the matching boundary, cursor
 progress through its watermark, no retained Start in the entity subtree, and acknowledged guest
 delivery without a latched failure. Missing evidence is not readiness.
