@@ -933,7 +933,11 @@ async fn rust_generated_client_raw_modes_settle_and_replay_without_repeated_effe
         .into_typed()?;
     assert_eq!(
         raw_modes,
-        ["invoke-and-await", "invoke", "async-invoke-and-await",]
+        [
+            "invoke-and-await",
+            "detached-native-call",
+            "spawned-native-call"
+        ]
     );
 
     let raw_handles: Vec<String> = executor

@@ -170,10 +170,7 @@ describe('public bridge runtime', () => {
     });
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
       return {
-        asyncInvokeAndAwait: vi.fn(() => ({
-          get: () => Promise.resolve({ result: wire }),
-          cancel: vi.fn(),
-        })),
+        invokeAndAwait: vi.fn(() => Promise.resolve({ result: wire })),
       } as never;
     });
     const invocation = runtime.start(
@@ -183,6 +180,7 @@ describe('public bridge runtime', () => {
         value: bridge.v.tuple([]),
       },
       undefined,
+      false,
       false,
     );
     const result = await bridge.resultFromSettledToolResult(invocation.settledResult);
@@ -199,7 +197,7 @@ describe('public bridge runtime', () => {
 
     let failure: unknown;
     try {
-      transport.start([], {} as never, undefined, false);
+      transport.start([], {} as never, undefined, false, false);
     } catch (caught) {
       failure = caught;
     }
@@ -225,10 +223,7 @@ describe('public bridge runtime', () => {
     ] as never);
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
       return {
-        asyncInvokeAndAwait: vi.fn(() => ({
-          get: () => new Promise<never>(() => {}),
-          cancel: vi.fn(),
-        })),
+        invokeAndAwait: vi.fn(() => new Promise<never>(() => {})),
       } as never;
     });
     const cancelSource = vi.fn();
@@ -244,7 +239,7 @@ describe('public bridge runtime', () => {
       cancel: cancelSource,
     });
 
-    bridge.createToolClientTransport('blocked-stdin').start([], {} as never, source, false);
+    bridge.createToolClientTransport('blocked-stdin').start([], {} as never, source, false, false);
     await readStarted;
     closeConsumption();
 
@@ -269,10 +264,7 @@ describe('public bridge runtime', () => {
     ] as never);
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
       return {
-        asyncInvokeAndAwait: vi.fn(() => ({
-          get: getResult,
-          cancel: vi.fn(),
-        })),
+        invokeAndAwait: getResult,
       } as never;
     });
     const source = new ReadableStream<Uint8Array>({
@@ -288,9 +280,11 @@ describe('public bridge runtime', () => {
       return getReader();
     });
 
-    bridge.createToolClientTransport('empty-stdin-chunk').start([], {} as never, source, false);
+    bridge
+      .createToolClientTransport('empty-stdin-chunk')
+      .start([], {} as never, source, false, false);
 
-    expect(callOrder).toEqual(['stdin', 'result']);
+    await vi.waitFor(() => expect(callOrder).toEqual(['stdin', 'result']));
     await vi.waitFor(() => expect(writer.finish).toHaveBeenCalledOnce());
     expect(writer.write).toHaveBeenCalledOnce();
     expect(writer.write).toHaveBeenCalledWith(Uint8Array.of(1, 2));
@@ -310,10 +304,7 @@ describe('public bridge runtime', () => {
     ] as never);
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
       return {
-        asyncInvokeAndAwait: vi.fn(() => ({
-          get: () => new Promise<never>(() => {}),
-          cancel: vi.fn(),
-        })),
+        invokeAndAwait: vi.fn(() => new Promise<never>(() => {})),
       } as never;
     });
     const source = new ReadableStream<Uint8Array>({
@@ -322,7 +313,7 @@ describe('public bridge runtime', () => {
       },
     });
 
-    bridge.createToolClientTransport('failed-stdin').start([], {} as never, source, false);
+    bridge.createToolClientTransport('failed-stdin').start([], {} as never, source, false, false);
 
     await vi.waitFor(() => expect(writer.fail).toHaveBeenCalledWith(failure));
   });
@@ -340,10 +331,7 @@ describe('public bridge runtime', () => {
     ] as never);
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
       return {
-        asyncInvokeAndAwait: vi.fn(() => ({
-          get: () => new Promise<never>(() => {}),
-          cancel: vi.fn(),
-        })),
+        invokeAndAwait: vi.fn(() => new Promise<never>(() => {})),
       } as never;
     });
     const source = new ReadableStream<Uint8Array>({
@@ -352,7 +340,7 @@ describe('public bridge runtime', () => {
       },
     });
 
-    bridge.createToolClientTransport('failed-stdin').start([], {} as never, source, false);
+    bridge.createToolClientTransport('failed-stdin').start([], {} as never, source, false, false);
 
     await vi.waitFor(() =>
       expect(writer.fail).toHaveBeenCalledWith({
@@ -858,7 +846,10 @@ describe('public bridge runtime', () => {
     };
     const raw = fakeHostInvocation();
     raw.status.mockResolvedValue('scheduled');
-    raw.await_.mockResolvedValue({ valueNodes: [{ tag: 'u32-value', val: 7 }], root: 0 });
+    raw.await_.mockResolvedValue({
+      tag: 'agent',
+      val: { valueNodes: [{ tag: 'u32-value', val: 7 }], root: 0 },
+    });
     rpc.schedule.mockResolvedValue(raw);
     const at = { seconds: 1n, nanoseconds: 0 };
 
@@ -956,7 +947,7 @@ describe('public bridge runtime', () => {
       trigger: ReturnType<typeof vi.fn>;
     };
     const raw = { ...fakeHostInvocation(), [Symbol.dispose]: vi.fn() };
-    let finish!: (output: SchemaValueTree) => void;
+    let finish!: (output: Awaited<ReturnType<typeof raw.await_>>) => void;
     raw.await_.mockReturnValue(new Promise((resolve) => (finish = resolve)));
     rpc.trigger.mockResolvedValue(raw);
     const invocation = await remote.trigger('run', bridge.v.tuple([]));
@@ -967,7 +958,7 @@ describe('public bridge runtime', () => {
     expect(raw[Symbol.dispose]).not.toHaveBeenCalled();
     await expect(invocation.status()).rejects.toThrow('handle was disposed');
 
-    finish({ valueNodes: [{ tag: 'u32-value', val: 7 }], root: 0 });
+    finish({ tag: 'agent', val: { valueNodes: [{ tag: 'u32-value', val: 7 }], root: 0 } });
     await expect(pending).resolves.toEqual(bridge.v.u32(7));
     expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
   });

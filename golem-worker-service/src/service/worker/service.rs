@@ -5189,7 +5189,11 @@ impl WorkerService {
         };
         Ok(NativeToolInvocationResponse {
             invocation_id: match public_tool {
-                Some(tool) => format!("{tool}.{response_key}"),
+                Some(tool) => OwnedInvocationId::new(
+                    golem_common::model::InvocationOwner::Tool(tool),
+                    response_key,
+                )
+                .to_string(),
                 None => {
                     golem_common::model::OwnedInvocationId::new(response_agent_id, response_key)
                         .to_string()

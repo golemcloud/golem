@@ -125,20 +125,61 @@ pub fn invocation_handle_environment(
     }
 }
 
-/// The agent that owns the invocation a handle addresses. Handles address agent method
-/// invocations only, so a tool-owned ID is refused before any authority or storage read.
-fn invocation_handle_owner(
+const TOOL_HANDLE_DENIED: &str = "authority over the tool invocation could not be established";
+
+/// Resolves only the stable address of an accepted invocation, without resolving an activation
+/// or creating its owner. Absence of a symbolic mapping establishes no authority to disclose it.
+async fn invocation_handle_owner(
     invocation_id: &golem_common::model::OwnedInvocationId,
-) -> Result<&AgentId, WorkerExecutorError> {
-    invocation_id.agent_id().ok_or_else(|| {
-        WorkerExecutorError::invalid_request(
-            "invocation handles address agent invocations, not tool-owned invocations",
-        )
-    })
+    environment_id: golem_common::model::environment::EnvironmentId,
+    environments: &dyn EnvironmentStateService,
+) -> Result<AgentId, WorkerExecutorError> {
+    match invocation_id.owner() {
+        golem_common::model::InvocationOwner::Agent(agent) => Ok(*agent),
+        golem_common::model::InvocationOwner::Tool(tool) => {
+            let type_id = environments
+                .resolve_tool_type_id(environment_id, tool)
+                .await
+                .map_err(|_| invocation_handle::unestablished())?
+                .ok_or_else(|| WorkerExecutorError::permission_denied(TOOL_HANDLE_DENIED))?;
+            Ok(AgentId::standalone_tool_invocation(
+                environment_id,
+                type_id,
+                invocation_id.id(),
+            ))
+        }
+    }
+}
+
+/// Symbolic handles must not distinguish an absent mapping from an unauthorized owner, nor
+/// expose its derived internal address in a denial.
+fn tool_handle_error(
+    invocation_id: &golem_common::model::OwnedInvocationId,
+    error: WorkerExecutorError,
+) -> WorkerExecutorError {
+    if matches!(
+        invocation_id.owner(),
+        golem_common::model::InvocationOwner::Tool(_)
+    ) && matches!(error, WorkerExecutorError::PermissionDenied { .. })
+    {
+        WorkerExecutorError::permission_denied(TOOL_HANDLE_DENIED)
+    } else {
+        error
+    }
 }
 
 #[async_trait]
 pub trait Rpc: Send + Sync {
+    /// Commits a top-level tool invocation and its startup handoff, without awaiting its result.
+    async fn admit_external_tool(
+        &self,
+        _request: InvocationStart,
+    ) -> Result<InvocationAccepted, RpcError> {
+        Err(RpcError::ProtocolError {
+            details: "tool admission is not supported by this RPC implementation".into(),
+        })
+    }
+
     /// Observes or cancels an existing accepted invocation in the environment of the caller's
     /// immediate principal. The target answers only its recorded starter, or a caller with the
     /// applicable management permission; any other caller is denied before anything about the
@@ -604,6 +645,7 @@ pub trait RpcDemand: Send + Sync {
 pub struct RemoteInvocationRpc {
     worker_proxy: Arc<dyn WorkerProxy>,
     _shard_service: Arc<dyn ShardService>,
+    environment_state_service: Arc<dyn EnvironmentStateService>,
 }
 
 struct LoggingDemand {
@@ -725,4 +767,4 @@ mod remote;
 
 #[cfg(test)]
 #[path = "tests.rs"]
-mod protocol_tests;
+pub(crate) mod protocol_tests;

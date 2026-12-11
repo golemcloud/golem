@@ -2063,7 +2063,11 @@ mod tests {
         config.client_config.retries_on_unavailable.min_delay = std::time::Duration::from_millis(1);
         config.client_config.retries_on_unavailable.max_delay = std::time::Duration::from_millis(1);
         let proxy = Arc::new(RemoteWorkerProxy::new(&config));
-        let rpc = RemoteInvocationRpc::new(proxy.clone(), Arc::new(ShardServiceDefault::new()));
+        let rpc = RemoteInvocationRpc::new(
+            proxy.clone(),
+            Arc::new(ShardServiceDefault::new()),
+            Arc::new(crate::services::rpc::protocol_tests::HandleEnvironments),
+        );
         let identity = identity();
         let handle = DurableStreamHandle {
             format_version: DURABLE_STREAM_FORMAT_VERSION,
@@ -2216,6 +2220,7 @@ mod tests {
         let rpc = Arc::new(RemoteInvocationRpc::new(
             proxy.clone(),
             Arc::new(ShardServiceDefault::new()),
+            Arc::new(crate::services::rpc::protocol_tests::HandleEnvironments),
         ));
         let identity = identity();
         let stream_id = StreamId(uuid::Uuid::new_v4());
@@ -2484,7 +2489,11 @@ mod tests {
             port,
             ..Default::default()
         }));
-        let rpc = RemoteInvocationRpc::new(proxy, Arc::new(ShardServiceDefault::new()));
+        let rpc = RemoteInvocationRpc::new(
+            proxy,
+            Arc::new(ShardServiceDefault::new()),
+            Arc::new(crate::services::rpc::protocol_tests::HandleEnvironments),
+        );
         let callee = AgentId::from_parts(7, 4);
         let caller = AgentId::from_parts(7, 5);
         let fingerprint = AgentFingerprint(uuid::Uuid::new_v4());
@@ -2595,7 +2604,11 @@ mod tests {
             port,
             ..Default::default()
         }));
-        let rpc = RemoteInvocationRpc::new(proxy, Arc::new(ShardServiceDefault::new()));
+        let rpc = RemoteInvocationRpc::new(
+            proxy,
+            Arc::new(ShardServiceDefault::new()),
+            Arc::new(crate::services::rpc::protocol_tests::HandleEnvironments),
+        );
         let callee = AgentId::from_parts(7, 6);
         let caller = AgentId::from_parts(7, 7);
         let caller_environment = EnvironmentId::new();

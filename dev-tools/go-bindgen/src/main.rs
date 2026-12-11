@@ -68,11 +68,22 @@ fn generate(wit: &Path, output: &Path) -> Result<()> {
     .build()
     .generate(&mut resolve, world, &mut files)?;
 
+    let files = files
+        .iter()
+        .map(|(name, contents)| {
+            let contents = if name.ends_with(".go") {
+                adapt_runtime(std::str::from_utf8(contents)?)?.into_bytes()
+            } else {
+                contents.to_vec()
+            };
+            Ok((name.to_owned(), contents))
+        })
+        .collect::<Result<Vec<_>>>()?;
     // Generate successfully before replacing the old bindings.
     if output.exists() {
         fs::remove_dir_all(output)?;
     }
-    for (name, contents) in files.iter() {
+    for (name, contents) in &files {
         let path = output.join(name);
         fs::create_dir_all(path.parent().context("generated file has no parent")?)?;
         fs::write(path, contents)?;
@@ -80,15 +91,143 @@ fn generate(wit: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
+fn adapt_runtime(source: &str) -> Result<String> {
+    let mut source = source
+        .replace(
+            "\"go.bytecodealliance.org/pkg/wit/async\"",
+            "\"github.com/golemcloud/golem/sdks/go/golem/internal/witasync\"",
+        )
+        .replace(
+            "\"go.bytecodealliance.org/pkg/wit/types\"",
+            "\"github.com/golemcloud/golem/sdks/go/golem/internal/wittypes\"",
+        );
+    let marker = "func (self *ToolRpc) InvokeAndAwait(";
+    if !source.contains("[async-lower][method]tool-rpc.invoke-and-await") {
+        if source.contains(marker) {
+            bail!("native tool invocation import changed");
+        }
+        return Ok(source);
+    }
+    if source.matches(marker).count() != 1 {
+        bail!("native tool invocation binding signature changed");
+    }
+    let start = source.find(marker).unwrap();
+    let remaining = &source[start..];
+    let end = remaining
+        .find("\n//go:wasmimport ")
+        .unwrap_or(remaining.len())
+        .min(remaining.find("\nfunc ").unwrap_or(remaining.len()));
+    let end = source[..start + end].trim_end().len();
+    let original = &source[start..end];
+    let (signature, body) = original
+        .split_once('{')
+        .context("native tool binding has no body")?;
+    let result =
+        "witTypes.Result[golem_tool_common.InvocationResult, golem_core_types.ToolRpcError]";
+    if !signature.trim_end().ends_with(result)
+        || !signature.contains("commandPath []string, input golem_core_types.TypedSchemaValue, stdin witTypes.Option[*ToolStdin], stdout witTypes.Option[*ToolOutput], stderr witTypes.Option[*ToolOutput]")
+    {
+        bail!("native tool binding parameters or result changed");
+    }
+    let wait = body
+        .lines()
+        .filter(|line| line.trim().starts_with("witAsync.SubtaskWait("))
+        .collect::<Vec<_>>();
+    if wait.len() != 1 || !wait[0].contains("wasm_import_method_tool_rpc_invoke_and_await(") {
+        bail!("native tool binding wait changed");
+    }
+    let call = wait[0]
+        .trim()
+        .strip_prefix("witAsync.SubtaskWait(")
+        .unwrap()
+        .strip_suffix(')')
+        .context("native wait call changed")?;
+    let capture = capture_tool_arguments(&source)?;
+    let mut body = body.replace(wait[0], &format!("if !witAsync.SubtaskWaitCancelable({call}, cancellation).Returned(func() {{ for _, release := range releaseUnstarted {{ release() }} }}) {{ var zero {result}; return zero, false }}"));
+    let returns = body
+        .lines()
+        .filter(|line| line.trim().starts_with("return "))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if returns.len() != 1 {
+        bail!("native tool binding result lifting changed");
+    }
+    body = body.replace(&returns[0], &format!("{}, true", returns[0]));
+    let cancellable = signature
+        .replacen(
+            marker,
+            "func (self *ToolRpc) InvokeAndAwaitCancelable(cancellation *witAsync.Cancellation, ",
+            1,
+        )
+        .replacen(result, &format!("({result}, bool)"), 1);
+    let wrapper = format!(
+        "{signature}{{ result, _ := self.InvokeAndAwaitCancelable(nil, commandPath, input, stdin, stdout, stderr); return result }}\n\n"
+    );
+    source.replace_range(
+        start..end,
+        &format!("{wrapper}{cancellable}{{\n{capture}\n{body}"),
+    );
+    Ok(source)
+}
+
+/// Capture only the owned handles, before canonical lowering empties their
+/// wrappers. The Go allocator and pinner retain the lowered lists until return.
+/// Only StartCancelled leaves these handles in the caller's ownership.
+fn capture_tool_arguments(source: &str) -> Result<String> {
+    let resource_cases = [
+        ("SecretValue", "Secret"),
+        ("QuotaTokenHandle", "QuotaToken"),
+        ("PermissionCardHandle", "PermissionCard"),
+        ("StreamValue", "SchemaValueStream"),
+    ];
+    // The pinned generator outlines this switch in one lowering helper. A new
+    // owned schema node must extend cleanup, not silently leak on cancellation.
+    let lower = source
+        .split("\nfunc ")
+        .find(|function| {
+            function.starts_with("wasm_lower_")
+                && function.contains("case golem_core_types.SchemaValueNodeSecretValue:")
+        })
+        .context("native tool schema value lowering changed")?;
+    if lower.matches(".TakeHandle()").count() != resource_cases.len()
+        || resource_cases.iter().any(|(case, _)| {
+            !lower.contains(&format!("case golem_core_types.SchemaValueNode{case}:"))
+        })
+    {
+        bail!("native tool owned schema nodes changed");
+    }
+    let mut capture = String::from(
+        "releaseUnstarted := make([]func(), 0)\nfor _, node := range input.Value.ValueNodes {\nswitch node.Tag() {\n",
+    );
+    for (case, resource) in resource_cases {
+        capture.push_str(&format!(
+            "case golem_core_types.SchemaValueNode{case}:\nhandle := node.{case}().Handle()\nreleaseUnstarted = append(releaseUnstarted, func() {{ golem_core_types.{resource}FromOwnHandle(handle).Drop() }})\n"
+        ));
+    }
+    capture.push_str("}\n}\n");
+    for (parameter, resource) in [
+        ("stdin", "ToolStdin"),
+        ("stdout", "ToolOutput"),
+        ("stderr", "ToolOutput"),
+    ] {
+        capture.push_str(&format!(
+            "if {parameter}.IsSome() {{\nhandle := {parameter}.Some().Handle()\nreleaseUnstarted = append(releaseUnstarted, func() {{ {resource}FromOwnHandle(handle).Drop() }})\n}}\n"
+        ));
+    }
+    Ok(capture)
+}
+
 /// The generator sources, relative to the SDK module directory (`sdks/go/golem`), with the
 /// file name suffix that selects files under a directory.
-const GENERATOR_INPUTS: [(&str, &str); 6] = [
+const GENERATOR_INPUTS: [(&str, &str); 8] = [
     ("../../../dev-tools/Cargo.lock", ""),
     ("../../../dev-tools/go-bindgen/Cargo.lock", ""),
     ("../../../dev-tools/go-bindgen/Cargo.toml", ""),
     ("../../../dev-tools/go-bindgen/src", ".rs"),
     ("../../../dev-tools/go-bindgen-fixup/Cargo.toml", ""),
     ("../../../dev-tools/go-bindgen-fixup/src", ".rs"),
+    ("internal/witasync", ".go"),
+    ("internal/wittypes", ".go"),
 ];
 
 /// Records the SHA-256 of the WIT, generator sources, and generated files in `sha256sum`
@@ -148,6 +287,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_tool_binding_preserves_lowering_and_rejects_drift() {
+        let source = "//go:wasmimport golem:tool/host [async-lower][method]tool-rpc.invoke-and-await\nfunc raw()\nfunc (self *ToolRpc) InvokeAndAwait(commandPath []string, input golem_core_types.TypedSchemaValue, stdin witTypes.Option[*ToolStdin], stdout witTypes.Option[*ToolOutput], stderr witTypes.Option[*ToolOutput]) witTypes.Result[golem_tool_common.InvocationResult, golem_core_types.ToolRpcError] {\npinner := &runtime.Pinner{}\ndefer pinner.Unpin()\nfor _, value := range commandPath {\nlower(value)\n}\nwitAsync.SubtaskWait(uint32(wasm_import_method_tool_rpc_invoke_and_await(params, returnArea)))\nresult := lift(returnArea)\nreturn result\n}\n//go:wasmimport next next\nfunc next()\n";
+        let source = format!(
+            "{source}\nfunc wasm_lower_schema_node() {{\ncase golem_core_types.SchemaValueNodeSecretValue: secret.TakeHandle()\ncase golem_core_types.SchemaValueNodeQuotaTokenHandle: token.TakeHandle()\ncase golem_core_types.SchemaValueNodePermissionCardHandle: card.TakeHandle()\ncase golem_core_types.SchemaValueNodeStreamValue: stream.TakeHandle()\n}}\n"
+        );
+        let adapted = adapt_runtime(&source).unwrap();
+        assert!(adapted.contains("lower(value)\n}"));
+        assert!(adapted.contains("defer pinner.Unpin()"));
+        assert!(adapted.contains("SubtaskWaitCancelable(uint32(wasm_import_method_tool_rpc_invoke_and_await(params, returnArea)), cancellation)"));
+        assert!(adapted.contains("return result, true"));
+        assert!(adapted.contains("cancellation).Returned(func() { for _, release := range releaseUnstarted { release() } })"));
+        assert!(adapted.find("releaseUnstarted :=").unwrap() < adapted.find("pinner :=").unwrap());
+        let final_import = source.replace("//go:wasmimport next next\nfunc next()\n", "");
+        let final_import = adapt_runtime(&final_import).unwrap();
+        assert!(final_import.contains("return result, true"));
+        assert_eq!(
+            final_import
+                .matches("func wasm_lower_schema_node()")
+                .count(),
+            1
+        );
+        for resource in [
+            "Secret",
+            "QuotaToken",
+            "PermissionCard",
+            "SchemaValueStream",
+            "ToolStdin",
+            "ToolOutput",
+        ] {
+            assert!(adapted.contains(&format!("{resource}FromOwnHandle(handle).Drop()")));
+        }
+        assert!(
+            adapt_runtime(&source.replace("stdout witTypes.Option[*ToolOutput]", "stdout int32"))
+                .is_err()
+        );
+        assert!(adapt_runtime(&source.replace("witAsync.SubtaskWait(", "otherWait(")).is_err());
+        assert!(adapt_runtime(&source.replace("stream.TakeHandle()", "stream.Handle()")).is_err());
+        assert!(
+            adapt_runtime(&source.replace(
+                "stream.TakeHandle()",
+                "stream.TakeHandle(); another.TakeHandle()"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn generator_runtime_matches_guest_module() {
         let runtime = wit_bindgen_go::remote_pkg_version();
         let go_mod = include_str!("../../../sdks/go/golem/go.mod");
@@ -169,6 +355,8 @@ mod tests {
             ("sdks/go/golem/wit/main.wit", "m"),
             ("sdks/go/golem/wit/deps/b/x.wit", "x"),
             ("sdks/go/golem/wit/deps.toml", "ignored"),
+            ("sdks/go/golem/internal/witasync/cancellation.go", "g"),
+            ("sdks/go/golem/internal/wittypes/stream.go", "g"),
             ("output/package/wit_bindings.go", "g"),
             ("output/package/empty.s", "x"),
             ("output/.wit-inputs", "ignored"),
@@ -197,6 +385,8 @@ mod tests {
                  {g}  ../../../dev-tools/go-bindgen/src/main.rs\n\
                  2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  internal/wit/package/empty.s\n\
                  {g}  internal/wit/package/wit_bindings.go\n\
+                 {g}  internal/witasync/cancellation.go\n\
+                 {g}  internal/wittypes/stream.go\n\
                  2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  wit/deps/b/x.wit\n\
                  62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a  wit/main.wit\n"
             )

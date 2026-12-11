@@ -5,6 +5,7 @@ import "./concurrent-stream.js"
 import {
   defineAgent,
   defineConfig,
+  InvocationId,
   method,
   Quota,
   Websocket,
@@ -160,6 +161,14 @@ defineAgent({
   config: MatrixResourceConfig,
   methods: {
     matrix_core_observation: method({ input: {}, success: MatrixObservation }),
+    accepted_matrix_start: method({
+      input: {},
+      success: Schema.Array(Schema.String),
+    }),
+    accepted_matrix_observe: method({
+      input: { ids: Schema.Array(Schema.String) },
+      success: MatrixObservation,
+    }),
     matrix_resource_observation: method({
       input: {},
       success: MatrixResourceObservation,
@@ -207,6 +216,80 @@ defineAgent({
           errorField: failure.error.value.field,
           errorReason: failure.error.value.reason,
           errorRetryable: failure.error.value.retryable,
+        }
+      }).pipe(Effect.scoped, Effect.orDie),
+    accepted_matrix_start: () =>
+      Effect.gen(function* () {
+        const artifact = matrixCore.artifact()
+        const success = yield* artifact.$triggerinspect(successRequest, 7n)
+        const rejected = yield* artifact.$scheduleinspect(
+          { seconds: 0n, nanoseconds: 0 },
+          rejectedRequest,
+          13n,
+        )
+        const future = yield* artifact.$scheduleinspect(
+          { seconds: 4102444800n, nanoseconds: 0 },
+          successRequest,
+          7n,
+        )
+        if (!(yield* future.cancel)) return yield* Effect.die("future invocation was not cancelled")
+        return yield* Effect.forEach([success, rejected, future], (handle) =>
+          Effect.gen(function* () {
+            const text = InvocationId.format(handle.id)
+            const parsed = yield* InvocationId.parse(text)
+            if (InvocationId.format(parsed) !== text)
+              return yield* Effect.die("invocation ID did not round trip")
+            return text
+          }),
+        )
+      }).pipe(Effect.scoped, Effect.orDie),
+    accepted_matrix_observe: ({ ids }) =>
+      Effect.gen(function* () {
+        if (ids.length !== 3) return yield* Effect.die("expected three invocation IDs")
+        const parsed = yield* Effect.forEach(ids, (text) =>
+          InvocationId.parse(text).pipe(
+            Effect.tap((id) =>
+              InvocationId.format(id) === text
+                ? Effect.void
+                : Effect.die("invocation ID did not round trip"),
+            ),
+          ),
+        )
+        const artifact = matrixCore.artifact()
+        const successHandle = yield* artifact.$getinspectInvocation(parsed[0]!)
+        const rejected = yield* artifact.$getinspectInvocation(parsed[1]!)
+        const cancelled = yield* artifact.$getinspectInvocation(parsed[2]!)
+        const success = yield* successHandle.awaitResult
+        const repeated = yield* successHandle.awaitResult
+        if (!Object.entries(success).every(([key, value]) => Reflect.get(repeated, key) === value))
+          return yield* Effect.die("completed success changed")
+        let observed: { field: string; reason: string; retryable: boolean } | undefined
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const failure = yield* rejected.awaitResult.pipe(Effect.flip)
+          if (!("tag" in failure) || failure.tag !== "tool" || failure.error.tag !== "Rejected")
+            return yield* Effect.die("expected rejected matrix-core error")
+          const value = failure.error.value
+          if (
+            observed &&
+            (observed.field !== value.field ||
+              observed.reason !== value.reason ||
+              observed.retryable !== value.retryable)
+          )
+            return yield* Effect.die("completed declared error changed")
+          observed = value
+          const cancellation = yield* cancelled.awaitResult.pipe(Effect.flip)
+          if (!("_tag" in cancellation) || cancellation._tag !== "RpcCancelled")
+            return yield* Effect.die("expected typed cancellation")
+        }
+        for (const handle of [successHandle, rejected, cancelled])
+          if (yield* handle.cancel)
+            return yield* Effect.die("terminal invocation was cancelled again")
+        if (!observed) return yield* Effect.die("missing declared error")
+        return {
+          ...success,
+          errorField: observed.field,
+          errorReason: observed.reason,
+          errorRetryable: observed.retryable,
         }
       }).pipe(Effect.scoped, Effect.orDie),
     matrix_secret_observation: () =>

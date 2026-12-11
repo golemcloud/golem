@@ -48,8 +48,8 @@ There is no inverse projection from inner to outer permissions.
 - Authorization can await the synchronized authority boundary. The capability is checked again
   where the child operation is registered, so a use that loses the race with handler return is
   rejected with `Denied`, never admitted after revocation.
-- Every guest admission entry point (`underlying-tool.invoke`, and the `tool-rpc` methods
-  `invoke`, `async-invoke-and-await` and `invoke-and-await`) holds a `TailActivity`
+- Every nested guest admission entry point (`underlying-tool.invoke` and
+  `tool-rpc.invoke-and-await`) holds a `TailActivity`
   (`tool_admission_activity`) until the rejection is recorded or the execution is spawned.
   This is defensive ordering for raw-ABI or custom-scheduler guests, not a demonstrated
   normal-EXIT path through the supported SDKs: their runtimes retain pending imports or cancel
@@ -461,6 +461,10 @@ Tests: tool-discovery crash recovery and
 reconstruction and count upstream effects as well as attempts.
 
 ### Pinned middleware traversal
+
+Ordinary tool clients use native async `tool-rpc.invoke-and-await` for nested work. The pending import owns cancellation: abandoning it cancels the nested operation, without a public future resource or batch-result API. Drive the wait, every output reader and any open stdin writer concurrently. Closing an output reader cancels that attachment's consumer role, not the operation. Completed replay retains the recorded terminal; cancellation does not undo completed effects.
+
+`tool-rpc.trigger` and `tool-rpc.schedule` instead admit independent top-level work and return the shared `golem:rpc/invocation` handle after durable acceptance. They are not detached nested children. Dropping the handle or abandoning its result wait only detaches observation. Use its explicit `cancel` to withdraw pending work; running work cannot be cancelled through that handle. Trigger may accept finite stdin, but neither operation accepts stdout/stderr attachments, and schedule accepts no stdin. Structured stream values require native nested invoke-and-await.
 
 The root entity request records the complete resolved universal → monomorphic → leaf plan once.
 Each descendant request stores only the root `Start` and plan position; replay loads and validates

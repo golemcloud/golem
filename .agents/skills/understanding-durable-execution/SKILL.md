@@ -17,6 +17,8 @@ model), `streams.md` (durable streams and streaming invocations), `tools.md` (to
 and entity bodies), `retries.md` (in-function versus trap-based retries), and
 `filesystem-inspection.md` (exact-path live reads beside invocations and generation-pinned production).
 
+For tool clients, distinguish native async nested `invoke-and-await` from independent top-level `trigger` and `schedule`. Abandoning a pending nested call cancels its operation; dropping an accepted invocation handle or abandoning its wait only detaches observation. Middleware retains its separate `underlying-tool` and `underlying-invoke-result` operation resources, including explicit `get` and `cancel`. Read `reference/tools.md` for attachment pumping and ownership rules.
+
 ## Three axioms
 
 1. **Replay is deterministic by construction.** The guest is a deterministic function of its

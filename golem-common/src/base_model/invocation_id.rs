@@ -475,7 +475,10 @@ impl OwnedInvocationId {
 
 impl Display for OwnedInvocationId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}", self.owner, self.id)
+        match &self.owner {
+            InvocationOwner::Agent(agent) => write!(f, "{agent}.{}", self.id),
+            InvocationOwner::Tool(tool) => write!(f, "tool:{tool}.{}", self.id),
+        }
     }
 }
 
@@ -483,16 +486,19 @@ impl FromStr for OwnedInvocationId {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let invalid =
-            || "invalid invocation id: expected <agent ID or tool name>.<UUID>".to_string();
+        let invalid = || {
+            "invalid invocation id: expected <agent ID>.<UUID> or tool:<tool name>.<UUID>"
+                .to_string()
+        };
         let suffix_start = value.len().checked_sub(37).ok_or_else(invalid)?;
         let owner = value.get(..suffix_start).ok_or_else(invalid)?;
         let suffix = value.get(suffix_start..).ok_or_else(invalid)?;
         let uuid_text = suffix.strip_prefix('.').ok_or_else(invalid)?;
         let uuid = uuid_text.parse::<InvocationId>().map_err(|_| invalid())?;
-        let owner = match owner.parse::<AgentId>() {
-            Ok(agent_id) => InvocationOwner::Agent(agent_id),
-            Err(_) => InvocationOwner::Tool(owner.parse::<ToolName>().map_err(|_| invalid())?),
+        let owner = if let Some(tool) = owner.strip_prefix("tool:") {
+            InvocationOwner::Tool(tool.parse::<ToolName>().map_err(|_| invalid())?)
+        } else {
+            InvocationOwner::Agent(owner.parse::<AgentId>().map_err(|_| invalid())?)
         };
         Ok(Self::new(owner, uuid))
     }
@@ -635,9 +641,14 @@ mod tests {
         use crate::schema::conversion::{FromSchema, IntoSchema};
 
         let unique = InvocationId(Uuid::from_u128(3));
-        for tool in ["a", "a-1", "tool-with-many-parts"] {
+        for tool in [
+            "a",
+            "a-1",
+            "tool-with-many-parts",
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        ] {
             let id = OwnedInvocationId::new(InvocationOwner::Tool(tool.parse().unwrap()), unique);
-            let text = format!("{tool}.00000000-0000-0000-0000-000000000003");
+            let text = format!("tool:{tool}.00000000-0000-0000-0000-000000000003");
             assert_eq!(id.to_string(), text);
             assert_eq!(text.parse::<OwnedInvocationId>().unwrap(), id);
             assert_eq!(id.agent_id(), None);

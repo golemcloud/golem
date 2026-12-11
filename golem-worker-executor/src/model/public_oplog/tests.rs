@@ -3227,6 +3227,58 @@ fn mcp_discovery_metadata_roundtrips_public_oplog_without_recursive_type_values(
 }
 
 #[test]
+fn invocation_handle_public_result_retains_tool_values_and_errors() {
+    use golem_common::model::oplog::payload::HostResponseGolemRpcInvocationAwait;
+    use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
+    use golem_common::model::oplog::types::{
+        SerializableCustomToolError, SerializableToolError, SerializableToolInvocationResult,
+        SerializableToolRpcError,
+    };
+    use golem_common::schema::FromSchema;
+
+    for result in [
+        Ok(SerializableToolInvocationResult {
+            result: Some(Box::new(
+                ("found".to_string(), 83_u32)
+                    .into_typed_schema_value()
+                    .unwrap(),
+            )),
+        }),
+        Err(SerializableToolRpcError::RemoteToolError(Box::new(
+            SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
+                name: "missing-record".into(),
+                payload: (41_u64, "reason".to_string())
+                    .into_typed_schema_value()
+                    .unwrap(),
+            })),
+        ))),
+    ] {
+        let expected = HostResponseGolemRpcInvocationAwait {
+            result: Ok(SerializableInvocationOutput::Tool(result)),
+        };
+        let public = host_response_to_public_value(expected.clone().into()).unwrap();
+        let restored = HostResponseGolemRpcInvocationAwait::from_value(public.value()).unwrap();
+        assert_eq!(restored, expected);
+        let entry = PublicOplogEntry::End(EndParams {
+            timestamp: Timestamp::now_utc(),
+            start_index: OplogIndex::from_u64(3),
+            response: Some(public),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        });
+        let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+            entry.clone().try_into().unwrap();
+        let decoded = golem_api_grpc::proto::golem::worker::OplogEntry::decode(
+            proto.encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        assert_eq!(PublicOplogEntry::try_from(decoded).unwrap(), entry);
+        let _: crate::preview2::golem_api_1_x::oplog::PublicOplogEntry = entry.try_into().unwrap();
+    }
+}
+
+#[test]
 async fn secret_disguise_public_result_redacts_the_stand_in() {
     use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
     use golem_common::model::oplog::payload::HostResponseSecretDisguised;

@@ -2,7 +2,9 @@ import { describe, expect, it } from "@effect/vitest"
 import { Cause, DateTime, Effect, Exit, Fiber, Layer, Option, Result, Schema, Stream } from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as AgentHost from "golem:agent/host@2.0.0"
+import { Invocation as HostInvocation } from "golem:agent/host@2.0.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
+import { vi } from "vitest"
 import type { AgentId } from "../src/AgentId.js"
 import { defineAgent } from "../src/Agent.js"
 import { defineAgentClient } from "../src/index.js"
@@ -10,7 +12,12 @@ import * as Client from "../src/Client.js"
 import * as InvocationId from "../src/InvocationId.js"
 import { defineConfig } from "../src/Config.js"
 import { AgentHostClient } from "../src/host/AgentHostClient.js"
-import { RpcHostError, type RpcConnection, type RpcInvocation } from "../src/host/RpcClient.js"
+import {
+  RpcHostError,
+  RpcLive,
+  type RpcConnection,
+  type RpcInvocation,
+} from "../src/host/RpcClient.js"
 import { compileMethodSpec, invokeMethod, method } from "../src/Method.js"
 import { PrincipalRef, PrincipalRefSchema } from "../src/InvocationContext.js"
 import {
@@ -433,6 +440,55 @@ describe("Client 1.6 durable lifecycle", () => {
       }).pipe(Effect.scoped, Effect.provide(runtime.layer))
       expect(runtime.calls.map((call) => call.kind)).toEqual(["trigger", "schedule"])
       expect(runtime.lifecycle).toMatchObject({ handleCancel: 2, handleDrop: 2 })
+    }),
+  )
+
+  it.effect("the live RPC wrapper unwraps an agent invocation output", () =>
+    Effect.gen(function* () {
+      const tree = yield* encode(Schema.Number, 9)
+      const raw = {
+        id: () => metadata("rebuilt").invocationId,
+        await_: async () => ({ tag: "agent", val: tree }),
+      }
+      const get = vi.spyOn(HostInvocation, "get").mockReturnValue(raw as never)
+      yield* Effect.gen(function* () {
+        const invocation = yield* InvocationId.get(
+          expectedMetadata("rebuilt").invocationId,
+          Counter.methods.value,
+        )
+        expect(yield* invocation.awaitResult).toBe(9)
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(RpcLive),
+        Effect.ensuring(Effect.sync(() => get.mockRestore())),
+      )
+    }),
+  )
+
+  it.effect("the live RPC wrapper rejects a tool output with a typed protocol error", () =>
+    Effect.gen(function* () {
+      const raw = {
+        id: () => metadata("rebuilt").invocationId,
+        await_: async () => ({ tag: "tool", val: { tag: "ok", val: undefined } }),
+      }
+      const get = vi.spyOn(HostInvocation, "get").mockReturnValue(raw as never)
+      yield* Effect.gen(function* () {
+        const invocation = yield* InvocationId.get(
+          expectedMetadata("rebuilt").invocationId,
+          Counter.methods.value,
+        )
+        const result = yield* Effect.result(invocation.awaitResult)
+        expect(result).toEqual(
+          Result.fail({
+            _tag: "RpcCallError",
+            cause: { tag: "protocol-error", val: "expected an agent invocation output, got tool" },
+          }),
+        )
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(RpcLive),
+        Effect.ensuring(Effect.sync(() => get.mockRestore())),
+      )
     }),
   )
 

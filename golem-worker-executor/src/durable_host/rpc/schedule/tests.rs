@@ -256,6 +256,7 @@ async fn remote_schedule(
     let rpc = RemoteInvocationRpc::new(
         Arc::new(ScheduleSession(answer(final_id.id()))),
         Arc::new(ShardServiceDefault::new()),
+        Arc::new(crate::services::rpc::protocol_tests::HandleEnvironments),
     );
     rpc.schedule_invocation(
         &target,

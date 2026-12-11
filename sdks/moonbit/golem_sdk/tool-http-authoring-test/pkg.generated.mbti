@@ -1,0 +1,97 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "golemcloud/golem_sdk/tool-http-authoring-test"
+
+import {
+  "golemcloud/golem_sdk/interface/wasi/clocks/system-clock",
+  "golemcloud/golem_sdk/rpc",
+  "golemcloud/golem_sdk/schema",
+  "golemcloud/golem_sdk/tool",
+  "golemcloud/golem_sdk/tool-core",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+type Administration
+pub fn Administration::administration() -> Unit
+pub fn Administration::purge(String) -> String
+
+type HttpOptions
+pub fn HttpOptions::run(String, String) -> String
+
+pub(all) struct HttpOptionsClient {
+  client : @tool.ToolClient
+}
+pub fn HttpOptionsClient::drop(Self) -> Unit
+pub fn HttpOptionsClient::get_run_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn HttpOptionsClient::new() -> Self
+pub fn HttpOptionsClient::new_for(String) -> Self
+pub async fn HttpOptionsClient::run(Self, String, String) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn HttpOptionsClient::schedule_run(Self, @system-clock.Instant, String, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn HttpOptionsClient::trigger_run(Self, String, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+
+type Report
+pub fn Report::admin() -> Unit
+pub fn Report::generate() -> Unit
+pub fn Report::status(String) -> String
+
+pub(all) struct ReportAdminClient {
+  client : @tool.ToolClient
+  prefix : Array[&@schema.IntoWire]
+}
+pub async fn ReportAdminClient::administration(Self) -> Result[Unit, @tool.ToolError[@tool-core.NoToolError]]
+pub fn ReportAdminClient::drop(Self) -> Unit
+pub fn ReportAdminClient::get_administration_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn ReportAdminClient::get_purge_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
+pub async fn ReportAdminClient::purge(Self, String) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ReportAdminClient::schedule_administration(Self, @system-clock.Instant) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ReportAdminClient::schedule_purge(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ReportAdminClient::trigger_administration(Self) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ReportAdminClient::trigger_purge(Self, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+
+pub(all) struct ReportClient {
+  client : @tool.ToolClient
+}
+pub fn ReportClient::admin(Self) -> ReportAdminClient
+pub fn ReportClient::drop(Self) -> Unit
+pub async fn ReportClient::generate(Self) -> Result[Unit, @tool.ToolError[@tool-core.NoToolError]]
+pub fn ReportClient::get_generate_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn ReportClient::get_status_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn ReportClient::new() -> Self
+pub fn ReportClient::new_for(String) -> Self
+pub async fn ReportClient::schedule_generate(Self, @system-clock.Instant) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ReportClient::schedule_status(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ReportClient::status(Self, String) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ReportClient::trigger_generate(Self) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ReportClient::trigger_status(Self, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+
+type Retained
+pub fn Retained::administration() -> Unit
+
+pub(all) struct RetainedAdministrationClient {
+  client : @tool.ToolClient
+  prefix : Array[&@schema.IntoWire]
+}
+pub async fn RetainedAdministrationClient::administration(Self) -> Result[Unit, @tool.ToolError[@tool-core.NoToolError]]
+pub fn RetainedAdministrationClient::drop(Self) -> Unit
+pub fn RetainedAdministrationClient::get_administration_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn RetainedAdministrationClient::get_purge_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
+pub async fn RetainedAdministrationClient::purge(Self, String) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn RetainedAdministrationClient::schedule_administration(Self, @system-clock.Instant) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn RetainedAdministrationClient::schedule_purge(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn RetainedAdministrationClient::trigger_administration(Self) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn RetainedAdministrationClient::trigger_purge(Self, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+
+pub(all) struct RetainedClient {
+  client : @tool.ToolClient
+}
+pub fn RetainedClient::administration(Self) -> RetainedAdministrationClient
+pub fn RetainedClient::drop(Self) -> Unit
+pub fn RetainedClient::new() -> Self
+pub fn RetainedClient::new_for(String) -> Self
+
+// Type aliases
+
+// Traits

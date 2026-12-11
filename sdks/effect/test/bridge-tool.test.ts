@@ -24,18 +24,53 @@ import { ToolType } from "../src/ToolReflection.js"
 import type { TypedSchemaValue } from "../src/Bridge.js"
 import { emptyMetadata, schemaType, t, v } from "../src/Bridge.js"
 import { typedSchemaValueToWit } from "../src/internal/schema-model/wit.js"
+import { currentImportSignal } from "./mocks/wasm-rquickjs-import-abort.js"
+import { discardSchemaValueTree } from "../src/internal/tool/discardRejectedPayload.js"
 
 const emptyInput: TypedSchemaValue = {
   graph: { defs: new Map(), root: t.record([]) },
   value: { tag: "record", fields: [] },
 }
 
-const hostFor = (future: unknown, outputs: AsyncIterable<unknown>[] = []) =>
-  ToolClient.of({
-    rpc: () => ({ asyncInvokeAndAwait: () => future }),
-    createRpc: () => ({ asyncInvokeAndAwait: () => future }),
+const hostFor = (
+  future: { get(): Promise<any>; cancel(): void; [Symbol.dispose]?: () => void },
+  outputs: AsyncIterable<unknown>[] = [],
+) => {
+  const invokeAndAwait = () => {
+    const signal = currentImportSignal()
+    const abort = () => future.cancel()
+    signal?.addEventListener("abort", abort, { once: true })
+    const discard = async (result: Common.InvocationResult | undefined, cause?: any) => {
+      const payload =
+        result?.result ??
+        (cause?.tag === "remote-tool-error" && cause.val?.tag === "custom-error"
+          ? cause.val.val.payload
+          : undefined)
+      if (signal?.aborted && payload) await discardSchemaValueTree(payload.value)
+    }
+    return future
+      .get()
+      .then(
+        async (value) => {
+          await discard(value)
+          return value
+        },
+        async (error) => {
+          await discard(undefined, error)
+          throw error
+        },
+      )
+      .finally(() => {
+        signal?.removeEventListener("abort", abort)
+        future[Symbol.dispose]?.()
+      })
+  }
+  return ToolClient.of({
+    rpc: () => ({ invokeAndAwait }),
+    createRpc: () => ({ invokeAndAwait }),
     createOutput: () => [{}, outputs.shift()],
   } as never)
+}
 
 const checkToolClientRuntimeRequirements = (
   runtime: ToolClientRuntime,
@@ -311,7 +346,7 @@ describe("BridgeTool", () => {
         const fiber = yield* Effect.forkChild(
           call.pipe(
             Effect.provideService(ToolTransport, transport),
-            Effect.provideService(ToolClient, hostFor({})),
+            Effect.provideService(ToolClient, hostFor({ get: async () => ({}), cancel() {} })),
           ),
         )
         if (mode !== "value" && mode !== "json") yield* Deferred.await(delivered)
@@ -664,8 +699,8 @@ describe("BridgeTool", () => {
         }),
       ).pipe(Effect.provideService(ToolClient, hostFor(future, outputs))),
     )
-    expect(future.get).not.toHaveBeenCalled()
-    expect(future.cancel).not.toHaveBeenCalled()
+    expect(future.get).toHaveBeenCalledOnce()
+    expect(future.cancel).toHaveBeenCalledOnce()
     expect(future[Symbol.dispose]).toHaveBeenCalledOnce()
     expect(closes[1]).toHaveBeenCalledOnce()
   })
@@ -717,6 +752,7 @@ describe("BridgeTool", () => {
             )
             const started = startedToolInvocation(low.stdout, low.stderr, low.result, low.cancel)
             const waiter = yield* Effect.forkChild(started.result)
+            yield* Effect.yieldNow
             yield* Effect.promise(() => observing)
             expect(Exit.isFailure(yield* Effect.exit(started.result))).toBe(true)
             if (kind === "interrupted") yield* Fiber.interrupt(waiter)
@@ -744,7 +780,7 @@ describe("BridgeTool", () => {
     },
   )
 
-  it("observes a result once, retaining explicit cancellation until detach", async () => {
+  it("observes a result once and does not cancel an immutable terminal", async () => {
     const future = { get: vi.fn(async () => ({})), cancel: vi.fn(), [Symbol.dispose]: vi.fn() }
     await Effect.runPromise(
       Effect.scoped(
@@ -765,7 +801,7 @@ describe("BridgeTool", () => {
       ).pipe(Effect.provideService(ToolClient, hostFor(future))),
     )
     expect(future.get).toHaveBeenCalledOnce()
-    expect(future.cancel).toHaveBeenCalledOnce()
+    expect(future.cancel).not.toHaveBeenCalled()
     expect(future[Symbol.dispose]).toHaveBeenCalledOnce()
   })
 

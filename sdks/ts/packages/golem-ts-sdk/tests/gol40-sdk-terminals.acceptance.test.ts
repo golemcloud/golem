@@ -35,6 +35,45 @@ import type { PermissionCard } from '../src/host/permissions';
 import { fakeRawCard } from './permissionCardTestSupport';
 import { ToolType } from '../src/toolReflection';
 import { relinquishSchemaValueCapabilities } from '../src/schema/codec';
+import { currentImportSignal } from './mocks/importAbort';
+
+function nativeCall(operation: {
+  get(): Promise<InvocationResult>;
+  cancel(): void;
+  [Symbol.dispose]?: () => void;
+}): Promise<InvocationResult> {
+  const signal = currentImportSignal();
+  const abort = () => operation.cancel();
+  signal?.addEventListener('abort', abort, { once: true });
+  const discard = async (result?: InvocationResult, error?: unknown) => {
+    const rpc = error as ToolRpcError | undefined;
+    const payload =
+      result?.result ??
+      (rpc?.tag === 'remote-tool-error' && rpc.val.tag === 'custom-error'
+        ? rpc.val.val.payload
+        : undefined);
+    if (signal?.aborted && payload)
+      await withWireValueOwnership(payload, () => {
+        throw signal.reason;
+      }).catch(() => {});
+  };
+  return operation
+    .get()
+    .then(
+      async (value) => {
+        await discard(value);
+        return value;
+      },
+      async (error) => {
+        await discard(undefined, error);
+        throw error;
+      },
+    )
+    .finally(() => {
+      signal?.removeEventListener('abort', abort);
+      operation[Symbol.dispose]?.();
+    });
+}
 
 const ArtifactReport = z.object({
   artifactId: s.u64(),
@@ -99,7 +138,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
         [Symbol.dispose]: vi.fn(),
       };
       vi.mocked(ToolRpc).mockImplementationOnce(function () {
-        return { asyncInvokeAndAwait: () => future } as unknown as ToolRpc;
+        return { invokeAndAwait: () => nativeCall(future) } as unknown as ToolRpc;
       });
       const raw = createToolClientTransport('mapping-owner').start(
         [],
@@ -177,7 +216,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
         [Symbol.dispose]: vi.fn(),
       };
       vi.mocked(ToolRpc).mockImplementationOnce(function () {
-        return { asyncInvokeAndAwait: () => future } as unknown as ToolRpc;
+        return { invokeAndAwait: () => nativeCall(future) } as unknown as ToolRpc;
       });
       vi.mocked(createOutput).mockReturnValueOnce([
         {},
@@ -238,7 +277,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
       const secret = { [Symbol.dispose]: vi.fn() };
       const resultError = new Error('result failure');
       const future = {
-        get: vi.fn(async () => {
+        get: vi.fn(async (): Promise<InvocationResult> => {
           if (resultFails) throw resultError;
           return {
             result: {
@@ -251,7 +290,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
         [Symbol.dispose]: vi.fn(),
       };
       vi.mocked(ToolRpc).mockImplementationOnce(function () {
-        return { asyncInvokeAndAwait: () => future } as unknown as ToolRpc;
+        return { invokeAndAwait: () => nativeCall(future) } as unknown as ToolRpc;
       });
       for (const channel of ['stdout', 'stderr']) {
         vi.mocked(createOutput).mockReturnValueOnce([
@@ -343,7 +382,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
         [Symbol.dispose]: vi.fn(),
       };
       vi.mocked(ToolRpc).mockImplementationOnce(function () {
-        return { asyncInvokeAndAwait: () => future } as unknown as ToolRpc;
+        return { invokeAndAwait: () => nativeCall(future) } as unknown as ToolRpc;
       });
       const command = new ToolType(
         {
@@ -556,7 +595,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
         [Symbol.dispose]: vi.fn(),
       };
       vi.mocked(ToolRpc).mockImplementationOnce(function () {
-        return { asyncInvokeAndAwait: () => future } as unknown as ToolRpc;
+        return { invokeAndAwait: () => nativeCall(future) } as unknown as ToolRpc;
       });
       const runtime = createToolClientRuntime('observer-owner');
       const raw = runtime.start([], typedSchemaValueFromWit(emptyInput()), undefined, false, false);
@@ -651,7 +690,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
         [Symbol.dispose]: vi.fn(),
       };
       vi.mocked(ToolRpc).mockImplementationOnce(function () {
-        return { asyncInvokeAndAwait: () => future } as unknown as ToolRpc;
+        return { invokeAndAwait: () => nativeCall(future) } as unknown as ToolRpc;
       });
       const raw = createToolClientTransport('card-owner').start(
         [],
@@ -711,7 +750,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
     const admission = gate<ReturnType<typeof startedToolInvocation<string>>>();
     const future = { get: vi.fn(async () => ({})), cancel: vi.fn(), [Symbol.dispose]: vi.fn() };
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
-      return { asyncInvokeAndAwait: () => future } as unknown as ToolRpc;
+      return { invokeAndAwait: () => nativeCall(future) } as unknown as ToolRpc;
     });
     const deferred = deferredStartedToolInvocation(admission.promise, false, false);
     const pending = expect(deferred.result).rejects.toThrow('observer is detached');

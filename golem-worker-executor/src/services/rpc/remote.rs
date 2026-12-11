@@ -15,10 +15,15 @@
 use super::*;
 
 impl RemoteInvocationRpc {
-    pub fn new(worker_proxy: Arc<dyn WorkerProxy>, shard_service: Arc<dyn ShardService>) -> Self {
+    pub fn new(
+        worker_proxy: Arc<dyn WorkerProxy>,
+        shard_service: Arc<dyn ShardService>,
+        environment_state_service: Arc<dyn EnvironmentStateService>,
+    ) -> Self {
         Self {
             worker_proxy,
             _shard_service: shard_service,
+            environment_state_service,
         }
     }
 }
@@ -27,6 +32,45 @@ impl RemoteInvocationRpc {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Rpc for RemoteInvocationRpc {
+    async fn admit_external_tool(
+        &self,
+        start: InvocationStart,
+    ) -> Result<InvocationAccepted, RpcError> {
+        let request = InvocationRequest {
+            request: Some(invocation_request::Request::Start(start)),
+        };
+        let mut state = InvocationSessionState::default();
+        state
+            .validate_trusted_request(&request)
+            .map_err(|details| RpcError::ProtocolError { details })?;
+        let mut inbound = self
+            .worker_proxy
+            .invoke_agent_session(Box::pin(tokio_stream::iter([request])))
+            .await?;
+        let response = inbound
+            .next()
+            .await
+            .ok_or_else(|| RpcError::RemoteInternalError {
+                details: "tool invocation ended before committed acceptance".into(),
+            })?
+            .map_err(session_transport_failure)?;
+        state
+            .validate_response(&response)
+            .map_err(|details| RpcError::ProtocolError { details })?;
+        match response.response {
+            Some(invocation_response::Response::Accepted(accepted)) => Ok(accepted),
+            Some(invocation_response::Response::Rejected(rejected)) => {
+                Err(rpc_error_from_rejection(rejected))
+            }
+            Some(invocation_response::Response::Finished(finished)) => {
+                Err(rpc_error_from_invocation_finished(finished))
+            }
+            _ => Err(RpcError::ProtocolError {
+                details: "unexpected response before tool acceptance".into(),
+            }),
+        }
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -35,11 +79,16 @@ impl Rpc for RemoteInvocationRpc {
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         let environment_id = invocation_handle_environment(&caller.immediate)?;
-        let owner = invocation_handle_owner(invocation_id)?;
+        let owner = invocation_handle_owner(
+            invocation_id,
+            environment_id,
+            self.environment_state_service.as_ref(),
+        )
+        .await?;
         self.worker_proxy
             .invocation_handle(
                 golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest {
-                    agent_id: Some((*owner).into()),
+                    agent_id: Some(owner.into()),
                     environment_id: Some(environment_id.into()),
                     invocation_id: Some(invocation_id.id().0.into()),
                     caller: Some(caller.clone().into()),
@@ -48,7 +97,7 @@ impl Rpc for RemoteInvocationRpc {
                 },
             )
             .await
-            .map_err(Into::into)
+            .map_err(|error| tool_handle_error(invocation_id, error.into()))
     }
 
     async fn wake_waiter(

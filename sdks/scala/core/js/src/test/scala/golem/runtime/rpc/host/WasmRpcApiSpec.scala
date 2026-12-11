@@ -30,7 +30,7 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
 
   private val invocationUuid = java.util.UUID.fromString("3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9")
   private val agentId        = golem.AgentId(java.util.UUID.fromString("0a1b2c3d-4e5f-8a6b-9c7d-0e1f2a3b4c5d"))
-  private val invocationId   = InvocationId(agentId, invocationUuid)
+  private val invocationId   = InvocationId(InvocationId.Owner.Agent(agentId), invocationUuid)
 
   private def invocationIdRecord: js.Object =
     js.Dynamic.literal(
@@ -40,8 +40,8 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
 
   private def rawInvocation(
     status: () => js.Promise[String] = () => js.Promise.resolve[String]("scheduled"),
-    awaitResult: () => js.Promise[js.UndefOr[JsSchemaValueTree]] = () =>
-      js.Promise.resolve[js.UndefOr[JsSchemaValueTree]](js.undefined),
+    awaitResult: () => js.Promise[js.Any] = () =>
+      js.Promise.resolve[js.Any](js.Dynamic.literal(tag = "agent", `val` = js.undefined)),
     cancel: () => js.Promise[Boolean] = () => js.Promise.resolve[Boolean](true)
   ): js.Object =
     js.Dynamic.literal(
@@ -118,6 +118,26 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
         status == InvocationStatus.Scheduled,
         result.isEmpty,
         cancelled
+      )
+    },
+    test("a handle unwraps an agent value without changing the tree") {
+      val tree       = js.Dynamic.literal(valueNodes = js.Array(), root = 0).asInstanceOf[JsSchemaValueTree]
+      val invocation = handle(
+        rawInvocation(awaitResult = () => js.Promise.resolve[js.Any](js.Dynamic.literal(tag = "agent", `val` = tree)))
+      )
+      ZIO.fromFuture(_ => invocation.awaitResult()).map(result => assertTrue(result.contains(tree)))
+    },
+    test("a handle rejects a tool output with a typed protocol error") {
+      val invocation = handle(
+        rawInvocation(awaitResult =
+          () =>
+            js.Promise.resolve[js.Any](
+              js.Dynamic.literal(tag = "tool", `val` = js.Dynamic.literal(tag = "ok", `val` = js.undefined))
+            )
+        )
+      )
+      failure(invocation.awaitResult()).map(result =>
+        assertTrue(result.contains(AgentRpcError.Protocol("expected an agent invocation output, got tool")))
       )
     },
     test("handle operations fail with typed rpc-errors") {

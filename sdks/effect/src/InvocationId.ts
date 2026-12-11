@@ -1,6 +1,6 @@
 /**
- * Typed IDs of agent invocations. The text form of an invocation ID is `<agent-id>.<uuid>`,
- * where `<agent-id>` is the UUID text of the agent ID.
+ * Typed IDs of agent and tool invocations. Agent owners use `<agent-id>.<uuid>`;
+ * tool owners use `tool:<percent-encoded-name>.<uuid>`.
  *
  * @since 1.6.0
  */
@@ -18,15 +18,16 @@ import type { MethodParams, MethodSpec, MethodSuccess, MethodSuccessType } from 
 import type { UnsupportedSchemaError } from "./WitCodec.js"
 
 /**
- * The ID of one invocation of an agent: the agent ID and the UUID of the invocation. The
- * `toString` of an ID that the SDK produces returns the `<agent-id>.<uuid>` text form, the same
- * text as {@link format}.
+ * The host-issued owner and UUID of one invocation. The `toString` of an ID that the SDK
+ * produces returns the same text as {@link format}.
  *
  * @since 1.6.0
  * @category models
  */
-export interface InvocationId {
-  readonly agentId: AgentId
+export type InvocationId = (
+  | { readonly agentId: AgentId; readonly toolName?: never }
+  | { readonly toolName: string; readonly agentId?: never }
+) & {
   readonly uuid: Uuid
 }
 
@@ -47,15 +48,16 @@ export class InvocationIdParseError {
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
- * Format an invocation ID as `<agent-id>.<uuid>`.
+ * Format the owner and UUID of an invocation.
  *
  * @since 1.6.0
  * @category conversions
  */
-export const format = (id: InvocationId): string => `${id.agentId}.${id.uuid}`
+export const format = (id: InvocationId): string =>
+  `${id.toolName === undefined ? id.agentId : `tool:${encodeURIComponent(id.toolName)}`}.${id.uuid}`
 
 /**
- * Parse the `<agent-id>.<uuid>` text form. Both parts must be UUIDs in the hyphenated form;
+ * Parse an agent-owned or tool-owned invocation ID. UUIDs use the hyphenated form;
  * upper-case hex is accepted and normalized to lower case.
  *
  * @since 1.6.0
@@ -64,6 +66,20 @@ export const format = (id: InvocationId): string => `${id.agentId}.${id.uuid}`
 export const parse = (text: string): Effect.Effect<InvocationId, InvocationIdParseError> =>
   Effect.suspend(() => {
     const fail = (reason: string) => Effect.fail(new InvocationIdParseError(text, reason))
+    if (text.startsWith("tool:")) {
+      const separator = text.length - 37
+      const uuid = text.slice(separator + 1)
+      if (text[separator] !== "." || !uuidPattern.test(uuid))
+        return fail("invalid tool invocation ID")
+      return Effect.try({
+        try: () =>
+          makeInvocationId(
+            { tool: decodeURIComponent(text.slice(5, separator)) },
+            uuid.toLowerCase() as Uuid,
+          ),
+        catch: () => new InvocationIdParseError(text, "invalid tool owner"),
+      })
+    }
     const parts = text.split(".")
     if (parts.length !== 2) return fail("expected `<agent-id>.<uuid>`")
     const [agentId, uuid] = parts as [string, string]
@@ -84,8 +100,8 @@ export const parse = (text: string): Effect.Effect<InvocationId, InvocationIdPar
 export type InvocationStatus = AgentHost.InvocationStatus
 
 /**
- * The handle of an accepted invocation of an agent method, which `trigger` and `schedule`
- * return. `A` is the result of the method and `E` its typed error.
+ * The handle of accepted agent or tool work, which `trigger` and `schedule` return.
+ * `A` is the result and `E` its typed error.
  *
  * The ID only locates the invocation; it is not authority. Only the caller that started the
  * invocation, or a caller with the applicable management permission, can observe or cancel it;
@@ -94,13 +110,13 @@ export type InvocationStatus = AgentHost.InvocationStatus
  * Closing the scope that owns the handle, or interrupting `awaitResult`, only detaches: the
  * invocation keeps running.
  *
- * `trigger` and `schedule` reject methods with streams, and never send a scope card. Cancelling
+ * Agent `trigger` and `schedule` reject methods with streams and never send a scope card. Cancelling
  * a running invocation is not supported: `cancel` fails with `RpcCannotCancelRunning`.
  *
  * @since 1.6.0
  * @category models
  */
-export interface Invocation<A, E = never> {
+export interface Invocation<A, E = never, R = never> {
   readonly id: InvocationId
   /**
    * The current lifecycle state. Fails with an `RpcCallError` whose cause is `not-found` when
@@ -112,7 +128,7 @@ export interface Invocation<A, E = never> {
    * `RpcCancelled` when the invocation was cancelled before it started. Interruption only
    * detaches.
    */
-  readonly awaitResult: Effect.Effect<A, RemoteCallError | E>
+  readonly awaitResult: Effect.Effect<A, RemoteCallError | E, R>
   /**
    * Withdraws the invocation if it has not started yet, and succeeds with `true`. Succeeds with
    * `false` when it already finished or was already cancelled, and fails with
@@ -141,7 +157,10 @@ export const get = <P extends MethodParams, S extends MethodSuccess, E extends S
     const wire = yield* wireMethodOf(`Invocation ${format(id)}`, method)
     const raw = yield* Effect.try({
       try: () => ({
-        owner: { tag: "agent" as const, val: agentIdToWit(id.agentId) },
+        owner:
+          id.toolName === undefined
+            ? { tag: "agent" as const, val: agentIdToWit(id.agentId) }
+            : { tag: "tool" as const, val: id.toolName },
         id: parseUuid(id.uuid),
       }),
       catch: (cause): RemoteCallError => ({

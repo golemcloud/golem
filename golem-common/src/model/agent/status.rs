@@ -1214,6 +1214,7 @@ pub struct DurableStreamSessionStatus {
     pub first_prepared: Option<OplogIndex>,
     pub prepared: Option<OplogIndex>,
     pub invocation_result: Option<OplogIndex>,
+    pub invocation_ended: bool,
     pub finished: Option<OplogIndex>,
     pub session_key: Option<InvocationId>,
     pub prepared_attempt_id: Option<crate::model::durable_stream::AttemptId>,
@@ -1600,6 +1601,28 @@ impl DurableStreamSessionIndex {
         {
             if let Some(mut status) = self.get(invocation_id).cloned() {
                 status.apply_invocation_result(index, *invocation_id);
+                status.invocation_ended |=
+                    matches!(entry, OplogEntry::AgentInvocationFinished { .. });
+                self.insert(*invocation_id, status);
+            }
+            return Ok(());
+        }
+        if let OplogEntry::AgentInvocationFailed {
+            invocation_id,
+            entity_parent_start_index: None,
+            ..
+        }
+        | OplogEntry::CancelPendingInvocation { invocation_id, .. }
+        | OplogEntry::Error {
+            invocation_id: Some(invocation_id),
+            entity_parent_start_index: None,
+            kind: crate::base_model::oplog::OplogErrorKind::Invocation,
+            error: oplog::AgentError::InvalidRequest(_) | oplog::AgentError::PermissionDenied(_),
+            ..
+        } = entry
+        {
+            if let Some(mut status) = self.get(invocation_id).cloned() {
+                status.invocation_ended = true;
                 self.insert(*invocation_id, status);
             }
             return Ok(());
@@ -1769,6 +1792,19 @@ impl AgentStatusRecord {
             .iter()
             .any(|pending| pending.is_due(now))
             || !self.pending_updates.is_empty()
+    }
+
+    /// Session completion is a durable obligation even before its first cancellation intent.
+    pub fn has_pending_stream_session_completion(&self) -> bool {
+        let owner_failed = self.status == AgentStatus::Exited
+            || (self.status == AgentStatus::Failed
+                && self.last_error_kind
+                    != Some(crate::base_model::oplog::OplogErrorKind::Recovery));
+        self.durable_stream_sessions.iter().any(|(_, session)| {
+            session.prepared.is_some()
+                && session.finished.is_none()
+                && (session.invocation_ended || session.invocation_result.is_some() || owner_failed)
+        })
     }
 }
 

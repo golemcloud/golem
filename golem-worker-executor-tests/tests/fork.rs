@@ -59,6 +59,7 @@ use golem_worker_executor::services::rpc::{
 };
 use golem_worker_executor::services::shard::ShardService;
 use golem_worker_executor::worker::target::ResolvedTarget;
+use golem_worker_executor_test_utils::agent_deployments_service::DisabledEnvironmentStateService;
 use golem_worker_executor_test_utils::{
     EmulatedWorkerService, ExecutorTest, LastUniqueId, PrecompiledComponent, RemoteRpcEvidence,
     StoredOplogView, Teardown, TestContext, TestExecutorOverrides, TestWorkerExecutor,
@@ -207,10 +208,10 @@ pub(crate) async fn start_with_remote_streaming_rpc(
             move |inner| {
                 Arc::new(StreamingRemoteRpc {
                     inner,
-                    remote: Some(
-                        worker_service
-                            .remote_rpc(shard.get().expect("shard service initialized").clone()),
-                    ),
+                    remote: Some(worker_service.remote_rpc(
+                        shard.get().expect("shard service initialized").clone(),
+                        Arc::new(DisabledEnvironmentStateService),
+                    )),
                     stream_controls: None,
                 })
             }

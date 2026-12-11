@@ -34,6 +34,75 @@ use super::{
 use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
 use golem_common::model::caller::Caller;
 
+/// The only detached streaming start is executor-produced trigger stdin. Public callers
+/// cannot turn an arbitrary Schedule request into a live attachment session.
+pub(super) fn validate_trigger_input(request: &InvocationStart) -> Result<(), WorkerExecutorError> {
+    let invalid = || WorkerExecutorError::invalid_request("invalid durable tool trigger stdin");
+    let tool = request.external_tool.as_ref().ok_or_else(invalid)?;
+    if request.mode() != golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule
+        || request.schedule_at.is_some()
+        || !tool.stdin
+        || tool.stdout
+        || tool.stderr
+        || !request.requires_own_record
+        || request.durable_input_mappings.len() != 1
+    {
+        return Err(invalid());
+    }
+    let origin = request.origin_invocation.as_ref().ok_or_else(invalid)?;
+    let environment: EnvironmentId = origin
+        .callee_environment_id
+        .ok_or_else(invalid)?
+        .try_into()
+        .map_err(WorkerExecutorError::invalid_request)?;
+    let callee: AgentId = origin
+        .callee
+        .ok_or_else(invalid)?
+        .try_into()
+        .map_err(WorkerExecutorError::invalid_request)?;
+    let fingerprint = golem_common::model::AgentFingerprint(
+        origin.callee_fingerprint.ok_or_else(invalid)?.into(),
+    );
+    let invocation: golem_common::model::InvocationId =
+        origin.idempotency_key.ok_or_else(invalid)?.into();
+    let parent: AgentId = request
+        .context
+        .as_ref()
+        .and_then(|context| context.parent)
+        .ok_or_else(invalid)?
+        .try_into()
+        .map_err(WorkerExecutorError::invalid_request)?;
+    let caller = Caller::try_from(request.caller.clone().ok_or_else(invalid)?)
+        .map_err(WorkerExecutorError::invalid_request)?;
+    let internal = match caller.immediate {
+        Principal::Agent(agent) => agent.address == parent,
+        Principal::Tool(tool) => tool.environment_id == environment,
+        _ => false,
+    };
+    let mapping = durable_stream_mapping_from_proto(request.durable_input_mappings[0].clone())
+        .map_err(WorkerExecutorError::invalid_request)?;
+    let source = StreamInvocationId {
+        callee_environment_id: environment,
+        callee,
+        callee_fingerprint: fingerprint,
+        idempotency_key: invocation,
+    };
+    if !internal
+        || callee != parent
+        || fingerprint.0.is_nil()
+        || invocation.0.is_nil()
+        || mapping.transport_stream_id != 0
+        || mapping.role != SessionStreamRole::ToolStdin
+        || mapping.handle.producer_environment_id != environment
+        || mapping.handle.producer != callee
+        || mapping.handle.expected_producer_fingerprint != fingerprint
+        || mapping.handle.source_invocation != source
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 pub(crate) fn capture_session_acceptance(
     request: &InvocationStart,
     live_join_buffer_events: usize,

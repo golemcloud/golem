@@ -1468,9 +1468,9 @@ async fn check_fire_replay_after_restart(
 }
 
 /// A stop accepted during the drain of a method whose result was recorded at its export's return
-/// retires a capable tool child that the drain started and that still runs: the owner fence of
-/// the stop leaves the child's `Start` without a terminal, so the drain ends interrupted and the
-/// method does not settle. The recorded result stays.
+/// retires a capable tool child admitted during the drain:
+/// the owner fence of the stop leaves the child's `Start` without a terminal, so the drain ends
+/// interrupted and the method does not settle. The recorded result stays.
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]

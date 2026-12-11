@@ -22067,7 +22067,7 @@ components:
       type: object
       properties:
         invocationId:
-          description: '`<agent ID>.<UUID>` or `<tool name>.<UUID>`'
+          description: '`<agent ID>.<UUID>` or `tool:<tool name>.<UUID>`'
           type: string
         agentId:
           type: string

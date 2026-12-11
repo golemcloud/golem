@@ -935,10 +935,10 @@ fn tool_wit_uses_directional_started_stream_contract() {
         "stdin:        option<own<tool-stdin>>",
         "stdout:       option<own<tool-output>>",
         "stderr:       option<own<tool-output>>",
-        "invoke: func(",
-        "async-invoke-and-await: func(",
-        "get: async func() -> result<invocation-result, tool-rpc-error>;",
-        "get-invoke-results: async func(\n    futures: list<borrow<future-invoke-result>>,\n  ) -> list<result<invocation-result, tool-rpc-error>>;",
+        "trigger: async func(",
+        "schedule: async func(",
+        "use golem:agent/host@2.0.0.{invocation};",
+        ") -> result<invocation, tool-rpc-error>;",
     ] {
         assert!(
             host.contains(required),

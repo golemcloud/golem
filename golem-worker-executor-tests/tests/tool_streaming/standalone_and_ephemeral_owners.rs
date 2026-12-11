@@ -16,10 +16,114 @@
 
 use super::standalone_fixture::BaselineOwnerComponentService;
 use super::*;
+use crate::rpc::guest_invocation_handles::HandleAnswer;
 use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
-use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::scheduler_storage_decorator::SchedulerStorageDecorator;
-use test_r::{test, timeout};
+use golem_worker_executor_test_utils::{RpcDecorator, Teardown, WakeRecording};
+use test_r::{inherit_test_dep, test, timeout};
+
+#[path = "terminal_owner_recovery.rs"]
+mod terminal_owner_recovery;
+
+inherit_test_dep!(
+    #[tagged_as("agent_rpc_rust")]
+    PrecompiledComponent
+);
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_pending_standalone_tool_wakes_its_suspended_handle_waiter(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("agent_rpc_rust")] probe: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let StandaloneSetup { fixture, executor } =
+        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let wakes = Arc::new(WakeRecording::default());
+    let mut overrides = fixture.overrides.clone();
+    overrides.configure = Some(Arc::new(|config| {
+        config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
+        config.suspend.rpc_suspend_after = Duration::from_secs(2);
+        config.suspend.rpc_poll_after = Duration::from_secs(300);
+        config.suspend.rpc_wake_fallback_after = Duration::from_secs(300);
+    }));
+    overrides.wrap_rpc = Some(wakes.clone().wrap_rpc());
+    let executor = executor.restart_with(Teardown::Drop, overrides).await?;
+    let probe_component = executor
+        .component_dep(&fixture.context.default_environment_id, probe)
+        .store()
+        .await?;
+    let probe_key = agent_key!("HandleProbe", "standalone-tool-waiter");
+    let waiter = executor
+        .start_agent(&probe_component.id, probe_key.clone())
+        .await?;
+    let call = fixture.call(&executor, &IdempotencyKey::fresh().value, "native-order")?;
+    fixture.environment.set_tool_type_id(
+        fixture.context.default_environment_id,
+        ToolName::try_from("streaming").unwrap(),
+        fixture.tools.deployment.registered_tools[&ToolName::try_from("streaming").unwrap()]
+            .type_id,
+    );
+    fixture.effect_gate.hold_next.store(true, Ordering::SeqCst);
+    let session = call.attach(&executor).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the pending tool's held effect",
+        fixture.effect_gate.arrived.notified(),
+    )
+    .await?;
+    let id = call.invocation_id.to_string();
+    let waiting = tokio::spawn({
+        let executor = executor.clone();
+        async move {
+            executor
+                .invoke_and_await_agent(
+                    &probe_component,
+                    &probe_key,
+                    "await_tool",
+                    data_value!("streaming", id),
+                )
+                .await
+        }
+    });
+    executor
+        .wait_for_status(&waiter, AgentStatus::Suspended, SETTLE_TIMEOUT)
+        .await?;
+    let oplog = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    assert_eq!(oplog.count_of(|entry| matches!(entry, PublicOplogEntry::RpcWaiterRegistered(params) if params.waiter_agent_id == waiter.agent_id)), 1);
+
+    fixture.effect_gate.release.notify_one();
+    let answer = within(
+        Duration::from_secs(15),
+        "the tool completion to wake the agent",
+        waiting,
+    )
+    .await???
+    .into_typed::<HandleAnswer>()?;
+    assert_eq!(answer, HandleAnswer::Unit);
+    session.result().await?;
+    assert_eq!(wakes.sent.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    spin_until(SETTLE_TIMEOUT, "the persisted tool waiter wake", || async {
+        let oplog = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+        Ok(
+            if oplog
+                .iter()
+                .any(|entry| matches!(entry.entry, PublicOplogEntry::RpcWaitersWoken(_)))
+            {
+                Ok(())
+            } else {
+                Err("no committed wake".into())
+            },
+        )
+    })
+    .await?;
+    Ok(())
+}
 
 #[test]
 #[tracing::instrument]
@@ -31,10 +135,35 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        InvocationHandleOperation as Operation, invocation_handle_success,
+    };
+    use golem_service_base::model::auth::AuthCtx;
+    use golem_worker_executor::services::rpc::Rpc;
+    use golem_worker_executor::services::{HasShardService, UsesAllDeps};
+    use golem_worker_executor_test_utils::{EmulatedWorkerService, WorkerServiceOptions, callers};
+    let management = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let captured = Arc::new(std::sync::Mutex::new(None::<Arc<dyn Rpc>>));
+    let worker_service = EmulatedWorkerService::start(WorkerServiceOptions::default()).await?;
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
     let overrides = TestExecutorOverrides {
         environment_state_service: Some(environment_state.clone()),
+        create_direct_invocation_auth: Some(Arc::new({
+            let management = management.clone();
+            move || {
+                Arc::new(crate::invocation_reads::HandleManagementAuth::new(
+                    management.clone(),
+                ))
+            }
+        })),
+        wrap_rpc: Some(Arc::new({
+            let captured = captured.clone();
+            move |rpc| {
+                *captured.lock().unwrap() = Some(rpc.clone());
+                rpc
+            }
+        })),
         wrap_component_service: Some(Arc::new(|inner| {
             Arc::new(BaselineOwnerComponentService {
                 inner,
@@ -45,7 +174,8 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
             })
         })),
         ..Default::default()
-    };
+    }
+    .with_worker_service(&worker_service);
     let executor = start_with_overrides(deps, &context, overrides).await?;
     let BaselineToolDeployment {
         component,
@@ -54,6 +184,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
     } = BaselineToolDeployment::store(&executor, deps, &context, provider, caller).await?;
     let tool = ToolName::try_from("streaming").unwrap();
     let type_id = deployment.registered_tools[&tool].type_id;
+    environment_state.set_tool_type_id(context.default_environment_id, tool.clone(), type_id);
     // This scenario compares standalone and hosted identities on the same component.
     let agent_owner = ToolBindingOwner::AgentType {
         agent_type_name: AgentTypeName("ToolStreamingCaller".into()),
@@ -78,6 +209,23 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
         .start_agent(&component.id, agent_key!("ToolStreamingCaller", "guest-id"))
         .await?;
     let fingerprint = executor.get_worker_metadata(&hosted).await?.fingerprint;
+    let observer = callers::agent_in(
+        hosted.agent_id,
+        AgentTypeName("ToolStreamingCaller".into()),
+        fingerprint,
+        hosted.environment_id,
+    );
+    let local = captured.lock().unwrap().take().unwrap();
+    let remote = worker_service.remote_rpc(
+        executor
+            .active_agent(&hosted)
+            .await
+            .unwrap()
+            .primary()
+            .all()
+            .shard_service(),
+        environment_state.clone(),
+    );
     for standalone in [true, false] {
         let key = IdempotencyKey::fresh();
         let request_key = InvocationRequestKey::external(executor.idempotency_scope(), Some(&key));
@@ -112,6 +260,43 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
             request.external_tool.as_mut().unwrap().fresh_owner = false;
             executor.invoke_agent_session(request).await?
         };
+        for rpc in [local.as_ref(), &remote as &dyn Rpc] {
+            let handles = [
+                expected.clone(),
+                OwnedInvocationId::new(owner, expected.id()),
+            ];
+            for handle in &handles {
+                let observed = rpc
+                    .invocation_handle(handle, &observer, Operation::Await, &AuthCtx::System)
+                    .await?;
+                let Some(invocation_handle_success::Result::Output(output)) = observed.result
+                else {
+                    anyhow::bail!("expected a tool handle result: {observed:?}");
+                };
+                assert_eq!(output.result, result.result);
+            }
+            management.store(false, Ordering::SeqCst);
+            let denied = rpc
+                .invocation_handle(&expected, &observer, Operation::Status, &AuthCtx::System)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(denied, WorkerExecutorError::PermissionDenied { .. }),
+                "{denied:?}"
+            );
+            if standalone {
+                let absent = OwnedInvocationId::new(
+                    InvocationOwner::Tool("unregistered-tool".try_into().unwrap()),
+                    expected.id(),
+                );
+                let absent_denied = rpc
+                    .invocation_handle(&absent, &observer, Operation::Status, &AuthCtx::System)
+                    .await
+                    .unwrap_err();
+                assert_eq!(absent_denied.to_string(), denied.to_string());
+            }
+            management.store(true, Ordering::SeqCst);
+        }
         let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
             anyhow::bail!("expected a tool result");
         };
@@ -241,8 +426,8 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
             "{error:#}"
         );
     }
-    // The owner's address is agent-shaped, but an invocation handle refuses it once the
-    // loaded owner shows a standalone tool, and a cancel withdraws nothing.
+    // The transport uses the owner's internal agent-shaped address. Its handle still observes
+    // the standalone tool and cancelling a completed invocation withdraws nothing.
     let handle_caller = callers::tool_principal(owned.environment_id, "streaming");
     for operation in [
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Status,
@@ -265,17 +450,25 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
             .await?
             .into_inner()
             .result;
-        assert!(
-            matches!(
-                &result,
-                Some(golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response::Result::Failure(error))
-                    if matches!(
-                        error.error,
-                        Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::InvalidRequest(_))
-                    )
-            ),
-            "{operation:?}: {result:?}"
-        );
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationHandleOperation as Operation, invocation_handle_response,
+            invocation_handle_success,
+        };
+        let Some(invocation_handle_response::Result::Success(answer)) = result else {
+            anyhow::bail!("{operation:?}: {result:?}");
+        };
+        match (operation, answer.result) {
+            (Operation::Status, Some(invocation_handle_success::Result::Status(status))) => {
+                assert_eq!(status, InvocationLifecycleState::Completed as i32);
+            }
+            (Operation::Await, Some(invocation_handle_success::Result::Output(output))) => {
+                assert_eq!(output.result, first.result);
+            }
+            (Operation::Cancel, Some(invocation_handle_success::Result::Cancelled(withdrawn))) => {
+                assert!(!withdrawn);
+            }
+            (_, answer) => anyhow::bail!("{operation:?}: {answer:?}"),
+        }
     }
     assert_eq!(
         before,

@@ -572,6 +572,34 @@ async fn check_moonbit_lifecycle_case(
     )
     .await?;
 
+    if method == "complete" {
+        let ids: Vec<String> = agent
+            .executor
+            .invoke_and_await_agent(
+                &agent.component,
+                &agent.agent_id,
+                "accepted_start",
+                data_value!(),
+            )
+            .await?
+            .into_typed()?;
+        assert_eq!(ids.len(), 5);
+        for reconstruct in [false, true] {
+            if reconstruct {
+                agent.executor.simulated_crash(&agent.worker_id).await?;
+            }
+            agent
+                .executor
+                .invoke_and_await_agent(
+                    &agent.component,
+                    &agent.agent_id,
+                    "accepted_observe",
+                    data_value!(ids.clone()),
+                )
+                .await?;
+        }
+    }
+
     let response = agent
         .executor
         .invoke_and_await_agent(&agent.component, &agent.agent_id, method, data_value!())

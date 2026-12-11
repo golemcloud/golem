@@ -288,6 +288,23 @@ pub async fn admit_tool_response_secret_holds<Ctx: WorkerCtx>(
     invocation_id: crate::durable_host::concurrent::InvocationIdSource,
     parent_start_index: Option<golem_common::model::oplog::OplogIndex>,
 ) -> anyhow::Result<ToolInvokeResponse> {
+    admit_tool_response_secret_holds_owned(
+        accessor,
+        response,
+        invocation_id,
+        parent_start_index,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn admit_tool_response_secret_holds_owned<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
+    response: ToolInvokeResponse,
+    invocation_id: crate::durable_host::concurrent::InvocationIdSource,
+    parent_start_index: Option<golem_common::model::oplog::OplogIndex>,
+    owner: Option<(&super::execution::ToolResultCall, bool)>,
+) -> anyhow::Result<ToolInvokeResponse> {
     let value = match &response {
         Ok(result) => result.result.as_deref(),
         Err(SerializableToolRpcError::RemoteToolError(error)) => match error.as_ref() {
@@ -344,7 +361,19 @@ pub async fn admit_tool_response_secret_holds<Ctx: WorkerCtx>(
             .is_ok(),
         })
     };
-    let admission = if let Some(guest) = accessor.guest_accessor() {
+    let admission = if let (Some((owner, completed)), Some(guest)) =
+        (owner, accessor.guest_accessor())
+    {
+        DurableCallSession::<GolemToolResponseSecretHoldAdmission, Cancellable>::invoke_host_internal_access(
+            guest,
+            accessor.getter(),
+            owner.host_internal_owner(),
+            completed,
+            request,
+            DurableFunctionType::ReadLocal,
+            live_action,
+        ).await?
+    } else if let Some(guest) = accessor.guest_accessor() {
         DurableCallSession::<GolemToolResponseSecretHoldAdmission, Cancellable>::invoke_access_with_options(
             guest, accessor.getter(), request, DurableFunctionType::ReadLocal, options, live_action,
         ).await?
@@ -439,6 +468,133 @@ pub fn cleanup_failed_tool_dispatch<Ctx: WorkerCtx>(
         || reject_output(accessor, stdout.map(Resource::new_own)),
         || reject_output(accessor, stderr.map(Resource::new_own)),
     )
+}
+
+/// Owns table endpoints while admission can suspend. Dropping the sender wakes a Store task;
+/// cleanup must not call `Accessor::with` from the cancelled import's destructor.
+pub(super) struct ToolAdmissionEndpoints(oneshot::Sender<()>);
+
+impl ToolAdmissionEndpoints {
+    pub(super) fn new<U: Send + 'static, Ctx: WorkerCtx>(
+        accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+        stdin: Option<u32>,
+        stdout: Option<u32>,
+        stderr: Option<u32>,
+    ) -> anyhow::Result<Self> {
+        let (transferred, aborted) = oneshot::channel();
+        let captured = accessor.with_tool(|mut access| access.get().attribution.capture());
+        accessor
+            .spawn(async move |accessor| {
+                captured
+                    .run(async move {
+                        if aborted.await.is_err() {
+                            // Attempt every cleanup even when an earlier endpoint is invalid.
+                            let stdin = close_stdin(
+                                accessor,
+                                stdin.map(|rep| ToolCallStdin::Attachment(Resource::new_own(rep))),
+                            );
+                            let stdout = reject_output(accessor, stdout.map(Resource::new_own));
+                            let stderr = reject_output(accessor, stderr.map(Resource::new_own));
+                            stdin.map_err(wasmtime::Error::from_anyhow)?;
+                            stdout.map_err(wasmtime::Error::from_anyhow)?;
+                            stderr.map_err(wasmtime::Error::from_anyhow)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+            })
+            .map_err(|error| {
+                cleanup_failed_tool_dispatch(accessor, stdin, stdout, stderr, error.into())
+            })?;
+        Ok(Self(transferred))
+    }
+
+    /// The resumed caller now closes rejected endpoints or synchronously transfers accepted
+    /// endpoints into execution before that function's first await.
+    pub(super) fn disarm(self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Decoding removes input resources from the table before admission suspends. Stream cells
+/// remain affine, so aborting admission can cancel only endpoints not already transferred.
+pub(super) struct ToolAdmissionInput {
+    streams: Vec<golem_schema::schema::SchemaValueStream>,
+    sink: mpsc::UnboundedSender<crate::durable_host::concurrent::DropEvent>,
+    teardown: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl ToolAdmissionInput {
+    pub(super) fn new<Ctx: WorkerCtx>(
+        accessor: &impl ToolAccess<Ctx>,
+        input: Option<&super::ModelTypedSchemaValue>,
+    ) -> Self {
+        use golem_common::schema::SchemaValue;
+        use golem_common::schema::schema_value::ResultValuePayload;
+
+        let mut streams = Vec::new();
+        let mut pending = input
+            .map(|input| input.value())
+            .into_iter()
+            .collect::<Vec<_>>();
+        while let Some(value) = pending.pop() {
+            match value {
+                SchemaValue::Stream(stream) => streams.push(stream.clone()),
+                SchemaValue::Record { fields } => pending.extend(fields),
+                SchemaValue::Tuple { elements }
+                | SchemaValue::List { elements }
+                | SchemaValue::FixedList { elements } => pending.extend(elements),
+                SchemaValue::Map { entries } => {
+                    for (key, value) in entries {
+                        pending.extend([key, value]);
+                    }
+                }
+                SchemaValue::Variant(value) => pending.extend(value.payload.as_deref()),
+                SchemaValue::Option { inner } => pending.extend(inner.as_deref()),
+                SchemaValue::Result(ResultValuePayload::Ok { value })
+                | SchemaValue::Result(ResultValuePayload::Err { value }) => {
+                    pending.extend(value.as_deref());
+                }
+                SchemaValue::Union(value) => pending.push(&value.body),
+                _ => {}
+            }
+        }
+        let (sink, teardown) = accessor.with_tool(|mut access| {
+            let ctx = access.get();
+            (
+                ctx.state
+                    .dropped_call_event_sender()
+                    .expect("dropped-call event sender is always available"),
+                ctx.stream_runtime_teardown_probe(),
+            )
+        });
+        Self {
+            streams,
+            sink,
+            teardown,
+        }
+    }
+
+    pub(super) fn disarm(mut self) {
+        self.streams.clear();
+    }
+}
+
+impl Drop for ToolAdmissionInput {
+    fn drop(&mut self) {
+        for stream in self.streams.drain(..) {
+            DurableInputProducer::drop_unread(
+                stream.clone(),
+                self.sink.clone(),
+                self.teardown.clone(),
+            );
+            if let Ok(endpoint) = stream
+                .take_host_endpoint::<crate::durable_host::stream_transport::LiveStreamEndpoint>()
+            {
+                drop(endpoint);
+            }
+        }
+    }
 }
 
 pub(super) fn create_underlying_stdin<U, Ctx>(

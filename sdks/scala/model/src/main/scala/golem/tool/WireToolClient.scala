@@ -184,7 +184,7 @@ object WireToolClientRuntime {
     try Right(codec.decode(error.payload.value))
     catch { case NonFatal(cause) => Left(s"failed to decode remote tool error: ${message(cause)}") }
 
-  private def mapFailure[E](
+  private[golem] def mapFailure[E](
     failure: WireToolRpcFailure,
     decode: WireCustomToolError => Either[String, E]
   ): ToolError[E] =

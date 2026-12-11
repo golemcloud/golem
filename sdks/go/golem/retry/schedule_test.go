@@ -25,7 +25,7 @@ import (
 	"unsafe"
 
 	apiRetry "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_retry"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 type step struct {

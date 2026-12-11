@@ -693,7 +693,7 @@ impl ScopeCardTest {
     }
 }
 
-fn scope_card_overrides(authority: &Arc<ScopeCardAuthority>) -> TestExecutorOverrides {
+pub(crate) fn scope_card_overrides(authority: &Arc<ScopeCardAuthority>) -> TestExecutorOverrides {
     let authority = authority.clone();
     TestExecutorOverrides {
         create_card_service: Some(Arc::new(move || {
@@ -7387,8 +7387,8 @@ async fn assert_protected_tool_imports(
         ),
     );
     for method in [
-        "tool_rpc_invoke_result",
-        "tool_rpc_async_invoke_and_await_result",
+        "tool_rpc_trigger_result",
+        "tool_rpc_spawned_invoke_and_await_result",
         "tool_rpc_invoke_and_await_result",
     ] {
         let denied = executor
@@ -8622,8 +8622,8 @@ async fn remaining_host_facing_oplog_and_tool_permissions_allow_their_backends(
         ),
     );
     for method in [
-        "tool_rpc_invoke_result",
-        "tool_rpc_async_invoke_and_await_result",
+        "tool_rpc_trigger_result",
+        "tool_rpc_spawned_invoke_and_await_result",
         "tool_rpc_invoke_and_await_result",
     ] {
         let tool_result = executor

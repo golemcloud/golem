@@ -102,7 +102,7 @@ use tracing::Instrument;
 
 mod create_crash_window;
 mod gc_timed_cleanup;
-mod guest_invocation_handles;
+pub(crate) mod guest_invocation_handles;
 mod held_response_restart;
 mod hint_before_rpc_start;
 mod input_gc;

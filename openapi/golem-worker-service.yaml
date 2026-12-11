@@ -6960,7 +6960,7 @@ components:
       properties:
         invocationId:
           type: string
-          description: '`<agent ID>.<UUID>` or `<tool name>.<UUID>`'
+          description: '`<agent ID>.<UUID>` or `tool:<tool name>.<UUID>`'
         agentId:
           type: string
           format: uuid

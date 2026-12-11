@@ -149,21 +149,21 @@ export const awaitInvocation = <R>(
 const invocationIdFromHost = (
   id: CoreTypes.InvocationId,
 ): Effect.Effect<InvocationId, RemoteCallError> =>
-  id.owner.tag === "agent"
-    ? Effect.succeed(makeInvocationId(agentIdFromWit(id.owner.val), uuidToString(id.id) as Uuid))
-    : Effect.fail({
-        _tag: "RpcCallError",
-        cause: { tag: "protocol-error", val: `invocation ${id.owner.tag} owner is not an agent` },
-      })
+  Effect.succeed(
+    makeInvocationId(
+      id.owner.tag === "agent" ? agentIdFromWit(id.owner.val) : { tool: id.owner.val },
+      uuidToString(id.id) as Uuid,
+    ),
+  )
 
 /**
  * Wrap a host invocation handle. `decode` turns the awaited result into the value of the
  * invocation. Interrupting `awaitResult` drops the host await, which only detaches.
  */
-export const makeInvocation = <A, E>(
-  raw: RpcInvocation,
-  decode: (tree: CoreTypes.SchemaValueTree | undefined) => Effect.Effect<A, RemoteCallError | E>,
-): Effect.Effect<Invocation<A, E>, RemoteCallError> =>
+export const makeInvocation = <A, E, T = CoreTypes.SchemaValueTree | undefined, R = never>(
+  raw: RpcInvocation<T>,
+  decode: (tree: T) => Effect.Effect<A, RemoteCallError | E, R>,
+): Effect.Effect<Invocation<A, E, R>, RemoteCallError> =>
   Effect.map(invocationIdFromHost(raw.id), (id) =>
     Object.freeze({
       id,
@@ -184,9 +184,9 @@ export const mapInvocation = <A, E, B, E2>(
   Object.freeze({ ...invocation, awaitResult: Effect.flatMap(invocation.awaitResult, f) })
 
 /** Own a host invocation handle in the current scope; closing the scope only detaches. */
-export const scopedInvocation = <A, E>(
-  acquire: Effect.Effect<RpcInvocation, RemoteCallError>,
-  decode: (tree: CoreTypes.SchemaValueTree | undefined) => Effect.Effect<A, RemoteCallError | E>,
+export const scopedInvocation = <A, E, T = CoreTypes.SchemaValueTree | undefined>(
+  acquire: Effect.Effect<RpcInvocation<T>, RemoteCallError>,
+  decode: (tree: T) => Effect.Effect<A, RemoteCallError | E>,
 ): Effect.Effect<Invocation<A, E>, RemoteCallError, Scope.Scope> =>
   Effect.acquireRelease(acquire, (raw) => Effect.sync(() => bestEffort(() => raw.drop()))).pipe(
     Effect.flatMap((raw) => makeInvocation(raw, decode)),

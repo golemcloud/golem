@@ -72,14 +72,13 @@ pub struct ToolInvocation[E] {
 
 ///|
 priv struct ToolInvocationObserver[E] {
-  future : @toolHost.FutureInvokeResult
+  cancel_operation : Ref[() -> Unit]
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?
-  result_lock : @async-core.Mutex
+  changed : @async-core.CondVar
   cached_result : Ref[
     Result[@toolCommon.InvocationResult, @types.ToolRpcError]?,
   ]
   delivered_result : Ref[Result[@toolCommon.InvocationResult, ToolError[E]]?]
-  drive_started : Ref[Bool]
   detached : Ref[Bool]
   observing : Ref[Bool]
   disposed : Ref[Bool]
@@ -111,40 +110,17 @@ async fn[E] ToolInvocationObserver::observe(
   if self.detached.val {
     return
   }
-  self.drive_started.val = true
-  self.result_lock.acquire()
-  defer self.result_lock.release()
-  if self.detached.val {
-    return
-  }
-  self.observing.val = true
-  defer {
-    self.observing.val = false
-    if self.detached.val {
-      self.dispose()
-    }
-  }
-  if self.cached_result.val is None {
-    @async-core.protect_from_cancel(async fn() {
-      self.cached_result.val = Some(self.future.get())
-    })
+  while self.cached_result.val is None && !self.detached.val {
+    self.changed.wait()
   }
   @async-core.check_cancellation()
-}
-
-///|
-fn[E] ToolInvocationObserver::drive(self : ToolInvocationObserver[E]) -> Unit {
-  if self.drive_started.val || self.detached.val {
-    return
-  }
-  self.drive_started.val = true
-  @async-core.spawn_component_task_current(async fn() { self.observe() })
 }
 
 ///|
 fn[E] ToolInvocationObserver::detach(self : ToolInvocationObserver[E]) -> Unit {
   if !self.detached.val {
     self.detached.val = true
+    self.changed.broadcast()
     if !self.observing.val {
       self.dispose()
     }
@@ -175,7 +151,7 @@ fn[E] ToolInvocationObserver::dispose(self : ToolInvocationObserver[E]) -> Unit 
     }
     self.cached_result.val = None
     self.delivered_result.val = None
-    self.future.drop()
+    self.cancel_operation.val = fn() {  }
   }
 }
 
@@ -183,6 +159,7 @@ fn[E] ToolInvocationObserver::dispose(self : ToolInvocationObserver[E]) -> Unit 
 pub struct TypedToolInvocation[T, E] {
   priv invocation : ToolInvocation[E]
   priv decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]]
+  priv terminal : Ref[Result[T, ToolError[E]]?]
   stdout : @async-core.Stream[Byte]?
   stderr : @async-core.Stream[Byte]?
 }
@@ -207,6 +184,7 @@ pub fn[T, E] typed_invocation(
   Ok({
     invocation,
     decode,
+    terminal: Ref(None),
     stdout: invocation.stdout,
     stderr: invocation.stderr,
   })
@@ -239,28 +217,32 @@ pub fn[T, E] TypedToolInvocation::drop(
 pub async fn[T, E] TypedToolInvocation::get(
   self : TypedToolInvocation[T, E],
 ) -> Result[T, ToolError[E]] {
-  match self.invocation.get() {
+  if self.terminal.val is Some(result) {
+    return result
+  }
+  let raw = self.invocation.get()
+  if self.terminal.val is Some(result) {
+    return result
+  }
+  let result = match raw {
     Err(error) => Err(error)
     Ok(result) => (self.decode)(result)
   }
+  self.terminal.val = Some(result)
+  result
 }
 
 ///|
 pub async fn[T, E] TypedToolInvocation::collect(
   self : TypedToolInvocation[T, E],
 ) -> CollectedToolInvocation[T, E] {
-  let collected = self.invocation.collect()
-  {
-    result: collected.result.bind(self.decode),
-    stdout: collected.stdout,
-    stderr: collected.stderr,
-  }
+  collect_tool_channels(self.stdout, self.stderr, () => self.get())
 }
 
 ///|
 pub fn[E] ToolInvocation::cancel(self : ToolInvocation[E]) -> Unit {
-  if !self.observer.disposed.val {
-    self.observer.future.cancel()
+  if self.observer.observing.val {
+    (self.observer.cancel_operation.val)()
   }
 }
 
@@ -392,11 +374,18 @@ fn[T, E] select_collected_terminals(
 ///|
 pub(all) struct ToolClient {
   rpc : @toolHost.ToolRpc
+  priv active : Ref[Int32]
+  priv dropped : Ref[Bool]
 }
 
 ///|
 pub fn ToolClient::new(tool_name : String) -> ToolClient {
-  { rpc: @toolHost.ToolRpc::tool_rpc(tool_name), }
+  ToolClient::from_rpc(@toolHost.ToolRpc::tool_rpc(tool_name))
+}
+
+///|
+fn ToolClient::from_rpc(rpc : @toolHost.ToolRpc) -> ToolClient {
+  { rpc, active: Ref(0), dropped: Ref(false), }
 }
 
 ///|
@@ -405,7 +394,7 @@ pub fn[E] ToolClient::try_new(
   tool_name : String,
 ) -> Result[ToolClient, ToolError[E]] {
   match @toolHost.ToolRpc::create(tool_name) {
-    Ok(rpc) => Ok({ rpc, })
+    Ok(rpc) => Ok(ToolClient::from_rpc(rpc))
     Err(error) => Err(map_rpc_error(error, fn(_name, _value) { None }))
   }
 }
@@ -417,7 +406,7 @@ pub fn ToolClient::for_definition(
   lookup_name : String,
   _definition : @toolCommon.Tool,
 ) -> ToolClient {
-  { rpc: @toolHost.ToolRpc::tool_rpc(lookup_name), }
+  ToolClient::new(lookup_name)
 }
 
 ///|
@@ -429,11 +418,16 @@ pub fn ToolClient::from_registered(
 
 ///|
 pub fn ToolClient::drop(self : ToolClient) -> Unit {
-  self.rpc.drop()
+  if !self.dropped.val {
+    self.dropped.val = true
+    if self.active.val == 0 {
+      self.rpc.drop()
+    }
+  }
 }
 
 ///|
-pub fn[E] ToolClient::start(
+pub async fn[E] ToolClient::start(
   self : ToolClient,
   command_path : Array[String],
   input : @types.TypedSchemaValue,
@@ -442,6 +436,9 @@ pub fn[E] ToolClient::start(
   stderr : Bool,
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
 ) -> Result[ToolInvocation[E], ToolError[E]] {
+  guard !self.dropped.val else {
+    return Err(tool_protocol_error("tool client was dropped"))
+  }
   let wire_stdin = prepare_stdin(stdin)
   let (wire_stdout, stdout_source) = if stdout {
     let (target, stream) = @toolHost.create_output()
@@ -456,23 +453,56 @@ pub fn[E] ToolClient::start(
     (None, None)
   }
   let observer : ToolInvocationObserver[E] = {
-    future: self.rpc.async_invoke_and_await(
-      command_path, input, wire_stdin, wire_stdout, wire_stderr,
-    ),
+    cancel_operation: Ref(fn() {  }),
     decode_error,
-    result_lock: @async-core.Mutex(),
+    changed: @async-core.CondVar(),
     cached_result: Ref(None),
     delivered_result: Ref(None),
-    drive_started: Ref(false),
     detached: Ref(false),
-    observing: Ref(false),
+    observing: Ref(true),
     disposed: Ref(false),
   }
-  let output = stdout_source.map(stream => {
-    invocation_stdout(stream, () => observer.drive())
+  let entered = @async-core.CondVar()
+  let started = Ref(false)
+  self.active.val += 1
+  observer.cancel_operation.val = @async-core.spawn_cancellable_component_task(async fn() {
+    defer {
+      self.active.val -= 1
+      if self.dropped.val && self.active.val == 0 {
+        self.rpc.drop()
+      }
+      observer.observing.val = false
+      if observer.cached_result.val is None {
+        observer.cached_result.val = Some(Err(@types.Cancelled))
+      }
+      observer.changed.broadcast()
+      if observer.detached.val {
+        observer.dispose()
+      }
+    }
+    started.val = true
+    entered.broadcast()
+    observer.cached_result.val = Some(
+      self.rpc.invoke_and_await(
+        command_path, input, wire_stdin, wire_stdout, wire_stderr,
+      ),
+    )
   })
+  errdefer {
+    observer.detach()
+    if stdout_source is Some(source) {
+      source.drop_sync()
+    }
+    if stderr_source is Some(source) {
+      source.drop_sync()
+    }
+  }
+  while !started.val {
+    entered.wait()
+  }
+  let output = stdout_source.map(stream => invocation_stdout(stream, fn() {  }))
   let error_output = stderr_source.map(stream => {
-    invocation_stdout(stream, () => observer.drive())
+    invocation_stdout(stream, fn() {  })
   })
   Ok({
     observer,
@@ -484,28 +514,37 @@ pub fn[E] ToolClient::start(
 }
 
 ///|
-pub fn[E] ToolClient::trigger(
+pub async fn[E] ToolClient::trigger(
   self : ToolClient,
   command_path : Array[String],
   input : @model.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
   decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
-) -> Result[Unit, ToolError[E]] {
-  let wire_input = @model.typed_schema_value_to_wit(input) catch {
-    e => {
+) -> Result[
+  @rpc.Invocation[Result[InvocationResult, ToolError[E]]],
+  ToolError[E],
+] {
+  let wire_input = try {
+    errdefer {
       release_failed_tool_input(input, @model_host.resource_drops())
       match stdin {
         Some(stream) => stream.drop_sync()
         None => ()
       }
-      return Err(tool_protocol_error("failed to encode tool input: \{Repr(e)}"))
     }
+    @model.typed_schema_value_to_wit_async(input)
+  } catch {
+    e =>
+      return Err(tool_protocol_error("failed to encode tool input: \{Repr(e)}"))
   }
-  let wire_stdin = prepare_stdin(stdin)
-  match self.rpc.invoke(command_path, wire_input, wire_stdin) {
-    Ok(_) => Ok(())
-    Err(error) => Err(map_rpc_error(error, decode_error))
-  }
+  let accepted = self.trigger_wire(
+    command_path,
+    wire_input,
+    stdin,
+    fn(_, _) -> Result[NoToolError, String]? { None },
+    result => Ok(result),
+  )
+  model_accepted_invocation(accepted, decode_error)
 }
 
 ///|

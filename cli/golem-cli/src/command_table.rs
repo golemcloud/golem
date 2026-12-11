@@ -208,7 +208,7 @@ impl Target {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvocationSelector {
     /// The invocation that the command names by its ID: `<agent ID>.<UUID>`,
-    /// or `<tool name>.<UUID>` for a standalone tool invocation.
+    /// or `tool:<tool name>.<UUID>` for a standalone tool invocation.
     Id,
     /// The invocations that the command's idempotency key names, on the
     /// agent of `--agent` or on the tool of `--tool`. The server finds them

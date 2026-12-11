@@ -648,7 +648,7 @@ async fn assert_uploaded_middleware_stays_uninstalled(
         uninstalled,
         [
             "leaf(sync-uninstalled)",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "leaf(async-uninstalled)",
         ],
         "uploaded discoverable middleware metadata must not install itself"
@@ -676,7 +676,7 @@ async fn assert_chain_dispatches_in_all_modes(
         results,
         [
             "transform-out(leaf(typed-prefix[first,second](transform-in(sync-dispatch))))",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "transform-out(leaf(typed-prefix[first,second](transform-in(async-dispatch))))",
         ]
     );
@@ -772,7 +772,7 @@ async fn assert_redeployed_short_circuit_applies(
         after_redeployment,
         [
             "short(sync-redeployed)",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "short(async-redeployed)",
         ]
     );
@@ -1844,7 +1844,7 @@ async fn overlapping_middleware_exposes_public_ancestry_across_replay(
         results,
         [
             "overlapping[leaf(overlap-left(sync-overlap))|leaf(overlap-right(sync-overlap))]",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "overlapping[leaf(overlap-left(async-overlap))|leaf(overlap-right(async-overlap))]",
         ]
     );
@@ -1906,7 +1906,7 @@ async fn overlapping_middleware_exposes_public_ancestry_across_replay(
         after_redeployment,
         [
             "short(sync-redeployed)",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "short(async-redeployed)",
         ]
     );
@@ -2733,6 +2733,77 @@ async fn typed_tool_input_stream_is_durable_through_universal_and_nonidentity_mi
     assert!(caller_checkpoints.try_next().is_none());
     drop(provider_checkpoints);
     drop(caller_checkpoints);
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn rejected_tool_calls_close_unread_typed_input_streams_after_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment());
+    let agent = agent_key!(CALLER_AGENT_TYPE, "rejected-typed-input");
+    let worker = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
+        .await?;
+    for missing_tool in [true, false] {
+        let closed: bool = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.caller,
+                &agent,
+                "reject_typed_input",
+                data_value!(missing_tool),
+            )
+            .await?
+            .into_typed()?;
+        assert!(
+            closed,
+            "rejected input writer must observe consumer closure"
+        );
+    }
+    let live = fixture
+        .executor
+        .get_oplog(&worker, OplogIndex::INITIAL)
+        .await?;
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        replay_probe(&fixture.executor, &fixture.caller, &agent).await?,
+        "replayed"
+    );
+    let replayed = fixture
+        .executor
+        .get_oplog(&worker, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(
+        &replayed[..live.len()],
+        live.as_slice(),
+        "rejected input replay changed its history"
+    );
+    let retained_end = live.last().expect("recorded rejections").oplog_index;
+    assert!(
+        replayed[live.len()..]
+            .iter()
+            .all(|entry| match &entry.entry {
+                PublicOplogEntry::End(end) => end.start_index > retained_end,
+                PublicOplogEntry::Cancelled(cancel) => cancel.start_index > retained_end,
+                _ => true,
+            }),
+        "replay appended a replacement terminal for a recorded call"
+    );
     Ok(())
 }
 

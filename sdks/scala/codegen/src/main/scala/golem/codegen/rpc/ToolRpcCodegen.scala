@@ -116,6 +116,16 @@ object ToolRpcCodegen {
   ) {
     private val clientName = s"${root.name}Client"
 
+    private def localName(base: String): String = {
+      val reserved = allTools.flatMap(_.methods).flatMap(m => m.name :: m.params.map(_.ident)).toSet
+      var name     = base
+      var index    = 2
+      while (reserved(name)) { name = base + index; index += 1 }
+      name
+    }
+
+    private val lookupName = localName("__lookupName")
+
     private val wrapperDefs     = mutable.ListBuffer.empty[String]
     private val toolsByFqn      = allTools.map(tool => tool.fqn -> tool).toMap
     private val requiredImports = ToolProjectionIR
@@ -149,6 +159,110 @@ object ToolRpcCodegen {
         s"_root_.scala.Either[_root_.golem.tool.ToolError[$err], _root_.golem.tool.ToolInvocation[$err, $ok]]"
       else
         s"_root_.scala.concurrent.Future[_root_.scala.Either[_root_.golem.tool.ToolError[$err], $ok]]"
+    }
+
+    private def handleType(shape: LeafReturn): String = {
+      val err = shape.errType.getOrElse("_root_.scala.Nothing")
+      s"_root_.golem.runtime.rpc.Invocation[_root_.scala.Either[_root_.golem.tool.ToolError[$err], ${okResultType(shape.okType)}]]"
+    }
+
+    private def acceptedType(shape: LeafReturn): String = {
+      val err = shape.errType.getOrElse("_root_.scala.Nothing")
+      s"_root_.scala.concurrent.Future[_root_.scala.Either[_root_.golem.tool.ToolError[$err], ${handleType(shape)}]]"
+    }
+
+    private def acceptanceNames(tool: Tool, method: Method): List[String] = {
+      val used = mutable.Set(tool.methods.map(_.name): _*)
+      tool.methods.flatMap { m =>
+        m.returnShape match {
+          case _: LeafReturn =>
+            val names = List("Trigger", "ScheduleAt", "Invocation").map { suffix =>
+              val base  = m.name + suffix
+              var name  = base
+              var index = 2
+              while (used(name)) { name = base + index; index += 1 }
+              used += name
+              name
+            }
+            if (m.name == method.name) names else Nil
+          case _ => Nil
+        }
+      }
+    }
+
+    private def acceptanceSignatures(
+      tool: Tool,
+      m: Method,
+      shape: LeafReturn,
+      omitted: List[String],
+      indent: String
+    ): String = {
+      val kept           = keptLeafParams(tool, m, omitted)
+      val names          = acceptanceNames(tool, m)
+      val scheduleParams =
+        (kept.filterNot(_.isStdin).map(paramDecl) :+ s"${localName("__at")}: _root_.golem.Datetime").mkString(", ")
+      s"""${indent}def ${names(0)}(${kept.map(paramDecl).mkString(", ")}): ${acceptedType(shape)}
+${indent}def ${names(1)}($scheduleParams): ${acceptedType(shape)}
+${indent}def ${names(2)}(id: _root_.golem.InvocationId): ${handleType(shape)}"""
+    }
+
+    private def acceptanceMethods(
+      tool: Tool,
+      m: Method,
+      shape: LeafReturn,
+      omitted: List[String],
+      schemaPath: List[String],
+      isWrapper: Boolean,
+      indent: String
+    ): String = {
+      val kept         = keptLeafParams(tool, m, omitted)
+      val atName       = localName("__at")
+      val graphName    = localName("__graph")
+      val inputName    = localName("__input")
+      val resultName   = localName("__r")
+      val path         = ToolProjectionRendering.commandPath(None, schemaPath)
+      val err          = shape.errType.getOrElse("_root_.scala.Nothing")
+      val ok           = okResultType(shape.okType)
+      val errorDecoder = shape.errType
+        .map(e => s"_root_.golem.runtime.macros.ToolErrorSchemaDerivation.wireDecoder[$e]")
+        .getOrElse("_ => _root_.scala.Left(\"unexpected remote tool error\")")
+      val decoder = shape.okType
+        .map(t =>
+          s"_root_.golem.tool.WireToolClientRuntime.decodeValue($resultName, _root_.golem.schema.wire.ConcreteCodec.derived[$t])"
+        )
+        .getOrElse(s"_root_.golem.tool.WireToolClientRuntime.decodeUnit($resultName)")
+      val input = if (isWrapper) {
+        val fields = kept.filterNot(isStreamParam).map(wireField(tool, m, _))
+        s"_root_.golem.tool.WireToolClientRuntime.inputFields($graphName, __inheritedPrefix ++ ${listExpr(fields, s"$indent ")})"
+      } else {
+        val (codec, value) = wireInput(tool, m, kept)
+        s"_root_.golem.tool.WireToolClientRuntime.input($codec, $graphName, $value)"
+      }
+      val graph          = s"_root_.golem.runtime.macros.WireToolMacro.inputGraph[${macroTypeRef(root)}]($path)"
+      val stdin          = kept.find(_.isStdin).map(p => s"_root_.scala.Some(${p.ident})").getOrElse("_root_.scala.None")
+      val names          = acceptanceNames(tool, m)
+      val scheduleParams =
+        (kept.filterNot(_.isStdin).map(paramDecl) :+ s"$atName: _root_.golem.Datetime").mkString(", ")
+      val schedule =
+        if (kept.exists(_.isStdin))
+          "_root_.scala.concurrent.Future.successful(_root_.scala.Left(_root_.golem.tool.ToolError.InvalidInput(\"scheduled command requires stdin\")))"
+        else
+          s"_root_.golem.runtime.tool.client.ToolRpcClient.scheduleWire[$err, $ok](this.$lookupName, $atName, $path, $inputName, $errorDecoder)($resultName => $decoder)"
+      val scheduleBody =
+        if (kept.exists(_.isStdin)) schedule
+        else s"val $graphName = $graph\n$indent  val $inputName = $input\n$indent  $schedule"
+      s"""${indent}def ${names(0)}(${kept.map(paramDecl).mkString(", ")}): ${acceptedType(shape)} = {
+$indent  val $graphName = $graph
+$indent  val $inputName = $input
+$indent  _root_.golem.runtime.tool.client.ToolRpcClient.triggerWire[$err, $ok](this.$lookupName, $path, $inputName, $stdin, $errorDecoder)($resultName => $decoder)
+$indent}
+
+${indent}def ${names(1)}($scheduleParams): ${acceptedType(shape)} = {
+$indent  $scheduleBody
+$indent}
+
+${indent}def ${names(2)}(id: _root_.golem.InvocationId): ${handleType(shape)} =
+$indent  _root_.golem.runtime.tool.client.ToolRpcClient.getWire[$err, $ok](id, $errorDecoder)($resultName => $decoder)"""
     }
 
     private def macroTypeRef(tool: Tool): String =
@@ -251,7 +365,9 @@ $indent  val __graph = _root_.golem.runtime.macros.WireToolMacro.inputGraph[${ma
             .stringList(schemaPath)})
 $indent  val __input = _root_.golem.tool.WireToolClientRuntime.input($codec, __graph, $value)
 $indent  $call
-$indent}"""
+$indent}
+
+${acceptanceMethods(tool, m, shape, omitted, schemaPath, isWrapper, indent)}"""
       }
 
       val fields       = kept.filterNot(isStreamParam).map(wireField(tool, m, _))
@@ -276,7 +392,9 @@ $indent  val __input = _root_.golem.tool.WireToolClientRuntime.inputFields(__gra
           s"$indent "
         )})
 $indent  $call
-$indent}"""
+$indent}
+
+${acceptanceMethods(tool, m, shape, omitted, schemaPath, isWrapper, indent)}"""
     }
 
     /** Renders one subtree navigation method and its child wrapper class. */
@@ -336,6 +454,7 @@ $indent}"""
         s"""${indent}def ${m.name}($paramDecls): $clientName.$wrapperName = {
 $indent  val __prefix = $prefixExpr
 $indent  new $clientName.$wrapperName(
+$indent    this.$lookupName,
 $indent    __wireTransport,
 $indent    __prefix
 $indent  )
@@ -359,7 +478,7 @@ $indent}"""
         case shape: LeafReturn =>
           val kept = keptLeafParams(tool, m, Nil)
           Some(
-            s"  def ${m.name}(${kept.map(paramDecl).mkString(", ")}): ${leafReturnType(shape)}"
+            s"  def ${m.name}(${kept.map(paramDecl).mkString(", ")}): ${leafReturnType(shape)}\n${acceptanceSignatures(tool, m, shape, Nil, "  ")}"
           )
       }
 
@@ -405,6 +524,7 @@ $indent}"""
       }
 
       wrapperDefs += s"""  final class $wrapperName private[$clientName] (
+    private val $lookupName: _root_.scala.Predef.String,
     __wireTransport: _root_.golem.tool.WireToolRpcTransport,
     __inheritedPrefix: _root_.scala.List[_root_.golem.tool.WireToolInputField]
   ) {
@@ -461,10 +581,12 @@ ${methods.mkString("\n\n")}
       sb.append(s"  def apply(): $clientName = apply(toolName)\n\n")
       sb.append(s"  def apply(lookupName: _root_.scala.Predef.String): $clientName = new Root(lookupName)\n\n")
 
-      sb.append(s"  private final class Root(lookupName: _root_.scala.Predef.String) extends $clientName {\n")
+      sb.append(
+        s"  private final class Root(private val $lookupName: _root_.scala.Predef.String) extends $clientName {\n"
+      )
       sb.append(
         "    private val __wireTransport: _root_.golem.tool.WireToolRpcTransport =\n" +
-          "      _root_.golem.runtime.tool.client.ToolRpcClient.wireTransport(lookupName)\n\n"
+          s"      _root_.golem.runtime.tool.client.ToolRpcClient.wireTransport(this.$lookupName)\n\n"
       )
       sb.append(rootImpls.mkString("\n\n"))
       sb.append("\n  }\n")

@@ -47,18 +47,22 @@ pub struct Invocation[T] {
 pub async fn[T] Invocation::await_result(Self[T]) -> T
 pub async fn[T] Invocation::cancel(Self[T]) -> Bool
 pub fn[T] Invocation::drop(Self[T]) -> Unit
+pub fn[T] Invocation::from_output(@host.Invocation, (@types.InvocationOutput) -> T raise) -> Self[T]
 pub fn[T] Invocation::from_raw(@host.Invocation, (@types.SchemaValueTree?) -> T raise) -> Self[T]
 pub fn[T] Invocation::get(InvocationId, (@types.SchemaValueTree?) -> T raise) -> Self[T]
+pub fn[T] Invocation::get_output(InvocationId, (@types.InvocationOutput) -> T raise) -> Self[T]
 pub fn[T] Invocation::id(Self[T]) -> InvocationId
+pub fn[T, U] Invocation::map(Self[T], (T) -> U raise) -> Self[U]
 pub async fn[T] Invocation::status(Self[T]) -> InvocationStatus
 
 #derive(Eq, Hash, @debug.Debug)
 pub struct InvocationId {
-  agent_id : @schema.AgentId
+  owner : InvocationOwner
   uuid : @schema.Uuid
 }
-pub fn InvocationId::agent_id(Self) -> @schema.AgentId
+pub fn InvocationId::agent_id(Self) -> @schema.AgentId?
 pub fn InvocationId::equal(Self, Self) -> Bool
+pub fn InvocationId::for_tool(String, @schema.Uuid) -> Self
 pub fn InvocationId::from_host(@host.InvocationMetadata) -> Self
 pub fn InvocationId::from_wit(@types.InvocationId) -> Self
 pub fn InvocationId::hash(Self) -> Int32
@@ -66,6 +70,7 @@ pub fn InvocationId::hash_combine(Self, Hasher) -> Unit
 pub fn InvocationId::new(@schema.AgentId, @schema.Uuid) -> Self
 pub fn InvocationId::not_equal(Self, Self) -> Bool
 pub fn InvocationId::output(Self, &Logger) -> Unit
+pub fn InvocationId::owner(Self) -> InvocationOwner
 pub fn InvocationId::parse(String) -> Self raise InvocationIdParseError
 pub fn InvocationId::to_repr(Self) -> @debug.Repr
 pub fn InvocationId::to_string(Self) -> String
@@ -77,6 +82,17 @@ pub(all) struct InvocationMetadata {
   agent_id : @schema.AgentId
   invocation_id : InvocationId
 }
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum InvocationOwner {
+  Agent(@schema.AgentId)
+  Tool(String)
+}
+pub fn InvocationOwner::equal(Self, Self) -> Bool
+pub fn InvocationOwner::hash(Self) -> Int32
+pub fn InvocationOwner::hash_combine(Self, Hasher) -> Unit
+pub fn InvocationOwner::not_equal(Self, Self) -> Bool
+pub fn InvocationOwner::to_repr(Self) -> @debug.Repr
 
 pub(all) struct InvocationResult[T] {
   metadata : InvocationMetadata

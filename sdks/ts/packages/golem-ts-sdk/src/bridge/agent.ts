@@ -28,6 +28,7 @@ import { compileSchema } from '../schema/adapter';
 import { borrowScopeCardInternal, type ScopeCard } from '../host/permissions';
 import { PERMISSION_CARD_INTERNAL } from '../internal/schema-model/permissionCardInternal';
 import { restoreGuestPermissionCardHandleFromWire } from '../internal/schema-model/permissionCardHandle';
+import { withWireValueOwnership } from '../tool';
 
 export type RemoteAgentError<Value = TypedSchemaValue> =
   | { readonly tag: 'invalid-input'; readonly details: string }
@@ -119,6 +120,9 @@ export interface InvocationAwaitOptions {
 }
 
 type DecodeInvocationOutput<T> = (output: SchemaValueTree | undefined) => T;
+type DecodeTerminal<T> = (
+  output: import('golem:core/types@2.0.0').InvocationOutput,
+) => T | Promise<T>;
 
 /** The host handle and release state that every view of one invocation handle shares. */
 interface InvocationResource {
@@ -142,8 +146,7 @@ let invocationFromHost: <T>(
 let mapInvocationOutput: <T, U>(invocation: Invocation<T>, f: (value: T) => U) => Invocation<U>;
 
 /**
- * The handle of an accepted invocation of an agent method, which `trigger` and `schedule`
- * return.
+ * The handle of accepted agent or tool work, which `trigger` and `schedule` return.
  *
  * The ID only locates the invocation; it is not authority. Only the caller that started the
  * invocation, or a caller with the applicable management permission, can observe or cancel it;
@@ -152,8 +155,8 @@ let mapInvocationOutput: <T, U>(invocation: Invocation<T>, f: (value: T) => U) =
  * {@link Invocation.get}. Disposing or dropping the handle, or aborting
  * {@link Invocation.awaitResult}, only detaches: the invocation keeps running.
  *
- * `trigger` and `schedule` reject methods with stream inputs or outputs, and never send a scope
- * card.
+ * Agent `trigger` and `schedule` reject methods with stream inputs or outputs and never send
+ * a scope card.
  * Cancelling a running invocation is not supported: {@link Invocation.cancel} fails with
  * `cannot-cancel-running`.
  */
@@ -161,29 +164,56 @@ export class Invocation<T> {
   /** The ID of the invocation. */
   readonly id: InvocationId;
   readonly #resource: InvocationResource;
-  readonly #decode: DecodeInvocationOutput<T>;
+  readonly #decode: DecodeTerminal<T>;
 
   static {
     invocationFromHost = (raw, decode, id) =>
       new Invocation(
         { raw, disposed: false, released: false, pending: 0 },
-        decode,
+        (output) => {
+          if (output.tag !== 'agent')
+            throw remoteCallError('Invalid invocation output', {
+              tag: 'protocol-error',
+              val: `expected an agent invocation output, got ${output.tag}`,
+            });
+          return decode(output.val);
+        },
         id ?? invocationIdFromHost(raw.id()),
       );
     mapInvocationOutput = <T, U>(invocation: Invocation<T>, f: (value: T) => U) => {
       const decode = invocation.#decode;
-      return new Invocation(invocation.#resource, (output) => f(decode(output)), invocation.id);
+      return new Invocation(
+        invocation.#resource,
+        async (output) => f(await decode(output)),
+        invocation.id,
+      );
     };
   }
 
-  private constructor(
-    resource: InvocationResource,
-    decode: DecodeInvocationOutput<T>,
-    id: InvocationId,
-  ) {
+  private constructor(resource: InvocationResource, decode: DecodeTerminal<T>, id: InvocationId) {
     this.#resource = resource;
     this.#decode = decode;
     this.id = id;
+  }
+
+  /** @internal Wrap a tool invocation with its command-specific result and error decoder. */
+  static fromTool<T>(
+    raw: HostInvocation,
+    decode: (
+      result: import('golem:core/types@2.0.0').Result<
+        import('golem:core/types@2.0.0').TypedSchemaValue | undefined,
+        import('golem:core/types@2.0.0').ToolRpcError
+      >,
+    ) => T | Promise<T>,
+  ): Invocation<T> {
+    return new Invocation(
+      { raw, disposed: false, released: false, pending: 0 },
+      (output) => {
+        if (output.tag !== 'tool') throw new Error('Expected a tool invocation output');
+        return decode(output.val);
+      },
+      invocationIdFromHost(raw.id()),
+    );
   }
 
   /**
@@ -230,6 +260,16 @@ export class Invocation<T> {
       output = await this.#use((raw) => withSignal(signal, () => raw.await_()));
     } catch (error) {
       throw invocationFailure(`Awaiting invocation ${this.id.toString()} failed`, error);
+    }
+    if (output.tag === 'tool') {
+      const terminal = output.val;
+      const payload =
+        terminal.tag === 'ok'
+          ? terminal.val
+          : terminal.val.tag === 'remote-tool-error' && terminal.val.val.tag === 'custom-error'
+            ? terminal.val.val.val.payload
+            : undefined;
+      if (payload) return withWireValueOwnership(payload, () => this.#decode(output));
     }
     return this.#decode(output);
   }
@@ -280,7 +320,7 @@ export class Invocation<T> {
 export function invocationValueById(id: InvocationId): Invocation<SchemaValue | undefined> {
   const context = `Invocation ${id.toString()}`;
   return invocationFromHost(
-    HostInvocation.get({ owner: { tag: 'agent', val: AgentId.toWit(id.agentId) }, id: id.uuid }),
+    HostInvocation.get(id.toWit()),
     (tree) =>
       tree === undefined ? undefined : decodeRemoteSchemaValue(context, schemaValueFromWit, tree),
     id,
@@ -302,13 +342,10 @@ export function mapInvocation<T, U>(invocation: Invocation<T>, f: (value: T) => 
 }
 
 function invocationIdFromHost(id: ReturnType<HostInvocation['id']>): InvocationId {
-  if (id.owner.tag !== 'agent') {
-    throw new RemoteCallError('Invalid invocation handle', {
-      tag: 'protocol-error',
-      details: `invocation ${id.owner.tag} owner is not an agent`,
-    });
-  }
-  return new InvocationId(AgentId.fromWit(id.owner.val), id.id);
+  return new InvocationId(
+    id.owner.tag === 'agent' ? AgentId.fromWit(id.owner.val) : { tool: id.owner.val },
+    id.id,
+  );
 }
 
 function invocationFailure(context: string, error: unknown): unknown {

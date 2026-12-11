@@ -30,7 +30,7 @@ import (
 
 	secrets "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_secrets_types"
 	client "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_websocket_client"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // ── Messages ──────────────────────────────────────────────────────────────────

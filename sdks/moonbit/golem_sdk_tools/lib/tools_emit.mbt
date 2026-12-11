@@ -3000,6 +3000,9 @@ fn emit_tool_client_method(
   captured : Array[ProjectedToolArg],
   has_prefix : Bool,
 ) -> Unit {
+  emit_accepted_tool_client_methods(
+    buf, receiver, command, args, path, fields, captured, has_prefix,
+  )
   let signature = args
     .map(arg => {
       arg.source +
@@ -3023,7 +3026,7 @@ fn emit_tool_client_method(
   }
   buf.write_string(
     "///|\npub " +
-    (if has_output { "fn " } else { "async fn " }) +
+    "async fn " +
     receiver +
     "::" +
     command.source_name +
@@ -3041,7 +3044,7 @@ fn emit_tool_client_method(
     fields,
     captured,
     has_prefix,
-    !has_output,
+    true,
     input_stream_source(command),
     has_optional_input_stream(command),
   )
@@ -3146,6 +3149,7 @@ fn emit_client_scope(
   captured : Array[ProjectedToolArg],
   has_prefix : Bool,
 ) -> Unit raise ToolEmitError {
+  validate_tool_client_method_names(current)
   let captured_names = projected_identity_names(captured)
   let plans : Array[Array[ProjectedToolArg]] = []
   for command in current.commands {

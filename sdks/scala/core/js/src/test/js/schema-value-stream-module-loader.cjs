@@ -1,5 +1,26 @@
 const Module = require("node:module");
 
+// Generated native imports capture the signal synchronously, not on a later continuation.
+const importAbort = {
+  current: undefined,
+  withSignal(signal, fn) {
+    const previous = this.current;
+    this.current = signal;
+    try { return fn(); } finally { this.current = previous; }
+  },
+  invoke(fn) {
+    const signal = this.current;
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (!signal) return fn();
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    });
+  },
+};
+globalThis.__golemImportAbort = importAbort;
+
 function missingHostImport(name) {
   return (...args) => {
     const implementation = globalThis.__golemScalaTestHost?.[name];
@@ -267,6 +288,9 @@ Module._load = function (request) {
       caller: (...args) => (globalThis.__golemScalaTestHost?.caller ?? anonymousCaller)(...args),
     };
   }
+  if (request === "wasm-rquickjs:import-abort") {
+    return { withSignal: (signal, fn) => importAbort.withSignal(signal, fn) };
+  }
   if (request === "golem:tool/host@0.1.0") {
     return {
       createStdin: missingHostImport("createStdin"),
@@ -274,7 +298,6 @@ Module._load = function (request) {
       ToolRpc: Object.assign(missingHostImport("ToolRpc"), {
         create: missingHostImport("createToolRpc"),
       }),
-      FutureInvokeResult: {},
     };
   }
   if (request === "golem:agent/durable-streams@2.0.0") {

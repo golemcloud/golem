@@ -683,6 +683,215 @@ fn durable_stream_session_index_serialization_stays_bounded() {
     );
 }
 
+#[test]
+fn durable_stream_session_index_distinguishes_invocation_end_from_success() {
+    use crate::model::oplog::{
+        AgentError, FinishedResult, OplogEntry, OplogErrorKind, OplogPayload,
+    };
+
+    let key = invocation_id(16);
+    let at = OplogIndex::from_u64(10);
+    let failed = |entity_parent_start_index| OplogEntry::AgentInvocationFailed {
+        timestamp: Timestamp::now_utc(),
+        entity_parent_start_index,
+        invocation_id: key,
+        error: AgentError::Unknown("failed".into()),
+        start_index: OplogIndex::from_u64(2),
+        awaits_settlement: false,
+    };
+    let error = |invocation_id, parent, kind, error| {
+        OplogEntry::error(
+            parent,
+            kind,
+            invocation_id,
+            error,
+            OplogIndex::from_u64(2),
+            None,
+            None,
+            None,
+        )
+    };
+    let success = OplogEntry::AgentInvocationFinished {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: key,
+        result: FinishedResult::Payload(OplogPayload::Inline(Box::new(
+            crate::model::AgentInvocationResult::AgentInitialization,
+        ))),
+        method_name: None,
+        consumed_fuel: 0,
+        component_revision: ComponentRevision::INITIAL,
+        awaits_settlement: false,
+    };
+    let cases = [
+        ("success", success, true, true),
+        ("failure", failed(None), true, false),
+        (
+            "cancel",
+            OplogEntry::cancel_pending_invocation(key),
+            true,
+            false,
+        ),
+        (
+            "invalid request",
+            error(
+                Some(key),
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::InvalidRequest("invalid".into()),
+            ),
+            true,
+            false,
+        ),
+        (
+            "permission denied",
+            error(
+                Some(key),
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::PermissionDenied("denied".into()),
+            ),
+            true,
+            false,
+        ),
+        (
+            "entity failure",
+            failed(Some(OplogIndex::from_u64(3))),
+            false,
+            false,
+        ),
+        (
+            "entity error",
+            error(
+                Some(key),
+                Some(OplogIndex::from_u64(3)),
+                OplogErrorKind::Invocation,
+                AgentError::InvalidRequest("invalid".into()),
+            ),
+            false,
+            false,
+        ),
+        (
+            "retryable root error",
+            error(
+                Some(key),
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::Unknown("retry".into()),
+            ),
+            false,
+            false,
+        ),
+        (
+            "unnamed rejection",
+            error(
+                None,
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::PermissionDenied("denied".into()),
+            ),
+            false,
+            false,
+        ),
+        (
+            "recovery error",
+            error(
+                None,
+                None,
+                OplogErrorKind::Recovery,
+                AgentError::InvalidRequest("invalid".into()),
+            ),
+            false,
+            false,
+        ),
+    ];
+    for (name, entry, ended, successful) in cases {
+        let mut status = AgentStatusRecord::default();
+        status.durable_stream_sessions.insert(
+            key,
+            DurableStreamSessionStatus {
+                session_key: Some(key),
+                prepared: Some(OplogIndex::from_u64(2)),
+                ..Default::default()
+            },
+        );
+        status
+            .durable_stream_sessions
+            .apply_oplog_entry(at, &entry)
+            .unwrap();
+        let session = status.durable_stream_sessions.get(&key).unwrap();
+        assert_eq!(session.invocation_ended, ended, "{name}");
+        assert_eq!(
+            session.invocation_result,
+            successful.then_some(at),
+            "{name}"
+        );
+        assert_eq!(
+            status.has_pending_stream_session_completion(),
+            ended,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn pending_stream_session_completion_requires_unfinished_prepared_session() {
+    use crate::model::oplog::OplogErrorKind;
+
+    let key = invocation_id(17);
+    for (owner, error_kind, ended, result, expected) in [
+        (AgentStatus::Idle, None, false, None, false),
+        (AgentStatus::Idle, None, true, None, true),
+        (
+            AgentStatus::Idle,
+            None,
+            false,
+            Some(OplogIndex::from_u64(3)),
+            true,
+        ),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Invocation),
+            false,
+            None,
+            true,
+        ),
+        (AgentStatus::Exited, None, false, None, true),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Recovery),
+            false,
+            None,
+            false,
+        ),
+    ] {
+        for prepared in [None, Some(OplogIndex::from_u64(2))] {
+            for finished in [None, Some(OplogIndex::from_u64(4))] {
+                let mut status = AgentStatusRecord {
+                    status: owner,
+                    last_error_kind: error_kind,
+                    ..Default::default()
+                };
+                status.durable_stream_sessions.insert(
+                    key,
+                    DurableStreamSessionStatus {
+                        session_key: Some(key),
+                        prepared,
+                        finished,
+                        invocation_ended: ended,
+                        invocation_result: result,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    status.has_pending_stream_session_completion(),
+                    expected && prepared.is_some() && finished.is_none(),
+                    "owner={owner:?}, kind={error_kind:?}, ended={ended}, result={result:?}, prepared={prepared:?}, finished={finished:?}"
+                );
+            }
+        }
+    }
+}
+
 fn stream_acceptance(key: InvocationId) -> crate::model::durable_stream::StreamSessionAcceptance {
     crate::model::durable_stream::StreamSessionAcceptance {
         public_session_id: key.to_string(),

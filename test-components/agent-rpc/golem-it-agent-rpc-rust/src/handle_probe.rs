@@ -85,6 +85,8 @@ pub trait HandleProbe {
 
     async fn status(&self, id: String) -> HandleAnswer;
     async fn await_value(&self, id: String) -> HandleAnswer;
+    /// Awaits a symbolic tool owner through the shared host resource.
+    async fn await_tool(&self, tool: String, invocation_id: String) -> HandleAnswer;
     async fn await_unit(&self, id: String) -> HandleAnswer;
     async fn cancel(&self, id: String) -> HandleAnswer;
     #[read_only]
@@ -375,6 +377,23 @@ impl HandleProbe for HandleProbeImpl {
 
     async fn await_value(&self, id: String) -> HandleAnswer {
         value_of(&Invocation::<u64>::get(&id_of(&id))).await
+    }
+
+    async fn await_tool(&self, tool: String, invocation_id: String) -> HandleAnswer {
+        use golem_rust::bindings::golem::agent::host;
+        use golem_rust::schema::wit::wire;
+        let (high_bits, low_bits) = golem_rust::Uuid::parse_str(&invocation_id)
+            .expect("invalid invocation UUID")
+            .as_u64_pair();
+        let invocation = host::Invocation::get(&wire::InvocationId {
+            owner: wire::InvocationOwner::Tool(tool),
+            id: wire::Uuid { high_bits, low_bits },
+        });
+        match invocation.await_().await {
+            Ok(host::InvocationOutput::Tool(Ok(Some(_)))) => HandleAnswer::Unit,
+            Ok(output) => panic!("expected a structured tool success, got {output:?}"),
+            Err(error) => rpc_answer::<()>(Err(error)),
+        }
     }
 
     async fn await_unit(&self, id: String) -> HandleAnswer {

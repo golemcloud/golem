@@ -24,10 +24,7 @@ fn __golem_tool_concat_globals(
 
 ///|
 ///
-fn __golem_tool_rebase_node(
-  node : @tool.CommandNodeDef,
-  offset : Int32,
-) -> @tool.CommandNodeDef {
+fn __golem_tool_rebase_node(node : @tool.CommandNodeDef, offset : Int) -> @tool.CommandNodeDef {
   {
     name: node.name,
     aliases: node.aliases,
@@ -52,14 +49,11 @@ fn __golem_tool_extract_prepared(def : @tool.ToolDef) -> @tool.ToolDef {
 
 ///|
 ///
-fn __golem_tool_append_prepared(
-  def : @tool.ToolDef,
-  child : @tool.ToolDef,
-) -> @tool.ToolDef {
+fn __golem_tool_append_prepared(def : @tool.ToolDef, child : @tool.ToolDef) -> @tool.ToolDef {
   let offset = def.commands.length()
   let commands = def.commands.copy()
   let root = commands[0]
-  commands[0] = {
+  commands[0] =  {
     name: root.name,
     aliases: root.aliases,
     doc: root.doc,
@@ -83,18 +77,18 @@ fn __golem_tool_append_prepared(
 ///
 fn __golem_tool_def_raw_Report() -> @tool.ToolDef {
   try {
-    let def : @tool.ToolDef = {
+    let def :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
-      http_mount: Some({
-        path_prefix: [@coreHttp.PathSegment::Literal("reports")],
-      }),
+      http_mount: Some(
+        { path_prefix: [@coreHttp.PathSegment::Literal("reports")], }
+      ),
       commands: [
         {
           name: "report",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
-          globals: { options: [], flags: [], },
+          doc: { summary: "", description: "", examples: [] },
+          globals: { options: [], flags: [] },
           subcommands: [1, 2],
           body: None,
           http: None,
@@ -102,103 +96,117 @@ fn __golem_tool_def_raw_Report() -> @tool.ToolDef {
         {
           name: "generate",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
-          globals: { options: [], flags: [], },
+          doc: { summary: "", description: "", examples: [] },
+          globals: { options: [], flags: [] },
           subcommands: [],
-          body: Some({
-            positionals: { fixed: [], tail: None, },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: [],
-            annotations: Some({
-              read_only: false,
-              destructive: true,
-              idempotent: false,
-              open_world: true,
-            }),
-          }),
+          body: Some(
+            {
+              positionals: { fixed: [], tail: None },
+              options: [],
+              flags: [],
+              constraints: [],
+              stdin: None,
+              stdout: None,
+              stderr: None,
+              result: None,
+              errors: [],
+              annotations: Some(
+                {
+                  read_only: false,
+                  destructive: true,
+                  idempotent: false,
+                  open_world: true,
+                },
+              ),
+            },
+          ),
           http: Some(
-            @toolCommon.CommandHttp::Endpoint({
-              route_id: None,
-              http_method: @coreHttp.HttpMethod::Post,
-              path_suffix: [@coreHttp.PathSegment::Literal("generate")],
-              query_vars: [],
-              header_vars: [],
-              response_headers: [],
-              mode: None,
-              durable_streams: None,
-            }),
+            @toolCommon.CommandHttp::Endpoint(
+              {
+                route_id: None,
+                http_method: @coreHttp.HttpMethod::Post,
+                path_suffix: [@coreHttp.PathSegment::Literal("generate")],
+                query_vars: [],
+                header_vars: [],
+                response_headers: [],
+                mode: None,
+                durable_streams: None,
+              },
+            ),
           ),
         },
         {
           name: "status",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
-          globals: { options: [], flags: [], },
+          doc: { summary: "", description: "", examples: [] },
+          globals: { options: [], flags: [] },
           subcommands: [],
-          body: Some({
-            positionals: {
-              fixed: [
+          body: Some(
+            {
+              positionals: {
+                fixed: [
+                  {
+                    name: "id",
+                    doc: { summary: "", description: "", examples: [] },
+                    value_name: None,
+                    type_: @schema.into_schema_graph(
+                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                    ),
+                    default: None,
+                    required: true,
+                    accepts_stdio: false,
+                  },
+                ],
+                tail: None,
+              },
+              options: [],
+              flags: [],
+              constraints: [],
+              stdin: None,
+              stdout: None,
+              stderr: None,
+              result: Some(
                 {
-                  name: "id",
-                  doc: { summary: "", description: "", examples: [], },
-                  value_name: None,
                   type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
                   ),
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
+                  doc: { summary: "", description: "", examples: [] },
+                  formatters: [
+                    {
+                      name: "default",
+                      doc: { summary: "", description: "", examples: [] },
+                    },
+                  ],
+                  default_formatter: "default",
                 },
-              ],
-              tail: None,
-            },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some({
-              type_: @schema.into_schema_graph(
-                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
               ),
-              doc: { summary: "", description: "", examples: [], },
-              formatters: [
+              errors: [],
+              annotations: Some(
                 {
-                  name: "default",
-                  doc: { summary: "", description: "", examples: [], },
+                  read_only: false,
+                  destructive: true,
+                  idempotent: false,
+                  open_world: true,
                 },
-              ],
-              default_formatter: "default",
-            }),
-            errors: [],
-            annotations: Some({
-              read_only: false,
-              destructive: true,
-              idempotent: false,
-              open_world: true,
-            }),
-          }),
+              ),
+            },
+          ),
           http: Some(
-            @toolCommon.CommandHttp::Endpoint({
-              route_id: None,
-              http_method: @coreHttp.HttpMethod::Get,
-              path_suffix: [
-                @coreHttp.PathSegment::Literal("status"),
-                @coreHttp.PathSegment::PathVariable({ variable_name: "id", }),
-              ],
-              query_vars: [],
-              header_vars: [],
-              response_headers: [],
-              mode: None,
-              durable_streams: None,
-            }),
+            @toolCommon.CommandHttp::Endpoint(
+              {
+                route_id: None,
+                http_method: @coreHttp.HttpMethod::Get,
+                path_suffix: [
+                  @coreHttp.PathSegment::Literal("status"),
+                  @coreHttp.PathSegment::PathVariable({ variable_name: "id", }),
+                ],
+                query_vars: [],
+                header_vars: [],
+                response_headers: [],
+                mode: None,
+                durable_streams: None,
+              },
+            ),
           ),
         },
       ],
@@ -220,17 +228,17 @@ fn __golem_tool_def_prepare_Report(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier : @tool.ToolDef = {
+    let carrier :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
-      http_mount: Some({
-        path_prefix: [@coreHttp.PathSegment::Literal("reports")],
-      }),
+      http_mount: Some(
+        { path_prefix: [@coreHttp.PathSegment::Literal("reports")], }
+      ),
       commands: [
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
+          doc: { summary: "", description: "", examples: [] },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -256,14 +264,14 @@ fn __golem_tool_def_prepare_Report(
     let def = prepared
     let child = __golem_tool_def_prepare_Administration(
       descendant_ancestors,
-      { options: [], flags: [], },
+      { options: [], flags: [] },
       None,
       None,
       None,
       Some(
-        @toolCommon.CommandHttp::Prefix({
-          path_suffix: [@coreHttp.PathSegment::Literal("admin")],
-        }),
+        @toolCommon.CommandHttp::Prefix(
+          { path_suffix: [@coreHttp.PathSegment::Literal("admin")], }
+        ),
       ),
     )
     let def = __golem_tool_append_prepared(def, child)
@@ -276,9 +284,9 @@ fn __golem_tool_def_prepare_Report(
 ///|
 ///
 fn __golem_tool_def_Report() -> @tool.ToolDef {
-  __golem_tool_def_prepare_Report(
-    { options: [], flags: [], },
-    { options: [], flags: [], },
+  try __golem_tool_def_prepare_Report(
+    { options: [], flags: [] },
+    { options: [], flags: [] },
     None,
     None,
     None,
@@ -299,8 +307,9 @@ async fn __golem_tool_invoke_Report(
   __golem_stderr : @tool.ProviderOutput?,
   __golem_context : @tool.InvocationContext,
 ) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
-  if __golem_command_path.length() > 0 &&
-    ["admin"].contains(__golem_command_path[0]) {
+  if __golem_command_path.length() > 0 && ["admin"].contains(
+    __golem_command_path[0],
+  ) {
     return __golem_tool_invoke_Report_subtree_2(
       __golem_command_path[1:].to_owned(),
       __golem_input,
@@ -310,8 +319,9 @@ async fn __golem_tool_invoke_Report(
       __golem_context,
     )
   }
-  if __golem_command_path.length() == 1 &&
-    ["generate"].contains(__golem_command_path[0]) {
+  if __golem_command_path.length() == 1 && ["generate"].contains(
+    __golem_command_path[0],
+  ) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -355,21 +365,23 @@ async fn __golem_tool_invoke_Report(
       )
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool report command generate: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let _ = Report::generate()
       Ok(@tool.invocation_result_empty())
     }
   }
-  if __golem_command_path.length() == 1 &&
-    ["status"].contains(__golem_command_path[0]) {
+  if __golem_command_path.length() == 1 && ["status"].contains(
+    __golem_command_path[0],
+  ) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -412,7 +424,7 @@ async fn __golem_tool_invoke_Report(
         ),
       )
     }
-    let id : String = @schema.FromWire::read_wire(
+    let id :String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -421,28 +433,31 @@ async fn __golem_tool_invoke_Report(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool report command status: failed decoding `id`: " +
-            repr(__golem_error),
+            "tool report command status: failed decoding `id`: " + repr(
+              __golem_error,
+            ),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool report command status: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let __golem_value = Report::status(id)
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) =>
+          @types.ToolError::InvalidResult(message) => {
             return Err(@types.ToolError::InvalidResult(message))
-          error => raise error
+          }
+          error => raise  error
         },
       )
     }
@@ -509,21 +524,23 @@ async fn __golem_tool_invoke_Report_subtree_2(
       )
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool administration command administration: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let _ = Administration::administration()
       Ok(@tool.invocation_result_empty())
     }
   }
-  if __golem_command_path.length() == 1 &&
-    ["purge"].contains(__golem_command_path[0]) {
+  if __golem_command_path.length() == 1 && ["purge"].contains(
+    __golem_command_path[0],
+  ) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -566,7 +583,7 @@ async fn __golem_tool_invoke_Report_subtree_2(
         ),
       )
     }
-    let id : String = @schema.FromWire::read_wire(
+    let id :String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -575,28 +592,31 @@ async fn __golem_tool_invoke_Report_subtree_2(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool administration command purge: failed decoding `id`: " +
-            repr(__golem_error),
+            "tool administration command purge: failed decoding `id`: " + repr(
+              __golem_error,
+            ),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool administration command purge: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let __golem_value = Administration::purge(id)
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) =>
+          @types.ToolError::InvalidResult(message) => {
             return Err(@types.ToolError::InvalidResult(message))
-          error => raise error
+          }
+          error => raise  error
         },
       )
     }
@@ -612,106 +632,118 @@ async fn __golem_tool_invoke_Report_subtree_2(
 ///
 fn __golem_tool_def_raw_Administration() -> @tool.ToolDef {
   try {
-    let def : @tool.ToolDef = {
+    let def :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
-      http_mount: Some({
-        path_prefix: [@coreHttp.PathSegment::Literal("discarded")],
-      }),
+      http_mount: Some(
+        { path_prefix: [@coreHttp.PathSegment::Literal("discarded")], }
+      ),
       commands: [
         {
           name: "administration",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
-          globals: { options: [], flags: [], },
+          doc: { summary: "", description: "", examples: [] },
+          globals: { options: [], flags: [] },
           subcommands: [1],
-          body: Some({
-            positionals: { fixed: [], tail: None, },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: [],
-            annotations: Some({
-              read_only: false,
-              destructive: true,
-              idempotent: false,
-              open_world: true,
-            }),
-          }),
+          body: Some(
+            {
+              positionals: { fixed: [], tail: None },
+              options: [],
+              flags: [],
+              constraints: [],
+              stdin: None,
+              stdout: None,
+              stderr: None,
+              result: None,
+              errors: [],
+              annotations: Some(
+                {
+                  read_only: false,
+                  destructive: true,
+                  idempotent: false,
+                  open_world: true,
+                },
+              ),
+            },
+          ),
           http: Some(
-            @toolCommon.CommandHttp::Prefix({
-              path_suffix: [@coreHttp.PathSegment::Literal("own")],
-            }),
+            @toolCommon.CommandHttp::Prefix(
+              { path_suffix: [@coreHttp.PathSegment::Literal("own")], }
+            ),
           ),
         },
         {
           name: "purge",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
-          globals: { options: [], flags: [], },
+          doc: { summary: "", description: "", examples: [] },
+          globals: { options: [], flags: [] },
           subcommands: [],
-          body: Some({
-            positionals: {
-              fixed: [
+          body: Some(
+            {
+              positionals: {
+                fixed: [
+                  {
+                    name: "id",
+                    doc: { summary: "", description: "", examples: [] },
+                    value_name: None,
+                    type_: @schema.into_schema_graph(
+                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                    ),
+                    default: None,
+                    required: true,
+                    accepts_stdio: false,
+                  },
+                ],
+                tail: None,
+              },
+              options: [],
+              flags: [],
+              constraints: [],
+              stdin: None,
+              stdout: None,
+              stderr: None,
+              result: Some(
                 {
-                  name: "id",
-                  doc: { summary: "", description: "", examples: [], },
-                  value_name: None,
                   type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
                   ),
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
+                  doc: { summary: "", description: "", examples: [] },
+                  formatters: [
+                    {
+                      name: "default",
+                      doc: { summary: "", description: "", examples: [] },
+                    },
+                  ],
+                  default_formatter: "default",
                 },
-              ],
-              tail: None,
-            },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some({
-              type_: @schema.into_schema_graph(
-                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
               ),
-              doc: { summary: "", description: "", examples: [], },
-              formatters: [
+              errors: [],
+              annotations: Some(
                 {
-                  name: "default",
-                  doc: { summary: "", description: "", examples: [], },
+                  read_only: false,
+                  destructive: true,
+                  idempotent: false,
+                  open_world: true,
                 },
-              ],
-              default_formatter: "default",
-            }),
-            errors: [],
-            annotations: Some({
-              read_only: false,
-              destructive: true,
-              idempotent: false,
-              open_world: true,
-            }),
-          }),
+              ),
+            },
+          ),
           http: Some(
-            @toolCommon.CommandHttp::Endpoint({
-              route_id: None,
-              http_method: @coreHttp.HttpMethod::Delete,
-              path_suffix: [
-                @coreHttp.PathSegment::Literal("purge"),
-                @coreHttp.PathSegment::PathVariable({ variable_name: "id", }),
-              ],
-              query_vars: [],
-              header_vars: [],
-              response_headers: [],
-              mode: None,
-              durable_streams: None,
-            }),
+            @toolCommon.CommandHttp::Endpoint(
+              {
+                route_id: None,
+                http_method: @coreHttp.HttpMethod::Delete,
+                path_suffix: [
+                  @coreHttp.PathSegment::Literal("purge"),
+                  @coreHttp.PathSegment::PathVariable({ variable_name: "id", }),
+                ],
+                query_vars: [],
+                header_vars: [],
+                response_headers: [],
+                mode: None,
+                durable_streams: None,
+              },
+            ),
           ),
         },
       ],
@@ -733,17 +765,17 @@ fn __golem_tool_def_prepare_Administration(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier : @tool.ToolDef = {
+    let carrier :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
-      http_mount: Some({
-        path_prefix: [@coreHttp.PathSegment::Literal("discarded")],
-      }),
+      http_mount: Some(
+        { path_prefix: [@coreHttp.PathSegment::Literal("discarded")], }
+      ),
       commands: [
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
+          doc: { summary: "", description: "", examples: [] },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -772,9 +804,9 @@ fn __golem_tool_def_prepare_Administration(
 ///|
 ///
 fn __golem_tool_def_Administration() -> @tool.ToolDef {
-  __golem_tool_def_prepare_Administration(
-    { options: [], flags: [], },
-    { options: [], flags: [], },
+  try __golem_tool_def_prepare_Administration(
+    { options: [], flags: [] },
+    { options: [], flags: [] },
     None,
     None,
     None,
@@ -839,21 +871,23 @@ async fn __golem_tool_invoke_Administration(
       )
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool administration command administration: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let _ = Administration::administration()
       Ok(@tool.invocation_result_empty())
     }
   }
-  if __golem_command_path.length() == 1 &&
-    ["purge"].contains(__golem_command_path[0]) {
+  if __golem_command_path.length() == 1 && ["purge"].contains(
+    __golem_command_path[0],
+  ) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -896,7 +930,7 @@ async fn __golem_tool_invoke_Administration(
         ),
       )
     }
-    let id : String = @schema.FromWire::read_wire(
+    let id :String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -905,28 +939,31 @@ async fn __golem_tool_invoke_Administration(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool administration command purge: failed decoding `id`: " +
-            repr(__golem_error),
+            "tool administration command purge: failed decoding `id`: " + repr(
+              __golem_error,
+            ),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool administration command purge: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let __golem_value = Administration::purge(id)
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) =>
+          @types.ToolError::InvalidResult(message) => {
             return Err(@types.ToolError::InvalidResult(message))
-          error => raise error
+          }
+          error => raise  error
         },
       )
     }
@@ -942,18 +979,18 @@ async fn __golem_tool_invoke_Administration(
 ///
 fn __golem_tool_def_raw_Retained() -> @tool.ToolDef {
   try {
-    let def : @tool.ToolDef = {
+    let def :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
-      http_mount: Some({
-        path_prefix: [@coreHttp.PathSegment::Literal("retained")],
-      }),
+      http_mount: Some(
+        { path_prefix: [@coreHttp.PathSegment::Literal("retained")], }
+      ),
       commands: [
         {
           name: "retained",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
-          globals: { options: [], flags: [], },
+          doc: { summary: "", description: "", examples: [] },
+          globals: { options: [], flags: [] },
           subcommands: [],
           body: None,
           http: None,
@@ -977,17 +1014,17 @@ fn __golem_tool_def_prepare_Retained(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier : @tool.ToolDef = {
+    let carrier :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
-      http_mount: Some({
-        path_prefix: [@coreHttp.PathSegment::Literal("retained")],
-      }),
+      http_mount: Some(
+        { path_prefix: [@coreHttp.PathSegment::Literal("retained")], }
+      ),
       commands: [
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
+          doc: { summary: "", description: "", examples: [] },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -1013,7 +1050,7 @@ fn __golem_tool_def_prepare_Retained(
     let def = prepared
     let child = __golem_tool_def_prepare_Administration(
       descendant_ancestors,
-      { options: [], flags: [], },
+      { options: [], flags: [] },
       None,
       None,
       None,
@@ -1029,9 +1066,9 @@ fn __golem_tool_def_prepare_Retained(
 ///|
 ///
 fn __golem_tool_def_Retained() -> @tool.ToolDef {
-  __golem_tool_def_prepare_Retained(
-    { options: [], flags: [], },
-    { options: [], flags: [], },
+  try __golem_tool_def_prepare_Retained(
+    { options: [], flags: [] },
+    { options: [], flags: [] },
     None,
     None,
     None,
@@ -1052,8 +1089,9 @@ async fn __golem_tool_invoke_Retained(
   __golem_stderr : @tool.ProviderOutput?,
   __golem_context : @tool.InvocationContext,
 ) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
-  if __golem_command_path.length() > 0 &&
-    ["administration"].contains(__golem_command_path[0]) {
+  if __golem_command_path.length() > 0 && ["administration"].contains(
+    __golem_command_path[0],
+  ) {
     return __golem_tool_invoke_Retained_subtree_0(
       __golem_command_path[1:].to_owned(),
       __golem_input,
@@ -1125,21 +1163,23 @@ async fn __golem_tool_invoke_Retained_subtree_0(
       )
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool administration command administration: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let _ = Administration::administration()
       Ok(@tool.invocation_result_empty())
     }
   }
-  if __golem_command_path.length() == 1 &&
-    ["purge"].contains(__golem_command_path[0]) {
+  if __golem_command_path.length() == 1 && ["purge"].contains(
+    __golem_command_path[0],
+  ) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -1182,7 +1222,7 @@ async fn __golem_tool_invoke_Retained_subtree_0(
         ),
       )
     }
-    let id : String = @schema.FromWire::read_wire(
+    let id :String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -1191,28 +1231,31 @@ async fn __golem_tool_invoke_Retained_subtree_0(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool administration command purge: failed decoding `id`: " +
-            repr(__golem_error),
+            "tool administration command purge: failed decoding `id`: " + repr(
+              __golem_error,
+            ),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool administration command purge: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let __golem_value = Administration::purge(id)
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) =>
+          @types.ToolError::InvalidResult(message) => {
             return Err(@types.ToolError::InvalidResult(message))
-          error => raise error
+          }
+          error => raise  error
         },
       )
     }
@@ -1228,18 +1271,18 @@ async fn __golem_tool_invoke_Retained_subtree_0(
 ///
 fn __golem_tool_def_raw_HttpOptions() -> @tool.ToolDef {
   try {
-    let def : @tool.ToolDef = {
+    let def :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
-      http_mount: Some({
-        path_prefix: [@coreHttp.PathSegment::Literal("options")],
-      }),
+      http_mount: Some(
+        { path_prefix: [@coreHttp.PathSegment::Literal("options")], }
+      ),
       commands: [
         {
           name: "http-options",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
-          globals: { options: [], flags: [], },
+          doc: { summary: "", description: "", examples: [] },
+          globals: { options: [], flags: [] },
           subcommands: [1],
           body: None,
           http: None,
@@ -1247,94 +1290,112 @@ fn __golem_tool_def_raw_HttpOptions() -> @tool.ToolDef {
         {
           name: "run",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
-          globals: { options: [], flags: [], },
+          doc: { summary: "", description: "", examples: [] },
+          globals: { options: [], flags: [] },
           subcommands: [],
-          body: Some({
-            positionals: {
-              fixed: [
-                {
-                  name: "format",
-                  doc: { summary: "", description: "", examples: [], },
-                  value_name: None,
-                  type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-                  ),
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-                {
-                  name: "token",
-                  doc: { summary: "", description: "", examples: [], },
-                  value_name: None,
-                  type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-                  ),
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-              ],
-              tail: None,
-            },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some({
-              type_: @schema.into_schema_graph(
-                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-              ),
-              doc: { summary: "", description: "", examples: [], },
-              formatters: [
-                {
-                  name: "default",
-                  doc: { summary: "", description: "", examples: [], },
-                },
-              ],
-              default_formatter: "default",
-            }),
-            errors: [],
-            annotations: Some({
-              read_only: false,
-              destructive: true,
-              idempotent: false,
-              open_world: true,
-            }),
-          }),
-          http: Some(
-            @toolCommon.CommandHttp::Endpoint({
-              route_id: Some("custom"),
-              http_method: @coreHttp.HttpMethod::Post,
-              path_suffix: [@coreHttp.PathSegment::Literal("run")],
-              query_vars: [
-                { query_param_name: "format", variable_name: "format", },
-              ],
-              header_vars: [{ header_name: "X-Token", variable_name: "token", }],
-              response_headers: [{ name: "X-Result", value: "ready", }],
-              mode: Some(@coreHttp.HttpRouteMode::DURABLE_STREAMS),
-              durable_streams: Some({
-                slots: [
+          body: Some(
+            {
+              positionals: {
+                fixed: [
                   {
-                    source: @coreHttp.DurableStreamSlotSource::Input("stdin"),
-                    name: Some("upload"),
-                    content_type: Some("text/plain"),
+                    name: "format",
+                    doc: { summary: "", description: "", examples: [] },
+                    value_name: None,
+                    type_: @schema.into_schema_graph(
+                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                    ),
+                    default: None,
+                    required: true,
+                    accepts_stdio: false,
                   },
                   {
-                    source: @coreHttp.DurableStreamSlotSource::Output("stdout"),
-                    name: Some("download"),
-                    content_type: Some("text/csv"),
+                    name: "token",
+                    doc: { summary: "", description: "", examples: [] },
+                    value_name: None,
+                    type_: @schema.into_schema_graph(
+                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                    ),
+                    default: None,
+                    required: true,
+                    accepts_stdio: false,
                   },
                 ],
-                load: Some({
-                  max_concurrent_readers_per_stream: Some(7),
-                  max_append_requests_per_second_per_stream: Some(11),
-                }),
-              }),
-            }),
+                tail: None,
+              },
+              options: [],
+              flags: [],
+              constraints: [],
+              stdin: None,
+              stdout: None,
+              stderr: None,
+              result: Some(
+                {
+                  type_: @schema.into_schema_graph(
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                  ),
+                  doc: { summary: "", description: "", examples: [] },
+                  formatters: [
+                    {
+                      name: "default",
+                      doc: { summary: "", description: "", examples: [] },
+                    },
+                  ],
+                  default_formatter: "default",
+                },
+              ),
+              errors: [],
+              annotations: Some(
+                {
+                  read_only: false,
+                  destructive: true,
+                  idempotent: false,
+                  open_world: true,
+                },
+              ),
+            },
+          ),
+          http: Some(
+            @toolCommon.CommandHttp::Endpoint(
+              {
+                route_id: Some("custom"),
+                http_method: @coreHttp.HttpMethod::Post,
+                path_suffix: [@coreHttp.PathSegment::Literal("run")],
+                query_vars: [
+                  { query_param_name: "format", variable_name: "format" },
+                ],
+                header_vars: [
+                  { header_name: "X-Token", variable_name: "token" },
+                ],
+                response_headers: [{ name: "X-Result", value: "ready" }],
+                mode: Some(@coreHttp.HttpRouteMode::DURABLE_STREAMS),
+                durable_streams: Some(
+                  {
+                    slots: [
+                      {
+                        source: @coreHttp.DurableStreamSlotSource::Input(
+                          "stdin",
+                        ),
+                        name: Some("upload"),
+                        content_type: Some("text/plain"),
+                      },
+                      {
+                        source: @coreHttp.DurableStreamSlotSource::Output(
+                          "stdout",
+                        ),
+                        name: Some("download"),
+                        content_type: Some("text/csv"),
+                      },
+                    ],
+                    load: Some(
+                      {
+                        max_concurrent_readers_per_stream: Some(7),
+                        max_append_requests_per_second_per_stream: Some(11),
+                      },
+                    ),
+                  },
+                ),
+              },
+            ),
           ),
         },
       ],
@@ -1356,17 +1417,17 @@ fn __golem_tool_def_prepare_HttpOptions(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier : @tool.ToolDef = {
+    let carrier :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
-      http_mount: Some({
-        path_prefix: [@coreHttp.PathSegment::Literal("options")],
-      }),
+      http_mount: Some(
+        { path_prefix: [@coreHttp.PathSegment::Literal("options")], }
+      ),
       commands: [
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
+          doc: { summary: "", description: "", examples: [] },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -1395,9 +1456,9 @@ fn __golem_tool_def_prepare_HttpOptions(
 ///|
 ///
 fn __golem_tool_def_HttpOptions() -> @tool.ToolDef {
-  __golem_tool_def_prepare_HttpOptions(
-    { options: [], flags: [], },
-    { options: [], flags: [], },
+  try __golem_tool_def_prepare_HttpOptions(
+    { options: [], flags: [] },
+    { options: [], flags: [] },
     None,
     None,
     None,
@@ -1418,8 +1479,9 @@ async fn __golem_tool_invoke_HttpOptions(
   __golem_stderr : @tool.ProviderOutput?,
   __golem_context : @tool.InvocationContext,
 ) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
-  if __golem_command_path.length() == 1 &&
-    ["run"].contains(__golem_command_path[0]) {
+  if __golem_command_path.length() == 1 && ["run"].contains(
+    __golem_command_path[0],
+  ) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -1462,7 +1524,7 @@ async fn __golem_tool_invoke_HttpOptions(
         ),
       )
     }
-    let format : String = @schema.FromWire::read_wire(
+    let format :String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -1471,13 +1533,14 @@ async fn __golem_tool_invoke_HttpOptions(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool http-options command run: failed decoding `format`: " +
-            repr(__golem_error),
+            "tool http-options command run: failed decoding `format`: " + repr(
+              __golem_error,
+            ),
           ),
         )
       }
     }
-    let token : String = @schema.FromWire::read_wire(
+    let token :String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -1486,28 +1549,31 @@ async fn __golem_tool_invoke_HttpOptions(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool http-options command run: failed decoding `token`: " +
-            repr(__golem_error),
+            "tool http-options command run: failed decoding `token`: " + repr(
+              __golem_error,
+            ),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool http-options command run: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let __golem_value = HttpOptions::run(format, token)
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) =>
+          @types.ToolError::InvalidResult(message) => {
             return Err(@types.ToolError::InvalidResult(message))
-          error => raise error
+          }
+          error => raise  error
         },
       )
     }
@@ -1524,12 +1590,12 @@ async fn __golem_tool_invoke_HttpOptions(
 fn __golem_tool_wire_Report() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
-    let nodes : Array[@toolCommon.CommandNode] = [
+    let nodes :Array[@toolCommon.CommandNode] = [
       {
         name: "report",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [1, 2, 3],
         body: None,
         http: None,
@@ -1537,202 +1603,228 @@ fn __golem_tool_wire_Report() -> @toolCommon.Tool {
       {
         name: "generate",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [],
-        body: Some({
-          positionals: { fixed: [], tail: None, },
-          options: [],
-          flags: [],
-          constraints: [],
-          stdin: None,
-          stdout: None,
-          stderr: None,
-          result: None,
-          errors: [],
-          annotations: Some({
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-          }),
-        }),
+        body: Some(
+          {
+            positionals: { fixed: [], tail: None },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: [],
+            annotations: Some(
+              {
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
+              },
+            ),
+          },
+        ),
         http: Some(
-          @toolCommon.CommandHttp::Endpoint({
-            route_id: None,
-            http_method: @coreHttp.HttpMethod::Post,
-            path_suffix: [@coreHttp.PathSegment::Literal("generate")],
-            query_vars: [],
-            header_vars: [],
-            response_headers: [],
-            mode: None,
-            durable_streams: None,
-          }),
+          @toolCommon.CommandHttp::Endpoint(
+            {
+              route_id: None,
+              http_method: @coreHttp.HttpMethod::Post,
+              path_suffix: [@coreHttp.PathSegment::Literal("generate")],
+              query_vars: [],
+              header_vars: [],
+              response_headers: [],
+              mode: None,
+              durable_streams: None,
+            },
+          ),
         ),
       },
       {
         name: "status",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [],
-        body: Some({
-          positionals: {
-            fixed: [
+        body: Some(
+          {
+            positionals: {
+              fixed: [
+                {
+                  name: "id",
+                  doc: { summary: "", description: "", examples: [] },
+                  value_name: None,
+                  type_: @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                  ).index,
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
+                },
+              ],
+              tail: None,
+            },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some(
               {
-                name: "id",
-                doc: { summary: "", description: "", examples: [], },
-                value_name: None,
                 type_: @tool.wire_tool_type(
                   __golem_schema,
-                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  (@schema.TypeTag::{  } : @schema.TypeTag[String]),
                 ).index,
-                default: None,
-                required: true,
-                accepts_stdio: false,
+                doc: { summary: "", description: "", examples: [] },
+                formatters: [
+                  {
+                    name: "default",
+                    doc: { summary: "", description: "", examples: [] },
+                  },
+                ],
+                default_formatter: "default",
               },
-            ],
-            tail: None,
-          },
-          options: [],
-          flags: [],
-          constraints: [],
-          stdin: None,
-          stdout: None,
-          stderr: None,
-          result: Some({
-            type_: @tool.wire_tool_type(
-              __golem_schema,
-              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-            ).index,
-            doc: { summary: "", description: "", examples: [], },
-            formatters: [
+            ),
+            errors: [],
+            annotations: Some(
               {
-                name: "default",
-                doc: { summary: "", description: "", examples: [], },
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
               },
-            ],
-            default_formatter: "default",
-          }),
-          errors: [],
-          annotations: Some({
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-          }),
-        }),
+            ),
+          },
+        ),
         http: Some(
-          @toolCommon.CommandHttp::Endpoint({
-            route_id: None,
-            http_method: @coreHttp.HttpMethod::Get,
-            path_suffix: [
-              @coreHttp.PathSegment::Literal("status"),
-              @coreHttp.PathSegment::PathVariable({ variable_name: "id", }),
-            ],
-            query_vars: [],
-            header_vars: [],
-            response_headers: [],
-            mode: None,
-            durable_streams: None,
-          }),
+          @toolCommon.CommandHttp::Endpoint(
+            {
+              route_id: None,
+              http_method: @coreHttp.HttpMethod::Get,
+              path_suffix: [
+                @coreHttp.PathSegment::Literal("status"),
+                @coreHttp.PathSegment::PathVariable({ variable_name: "id", }),
+              ],
+              query_vars: [],
+              header_vars: [],
+              response_headers: [],
+              mode: None,
+              durable_streams: None,
+            },
+          ),
         ),
       },
       {
         name: "administration",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [4],
-        body: Some({
-          positionals: { fixed: [], tail: None, },
-          options: [],
-          flags: [],
-          constraints: [],
-          stdin: None,
-          stdout: None,
-          stderr: None,
-          result: None,
-          errors: [],
-          annotations: Some({
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-          }),
-        }),
+        body: Some(
+          {
+            positionals: { fixed: [], tail: None },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: [],
+            annotations: Some(
+              {
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
+              },
+            ),
+          },
+        ),
         http: Some(
-          @toolCommon.CommandHttp::Prefix({
-            path_suffix: [@coreHttp.PathSegment::Literal("admin")],
-          }),
+          @toolCommon.CommandHttp::Prefix(
+            { path_suffix: [@coreHttp.PathSegment::Literal("admin")], }
+          ),
         ),
       },
       {
         name: "purge",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [],
-        body: Some({
-          positionals: {
-            fixed: [
+        body: Some(
+          {
+            positionals: {
+              fixed: [
+                {
+                  name: "id",
+                  doc: { summary: "", description: "", examples: [] },
+                  value_name: None,
+                  type_: @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                  ).index,
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
+                },
+              ],
+              tail: None,
+            },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some(
               {
-                name: "id",
-                doc: { summary: "", description: "", examples: [], },
-                value_name: None,
                 type_: @tool.wire_tool_type(
                   __golem_schema,
-                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  (@schema.TypeTag::{  } : @schema.TypeTag[String]),
                 ).index,
-                default: None,
-                required: true,
-                accepts_stdio: false,
+                doc: { summary: "", description: "", examples: [] },
+                formatters: [
+                  {
+                    name: "default",
+                    doc: { summary: "", description: "", examples: [] },
+                  },
+                ],
+                default_formatter: "default",
               },
-            ],
-            tail: None,
-          },
-          options: [],
-          flags: [],
-          constraints: [],
-          stdin: None,
-          stdout: None,
-          stderr: None,
-          result: Some({
-            type_: @tool.wire_tool_type(
-              __golem_schema,
-              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-            ).index,
-            doc: { summary: "", description: "", examples: [], },
-            formatters: [
+            ),
+            errors: [],
+            annotations: Some(
               {
-                name: "default",
-                doc: { summary: "", description: "", examples: [], },
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
               },
-            ],
-            default_formatter: "default",
-          }),
-          errors: [],
-          annotations: Some({
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-          }),
-        }),
+            ),
+          },
+        ),
         http: Some(
-          @toolCommon.CommandHttp::Endpoint({
-            route_id: None,
-            http_method: @coreHttp.HttpMethod::Delete,
-            path_suffix: [
-              @coreHttp.PathSegment::Literal("purge"),
-              @coreHttp.PathSegment::PathVariable({ variable_name: "id", }),
-            ],
-            query_vars: [],
-            header_vars: [],
-            response_headers: [],
-            mode: None,
-            durable_streams: None,
-          }),
+          @toolCommon.CommandHttp::Endpoint(
+            {
+              route_id: None,
+              http_method: @coreHttp.HttpMethod::Delete,
+              path_suffix: [
+                @coreHttp.PathSegment::Literal("purge"),
+                @coreHttp.PathSegment::PathVariable({ variable_name: "id", }),
+              ],
+              query_vars: [],
+              header_vars: [],
+              response_headers: [],
+              mode: None,
+              durable_streams: None,
+            },
+          ),
         ),
       },
     ]
@@ -1740,9 +1832,9 @@ fn __golem_tool_wire_Report() -> @toolCommon.Tool {
     {
       version: "0.0.0",
       requires_filesystem: false,
-      http_mount: Some({
-        path_prefix: [@coreHttp.PathSegment::Literal("reports")],
-      }),
+      http_mount: Some(
+        { path_prefix: [@coreHttp.PathSegment::Literal("reports")], }
+      ),
       commands: { nodes, },
       schema: {
         type_nodes: __golem_schema.nodes,
@@ -1760,12 +1852,12 @@ fn __golem_tool_wire_Report() -> @toolCommon.Tool {
 fn __golem_tool_wire_Retained() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
-    let nodes : Array[@toolCommon.CommandNode] = [
+    let nodes :Array[@toolCommon.CommandNode] = [
       {
         name: "retained",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [1],
         body: None,
         http: None,
@@ -1773,98 +1865,110 @@ fn __golem_tool_wire_Retained() -> @toolCommon.Tool {
       {
         name: "administration",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [2],
-        body: Some({
-          positionals: { fixed: [], tail: None, },
-          options: [],
-          flags: [],
-          constraints: [],
-          stdin: None,
-          stdout: None,
-          stderr: None,
-          result: None,
-          errors: [],
-          annotations: Some({
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-          }),
-        }),
+        body: Some(
+          {
+            positionals: { fixed: [], tail: None },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: [],
+            annotations: Some(
+              {
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
+              },
+            ),
+          },
+        ),
         http: Some(
-          @toolCommon.CommandHttp::Prefix({
-            path_suffix: [@coreHttp.PathSegment::Literal("own")],
-          }),
+          @toolCommon.CommandHttp::Prefix(
+            { path_suffix: [@coreHttp.PathSegment::Literal("own")], }
+          ),
         ),
       },
       {
         name: "purge",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [],
-        body: Some({
-          positionals: {
-            fixed: [
+        body: Some(
+          {
+            positionals: {
+              fixed: [
+                {
+                  name: "id",
+                  doc: { summary: "", description: "", examples: [] },
+                  value_name: None,
+                  type_: @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                  ).index,
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
+                },
+              ],
+              tail: None,
+            },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some(
               {
-                name: "id",
-                doc: { summary: "", description: "", examples: [], },
-                value_name: None,
                 type_: @tool.wire_tool_type(
                   __golem_schema,
-                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  (@schema.TypeTag::{  } : @schema.TypeTag[String]),
                 ).index,
-                default: None,
-                required: true,
-                accepts_stdio: false,
+                doc: { summary: "", description: "", examples: [] },
+                formatters: [
+                  {
+                    name: "default",
+                    doc: { summary: "", description: "", examples: [] },
+                  },
+                ],
+                default_formatter: "default",
               },
-            ],
-            tail: None,
-          },
-          options: [],
-          flags: [],
-          constraints: [],
-          stdin: None,
-          stdout: None,
-          stderr: None,
-          result: Some({
-            type_: @tool.wire_tool_type(
-              __golem_schema,
-              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-            ).index,
-            doc: { summary: "", description: "", examples: [], },
-            formatters: [
+            ),
+            errors: [],
+            annotations: Some(
               {
-                name: "default",
-                doc: { summary: "", description: "", examples: [], },
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
               },
-            ],
-            default_formatter: "default",
-          }),
-          errors: [],
-          annotations: Some({
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-          }),
-        }),
+            ),
+          },
+        ),
         http: Some(
-          @toolCommon.CommandHttp::Endpoint({
-            route_id: None,
-            http_method: @coreHttp.HttpMethod::Delete,
-            path_suffix: [
-              @coreHttp.PathSegment::Literal("purge"),
-              @coreHttp.PathSegment::PathVariable({ variable_name: "id", }),
-            ],
-            query_vars: [],
-            header_vars: [],
-            response_headers: [],
-            mode: None,
-            durable_streams: None,
-          }),
+          @toolCommon.CommandHttp::Endpoint(
+            {
+              route_id: None,
+              http_method: @coreHttp.HttpMethod::Delete,
+              path_suffix: [
+                @coreHttp.PathSegment::Literal("purge"),
+                @coreHttp.PathSegment::PathVariable({ variable_name: "id", }),
+              ],
+              query_vars: [],
+              header_vars: [],
+              response_headers: [],
+              mode: None,
+              durable_streams: None,
+            },
+          ),
         ),
       },
     ]
@@ -1872,9 +1976,9 @@ fn __golem_tool_wire_Retained() -> @toolCommon.Tool {
     {
       version: "0.0.0",
       requires_filesystem: false,
-      http_mount: Some({
-        path_prefix: [@coreHttp.PathSegment::Literal("retained")],
-      }),
+      http_mount: Some(
+        { path_prefix: [@coreHttp.PathSegment::Literal("retained")], }
+      ),
       commands: { nodes, },
       schema: {
         type_nodes: __golem_schema.nodes,
@@ -1892,12 +1996,12 @@ fn __golem_tool_wire_Retained() -> @toolCommon.Tool {
 fn __golem_tool_wire_HttpOptions() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
-    let nodes : Array[@toolCommon.CommandNode] = [
+    let nodes :Array[@toolCommon.CommandNode] = [
       {
         name: "http-options",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [1],
         body: None,
         http: None,
@@ -1905,97 +2009,111 @@ fn __golem_tool_wire_HttpOptions() -> @toolCommon.Tool {
       {
         name: "run",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [],
-        body: Some({
-          positionals: {
-            fixed: [
-              {
-                name: "format",
-                doc: { summary: "", description: "", examples: [], },
-                value_name: None,
-                type_: @tool.wire_tool_type(
-                  __golem_schema,
-                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-                ).index,
-                default: None,
-                required: true,
-                accepts_stdio: false,
-              },
-              {
-                name: "token",
-                doc: { summary: "", description: "", examples: [], },
-                value_name: None,
-                type_: @tool.wire_tool_type(
-                  __golem_schema,
-                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-                ).index,
-                default: None,
-                required: true,
-                accepts_stdio: false,
-              },
-            ],
-            tail: None,
-          },
-          options: [],
-          flags: [],
-          constraints: [],
-          stdin: None,
-          stdout: None,
-          stderr: None,
-          result: Some({
-            type_: @tool.wire_tool_type(
-              __golem_schema,
-              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-            ).index,
-            doc: { summary: "", description: "", examples: [], },
-            formatters: [
-              {
-                name: "default",
-                doc: { summary: "", description: "", examples: [], },
-              },
-            ],
-            default_formatter: "default",
-          }),
-          errors: [],
-          annotations: Some({
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-          }),
-        }),
-        http: Some(
-          @toolCommon.CommandHttp::Endpoint({
-            route_id: Some("custom"),
-            http_method: @coreHttp.HttpMethod::Post,
-            path_suffix: [@coreHttp.PathSegment::Literal("run")],
-            query_vars: [
-              { query_param_name: "format", variable_name: "format", },
-            ],
-            header_vars: [{ header_name: "X-Token", variable_name: "token", }],
-            response_headers: [{ name: "X-Result", value: "ready", }],
-            mode: Some(@coreHttp.HttpRouteMode::DURABLE_STREAMS),
-            durable_streams: Some({
-              slots: [
+        body: Some(
+          {
+            positionals: {
+              fixed: [
                 {
-                  source: @coreHttp.DurableStreamSlotSource::Input("stdin"),
-                  name: Some("upload"),
-                  content_type: Some("text/plain"),
+                  name: "format",
+                  doc: { summary: "", description: "", examples: [] },
+                  value_name: None,
+                  type_: @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                  ).index,
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
                 {
-                  source: @coreHttp.DurableStreamSlotSource::Output("stdout"),
-                  name: Some("download"),
-                  content_type: Some("text/csv"),
+                  name: "token",
+                  doc: { summary: "", description: "", examples: [] },
+                  value_name: None,
+                  type_: @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                  ).index,
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
               ],
-              load: Some({
-                max_concurrent_readers_per_stream: Some(7),
-                max_append_requests_per_second_per_stream: Some(11),
-              }),
-            }),
-          }),
+              tail: None,
+            },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some(
+              {
+                type_: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                ).index,
+                doc: { summary: "", description: "", examples: [] },
+                formatters: [
+                  {
+                    name: "default",
+                    doc: { summary: "", description: "", examples: [] },
+                  },
+                ],
+                default_formatter: "default",
+              },
+            ),
+            errors: [],
+            annotations: Some(
+              {
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
+              },
+            ),
+          },
+        ),
+        http: Some(
+          @toolCommon.CommandHttp::Endpoint(
+            {
+              route_id: Some("custom"),
+              http_method: @coreHttp.HttpMethod::Post,
+              path_suffix: [@coreHttp.PathSegment::Literal("run")],
+              query_vars: [
+                { query_param_name: "format", variable_name: "format" },
+              ],
+              header_vars: [{ header_name: "X-Token", variable_name: "token" }],
+              response_headers: [{ name: "X-Result", value: "ready" }],
+              mode: Some(@coreHttp.HttpRouteMode::DURABLE_STREAMS),
+              durable_streams: Some(
+                {
+                  slots: [
+                    {
+                      source: @coreHttp.DurableStreamSlotSource::Input("stdin"),
+                      name: Some("upload"),
+                      content_type: Some("text/plain"),
+                    },
+                    {
+                      source: @coreHttp.DurableStreamSlotSource::Output(
+                        "stdout",
+                      ),
+                      name: Some("download"),
+                      content_type: Some("text/csv"),
+                    },
+                  ],
+                  load: Some(
+                    {
+                      max_concurrent_readers_per_stream: Some(7),
+                      max_append_requests_per_second_per_stream: Some(11),
+                    },
+                  ),
+                },
+              ),
+            },
+          ),
         ),
       },
     ]
@@ -2003,9 +2121,9 @@ fn __golem_tool_wire_HttpOptions() -> @toolCommon.Tool {
     {
       version: "0.0.0",
       requires_filesystem: false,
-      http_mount: Some({
-        path_prefix: [@coreHttp.PathSegment::Literal("options")],
-      }),
+      http_mount: Some(
+        { path_prefix: [@coreHttp.PathSegment::Literal("options")], }
+      ),
       commands: { nodes, },
       schema: {
         type_nodes: __golem_schema.nodes,

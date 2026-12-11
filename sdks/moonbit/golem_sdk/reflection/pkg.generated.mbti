@@ -121,10 +121,12 @@ pub fn DynamicAgentClient::upsert(String, @schema_model.SchemaValue) -> Self rai
 pub(all) struct DynamicToolClient {
   name : String
 }
+pub fn DynamicToolClient::get_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[@tool-core.InvocationResult, @tool.ToolError[ReflectedToolCustomError]]]
 pub async fn DynamicToolClient::invoke_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[@tool-core.InvocationResult, @tool.ToolError[ReflectedToolCustomError]]
 pub fn DynamicToolClient::new(String) -> Self
-pub fn DynamicToolClient::start_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?, stdout? : Bool, stderr? : Bool) -> Result[@tool.ToolInvocation[ReflectedToolCustomError], @tool.ToolError[ReflectedToolCustomError]]
-pub fn DynamicToolClient::trigger_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
+pub async fn DynamicToolClient::schedule_value(Self, @system-clock.Instant, Array[String], @schema_model.TypedSchemaValue) -> Result[@rpc.Invocation[Result[@tool-core.InvocationResult, @tool.ToolError[ReflectedToolCustomError]]], @tool.ToolError[ReflectedToolCustomError]]
+pub async fn DynamicToolClient::start_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?, stdout? : Bool, stderr? : Bool) -> Result[@tool.ToolInvocation[ReflectedToolCustomError], @tool.ToolError[ReflectedToolCustomError]]
+pub async fn DynamicToolClient::trigger_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[@rpc.Invocation[Result[@tool-core.InvocationResult, @tool.ToolError[ReflectedToolCustomError]]], @tool.ToolError[ReflectedToolCustomError]]
 
 pub(all) struct FullAgentClient {
   // private fields
@@ -282,6 +284,7 @@ pub struct ToolCommand {
   // private fields
 }
 pub fn ToolCommand::arguments(Self) -> Array[ToolArgument]
+pub fn ToolCommand::get_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[@schema_model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]]]
 pub fn ToolCommand::input_schema(Self) -> SchemaRef
 pub async fn ToolCommand::invoke_json(Self, @json.Json, stdin? : @async-core.Stream[Byte]?) -> Result[@json.Json?, @tool.ToolError[ReflectedToolCustomError]]
 pub async fn ToolCommand::invoke_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[@schema_model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]]
@@ -289,11 +292,13 @@ pub fn ToolCommand::is_callable(Self) -> Bool
 pub fn ToolCommand::pack_json(Self, @json.Json) -> Result[@schema_model.SchemaValue, @tool.ToolError[ReflectedToolCustomError]]
 pub fn ToolCommand::path(Self) -> Array[String]
 pub fn ToolCommand::result(Self) -> SchemaRef?
-pub fn ToolCommand::start_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[ReflectedToolInvocation, @tool.ToolError[ReflectedToolCustomError]]
+pub async fn ToolCommand::schedule_json(Self, @system-clock.Instant, @json.Json) -> Result[@rpc.Invocation[Result[@json.Json?, @tool.ToolError[ReflectedToolCustomError]]], @tool.ToolError[ReflectedToolCustomError]]
+pub async fn ToolCommand::schedule_value(Self, @system-clock.Instant, @schema_model.SchemaValue) -> Result[@rpc.Invocation[Result[@schema_model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]]], @tool.ToolError[ReflectedToolCustomError]]
+pub async fn ToolCommand::start_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[ReflectedToolInvocation, @tool.ToolError[ReflectedToolCustomError]]
 pub fn ToolCommand::subcommands(Self) -> Array[String]
 pub fn ToolCommand::tool(Self) -> ToolType
-pub fn ToolCommand::trigger_json(Self, @json.Json, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
-pub fn ToolCommand::trigger_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
+pub async fn ToolCommand::trigger_json(Self, @json.Json, stdin? : @async-core.Stream[Byte]?) -> Result[@rpc.Invocation[Result[@json.Json?, @tool.ToolError[ReflectedToolCustomError]]], @tool.ToolError[ReflectedToolCustomError]]
+pub async fn ToolCommand::trigger_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[@rpc.Invocation[Result[@schema_model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]]], @tool.ToolError[ReflectedToolCustomError]]
 
 #derive(Eq, @debug.Debug)
 pub struct ToolType {

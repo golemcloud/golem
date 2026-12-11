@@ -50,7 +50,7 @@ pub struct WasmRpcEntry {
 /// Host-side resource table entry backing the `golem:agent/host.invocation` resource: the
 /// handle of an accepted invocation, addressed by its ID only.
 pub struct InvocationEntry {
-    id: OwnedInvocationId,
+    pub(crate) id: OwnedInvocationId,
 }
 
 /// The agent type that a client of an ephemeral agent type invokes. Each invocation runs on a

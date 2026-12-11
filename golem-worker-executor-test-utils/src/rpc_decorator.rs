@@ -21,6 +21,9 @@ use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
 use golem_common::model::caller::Caller;
 use golem_common::model::card::ScopeCard;
+use golem_common::model::durable_stream::{
+    DurableStreamReadRequest, StreamAttachmentControlRequest,
+};
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocation, IdempotencyKey, InvocationRequestKey, OwnedAgentId,
@@ -29,7 +32,7 @@ use golem_common::model::{
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
-use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
+use golem_worker_executor::services::rpc::{DurableStreamRemoteError, Rpc, RpcDemand, RpcError};
 use golem_worker_executor::services::rpc_waiters::RpcWaiter;
 use golem_worker_executor::worker::target::ResolvedTarget;
 use std::sync::Arc;
@@ -38,9 +41,8 @@ use std::sync::Arc;
 /// calls the same operation of `inner` by default, so a decorator overrides only the operations
 /// it changes.
 ///
-/// The durable streaming operations of [`Rpc`] are not part of the decorator: a [`DecoratedRpc`]
-/// keeps their default definitions in [`Rpc`], which report that the implementation does not
-/// support them.
+/// Durable streaming invocation is not part of the decorator. Segment reads and attachment
+/// control delegate to the wrapped service, so accepted streams keep their production routing.
 #[async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait RpcDecorator: Send + Sync + 'static {
@@ -51,6 +53,34 @@ pub trait RpcDecorator: Send + Sync + 'static {
         Self: Sized,
     {
         Arc::new(move |inner| Arc::new(DecoratedRpc::new(self.clone(), inner)))
+    }
+
+    async fn admit_external_tool(
+        &self,
+        inner: &dyn Rpc,
+        request: golem_api_grpc::proto::golem::worker::InvocationStart,
+    ) -> Result<golem_api_grpc::proto::golem::worker::InvocationAccepted, RpcError> {
+        inner.admit_external_tool(request).await
+    }
+
+    async fn control_durable_stream_attachment(
+        &self,
+        inner: &dyn Rpc,
+        request: StreamAttachmentControlRequest,
+        auth_ctx: &AuthCtx,
+    ) -> Result<bool, DurableStreamRemoteError<RpcError>> {
+        inner
+            .control_durable_stream_attachment(request, auth_ctx)
+            .await
+    }
+
+    async fn read_durable_stream_segment(
+        &self,
+        inner: &dyn Rpc,
+        request: DurableStreamReadRequest,
+        auth_ctx: &AuthCtx,
+    ) -> Result<Vec<u8>, DurableStreamRemoteError<RpcError>> {
+        inner.read_durable_stream_segment(request, auth_ctx).await
     }
 
     async fn wake_waiter(
@@ -260,6 +290,35 @@ impl<D> std::ops::Deref for DecoratedRpc<D> {
 
 #[async_trait]
 impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
+    async fn admit_external_tool(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::InvocationStart,
+    ) -> Result<golem_api_grpc::proto::golem::worker::InvocationAccepted, RpcError> {
+        self.decorator
+            .admit_external_tool(&*self.inner, request)
+            .await
+    }
+
+    async fn control_durable_stream_attachment(
+        &self,
+        request: StreamAttachmentControlRequest,
+        auth_ctx: &AuthCtx,
+    ) -> Result<bool, DurableStreamRemoteError<RpcError>> {
+        self.decorator
+            .control_durable_stream_attachment(&*self.inner, request, auth_ctx)
+            .await
+    }
+
+    async fn read_durable_stream_segment(
+        &self,
+        request: DurableStreamReadRequest,
+        auth_ctx: &AuthCtx,
+    ) -> Result<Vec<u8>, DurableStreamRemoteError<RpcError>> {
+        self.decorator
+            .read_durable_stream_segment(&*self.inner, request, auth_ctx)
+            .await
+    }
+
     async fn wake_waiter(&self, waiter: &RpcWaiter) -> Result<(), WorkerExecutorError> {
         self.decorator.wake_waiter(&*self.inner, waiter).await
     }

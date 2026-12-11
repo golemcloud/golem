@@ -16,12 +16,14 @@
 
 package golem.runtime.tool.client
 
-import golem.FutureInterop
+import golem.{Datetime, FutureInterop, InvocationId}
 import golem.host.SchemaWireInterop
 import golem.host.js.tool.JsInvocationResult
 import golem.host.js.schema.JsTypedSchemaValue
 import golem.runtime.tool.JsToolInputStream
-import golem.runtime.tool.host.ToolHostApi
+import golem.runtime.rpc.{Invocation, AgentRpcError, AgentRpcException}
+import golem.runtime.rpc.host.WasmRpcApi
+import golem.runtime.tool.host.{ImportCancellation, ToolHostApi}
 import golem.schema.{AgentStreamOwnership, TypedSchemaValue}
 import golem.schema.wire.{SchemaWire, WitTypedSchemaValue}
 import golem.tool._
@@ -38,6 +40,7 @@ import zio.blocks.streams.internal.StreamError
  * one remote tool.
  */
 object ToolRpcClient {
+  private implicit val ec: scala.concurrent.ExecutionContext = ToolInvokerRuntime.executionContext
 
   /** A transport bound to one remote tool name. */
   def transport(toolName: String): ToolRpcTransport =
@@ -54,18 +57,285 @@ object ToolRpcClient {
         Left(ToolRpcFailure.ProtocolError(String.valueOf(error.getMessage)))
     }
 
-  def trigger(
+  def trigger[E](
     toolName: String,
     commandPath: List[String],
     input: TypedSchemaValue,
-    stdin: Option[ToolInputStream]
-  ): Either[ToolRpcFailure, Unit] =
-    try new JsToolRpcTransport(ToolHostApi.RawToolRpc.create(toolName)).trigger(commandPath, input, stdin)
-    catch {
-      case js.JavaScriptException(error)      => Left(ToolHostApi.decodeRpcFailure(error))
-      case scala.util.control.NonFatal(error) =>
-        Left(ToolRpcFailure.ProtocolError(String.valueOf(error.getMessage)))
+    stdin: Option[ToolInputStream],
+    decodeError: NamedToolError => Either[String, E]
+  ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], ToolInvokeResult]]]] =
+    accept(
+      toolName,
+      commandPath,
+      SchemaWire.typedSchemaValueToWit(input),
+      stdin,
+      None,
+      ToolHostApi.decodeRpcFailure,
+      ToolRpcFailure.ProtocolError(_)
+    )
+      .map(_.left.map(mapModelFailure(_, decodeError)).map(modelHandle(_, decodeError)))
+
+  def schedule[E](
+    toolName: String,
+    at: Datetime,
+    commandPath: List[String],
+    input: TypedSchemaValue,
+    decodeError: NamedToolError => Either[String, E]
+  ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], ToolInvokeResult]]]] =
+    accept(
+      toolName,
+      commandPath,
+      SchemaWire.typedSchemaValueToWit(input),
+      None,
+      Some(at),
+      ToolHostApi.decodeRpcFailure,
+      ToolRpcFailure.ProtocolError(_)
+    )
+      .map(_.left.map(mapModelFailure(_, decodeError)).map(modelHandle(_, decodeError)))
+
+  /** Rebuilds a tool handle without submitting work or making a remote call. */
+  def get[E](
+    id: InvocationId,
+    decodeError: NamedToolError => Either[String, E]
+  ): Invocation[Either[ToolError[E], ToolInvokeResult]] =
+    modelHandle(WasmRpcApi.getInvocation(id), decodeError)
+
+  /**
+   * Applies the external generated client's codec without changing handle
+   * identity.
+   */
+  def decodeInvocation[E, A](handle: Invocation[Either[ToolError[E], ToolInvokeResult]])(
+    decode: ToolInvokeResult => Either[ToolError[E], A]
+  ): Invocation[Either[ToolError[E], A]] =
+    mapAccepted(handle)(result => result.result.foreach(value => SchemaWire.releaseOwned(value.value)))(
+      _.flatMap(decode)
+    )
+
+  private[golem] def mapAccepted[E, A, B](handle: Invocation[Either[ToolError[E], A]])(discard: A => Unit)(
+    decode: Either[ToolError[E], A] => Either[ToolError[E], B]
+  ): Invocation[Either[ToolError[E], B]] = handle.mapResult { terminal =>
+    ownedTerminal(terminal match {
+      case Right(value)                                 => discard(value)
+      case Left(ToolError.Tool(error: NamedToolError))  => SchemaWire.releaseOwned(error.payload.value)
+      case Left(ToolError.UnknownToolError(_, payload)) => SchemaWire.releaseOwned(payload.value)
+      case _                                            => ()
+    })(decode(terminal))
+  }
+
+  private def ownedTerminal[E, A](discard: => Unit)(decode: => Either[ToolError[E], A]): Either[ToolError[E], A] = {
+    val ownership       = new AgentStreamOwnership
+    def release(): Unit = {
+      AgentStreamOwnership.cleanup { discard; Future.successful(()) }
+      AgentStreamOwnership.cleanup(ownership.close())
     }
+    try {
+      val result = AgentStreamOwnership.capture(ownership)(decode)
+      result match {
+        case Right(_) | Left(ToolError.Tool(_)) | Left(ToolError.UnknownToolError(_, _)) |
+            Left(ToolError.RemoteTool(_)) =>
+          ownership.handoff()
+        case _ => release()
+      }
+      result
+    } catch {
+      case scala.util.control.NonFatal(error) => release(); throw error
+    }
+  }
+
+  private def mapModelFailure[E](failure: ToolRpcFailure, decode: NamedToolError => Either[String, E]): ToolError[E] =
+    ownedTerminal[E, Nothing](failure match {
+      case ToolRpcFailure.RemoteToolError(ToolInvokeError.UnknownToolError(_, payload)) =>
+        SchemaWire.releaseOwned(payload.value)
+      case ToolRpcFailure.RemoteToolError(ToolInvokeError.Tool(payload)) => SchemaWire.releaseOwned(payload.value)
+      case _                                                             => ()
+    })(Left(ToolClientRuntime.mapRpcFailure(failure, decode))).swap.toOption.get
+
+  private def mapWireFailure[E](
+    failure: WireToolRpcFailure,
+    decode: WireCustomToolError => Either[String, E]
+  ): ToolError[E] =
+    ownedTerminal[E, Nothing](failure match {
+      case WireToolRpcFailure.RemoteToolError(error) =>
+        SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(error.payload).value)
+      case _ => ()
+    })(Left(WireToolClientRuntime.mapFailure(failure, decode))).swap.toOption.get
+
+  def completeAcceptance[E, A](call: Future[Either[ToolError[E], Invocation[Either[ToolError[E], ToolInvokeResult]]]])(
+    decode: ToolInvokeResult => Either[ToolError[E], A]
+  ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], A]]]] = call.map(_.map(decodeInvocation(_)(decode)))
+
+  def triggerWire[E, A](
+    toolName: String,
+    commandPath: List[String],
+    input: Either[ToolError[Nothing], WitTypedSchemaValue],
+    stdin: Option[ToolInputStream],
+    decodeError: WireCustomToolError => Either[String, E]
+  )(
+    decode: WireToolInvokeResult => Either[ToolError[E], A]
+  ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], A]]]] =
+    acceptWire(toolName, commandPath, input, stdin, None, decodeError)(decode)
+
+  def scheduleWire[E, A](
+    toolName: String,
+    at: Datetime,
+    commandPath: List[String],
+    input: Either[ToolError[Nothing], WitTypedSchemaValue],
+    decodeError: WireCustomToolError => Either[String, E]
+  )(
+    decode: WireToolInvokeResult => Either[ToolError[E], A]
+  ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], A]]]] =
+    acceptWire(toolName, commandPath, input, None, Some(at), decodeError)(decode)
+
+  def getWire[E, A](id: InvocationId, decodeError: WireCustomToolError => Either[String, E])(
+    decode: WireToolInvokeResult => Either[ToolError[E], A]
+  ): Invocation[Either[ToolError[E], A]] = wireHandle(WasmRpcApi.getInvocation(id), decodeError)(decode)
+
+  private def acceptWire[E, A](
+    toolName: String,
+    path: List[String],
+    input: Either[ToolError[Nothing], WitTypedSchemaValue],
+    stdin: Option[ToolInputStream],
+    at: Option[Datetime],
+    decodeError: WireCustomToolError => Either[String, E]
+  )(
+    decode: WireToolInvokeResult => Either[ToolError[E], A]
+  ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], A]]]] =
+    input match {
+      case Left(error)  => Future.successful(Left(error))
+      case Right(value) =>
+        accept(
+          toolName,
+          path,
+          value,
+          stdin,
+          at,
+          ToolHostApi.decodeWireRpcFailure,
+          WireToolRpcFailure.ProtocolError(_)
+        ).map {
+          case Left(error) => Left(mapWireFailure(error, decodeError))
+          case Right(raw)  => Right(wireHandle(raw, decodeError)(decode))
+        }
+    }
+
+  private def accept[Failure](
+    toolName: String,
+    path: List[String],
+    input: => WitTypedSchemaValue,
+    stdin: Option[ToolInputStream],
+    at: Option[Datetime],
+    decodeFailure: Any => Failure,
+    protocol: String => Failure
+  ): Future[Either[Failure, WasmRpcApi.RawInvocation]] = {
+    val constructed = Try(ToolHostApi.RawToolRpc.create(toolName)).fold(Future.failed, Future.successful)
+    constructed.flatMap { rpc =>
+      val original = input
+      SchemaWireInterop.typedToJsAsync(original).flatMap { value =>
+        val endpoints    = new ToolEndpointOwnership
+        var transferred  = false
+        var startingPump = false
+        try {
+          val imported = at match {
+            case Some(time) => rpc.schedule(WasmRpcApi.datetimeToJs(time), path.toJSArray, value)
+            case None       =>
+              val prepared = stdin.map(_ => ToolHostApi.createStdin())
+              prepared.foreach(e => endpoints.own(e._2))
+              prepared.foreach { case (writer, _, closed) =>
+                startingPump = true
+                new JsToolRpcTransport(rpc).pump(stdin.get, writer, closed)
+                startingPump = false
+              }
+              rpc.trigger(path.toJSArray, value, prepared.map(_._2).orUndefined)
+          }
+          transferred = true
+          endpoints.moved()
+          FutureInterop.fromPromise(imported)
+        } finally {
+          if (!transferred) {
+            AgentStreamOwnership.cleanup {
+              SchemaWireInterop.returnCapabilityHandles(original.value, value.value); Future.successful(())
+            }
+            endpoints.close()
+            if (startingPump) stdin.foreach(source => AgentStreamOwnership.cleanup(source.cancel()))
+          }
+        }
+      }
+    }.map[Either[Failure, WasmRpcApi.RawInvocation]](Right(_)).recover {
+      case js.JavaScriptException(error)      => Left(decodeFailure(error))
+      case scala.util.control.NonFatal(error) => Left(protocol(String.valueOf(error.getMessage)))
+    }
+  }
+
+  private def toolOutput(output: WasmRpcApi.RawInvocationOutput): js.Dynamic =
+    if (output.tag == "tool") output.value.asInstanceOf[js.Dynamic]
+    else throw AgentRpcException(AgentRpcError.Protocol(s"expected a tool invocation output, got ${output.tag}"))
+
+  private def modelHandle[E](raw: WasmRpcApi.RawInvocation, decodeError: NamedToolError => Either[String, E]) =
+    Invocation.fromHostDecoded(raw) { output =>
+      val result  = toolOutput(output)
+      var payload = Option.empty[TypedSchemaValue]
+      Future.successful(ownedTerminal(payload.foreach(value => SchemaWire.releaseOwned(value.value))) {
+        result.tag.asInstanceOf[String] match {
+          case "ok" =>
+            Right(
+              ToolInvokeResult(
+                result
+                  .selectDynamic("val")
+                  .asInstanceOf[js.UndefOr[JsTypedSchemaValue]]
+                  .toOption
+                  .map { value =>
+                    val lifted = SchemaWire.typedSchemaValueFromWit(SchemaWireInterop.typedFromJs(value))
+                    payload = Some(lifted)
+                    lifted
+                  }
+              )
+            )
+          case "err" =>
+            val failure = ToolHostApi.decodeRpcFailure(result.selectDynamic("val"))
+            failure match {
+              case ToolRpcFailure.RemoteToolError(ToolInvokeError.UnknownToolError(_, value)) => payload = Some(value)
+              case ToolRpcFailure.RemoteToolError(ToolInvokeError.Tool(value))                => payload = Some(value)
+              case _                                                                          => ()
+            }
+            Left(ToolClientRuntime.mapRpcFailure(failure, decodeError))
+          case other => Left(ToolError.Rpc(RpcError.Protocol(s"unknown tool outcome $other")))
+        }
+      })
+    }
+
+  private def wireHandle[E, A](raw: WasmRpcApi.RawInvocation, decodeError: WireCustomToolError => Either[String, E])(
+    decode: WireToolInvokeResult => Either[ToolError[E], A]
+  ): Invocation[Either[ToolError[E], A]] = Invocation.fromHostDecoded(raw) { output =>
+    val result  = toolOutput(output)
+    var payload = Option.empty[WitTypedSchemaValue]
+    Future.successful(
+      ownedTerminal(payload.foreach(value => SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(value).value))) {
+        result.tag.asInstanceOf[String] match {
+          case "ok" =>
+            decode(
+              WireToolInvokeResult(
+                result
+                  .selectDynamic("val")
+                  .asInstanceOf[js.UndefOr[JsTypedSchemaValue]]
+                  .toOption
+                  .map { value =>
+                    val lifted = SchemaWireInterop.typedFromJs(value)
+                    payload = Some(lifted)
+                    lifted
+                  }
+              )
+            )
+          case "err" =>
+            val failure = ToolHostApi.decodeWireRpcFailure(result.selectDynamic("val"))
+            failure match {
+              case WireToolRpcFailure.RemoteToolError(error) => payload = Some(error.payload)
+              case _                                         => ()
+            }
+            Left(WireToolClientRuntime.mapFailure(failure, decodeError))
+          case other => Left(ToolError.Rpc(RpcError.Protocol(s"unknown tool outcome $other")))
+        }
+      }
+    )
+  }
 
   def wireTransport(toolName: String): WireToolRpcTransport =
     try new JsWireToolRpcTransport(ToolHostApi.RawToolRpc.create(toolName))
@@ -93,10 +363,12 @@ private[golem] final class JsWireToolRpcTransport(
     stdout: Boolean,
     stderr: Boolean
   ): Either[WireToolRpcFailure, WireToolRpcStarted] = {
-    val lease = new ToolResultObserver[Either[WireToolRpcFailure, WireToolInvokeResult]]
+    val lease     = new ToolResultObserver[Either[WireToolRpcFailure, WireToolInvokeResult]]
+    val endpoints = new ToolEndpointOwnership
     try {
-      val stdoutEndpoints = if (stdout) Some(createOutput()) else None
-      val stderrEndpoints = if (stderr) Some(createOutput()) else None
+      def output()        = { val pair = createOutput(); endpoints.own(pair._1); pair }
+      val stdoutEndpoints = if (stdout) Some(output()) else None
+      val stderrEndpoints = if (stderr) Some(output()) else None
       val stdoutStream    = stdoutEndpoints.map(e => new JsToolInputStream(e._2))
       val stderrStream    = stderrEndpoints.map(e => new JsToolInputStream(e._2))
       val pumpTransport   = new JsToolRpcTransport(rpc)
@@ -104,15 +376,27 @@ private[golem] final class JsWireToolRpcTransport(
         Future.sequence((stdoutStream.toList ++ stderrStream.toList).map(_.close())).flatMap(_ => Future.failed(error))
       }
       val result = encoded.flatMap { jsInput =>
-        val stdinEndpoints = stdin.map(_ => ToolHostApi.createStdin())
-        stdinEndpoints.foreach { case (writer, _, closed) => pumpTransport.pump(stdin.get, writer, closed) }
-        val started = rpc.asyncInvokeAndAwait(
-          commandPath.toJSArray,
-          jsInput,
-          stdinEndpoints.map(_._2).orUndefined,
-          stdoutEndpoints.map(_._1).orUndefined,
-          stderrEndpoints.map(_._1).orUndefined
+        val stdinEndpoints = try {
+          lease.checkCancellation()
+          val prepared = stdin.map(_ => ToolHostApi.createStdin())
+          prepared.foreach(e => endpoints.own(e._2))
+          prepared.foreach { case (writer, _, closed) => pumpTransport.pump(stdin.get, writer, closed) }
+          prepared
+        } catch {
+          case scala.util.control.NonFatal(error) =>
+            SchemaWireInterop.returnCapabilityHandles(input.value, jsInput.value)
+            throw error
+        }
+        val started = lease.invoke(
+          rpc.invokeAndAwait(
+            commandPath.toJSArray,
+            jsInput,
+            stdinEndpoints.map(_._2).orUndefined,
+            stdoutEndpoints.map(_._1).orUndefined,
+            stderrEndpoints.map(_._1).orUndefined
+          )
         )
+        endpoints.moved()
         lease.observe(started)(
           value => Right(WireToolInvokeResult(value.result.toOption.map(SchemaWireInterop.typedFromJs))),
           {
@@ -136,7 +420,8 @@ private[golem] final class JsWireToolRpcTransport(
             case _ => ()
           }
         )
-      }.recover {
+      }.andThen { case _ => endpoints.close() }.recover {
+        case js.JavaScriptException(error) => Left(ToolHostApi.decodeWireRpcFailure(error))
         case scala.util.control.NonFatal(error)
             if !error.isInstanceOf[java.util.concurrent.CancellationException] && !error
               .isInstanceOf[ToolResultDetached] =>
@@ -153,8 +438,9 @@ private[golem] final class JsWireToolRpcTransport(
         )
       )
     } catch {
-      case js.JavaScriptException(error) => Left(ToolHostApi.decodeWireRpcFailure(error))
-      case error: Throwable              => Left(WireToolRpcFailure.ProtocolError(String.valueOf(error.getMessage)))
+      case js.JavaScriptException(error) => endpoints.close(); Left(ToolHostApi.decodeWireRpcFailure(error))
+      case error: Throwable              =>
+        endpoints.close(); Left(WireToolRpcFailure.ProtocolError(String.valueOf(error.getMessage)))
     }
   }
 }
@@ -164,8 +450,8 @@ final class ToolRpcConstructionException(val failure: ToolRpcFailure) extends Ru
 /**
  * The Scala.js implementation of [[ToolRpcTransport]] over the
  * `golem:tool/host@0.1.0` `tool-rpc` resource: model values are converted to
- * their wire JS shape, the call is driven through `async-invoke-and-await`'s
- * native async result (yielding the event loop while waiting), and failures are
+ * their wire JS shape, the call is driven through `invoke-and-await`'s native
+ * async result (yielding the event loop while waiting), and failures are
  * decoded into the platform-neutral [[ToolRpcFailure]] model.
  */
 private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) extends ToolRpcTransport {
@@ -186,19 +472,25 @@ private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) exten
       case Left(failure) =>
         Left(failure)
       case Right(jsInput) =>
+        val endpoints = new ToolEndpointOwnership
         try {
-          val stdinEndpoints  = stdin.map(_ => ToolHostApi.createStdin())
-          val stdoutEndpoints = if (stdout) Some(ToolHostApi.createOutput()) else None
-          val stderrEndpoints = if (stderr) Some(ToolHostApi.createOutput()) else None
+          val stdinEndpoints = stdin.map(_ => ToolHostApi.createStdin())
+          stdinEndpoints.foreach(e => endpoints.own(e._2))
+          def output()        = { val pair = ToolHostApi.createOutput(); endpoints.own(pair._1); pair }
+          val stdoutEndpoints = if (stdout) Some(output()) else None
+          val stderrEndpoints = if (stderr) Some(output()) else None
           stdinEndpoints.foreach { case (writer, _, closed) => pump(stdin.get, writer, closed) }
-          val observer = rpc.asyncInvokeAndAwait(
-            commandPath.toJSArray,
-            jsInput,
-            stdinEndpoints.map(_._2).orUndefined,
-            stdoutEndpoints.map(_._1).orUndefined,
-            stderrEndpoints.map(_._1).orUndefined
+          val lease    = new ToolResultObserver[Either[ToolRpcFailure, ToolInvokeResult]]
+          val observer = lease.invoke(
+            rpc.invokeAndAwait(
+              commandPath.toJSArray,
+              jsInput,
+              stdinEndpoints.map(_._2).orUndefined,
+              stdoutEndpoints.map(_._1).orUndefined,
+              stderrEndpoints.map(_._1).orUndefined
+            )
           )
-          val lease = new ToolResultObserver[Either[ToolRpcFailure, ToolInvokeResult]]
+          endpoints.moved()
           Right(
             ToolRpcStarted(
               stdoutEndpoints.map(e => new JsToolInputStream(e._2)),
@@ -228,28 +520,14 @@ private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) exten
           )
         } catch {
           case js.JavaScriptException(e) =>
+            endpoints.close()
             Left(ToolHostApi.decodeRpcFailure(e))
+          case scala.util.control.NonFatal(error) =>
+            endpoints.close()
+            Left(ToolRpcFailure.ProtocolError(String.valueOf(error.getMessage)))
         }
     }
   }
-
-  def trigger(
-    commandPath: List[String],
-    input: TypedSchemaValue,
-    stdin: Option[ToolInputStream]
-  ): Either[ToolRpcFailure, Unit] =
-    encodeInput(input).flatMap { encoded =>
-      try {
-        val endpoints = stdin.map(_ => ToolHostApi.createStdin())
-        endpoints.foreach { case (writer, _, closed) => pump(stdin.get, writer, closed) }
-        rpc.invoke(commandPath.toJSArray, encoded, endpoints.map(_._2).orUndefined)
-        Right(())
-      } catch {
-        case js.JavaScriptException(error)      => Left(ToolHostApi.decodeRpcFailure(error))
-        case scala.util.control.NonFatal(error) =>
-          Left(ToolRpcFailure.ProtocolError(String.valueOf(error.getMessage)))
-      }
-    }
 
   private def encodeInput(input: TypedSchemaValue): Either[ToolRpcFailure, JsTypedSchemaValue] =
     try Right(SchemaWireInterop.typedToJs(SchemaWire.typedSchemaValueToWit(input)))
@@ -267,7 +545,13 @@ private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) exten
     val acquisition                                                = source.stream.startAsync.start
     val reader                                                     = acquisition.toFuture
     val hostClosed: Future[Option[Either[ByteStreamFailure, Any]]] =
-      FutureInterop.fromPromise(closed.waitClosed()).map(_ => None)
+      try FutureInterop.fromPromise(closed.waitClosed()).map(_ => None)
+      catch {
+        case scala.util.control.NonFatal(error) =>
+          acquisition.cancel()
+          reader.foreach(active => AgentStreamOwnership.cleanup(active.close().toFuture))
+          throw error
+      }
 
     def cleanup(): Future[Unit] =
       reader.value match {
@@ -329,71 +613,69 @@ private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) exten
     }
 }
 
+/** Owns attachment targets until the native import takes them. */
+private final class ToolEndpointOwnership {
+  private var pending        = List.empty[js.Any]
+  def own(raw: js.Any): Unit = pending = raw :: pending
+  def moved(): Unit          = pending = Nil
+  def close(): Unit          = {
+    val abandoned = pending
+    pending = Nil
+    abandoned.foreach(raw => AgentStreamOwnership.cleanup { ToolHostApi.drop(raw); Future.successful(()) })
+  }
+}
+
 /**
- * Owns one host result observer, independently of invocation and output
- * lifetimes.
+ * Result delivery and explicit import cancellation do not own output readers.
  */
-private final class ToolResultObserver[A] {
+private[golem] final class ToolResultObserver[A] {
   private implicit val ec: scala.concurrent.ExecutionContext = ToolInvokerRuntime.executionContext
-  private var observer                                       = Option.empty[ToolHostApi.RawToolFutureInvokeResult]
+  private val cancellation                                   = new ImportCancellation
   private var detached                                       = false
-  private var disposed                                       = false
-  private var cancelled                                      = false
+  private var settled                                        = false
   private val delivered                                      = Promise[A]()
 
   val result: Future[A] = delivered.future
 
-  def complete(outcome: Try[A]): Unit = { delivered.tryComplete(outcome); () }
+  def complete(outcome: Try[A]): Unit = outcome match {
+    case Failure(_: ToolResultDetached) => ()
+    case _                              => settled = true; delivered.tryComplete(outcome); ()
+  }
+
+  def invoke(call: => js.Promise[JsInvocationResult]): js.Promise[JsInvocationResult] =
+    cancellation.run(call)
+
+  def checkCancellation(): Unit = cancellation.check()
 
   def cancel(): Unit =
-    if (!disposed) {
-      cancelled = true
-      observer.foreach(_.cancel())
-    }
+    if (!settled) cancellation.cancel()
 
   def detach(): Unit = {
-    detached = true
-    delivered.tryFailure(new ToolResultDetached)
+    if (!settled) {
+      detached = true
+      delivered.tryFailure(new ToolResultDetached)
+    }
     ()
   }
 
-  def observe(raw: ToolHostApi.RawToolFutureInvokeResult)(
+  def observe(raw: js.Promise[JsInvocationResult])(
     decode: JsInvocationResult => A,
     failure: Throwable => A,
     ownsCapabilities: A => Boolean,
     discard: A => Unit
   ): Future[A] = {
-    observer = Some(raw)
-    def dispose(): Unit = {
-      disposed = true
-      observer = None
-      val symbol = js.Dynamic.global.Symbol.selectDynamic("dispose")
-      val drop   = js.Dynamic.global.Reflect.applyDynamic("get")(raw, symbol)
-      drop.applyDynamic("call")(raw)
-      ()
-    }
-    val cancellation = Try(if (cancelled) raw.cancel())
-    if (detached) {
-      AgentStreamOwnership.cleanup { dispose(); Future.successful(()) }
-    } else {
-      val getting = cancellation match {
-        case Failure(error) => Future.failed(error)
-        case Success(_)     =>
-          try FutureInterop.fromPromise(raw.get())
-          catch { case scala.util.control.NonFatal(error) => Future.failed(error) }
+    val getting = FutureInterop.fromPromise(raw)
+    getting.onComplete { result =>
+      settled = true
+      val ownership = new AgentStreamOwnership
+      val decoded   = Try(AgentStreamOwnership.capture(ownership)(result.fold(failure, decode))).recover {
+        case scala.util.control.NonFatal(error) => AgentStreamOwnership.capture(ownership)(failure(error))
       }
-      getting.onComplete { result =>
-        val ownership = new AgentStreamOwnership
-        val decoded   = Try(AgentStreamOwnership.capture(ownership)(result.fold(failure, decode))).recover {
-          case scala.util.control.NonFatal(error) => AgentStreamOwnership.capture(ownership)(failure(error))
-        }
-        if (!detached && delivered.tryComplete(decoded) && decoded.toOption.exists(ownsCapabilities))
-          ownership.handoff()
-        else {
-          AgentStreamOwnership.cleanup { decoded.foreach(discard); Future.successful(()) }
-          AgentStreamOwnership.cleanup(ownership.close())
-        }
-        AgentStreamOwnership.cleanup { dispose(); Future.successful(()) }
+      if (!detached && delivered.tryComplete(decoded) && decoded.toOption.exists(ownsCapabilities))
+        ownership.handoff()
+      else {
+        AgentStreamOwnership.cleanup { decoded.foreach(discard); Future.successful(()) }
+        AgentStreamOwnership.cleanup(ownership.close())
       }
     }
     delivered.future

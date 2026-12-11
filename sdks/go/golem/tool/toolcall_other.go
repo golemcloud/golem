@@ -19,11 +19,17 @@ package tool
 import (
 	"fmt"
 	"io"
+	"time"
 
+	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 )
 
 // Off the wasm target there is no host to call through; see toolcall_wasm.go.
 func startToolCallHost(tool string, path []string, _ types.TypedSchemaValue, _ io.Reader, _ Streams) (toolCall, error) {
 	return toolCall{}, fmt.Errorf("golem: calling tool %s %s is only available inside a component", tool, commandLabel(path))
+}
+
+func admitToolCallHost(tool string, path []string, _ types.TypedSchemaValue, _ io.Reader, _ *time.Time) (link.InvocationOps, error) {
+	return link.InvocationOps{}, fmt.Errorf("golem: accepting tool %s %s is only available inside a component", tool, commandLabel(path))
 }

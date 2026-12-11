@@ -379,7 +379,7 @@ Transport disconnection is not represented by this message and only detaches.
 ```
 
 `invocationId` identifies the accepted invocation for the invocation API. It is
-`<tool>.<uuid>` for a standalone tool, including a host or MCP-imported tool, and
+`tool:<tool>.<uuid>` for a standalone tool, including a host or MCP-imported tool, and
 `<agentId>.<uuid>` for a hosted call. `agentId` remains the executor owner's
 lower-case version 8 UUID. `idempotencyKey` is the final invocation UUID and can
 differ from the request seed. Clients persist these identifiers with the session

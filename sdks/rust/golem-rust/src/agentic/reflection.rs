@@ -1139,21 +1139,46 @@ impl std::str::FromStr for InvocationId {
     }
 }
 
-/// Identifies an invocation and its agent. Its text form is `<agent-id>.<uuid>`, where
-/// `<agent-id>` is the agent ID as a UUID.
+/// The agent or standalone tool that owns an accepted invocation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum InvocationOwner {
+    Agent(AgentId),
+    Tool(String),
+}
+
+impl From<AgentId> for InvocationOwner {
+    fn from(agent_id: AgentId) -> Self {
+        Self::Agent(agent_id)
+    }
+}
+
+impl Display for InvocationOwner {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Agent(agent_id) => Display::fmt(&agent_id.uuid, f),
+            Self::Tool(name) => Display::fmt(name, f),
+        }
+    }
+}
+
+/// Identifies an invocation and its owner. The text form is `<agent-uuid>.<uuid>`
+/// or `tool:<tool-name>.<uuid>`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OwnedInvocationId {
-    agent_id: AgentId,
+    owner: InvocationOwner,
     id: InvocationId,
 }
 
 impl OwnedInvocationId {
-    pub fn new(agent_id: AgentId, id: InvocationId) -> Self {
-        Self { agent_id, id }
+    pub fn new(owner: impl Into<InvocationOwner>, id: InvocationId) -> Self {
+        Self {
+            owner: owner.into(),
+            id,
+        }
     }
 
-    pub fn agent_id(&self) -> &AgentId {
-        &self.agent_id
+    pub fn owner(&self) -> &InvocationOwner {
+        &self.owner
     }
 
     pub fn id(&self) -> InvocationId {
@@ -1161,16 +1186,23 @@ impl OwnedInvocationId {
     }
 
     fn from_wire(id: crate::schema::wit::wire::InvocationId) -> Result<Self, GolemReflectError> {
-        let agent_id = match id.owner {
-            crate::schema::wit::wire::InvocationOwner::Agent(agent_id) => AgentId::from(agent_id),
+        let owner = match id.owner {
+            crate::schema::wit::wire::InvocationOwner::Agent(agent_id) => {
+                InvocationOwner::Agent(AgentId::from(agent_id))
+            }
+            crate::schema::wit::wire::InvocationOwner::Tool(tool)
+                if crate::schema::tool::validation::is_valid_identifier(&tool) =>
+            {
+                InvocationOwner::Tool(tool)
+            }
             crate::schema::wit::wire::InvocationOwner::Tool(tool) => {
                 return Err(GolemReflectError::ProtocolError(format!(
-                    "the host returned an agent invocation owned by tool `{tool}`"
+                    "the host returned an invalid tool invocation owner `{tool}`"
                 )));
             }
         };
         Ok(Self::new(
-            agent_id,
+            owner,
             InvocationId(crate::wire_uuid_to_schema(id.id)),
         ))
     }
@@ -1179,7 +1211,14 @@ impl OwnedInvocationId {
 impl From<&OwnedInvocationId> for crate::schema::wit::wire::InvocationId {
     fn from(id: &OwnedInvocationId) -> Self {
         Self {
-            owner: crate::schema::wit::wire::InvocationOwner::Agent((&id.agent_id).into()),
+            owner: match &id.owner {
+                InvocationOwner::Agent(agent) => {
+                    crate::schema::wit::wire::InvocationOwner::Agent(agent.into())
+                }
+                InvocationOwner::Tool(tool) => {
+                    crate::schema::wit::wire::InvocationOwner::Tool(tool.clone())
+                }
+            },
             id: crate::schema_uuid_to_wire(id.id.0),
         }
     }
@@ -1187,7 +1226,10 @@ impl From<&OwnedInvocationId> for crate::schema::wit::wire::InvocationId {
 
 impl Display for OwnedInvocationId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}", self.agent_id.uuid, self.id)
+        match &self.owner {
+            InvocationOwner::Agent(agent) => write!(f, "{}.{}", agent.uuid, self.id),
+            InvocationOwner::Tool(tool) => write!(f, "tool:{tool}.{}", self.id),
+        }
     }
 }
 
@@ -1195,12 +1237,22 @@ impl std::str::FromStr for OwnedInvocationId {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let invalid =
-            || format!("invalid invocation id: expected <agent-uuid>.<uuid>, got {value}");
-        let (agent_id, id) = value.split_once('.').ok_or_else(invalid)?;
-        let agent_id = Uuid::parse_str(agent_id).map_err(|_| invalid())?;
+        let invalid = || {
+            format!(
+                "invalid invocation id: expected <agent-uuid>.<uuid> or tool:<tool-name>.<uuid>, got {value}"
+            )
+        };
+        let (owner, id) = value.rsplit_once('.').ok_or_else(invalid)?;
+        let owner = if let Some(tool) = owner.strip_prefix("tool:") {
+            if !crate::schema::tool::validation::is_valid_identifier(tool) {
+                return Err(invalid());
+            }
+            InvocationOwner::Tool(tool.to_string())
+        } else {
+            InvocationOwner::Agent(AgentId::new(Uuid::parse_str(owner).map_err(|_| invalid())?))
+        };
         let id = Uuid::parse_str(id).map_err(|_| invalid())?;
-        Ok(Self::new(AgentId::new(agent_id), InvocationId(id)))
+        Ok(Self::new(owner, InvocationId(id)))
     }
 }
 
@@ -1282,9 +1334,25 @@ impl From<host::InvocationStatus> for InvocationStatus {
 }
 
 type WireOutput = Option<crate::schema::wit::wire::SchemaValueTree>;
-type DecodeOutput<T> = Rc<dyn Fn(WireOutput) -> Result<T, GolemReflectError>>;
+pub(crate) type ToolWireResult = Result<
+    Option<crate::schema::wit::wire::TypedSchemaValue>,
+    crate::schema::wit::wire::ToolRpcError,
+>;
+type DecodeOutput<T> = Rc<dyn Fn(host::InvocationOutput) -> Result<T, GolemReflectError>>;
 
-/// The handle of an accepted invocation of an agent method, returned by `trigger` and
+fn decode_agent_output<T>(
+    output: host::InvocationOutput,
+    decode: &impl Fn(WireOutput) -> Result<T, GolemReflectError>,
+) -> Result<T, GolemReflectError> {
+    match output {
+        host::InvocationOutput::Agent(value) => decode(value),
+        host::InvocationOutput::Tool(_) => Err(GolemReflectError::ProtocolError(
+            "expected an agent invocation output, got tool".to_string(),
+        )),
+    }
+}
+
+/// The handle of an accepted invocation of an agent method or tool, returned by `trigger` and
 /// `schedule`.
 ///
 /// The ID only locates the invocation; it is not authority. Only the caller that started the
@@ -1294,9 +1362,9 @@ type DecodeOutput<T> = Rc<dyn Fn(WireOutput) -> Result<T, GolemReflectError>>;
 /// unfinished [`await_result`](Self::await_result), only detaches: the invocation keeps
 /// running.
 ///
-/// `trigger` and `schedule` reject a method whose input or output contains a stream, and they
-/// never lend a scope card to the callee. Use an awaited call for a streaming method or to lend
-/// a scope card.
+/// Agent `trigger` and `schedule` reject a method whose input or output contains a stream,
+/// and they never lend a scope card to the callee. Tool `trigger` supports stdin; tool
+/// `schedule` accepts structured input only. Tool output attachments are discarded.
 pub struct Invocation<T> {
     id: OwnedInvocationId,
     raw: host::Invocation,
@@ -1329,7 +1397,7 @@ impl<T> Invocation<T> {
         Ok(Self {
             id: OwnedInvocationId::from_wire(raw.id())?,
             raw,
-            decode: Rc::new(decode),
+            decode: Rc::new(move |output| decode_agent_output(output, &decode)),
         })
     }
 
@@ -1340,8 +1408,32 @@ impl<T> Invocation<T> {
         Self {
             id: id.clone(),
             raw: host::Invocation::get(&id.into()),
-            decode: Rc::new(decode),
+            decode: Rc::new(move |output| decode_agent_output(output, &decode)),
         }
+    }
+
+    pub(crate) fn from_tool(
+        raw: host::Invocation,
+        decode: impl Fn(ToolWireResult) -> T + 'static,
+    ) -> Result<Self, GolemReflectError> {
+        Ok(Self {
+            id: OwnedInvocationId::from_wire(raw.id())?,
+            raw,
+            decode: Rc::new(move |output| match output {
+                host::InvocationOutput::Tool(value) => Ok(decode(value)),
+                host::InvocationOutput::Agent(_) => Err(GolemReflectError::ProtocolError(
+                    "expected a tool invocation output, got agent".to_string(),
+                )),
+            }),
+        })
+    }
+
+    pub(crate) fn tool_from_id(
+        id: &OwnedInvocationId,
+        decode: impl Fn(ToolWireResult) -> T + 'static,
+    ) -> Self {
+        Self::from_tool(host::Invocation::get(&id.into()), decode)
+            .expect("an owned invocation ID is already validated")
     }
 
     /// The handle of an invocation that a generated client triggered or scheduled.
@@ -1677,7 +1769,7 @@ mod tests {
     use test_r::test;
 
     #[test]
-    fn invocation_id_text_form_is_agent_uuid_dot_invocation_uuid() {
+    fn invocation_ids_preserve_agent_and_standalone_tool_owners() {
         let agent_id = crate::AgentId::new(
             crate::Uuid::parse_str("4a2b9c1d-0e3f-8a4b-9c5d-6e7f8a9b0c1d").unwrap(),
         );
@@ -1689,8 +1781,46 @@ mod tests {
             "4a2b9c1d-0e3f-8a4b-9c5d-6e7f8a9b0c1d.0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c"
         );
         let parsed: super::OwnedInvocationId = text.parse().unwrap();
-        assert_eq!(parsed.agent_id(), &agent_id);
+        assert_eq!(parsed.owner(), &super::InvocationOwner::Agent(agent_id));
         assert_eq!(parsed.id(), super::InvocationId(uuid));
+        let tool: super::OwnedInvocationId =
+            "tool:image-transform.0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            tool.owner(),
+            &super::InvocationOwner::Tool("image-transform".to_string())
+        );
+        assert_eq!(
+            tool.to_string(),
+            "tool:image-transform.0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c"
+        );
+        let uuid_tool = super::OwnedInvocationId::new(
+            super::InvocationOwner::Tool("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into()),
+            super::InvocationId(uuid),
+        );
+        for id in [&parsed, &tool, &uuid_tool] {
+            let reconstructed = id.to_string().parse::<super::OwnedInvocationId>().unwrap();
+            assert_eq!(reconstructed, *id);
+            assert_eq!(
+                super::OwnedInvocationId::from_wire((&reconstructed).into()).unwrap(),
+                *id
+            );
+            assert_eq!(super::OwnedInvocationId::from_wire(id.into()).unwrap(), *id);
+        }
+        for owner in [
+            "",
+            "Invalid",
+            "image--transform",
+            "image-",
+            "image.transform",
+        ] {
+            assert!(
+                format!("tool:{owner}.{uuid}")
+                    .parse::<super::OwnedInvocationId>()
+                    .is_err()
+            );
+        }
         assert_eq!(
             parsed
                 .id()

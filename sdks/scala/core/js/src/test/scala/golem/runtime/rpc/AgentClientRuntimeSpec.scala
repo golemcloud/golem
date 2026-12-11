@@ -386,7 +386,10 @@ object AgentClientRuntimeSpec extends ZIOSpecDefault {
     val agentId = golem.AgentId(java.util.UUID.fromString("0a1b2c3d-4e5f-8a6b-9c7d-0e1f2a3b4c5d"))
     InvocationMetadata(
       agentId,
-      golem.InvocationId(agentId, java.util.UUID.fromString("3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9"))
+      golem.InvocationId(
+        golem.InvocationId.Owner.Agent(agentId),
+        java.util.UUID.fromString("3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9")
+      )
     )
   }
 
@@ -419,7 +422,7 @@ object AgentClientRuntimeSpec extends ZIOSpecDefault {
     private def handle(): Invocation[Option[JsSchemaValueTree]] =
       Invocation(
         started.invocationId,
-        new Invocation.Backend {
+        new Invocation.Backend[Option[JsSchemaValueTree]] {
           def status(): Future[InvocationStatus]            = Future.successful(InvocationStatus.Pending)
           def awaitRaw(): Future[Option[JsSchemaValueTree]] = Future.successful(handleResult)
           def cancel(): Future[Boolean]                     = Future.successful(true)

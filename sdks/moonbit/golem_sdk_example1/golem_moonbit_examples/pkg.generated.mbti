@@ -141,8 +141,11 @@ pub(all) struct CanonicalBigBoundClient {
 }
 pub async fn CanonicalBigBoundClient::canonical_big_bound(Self, UInt64?) -> Result[Unit, @tool.ToolError[CanonicalGrepError]]
 pub fn CanonicalBigBoundClient::drop(Self) -> Unit
+pub fn CanonicalBigBoundClient::get_canonical_big_bound_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalGrepError]]]
 pub fn CanonicalBigBoundClient::new() -> Self
 pub fn CanonicalBigBoundClient::new_for(String) -> Self
+pub async fn CanonicalBigBoundClient::schedule_canonical_big_bound(Self, @system-clock.Instant, UInt64?) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalGrepError]]], @tool.ToolError[CanonicalGrepError]]
+pub async fn CanonicalBigBoundClient::trigger_canonical_big_bound(Self, UInt64?) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalGrepError]]], @tool.ToolError[CanonicalGrepError]]
 
 type CanonicalCommitError
 pub impl @tool-core.ToolErrorSchema for CanonicalCommitError
@@ -170,11 +173,17 @@ pub(all) struct CanonicalGitClient {
 }
 pub async fn CanonicalGitClient::commit(Self, UInt32, @schema.Path, Bool, Map[String, String], String, String?, Bool, Bool, Bool, CanonicalGitOutputMode) -> Result[CanonicalCommitResult, @tool.ToolError[CanonicalCommitError]]
 pub fn CanonicalGitClient::drop(Self) -> Unit
+pub fn CanonicalGitClient::get_commit_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[CanonicalCommitResult, @tool.ToolError[CanonicalCommitError]]]
+pub fn CanonicalGitClient::get_log_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Array[CanonicalLogEntry], @tool.ToolError[CanonicalLogError]]]
 pub async fn CanonicalGitClient::log(Self, Int64?, @schema.Datetime?, @schema.Datetime?, Array[String], Array[String], Bool, Bool, Bool, Bool, Array[@schema.Path]) -> Result[Array[CanonicalLogEntry], @tool.ToolError[CanonicalLogError]]
 pub fn CanonicalGitClient::new() -> Self
 pub fn CanonicalGitClient::new_for(String) -> Self
 pub fn CanonicalGitClient::remote(Self, UInt32, @schema.Path, Bool, Map[String, String]) -> CanonicalGitRemoteClient
+pub async fn CanonicalGitClient::schedule_commit(Self, @system-clock.Instant, UInt32, @schema.Path, Bool, Map[String, String], String, String?, Bool, Bool, Bool, CanonicalGitOutputMode) -> Result[@rpc.Invocation[Result[CanonicalCommitResult, @tool.ToolError[CanonicalCommitError]]], @tool.ToolError[CanonicalCommitError]]
+pub async fn CanonicalGitClient::schedule_log(Self, @system-clock.Instant, Int64?, @schema.Datetime?, @schema.Datetime?, Array[String], Array[String], Bool, Bool, Bool, Bool, Array[@schema.Path]) -> Result[@rpc.Invocation[Result[Array[CanonicalLogEntry], @tool.ToolError[CanonicalLogError]]], @tool.ToolError[CanonicalLogError]]
 pub fn CanonicalGitClient::stash(Self, UInt32, @schema.Path) -> CanonicalGitStashClient
+pub async fn CanonicalGitClient::trigger_commit(Self, UInt32, @schema.Path, Bool, Map[String, String], String, String?, Bool, Bool, Bool, CanonicalGitOutputMode) -> Result[@rpc.Invocation[Result[CanonicalCommitResult, @tool.ToolError[CanonicalCommitError]]], @tool.ToolError[CanonicalCommitError]]
+pub async fn CanonicalGitClient::trigger_log(Self, Int64?, @schema.Datetime?, @schema.Datetime?, Array[String], Array[String], Bool, Bool, Bool, Bool, Array[@schema.Path]) -> Result[@rpc.Invocation[Result[Array[CanonicalLogEntry], @tool.ToolError[CanonicalLogError]]], @tool.ToolError[CanonicalLogError]]
 
 #derive(Eq)
 pub(all) enum CanonicalGitOutputMode {
@@ -194,8 +203,17 @@ pub(all) struct CanonicalGitRemoteClient {
 }
 pub async fn CanonicalGitRemoteClient::add(Self, String, @schema.Url, Array[String], String?, Bool, Bool) -> Result[Unit, @tool.ToolError[CanonicalRemoteError]]
 pub fn CanonicalGitRemoteClient::drop(Self) -> Unit
+pub fn CanonicalGitRemoteClient::get_add_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalRemoteError]]]
+pub fn CanonicalGitRemoteClient::get_remove_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalRemoteError]]]
+pub fn CanonicalGitRemoteClient::get_set_url_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalSetUrlError]]]
 pub async fn CanonicalGitRemoteClient::remove(Self, String) -> Result[Unit, @tool.ToolError[CanonicalRemoteError]]
+pub async fn CanonicalGitRemoteClient::schedule_add(Self, @system-clock.Instant, String, @schema.Url, Array[String], String?, Bool, Bool) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalRemoteError]]], @tool.ToolError[CanonicalRemoteError]]
+pub async fn CanonicalGitRemoteClient::schedule_remove(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalRemoteError]]], @tool.ToolError[CanonicalRemoteError]]
+pub async fn CanonicalGitRemoteClient::schedule_set_url(Self, @system-clock.Instant, String, @schema.Url, @schema.Url?, Bool, Bool, Bool) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalSetUrlError]]], @tool.ToolError[CanonicalSetUrlError]]
 pub async fn CanonicalGitRemoteClient::set_url(Self, String, @schema.Url, @schema.Url?, Bool, Bool, Bool) -> Result[Unit, @tool.ToolError[CanonicalSetUrlError]]
+pub async fn CanonicalGitRemoteClient::trigger_add(Self, String, @schema.Url, Array[String], String?, Bool, Bool) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalRemoteError]]], @tool.ToolError[CanonicalRemoteError]]
+pub async fn CanonicalGitRemoteClient::trigger_remove(Self, String) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalRemoteError]]], @tool.ToolError[CanonicalRemoteError]]
+pub async fn CanonicalGitRemoteClient::trigger_set_url(Self, String, @schema.Url, @schema.Url?, Bool, Bool, Bool) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalSetUrlError]]], @tool.ToolError[CanonicalSetUrlError]]
 
 pub(all) struct CanonicalGitStashClient {
   client : @tool.ToolClient
@@ -203,8 +221,17 @@ pub(all) struct CanonicalGitStashClient {
 }
 pub async fn CanonicalGitStashClient::apply(Self, String?, UInt32?) -> Result[Unit, @tool.ToolError[CanonicalStashError]]
 pub fn CanonicalGitStashClient::drop(Self) -> Unit
+pub fn CanonicalGitStashClient::get_apply_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalStashError]]]
+pub fn CanonicalGitStashClient::get_pop_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalStashError]]]
+pub fn CanonicalGitStashClient::get_stash_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalStashError]]]
 pub async fn CanonicalGitStashClient::pop(Self, String?, UInt32?) -> Result[Unit, @tool.ToolError[CanonicalStashError]]
+pub async fn CanonicalGitStashClient::schedule_apply(Self, @system-clock.Instant, String?, UInt32?) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalStashError]]], @tool.ToolError[CanonicalStashError]]
+pub async fn CanonicalGitStashClient::schedule_pop(Self, @system-clock.Instant, String?, UInt32?) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalStashError]]], @tool.ToolError[CanonicalStashError]]
+pub async fn CanonicalGitStashClient::schedule_stash(Self, @system-clock.Instant, String, Bool) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalStashError]]], @tool.ToolError[CanonicalStashError]]
 pub async fn CanonicalGitStashClient::stash(Self, String, Bool) -> Result[Unit, @tool.ToolError[CanonicalStashError]]
+pub async fn CanonicalGitStashClient::trigger_apply(Self, String?, UInt32?) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalStashError]]], @tool.ToolError[CanonicalStashError]]
+pub async fn CanonicalGitStashClient::trigger_pop(Self, String?, UInt32?) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalStashError]]], @tool.ToolError[CanonicalStashError]]
+pub async fn CanonicalGitStashClient::trigger_stash(Self, String, Bool) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[CanonicalStashError]]], @tool.ToolError[CanonicalStashError]]
 
 type CanonicalGrep
 pub fn CanonicalGrep::canonical_grep(Bool, CanonicalGrepColorMode, String, Array[String], UInt32?, Array[@schema.Path], @async-core.Stream[Byte], @tool.ProviderOutput) -> Result[Array[CanonicalGrepHit], CanonicalGrepError]
@@ -213,11 +240,16 @@ pub fn CanonicalGrep::replace(Bool, CanonicalGrepColorMode, String, String, Arra
 pub(all) struct CanonicalGrepClient {
   client : @tool.ToolClient
 }
-pub fn CanonicalGrepClient::canonical_grep(Self, Bool, CanonicalGrepColorMode, String, Array[String], UInt32?, Array[@schema.Path], @async-core.Stream[Byte]) -> Result[@tool.TypedToolInvocation[Array[CanonicalGrepHit], CanonicalGrepError], @tool.ToolError[CanonicalGrepError]]
+pub async fn CanonicalGrepClient::canonical_grep(Self, Bool, CanonicalGrepColorMode, String, Array[String], UInt32?, Array[@schema.Path], @async-core.Stream[Byte]) -> Result[@tool.TypedToolInvocation[Array[CanonicalGrepHit], CanonicalGrepError], @tool.ToolError[CanonicalGrepError]]
 pub fn CanonicalGrepClient::drop(Self) -> Unit
+pub fn CanonicalGrepClient::get_canonical_grep_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Array[CanonicalGrepHit], @tool.ToolError[CanonicalGrepError]]]
+pub fn CanonicalGrepClient::get_replace_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[UInt64, @tool.ToolError[CanonicalGrepError]]]
 pub fn CanonicalGrepClient::new() -> Self
 pub fn CanonicalGrepClient::new_for(String) -> Self
 pub async fn CanonicalGrepClient::replace(Self, CanonicalGrepColorMode, Bool, String, String, Array[@schema.Path]) -> Result[UInt64, @tool.ToolError[CanonicalGrepError]]
+pub async fn CanonicalGrepClient::schedule_replace(Self, @system-clock.Instant, CanonicalGrepColorMode, Bool, String, String, Array[@schema.Path]) -> Result[@rpc.Invocation[Result[UInt64, @tool.ToolError[CanonicalGrepError]]], @tool.ToolError[CanonicalGrepError]]
+pub async fn CanonicalGrepClient::trigger_canonical_grep(Self, Bool, CanonicalGrepColorMode, String, Array[String], UInt32?, Array[@schema.Path], @async-core.Stream[Byte]) -> Result[@rpc.Invocation[Result[Array[CanonicalGrepHit], @tool.ToolError[CanonicalGrepError]]], @tool.ToolError[CanonicalGrepError]]
+pub async fn CanonicalGrepClient::trigger_replace(Self, CanonicalGrepColorMode, Bool, String, String, Array[@schema.Path]) -> Result[@rpc.Invocation[Result[UInt64, @tool.ToolError[CanonicalGrepError]]], @tool.ToolError[CanonicalGrepError]]
 
 #derive(Eq)
 pub(all) enum CanonicalGrepColorMode {
@@ -457,17 +489,28 @@ pub(all) struct MoonbitReflectionTestClient {
 pub async fn MoonbitReflectionTestClient::canonical_values(Self, Int64, UInt64, @schema.Duration, @schema.Quantity[ReflectionMeters], String?) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
 pub fn MoonbitReflectionTestClient::drop(Self) -> Unit
 pub async fn MoonbitReflectionTestClient::echo(Self, String) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub fn MoonbitReflectionTestClient::get_canonical_values_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn MoonbitReflectionTestClient::get_echo_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn MoonbitReflectionTestClient::get_optional_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
 pub fn MoonbitReflectionTestClient::new() -> Self
 pub fn MoonbitReflectionTestClient::new_for(String) -> Self
 pub async fn MoonbitReflectionTestClient::optional(Self, String?) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn MoonbitReflectionTestClient::schedule_canonical_values(Self, @system-clock.Instant, Int64, UInt64, @schema.Duration, @schema.Quantity[ReflectionMeters], String?) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn MoonbitReflectionTestClient::schedule_echo(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn MoonbitReflectionTestClient::schedule_optional(Self, @system-clock.Instant, String?) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn MoonbitReflectionTestClient::trigger_canonical_values(Self, Int64, UInt64, @schema.Duration, @schema.Quantity[ReflectionMeters], String?) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn MoonbitReflectionTestClient::trigger_echo(Self, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn MoonbitReflectionTestClient::trigger_optional(Self, String?) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
 
 pub(all) struct MoonbitStreamingClient {
   client : @tool.ToolClient
 }
 pub fn MoonbitStreamingClient::drop(Self) -> Unit
+pub fn MoonbitStreamingClient::get_stream_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[UInt64, @tool.ToolError[@tool-core.NoToolError]]]
 pub fn MoonbitStreamingClient::new() -> Self
 pub fn MoonbitStreamingClient::new_for(String) -> Self
-pub fn MoonbitStreamingClient::stream(Self, String, @async-core.Stream[Byte]) -> Result[@tool.TypedToolInvocation[UInt64, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn MoonbitStreamingClient::stream(Self, String, @async-core.Stream[Byte]) -> Result[@tool.TypedToolInvocation[UInt64, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn MoonbitStreamingClient::trigger_stream(Self, String, @async-core.Stream[Byte]) -> Result[@rpc.Invocation[Result[UInt64, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
 
 type MultipartIndex
 pub fn MultipartIndex::append(Self, Bytes) -> Int32

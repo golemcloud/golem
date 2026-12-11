@@ -16,7 +16,9 @@ package golem
 
 import (
 	"fmt"
+	"net/url"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
@@ -24,7 +26,7 @@ import (
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	clock "github.com/golemcloud/golem/sdks/go/golem/internal/wit/wasi_clocks_0_3_0_system_clock"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Cross-agent calls hang off the method descriptor rather than the client:
@@ -289,22 +291,42 @@ func decodeOutput[Out any](target, method string, out witTypes.Option[types.Sche
 // invocation identity and scheduling
 // ---------------------------------------------------------------------------
 
-// InvocationID identifies one invocation: the agent that runs it and a UUID.
-// Its text form, from String, is <agent-id>.<uuid>, where both parts are
-// UUIDs.
+// InvocationID identifies hosted work by agent ID and standalone work by tool
+// name. UUID identifies the accepted invocation within that owner.
 type InvocationID struct {
 	AgentID AgentID
-	UUID    UUID
+	// ToolName is set for a standalone tool owner instead of AgentID.
+	ToolName string
+	UUID     UUID
 }
 
-// String returns the text form <agent-id>.<uuid>.
-func (id InvocationID) String() string { return id.AgentID.String() + "." + id.UUID.String() }
+// String returns <agent-id>.<uuid> or tool:<escaped-name>.<uuid>.
+func (id InvocationID) String() string {
+	if id.ToolName != "" {
+		return "tool:" + url.PathEscape(id.ToolName) + "." + id.UUID.String()
+	}
+	return id.AgentID.String() + "." + id.UUID.String()
+}
 
-// ParseInvocationID reads the text form of an [InvocationID]: two hyphenated
-// UUIDs separated by a ".".
+// ParseInvocationID reads the text form of hosted or standalone work.
 func ParseInvocationID(s string) (InvocationID, error) {
 	invalid := func(reason string) (InvocationID, error) {
 		return InvocationID{}, fmt.Errorf("golem: invalid invocation id %q: %s", s, reason)
+	}
+	if strings.HasPrefix(s, "tool:") {
+		separator := len(s) - 37
+		if separator <= 5 || s[separator] != '.' {
+			return invalid("expected tool:<name>.<uuid>")
+		}
+		name, err := url.PathUnescape(s[5:separator])
+		if err != nil || name == "" {
+			return invalid("expected tool:<name>.<uuid>")
+		}
+		uuid, err := ParseUUID(s[separator+1:])
+		if err != nil {
+			return invalid(err.Error())
+		}
+		return InvocationID{ToolName: name, UUID: uuid}, nil
 	}
 	const uuidLen = 36
 	if len(s) != 2*uuidLen+1 || s[uuidLen] != '.' {
@@ -337,16 +359,18 @@ func invocationMetadataFrom(m host.InvocationMetadata) InvocationMetadata {
 	}
 }
 
-// invocationIDFromWit reads the ID of an agent invocation. An agent method
-// invocation always belongs to an agent, so another owner is a broken host.
+// invocationIDFromWit reads hosted and standalone invocation owners.
 func invocationIDFromWit(id types.InvocationId) InvocationID {
-	if id.Owner.Tag() != types.InvocationOwnerAgent {
-		panic(fmt.Errorf("golem: the host returned an agent invocation that a tool owns (%q)", id.Owner.Tool()))
+	if id.Owner.Tag() == types.InvocationOwnerTool {
+		return InvocationID{ToolName: id.Owner.Tool(), UUID: uuidFromWit(id.Id)}
 	}
 	return InvocationID{AgentID: agentIDFromWit(id.Owner.Agent()), UUID: uuidFromWit(id.Id)}
 }
 
 func invocationIDToWit(id InvocationID) types.InvocationId {
+	if id.ToolName != "" {
+		return types.InvocationId{Owner: types.MakeInvocationOwnerTool(id.ToolName), Id: uuidToWit(id.UUID)}
+	}
 	return types.InvocationId{
 		Owner: types.MakeInvocationOwnerAgent(agentIDToWit(id.AgentID)),
 		Id:    uuidToWit(id.UUID),

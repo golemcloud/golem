@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import type { AgentId as RawAgentId, Uuid as RawUuid } from 'golem:core/types@2.0.0';
+import type { Uuid as RawUuid } from 'golem:core/types@2.0.0';
 import type { InvocationMetadata as HostInvocationMetadata } from 'golem:agent/host@2.0.0';
 import { AgentId } from './agentId';
 import { Uuid } from './uuid';
@@ -30,25 +30,56 @@ function parseUuidText(text: string, what: string): Uuid {
 }
 
 /**
- * Identifies one invocation of an agent: the agent's ID together with the invocation's UUID.
- * The text form is `<agent-id>.<uuid>`, where both parts are UUIDs.
+ * Identifies one invocation by its host-issued owner and UUID. Agent owners use
+ * `<agent-id>.<uuid>`; tool owners use `tool:<percent-encoded-name>.<uuid>`.
  */
 export class InvocationId {
-  readonly agentId: AgentId;
+  readonly owner:
+    | { readonly tag: 'agent'; readonly val: AgentId }
+    | { readonly tag: 'tool'; readonly val: string };
   readonly uuid: Uuid;
 
-  constructor(agentId: AgentId, uuid: RawUuid) {
-    this.agentId = AgentId.parse(agentId);
+  constructor(owner: AgentId | { readonly tool: string }, uuid: RawUuid) {
+    this.owner = Object.freeze(
+      typeof owner === 'string'
+        ? { tag: 'agent' as const, val: AgentId.parse(owner) }
+        : { tag: 'tool' as const, val: owner.tool },
+    );
     this.uuid = Uuid.from(uuid);
   }
 
-  /** Formats the invocation ID as `<agent-id>.<uuid>`. */
-  toString(): string {
-    return `${this.agentId}.${this.uuid.toString()}`;
+  get agentId(): AgentId {
+    if (this.owner.tag !== 'agent') throw new Error('The invocation has a tool owner');
+    return this.owner.val;
   }
 
-  /** Parses the `<agent-id>.<uuid>` text form. */
+  toWit(): import('golem:core/types@2.0.0').InvocationId {
+    return {
+      owner:
+        this.owner.tag === 'agent'
+          ? { tag: 'agent', val: AgentId.toWit(this.owner.val) }
+          : this.owner,
+      id: this.uuid,
+    };
+  }
+
+  /** Formats the owner and invocation UUID. */
+  toString(): string {
+    const owner =
+      this.owner.tag === 'agent' ? this.owner.val : `tool:${encodeURIComponent(this.owner.val)}`;
+    return `${owner}.${this.uuid.toString()}`;
+  }
+
+  /** Parses an agent-owned or tool-owned invocation ID. */
   static parse(value: string): InvocationId {
+    if (value.startsWith('tool:')) {
+      const separator = value.length - UUID_TEXT_LENGTH - 1;
+      if (value[separator] !== '.') throw new Error('Invalid tool invocation ID');
+      return new InvocationId(
+        { tool: decodeURIComponent(value.slice(5, separator)) },
+        parseUuidText(value.slice(separator + 1), 'UUID'),
+      );
+    }
     if (value.length !== 2 * UUID_TEXT_LENGTH + 1 || value[UUID_TEXT_LENGTH] !== '.') {
       throw new Error(`Invalid invocation ID: expected <agent-id>.<uuid>, got ${value}`);
     }

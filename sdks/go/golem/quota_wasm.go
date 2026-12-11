@@ -20,7 +20,7 @@ import (
 	"time"
 
 	quota "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_quota_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 func hostNewQuotaToken(resourceName string, expectedUse uint64) QuotaToken {

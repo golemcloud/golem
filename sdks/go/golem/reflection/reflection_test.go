@@ -32,7 +32,7 @@ import (
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 type GreeterID struct{ Name string }
@@ -286,8 +286,8 @@ func (f *fakeRPC) ops() link.InvocationOps {
 			Owner: types.MakeInvocationOwnerAgent(types.AgentId{Uuid: engine.UUIDToWit(greeterID.UUID())}),
 			Id:    engine.UUIDToWit(fakeID.InvocationID.UUID),
 		},
-		Await: func() witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError] {
-			return witTypes.Ok[witTypes.Option[types.SchemaValueTree], host.RpcError](f.result())
+		Await: func() witTypes.Result[types.InvocationOutput, host.RpcError] {
+			return witTypes.Ok[types.InvocationOutput, host.RpcError](types.MakeInvocationOutputAgent(f.result()))
 		},
 		Cancel: func() witTypes.Result[bool, host.RpcError] {
 			first := !f.cancelled

@@ -21,5 +21,6 @@ _build/
 !/**/moon.pkg
 !/**/stub.mbt
 !/**/stream_transfer.mbt
+!/**/component_task.mbt
 !/**/*_test.mbt
 !/**/*_wbtest.mbt

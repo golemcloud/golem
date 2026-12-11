@@ -22,7 +22,19 @@ fn run_tool_client_stream_async(body : async () -> Unit) -> Unit raise {
 extern "wasm" fn reset_tool_client_resource_drop_counts() = "golem:test" "reset-resource-drop-counts"
 
 ///|
-extern "wasm" fn tool_client_resource_drop_count(kind : Int32) -> Int32 = "golem:test" "resource-drop-count"
+extern "wasm" fn tool_client_host_count(kind : Int32) -> Int32 = "golem:test" "resource-drop-count"
+
+///|
+// Local counters 4 and 5 track native terminals and canonical cancellation.
+fn tool_client_resource_drop_count(kind : Int32) -> Int32 {
+  tool_client_host_count(
+    match kind {
+      4 => 10
+      5 => 9
+      _ => kind
+    },
+  )
+}
 
 ///|
 extern "wasm" fn set_tool_client_stream_host_mode(mode : Int32) = "golem:test" "set-schema-value-stream-host-mode"
@@ -74,9 +86,9 @@ fn empty_tool_input() -> @types.TypedSchemaValue raise {
 }
 
 ///|
-fn start_output_invocation(
+async fn start_output_invocation(
   client : ToolClient,
-) -> ToolInvocation[NoToolError] raise {
+) -> ToolInvocation[NoToolError] {
   match
     client.start(["stream"], empty_tool_input(), None, true, false, fn(_, _) {
       None
@@ -226,7 +238,7 @@ test "client input encoding preserves cancellation and drops input and stdin" {
 ///|
 test "explicit invocation cancellation is distinct from observer and output drop" {
   reset_tool_client_resource_drop_counts()
-  set_tool_client_host_mode(1)
+  set_tool_client_host_mode(9)
   defer set_tool_client_host_mode(0)
   run_tool_client_stream_async(async fn() {
     let created : Result[ToolClient, ToolError[NoToolError]] = ToolClient::try_new(
@@ -239,13 +251,13 @@ test "explicit invocation cancellation is distinct from observer and output drop
     defer client.drop()
     let invocation = start_output_invocation(client)
     invocation.cancel()
-    assert_eq(tool_client_resource_drop_count(5), 1)
     assert_eq(tool_client_resource_drop_count(4), 0)
     assert_eq(tool_client_resource_drop_count(6), 0)
     match invocation.get() {
       Err(ToolError::Rpc(RpcError::Cancelled)) => ()
       _ => fail("explicit cancellation did not select cancelled result")
     }
+    assert_eq(tool_client_resource_drop_count(5), 1)
     invocation.drop()
   })
   assert_eq(tool_client_resource_drop_count(4), 1)
@@ -253,29 +265,21 @@ test "explicit invocation cancellation is distinct from observer and output drop
 }
 
 ///|
-test "dropping a raw result observer does not cancel its output reader" {
+test "cancelling a completed native operation preserves its immutable terminal" {
   reset_tool_client_resource_drop_counts()
   set_tool_client_host_mode(2)
   defer set_tool_client_host_mode(0)
   run_tool_client_stream_async(async fn() {
-    let rpc = match @toolHost.ToolRpc::create("terminal-test") {
-      Ok(rpc) => rpc
-      Err(_) => fail("failed to create raw tool client")
-    }
-    defer rpc.drop()
-    let (target, output) = @toolHost.create_output()
-    let observer = rpc.async_invoke_and_await(
-      ["stream"],
-      empty_tool_input(),
-      None,
-      Some(target),
-      None,
-    )
-    observer.drop()
+    let client = ToolClient::new("terminal-test")
+    defer client.drop()
+    let invocation = start_output_invocation(client)
+    assert_true(invocation.get() is Ok(_))
+    invocation.cancel()
+    assert_true(invocation.get() is Ok(_))
     assert_eq(tool_client_resource_drop_count(4), 1)
     assert_eq(tool_client_resource_drop_count(5), 0)
     assert_eq(tool_client_resource_drop_count(6), 0)
-    output.drop()
+    invocation.drop()
     assert_eq(tool_client_resource_drop_count(6), 1)
   })
 }
@@ -384,7 +388,6 @@ test "detach during get rejects late delivery and disposes only after the host b
           if cancelled {
             get.cancel()
             invocation.cancel()
-            assert_eq(tool_client_resource_drop_count(5), 1)
           }
           try get.wait() catch {
             @async-core.TaskCancelled::TaskCancelled => assert_true(cancelled)
@@ -402,20 +405,20 @@ test "detach during get rejects late delivery and disposes only after the host b
             is Err(Rpc(Protocol("result observer was detached"))),
           )
         })
-        assert_eq(tool_client_resource_drop_count(0), 1)
-        assert_eq(tool_client_resource_drop_count(4), 1)
-        invocation.cancel()
-        assert_eq(
-          tool_client_resource_drop_count(5),
-          if cancelled {
-            1
-          } else {
-            0
-          },
-        )
+        // Detached observation settles as component-owned work, after this
+        // caller returns to the component scheduler.
         invocation.drop()
       })
       assert_eq(tool_client_resource_drop_count(0), 1)
+      assert_eq(tool_client_resource_drop_count(4), 1)
+      assert_eq(
+        tool_client_resource_drop_count(5),
+        if cancelled {
+          1
+        } else {
+          0
+        },
+      )
       assert_eq(tool_client_resource_drop_count(6), 1)
     }
   }
@@ -496,7 +499,7 @@ test "permanent output close and result detach leave sibling bytes and invocatio
       if !detach {
         assert_true(invocation.get() is Ok(_))
         invocation.cancel()
-        assert_eq(tool_client_resource_drop_count(5), 1)
+        assert_eq(tool_client_resource_drop_count(5), 0)
       }
       invocation.drop()
     })

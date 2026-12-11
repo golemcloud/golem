@@ -31,7 +31,7 @@ use super::{
     cleanup_failed_tool_dispatch, close_stdin, decode_tool_terminal, decode_typed_tool_value,
     durability, join_or_park_at_runtime_shutdown, mcp, observe_tool_invoke_plans, oneshot,
     operation, record_tool_rejection_access, reject_output, resolve_tool_command,
-    run_guest_call_settled, spawn_tool_execution, tool_target, validate_stream_attachments,
+    run_guest_call_settled, tool_target, validate_stream_attachments,
 };
 use golem_common::model::caller::Caller;
 
@@ -82,6 +82,30 @@ pub(super) fn caller_tool_owner(
         component: component.clone(),
         tool: tool_name.to_string(),
     }
+}
+
+pub(super) fn tool_permission_target<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
+    tool_name: &ToolName,
+    command_path: &[String],
+    args: Vec<super::ToolArgPattern<super::ToolInvocationValue>>,
+    definition: &Tool,
+) -> Result<
+    golem_common::model::card::PermissionTarget,
+    crate::durable_host::authorization::targets::TargetError,
+> {
+    accessor.with_tool(|mut access| {
+        let component = access.get().owner_component_metadata();
+        let owner = caller_tool_owner(
+            &component.account_email,
+            &component.application_name,
+            &component.environment_name,
+            &component.component_name,
+            tool_name,
+        );
+        let path = command_path.iter().map(String::as_str).collect::<Vec<_>>();
+        tool_target(owner, &path, args, Some(definition))
+    })
 }
 
 impl ToolCallTarget {
@@ -590,23 +614,13 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
     // Every live admission is authorized, including middleware `Underlying` calls: the
     // capability only makes the next layer reachable, so the command and arguments that layer
     // receives after boundary projection must also be permitted under the logical tool name.
-    let permission_target = accessor.with_tool(|mut access| {
-        let component = access.get().owner_component_metadata();
-        let owner = caller_tool_owner(
-            &component.account_email,
-            &component.application_name,
-            &component.environment_name,
-            &component.component_name,
-            &tool_name,
-        );
-        let command_path = command_path.iter().map(String::as_str).collect::<Vec<_>>();
-        tool_target(
-            owner,
-            &command_path,
-            descriptor.args.clone(),
-            Some(&effective_definition),
-        )
-    });
+    let permission_target = tool_permission_target(
+        accessor,
+        &tool_name,
+        &command_path,
+        descriptor.args.clone(),
+        &effective_definition,
+    );
     let permission_target = match permission_target {
         Ok(target) => target,
         Err(error) => {
@@ -700,6 +714,38 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
 }
 
 pub async fn dispatch_tool_attempt<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
+    attempt: ToolInvocationAttempt,
+    command_path: Vec<String>,
+    stdin: Option<ToolCallStdin>,
+    has_stdout: bool,
+    has_stderr: bool,
+    call_mode: EntityCallMode,
+    pinned_activation: Option<Arc<ToolActivationSnapshot>>,
+    caller: Caller,
+    env_overlay: Option<EnvOverlay>,
+) -> anyhow::Result<ToolCallDispatch> {
+    let input = super::endpoints::ToolAdmissionInput::new(accessor, attempt.input.as_ref().ok());
+    let result = dispatch_tool_attempt_inner(
+        accessor,
+        attempt,
+        command_path,
+        stdin,
+        has_stdout,
+        has_stderr,
+        call_mode,
+        pinned_activation,
+        caller,
+        env_overlay,
+    )
+    .await;
+    if matches!(&result, Ok(ToolCallDispatch::Accepted(_))) {
+        input.disarm();
+    }
+    result
+}
+
+async fn dispatch_tool_attempt_inner<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     attempt: ToolInvocationAttempt,
     command_path: Vec<String>,
@@ -1024,6 +1070,8 @@ where
     let stdout_rep = stdout.as_ref().map(Resource::rep);
     let stderr_rep = stderr.as_ref().map(Resource::rep);
     let admission_activity = tool_admission_activity(accessor);
+    let endpoints =
+        super::endpoints::ToolAdmissionEndpoints::new(accessor, stdin_rep, stdout_rep, stderr_rep)?;
     let dispatch = dispatch_tool_call(
         accessor,
         ToolCallTarget::Ambient(rpc),
@@ -1035,6 +1083,7 @@ where
         EntityCallMode::Synchronous,
     )
     .await;
+    endpoints.disarm();
     let response = match dispatch {
         Err(error) => {
             return Err(cleanup_failed_tool_dispatch(
@@ -1049,23 +1098,29 @@ where
                 *response
             }
             ToolCallDispatch::Accepted(accepted) => {
-                let execution = spawn_tool_execution(accessor, *accepted, stdout, stderr).await?;
+                let (execution, cancellation) = super::execution::spawn_synchronous_tool_execution(
+                    accessor, *accepted, stdout, stderr,
+                )
+                .await?;
                 drop(admission_activity);
-                return observe_tool_invoke_plans(
+                let response = observe_tool_invoke_plans(
                     accessor,
                     vec![execution.get_plan()],
-                    async |mut results| {
+                    async |mut results, owner| {
                         let response = results.pop().expect("one tool invocation has one result");
-                        admit_tool_response_secret_holds(
+                        super::endpoints::admit_tool_response_secret_holds_owned(
                             accessor,
                             response,
                             crate::durable_host::concurrent::InvocationIdSource::GuestImport,
                             None,
+                            owner,
                         )
                         .await
                     },
                 )
-                .await;
+                .await?;
+                cancellation.disarm();
+                return Ok(response);
             }
         },
     };

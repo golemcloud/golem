@@ -21,7 +21,8 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Invocation is the handle of an accepted invocation of an agent method,
@@ -42,10 +43,12 @@ import (
 //
 // A handle is a handle, not data, so it cannot be sent: send its [Invocation.ID].
 type Invocation[Out any] struct {
-	id     InvocationID
-	method string
-	ops    link.InvocationOps
-	decode func(witTypes.Option[types.SchemaValueTree]) (Out, error)
+	id         InvocationID
+	method     string
+	ops        link.InvocationOps
+	decode     func(witTypes.Option[types.SchemaValueTree]) (Out, error)
+	decodeTool func(witTypes.Option[types.TypedSchemaValue]) (Out, error)
+	toolError  func(types.ToolRpcError) error
 }
 
 // invocationish recognises an Invocation of any result type, which the codec
@@ -65,6 +68,17 @@ func newInvocation[Out any](ops link.InvocationOps, method string, decode func(t
 		ops:    ops,
 		decode: func(out witTypes.Option[types.SchemaValueTree]) (Out, error) { return decode(target, method, out) },
 	}
+}
+
+// NewToolInvocation binds the SDK tool decoder to an accepted invocation.
+// SDK tool clients use this constructor for both admission and reconstruction.
+func NewToolInvocation[Out any](ops link.InvocationOps, command string, decode func(witTypes.Option[types.TypedSchemaValue]) (Out, error), toolError func(types.ToolRpcError) error) *Invocation[Out] {
+	return &Invocation[Out]{id: invocationIDFromWit(ops.ID), method: command, ops: ops, decodeTool: decode, toolError: toolError}
+}
+
+// InvocationOpsForID reconstructs the host operations without resubmitting work.
+func InvocationOpsForID(id InvocationID) link.InvocationOps {
+	return link.GetInvocationOps(invocationIDToWit(id))
 }
 
 // ID returns the ID of the invocation. Store it to reach the invocation from a
@@ -97,7 +111,40 @@ func (i *Invocation[Out]) AwaitResult() (Out, error) {
 		var zero Out
 		return zero, rpcErrorToGo(i.target(), i.method, res.Err())
 	}
-	return i.decode(res.Ok())
+	output := res.Ok()
+	if i.decodeTool != nil {
+		if output.Tag() != types.InvocationOutputTool {
+			if value := output.Agent(); value.IsSome() {
+				witschema.ReleaseTree(value.Some())
+			}
+			var zero Out
+			return zero, &RemoteCallError{Target: i.target(), Method: i.method, Kind: RemoteProtocolError, Message: "expected a tool invocation output, got agent"}
+		}
+		result := output.Tool()
+		if result.IsErr() {
+			var zero Out
+			return zero, i.toolError(result.Err())
+		}
+		return i.decodeTool(result.Ok())
+	}
+	if output.Tag() != types.InvocationOutputAgent {
+		result := output.Tool()
+		if result.IsOk() && result.Ok().IsSome() {
+			witschema.ReleaseTree(result.Ok().Some().Value)
+		}
+		if result.IsErr() && result.Err().Tag() == types.ToolRpcErrorRemoteToolError {
+			e := result.Err().RemoteToolError()
+			if e.Tag() == types.ToolErrorCustomError {
+				witschema.ReleaseTree(e.CustomError().Payload.Value)
+			}
+		}
+		var zero Out
+		return zero, &RemoteCallError{
+			Target: i.target(), Method: i.method, Kind: RemoteProtocolError,
+			Message: "expected an agent invocation output, got tool",
+		}
+	}
+	return i.decode(output.Agent())
 }
 
 // Cancel withdraws the invocation if it has not started yet, and returns true.
@@ -114,7 +161,12 @@ func (i *Invocation[Out]) Cancel() (bool, error) {
 }
 
 // target names the invocation's agent in errors.
-func (i *Invocation[Out]) target() string { return i.id.AgentID.String() }
+func (i *Invocation[Out]) target() string {
+	if i.id.ToolName != "" {
+		return i.id.ToolName
+	}
+	return i.id.AgentID.String()
+}
 
 // InvocationStatus is the lifecycle state of an accepted invocation.
 type InvocationStatus uint8

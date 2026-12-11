@@ -31,6 +31,8 @@ mod host;
 mod native;
 mod response;
 mod sidecar;
+mod start;
+mod start_input;
 
 #[cfg(test)]
 use accepted::{publish_no_body_terminals, recorded_tool_body_is_skipped};
@@ -53,7 +55,6 @@ use accepted::execute_accepted_tool_call;
 use accepted::rollback_live_attachment_admission_rejection;
 use access::ToolAccess;
 use call::dispatch_tool_attempt;
-use call::dispatch_tool_call;
 use call::invoke_tool_terminal;
 use call::read_tool_attempt;
 use call::register_tool_admission;
@@ -73,7 +74,6 @@ use endpoints::materialize_output_writer;
 use endpoints::native_output_handles;
 use endpoints::reject_output;
 pub use execution::fence_tool_operations_for_jump;
-use execution::get_tool_invoke_results;
 use execution::observe_tool_invoke_plans;
 pub(crate) use execution::prepare_tool_parent_end;
 pub(crate) use execution::settle_tool_children;
@@ -94,7 +94,7 @@ use response::encode_tool_operation_terminal;
 use response::encode_typed_tool_value;
 use response::first_output_limit_error;
 use response::project_tool_response;
-use response::project_tool_unit;
+pub(crate) use response::project_tool_response_value;
 use response::publish_output_completions;
 use response::terminal_from_response;
 use response::validate_declared_tool_error;
@@ -145,10 +145,9 @@ use crate::durable_host::{
 };
 use crate::native_tool::{NativeToolInvocation, NativeToolKey, NativeToolOutput, NativeToolStdin};
 use crate::preview2::golem::tool::host::{
-    ByteStreamCloseCause, ByteStreamFailure, Host, HostFutureInvokeResult,
-    HostFutureInvokeResultWithStore, HostToolOutput, HostToolRpc, HostToolRpcWithStore,
-    HostToolStdin, HostToolStdinClosed, HostToolStdinClosedWithStore, HostToolStdinWriter,
-    HostToolStdinWriterWithStore, HostWithStore, InvocationResult,
+    ByteStreamCloseCause, ByteStreamFailure, Host, HostToolOutput, HostToolRpc,
+    HostToolRpcWithStore, HostToolStdin, HostToolStdinClosed, HostToolStdinClosedWithStore,
+    HostToolStdinWriter, HostToolStdinWriterWithStore, HostWithStore, InvocationResult,
     RegisteredTool as WitRegisteredTool, StreamWriteError, ToolRpcError, TypedSchemaValue,
 };
 use crate::preview2::golem::tool::streams::{
@@ -268,12 +267,6 @@ pub struct ToolRpcEntry {
 #[derive(Clone)]
 struct ToolRpcOwnerContext {
     owner_id: OwnedAgentId,
-}
-
-/// Host-side resource table entry backing the
-/// `golem:tool/host.future-invoke-result` resource.
-pub struct FutureInvokeResultEntry {
-    state: FutureToolInvokeState,
 }
 
 /// Invocation-scoped capability for the next layer of a recorded middleware chain.
