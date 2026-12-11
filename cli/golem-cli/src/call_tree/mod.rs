@@ -32,15 +32,11 @@ use crate::error::service::MapServiceError;
 use golem_client::api::{WorkerClient, WorkerError};
 use golem_common::base_model::api;
 use golem_common::model::oplog::call_link::{AgentCall, AgentCallKind};
-use golem_common::model::oplog::host_functions::{
-    GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult, host_response_from_typed_schema_value,
-};
-use golem_common::model::oplog::payload::types::{RecordedRpcResult, SerializableRpcError};
-use golem_common::model::oplog::public_oplog_entry::EndParams;
+use golem_common::model::oplog::host_functions::GolemEntityInvoke;
 use golem_common::model::oplog::{
-    HostPayloadPair, HostResponse, OplogCursor, OplogScanAllowance, PublicAgentEntityKind,
-    PublicAgentInvocation, PublicEntityInvocationOperation, PublicOplogEntry,
-    PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+    HostPayloadPair, OplogCursor, OplogScanAllowance, PublicAgentEntityKind, PublicAgentInvocation,
+    PublicEntityInvocationOperation, PublicOplogEntry, PublicOplogEntryAttribution,
+    PublicOplogEntryWithIndex, PublicOplogPageEntry,
 };
 use golem_common::model::{
     AgentFingerprint, AgentId, InvocationId, InvocationOperation, OwnedInvocationId,
@@ -102,8 +98,8 @@ pub enum CallTreeNodeState {
     /// The reader may not read the oplog of the node's agent, or the agent does not exist.
     Opaque,
     /// The oplog of the agent has no start of the invocation: it is pending or scheduled, or the
-    /// `End` of the call records that the callee did not accept a trigger or a schedule, or that
-    /// the call was denied.
+    /// `End` of a trigger or a schedule records that the callee did not accept the call, or the
+    /// `Start` of the call records that the host denied it before it ran.
     NotStarted,
 }
 
@@ -129,7 +125,7 @@ enum Target {
     Invocation(OwnedInvocationId),
     Awaited(AgentCall),
     /// A trigger or a schedule whose `End` records that the callee did not accept the call, or a
-    /// call whose `End` records that it was denied.
+    /// call whose `Start` records that the host denied it before it ran.
     Unaccepted,
     /// A trigger or a schedule whose `End` the walk did not read.
     Unresolved,
@@ -348,9 +344,6 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         let mut anchors = HashMap::from([(start_index, index)]);
         // The trigger and schedule calls whose `End` the walk has not read yet.
         let mut unresolved = HashMap::<u64, (usize, AgentCall)>::new();
-        // The awaited calls whose `End` the walk has not read yet. A page includes the `End` of a
-        // denied call, which is small, so the walk does not read an omitted `End` for them.
-        let mut awaited = HashMap::<u64, usize>::new();
         let mut allowance: Option<OplogScanAllowance> = None;
         let mut cursor: Option<OplogCursor> = None;
         // An entry that the walk needed but did not read can be a call of the invocation.
@@ -442,9 +435,13 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             ) else {
                                 return Ok(Ok(CallTreeNodeState::Partial));
                             };
-                            if call.kind == AgentCallKind::Await {
+                            if start.denial.is_some() {
+                                // The host denied the call before it ran, so the callee never
+                                // received it. A denial in the `End` alone is no such proof: the
+                                // host also denies a result after the callee ran.
+                                slots[child].target = Target::Unaccepted;
+                            } else if call.kind == AgentCallKind::Await {
                                 slots[child].target = Target::Awaited(call);
-                                awaited.insert(entry_index, child);
                             } else {
                                 unresolved.insert(entry_index, (child, call));
                             }
@@ -463,13 +460,6 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         }
                     }
                     PublicOplogEntry::End(end) => {
-                        if let Some(child) = awaited.remove(&end.start_index.as_u64())
-                            && denied_await(end).map_err(|error| {
-                                anyhow::anyhow!("oplog entry {entry_index}: {error}")
-                            })?
-                        {
-                            slots[child].target = Target::Unaccepted;
-                        }
                         if let Some((child, call)) = unresolved.remove(&end.start_index.as_u64()) {
                             match call.accepted_invocation_id(end).map_err(|error| {
                                 anyhow::anyhow!("oplog entry {entry_index}: {error}")
@@ -633,24 +623,6 @@ fn denied<T>(error: golem_client::Error<WorkerError>) -> anyhow::Result<Result<T
             Ok(Err(Denied))
         }
         error => Err(Err::<(), _>(error).map_service_error().unwrap_err().into()),
-    }
-}
-
-/// Whether the `End` of an awaited call records that the call was denied, so that the callee
-/// never received it.
-fn denied_await(end: &EndParams) -> Result<bool, String> {
-    let fqfn = GolemRpcWasmRpcInvokeAndAwaitResult::FQFN;
-    let Some(response) = &end.response else {
-        return Err(format!("the agent call {fqfn} has no response"));
-    };
-    match host_response_from_typed_schema_value(fqfn, response.clone())? {
-        HostResponse::GolemRpcInvokeAndAwait(response) => Ok(matches!(
-            response.result,
-            RecordedRpcResult::Inline(Err(SerializableRpcError::Denied { .. }))
-        )),
-        other => Err(format!(
-            "the agent call {fqfn} has an unexpected response: {other:?}"
-        )),
     }
 }
 

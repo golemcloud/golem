@@ -33,7 +33,7 @@ use golem_common::model::lucene::Query;
 use golem_common::model::oplog::host_functions::{
     GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult, GolemRpcWasmRpcTrigger,
 };
-use golem_common::model::oplog::payload::types::SerializableRpcError;
+use golem_common::model::oplog::payload::types::{PublicRpcResponse, SerializableRpcError};
 use golem_common::model::oplog::public_oplog_entry::{
     AgentInvocationSettledParams, AgentInvocationStartedParams, CreateParams, EndParams,
     StartParams,
@@ -41,7 +41,7 @@ use golem_common::model::oplog::public_oplog_entry::{
 use golem_common::model::oplog::{
     AgentMethodInvocationParameters, DurableInvocationId, ExternalToolInvocationParameters,
     HostRequest, HostRequestGolemRpcInvoke, HostResponse, HostResponseGolemRpcInvocationAccepted,
-    HostResponseGolemRpcInvokeAndAwait, OmittedOplogEntry, OplogScan, PublicDurableFunctionType,
+    OmittedOplogEntry, OplogScan, PublicDurableFunctionType,
 };
 use golem_common::model::{
     IdempotencyKey, InvocationId, InvocationRequestKey, OplogIndex, Timestamp,
@@ -273,23 +273,34 @@ impl Oplog {
         )
     }
 
-    /// The `End` of the awaited call that started at `start_index`.
+    /// The `End` of the awaited call that started at `start_index`, in the public form of the
+    /// server.
     fn await_end(
         &mut self,
         start_index: u64,
         result: Result<SchemaValue, SerializableRpcError>,
     ) -> u64 {
-        let response = HostResponse::GolemRpcInvokeAndAwait(HostResponseGolemRpcInvokeAndAwait {
-            result: result.into(),
-        });
         self.push(PublicOplogEntry::End(EndParams {
             timestamp: Timestamp::from(0),
             start_index: OplogIndex::from_u64(start_index),
-            response: Some(response.into_typed_schema_value().unwrap()),
+            response: Some(
+                PublicRpcResponse { result }
+                    .into_typed_schema_value()
+                    .unwrap(),
+            ),
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
         }))
+    }
+
+    /// Records on the `Start` at `start_index` that the host denied the call before it ran.
+    fn deny(&mut self, start_index: u64) {
+        let PublicOplogEntry::Start(start) = &mut self.entries[(start_index - 1) as usize].entry
+        else {
+            panic!("entry {start_index} is not a Start");
+        };
+        start.denial = Some("the policy denies the call".to_string());
     }
 
     /// The `End` of the trigger that started at `start_index`.
@@ -1352,8 +1363,8 @@ async fn an_awaited_callee_created_again_after_the_call_has_no_invocation_id() {
     );
 }
 
-/// The `End` of an awaited call records that the call was denied, so the callee never accepted
-/// it.
+/// The `Start` of an awaited call records that the host denied the call before it ran, so the
+/// callee never received it.
 #[test]
 async fn a_denied_awaited_call_is_not_started_and_has_no_invocation_id() {
     let root_agent = agent(1);
@@ -1362,6 +1373,7 @@ async fn a_denied_awaited_call_is_not_started_and_has_no_invocation_id() {
     let mut oplog = Oplog::new(root_agent);
     let started = oplog.started(invocation, "run");
     let call = oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+    oplog.deny(call);
     oplog.await_end(
         call,
         Err(SerializableRpcError::Denied {
@@ -1386,5 +1398,49 @@ async fn a_denied_awaited_call_is_not_started_and_has_no_invocation_id() {
             .map(|child| (child.agent_id, child.invocation_id.clone(), child.state))
             .collect::<Vec<_>>(),
         vec![(billing, None, CallTreeNodeState::NotStarted)]
+    );
+}
+
+/// The host can deny the result of an awaited call after the callee ran, for example when the
+/// caller may not hold a secret that the result returns. The `End` records the denial, but the
+/// `Start` does not, so the walk reads the callee.
+#[test]
+async fn an_awaited_call_whose_result_was_denied_shows_the_callee() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    let call = oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+    oplog.await_end(
+        call,
+        Err(SerializableRpcError::Denied {
+            details: "permission denied".to_string(),
+        }),
+    );
+    oplog.settled(invocation);
+    let server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, callee_oplog(billing, "charge", 0x20)),
+    ]);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert_eq!(
+        tree.root
+            .children
+            .iter()
+            .map(|child| (child.agent_id, child.invocation_id.clone(), child.state))
+            .collect::<Vec<_>>(),
+        vec![(
+            billing,
+            Some(awaited_id(billing, "charge", 0x20).to_string()),
+            CallTreeNodeState::Read
+        )]
     );
 }
