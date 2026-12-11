@@ -16,10 +16,8 @@ use super::mcp_serve::{counters_context, invoke};
 use super::{TestContext, cmd, flag};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
-use golem_common::model::oplog::public_oplog_entry::LogParams;
 use golem_common::model::oplog::{
-    LogLevel, OplogCursor, OplogIndex, PublicOplogEntry, PublicOplogEntryAttribution,
-    PublicOplogEntryWithIndex, PublicOplogPageEntry,
+    AgentLogLine, AgentLogPageEntry, LogLevel, OplogCursor, OplogIndex,
 };
 use golem_common::model::{InvocationId, Timestamp};
 use serde_json::{Value, json};
@@ -34,17 +32,13 @@ fn open_write(
     invocation_id: InvocationId,
     message: &str,
 ) -> Value {
-    serde_json::to_value(PublicOplogPageEntry::Included(PublicOplogEntryWithIndex {
+    serde_json::to_value(AgentLogPageEntry::Line(AgentLogLine {
         oplog_index: OplogIndex::from_u64(oplog_index),
-        attribution: PublicOplogEntryAttribution::agent(),
-        entry: PublicOplogEntry::Log(LogParams {
-            timestamp: Timestamp::from_str(timestamp).unwrap(),
-            invocation_id: Some(invocation_id),
-            level,
-            context: String::new(),
-            message: message.to_string(),
-            trace_context: None,
-        }),
+        timestamp: Timestamp::from_str(timestamp).unwrap(),
+        invocation_id: Some(invocation_id),
+        level,
+        context: String::new(),
+        message: message.to_string(),
     }))
     .unwrap()
 }
@@ -161,7 +155,6 @@ async fn agent_log_shows_the_open_lines_before_the_error_of_a_later_page() {
             open_write(3, "2026-01-01T00:00:02Z", LogLevel::Stderr, stderr_writer, "oops"),
         ],
         "next": cursor,
-        "firstIndexInChunk": 2,
         "lastIndex": 100,
     });
     let router = ctx.env_mut()["GOLEM_BUILTIN_LOCAL_URL"].clone();

@@ -20,7 +20,7 @@ use crate::model::agent::stream::{AgentStreamEvent, OutputLines, print_colored_l
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::TextOutput;
 use colored::control::SHOULD_COLORIZE;
-use golem_common::model::oplog::{LogLevel, OplogCursor, PublicOplogEntry, PublicOplogPageEntry};
+use golem_common::model::oplog::{AgentLogPageEntry, LogLevel, OplogCursor};
 use golem_common::model::{InvocationId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -55,15 +55,11 @@ pub enum AgentLogEntryKind {
 }
 
 impl AgentLogEntryView {
-    /// The view of an entry of a recorded-output page; `None` for an entry that is not a `Log`
-    /// entry, which such a page does not hold.
-    pub fn from_page_entry(entry: PublicOplogPageEntry) -> Option<Self> {
+    /// The view of an entry of a recorded-output page.
+    pub fn from_page_entry(entry: AgentLogPageEntry) -> Self {
         match entry {
-            PublicOplogPageEntry::Included(entry) => {
-                let PublicOplogEntry::Log(log) = entry.entry else {
-                    return None;
-                };
-                let (kind, level) = match log.level {
+            AgentLogPageEntry::Line(line) => {
+                let (kind, level) = match line.level {
                     LogLevel::Stdout => (AgentLogEntryKind::Stdout, "STDOUT"),
                     LogLevel::Stderr => (AgentLogEntryKind::Stderr, "STDERR"),
                     LogLevel::Trace => (AgentLogEntryKind::Log, "TRACE"),
@@ -73,18 +69,18 @@ impl AgentLogEntryView {
                     LogLevel::Error => (AgentLogEntryKind::Log, "ERROR"),
                     LogLevel::Critical => (AgentLogEntryKind::Log, "CRITICAL"),
                 };
-                Some(Self {
-                    oplog_index: entry.oplog_index.as_u64(),
-                    timestamp: log.timestamp,
+                Self {
+                    oplog_index: line.oplog_index.as_u64(),
+                    timestamp: line.timestamp,
                     kind,
-                    invocation_id: log.invocation_id,
+                    invocation_id: line.invocation_id,
                     level: level.to_string(),
-                    context: log.context,
-                    message: log.message,
+                    context: line.context,
+                    message: line.message,
                     size: None,
-                })
+                }
             }
-            PublicOplogPageEntry::Omitted(entry) => Some(Self {
+            AgentLogPageEntry::Omitted(entry) => Self {
                 oplog_index: entry.oplog_index.as_u64(),
                 timestamp: entry.timestamp,
                 kind: AgentLogEntryKind::Omitted,
@@ -93,7 +89,7 @@ impl AgentLogEntryView {
                 context: String::new(),
                 message: String::new(),
                 size: Some(entry.size),
-            }),
+            },
         }
     }
 
@@ -102,13 +98,13 @@ impl AgentLogEntryView {
     /// starts at or before `end`. The read stops at `end`, so output that the agent writes while
     /// the read runs does not make the read longer.
     pub fn page_up_to(
-        entries: Vec<PublicOplogPageEntry>,
+        entries: Vec<AgentLogPageEntry>,
         next: Option<OplogCursor>,
         end: u64,
     ) -> (Vec<Self>, Option<OplogCursor>) {
         let entries = entries
             .into_iter()
-            .filter_map(Self::from_page_entry)
+            .map(Self::from_page_entry)
             .take_while(|entry| entry.oplog_index <= end)
             .collect();
         (entries, next.filter(|next| next.next_oplog_index <= end))
@@ -302,18 +298,14 @@ impl TextOutput for AgentLogPageView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::model::component::ComponentRevision;
-    use golem_common::model::oplog::{OmittedOplogEntry, OplogIndex, PublicOplogEntryAttribution};
+    use golem_common::model::oplog::{OmittedAgentLogLine, OplogIndex};
     use test_r::test;
 
-    fn omitted(oplog_index: u64) -> PublicOplogPageEntry {
-        PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+    fn omitted(oplog_index: u64) -> AgentLogPageEntry {
+        AgentLogPageEntry::Omitted(OmittedAgentLogLine {
             oplog_index: OplogIndex::from_u64(oplog_index),
-            attribution: PublicOplogEntryAttribution::agent(),
             timestamp: Timestamp::now_utc(),
-            entry_type: "Log".to_string(),
             size: 1,
-            component_revision: ComponentRevision::INITIAL,
         })
     }
 

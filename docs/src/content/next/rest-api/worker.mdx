@@ -628,9 +628,10 @@ Path|Method|Protected
 Returns a page of the agent's recorded stdout, stderr and `wasi:logging` output: the `Log`
 entries of its oplog, in oplog order, from the retained start of the oplog. The read never
 loads the agent, so it also reads an unloaded or failed agent. It needs the permission to
-view the agent. A page ends early when the server's scan budget ends the read, so a page
-with a cursor can have fewer entries, or none. Pass the cursor back for the next page.
-Pages omit large entries as oplog pages do.
+view the agent, and shows only the output and the invocation that wrote it, not the
+attribution or the trace context of the oplog entries. A page ends early when the
+server's scan budget ends the read, so a page with a cursor can have fewer entries, or
+none. Pass the cursor back for the next page. Pages omit large entries as oplog pages do.
 
 **Query Parameters**
 
@@ -646,139 +647,13 @@ expectedFingerprint|string|No|-
 {
   "entries": [
     {
-      "type": "Included",
+      "type": "Line",
       "oplogIndex": 0,
-      "attribution": {
-        "type": "Agent"
-      },
-      "entry": {
-        "type": "Create",
-        "timestamp": "2019-08-24T14:15:22Z",
-        "agentId": "bc309ecf-5f66-4057-93c5-6611cc9cb7b2",
-        "agentTypeName": "string",
-        "ownerKind": "component-agent",
-        "agentMode": "Durable",
-        "componentRevision": 0,
-        "env": {
-          "property1": "string",
-          "property2": "string"
-        },
-        "createdBy": "25a02396-1048-48f9-bf93-102d2fb7895e",
-        "environmentId": "19f5cc2e-7657-437a-9268-83cd3d563563",
-        "parent": "42e2bc1b-6741-4e2e-b138-97b4a342c999",
-        "componentSize": 0,
-        "initialTotalLinearMemorySize": 0,
-        "initialActivePlugins": [
-          {
-            "installationId": "7a1bf939-4d70-4439-9ced-a3dbbce12bd7",
-            "installationName": "string",
-            "pluginPriority": 0,
-            "pluginName": "string",
-            "pluginVersion": "string",
-            "parameters": {
-              "property1": "string",
-              "property2": "string"
-            }
-          }
-        ],
-        "localAgentConfig": [
-          {
-            "path": [
-              "string"
-            ],
-            "value": {
-              "graph": {
-                "defs": [
-                  {
-                    "id": "string",
-                    "name": "string",
-                    "body": {
-                      "kind": "ref",
-                      "value": {
-                        "id": "string",
-                        "metadata": {
-                          "doc": "string",
-                          "aliases": [
-                            "string"
-                          ],
-                          "examples": [
-                            "string"
-                          ],
-                          "deprecated": "string",
-                          "role": {
-                            "tag": "multimodal"
-                          }
-                        }
-                      }
-                    }
-                  }
-                ],
-                "root": {
-                  "kind": "ref",
-                  "value": {
-                    "id": "string",
-                    "metadata": {
-                      "doc": "string",
-                      "aliases": [
-                        "string"
-                      ],
-                      "examples": [
-                        "string"
-                      ],
-                      "deprecated": "string",
-                      "role": {
-                        "tag": "multimodal"
-                      }
-                    }
-                  }
-                }
-              },
-              "value": {
-                "kind": "bool",
-                "value": true
-              }
-            }
-          }
-        ],
-        "instanceId": "64d2028c-ae87-4069-a624-66089d957ef9",
-        "neverLive": true,
-        "standaloneTool": {
-          "toolName": "string",
-          "commandPath": [
-            "string"
-          ],
-          "invocationId": "e9725468-0858-4dbb-af72-1e49c8254d68",
-          "caller": {
-            "original": {
-              "kind": "user",
-              "pair": {
-                "issuer": "string",
-                "subject": "string"
-              },
-              "authenticatedAt": "2019-08-24T14:15:22Z",
-              "claims": {}
-            },
-            "immediate": {
-              "kind": "user",
-              "pair": {
-                "issuer": "string",
-                "subject": "string"
-              },
-              "authenticatedAt": "2019-08-24T14:15:22Z",
-              "claims": {}
-            },
-            "tokens": [
-              {
-                "id": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
-                "maker": {
-                  "issuer": "string",
-                  "subject": "string"
-                }
-              }
-            ]
-          }
-        }
-      }
+      "timestamp": "2019-08-24T14:15:22Z",
+      "invocationId": "e9725468-0858-4dbb-af72-1e49c8254d68",
+      "level": "Stdout",
+      "context": "string",
+      "message": "string"
     }
   ],
   "next": {
@@ -786,17 +661,7 @@ expectedFingerprint|string|No|-
     "currentComponentRevision": 0,
     "queryHash": "string"
   },
-  "firstIndexInChunk": 0,
-  "lastIndex": 0,
-  "scan": {
-    "limit": {
-      "entries": 0,
-      "millis": 0
-    },
-    "chargedEntries": 0,
-    "chargedMillis": 0,
-    "exhausted": true
-  }
+  "lastIndex": 0
 }
 ```
 
