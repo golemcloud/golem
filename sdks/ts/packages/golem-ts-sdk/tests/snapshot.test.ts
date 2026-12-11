@@ -383,7 +383,7 @@ describe('snapshot — typed state', () => {
       id: { name: z.string() },
       snapshotting: { state: z.object({ at: z.date(), creator: s.principalRef() }) },
       methods: { check: method({ input: {}, returns: z.void() }) },
-    });
+    }).implement({ init: () => ({}) as never, methods: { check() {} } });
     expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
       expect.stringContaining("Zod schema of kind 'date' is not yet supported"),
     ]);
@@ -403,7 +403,7 @@ describe('snapshot — typed state', () => {
           state: z.object({ creator: s.principalRef(), nested: z.object({ meta }) }),
         },
         methods: { check: method({ input: {}, returns: z.void() }) },
-      });
+      }).implement({ init: () => ({}) as never, methods: { check() {} } });
       expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
         expect.stringContaining('keeps unknown keys'),
       ]);
@@ -621,10 +621,98 @@ describe('snapshot — typed state', () => {
         state: z.lazy(() => z.object({ at: z.date(), creator: s.principalRef() })) as never,
       },
       methods: { check: method({ input: {}, returns: z.void() }) },
-    });
+    }).implement({ init: () => ({}) as never, methods: { check() {} } });
     expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
       expect.stringContaining("Zod schema of kind 'date' is not yet supported"),
     ]);
+  });
+
+  it('lets custom byte hooks own their snapshot format', () => {
+    const name = 'CustomSnapshotWithDate';
+    const owner = new PrincipalRef('https://example.test/', 'alice');
+    defineAgent({
+      name,
+      id: {},
+      methods: {},
+      snapshotting: { state: z.object({ owner: s.principalRef(), at: z.date() }) },
+    }).implement({
+      init: () => ({ owner, at: new Date(10) }),
+      methods: {},
+      snapshot: {
+        save() {
+          return new Uint8Array([(this as unknown as { at: Date }).at.getTime()]);
+        },
+        load(data: Uint8Array) {
+          return { owner, at: new Date(data[0]) };
+        },
+      },
+    } as never);
+    expect(AgentTypeRegistry.getRegistrationError(name)).toBeUndefined();
+    expect(AgentInitiatorRegistry.lookup(name)).toBeDefined();
+  });
+
+  it('does not unroll a marker-free recursive lazy state schema at definition', () => {
+    for (const [label, extra] of [
+      ['WithUnknown', { label: z.unknown() }],
+      ['Plain', {}],
+    ] as const) {
+      let expansions = 0;
+      const tree = (): z.ZodType => {
+        expansions++;
+        return z.object({ children: z.array(z.lazy(tree)) });
+      };
+      const name = `MarkerFreeRecursiveSnapshot${label}`;
+      defineAgent({
+        name,
+        id: {},
+        methods: {},
+        snapshotting: { state: z.object({ ...extra, tree: z.lazy(tree) }) },
+      } as never).implement({ init: () => ({ tree: { children: [] } }), methods: {} } as never);
+      expect(expansions).toBeLessThanOrEqual(1001);
+      expect(AgentTypeRegistry.getRegistrationError(name)).toBeUndefined();
+    }
+  });
+
+  it('refuses at registration a marker state that holds a capability', () => {
+    for (const [label, field, kind] of [
+      ['Secret', s.secret(z.string()), 'secret at state.held'],
+      ['QuotaToken', s.quotaToken(), 'quota-token at state.held'],
+      ['PermissionCard', s.permissionCard({ polymorphic: true }), 'permission-card at state.held'],
+      ['Stream', s.stream(z.string()), 'stream at state.held'],
+      [
+        'NestedSecret',
+        z.object({ inner: z.array(s.secret(z.string()) as never) }),
+        'secret at state.held.inner',
+      ],
+    ] as const) {
+      const name = `PrincipalSnapshotHolding${label}`;
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        snapshotting: { state: z.object({ creator: s.principalRef(), held: field as never }) },
+        methods: { check: method({ input: {}, returns: z.void() }) },
+      }).implement({ init: () => ({}) as never, methods: { check() {} } });
+      expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
+        expect.stringContaining(`holds a ${kind}`),
+      ]);
+    }
+  });
+
+  it('registers a marker state that holds a capability when custom hooks own the format', () => {
+    const name = 'PrincipalSnapshotSecretCustomHooks';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({ creator: s.principalRef(), held: s.secret(z.string()) as never }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({}) as never,
+      methods: { check() {} },
+      snapshot: { save: () => new Uint8Array(), load: () => ({}) as never },
+    } as never);
+    expect(AgentTypeRegistry.getRegistrationError(name)).toBeUndefined();
   });
 
   it('refuses at save a state with a marker that holds a key its schema drops', async () => {

@@ -277,8 +277,6 @@ export function registerAgentType(
     configDeclarations,
     configTree,
     snapshotStateSchema,
-    snapshotStateCodec:
-      snapshotStateSchema === undefined ? undefined : compileSchemaWithMarkers(snapshotStateSchema),
     multipartSnapshotSchema,
     readId: compileNamedInputReader(idCodecs),
     runtimeMethods: new Map(
@@ -1101,6 +1099,10 @@ export function registerAgentInitiator(
 ): void {
   if (AgentInitiatorRegistry.exists(reg.name)) {
     throw new Error(`Agent "${reg.name}" already has an implementation`);
+  }
+  // A custom save hook owns the snapshot format, so only the default save needs the codec.
+  if (reg.snapshotStateSchema !== undefined && typeof impl.snapshot?.save !== 'function') {
+    reg.snapshotStateCodec = compileSchemaWithMarkers(reg.snapshotStateSchema);
   }
   const resolveContext = (
     constructorInput: SchemaValueTree | { readonly tag: 'record'; readonly fields: readonly [] },

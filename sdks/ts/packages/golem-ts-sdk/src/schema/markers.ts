@@ -235,21 +235,30 @@ function lazyChild(value: object): unknown {
   }
 }
 
+/** The most lazy schema thunks that {@link containsMarker} calls. */
+const MAX_LAZY_SCHEMAS = 1000;
+
 /**
  * Whether an SDK marker is reachable from `schema` through its own properties
  * and the thunks of lazy schemas. It does not depend on the order in which a
- * walker visits the fields.
+ * walker visits the fields. A recursive lazy factory can return a new schema at
+ * each level, so the scan calls at most {@link MAX_LAZY_SCHEMAS} thunks, and
+ * returns `false` when it reaches that limit.
  */
 export function containsMarker(schema: unknown): boolean {
   const seen = new WeakSet<object>();
   const pending: unknown[] = [schema];
+  let lazySchemas = 0;
   while (pending.length > 0) {
     const value = pending.pop();
     if (value === null || typeof value !== 'object' || seen.has(value)) continue;
     seen.add(value);
     if (isMarkerSchema(value)) return true;
     const lazy = lazyChild(value);
-    if (lazy !== undefined) pending.push(lazy);
+    if (lazy !== undefined) {
+      if (++lazySchemas > MAX_LAZY_SCHEMAS) return false;
+      pending.push(lazy);
+    }
     for (const key of Object.keys(value)) {
       try {
         pending.push((value as Record<string, unknown>)[key]);
