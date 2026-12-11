@@ -1219,3 +1219,31 @@ async fn a_start_entry_over_the_entry_limit_leaves_its_node_partial() {
         (CallTreeNodeState::Partial, None)
     );
 }
+
+/// The oplog ends before the invocation settles, after an omitted entry over the entry limit.
+/// The walk does not read the entry, which can be a call of the invocation.
+#[test]
+async fn an_unsettled_invocation_with_an_entry_over_the_entry_limit_is_partial() {
+    let root_agent = agent(1);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    let large = oplog.host_call(Owner::Anchor(started), "a large unrelated request");
+    oplog.omitted = HashMap::from([(large, ENTRY_LIMIT + 1)]);
+    let mut server = FakeServer::new([(root_agent, oplog)]);
+    server.max_entry_bytes = ENTRY_LIMIT;
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    let reads = server.entry_reads.lock().unwrap().clone();
+    assert!(!reads.contains(&(root_agent.0, large)), "{reads:?}");
+    assert_eq!(
+        (tree.root.state, tree.root.start_index),
+        (CallTreeNodeState::Partial, Some(started))
+    );
+}
