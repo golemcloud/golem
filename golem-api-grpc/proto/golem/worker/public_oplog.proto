@@ -90,6 +90,7 @@ message OplogEntry {
     RpcWaitersWokenParameters RpcWaitersWoken = 78;
     PeriodicSnapshotRejectionsParameters PeriodicSnapshotRejections = 79;
     SimulatedCrashParameters SimulatedCrash = 80;
+    ResumeRequestedParameters ResumeRequested = 81;
   }
 }
 
@@ -868,6 +869,13 @@ message ResumedParameters {
 
 // An accepted simulated crash and who requested it.
 message SimulatedCrashParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  // Required.
+  golem.component.PublicCaller requester = 2;
+}
+
+// An accepted management resume that continues no interrupted invocation, and who requested it.
+message ResumeRequestedParameters {
   google.protobuf.Timestamp timestamp = 1;
   // Required.
   golem.component.PublicCaller requester = 2;

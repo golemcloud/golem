@@ -150,4 +150,7 @@ const (
 	RpcWaitersWoken = oplogwit.PublicOplogEntryRpcWaitersWoken
 	// An accepted simulated crash and who requested it
 	SimulatedCrash = oplogwit.PublicOplogEntrySimulatedCrash
+	// An accepted management resume that continues no interrupted invocation, and who
+	// requested it
+	ResumeRequested = oplogwit.PublicOplogEntryResumeRequested
 )

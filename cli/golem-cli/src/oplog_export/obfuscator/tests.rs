@@ -4361,6 +4361,10 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             timestamp: ts(),
             requester: marker_user_caller(),
         }),
+        PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+            timestamp: ts(),
+            requester: marker_user_caller(),
+        }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: ts(),
             invocation_id: invocation_id(),
@@ -4687,7 +4691,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 60, "{kinds:?}");
+    assert_eq!(kinds.len(), 61, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =
@@ -5004,6 +5008,7 @@ fn control_requester_keeps_kinds_and_turns_pairs_into_tokens() {
         ("Resumed", "account", "tool"),
         ("CancelPendingInvocation", "user", "agent"),
         ("SimulatedCrash", "user", "agent"),
+        ("ResumeRequested", "user", "agent"),
         ("Revert", "user", "agent"),
         ("ActivatePlugin", "account", "tool"),
         ("DeactivatePlugin", "user", "agent"),

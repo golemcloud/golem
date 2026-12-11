@@ -1249,5 +1249,19 @@ oplog_entry! {
         public {
             requester: PublicCaller,
         }
+    },
+    /// Records an accepted management resume that writes no `Resumed`, and who requested it. It
+    /// is committed under the instance lock before the resume starts or wakes the agent, and
+    /// changes no status.
+    ResumeRequested {
+        hint: true
+        wit_raw_type: "raw-resume-requested-parameters"
+        wit_public_type: "resume-requested-parameters"
+        raw {
+            requester: Box<Caller>,
+        }
+        public {
+            requester: PublicCaller,
+        }
     }
 }

@@ -152,6 +152,7 @@ describe('oplog checkpoint enrichment', () => {
       { tag: 'resumed', val: { timestamp, requester } },
       { tag: 'cancel-pending-invocation', val: { timestamp, invocationId, requester } },
       { tag: 'simulated-crash', val: { timestamp, requester } },
+      { tag: 'resume-requested', val: { timestamp, requester } },
       {
         tag: 'revert',
         val: { timestamp, droppedRegion: { start: 3n, end: 9n }, restoredRevision: 4n, requester },
@@ -161,7 +162,7 @@ describe('oplog checkpoint enrichment', () => {
       raw.map((entry) => ({ attribution: { tag: 'agent' as const }, entry })),
     );
 
-    const [interrupted, internal, resumed, cancel, crash, revert] = enrichOplogEntries(
+    const [interrupted, internal, resumed, cancel, crash, resumeRequested, revert] = enrichOplogEntries(
       environmentId,
       agentId,
       [],
@@ -173,6 +174,7 @@ describe('oplog checkpoint enrichment', () => {
       resumed?.tag !== 'resumed' ||
       cancel?.tag !== 'cancel-pending-invocation' ||
       crash?.tag !== 'simulated-crash' ||
+      resumeRequested?.tag !== 'resume-requested' ||
       revert?.tag !== 'revert'
     ) {
       throw new Error('Expected the entries of the control effects in order');
@@ -184,6 +186,7 @@ describe('oplog checkpoint enrichment', () => {
       resumed.val.requester,
       cancel.val.requester,
       crash.val.requester,
+      resumeRequested.val.requester,
       revert.val.requester,
     ]) {
       expect(found?.original.tag).toBe('user');

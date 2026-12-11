@@ -29,7 +29,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     /// Starts the agent if it is not running. `requester` is who asked for the start with a
     /// management resume; the `Resumed` that a start of an interrupted invocation writes names
-    /// it. A start that no resume asked for passes none.
+    /// it. Every other start or wake that a management resume asked for commits a
+    /// `ResumeRequested` with the requester under the instance lock first. A start that no resume
+    /// asked for passes none.
     pub(in crate::worker) async fn start_if_needed_by(
         this: Arc<Worker<Ctx>>,
         oom_retry_count: u32,
@@ -101,17 +103,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
                 // A never-live agent writes only the outcome of its update, so its interrupted
                 // invocation does not resume.
-                if this.agent_mode() == AgentMode::Durable
+                let resumes_interrupted = this.agent_mode() == AgentMode::Durable
                     && !status.never_live
                     && status.status == AgentStatus::Interrupted
-                    && !status.running.is_empty()
-                {
-                    this.add_and_commit_oplog_internal(
-                        unloaded.lifecycle(),
-                        OplogEntry::resumed(requester.map(Box::new)),
-                        None,
-                    )
-                    .await?;
+                    && !status.running.is_empty();
+                let entry = match requester {
+                    _ if resumes_interrupted => Some(OplogEntry::resumed(requester.map(Box::new))),
+                    Some(requester) => Some(OplogEntry::resume_requested(Box::new(requester))),
+                    None => None,
+                };
+                if let Some(entry) = entry {
+                    this.add_and_commit_oplog_internal(unloaded.lifecycle(), entry, None)
+                        .await?;
                 }
                 let start_attempt = this.startup_attempt.begin(start_attempt);
                 this.mark_as_loading(start_attempt);
@@ -125,9 +128,29 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 Ok(Some(start_attempt))
             }
             LifecycleTransition::CleanupFailed(error) => Err(error.clone()),
-            LifecycleTransition::WaitingForPermit(waiting) => Ok(Some(waiting.start_attempt())),
+            LifecycleTransition::WaitingForPermit(waiting) => {
+                let start_attempt = waiting.start_attempt();
+                if let Some(requester) = requester {
+                    this.add_and_commit_oplog_internal(
+                        &instance_guard,
+                        OplogEntry::resume_requested(Box::new(requester)),
+                        None,
+                    )
+                    .await?;
+                }
+                Ok(Some(start_attempt))
+            }
             LifecycleTransition::Running(running) => {
-                running.sender.send(WorkerCommand::WorkAvailable).unwrap();
+                let sender = running.sender.clone();
+                if let Some(requester) = requester {
+                    this.add_and_commit_oplog_internal(
+                        &instance_guard,
+                        OplogEntry::resume_requested(Box::new(requester)),
+                        None,
+                    )
+                    .await?;
+                }
+                sender.send(WorkerCommand::WorkAvailable).unwrap();
                 this.startup_attempt.current()
             }
             LifecycleTransition::Deleting => Err(WorkerExecutorError::invalid_request(

@@ -3739,6 +3739,12 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 requester: relayed_caller(),
             },
         ),
+        PublicOplogEntry::ResumeRequested(
+            golem_common::model::oplog::public_oplog_entry::ResumeRequestedParams {
+                timestamp: timestamp(),
+                requester: relayed_caller(),
+            },
+        ),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: timestamp(),
             invocation_id: InvocationId(Uuid::from_u128(8)),

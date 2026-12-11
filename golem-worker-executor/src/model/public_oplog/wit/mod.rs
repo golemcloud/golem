@@ -75,7 +75,7 @@ use golem_common::model::oplog::public_oplog_entry::{
     PublicAgentInvocationResult, PublicAttribute, PublicAttributeValue, PublicDurableFunctionType,
     PublicExternalToolResult, PublicSpanAttributes, PublicSpanData, PublicSpanFinished,
     PublicSpanKind, PublicSpanOutcome, PublicSpanStarted, RecoverySucceededParams,
-    RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
+    RemoveRetryPolicyParams, RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
     RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
     SecretStandInCreatedParams, SetRetryPolicyParams, SimulatedCrashParams,
     SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,

@@ -602,6 +602,11 @@ impl PublicOplogEntry {
                     || Self::string_match("simulated-crash", &[], query_path, query)
                     || Self::requester_match(&params.requester, query_path, query)
             }
+            PublicOplogEntry::ResumeRequested(params) => {
+                Self::string_match("resumerequested", &[], query_path, query)
+                    || Self::string_match("resume-requested", &[], query_path, query)
+                    || Self::requester_match(&params.requester, query_path, query)
+            }
             PublicOplogEntry::CancelPendingInvocation(params) => {
                 Self::string_match("cancel", &[], query_path, query)
                     || Self::string_match("cancel-invocation", &[], query_path, query)

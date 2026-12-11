@@ -138,8 +138,8 @@ struct Case {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Record {
     /// The entry of this type that records the effect of the mode holds the
-    /// caller as its requester. A resume writes its `Resumed` only when it
-    /// continues an interrupted invocation.
+    /// caller as its requester. A resume writes `Resumed` when it continues an
+    /// interrupted invocation, and `ResumeRequested` otherwise.
     Requester(&'static str),
     /// No entry names the caller, for this reason.
     None(&'static str),
@@ -434,7 +434,7 @@ const CASES: &[Case] = &[
         ),
     ),
     recorded(
-        Record::Requester("Resumed"),
+        Record::Requester("Resumed or ResumeRequested"),
         case(
             &["agent", "resume"],
             "resume",

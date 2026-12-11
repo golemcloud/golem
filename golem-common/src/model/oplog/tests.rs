@@ -42,10 +42,10 @@ use crate::model::oplog::public_oplog_entry::{
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
     InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
     PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
-    RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
-    RpcWaiterRegisteredParams, RpcWaitersWokenParams, SetRetryPolicyParams, SimulatedCrashParams,
-    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, SuccessfulUpdateParams,
-    SuspendParams,
+    RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
+    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
+    SetRetryPolicyParams, SimulatedCrashParams, SnapshotConfirmedParams, SnapshotParams,
+    SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
@@ -4915,7 +4915,7 @@ fn plugin_description() -> PluginInstallationDescription {
 
 /// Every raw entry that records the requester of a control: the effects `Interrupted`,
 /// `Resumed`, `CancelPendingInvocation`, `Revert`, `ActivatePlugin` and `DeactivatePlugin`, and
-/// `SimulatedCrash`.
+/// the hints `SimulatedCrash` and `ResumeRequested`.
 fn raw_control_records(requester: &Caller) -> Vec<OplogEntry> {
     let timestamp = Timestamp::from(3_000);
     let requester = Box::new(requester.clone());
@@ -4934,6 +4934,10 @@ fn raw_control_records(requester: &Caller) -> Vec<OplogEntry> {
             requester: Some(requester.clone()),
         },
         OplogEntry::SimulatedCrash {
+            timestamp,
+            requester: requester.clone(),
+        },
+        OplogEntry::ResumeRequested {
             timestamp,
             requester: requester.clone(),
         },
@@ -4977,6 +4981,10 @@ fn public_control_records(requester: &PublicCaller) -> Vec<PublicOplogEntry> {
             requester: Some(requester.clone()),
         }),
         PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
+            timestamp,
+            requester: requester.clone(),
+        }),
+        PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
             timestamp,
             requester: requester.clone(),
         }),
@@ -5057,6 +5065,7 @@ fn control_requester_of(entry: &OplogEntry) -> &Caller {
             ..
         }
         | OplogEntry::SimulatedCrash { requester, .. }
+        | OplogEntry::ResumeRequested { requester, .. }
         | OplogEntry::Revert { requester, .. }
         | OplogEntry::ActivatePlugin { requester, .. }
         | OplogEntry::DeactivatePlugin { requester, .. } => requester.as_ref(),
@@ -5118,6 +5127,7 @@ fn control_records_round_trip_the_requester() {
                 params.requester = None
             }
             Some(raw_oplog_entry::Entry::SimulatedCrash(params)) => params.requester = None,
+            Some(raw_oplog_entry::Entry::ResumeRequested(params)) => params.requester = None,
             Some(raw_oplog_entry::Entry::Revert(params)) => params.requester = None,
             Some(raw_oplog_entry::Entry::ActivatePlugin(params)) => params.requester = None,
             Some(raw_oplog_entry::Entry::DeactivatePlugin(params)) => params.requester = None,
@@ -5179,6 +5189,10 @@ fn control_records_round_trip_the_requester() {
                     false
                 }
                 Some(oplog_entry::Entry::SimulatedCrash(params)) => {
+                    params.requester = None;
+                    true
+                }
+                Some(oplog_entry::Entry::ResumeRequested(params)) => {
                     params.requester = None;
                     true
                 }
@@ -5272,6 +5286,7 @@ fn oplog_search_finds_control_records_by_each_role_of_their_requester() {
     }
 
     let crash = Query::parse("simulated-crash").unwrap();
+    let resume_requested = Query::parse("resume-requested").unwrap();
     for entry in public_control_records(&first)
         .into_iter()
         .chain(public_internal_records())
@@ -5279,6 +5294,11 @@ fn oplog_search_finds_control_records_by_each_role_of_their_requester() {
         assert_eq!(
             entry.matches(&crash),
             matches!(entry, PublicOplogEntry::SimulatedCrash(_)),
+            "{entry:?}"
+        );
+        assert_eq!(
+            entry.matches(&resume_requested),
+            matches!(entry, PublicOplogEntry::ResumeRequested(_)),
             "{entry:?}"
         );
     }

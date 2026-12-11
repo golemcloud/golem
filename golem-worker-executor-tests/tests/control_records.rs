@@ -66,6 +66,9 @@ fn requesters(oplog: &[OplogEntry]) -> Vec<(usize, &'static str, Option<Caller>)
                 OplogEntry::SimulatedCrash { requester, .. } => {
                     ("SimulatedCrash", Some(&**requester))
                 }
+                OplogEntry::ResumeRequested { requester, .. } => {
+                    ("ResumeRequested", Some(&**requester))
+                }
                 OplogEntry::Revert { requester, .. } => ("Revert", Some(&**requester)),
                 _ => return None,
             };
@@ -79,15 +82,6 @@ fn requested(oplog: &[OplogEntry]) -> Vec<(&'static str, Caller)> {
     requesters(oplog)
         .into_iter()
         .filter_map(|(_, name, requester)| requester.map(|requester| (name, requester)))
-        .collect()
-}
-
-/// The positions of the entries named `name` in `requesters`.
-fn positions_of(oplog: &[OplogEntry], name: &str) -> Vec<usize> {
-    requesters(oplog)
-        .into_iter()
-        .filter(|(_, entry, _)| *entry == name)
-        .map(|(index, _, _)| index)
         .collect()
 }
 
@@ -524,12 +518,14 @@ async fn a_simulated_crash_without_a_caller_is_refused(
     Ok(())
 }
 
-/// A management resume of a suspended or an idle agent does not continue an interrupted
-/// invocation, so it writes no `Resumed` and the agent keeps its status.
+/// A management resume that continues no interrupted invocation writes no `Resumed`, so the
+/// agent keeps its status. It records its requester on a `ResumeRequested` instead: the resume of
+/// a suspended agent that is not loaded, of a loaded idle agent, and a forced resume of a running
+/// agent. The records stay after a restart of the executor.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
-async fn a_resume_from_suspended_or_idle_writes_no_resumed(
+async fn a_resume_that_continues_no_interrupted_invocation_records_resume_requested(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
@@ -547,6 +543,7 @@ async fn a_resume_from_suspended_or_idle_writes_no_resumed(
         .store()
         .await?;
     let as_alice = executor.as_requester(alice());
+    let as_bob = executor.as_requester(bob());
 
     let suspended = suspended_agent(&executor, &host_api, "resume-suspended").await?;
     as_alice.resume(&suspended, false).await?;
@@ -565,20 +562,34 @@ async fn a_resume_from_suspended_or_idle_writes_no_resumed(
         .wait_for_status(&idle, AgentStatus::Idle, Duration::from_secs(20))
         .await?;
 
-    for (name, worker_id, status) in [
-        ("suspended", &suspended, AgentStatus::Suspended),
-        ("idle", &idle, AgentStatus::Idle),
+    let busy = agent_key!("Counter", "force-resume-running");
+    let running = executor.start_agent(&counters.id, busy.clone()).await?;
+    let call = start_long_call(&executor, &counters, &busy, &running, 2_000).await?;
+    as_bob.resume(&running, true).await?;
+    assert_eq!(call.await??, 1);
+    executor
+        .wait_for_status(&running, AgentStatus::Idle, Duration::from_secs(20))
+        .await?;
+
+    drop(as_alice);
+    drop(as_bob);
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    for (name, worker_id, status, requester) in [
+        ("suspended", &suspended, AgentStatus::Suspended, alice()),
+        ("idle", &idle, AgentStatus::Idle, alice()),
+        ("forced", &running, AgentStatus::Idle, bob()),
     ] {
         let oplog = executor.stored_oplog(&worker_id.agent_id).await;
         assert_eq!(
-            positions_of(&oplog, "Resumed"),
-            Vec::<usize>::new(),
-            "{name}: {oplog:#?}"
+            requested(&oplog),
+            vec![("ResumeRequested", requester)],
+            "{name}: the resume names its requester, and writes no `Resumed`: {oplog:#?}"
         );
         assert_eq!(
             executor.get_worker_metadata(worker_id).await?.status,
             status,
-            "{name}"
+            "{name}: the resume keeps the status"
         );
     }
     Ok(())

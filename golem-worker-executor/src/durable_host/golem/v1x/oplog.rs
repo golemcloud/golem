@@ -365,6 +365,7 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::CancelPendingInvocation(_)
         | PublicOplogEntry::Cancelled(_)
         | PublicOplogEntry::SimulatedCrash(_)
+        | PublicOplogEntry::ResumeRequested(_)
         | PublicOplogEntry::CardDerived(_)
         | PublicOplogEntry::CardEventQueued(_)
         | PublicOplogEntry::CardExpired(_)

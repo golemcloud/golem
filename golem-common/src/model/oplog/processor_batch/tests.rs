@@ -576,6 +576,10 @@ fn a_control_requester_reaches_a_processor_without_the_users_claims() {
             timestamp,
             requester: requester.clone(),
         },
+        OplogEntry::ResumeRequested {
+            timestamp,
+            requester: requester.clone(),
+        },
         OplogEntry::Revert {
             timestamp,
             dropped_region: OplogRegion {
@@ -615,6 +619,7 @@ fn a_control_requester_reaches_a_processor_without_the_users_claims() {
             ..
         }
         | OplogEntry::SimulatedCrash { requester, .. }
+        | OplogEntry::ResumeRequested { requester, .. }
         | OplogEntry::Revert { requester, .. }
         | OplogEntry::ActivatePlugin { requester, .. }
         | OplogEntry::DeactivatePlugin { requester, .. }) = &received

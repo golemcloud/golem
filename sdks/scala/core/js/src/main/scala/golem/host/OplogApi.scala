@@ -458,6 +458,15 @@ object OplogApi {
   )
 
   /**
+   * An accepted management resume that continues no interrupted invocation, and
+   * who requested it.
+   */
+  final case class ResumeRequestedParameters(
+    timestamp: ContextApi.DateTime,
+    requester: PublicCaller
+  )
+
+  /**
    * The cancellation of a pending invocation. The requester is who asked for
    * it, and is empty for internal cleanup.
    */
@@ -650,6 +659,9 @@ object OplogApi {
     final case class SimulatedCrash(params: SimulatedCrashParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
+    final case class ResumeRequested(params: ResumeRequestedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
     final case class Start(params: StartParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
@@ -836,6 +848,8 @@ object OplogApi {
           )
         case "simulated-crash" =>
           SimulatedCrash(parseSimulatedCrashParameters(v.asInstanceOf[JsSimulatedCrashParameters]))
+        case "resume-requested" =>
+          ResumeRequested(parseResumeRequestedParameters(v.asInstanceOf[JsResumeRequestedParameters]))
         case other =>
           throw new IllegalArgumentException(s"Unknown oplog entry tag: $other")
       }
@@ -1374,6 +1388,12 @@ object OplogApi {
 
   private def parseSimulatedCrashParameters(raw: JsSimulatedCrashParameters): SimulatedCrashParameters =
     SimulatedCrashParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = parsePublicCaller(raw.requester)
+    )
+
+  private def parseResumeRequestedParameters(raw: JsResumeRequestedParameters): ResumeRequestedParameters =
+    ResumeRequestedParameters(
       timestamp = parseDateTime(raw.timestamp),
       requester = parsePublicCaller(raw.requester)
     )

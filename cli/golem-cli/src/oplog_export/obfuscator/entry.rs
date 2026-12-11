@@ -1401,6 +1401,12 @@ impl Walker<'_, '_> {
             }) => Fields::new()
                 .add("requester", self.caller(requester))
                 .build(),
+            PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+                timestamp: _,
+                requester,
+            }) => Fields::new()
+                .add("requester", self.caller(requester))
+                .build(),
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
                 timestamp: _,
                 invocation,

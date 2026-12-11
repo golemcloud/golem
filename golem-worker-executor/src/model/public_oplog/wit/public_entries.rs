@@ -481,6 +481,10 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         requester: public_caller_to_wit(requester),
     } }
+    ResumeRequested { record ResumeRequestedParams => ResumeRequestedParameters {
+        timestamp: timestamp.into(),
+        requester: public_caller_to_wit(requester),
+    } }
 });
 
 /// The WIT form of a public caller. The WIT user record has no claims, so a guest never gets them,

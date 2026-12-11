@@ -263,7 +263,7 @@ const KINDS = {
   Suspend: ['SUSPEND', 'lifecycle', 1], Error: ['ERROR', 'error', 1], RecoverySucceeded: ['RECOVERY SUCCEEDED', 'lifecycle', 1],
   Interrupted: ['INTERRUPTED', 'lifecycle', 1],
   Exited: ['EXITED', 'lifecycle', 1], Restart: ['RESTART', 'lifecycle', 1], Resumed: ['RESUMED', 'lifecycle', 1],
-  Revert: ['REVERT', 'lifecycle', 1], SimulatedCrash: ['SIMULATED CRASH', 'lifecycle', 1], GrowMemory: ['GROW MEMORY', 'lifecycle', 1],
+  Revert: ['REVERT', 'lifecycle', 1], SimulatedCrash: ['SIMULATED CRASH', 'lifecycle', 1], ResumeRequested: ['RESUME REQUESTED', 'lifecycle', 1], GrowMemory: ['GROW MEMORY', 'lifecycle', 1],
   MemorySizeReconciled: ['MEMORY SIZE RECONCILED', 'lifecycle', 1],
   BeginRemoteTransaction: ['BEGIN REMOTE TRANSACTION', 'region', 1], PreCommitRemoteTransaction: ['PRE COMMIT', 'region', 1],
   PreRollbackRemoteTransaction: ['PRE ROLLBACK', 'region', 1], CommittedRemoteTransaction: ['COMMITTED', 'region', 1],
@@ -782,6 +782,7 @@ function summary(e) {
     case 'CancelPendingInvocation': return [span('val', 'invocation id ' + (EXPORT ? fieldText(p.invocationId) : (p.invocationId && p.invocationId.value || p.invocationId)) + requesterText(p.requester))];
     case 'Interrupted': case 'Resumed': return [span('val', p.requester ? requesterText(p.requester).replace(/^ · /, '') : 'internal')];
     case 'SimulatedCrash': return [span('val', requesterText(p.requester).replace(/^ · /, ''))];
+    case 'ResumeRequested': return [span('val', requesterText(p.requester).replace(/^ · /, ''))];
     case 'Error': return [span('err', (p.kind || '') + ': ' + (EXPORT ? fieldText(p.error, 200) : trunc(String(p.error || ''), 200))), span('val', ` · retry from #${idxOf(p.retryFrom)}` + (e.attempt ? ` · attempt ${e.attempt}` : ''))];
     case 'Revert': return [span('val', `dropped #${idxOf(p.droppedRegion.start)} … #${idxOf(p.droppedRegion.end)} · reverted to #${idxOf(p.droppedRegion.start) - 1}`), span('val', requesterText(p.requester))];
     case 'BeginRemoteTransaction': return [span('val', 'transaction ' + (EXPORT ? fieldText(p.transactionId) : (p.transactionId && p.transactionId.value || p.transactionId)))];

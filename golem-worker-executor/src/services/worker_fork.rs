@@ -1711,6 +1711,7 @@ mod tests {
             OplogEntry::interrupted(Some(Box::new(requester.clone()))),
             OplogEntry::resumed(Some(Box::new(requester.clone()))),
             OplogEntry::simulated_crash(Box::new(requester.clone())),
+            OplogEntry::resume_requested(Box::new(requester.clone())),
             OplogEntry::cancel_pending_invocation(
                 test_invocation_id("fork-requester".to_string()),
                 Some(Box::new(requester.clone())),

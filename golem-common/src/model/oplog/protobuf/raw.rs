@@ -901,6 +901,11 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                     requester: Some((*requester).into()),
                 },
             ),
+            OplogEntry::ResumeRequested { requester, .. } => Entry::ResumeRequested(
+                golem_api_grpc::proto::golem::worker::RawResumeRequestedParameters {
+                    requester: Some((*requester).into()),
+                },
+            ),
             OplogEntry::CancelPendingInvocation {
                 invocation_id,
                 requester,
@@ -1714,6 +1719,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                         .ok_or("Missing simulated crash requester")?
                         .try_into()?,
                 ),
+            }),
+            Entry::ResumeRequested(p) => Ok(OplogEntry::ResumeRequested {
+                timestamp,
+                requester: Box::new(p.requester.ok_or("Missing resume requester")?.try_into()?),
             }),
             Entry::CancelPendingInvocation(p) => {
                 let invocation_id = p.invocation_id.ok_or("Missing invocation_id")?.into();

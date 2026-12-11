@@ -129,6 +129,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.Restart(t)                              => s"restart(${t.seconds})"
     case OplogEntry.Resumed(p)                              => s"resumed(${p.timestamp.seconds}, ${p.requester.isDefined})"
     case OplogEntry.SimulatedCrash(p)                       => s"simulated-crash(${p.requester})"
+    case OplogEntry.ResumeRequested(p)                      => s"resume-requested(${p.requester})"
     case OplogEntry.ActivatePlugin(p)                       => s"activate(${p.plugin.name})"
     case OplogEntry.DeactivatePlugin(p)                     => s"deactivate(${p.plugin.name})"
     case OplogEntry.Revert(p)                               => s"revert(${p.start})"
@@ -257,6 +258,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.Resumed(ResumedParameters(ts, Some(sampleCaller))),
       OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid, Some(sampleCaller))),
       OplogEntry.SimulatedCrash(SimulatedCrashParameters(ts, sampleCaller)),
+      OplogEntry.ResumeRequested(ResumeRequestedParameters(ts, sampleCaller)),
       OplogEntry.Start(
         StartParameters(
           ts,
@@ -284,7 +286,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 46)
+      assertTrue(distinctTags.size == 47)
     },
     test("periodic snapshot rejections decode unsigned oplog indexes in order") {
       val raw = js.Dynamic.literal(

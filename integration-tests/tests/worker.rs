@@ -1988,6 +1988,12 @@ async fn rest_controls_record_the_requesting_user(
     as_admin.simulated_crash(&agent_id).await?;
     call.await??;
 
+    // The admin resumes the idle agent, which continues no interrupted invocation.
+    owner
+        .wait_for_status(&agent_id, AgentStatus::Idle, Duration::from_secs(60))
+        .await?;
+    as_admin.resume(&agent_id, false).await?;
+
     // The owner reverts the last invocation.
     owner
         .revert(
@@ -2011,6 +2017,9 @@ async fn rest_controls_record_the_requesting_user(
                 params.requester.map(|r| ("cancel-pending-invocation", r))
             }
             PublicOplogEntry::SimulatedCrash(params) => Some(("simulated-crash", params.requester)),
+            PublicOplogEntry::ResumeRequested(params) => {
+                Some(("resume-requested", params.requester))
+            }
             PublicOplogEntry::Revert(params) => Some(("revert", params.requester)),
             _ => None,
         })
@@ -2023,6 +2032,7 @@ async fn rest_controls_record_the_requesting_user(
             ("resumed", admin.account_id),
             ("cancel-pending-invocation", owner.account_id),
             ("simulated-crash", admin.account_id),
+            ("resume-requested", admin.account_id),
             ("revert", owner.account_id),
         ]
     );

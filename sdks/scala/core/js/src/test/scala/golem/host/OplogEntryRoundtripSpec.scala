@@ -827,10 +827,11 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         withRequester("interrupted").asInstanceOf[OplogEntry.Interrupted].params.requester,
         withRequester("resumed").asInstanceOf[OplogEntry.Resumed].params.requester,
         cancel.asInstanceOf[OplogEntry.CancelPendingInvocation].params.requester,
-        Some(withRequester("simulated-crash").asInstanceOf[OplogEntry.SimulatedCrash].params.requester)
+        Some(withRequester("simulated-crash").asInstanceOf[OplogEntry.SimulatedCrash].params.requester),
+        Some(withRequester("resume-requested").asInstanceOf[OplogEntry.ResumeRequested].params.requester)
       )
       assertTrue(
-        requesters == List.fill(4)(Some(expectedCaller)),
+        requesters == List.fill(5)(Some(expectedCaller)),
         cancel.asInstanceOf[OplogEntry.CancelPendingInvocation].params.invocationId == invocationUuid
       )
     },

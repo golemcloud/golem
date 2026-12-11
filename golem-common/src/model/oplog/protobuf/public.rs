@@ -55,11 +55,11 @@ use crate::model::oplog::public_oplog_entry::{
     LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
     PeriodicSnapshotRejectionsParams, PreCommitRemoteTransactionParams,
     PreRollbackRemoteTransactionParams, RecoverySucceededParams, RemoveRetryPolicyParams,
-    RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
-    RpcWaiterRegisteredParams, RpcWaitersWokenParams, SetRetryPolicyParams, SimulatedCrashParams,
-    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
-    StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams,
-    SuspendParams,
+    RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
+    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
+    SetRetryPolicyParams, SimulatedCrashParams, SnapshotConfirmedParams, SnapshotParams,
+    SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams, StreamSessionParams,
+    StreamTerminalParams, SuccessfulUpdateParams, SuspendParams,
 };
 use crate::model::oplog::raw_types::{
     CreateProjectionParameters, DurableStreamEventSummary, OplogEnrichmentEntry,
@@ -572,6 +572,15 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                 Ok(PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
                     timestamp: crash.timestamp.ok_or("Missing timestamp field")?.into(),
                     requester: crash
+                        .requester
+                        .ok_or("Missing requester field")?
+                        .try_into()?,
+                }))
+            }
+            oplog_entry::Entry::ResumeRequested(resume) => {
+                Ok(PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+                    timestamp: resume.timestamp.ok_or("Missing timestamp field")?.into(),
+                    requester: resume
                         .requester
                         .ok_or("Missing requester field")?
                         .try_into()?,
@@ -1373,6 +1382,16 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::SimulatedCrashParameters {
                             timestamp: Some(crash.timestamp.into()),
                             requester: Some(crash.requester.into()),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::ResumeRequested(resume) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::ResumeRequested(
+                        golem_api_grpc::proto::golem::worker::ResumeRequestedParameters {
+                            timestamp: Some(resume.timestamp.into()),
+                            requester: Some(resume.requester.into()),
                         },
                     )),
                 }
@@ -2427,6 +2446,9 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             }
             PublicOplogEntry::SimulatedCrash(_) => {
                 Err("Cannot convert SimulatedCrash from public to raw oplog entry".to_string())
+            }
+            PublicOplogEntry::ResumeRequested(_) => {
+                Err("Cannot convert ResumeRequested from public to raw oplog entry".to_string())
             }
             PublicOplogEntry::CancelPendingInvocation(p) if p.requester.is_none() => {
                 Ok(OplogEntry::CancelPendingInvocation {

@@ -1019,6 +1019,13 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 timestamp,
                 requester: PublicCaller::new(&requester, claims),
             })),
+            OplogEntry::ResumeRequested {
+                timestamp,
+                requester,
+            } => Ok(PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+                timestamp,
+                requester: PublicCaller::new(&requester, claims),
+            })),
             OplogEntry::CancelPendingInvocation {
                 timestamp,
                 invocation_id,

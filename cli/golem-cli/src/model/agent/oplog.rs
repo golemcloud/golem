@@ -816,6 +816,16 @@ impl TextOutput for PublicOplogEntry {
                     logln(line);
                 }
             }
+            PublicOplogEntry::ResumeRequested(params) => {
+                logln(format_message_highlight("RESUME REQUESTED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                for line in render_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
+            }
             PublicOplogEntry::CancelPendingInvocation(params) => {
                 logln(format_message_highlight("CANCEL INVOCATION"));
                 logln(format!(

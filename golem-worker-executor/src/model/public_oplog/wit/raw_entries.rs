@@ -592,6 +592,10 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         requester: Box::new(requester_from_wit(&params.requester)?),
     } }
+    ResumeRequested { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        requester: Box::new(requester_from_wit(&params.requester)?),
+    } }
 });
 
 golem_common::oplog_entry_metadata!(generate_entry_conversion;
@@ -1083,6 +1087,10 @@ before (value) {}
         indexes: indexes.into_iter().map(Into::into).collect(),
     } }
     SimulatedCrash { record () => RawSimulatedCrashParameters {
+        timestamp: timestamp.into(),
+        requester: requester_to_wit(&requester)?,
+    } }
+    ResumeRequested { record () => RawResumeRequestedParameters {
         timestamp: timestamp.into(),
         requester: requester_to_wit(&requester)?,
     } }

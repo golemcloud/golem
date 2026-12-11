@@ -687,6 +687,14 @@ sealed trait JsSimulatedCrashParameters extends js.Object {
   def requester: JsPublicCaller = js.native
 }
 
+// --- ResumeRequestedParameters ---
+
+@js.native
+sealed trait JsResumeRequestedParameters extends js.Object {
+  def timestamp: JsDatetime     = js.native
+  def requester: JsPublicCaller = js.native
+}
+
 // --- CancelPendingInvocationParameters ---
 
 @js.native

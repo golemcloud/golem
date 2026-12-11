@@ -430,6 +430,11 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
             write_requester(&mut result, pad, &params.requester);
         }
+        PublicOplogEntry::ResumeRequested(params) => {
+            let _ = writeln!(result, "RESUME REQUESTED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            write_requester(&mut result, pad, &params.requester);
+        }
         PublicOplogEntry::CancelPendingInvocation(params) => {
             let _ = writeln!(result, "CANCEL INVOCATION");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);

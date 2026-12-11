@@ -5261,7 +5261,7 @@ async fn pending_update_public_form_shows_the_requester() {
     }
 }
 
-/// The records of a control's effect and a simulated crash show their requester in both roles
+/// The records of a control's effect, a simulated crash and a resume request show their requester in both roles
 /// with its tokens, with claims only when they are shown, and keep their dropped region and
 /// invocation. An internal effect shows no requester. Guests get both roles through the WIT,
 /// never the claims.
@@ -5287,6 +5287,10 @@ async fn control_records_public_forms_show_the_requester() {
             requester: Some(Box::new(requester.clone())),
         },
         OplogEntry::SimulatedCrash {
+            timestamp: at,
+            requester: Box::new(requester.clone()),
+        },
+        OplogEntry::ResumeRequested {
             timestamp: at,
             requester: Box::new(requester.clone()),
         },
@@ -5352,6 +5356,14 @@ async fn control_records_public_forms_show_the_requester() {
                     Some(wit.requester),
                 ),
                 (
+                    PublicOplogEntry::ResumeRequested(params),
+                    oplog::PublicOplogEntry::ResumeRequested(wit),
+                ) => (
+                    "resume requested",
+                    Some(params.requester.clone()),
+                    Some(wit.requester),
+                ),
+                (
                     PublicOplogEntry::CancelPendingInvocation(params),
                     oplog::PublicOplogEntry::CancelPendingInvocation(wit),
                 ) => {
@@ -5393,6 +5405,7 @@ async fn control_records_public_forms_show_the_requester() {
                 ("interrupted", true),
                 ("resumed", true),
                 ("simulated crash", true),
+                ("resume requested", true),
                 ("cancel", true),
                 ("revert", true),
                 ("interrupted", false),

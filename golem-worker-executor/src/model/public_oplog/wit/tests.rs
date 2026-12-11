@@ -1564,8 +1564,8 @@ fn wit_control_records_keep_their_requester() {
     use golem_common::model::component::PluginPriority;
     use golem_common::model::oplog::public_oplog_entry::{
         ActivatePluginParams, CancelPendingInvocationParams, DeactivatePluginParams,
-        InterruptedParams, PluginInstallationDescription, ResumedParams, RevertParams,
-        SimulatedCrashParams,
+        InterruptedParams, PluginInstallationDescription, ResumeRequestedParams, ResumedParams,
+        RevertParams, SimulatedCrashParams,
     };
 
     let timestamp = Timestamp::now_utc().rounded();
@@ -1591,6 +1591,10 @@ fn wit_control_records_keep_their_requester() {
             requester: Some(boxed()),
         },
         OplogEntry::SimulatedCrash {
+            timestamp,
+            requester: boxed(),
+        },
+        OplogEntry::ResumeRequested {
             timestamp,
             requester: boxed(),
         },
@@ -1620,6 +1624,7 @@ fn wit_control_records_keep_their_requester() {
                 params.requester.as_mut().unwrap()
             }
             oplog::OplogEntry::SimulatedCrash(params) => &mut params.requester,
+            oplog::OplogEntry::ResumeRequested(params) => &mut params.requester,
             oplog::OplogEntry::Revert(params) => &mut params.requester,
             oplog::OplogEntry::ActivatePlugin(params) => &mut params.requester,
             oplog::OplogEntry::DeactivatePlugin(params) => &mut params.requester,
@@ -1717,6 +1722,16 @@ fn wit_control_records_keep_their_requester() {
         oplog::PublicOplogEntry::try_from(crash).unwrap()
     else {
         panic!("expected a public WIT simulated crash");
+    };
+    assert_eq!(format!("{:?}", params.requester), expected);
+    let resume = PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+        timestamp,
+        requester: public.clone(),
+    });
+    let oplog::PublicOplogEntry::ResumeRequested(params) =
+        oplog::PublicOplogEntry::try_from(resume).unwrap()
+    else {
+        panic!("expected a public WIT resume request");
     };
     assert_eq!(format!("{:?}", params.requester), expected);
     let revert = PublicOplogEntry::Revert(RevertParams {

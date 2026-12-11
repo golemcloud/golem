@@ -78,6 +78,7 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         }
         OplogEntry::PendingUpdate { requester, .. }
         | OplogEntry::SimulatedCrash { requester, .. }
+        | OplogEntry::ResumeRequested { requester, .. }
         | OplogEntry::Revert { requester, .. }
         | OplogEntry::ActivatePlugin { requester, .. }
         | OplogEntry::DeactivatePlugin { requester, .. } => Ok(requester.remove_claims()),

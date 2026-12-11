@@ -884,6 +884,12 @@ interface oplog {
         requester: public-caller,
     }
 
+    /// An accepted management resume that continues no interrupted invocation, and who requested it
+    record resume-requested-parameters {
+        timestamp: datetime,
+        requester: public-caller,
+    }
+
     record cancel-pending-invocation-parameters {
         timestamp: datetime,
         invocation-id: uuid,
@@ -1374,6 +1380,12 @@ interface oplog {
         requester: list<u8>,
     }
 
+    record raw-resume-requested-parameters {
+        timestamp: datetime,
+        /// Who requested the resume, in the oplog's binary encoding of a caller
+        requester: list<u8>,
+    }
+
     record raw-cancel-pending-invocation-parameters {
         timestamp: datetime,
         invocation-id: uuid,
@@ -1539,7 +1551,9 @@ interface oplog {
         rpc-waiters-woken(rpc-waiters-woken-parameters),
         periodic-snapshot-rejections(raw-periodic-snapshot-rejections-parameters),
         /// An accepted simulated crash and who requested it
-        simulated-crash(raw-simulated-crash-parameters)
+        simulated-crash(raw-simulated-crash-parameters),
+        /// An accepted management resume that continues no interrupted invocation, and who requested it
+        resume-requested(raw-resume-requested-parameters)
     }
 
     variant public-oplog-entry {
@@ -1661,7 +1675,9 @@ interface oplog {
         rpc-waiters-woken(rpc-waiters-woken-parameters),
         periodic-snapshot-rejections(periodic-snapshot-rejections-parameters),
         /// An accepted simulated crash and who requested it
-        simulated-crash(simulated-crash-parameters)
+        simulated-crash(simulated-crash-parameters),
+        /// An accepted management resume that continues no interrupted invocation, and who requested it
+        resume-requested(resume-requested-parameters)
     }
 
     /// The kind of an entity that runs inside an agent

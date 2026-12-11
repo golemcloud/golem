@@ -88,6 +88,7 @@ type (
 	InterruptedParameters             = oplogwit.InterruptedParameters
 	ResumedParameters                 = oplogwit.ResumedParameters
 	SimulatedCrashParameters          = oplogwit.SimulatedCrashParameters
+	ResumeRequestedParameters         = oplogwit.ResumeRequestedParameters
 	CancelPendingInvocationParameters = oplogwit.CancelPendingInvocationParameters
 	RevertParameters                  = oplogwit.RevertParameters
 	ErrorParameters                   = oplogwit.ErrorParameters

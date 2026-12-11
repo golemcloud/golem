@@ -86,6 +86,7 @@ Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled
 | `ACTIVATE PLUGIN` / `DEACTIVATE PLUGIN` | Plugin lifecycle — shows plugin name, version, priority, and who requested it |
 | `REVERT` | Oplog revert — shows the dropped region and who requested it |
 | `SIMULATED CRASH` | Accepted simulated crash — shows who requested it; the restart follows |
+| `RESUME REQUESTED` | Accepted resume that continues no interrupted invocation (of a suspended, idle or retrying agent, or a forced resume) — shows who requested it; changes no status |
 | `CANCEL INVOCATION` | Cancelled pending invocation — shows idempotency key, and who requested the cancel (a management request, or the delete of an HTTP route's Durable Streams session); none for internal cleanup |
 | `BEGIN REMOTE TRANSACTION` / `COMMITTED REMOTE TRANSACTION` / `ROLLED BACK REMOTE TRANSACTION` | Remote transaction lifecycle |
 | `SNAPSHOT` | Snapshot data — shows mime type and data (JSON or binary size), and the filesystem snapshot name when the record has one |
@@ -117,7 +118,7 @@ Search for specific entries:
 golem agent oplog <AGENT_ID> --query "error"
 ```
 
-Find every control and update request, with who requested it (`requester.original:<subject>` narrows it to one actor). A control is found on the entry of its effect; a resume that continues no interrupted invocation, and an interrupt that never reaches a terminal write, leave no entry:
+Find every control and update request, with who requested it (`requester.original:<subject>` narrows it to one actor). A control is found on the entry of its effect; an interrupt that never reaches a terminal write leaves no entry:
 ```shell
 golem agent oplog <AGENT_ID> --query "requester:/.+/"
 ```

@@ -7975,7 +7975,8 @@
         { "$ref": "#/definitions/PublicOplogEntryCardTransferred" },
         { "$ref": "#/definitions/PublicOplogEntryCardRevokedCascade" },
         { "$ref": "#/definitions/PublicOplogEntryCardTransferConfirmed" },
-        { "$ref": "#/definitions/PublicOplogEntrySimulatedCrash" }
+        { "$ref": "#/definitions/PublicOplogEntrySimulatedCrash" },
+        { "$ref": "#/definitions/PublicOplogEntryResumeRequested" }
       ]
     },
     "AgentId": {
@@ -8325,6 +8326,12 @@
       "type": "object",
       "required": ["type", "timestamp", "requester"],
       "properties": { "type": { "const": "SimulatedCrash" }, "timestamp": { "type": "string" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryResumeRequested": {
+      "type": "object",
+      "required": ["type", "timestamp", "requester"],
+      "properties": { "type": { "const": "ResumeRequested" }, "timestamp": { "type": "string" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicOplogEntryCancelPendingInvocation": {

@@ -871,6 +871,13 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     requester: PublicCaller;
   };
+  /**
+   * An accepted management resume that continues no interrupted invocation, and who requested it
+   */
+  export type ResumeRequestedParameters = {
+    timestamp: Datetime;
+    requester: PublicCaller;
+  };
   export type CancelPendingInvocationParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
@@ -1506,6 +1513,11 @@ declare module 'golem:api/oplog@1.5.0' {
     /** Who requested the simulated crash, in the oplog's binary encoding of a caller */
     requester: Uint8Array;
   };
+  export type RawResumeRequestedParameters = {
+    timestamp: Datetime;
+    /** Who requested the resume, in the oplog's binary encoding of a caller */
+    requester: Uint8Array;
+  };
   export type RawCancelPendingInvocationParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
@@ -1857,6 +1869,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'simulated-crash'
     val: RawSimulatedCrashParameters
+  } |
+  /** An accepted management resume that continues no interrupted invocation, and who requested it */
+  {
+    tag: 'resume-requested'
+    val: RawResumeRequestedParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -2167,6 +2184,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'simulated-crash'
     val: SimulatedCrashParameters
+  } |
+  /** An accepted management resume that continues no interrupted invocation, and who requested it */
+  {
+    tag: 'resume-requested'
+    val: ResumeRequestedParameters
   };
   /**
    * The kind of an entity that runs inside an agent
