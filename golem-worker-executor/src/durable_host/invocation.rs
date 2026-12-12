@@ -1258,9 +1258,18 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Sets whether the operator authorizes the host calls of the invocation the loop runs, for
     /// the duration of an oplog-processor batch.
     pub(crate) fn authorize_loop_invocation_by_operator(&mut self, authorized: bool) {
-        self.state
-            .loop_invocation_state_mut()
-            .authorize_by_operator(authorized);
+        let invocation = self.state.loop_invocation_state_mut();
+        invocation.authorize_by_operator(authorized);
+        if !authorized {
+            invocation.processor_config.clear();
+        }
+    }
+
+    pub(crate) fn set_loop_processor_config(
+        &mut self,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
+    ) {
+        self.state.loop_invocation_state_mut().processor_config = config;
     }
 
     /// Whether the operator authorizes the host calls of the invocation the calling code is

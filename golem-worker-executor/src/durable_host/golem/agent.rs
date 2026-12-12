@@ -20,6 +20,7 @@ use crate::durable_host::concurrent::{
     SharedDurableContext, authorize_live_permissions_at_serialized_access,
 };
 use crate::durable_host::durability::HostFailureKind;
+use crate::durable_host::execution_state::InvocationExecutionState;
 use crate::durable_host::secrets::secret_hold_target_for_path;
 use crate::durable_host::{DurableWorkerCtx, InternalRetryResult};
 use crate::preview2::golem::agent::host::{ConfigValueError, Host, RpcError, WebhookError};
@@ -442,6 +443,64 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         Box::pin(std::future::ready(result))
     }
 
+    fn resolve_processor_config(
+        &mut self,
+        path: &[String],
+        expected: &SchemaGraph,
+    ) -> anyhow::Result<Result<core_wire::SchemaValueTree, ConfigValueError>> {
+        let in_entity_invocation = self.entity_invocation_scope().is_some();
+        Self::resolve_processor_config_for_invocation(
+            self.state.own_invocation_state_mut().as_deref(),
+            in_entity_invocation,
+            path,
+            expected,
+        )
+    }
+
+    fn resolve_processor_config_for_invocation(
+        invocation: Option<&InvocationExecutionState>,
+        in_entity_invocation: bool,
+        path: &[String],
+        expected: &SchemaGraph,
+    ) -> anyhow::Result<Result<core_wire::SchemaValueTree, ConfigValueError>> {
+        if in_entity_invocation {
+            return Ok(Err(ConfigValueError::PermissionDenied));
+        }
+        let Some(invocation) = invocation.filter(|invocation| invocation.operator_authorized())
+        else {
+            return Ok(Err(ConfigValueError::PermissionDenied));
+        };
+
+        // The batch input is already durable. Recording the value again as a host-call
+        // result would also expose it through processor oplog projection.
+        let key = path.join(".");
+        let Some(entry) = invocation
+            .processor_config
+            .iter()
+            .find(|entry| entry.path == path)
+        else {
+            return if matches!(
+                resolve_schema_ref(expected, &expected.root),
+                SchemaType::Option { .. }
+            ) {
+                Ok(Ok(encode_value(&SchemaValue::Option { inner: None })?))
+            } else {
+                Err(anyhow!("required processor config key {key} is missing"))
+            };
+        };
+        if !schema_types_compatible(
+            entry.value.graph(),
+            entry.value.root_type(),
+            expected,
+            &expected.root,
+        ) {
+            return Err(anyhow!(
+                "declared and expected type for processor config key {key} are not compatible"
+            ));
+        }
+        Ok(Ok(encode_value(entry.value.value())?))
+    }
+
     /// Durable lookup of all registered agent types, returning the schema-native
     /// [`RegisteredAgentTypeSchema`] model directly. The WIT wire form is
     /// produced at the host-import boundary in [`Host::get_all_agent_types`].
@@ -830,6 +889,10 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             anyhow!("Expected config type for path {path_str} is not a valid schema graph: {e}")
         })?;
 
+        if matches!(self.owner_context(), ResolvedOwnerContext::OplogProcessor) {
+            return self.resolve_processor_config(&path, &expected_graph);
+        }
+
         self.process_pending_replay_events().await?;
         let begun = DurableCallSession::<GolemAgentGetConfigValue, NotCancellable>::begin(
             self,
@@ -945,6 +1008,12 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
                 path.join(".")
             )
         })?;
+        if let Some(result) = self.with_ctx(|ctx| {
+            matches!(ctx.owner_context(), ResolvedOwnerContext::OplogProcessor)
+                .then(|| ctx.resolve_processor_config(&path, &expected_graph))
+        }) {
+            return result;
+        }
         let store = self.clone();
         let mut denied = None;
         let mut call = DurableCallSession::<GolemAgentGetConfigValue, NotCancellable>::start_context_with_options(
@@ -1005,7 +1074,61 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workerctx::default::Context;
+    use golem_common::model::agent::TypedAgentConfigEntry;
+    use golem_common::schema::IntoTypedSchemaValue;
+    use golem_schema::schema::wit::decode_value;
     use test_r::test;
+
+    #[test]
+    fn processor_config_is_denied_outside_a_batch() {
+        let path = vec!["limit".into()];
+        let value = 7u32.into_typed_schema_value().unwrap();
+        let mut invocation = InvocationExecutionState::default();
+        invocation.processor_config.push(TypedAgentConfigEntry {
+            path: path.clone(),
+            value: value.clone(),
+        });
+
+        for invocation in [None, Some(&invocation)] {
+            let result = DurableWorkerCtx::<Context>::resolve_processor_config_for_invocation(
+                invocation,
+                false,
+                &path,
+                value.graph(),
+            )
+            .unwrap();
+            assert!(matches!(result, Err(ConfigValueError::PermissionDenied)));
+        }
+    }
+
+    #[test]
+    fn processor_config_is_denied_inside_a_nested_entity_invocation() {
+        let path = vec!["limit".into()];
+        let value = 7u32.into_typed_schema_value().unwrap();
+        let mut batch = InvocationExecutionState::default();
+        batch.authorize_by_operator(true);
+        batch.processor_config.push(TypedAgentConfigEntry {
+            path: path.clone(),
+            value: value.clone(),
+        });
+
+        let read = |in_entity_invocation| {
+            DurableWorkerCtx::<Context>::resolve_processor_config_for_invocation(
+                Some(&batch),
+                in_entity_invocation,
+                &path,
+                value.graph(),
+            )
+            .unwrap()
+        };
+        let result = read(false).expect("the batch itself may read the value");
+        assert_eq!(&decode_value(&result).unwrap(), value.value());
+        assert!(matches!(
+            read(true),
+            Err(ConfigValueError::PermissionDenied)
+        ));
+    }
 
     fn secret_snapshot_value() -> SchemaValue {
         SchemaValue::Secret(SecretValuePayload {

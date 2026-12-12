@@ -35,7 +35,7 @@ use tokio_util::task::TaskTracker;
 use url::Url;
 
 // Bump when metadata extraction semantics or its serialized representation changes.
-const METADATA_CACHE_REVISION: u32 = 1;
+const METADATA_CACHE_REVISION: u32 = 2;
 
 /// A download or metadata extraction was cancelled before it finished, because the caller's
 /// [`CancellationToken`] fired. This is a plain error, not a panic: it lets a resolution in

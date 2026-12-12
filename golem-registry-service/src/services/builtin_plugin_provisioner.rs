@@ -29,6 +29,7 @@ use golem_common::model::application::{
 };
 use golem_common::model::base64::Base64;
 use golem_common::model::component::{ComponentCreation, ComponentName, ComponentUpdate};
+use golem_common::model::component_metadata::OplogProcessorConfigDeclaration;
 use golem_common::model::deployment::{DeploymentCreation, DeploymentVersion};
 use golem_common::model::diff;
 use golem_common::model::environment::{
@@ -129,12 +130,17 @@ pub async fn provision_builtin_plugins(
         let wasm_bytes = artifacts
             .get(descriptor.artifact_id)
             .expect("all built-in plugin artifacts were resolved");
+        let declaration = artifact_resolver
+            .extract_metadata(wasm_bytes.clone())
+            .await?
+            .oplog_processor_config;
         let component = upload_or_update_component(
             component_service,
             component_write_service,
             env.id,
             &ComponentName(descriptor.component_name.to_string()),
             wasm_bytes,
+            declaration,
             &auth,
         )
         .await?;
@@ -250,6 +256,7 @@ async fn upload_or_update_component(
     env_id: EnvironmentId,
     component_name: &ComponentName,
     wasm_bytes: &[u8],
+    oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
     auth: &AuthCtx,
 ) -> anyhow::Result<Component> {
     let artifact_wasm_hash = diff::Hash::new(blake3::hash(wasm_bytes));
@@ -262,6 +269,7 @@ async fn upload_or_update_component(
                 component_name: component_name.clone(),
                 component_provision_config: Default::default(),
                 agent_types: Vec::new(),
+                oplog_processor_config: oplog_processor_config.clone(),
                 agent_type_provision_configs: BTreeMap::new(),
                 tools: Vec::new(),
                 tool_deployment_configs: BTreeMap::new(),
@@ -298,6 +306,7 @@ async fn upload_or_update_component(
                             current_revision: existing.revision,
                             component_provision_config: None,
                             agent_types: None,
+                            oplog_processor_config,
                             agent_type_provision_config_updates: None,
                             tools: None,
                             tool_deployment_config_updates: None,

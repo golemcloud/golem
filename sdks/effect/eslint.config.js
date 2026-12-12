@@ -9,6 +9,7 @@ export default tseslint.config(
       "node_modules/**",
       "golem-types/**",
       "agent-template/**",
+      "oplog-processor-template/**",
       "agent-tool-middleware-template/**",
       "tool-middleware-template/**",
       ".template-target/**",

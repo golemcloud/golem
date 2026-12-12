@@ -24,7 +24,8 @@ use crate::model::config::StaticConfigFieldView;
 use crate::model::environment::ResolvedEnvironmentIdentity;
 use crate::model::language::GuestLanguage;
 use crate::model::masking::{
-    Masked, MaskingConfig, is_sensitive_key, mask_config_bindings, mask_secret, mask_sensitive_map,
+    Masked, MaskingConfig, is_sensitive_key, mask_config_bindings, mask_json_leaf_values,
+    mask_plugin_installation_parameters, mask_secret, mask_sensitive_map,
 };
 use crate::model::text_format::*;
 use anyhow::bail;
@@ -217,7 +218,9 @@ impl Masked for ComponentView {
             provision_config.env = mask_sensitive_map(config, &provision_config.env);
 
             for plugin in &mut provision_config.plugins {
-                plugin.parameters = mask_sensitive_map(config, &plugin.parameters);
+                mask_plugin_installation_parameters(config, &mut plugin.parameters, |_| {
+                    mask_secret()
+                });
             }
 
             if let Some(secret_paths) = secret_config_paths_by_agent_type.get(&agent_type_name.0) {
@@ -238,7 +241,9 @@ impl Masked for ComponentView {
             mask_json_leaf_values(&mut provision.config.0);
             provision.env = mask_sensitive_map(config, &provision.env);
             for plugin in &mut provision.plugins {
-                plugin.parameters = mask_sensitive_map(config, &plugin.parameters);
+                mask_plugin_installation_parameters(config, &mut plugin.parameters, |_| {
+                    mask_secret()
+                });
             }
         }
 
@@ -501,6 +506,8 @@ pub fn agent_type_reads_identity_from_env(agent_type: &AgentTypeSchema) -> bool 
 pub struct ComponentDeployProperties {
     pub wasm_path: PathBuf,
     pub package_metadata: Option<golem_common::model::component::ComponentPackageMetadata>,
+    pub oplog_processor_config:
+        Option<golem_common::model::component_metadata::OplogProcessorConfigDeclaration>,
     pub static_config: Vec<crate::model::config::StaticConfigFieldView>,
     pub component_initial_card: Option<ParsedInitialPermissionCard>,
     pub component_env: BTreeMap<String, String>,
@@ -1303,6 +1310,7 @@ mod tests {
         super::ComponentDeployProperties {
             wasm_path: Default::default(),
             package_metadata: None,
+            oplog_processor_config: None,
             static_config: Vec::new(),
             component_initial_card: None,
             component_env: Default::default(),
@@ -1739,7 +1747,11 @@ fn mask_manifest_env(key: &str, value: &mut String) {
 
 fn mask_manifest_plugin(plugin: &mut app_raw::PluginInstallation) {
     for (key, value) in &mut plugin.parameters {
-        mask_manifest_env(key, value);
+        if is_sensitive_key(key) {
+            *value = Value::String(mask_secret());
+        } else if value.is_object() || value.is_array() {
+            mask_json_leaf_values(value);
+        }
     }
 }
 
@@ -1769,23 +1781,6 @@ fn log_manifest_trace_rendered(rendered: anyhow::Result<String>) {
             }
         }
         Err(error) => logln(format!("<failed to render manifest trace: {error:#}>")),
-    }
-}
-
-pub(crate) fn mask_json_leaf_values(value: &mut Value) {
-    match value {
-        Value::Null => {}
-        Value::Array(values) => {
-            for value in values {
-                mask_json_leaf_values(value);
-            }
-        }
-        Value::Object(object) => {
-            for value in object.values_mut() {
-                mask_json_leaf_values(value);
-            }
-        }
-        _ => *value = Value::String(mask_secret()),
     }
 }
 

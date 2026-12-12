@@ -27,7 +27,10 @@ fn deploy_preview_shows_processor_replacement_under_the_same_name() {
                 version: version.into(),
                 grant_id: Some(grant_id),
                 priority: 0,
-                parameters: BTreeMap::new(),
+                parameters: BTreeMap::from([(
+                    "settings".into(),
+                    serde_json::json!({ "token": "agent-installation-secret" }).to_string(),
+                )]),
             },
         )]),
         env: BTreeMap::new(),
@@ -45,9 +48,11 @@ fn deploy_preview_shows_processor_replacement_under_the_same_name() {
             &provision(version, grant_id),
         ))
         .unwrap();
+        let fingerprint = mask_secret_with_fingerprint(r#""agent-installation-secret""#);
+        let settings = serde_json::json!({"token": fingerprint}).to_string();
         assert_eq!(
             preview,
-            serde_json::json!({"audit": {"name": "processor", "version": version, "grantId": grant_id, "priority": 0}})
+            serde_json::json!({"audit": {"name": "processor", "version": version, "grantId": grant_id, "priority": 0, "parameters": {"settings": settings}}})
         );
     }
 }

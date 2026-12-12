@@ -17,8 +17,7 @@ mod conformance;
 pub mod resolver;
 
 use crate::model::cli_output::StructuredOutput;
-use crate::model::component::mask_json_leaf_values;
-use crate::model::masking::{Masked, MaskingConfig};
+use crate::model::masking::{Masked, MaskingConfig, mask_json_leaf_values};
 use crate::model::text_format::{TextOutput, logln};
 use anyhow::Context;
 use golem_common::model::agent::AgentTypeName;

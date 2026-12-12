@@ -451,6 +451,8 @@ pub struct InvocationExecutionState {
     /// so the batch's host calls skip the agent's permission checks. Set only while the
     /// executor-created `ProcessOplogEntries` call is dispatched.
     operator_authorized: bool,
+    /// Installation config captured in the durable input of an oplog processor batch.
+    pub(crate) processor_config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
     /// The fallback retry point: the index attached to an `Error` entry for a trap that happens
     /// outside any in-flight durable call. `begin_function`, transaction begin and the explicit
     /// HTTP and RPC retry-point writes maintain it, so it normally tracks the last persisted side
@@ -529,6 +531,7 @@ impl Default for InvocationExecutionState {
             strictness: InvocationStrictness::Normal,
             read_only_method_name: None,
             operator_authorized: false,
+            processor_config: Vec::new(),
             retry_point: OplogIndex::INITIAL,
             http_call_count: 0,
             rpc_call_count: 0,

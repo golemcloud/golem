@@ -11,23 +11,31 @@ Use `plugins/otlp-exporter/`, `builtin-artifacts.json`, and the registry plugin 
 
 1. Create `plugins/<plugin>/` as a standalone workspace and Golem application. Follow the OTLP exporter layout and its scoped `AGENTS.md`.
 2. Select dependencies from current workspace/plugin manifests rather than copying old versions. For an oplog processor, use the current `golem-rust` path and `export_oplog_processor` feature plus the exact async `wit-bindgen` setup used by the OTLP exporter.
-3. Implement the current async SDK interface. The essential shape is:
+3. Implement the current async SDK interface. Derive `ConfigSchema` on the installation config type, following the OTLP exporter's `config.rs`. The essential shape is:
 
 ```rust
+use golem_rust::agentic::Config;
 use golem_rust::bindings::golem::api::oplog::{OplogEntry, OplogIndex};
-use golem_rust::oplog_processor::exports::golem::api::oplog_processor::Guest as OplogProcessorGuest;
-use golem_rust::schema::wit::wire::{AgentId, ComponentId};
+use golem_rust::oplog_processor::exports::golem::api::oplog_processor::{
+    AccountInfo, Guest as OplogProcessorGuest, InstallationConfigSchema,
+};
+use golem_rust::schema::wit::wire::AgentId;
 
 impl OplogProcessorGuest for MyPluginComponent {
+    fn describe_installation_config() -> InstallationConfigSchema {
+        golem_rust::oplog_processor::installation_config_schema::<InstallationConfig>()
+    }
+
     async fn process(
-        _account_info: golem_rust::oplog_processor::exports::golem::api::oplog_processor::AccountInfo,
-        config: Vec<(String, String)>,
-        component_id: ComponentId,
-        worker_id: AgentId,
+        _account_info: AccountInfo,
+        agent_id: AgentId,
         metadata: golem_rust::oplog_processor::host::AgentMetadata,
         _first_entry_index: OplogIndex,
         entries: Vec<OplogEntry>,
     ) -> Result<(), String> {
+        let config = Config::<InstallationConfig>::new()
+            .get()
+            .map_err(|error| format!("could not read installation config: {error:?}"))?;
         todo!()
     }
 }

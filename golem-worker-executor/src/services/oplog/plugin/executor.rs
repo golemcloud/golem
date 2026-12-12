@@ -153,6 +153,19 @@ impl<Ctx: WorkerCtx> OplogProcessorPlugin for PerExecutorOplogProcessorPlugin<Ct
         let running_plugin = self
             .resolve_plugin_worker(worker_metadata.environment_id, plugin)
             .await?;
+        let component = self
+            .component_service
+            .get_metadata(
+                running_plugin.component_id,
+                Some(running_plugin.component_revision),
+            )
+            .await?;
+        let config = component
+            .metadata
+            .oplog_processor_config()
+            .ok_or_else(|| anyhow!("missing processor installation config declaration"))?
+            .fill(&plugin.parameters, &plugin.installation_name)
+            .map_err(anyhow::Error::from)?;
 
         let batch_last_index = if entries.is_empty() {
             initial_oplog_index
@@ -199,11 +212,7 @@ impl<Ctx: WorkerCtx> OplogProcessorPlugin for PerExecutorOplogProcessorPlugin<Ct
                     AgentInvocation::ProcessOplogEntries {
                         idempotency_key,
                         account_id,
-                        config: plugin
-                            .parameters
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect(),
+                        config,
                         metadata: worker_metadata.into(),
                         first_entry_index: initial_oplog_index,
                         entries,
@@ -310,11 +319,11 @@ impl<Ctx: WorkerCtx> OplogProcessorPlugin for PerExecutorOplogProcessorPlugin<Ct
                     running_plugin.component_revision,
                     idempotency_key,
                     worker_metadata.created_by,
-                    plugin
-                        .parameters
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
+                    config
+                        .into_iter()
+                        .map(TryInto::try_into)
+                        .collect::<Result<_, String>>()
+                        .map_err(WorkerExecutorError::invalid_request)?,
                     proto_metadata,
                     initial_oplog_index,
                     proto_entries,

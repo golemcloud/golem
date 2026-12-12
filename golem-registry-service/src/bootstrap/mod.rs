@@ -563,6 +563,7 @@ impl Services {
             environment_service.clone(),
             repos.deployment_repo.clone(),
             component_service.clone(),
+            component_write_service.clone(),
             http_api_deployment_service.clone(),
             mcp_deployment_service.clone(),
             agent_secret_service.clone(),

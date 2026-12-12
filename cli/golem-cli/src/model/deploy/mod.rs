@@ -24,7 +24,7 @@ use crate::model::component::{
 use crate::model::language::GuestLanguage;
 use crate::model::masking::{
     Masked, MaskingConfig, is_sensitive_key, mask_json_secret_for_deploy_diff,
-    mask_secret_with_fingerprint,
+    mask_plugin_installation_parameters, mask_secret_with_fingerprint,
 };
 use crate::model::text_format::{
     Column, FieldsBuilder, MessageWithFields, NoTextOutput, TextOutput, format_id, format_main_id,
@@ -857,16 +857,11 @@ fn display_remote_tools(
         )?);
         provision.env = display_env(ctx.masking, &provision.env);
         for plugin in &mut provision.plugins {
-            plugin.parameters = plugin
-                .parameters
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        mask_sensitive_key_value_for_deploy_diff(ctx.masking, key, value),
-                    )
-                })
-                .collect();
+            mask_plugin_installation_parameters(
+                ctx.masking,
+                &mut plugin.parameters,
+                mask_secret_with_fingerprint,
+            );
         }
 
         let bindings = remote_tool
@@ -1102,16 +1097,12 @@ fn display_plugins(
         .plugins_by_installation_name
         .iter()
         .map(|(key, plugin)| {
-            let parameters = plugin
-                .parameters
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        mask_sensitive_key_value_for_deploy_diff(masking, key, value),
-                    )
-                })
-                .collect();
+            let mut parameters = plugin.parameters.clone();
+            mask_plugin_installation_parameters(
+                masking,
+                &mut parameters,
+                mask_secret_with_fingerprint,
+            );
 
             (
                 key.clone(),
@@ -1996,20 +1987,11 @@ fn mask_deployment_diff_secrets(diff: &mut DeploymentDiff) -> anyhow::Result<()>
         remote_tool.provision.env =
             display_env(MaskingConfig::hide_secrets(), &remote_tool.provision.env);
         for plugin in &mut remote_tool.provision.plugins {
-            plugin.parameters = plugin
-                .parameters
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        mask_sensitive_key_value_for_deploy_diff(
-                            MaskingConfig::hide_secrets(),
-                            key,
-                            value,
-                        ),
-                    )
-                })
-                .collect();
+            mask_plugin_installation_parameters(
+                MaskingConfig::hide_secrets(),
+                &mut plugin.parameters,
+                mask_secret_with_fingerprint,
+            );
         }
         for binding in remote_tool.bindings.values_mut() {
             binding.parameters = NormalizedJsonValue(mask_json_secret_for_deploy_diff(

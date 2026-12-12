@@ -23,7 +23,9 @@ use golem_common::agent_key;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentKey, AgentMode, OwnerKind, ParsedAgentKey};
 use golem_common::model::caller::Caller;
+use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::{ComponentDto, InstalledPlugin, PluginPriority};
+use golem_common::model::component_metadata::ComponentProvisionConfig;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
@@ -34,6 +36,7 @@ use golem_common::model::{
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::component::Component;
 use golem_test_framework::dsl::{CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::services::oplog::OplogServiceOps;
@@ -229,9 +232,8 @@ async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
     use golem_common::model::agent_secret::{
         AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
     };
+    use golem_common::model::card::StoredCard;
     use golem_common::model::card::owner::EnvironmentOwnerPattern;
-    use golem_common::model::card::{StoredCard, parse_polymorphic_permission};
-    use golem_common::model::component_metadata::ComponentProvisionConfig;
     use golem_common::model::environment::EnvironmentId;
     use golem_common::model::oplog::PublicOplogEntry;
     use golem_common::schema::{
@@ -407,6 +409,10 @@ async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
             .unique()
             .store()
             .await?;
+        let processor = deps
+            .component_writer
+            .get_component_metadata_at_revision(&processor.id, processor.revision)
+            .await?;
         let target = OwnedAgentId::new(context.default_environment_id, &AgentId::random_reserved());
         assert!(executor.get_worker_metadata(&target).await.is_err());
         assert!(executor.active_agent(&target).await.is_none());
@@ -452,18 +458,27 @@ async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
                 component_revision: processor.revision.into(),
                 idempotency_key: Some(InvocationId(Uuid::new_v4()).into()),
                 account_id: Some(context.account_id.into()),
-                config: [
-                    ("callback-url".into(), callback_url.clone()),
-                    (
-                        "secret-provider".into(),
-                        selection
-                            .iter()
-                            .map(|&index| providers[index].agent_id.to_string())
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    ),
-                ]
-                .into(),
+                config: processor_config(
+                    &processor,
+                    &[
+                        (
+                            "callback-url".into(),
+                            serde_json::json!(callback_url).to_string(),
+                        ),
+                        (
+                            "secret-provider".into(),
+                            serde_json::json!(
+                                selection
+                                    .iter()
+                                    .map(|&index| providers[index].agent_id.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            )
+                            .to_string(),
+                        ),
+                    ]
+                    .into(),
+                )?,
                 metadata: Some(metadata.clone().try_into().map_err(anyhow::Error::msg)?),
                 first_entry_index: 1,
                 entries: vec![first_entry.clone().try_into().map_err(anyhow::Error::msg)?],
@@ -555,6 +570,21 @@ async fn processor_reserved_id_is_rejected_at_ingress(
     Ok(())
 }
 
+fn processor_config(
+    processor: &Component,
+    parameters: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<Vec<golem_api_grpc::proto::golem::worker::TypedAgentConfigEntry>> {
+    processor
+        .metadata
+        .oplog_processor_config()
+        .expect("processor declares config")
+        .fill(parameters, "test-installation")?
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect::<Result<_, String>>()
+        .map_err(anyhow::Error::msg)
+}
+
 /// The service acknowledges durable acceptance of a batch before loading the processor
 /// component: the batch is pending, not executed, while the component load is held.
 async fn accept_without_loading(
@@ -562,7 +592,7 @@ async fn accept_without_loading(
     context: &TestContext,
     gate: &ComponentLoadGate,
     source: &SourceAgent,
-    processor: &ComponentDto,
+    processor: &Component,
     callbacks: &mut UnboundedReceiver<serde_json::Value>,
     callback_url: String,
 ) -> anyhow::Result<AcceptedBatch> {
@@ -586,7 +616,17 @@ async fn accept_without_loading(
         installation_name: "test-installation".to_string(),
         environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
         priority: PluginPriority(0),
-        parameters: [("callback-url".to_string(), callback_url.clone())].into(),
+        parameters: [
+            (
+                "callback-url".to_string(),
+                serde_json::json!(callback_url).to_string(),
+            ),
+            (
+                "settings".to_string(),
+                serde_json::json!({"batchLimit": 17, "labels": ["west", "staging"]}).to_string(),
+            ),
+        ]
+        .into(),
         plugin_registration_id: Some(PluginRegistrationId::new()),
         plugin_name: "processor-owner-test".to_string(),
         plugin_version: "1".to_string(),
@@ -606,7 +646,7 @@ async fn accept_without_loading(
         component_revision: processor.revision.into(),
         idempotency_key: Some(InvocationId(Uuid::new_v4()).into()),
         account_id: Some(context.account_id.into()),
-        config: [("callback-url".to_string(), callback_url)].into(),
+        config: processor_config(processor, &plugin.parameters)?,
         metadata: Some(metadata.try_into().map_err(anyhow::Error::msg)?),
         first_entry_index: 1,
         entries: source_entries
@@ -708,6 +748,14 @@ async fn recover_accepted_batch(
     assert_eq!(callback["account_id"], context.account_id.to_string());
     assert_eq!(callback["first_entry_index"], 1);
     assert_eq!(callback["entry_count"], 1);
+    assert_eq!(
+        callback["initializer_config_denied"], true,
+        "the host denied config access from the processor's initializer"
+    );
+    assert_eq!(
+        callback["settings"],
+        serde_json::json!({"batch_limit": 17, "labels": ["west", "staging"]})
+    );
     executor
         .wait_for_status(&batch.target_owned, AgentStatus::Idle, CALL_TIMEOUT)
         .await?;
@@ -845,7 +893,25 @@ async fn processor_only_owner_recovers_accepted_batch_and_deduplicates(
     } = GatedExecutor::start(deps, last_unique_id).await?;
     let processor = executor
         .component_dep(&context.default_environment_id, processor_component)
+        .unique()
         .store()
+        .await?;
+    let mut config = ComponentProvisionConfig::default();
+    config
+        .env
+        .insert("PROBE_PROCESSOR_CONFIG_ON_INIT".into(), "1".into());
+    config
+        .initial_permissions
+        .lower_positive
+        .push(parse_polymorphic_permission(
+            "env(?agent) @ * : read : PROBE_PROCESSOR_CONFIG_ON_INIT",
+        )?);
+    deps.component_writer
+        .set_component_provision_config(&processor.id, processor.revision, config)
+        .await?;
+    let processor = deps
+        .component_writer
+        .get_component_metadata_at_revision(&processor.id, processor.revision)
         .await?;
     let source = start_source_agent(&executor, &context, host_api_tests).await?;
     let (callbacks_tx, mut callbacks) = unbounded_channel();

@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
+ctor = "0.4.3"
 futures = "0.3.31"
 golem-rust = { path = "../../sdks/rust/golem-rust", features = [
     "export_oplog_processor",

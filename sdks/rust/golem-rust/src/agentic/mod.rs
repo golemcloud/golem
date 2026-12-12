@@ -20,8 +20,8 @@ pub use crate::caller::{
 pub type InputStream = wit_bindgen::StreamReader<
     Result<Vec<u8>, crate::golem_agentic::golem::tool::streams::ByteStreamFailure>,
 >;
+pub use crate::agent_config::*;
 pub use agent::*;
-pub use agent_config::*;
 #[doc(hidden)]
 pub use agent_impl::install_agent_exports;
 pub use agent_initiator::*;
@@ -62,7 +62,6 @@ pub use webhook::*;
 pub use wit_bindgen::spawn_local;
 
 mod agent;
-mod agent_config;
 #[cfg(feature = "export_golem_agentic")]
 mod agent_impl;
 mod agent_initiator;

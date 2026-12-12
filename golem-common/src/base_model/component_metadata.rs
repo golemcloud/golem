@@ -189,6 +189,7 @@ impl<'de> Deserialize<'de> for ComponentMetadata {
 #[serde(rename = "ComponentMetadata", rename_all = "camelCase")]
 pub struct ComponentMetadataInnerData {
     pub known_exports: KnownExports,
+    pub oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
     pub producers: Vec<Producers>,
     pub memories: Vec<LinearMemory>,
 
@@ -223,6 +224,12 @@ pub struct ComponentMetadataInnerData {
 }
 
 crate::declare_structs! {
+    #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+    pub struct OplogProcessorConfigDeclaration {
+        pub schema: crate::schema::SchemaGraph,
+        pub fields: Vec<crate::schema::agent::AgentConfigDeclarationSchema>,
+    }
+
     /// Component metadata projected for REST responses, with identities beside declarations.
     pub struct ComponentMetadataDto {
         pub known_exports: KnownExports,
@@ -323,6 +330,7 @@ impl From<ComponentMetadataDto> for ComponentMetadata {
         Self {
             data: Arc::new(ComponentMetadataInnerData {
                 known_exports: value.known_exports,
+                oplog_processor_config: None,
                 producers: value.producers,
                 memories: value.memories,
                 component_provision_config: value.component_provision_config,

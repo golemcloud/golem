@@ -523,6 +523,7 @@ fn package_test_config(wasm: String) -> golem_package::PackageConfig {
             PackageComponent {
                 wasm,
                 metadata: ExtractedComponentMetadata {
+                    oplog_processor_config: None,
                     agent_types: vec![],
                     tools: vec![],
                     tool_middlewares: vec![],

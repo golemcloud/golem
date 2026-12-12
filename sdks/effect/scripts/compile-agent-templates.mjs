@@ -31,7 +31,8 @@ for (const [index, template] of templateMatrix.entries()) {
       "--release",
       "--no-default-features",
       "--features",
-      "full-p3,golem,typescript-transform-runtime,post-return-drain",
+      // The Golem diagnostics module imports the Preview 2 context ABI.
+      `full-p3,${template.role === "default" ? "golem" : "websocket"},typescript-transform-runtime,post-return-drain`,
     ],
     { stdio: "inherit" },
   )

@@ -275,6 +275,7 @@ pub fn component_update(current_revision: ComponentRevision) -> ComponentUpdate 
         package_metadata: None,
         component_provision_config: None,
         agent_types: None,
+        oplog_processor_config: None,
         agent_type_provision_config_updates: None,
         tools: None,
         tool_deployment_config_updates: None,

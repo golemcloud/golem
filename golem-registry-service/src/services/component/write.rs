@@ -50,15 +50,17 @@ use golem_common::model::card::{
 use golem_common::model::component::{
     AgentFilePath, ArchiveFilePath, ComponentCreation, ComponentId, ComponentName,
     ComponentPackageMetadata, ComponentRevision, ComponentUpdate, ConfigBindingDto,
-    InitialAgentFile, InstalledPlugin, PluginComponentSource, PluginInstallation,
-    PluginInstallationAction, PluginInstallationId, PluginInstallationSource,
+    InitialAgentFile, InstalledPlugin, PluginComponentSource, PluginGrantSource,
+    PluginInstallation, PluginInstallationAction, PluginInstallationId, PluginInstallationSource,
     ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
     ToolProvisionConfigUpdate,
 };
 use golem_common::model::component::{
     AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate,
 };
-use golem_common::model::component_metadata::{ComponentMetadata, ComponentProcessingError};
+use golem_common::model::component_metadata::{
+    ComponentMetadata, ComponentProcessingError, OplogProcessorConfigDeclaration,
+};
 use golem_common::model::environment::{Environment, EnvironmentId};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::tool::{ToolDeploymentMetadata, ToolName, ToolProvisionConfig};
@@ -436,6 +438,7 @@ impl ComponentWriteService {
         let component_metadata = analyze_and_validate_component_wasm(
             component_provision_config,
             component_creation.agent_types,
+            component_creation.oplog_processor_config,
             wasm.clone(),
             provision_configs,
             tool_deployment_metadata,
@@ -542,6 +545,7 @@ impl ComponentWriteService {
             package_metadata,
             component_provision_config,
             agent_types: agent_type_update,
+            oplog_processor_config,
             agent_type_provision_config_updates,
             tools: tool_update,
             tool_deployment_config_updates,
@@ -565,6 +569,11 @@ impl ComponentWriteService {
             package_metadata.as_ref(),
             new_wasm.as_deref(),
         )?;
+        if new_wasm.is_none() && oplog_processor_config.is_some() {
+            return Err(ComponentError::InvalidComponentConfig(
+                "processor config declaration requires a Wasm upload".into(),
+            ));
+        }
 
         refuse_self_installation(
             &component_name,
@@ -842,6 +851,7 @@ impl ComponentWriteService {
             let metadata = analyze_and_validate_component_wasm(
                 final_component_provision_config.clone(),
                 agent_types,
+                oplog_processor_config,
                 new_wasm.clone(),
                 final_provision_configs,
                 final_tool_deployment_metadata,
@@ -859,6 +869,7 @@ impl ComponentWriteService {
             let metadata = analyze_and_validate_component_wasm(
                 final_component_provision_config.clone(),
                 agent_types,
+                component.metadata.oplog_processor_config().cloned(),
                 Arc::from(old_data),
                 final_provision_configs,
                 final_tool_deployment_metadata,
@@ -1090,6 +1101,9 @@ impl ComponentWriteService {
                 EnvironmentPluginGrantError::EnvironmentPluginGrantNotFound(id) => {
                     ComponentError::EnvironmentPluginNotFound(id)
                 }
+                EnvironmentPluginGrantError::Unauthorized(error) => {
+                    ComponentError::Unauthorized(error)
+                }
                 other => other.into(),
             })?;
 
@@ -1115,7 +1129,93 @@ impl ComponentWriteService {
             processors.insert(component_name, component);
         }
 
-        Ok(ResolvedPluginSources { grants, processors })
+        let mut granted_processors = HashMap::new();
+        for grant in grants.values() {
+            if let (Some(id), Some(revision)) = (
+                grant.plugin.oplog_processor_component_id(),
+                grant.plugin.oplog_processor_component_revision(),
+            ) {
+                let component = self.installed_processor_revision(id, revision).await?;
+                granted_processors.insert(grant.id, component);
+            }
+        }
+        Ok(ResolvedPluginSources {
+            grants,
+            processors,
+            granted_processors,
+        })
+    }
+
+    pub(crate) async fn validate_remote_processor_installations(
+        &self,
+        environment: &Environment,
+        plugins: &[InstalledPlugin],
+        previous: &[InstalledPlugin],
+        auth: &AuthCtx,
+    ) -> Result<(), ComponentError> {
+        let mut new = Vec::new();
+        for plugin in plugins {
+            if let Some(prior) = previous
+                .iter()
+                .find(|prior| prior.installation_id == plugin.installation_id)
+            {
+                validate_processor_pin(plugin, prior)?;
+                if plugin.parameters != prior.parameters {
+                    let (Some(id), Some(revision)) = (
+                        prior.oplog_processor_component_id,
+                        prior.oplog_processor_component_revision,
+                    ) else {
+                        return Err(ComponentError::InvalidOplogProcessorPlugin);
+                    };
+                    let component = self.installed_processor_revision(id, revision).await?;
+                    validate_processor_installation(
+                        &component,
+                        &plugin.installation_name,
+                        &plugin.parameters,
+                    )?;
+                }
+            } else {
+                let environment_plugin_grant_id = plugin
+                    .environment_plugin_grant_id
+                    .ok_or(ComponentError::InvalidOplogProcessorPlugin)?;
+                new.push((
+                    plugin,
+                    PluginInstallation {
+                        installation_name: plugin.installation_name.clone(),
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id,
+                        }),
+                        priority: plugin.priority,
+                        parameters: plugin.parameters.clone(),
+                    },
+                ));
+            }
+        }
+        let sources = self
+            .resolve_plugin_sources(
+                environment,
+                new.iter().map(|(_, installation)| installation),
+                auth,
+            )
+            .await?;
+        for (plugin, installation) in new {
+            let resolved = sources.installed_plugin(&installation, auth.access_account_id())?;
+            validate_processor_pin(plugin, &resolved)?;
+        }
+        Ok(())
+    }
+
+    async fn installed_processor_revision(
+        &self,
+        id: ComponentId,
+        revision: ComponentRevision,
+    ) -> Result<Component, ComponentError> {
+        let record = self
+            .component_repo
+            .get_by_id_and_revision(id.0, revision.into())
+            .await?
+            .ok_or(ComponentError::ComponentNotFound(id))?;
+        Ok(record.record.try_into_model()?)
     }
 
     async fn update_plugin_installations(
@@ -1151,6 +1251,7 @@ impl ComponentWriteService {
                     // Fetch the environment_grant_here if you want to restrict that.
 
                     let plugin = updated.get_mut(plugin_index).unwrap();
+                    let config_changed = inner.new_parameters.is_some();
 
                     if let Some(new_priority) = inner.new_priority {
                         plugin.priority = new_priority;
@@ -1191,6 +1292,18 @@ impl ComponentWriteService {
                         if !refreshed.has_same_source(plugin) {
                             *plugin = refreshed;
                         }
+                    } else if config_changed
+                        && let (Some(id), Some(revision)) = (
+                            plugin.oplog_processor_component_id,
+                            plugin.oplog_processor_component_revision,
+                        )
+                    {
+                        let component = self.installed_processor_revision(id, revision).await?;
+                        validate_processor_installation(
+                            &component,
+                            &plugin.installation_name,
+                            &plugin.parameters,
+                        )?;
                     }
 
                     // An update keeps `installed_by`: the account that installed the plugin stays
@@ -1992,6 +2105,38 @@ fn installs_of(updates: &[PluginInstallationAction]) -> impl Iterator<Item = &Pl
 struct ResolvedPluginSources {
     grants: HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
     processors: HashMap<ComponentName, Component>,
+    granted_processors: HashMap<EnvironmentPluginGrantId, Component>,
+}
+
+fn validate_processor_pin(
+    plugin: &InstalledPlugin,
+    expected: &InstalledPlugin,
+) -> Result<(), ComponentError> {
+    if plugin.environment_plugin_grant_id != expected.environment_plugin_grant_id
+        || plugin.plugin_registration_id != expected.plugin_registration_id
+        || plugin.plugin_name != expected.plugin_name
+        || plugin.plugin_version != expected.plugin_version
+        || plugin.oplog_processor_component_id != expected.oplog_processor_component_id
+        || plugin.oplog_processor_component_revision != expected.oplog_processor_component_revision
+    {
+        return Err(ComponentError::InvalidOplogProcessorPlugin);
+    }
+    Ok(())
+}
+
+fn validate_processor_installation(
+    component: &Component,
+    name: &str,
+    parameters: &BTreeMap<String, String>,
+) -> Result<(), ComponentError> {
+    let declaration = component
+        .metadata
+        .oplog_processor_config()
+        .ok_or(ComponentError::InvalidOplogProcessorPlugin)?;
+    declaration
+        .fill(parameters, name)
+        .map_err(|error| ComponentError::InvalidComponentConfig(error.to_string()))?;
+    Ok(())
 }
 
 impl ResolvedPluginSources {
@@ -2018,6 +2163,13 @@ impl ResolvedPluginSources {
                 let grant = self.grants.get(&source.environment_plugin_grant_id).ok_or(
                     ComponentError::EnvironmentPluginNotFound(source.environment_plugin_grant_id),
                 )?;
+                if let Some(component) = self.granted_processors.get(&grant.id) {
+                    validate_processor_installation(
+                        component,
+                        &installation.installation_name,
+                        &installation.parameters,
+                    )?;
+                }
                 Ok(InstalledPlugin {
                     environment_plugin_grant_id: Some(grant.id),
                     plugin_registration_id: Some(grant.plugin.id),
@@ -2034,6 +2186,11 @@ impl ResolvedPluginSources {
                 let component = self.processors.get(&source.component_name).ok_or_else(|| {
                     ComponentError::ComponentByNameNotFound(source.component_name.clone())
                 })?;
+                validate_processor_installation(
+                    component,
+                    &installation.installation_name,
+                    &installation.parameters,
+                )?;
                 Ok(InstalledPlugin {
                     plugin_name: component.component_name.0.clone(),
                     plugin_version: component.hash.to_string(),
@@ -2206,6 +2363,7 @@ fn validate_package_metadata(
 async fn analyze_and_validate_component_wasm(
     component_provision_config: ComponentProvisionConfig,
     agent_types: Vec<AgentTypeSchema>,
+    oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
     wasm: Arc<[u8]>,
     agent_type_provision_configs: BTreeMap<AgentTypeName, AgentTypeProvisionConfig>,
     tool_deployment_metadata: BTreeMap<ToolName, ToolDeploymentMetadata>,
@@ -2221,19 +2379,37 @@ async fn analyze_and_validate_component_wasm(
         validate_agent_config_declarations(agent_type)?;
     }
 
-    let component_metadata = run_cpu_bound_work(move || {
-        ComponentMetadata::analyse_component_with_config(
+    run_cpu_bound_work(move || {
+        let mut metadata = ComponentMetadata::analyse_component_with_config(
             &wasm,
             component_provision_config,
             agent_types,
             agent_type_provision_configs,
             tool_deployment_metadata,
             tool_middleware_deployment_metadata,
-        )
+        )?;
+        match (metadata.has_oplog_processor(), oplog_processor_config) {
+            (true, Some(declaration)) => {
+                declaration
+                    .validate()
+                    .map_err(|error| ComponentError::InvalidComponentConfig(error.to_string()))?;
+                metadata.set_oplog_processor_config(declaration);
+            }
+            (true, None) => {
+                return Err(ComponentError::InvalidComponentConfig(
+                    "missing processor config declaration".into(),
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(ComponentError::InvalidComponentConfig(
+                    "processor config declaration requires an oplog processor export".into(),
+                ));
+            }
+            (false, None) => {}
+        }
+        Ok(metadata)
     })
-    .await?;
-
-    Ok(component_metadata)
+    .await
 }
 
 fn provision_configs_for_agent_types(

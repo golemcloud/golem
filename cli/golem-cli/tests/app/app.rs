@@ -1886,6 +1886,7 @@ async fn custom_scala_component_build_waits_for_agent_and_tool_guest_bridge_sdks
     )
     .unwrap();
     let metadata = ExtractedComponentMetadata {
+        oplog_processor_config: None,
         agent_types: serde_json::from_value(agent_types).unwrap(),
         tools: vec![echo_tool()],
         tool_middlewares: Vec::new(),
@@ -1992,6 +1993,7 @@ async fn custom_typescript_component_build_waits_for_agent_and_tool_guest_bridge
     )
     .unwrap();
     let metadata = ExtractedComponentMetadata {
+        oplog_processor_config: None,
         agent_types: serde_json::from_value(agent_types).unwrap(),
         tools: vec![echo_tool()],
         tool_middlewares: Vec::new(),
@@ -2174,6 +2176,7 @@ async fn tool_publication_only_plan_qualifies_stage_comparison(_tracing: &Tracin
     assert!(build.success_or_dump());
     super::backdate_mtime(&final_wasm);
     let metadata = ExtractedComponentMetadata {
+        oplog_processor_config: None,
         agent_types: Vec::new(),
         tools: vec![echo_tool()],
         tool_middlewares: Vec::new(),

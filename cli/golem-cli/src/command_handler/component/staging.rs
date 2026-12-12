@@ -397,11 +397,7 @@ pub fn resolve_plugin_installation(
         installation_name: plugin.installation_name.clone(),
         source,
         priority: PluginPriority(index as i32),
-        parameters: plugin
-            .parameters
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        parameters: plugin.installation_parameters(),
     })
 }
 
@@ -445,7 +441,7 @@ pub fn plugin_installation_diff(
             name,
             version,
             grant_id,
-            parameters: plugin.parameters.clone().into_iter().collect(),
+            parameters: plugin.installation_parameters(),
         },
     ))
 }
@@ -1894,6 +1890,7 @@ mod tests {
         let mut properties = ComponentDeployProperties {
             wasm_path,
             package_metadata: None,
+            oplog_processor_config: None,
             static_config: vec![],
             component_initial_card: None,
             component_env: BTreeMap::new(),
@@ -2197,6 +2194,7 @@ mod tests {
         let properties = ComponentDeployProperties {
             wasm_path,
             package_metadata: None,
+            oplog_processor_config: None,
             static_config: vec![],
             component_initial_card: None,
             component_env: BTreeMap::new(),

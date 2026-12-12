@@ -188,6 +188,7 @@ impl RawComponentMetadata {
 
         ComponentMetadataInnerData {
             known_exports: self.known_exports,
+            oplog_processor_config: None,
             producers,
             memories,
             component_provision_config: ComponentProvisionConfig::default(),

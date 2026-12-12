@@ -21,7 +21,7 @@ use crate::repo::model::deployment::{
     DeployRepoError, DeploymentRevisionCreationRecord, PreparedAgentType,
 };
 use crate::services::agent_secret::{AgentSecretError, AgentSecretService};
-use crate::services::component::{ComponentError, ComponentService};
+use crate::services::component::{ComponentError, ComponentService, ComponentWriteService};
 use crate::services::decision::{Decisions, environment_target};
 use crate::services::deployment::deploy_validation_error::format_validation_errors;
 use crate::services::deployment::environment_check;
@@ -174,6 +174,7 @@ pub struct DeploymentWriteService {
     environment_service: Arc<EnvironmentService>,
     deployment_repo: Arc<dyn DeploymentRepo>,
     component_service: Arc<ComponentService>,
+    component_write_service: Arc<ComponentWriteService>,
     http_api_deployment_service: Arc<HttpApiDeploymentService>,
     mcp_deployment_service: Arc<McpDeploymentService>,
     agent_secrets_service: Arc<AgentSecretService>,
@@ -196,6 +197,7 @@ impl DeploymentWriteService {
         environment_service: Arc<EnvironmentService>,
         deployment_repo: Arc<dyn DeploymentRepo>,
         component_service: Arc<ComponentService>,
+        component_write_service: Arc<ComponentWriteService>,
         http_api_deployment_service: Arc<HttpApiDeploymentService>,
         mcp_deployment_service: Arc<McpDeploymentService>,
         agent_secrets_service: Arc<AgentSecretService>,
@@ -216,6 +218,7 @@ impl DeploymentWriteService {
             environment_service,
             deployment_repo,
             component_service,
+            component_write_service,
             http_api_deployment_service,
             mcp_deployment_service,
             agent_secrets_service,
@@ -341,14 +344,16 @@ impl DeploymentWriteService {
                             && record.tool_name == tool.name.as_str()
                     })
                 });
-                assign_remote_installations(
+                self.prepare_remote_processor_installations(
+                    &environment,
                     tool.name.as_str(),
                     &mut tool.provision.plugins,
                     prior
                         .map(|record| record.tool_provision_config.value().plugins.as_slice())
                         .unwrap_or_default(),
-                    auth.access_account_id(),
-                )?;
+                    auth,
+                )
+                .await?;
             }
             for middleware in &mut data.remote_tool_middlewares {
                 let prior = previous
@@ -364,14 +369,16 @@ impl DeploymentWriteService {
                                     && record.definition.name == middleware.name.as_str()
                             })
                     });
-                assign_remote_installations(
+                self.prepare_remote_processor_installations(
+                    &environment,
                     middleware.name.as_str(),
                     &mut middleware.provision.plugins,
                     prior
                         .map(|record| record.provision.plugins.as_slice())
                         .unwrap_or_default(),
-                    auth.access_account_id(),
-                )?;
+                    auth,
+                )
+                .await?;
             }
         }
 
@@ -1229,6 +1236,28 @@ impl DeploymentWriteService {
             .transpose()?;
 
         Ok(deployment)
+    }
+
+    async fn prepare_remote_processor_installations(
+        &self,
+        environment: &Environment,
+        owner: &str,
+        plugins: &mut [InstalledPlugin],
+        previous: &[InstalledPlugin],
+        auth: &AuthCtx,
+    ) -> Result<(), DeploymentWriteError> {
+        assign_remote_installations(owner, plugins, previous, auth.access_account_id())?;
+        self.component_write_service
+            .validate_remote_processor_installations(environment, plugins, previous, auth)
+            .await
+            .map_err(|error| match error {
+                ComponentError::InternalError(error) => DeploymentWriteError::InternalError(error),
+                ComponentError::Unauthorized(error) => DeploymentWriteError::Unauthorized(error),
+                error => DeploymentWriteError::InvalidProcessorInstallations {
+                    owner: owner.to_string(),
+                    reason: error.to_safe_string(),
+                },
+            })
     }
 }
 

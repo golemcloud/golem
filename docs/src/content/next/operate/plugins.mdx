@@ -16,13 +16,23 @@ The built-in `golem-otlp-exporter` plugin is an example of a production oplog pr
 
 ## Plugin configuration
 
-Plugins can have **configuration** in the form of key-value pairs, which are customizable for each **plugin installation**. Golem sends these configuration values to the plugin when it is invoked.
+Each oplog processor installation has its own typed configuration. The processor declares its fields and any defaults. In `golem.yaml`, set the values under the installation's `parameters`. Use ordinary YAML values for numbers, lists, and records, or select static data from the environment's config catalog with `$config`.
+
+Environment variable templates always produce strings. For example, `batchLimit: "{{ LIMIT }}"` fails validation for an unsigned integer field even if `LIMIT` contains `12`. For numbers and booleans, use a typed YAML value or a `$config` reference to one.
+
+The CLI includes the config declaration when it uploads a processor component. If you upload processor Wasm through the REST API, include `oplogProcessorConfig` in the upload metadata, even for a processor with no fields. The registry validates the declaration without running the uploaded component.
+
+If you call the REST API directly, encode each `parameters` value as JSON inside the string. For example, `{"endpoint":"\"https://collector.example\"","settings":"{\"batchLimit\":12}"}` supplies a string and an object. Use `"null"` for an absent optional value and `"\"null\""` for the literal string `null`.
+
+The processor reads the installation's values through the SDK config accessor while it handles a batch. Golem keeps the same values if it retries that batch.
 
 ## Plugin lifecycle
 
 Plugins are first **registered** through the REST API or the [CLI](/next/cli/plugins). Each registered plugin has a globally unique ID and an account-scoped _name_ and _version_.
 
 Registering a plugin does not make it active. Before installation, the plugin must be granted to the target environment, even when the plugin and environment belong to the same account. Declare plugin installations on components or agent types in `golem.yaml`; `golem deploy` reconciles those installations.
+
+When you add a processor from a grant to a remote tool or middleware, or change the plugin version of that installation, you need permission to view the environment's plugin grants in addition to deploy permission. Golem checks that the submitted pin matches the grant. An unchanged redeploy needs only deploy permission. If you only change the parameters or priority of an existing installation through the REST API, Golem uses its pinned processor revision and keeps its original installer.
 
 Changing a component's plugin installations creates a new component revision, just like updating its Wasm. Existing agents are not changed automatically; update them to the new revision when they should use the new installation set.
 

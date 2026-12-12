@@ -13,6 +13,7 @@ import { dirname, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { nodeResolve } from "@rollup/plugin-node-resolve"
 import { rollup } from "rollup"
+import { templateMatrix } from "./template-matrix.mjs"
 
 const packageDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const npmCli = process.env.npm_execpath
@@ -268,12 +269,12 @@ defineAgent({
     await publicComponentBundle.close()
   }
 
-  for (const world of ["agent_guest.wasm"]) {
-    const artifact = join(installed, "wasm", world)
+  for (const { wasmFile } of templateMatrix) {
+    const artifact = join(installed, "wasm", wasmFile)
     if (!statSync(artifact).isFile() || statSync(artifact).size < 8)
-      throw new Error(`Invalid ${world}`)
+      throw new Error(`Invalid ${wasmFile}`)
     const magic = readFileSync(artifact).subarray(0, 4).toString("hex")
-    if (magic !== "0061736d") throw new Error(`${world} is not a WebAssembly binary`)
+    if (magic !== "0061736d") throw new Error(`${wasmFile} is not a WebAssembly binary`)
   }
 
   const privateModules = nullExports.map((pattern) => {

@@ -1,0 +1,5 @@
+.bsp/
+.generated/
+.golem/
+golem-temp/
+target/

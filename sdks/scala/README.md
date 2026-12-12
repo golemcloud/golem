@@ -293,6 +293,8 @@ See `golem/example/` for a standalone example or `golem/test-agents/` for the mo
 
 The SDK embeds `agent_guest.wasm` in both build plugins and writes it to `.generated/` when Scala.js is compiled or linked. The `scala` component template uses this world for ordinary, standalone-middleware, and combined components. User projects do not manage this file directly. See [Tool middleware](docs/tool-middleware.md) for authoring examples.
 
+An oplog processor uses a separate guest runtime. Set `golemOplogProcessor := true` in sbt or `override def golemOplogProcessor = true` in Mill, and use `.generated/oplog_processor_guest.wasm` instead of `.generated/agent_guest.wasm` in the manifest's JavaScript build step. The processor component does not export agents or tools. Compile with `-experimental` and export `OplogProcessor.guest[Installation](process)` with `@JSExportTopLevel("oplogProcessor")`. Provide `Schema[Installation]` for the static config fields. The handler receives an `OplogProcessor.Batch` and a `Config[Installation]`. Read `config.value` inside the handler to read the current installation's values, and return `Future[Either[String, Unit]]` to report the delivery result.
+
 To regenerate when upgrading Golem/WIT versions:
 
 ```bash

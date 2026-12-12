@@ -468,6 +468,66 @@ impl ConfigSchemaResolution for ConfigSchema {
     }
 }
 
+/// Resolve static catalog references before the installer validates the fill against the
+/// pinned processor declaration. Managed catalog entries are not installation config.
+pub(crate) fn expand_static_fill(
+    value: &Value,
+    catalogs: &ConfigCatalogSources,
+    origin: &ConfigOrigin,
+    evaluate: &impl Fn(&Value, &ConfigOrigin) -> Result<Value, ConfigError>,
+) -> Result<Value, ConfigError> {
+    fn expand(
+        value: &Value,
+        catalogs: &ConfigCatalogSources,
+        origin: &ConfigOrigin,
+        active: &mut HashSet<String>,
+        evaluate: &impl Fn(&Value, &ConfigOrigin) -> Result<Value, ConfigError>,
+    ) -> Result<Value, ConfigError> {
+        if selector(value, "$secret", origin)?.is_some()
+            || catalog_kind(value) != ConfigCatalogKind::Static
+        {
+            return Err(origin.error("processor config cannot read managed catalog entries"));
+        }
+        if let Some(path) = selector(value, "$config", origin)? {
+            if !active.insert(path.to_owned()) {
+                return Err(origin.error(format!("config selection cycle through '{path}'")));
+            }
+            let (selected, source) = catalogs.select(path, origin)?;
+            let resolved = expand(&selected, catalogs, &source, active, evaluate)?;
+            active.remove(path);
+            return Ok(resolved);
+        }
+
+        match value {
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| {
+                    expand(value, catalogs, &origin.child(key), active, evaluate)
+                        .map(|value| (key.clone(), value))
+                })
+                .collect::<Result<Map<_, _>, _>>()
+                .map(Value::Object),
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    expand(
+                        value,
+                        catalogs,
+                        &origin.child(&index.to_string()),
+                        active,
+                        evaluate,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array),
+            value => evaluate(value, origin),
+        }
+    }
+
+    expand(value, catalogs, origin, &mut HashSet::new(), evaluate)
+}
+
 fn field_fill(
     value: &Value,
     path: &[String],

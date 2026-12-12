@@ -90,11 +90,13 @@ use golem_common::model::tool_middleware::{RemoteToolMiddlewareDeployment, ToolM
 use golem_common::model::tool_middleware_release::ToolMiddlewareReleaseReference;
 use golem_common::model::tool_release::{ToolReleaseById, ToolReleaseReference};
 use golem_common::schema::agent::AgentTypeSchema;
+use golem_common::schema::config::{ConfigCatalogSources, ConfigOrigin};
 use golem_common::schema::tool::Tool;
 use golem_common::schema::tool::validation::{validate_tool, validate_tool_middleware};
 use golem_package::PluginSource;
 use itertools::Itertools;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -1069,6 +1071,8 @@ impl ComponentCommandHandler {
                     "tool middleware",
                     name.as_str(),
                     &provision.properties.plugins,
+                    app.config_catalog(),
+                    &provision.source,
                 )?,
             };
             components
@@ -1729,6 +1733,8 @@ impl ComponentCommandHandler {
                 "tool",
                 tool_name.as_str(),
                 &provision.properties.plugins,
+                app.config_catalog(),
+                &provision.source,
             );
             let (config, env, plugins) = match (config, env, plugins, files_valid) {
                 (Ok(config), Ok(env), Ok(plugins), true) => (config, env, plugins),
@@ -1939,7 +1945,7 @@ impl ComponentCommandHandler {
                     installation_name: plugin.installation_name.clone(),
                     environment_plugin_grant_id: Some(grant.id),
                     priority: PluginPriority(index as i32),
-                    parameters: plugin.parameters.clone().into_iter().collect(),
+                    parameters: plugin.installation_parameters(),
                     plugin_registration_id: Some(grant.plugin.id),
                     plugin_name: grant.plugin.name.clone(),
                     plugin_version: grant.plugin.version.clone(),
@@ -2072,7 +2078,13 @@ impl ComponentCommandHandler {
         };
         let plugins = |values: &[app_raw::PluginInstallation]| {
             if deploy {
-                resolve_plugin_parameters("component", component_name.as_str(), values)
+                resolve_plugin_parameters(
+                    "component",
+                    component_name.as_str(),
+                    values,
+                    app_ctx.application().config_catalog(),
+                    component.source(),
+                )
             } else {
                 Ok(values.to_vec())
             }
@@ -2146,6 +2158,7 @@ impl ComponentCommandHandler {
         Ok(ComponentDeployProperties {
             wasm_path,
             package_metadata: installed.map(|installed| installed.package_metadata.clone()),
+            oplog_processor_config: extracted_metadata.oplog_processor_config,
             static_config,
             component_initial_card: component
                 .initial_card()
@@ -2564,6 +2577,9 @@ impl ComponentCommandHandler {
                 &ComponentCreation {
                     component_name: component_name.clone(),
                     package_metadata: component_deploy_properties.package_metadata.clone(),
+                    oplog_processor_config: component_deploy_properties
+                        .oplog_processor_config
+                        .clone(),
                     component_provision_config: component_stager
                         .component_provision_config(None, environment, component_name)
                         .await?,
@@ -2683,6 +2699,9 @@ impl ComponentCommandHandler {
                     package_metadata: wasm
                         .as_ref()
                         .and(component_deploy_properties.package_metadata.clone()),
+                    oplog_processor_config: wasm
+                        .as_ref()
+                        .and_then(|_| component_deploy_properties.oplog_processor_config.clone()),
                     component_provision_config: if component_stager.component_config_changed() {
                         Some(
                             component_stager
@@ -3448,12 +3467,16 @@ fn resolve_env_vars(
     )
 }
 
-fn resolve_plugin_parameters(
+pub(super) fn resolve_plugin_parameters(
     subject_kind: &'static str,
     subject_name: &str,
     plugins: &[app_raw::PluginInstallation],
+    catalogs: Option<&ConfigCatalogSources>,
+    source: &Path,
 ) -> anyhow::Result<Vec<app_raw::PluginInstallation>> {
     let renderer = crate::command_handler::template::EnvVarRenderer::new();
+    let empty_catalog = ConfigCatalogSources::default();
+    let catalogs = catalogs.unwrap_or(&empty_catalog);
 
     let mut resolved_plugins = Vec::with_capacity(plugins.len());
     let mut installation_names = HashSet::new();
@@ -3482,49 +3505,60 @@ fn resolve_plugin_parameters(
                             .unwrap_or_default(),
                     )],
                     |validation| {
-                        let mut resolved_parameters = HashMap::with_capacity(plugin.parameters.len());
-                        for key in plugin.parameters.keys().sorted() {
-                            let value = plugin.parameters.get(key).unwrap();
-                            match renderer.render_str(value) {
-                                Ok(resolved_value) => {
-                                    resolved_parameters.insert(key.clone(), resolved_value);
+                        let origin = ConfigOrigin {
+                            file: source.to_path_buf(),
+                            path: vec![
+                                "plugins".into(),
+                                plugin.installation_name.clone(),
+                                "parameters".into(),
+                            ],
+                            layer: "installation".into(),
+                            package: None,
+                        };
+                        let parameters = serde_json::Value::Object(
+                            plugin.parameters.clone().into_iter().collect(),
+                        );
+                        let resolved_parameters =
+                            match crate::model::config::resolver::expand_static_fill(
+                                &parameters,
+                                catalogs,
+                                &origin,
+                                &|value, origin| {
+                                    renderer.render_json_value(value).map_err(|error| {
+                                        let missing = value
+                                            .as_str()
+                                            .map(|template| {
+                                                renderer.missing_env_vars(template, &error)
+                                            })
+                                            .unwrap_or_default();
+                                        if missing.is_empty() {
+                                            origin
+                                                .error("failed to substitute environment variables")
+                                        } else {
+                                            origin.error(format!(
+                                                "missing environment variables: {}",
+                                                missing.join(", ")
+                                            ))
+                                        }
+                                    })
+                                },
+                            ) {
+                                Ok(serde_json::Value::Object(parameters)) => {
+                                    parameters.into_iter().collect()
                                 }
-                                Err(err) => {
-                                    let missing_env_vars = renderer.missing_env_vars(value, &err);
-                                    let error_message = if missing_env_vars.is_empty() {
-                                        format!(
-                                            "Failed to substitute environment variable(s) for plugin parameter {}",
-                                            key.log_color_highlight()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Failed to substitute environment variable(s) ({}) for plugin parameter {}",
-                                            missing_env_vars
-                                                .iter()
-                                                .map(|key| key.log_color_highlight())
-                                                .join(", "),
-                                            key.log_color_highlight()
-                                        )
-                                    };
-                                    let mut context = vec![
-                                        ("key", key.to_string()),
-                                        ("template", value.to_string()),
-                                        (
-                                            "error",
-                                            err.to_string()
-                                                .log_color_error_highlight()
-                                                .to_string(),
-                                        ),
-                                    ];
-                                    if !missing_env_vars.is_empty() {
-                                        context.push(("missing", missing_env_vars.join(", ")));
-                                    }
-                                    validation.with_context(context, |validation| {
-                                        validation.add_error(error_message)
-                                    });
+                                Ok(_) => {
+                                    validation.add_error(
+                                        origin
+                                            .error("installation config must be an object")
+                                            .to_string(),
+                                    );
+                                    return;
                                 }
-                            }
-                        }
+                                Err(error) => {
+                                    validation.add_error(error.to_string());
+                                    return;
+                                }
+                            };
                         if let Err(err) = plugin.source() {
                             validation.add_error(err.to_string());
                         }
