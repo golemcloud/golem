@@ -27,7 +27,9 @@
 //! oplog. The items of an invocation are the items that the timeline attributes to it
 //! ([`crate::timeline`]). Two items are the same when their kind, host function, request and
 //! result are the same; their oplog indexes, timestamps and IDs do not count, so that two runs of
-//! one method, or an agent and its fork, compare equal where they did the same.
+//! one method, or an agent and its fork, compare equal where they did the same. The result of an
+//! HTTP `send` leaves out `recording_complete_at_end`: the worker sets it by timing, and the guest
+//! does not see it.
 //!
 //! One page of a diff reads one oplog page of each operand, and aligns the items of both operands
 //! that start on the two pages. When a call on a page is open at the end of the page, the diff
@@ -52,7 +54,7 @@ use golem_common::model::oplog::{
     OplogCursor, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
 };
 use golem_common::model::{AgentId, InvocationId};
-use golem_common::schema::TypedSchemaValue;
+use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
@@ -110,7 +112,8 @@ pub struct DiffEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<TypedSchemaValue>,
     /// The result of a host call or of an invocation, the error of a failure, or what a recorded
-    /// read or log line holds.
+    /// read or log line holds. The result of an HTTP `send` leaves out
+    /// `recording_complete_at_end`, which the worker sets by timing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<DiffResult>,
 }
@@ -202,8 +205,70 @@ fn fold(items: &mut [DiffEntry], start: OplogIndex, index: OplogIndex, entry: &P
     {
         item.kind = entry.entry_type().to_string();
         item.end_index = Some(index);
-        item.result = result.clone().map(DiffResult::Value);
+        item.result = result.clone().map(|result| match item.function.as_deref() {
+            Some(SEND) => DiffResult::Value(without_recording_progress(result)),
+            _ => DiffResult::Value(result),
+        });
     }
+}
+
+/// The host function of an HTTP request.
+const SEND: &str = "http::client::send";
+
+/// The result of an HTTP `send` without `recording_complete_at_end`. The worker sets this flag
+/// by whether the recording of the request body had ended when the call ended. The guest does
+/// not decide it and does not see it, so two runs that did the same can differ in it.
+fn without_recording_progress(result: TypedSchemaValue) -> TypedSchemaValue {
+    let (mut graph, mut value) = result.into_parts();
+    let Some((def, case, field)) = recording_progress(&graph) else {
+        return TypedSchemaValue::new(graph, value);
+    };
+    if let SchemaType::Variant { cases, .. } = &mut graph.defs[def].body
+        && let Some(SchemaType::Record { fields, .. }) = &mut cases[case].payload
+    {
+        fields.remove(field);
+    }
+    if let SchemaValue::Record { fields } = &mut value
+        && let [SchemaValue::Variant(variant)] = fields.as_mut_slice()
+        && variant.case as usize == case
+        && let Some(payload) = &mut variant.payload
+        && let SchemaValue::Record { fields } = payload.as_mut()
+    {
+        fields.remove(field);
+    }
+    TypedSchemaValue::new(graph, value)
+}
+
+/// Where the result of a send holds `recording_complete_at_end`: the definition of its
+/// `result` variant, the case that records the request body, and the field in that case.
+fn recording_progress(graph: &SchemaGraph) -> Option<(usize, usize, usize)> {
+    let definition = |ty: &SchemaType| match ty {
+        SchemaType::Ref { id, .. } => graph.defs.iter().position(|def| &def.id == id),
+        _ => None,
+    };
+    let SchemaType::Record { fields, .. } = &graph.defs[definition(&graph.root)?].body else {
+        return None;
+    };
+    let [result] = fields.as_slice() else {
+        return None;
+    };
+    if result.name != "result" {
+        return None;
+    }
+    let def = definition(&result.body)?;
+    let SchemaType::Variant { cases, .. } = &graph.defs[def].body else {
+        return None;
+    };
+    let case = cases
+        .iter()
+        .position(|case| case.name == "SuccessWithRecordedRequestBody")?;
+    let Some(SchemaType::Record { fields, .. }) = &cases[case].payload else {
+        return None;
+    };
+    let field = fields
+        .iter()
+        .position(|field| field.name == "recording_complete_at_end")?;
+    Some((def, case, field))
 }
 
 /// The items of one oplog page of an operand, before the invocations of their calls are
@@ -818,12 +883,17 @@ mod tests {
     use golem_common::model::card::{PublicInvocationWalletPin, WalletVersionToken};
     use golem_common::model::component::ComponentRevision;
     use golem_common::model::invocation_context::TraceId;
+    use golem_common::model::oplog::payload::HostResponseP3HttpClientSendResult;
+    use golem_common::model::oplog::payload::types::{
+        SerializableP3HttpClientSendResult, SerializableResponseHeaders,
+    };
     use golem_common::model::oplog::public_oplog_entry::*;
     use golem_common::model::oplog::{
         AgentMethodInvocationParameters, DurableInvocationId, PublicAgentInvocation,
         PublicDurableFunctionType,
     };
-    use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
+    use golem_common::schema::IntoTypedSchemaValue;
+    use golem_common::schema::validation::validate_value;
     use golem_schema::Empty;
     use pretty_assertions::assert_eq;
     use std::collections::BTreeMap;
@@ -1122,6 +1192,51 @@ mod tests {
         );
         assert_eq!(of_running, vec![project(started.0, &started.1)]);
         assert_eq!(of_cancelled, vec![project(at(6), &cancelled)]);
+    }
+
+    /// The result of an HTTP `send` holds whether the recording of its request body had ended
+    /// when the call ended. The worker decides that by timing, and the guest does not see it. The
+    /// item of a send leaves it out, so two sends that differ only in it are the same; a send
+    /// with another response is not.
+    #[test]
+    async fn the_item_of_a_send_leaves_out_whether_the_request_body_recording_had_ended() {
+        let send = |index: u64, status: u16, recording_complete_at_end: bool| {
+            let response = HostResponseP3HttpClientSendResult {
+                result: SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
+                    headers: SerializableResponseHeaders {
+                        status,
+                        headers: HashMap::new(),
+                    },
+                    recording_complete_at_end,
+                },
+            }
+            .into_typed_schema_value()
+            .unwrap();
+            let (end_index, mut end) = end(index + 1, index, "");
+            if let PublicOplogEntry::End(params) = &mut end {
+                params.response = Some(response);
+            }
+            vec![
+                start(index, "http::client::send", "request", None),
+                (end_index, end),
+            ]
+        };
+
+        let (ended, _) = entries_of(None, send(1, 200, true), vec![]).await;
+        let (streaming, _) = entries_of(None, send(5, 200, false), vec![]).await;
+        let (failed, _) = entries_of(None, send(9, 500, true), vec![]).await;
+
+        assert!(ended[0].same(&streaming[0]), "one request and one response");
+        assert!(!ended[0].same(&failed[0]), "two statuses");
+        for item in [&ended[0], &streaming[0], &failed[0]] {
+            let Some(DiffResult::Value(result)) = &item.result else {
+                panic!("the item of a send holds its result: {item:?}");
+            };
+            validate_value(result.graph(), result.root_type(), result.value()).unwrap();
+            let json = serde_json::to_string(result).unwrap();
+            assert!(json.contains("SuccessWithRecordedRequestBody"), "{json}");
+            assert!(!json.contains("recording_complete_at_end"), "{json}");
+        }
     }
 
     /// The items of an invocation are its own steps and its calls; the calls of an overlapping
