@@ -31,18 +31,18 @@ for (const snapshots of [false, true]) {
       lastFork: "",
     }),
     methods: {
-      observe() {
+      async observe() {
         const self = this.getId().toString();
         // Different durable calls make an incorrect historical identity diverge.
-        if (self === this.saved) getSelfMetadata();
+        if (self === this.saved) await getSelfMetadata();
         else generateIdempotencyKey();
         this.trace.push(self);
         return self;
       },
-      status() {
+      async status() {
         const current = this.getId();
-        const metadata = getSelfMetadata();
-        const addressed = getAgentMetadata(current);
+        const metadata = await getSelfMetadata();
+        const addressed = await getAgentMetadata(current);
         return JSON.stringify({
           configured: this.configured,
           saved: this.saved,
@@ -54,12 +54,12 @@ for (const snapshots of [false, true]) {
           addressed: addressed?.agentId.toString(),
         });
       },
-      forkAt({ cutoff }) {
-        return forkAgent(this.getId(), BigInt(cutoff)).toString();
+      async forkAt({ cutoff }) {
+        return (await forkAgent(this.getId(), BigInt(cutoff))).toString();
       },
-      forkSelf() {
+      async forkSelf() {
         const before = this.getId().toString();
-        const result = fork();
+        const result = await fork();
         const after = this.getId().toString();
         this.lastFork = JSON.stringify({
           before,

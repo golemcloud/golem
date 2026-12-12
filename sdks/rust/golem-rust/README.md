@@ -163,7 +163,7 @@ Golem WASI p3 runtime, not a native socket executor.
 
 ## Self metadata and restrictive permissions
 
-`get_self_metadata()` returns `Result<AgentMetadata, AgentOperationError>`. Handle
+`get_self_metadata().await` returns `Result<AgentMetadata, AgentOperationError>`. Handle
 `AgentOperationError::PermissionDenied` as a denied `get-self-metadata` operation:
 view permission on the running agent (`agent(?agent) @ ?agent : view : *`) must be
 admitted by the effective permission card and permitted by the `initialCard` upper

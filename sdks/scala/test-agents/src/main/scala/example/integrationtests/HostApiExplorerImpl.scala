@@ -29,7 +29,7 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
   override def exploreConfig(): Future[String]     = Future.successful(exploreConfigSync())
   override def exploreDurability(): Future[String] = Future.successful(exploreDurabilitySync())
   override def exploreContext(): Future[String]    = Future.successful(exploreContextSync())
-  override def exploreOplog(): Future[String]      = Future.successful(exploreOplogSync())
+  override def exploreOplog(): Future[String]      = exploreOplogAsync()
   override def exploreKeyValue(): Future[String]   = exploreKeyValueAsync()
   override def exploreBlobstore(): Future[String]  = exploreBlobstoreAsync()
   override def exploreRdbms(): Future[String]      = exploreRdbmsAsync()
@@ -46,7 +46,7 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
       config     <- run("CONFIG", Future.successful(exploreConfigSync()))
       durability <- run("DURABILITY", Future.successful(exploreDurabilitySync()))
       context    <- run("CONTEXT", Future.successful(exploreContextSync()))
-      oplog      <- run("OPLOG", Future.successful(exploreOplogSync()))
+      oplog      <- run("OPLOG", exploreOplogAsync())
       keyValue   <- run("KEYVALUE", exploreKeyValueAsync())
       blobstore  <- run("BLOBSTORE", exploreBlobstoreAsync())
       rdbms      <- run("RDBMS", exploreRdbmsAsync())
@@ -94,9 +94,8 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
     sb.toString()
   }
 
-  private def exploreOplogSync(): String = {
+  private def exploreOplogAsync(): Future[String] = golem.HostApi.getSelfMetadata().map { selfMeta =>
     val sb       = new StringBuilder
-    val selfMeta = golem.HostApi.getSelfMetadata()
     val reader   = golem.host.OplogApi.GetOplog(selfMeta.agentId, BigInt(0))
     val batch    = reader.getNext()
     sb.append(s"OplogApi.GetOplog entries=${batch.map(_.size).getOrElse(0)}\n")

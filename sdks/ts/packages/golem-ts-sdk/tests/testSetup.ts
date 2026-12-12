@@ -123,7 +123,7 @@ vi.mock('golem:core/types@2.0.0', () => ({
 }));
 
 vi.mock('golem:api/host@1.5.0', () => ({
-  getSelfMetadata: vi.fn(() => ({
+  getSelfMetadata: vi.fn(async () => ({
     agentId: { uuid: { highBits: 0x00000007_0000_8000n, lowBits: 0x8000_0000_0000_0001n } },
     agentTypeName: 'TestAgent',
     fingerprint: { highBits: 0n, lowBits: 3n },

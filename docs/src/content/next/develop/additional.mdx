@@ -112,8 +112,8 @@ It is possible to query **metadata** for Golem agents. This metadata is defined 
 
     There are two exported functions to query agent metadata:
 
-    - `getSelfMetadata()` returns the metadata for the current agent
-    - `getAgentMetadata(agentId: AgentId)` returns the metadata for a specific agent given by its `AgentId`, or `undefined` if it does not exist
+    - `getSelfMetadata()` returns a promise of the metadata for the current agent
+    - `getAgentMetadata(agentId: AgentId)` returns a promise of the metadata for a specific agent given by its `AgentId`, or of `undefined` if it does not exist
 
     </Tabs.Tab>
     <Tabs.Tab>
@@ -182,8 +182,8 @@ It is possible to query **metadata** for Golem agents. This metadata is defined 
 
     There are two exported functions to query agent metadata:
 
-    - `get_self_metadata()` returns `Result<AgentMetadata, AgentOperationError>` for the current agent
-    - `get_agent_metadata(agent_id: &AgentId)` returns `Some(AgentMetadata)` for a specific agent given by its `AgentId`, or `None` if it does not exist
+    - `get_self_metadata().await` returns `Result<AgentMetadata, AgentOperationError>` for the current agent
+    - `get_agent_metadata(agent_id: &AgentId).await` returns `Some(AgentMetadata)` for a specific agent given by its `AgentId`, or `None` if it does not exist
 
     </Tabs.Tab>
     <Tabs.Tab>
@@ -208,8 +208,8 @@ It is possible to query **metadata** for Golem agents. This metadata is defined 
 
     There are two exported functions to query agent metadata:
 
-    - `HostApi.getSelfMetadata()` returns the metadata for the current agent
-    - `HostApi.getAgentMetadata(agentId: golem.AgentId)` returns `Some(HostApi.AgentMetadata)` for a specific agent given by its `AgentId`, or `None` if it does not exist
+    - `HostApi.getSelfMetadata()` returns a `Future` of the metadata for the current agent
+    - `HostApi.getAgentMetadata(agentId: golem.AgentId)` returns a `Future` of `Some(HostApi.AgentMetadata)` for a specific agent given by its `AgentId`, or of `None` if it does not exist
 
     </Tabs.Tab>
     <Tabs.Tab>
@@ -233,8 +233,8 @@ It is possible to query **metadata** for Golem agents. This metadata is defined 
 
     There are two exported functions to query agent metadata:
 
-    - `@api.get_self_metadata()` returns the metadata for the current agent
-    - `@api.get_agent_metadata(agent_id : @schema.AgentId)` returns `Some(@api.AgentMetadata)` for a specific agent given by its `AgentId`, or `None` if it does not exist
+    - `@api.get_self_metadata()` is an `async` function that returns the metadata for the current agent
+    - `@api.get_agent_metadata(agent_id : @schema.AgentId)` is an `async` function that returns `Some(@api.AgentMetadata)` for a specific agent given by its `AgentId`, or `None` if it does not exist
 
     </Tabs.Tab>
 
@@ -315,7 +315,7 @@ const agents: AgentMetadata[] = []
 const getter = new GetAgents("CounterAgent", filter, true)
 
 let batch: AgentMetadata[] | undefined
-while ((batch = getter.getNext()) !== undefined) {
+while ((batch = await getter.getNext()) !== undefined) {
   agents.push(...batch)
 }
 ```
@@ -351,7 +351,7 @@ let getter = GetAgents::new("CounterAgent", Some(&filter), true);
 
 let mut agents: Vec<AgentMetadata> = vec![];
 
-while let Some(batch) = getter.get_next()? {
+while let Some(batch) = getter.get_next().await? {
     agents.extend(batch);
 }
 ```
@@ -360,6 +360,8 @@ while let Some(batch) = getter.get_next()? {
     <Tabs.Tab>
 ```scala
 import golem.HostApi
+import golem.concurrent.Implicits.global
+import scala.concurrent.Future
 
 val filter: HostApi.AgentAnyFilter = HostApi.AgentAnyFilter(
   List(
@@ -375,13 +377,13 @@ val filter: HostApi.AgentAnyFilter = HostApi.AgentAnyFilter(
 
 val handle = HostApi.getAgents("CounterAgent", Some(filter), precise = true)
 
-var agents: List[HostApi.AgentMetadata] = Nil
-var batch = HostApi.nextAgentBatch(handle)
+def collect(agents: List[HostApi.AgentMetadata]): Future[List[HostApi.AgentMetadata]] =
+  HostApi.nextAgentBatch(handle).flatMap {
+    case Some(batch) => collect(agents ++ batch)
+    case None        => Future.successful(agents)
+  }
 
-while (batch.isDefined) {
-  agents = agents ++ batch.get
-  batch = HostApi.nextAgentBatch(handle)
-}
+val agents: Future[List[HostApi.AgentMetadata]] = collect(Nil)
 ```
     </Tabs.Tab>
 
@@ -451,11 +453,11 @@ import {
   type ComponentRevision,
 } from "@golemcloud/golem-ts-sdk"
 
-const agentId: AgentId = getSelfMetadata().agentId
+const agentId: AgentId = (await getSelfMetadata()).agentId
 
 const targetRevision: ComponentRevision = 1n
 
-updateAgent(agentId, targetRevision, "automatic")
+await updateAgent(agentId, targetRevision, "automatic")
 ```
     </Tabs.Tab>
 
@@ -483,10 +485,10 @@ To trigger an update for a given agent from one component version to another, us
 ```rust
 use golem_rust::{get_self_metadata, update_agent, UpdateMode};
 
-let agent_id = get_self_metadata()?.agent_id;
+let agent_id = get_self_metadata().await?.agent_id;
 let target_component_revision = 1u64;
 
-update_agent(&agent_id, target_component_revision, UpdateMode::Automatic)?;
+update_agent(&agent_id, target_component_revision, UpdateMode::Automatic).await?;
 ```
     </Tabs.Tab>
 
@@ -495,11 +497,15 @@ To trigger an update for a given agent from one component version to another, us
 
 ```scala
 import golem.HostApi
+import golem.concurrent.Implicits.global
+import scala.concurrent.Future
 
-val agentId = HostApi.getSelfMetadata().agentId
 val targetRevision = BigInt(1)
 
-HostApi.updateAgent(agentId, targetRevision, HostApi.UpdateMode.Automatic)
+val updated: Future[Unit] =
+  HostApi.getSelfMetadata().flatMap { self =>
+    HostApi.updateAgent(self.agentId, targetRevision, HostApi.UpdateMode.Automatic)
+  }
 ```
     </Tabs.Tab>
 

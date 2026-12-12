@@ -230,7 +230,8 @@ where
 }
 
 /// The invocation id of the guest import that `store` belongs to, for a task the import spawns
-/// to make its durable calls. A call observed by a custom durable invocation records none.
+/// to make its durable calls. A call observed by a custom durable invocation records none and
+/// carries the invocation's `Start` as its observational owner instead.
 pub(crate) fn access_invocation_id<T, D, Ctx>(
     store: &Accessor<T, D>,
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
@@ -240,13 +241,20 @@ where
     D: HasData + ?Sized,
     Ctx: WorkerCtx,
 {
-    let observed_by_custom_invocation = store
+    let custom_invocation_scope = store
         .guest_task_context::<GuestTaskContext>()
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
         .as_deref()
-        .and_then(GuestTaskContext::current)
-        .is_some();
-    guest_import_invocation_id(store, get_ctx, observed_by_custom_invocation)
+        .and_then(GuestTaskContext::current);
+    if custom_invocation_scope.is_some() {
+        let owner = store.with(|mut access| {
+            resolve_observational_owner(get_ctx(access.data_mut()), None, custom_invocation_scope)
+        })?;
+        if let Some(owner) = owner {
+            return Ok(InvocationIdSource::Observed(owner));
+        }
+    }
+    guest_import_invocation_id(store, get_ctx, custom_invocation_scope.is_some())
         .map(InvocationIdSource::Reserved)
 }
 
@@ -323,6 +331,7 @@ where
 {
     match claim_options.invocation_id {
         InvocationIdSource::Reserved(invocation_id) => Ok(invocation_id),
+        InvocationIdSource::Observed(_) => Ok(None),
         _ if claim_options.host_internal_owner.is_some() => Ok(claim_options
             .host_internal_owner
             .as_ref()

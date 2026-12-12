@@ -140,30 +140,35 @@ pub trait GolemHostApi {
     async fn explicit_commit(&self, replicas: u8);
     async fn fallible_transaction_test(&self) -> u64;
     async fn infallible_transaction_test(&self) -> u64;
-    fn fork_test(&self, input: String) -> String;
+    async fn fork_test(&self, input: String) -> String;
 
-    fn get_workers(
+    async fn get_workers(
         &self,
         agent_type: String,
         filter: Option<AgentAnyFilter>,
         precise: bool,
     ) -> Vec<AgentMetadata>;
-    fn get_agents_next_result(&self, agent_type: String) -> Result<u64, String>;
-    fn get_agents_across_promise(
+    async fn get_agents_next_result(&self, agent_type: String) -> Result<u64, String>;
+    async fn get_agents_across_promise(
         &self,
         agent_type: String,
         promise_id: PromiseId,
     ) -> Result<Vec<Vec<String>>, String>;
-    fn get_self_metadata_result(&self) -> Result<String, String>;
+    async fn get_self_metadata_result(&self) -> Result<String, String>;
     async fn lookup_agent_id_result(
         &self,
         agent_type: String,
         name: String,
     ) -> Result<bool, String>;
-    fn self_fork_result(&self) -> Result<String, String>;
-    fn get_self_uri(&self) -> AgentMetadata;
-    fn get_worker_metadata(&self, agent_id: AgentId) -> Option<AgentMetadata>;
-    fn update_worker(&self, agent_id: AgentId, component_revision: u64, update_mode: UpdateMode);
+    async fn self_fork_result(&self) -> Result<String, String>;
+    async fn get_self_uri(&self) -> AgentMetadata;
+    async fn get_worker_metadata(&self, agent_id: AgentId) -> Option<AgentMetadata>;
+    async fn update_worker(
+        &self,
+        agent_id: AgentId,
+        component_revision: u64,
+        update_mode: UpdateMode,
+    );
     fn generate_idempotency_keys(&self) -> (Uuid, Uuid);
     fn list_retry_policy_names(&self) -> Vec<String>;
     fn get_retry_policy_count(&self) -> u64;
@@ -232,14 +237,15 @@ pub trait GolemHostApi {
         &self,
         method: String,
     ) -> Result<Vec<u64>, String>;
-    fn read_own_oplog_result(&self) -> Result<(), String>;
-    fn search_own_oplog_result(&self, query: String) -> Result<(), String>;
+    async fn read_own_oplog_result(&self) -> Result<(), String>;
+    async fn search_own_oplog_result(&self, query: String) -> Result<(), String>;
     /// Reads a search of the agent's own oplog until it ends, and gives the number of batches.
     /// Fails when the search has not ended after `max_batches` batches.
-    fn search_own_oplog_to_end(&self, query: String, max_batches: u64) -> Result<u64, String>;
+    async fn search_own_oplog_to_end(&self, query: String, max_batches: u64)
+    -> Result<u64, String>;
     /// Opens a search of the agent's own oplog, reads its first batch, and keeps the search for
     /// `continue_kept_oplog_search`.
-    fn open_kept_oplog_search(&mut self, query: String) -> Result<(), String>;
+    async fn open_kept_oplog_search(&mut self, query: String) -> Result<(), String>;
     /// Reads the kept search until it ends, and gives the indexes of the entries that it found.
     /// Fails when the search has not ended after `max_batches` batches.
     fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String>;
@@ -290,18 +296,26 @@ pub trait GolemHostApi {
     ) -> Result<Option<Vec<(u64, Vec<u64>)>>, String>;
     /// Enriches a forged raw failed update at `entry_index` of the agent's own oplog, whose
     /// divergence names `divergence_index` with an expected host call of unknown request.
-    fn enrich_forged_failed_update_result(
+    async fn enrich_forged_failed_update_result(
         &self,
         entry_index: u64,
         divergence_index: Option<u64>,
     ) -> Result<(), String>;
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String>;
     async fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
-    fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
-    fn update_agent_result(&self, agent_id: AgentId, revision: u64) -> Result<(), String>;
-    fn fork_agent_result(&self, source_agent_id: AgentId, oplog_index: u64) -> Result<(), String>;
-    fn revert_agent_result(&self, agent_id: AgentId, oplog_index: u64) -> Result<(), String>;
-    fn revert_last_invocations_result(&self, agent_id: AgentId, count: u64) -> Result<(), String>;
+    async fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
+    async fn update_agent_result(&self, agent_id: AgentId, revision: u64) -> Result<(), String>;
+    async fn fork_agent_result(
+        &self,
+        source_agent_id: AgentId,
+        oplog_index: u64,
+    ) -> Result<(), String>;
+    async fn revert_agent_result(&self, agent_id: AgentId, oplog_index: u64) -> Result<(), String>;
+    async fn revert_last_invocations_result(
+        &self,
+        agent_id: AgentId,
+        count: u64,
+    ) -> Result<(), String>;
     async fn tool_rpc_invoke_result(
         &self,
         tool_name: String,
@@ -531,10 +545,11 @@ impl GolemHostApi for GolemHostApiImpl {
         })
     }
 
-    fn fork_test(&self, input: String) -> String {
+    async fn fork_test(&self, input: String) -> String {
         let port = std::env::var("PORT").unwrap_or("9999".to_string());
         let authority = format!("localhost:{port}");
         let self_name = get_self_metadata()
+            .await
             .expect("self metadata access should be allowed")
             .agent_id
             .uuid
@@ -549,13 +564,14 @@ impl GolemHostApi for GolemHostApiImpl {
 
         let part1: String = serde_json::from_str(&part1_raw).unwrap();
 
-        let path = match fork().expect("self fork should be allowed") {
+        let path = match fork().await.expect("self fork should be allowed") {
             ForkResult::Original(details) => {
                 let uuid = details.forked_agent_id.uuid;
                 format!("/fork-test/step2/{self_name}/original/{uuid}")
             }
             ForkResult::Forked(details) => {
                 let self_name = get_self_metadata()
+                    .await
                     .expect("self metadata access should be allowed")
                     .agent_id
                     .uuid
@@ -575,7 +591,7 @@ impl GolemHostApi for GolemHostApiImpl {
         format!("{part1}::{part2}")
     }
 
-    fn get_workers(
+    async fn get_workers(
         &self,
         agent_type: String,
         filter: Option<AgentAnyFilter>,
@@ -585,6 +601,7 @@ impl GolemHostApi for GolemHostApiImpl {
         let getter = GetAgents::new(&agent_type, filter.as_ref(), precise);
         while let Some(values) = getter
             .get_next()
+            .await
             .expect("agent enumeration should be allowed")
         {
             workers.extend(values);
@@ -592,15 +609,16 @@ impl GolemHostApi for GolemHostApiImpl {
         workers
     }
 
-    fn get_agents_next_result(&self, agent_type: String) -> Result<u64, String> {
+    async fn get_agents_next_result(&self, agent_type: String) -> Result<u64, String> {
         let getter = host_api::GetAgents::new(&agent_type, None, false);
         getter
             .get_next()
+            .await
             .map(|agents| agents.map_or(0, |agents| agents.len() as u64))
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn get_agents_across_promise(
+    async fn get_agents_across_promise(
         &self,
         agent_type: String,
         promise_id: PromiseId,
@@ -608,17 +626,20 @@ impl GolemHostApi for GolemHostApiImpl {
         let getter = GetAgents::new(&agent_type, None, false);
         let first = getter
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?
             .ok_or_else(|| "expected first agent page".to_string())?;
 
-        golem_rust::blocking_await_promise(&promise_id);
+        golem_rust::await_promise(&promise_id).await;
 
         let second = getter
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?
             .ok_or_else(|| "expected second agent page".to_string())?;
         if getter
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?
             .is_some()
         {
@@ -637,8 +658,9 @@ impl GolemHostApi for GolemHostApiImpl {
         ])
     }
 
-    fn get_self_metadata_result(&self) -> Result<String, String> {
+    async fn get_self_metadata_result(&self) -> Result<String, String> {
         host_api::get_self_metadata()
+            .await
             .map(|metadata| golem_rust::Uuid::from(metadata.agent_id.uuid).to_string())
             .map_err(|error| format!("{error:?}"))
     }
@@ -653,9 +675,10 @@ impl GolemHostApi for GolemHostApiImpl {
             .map(|agent_id| agent_id.is_some())
     }
 
-    fn self_fork_result(&self) -> Result<String, String> {
+    async fn self_fork_result(&self) -> Result<String, String> {
         println!("fork checkpoint");
         host_api::fork()
+            .await
             .map(|result| match result {
                 host_api::ForkResult::Original(_) => "original".to_string(),
                 host_api::ForkResult::Forked(_) => "forked".to_string(),
@@ -663,16 +686,24 @@ impl GolemHostApi for GolemHostApiImpl {
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn get_self_uri(&self) -> AgentMetadata {
-        get_self_metadata().expect("self metadata access should be allowed")
+    async fn get_self_uri(&self) -> AgentMetadata {
+        get_self_metadata()
+            .await
+            .expect("self metadata access should be allowed")
     }
 
-    fn get_worker_metadata(&self, agent_id: AgentId) -> Option<AgentMetadata> {
-        get_agent_metadata(&agent_id)
+    async fn get_worker_metadata(&self, agent_id: AgentId) -> Option<AgentMetadata> {
+        get_agent_metadata(&agent_id).await
     }
 
-    fn update_worker(&self, agent_id: AgentId, component_revision: u64, update_mode: UpdateMode) {
+    async fn update_worker(
+        &self,
+        agent_id: AgentId,
+        component_revision: u64,
+        update_mode: UpdateMode,
+    ) {
         update_agent(&agent_id, component_revision, update_mode)
+            .await
             .expect("agent update should be allowed");
     }
 
@@ -960,8 +991,10 @@ impl GolemHostApi for GolemHostApiImpl {
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn read_own_oplog_result(&self) -> Result<(), String> {
-        let metadata = get_self_metadata().map_err(|error| format!("{error:?}"))?;
+    async fn read_own_oplog_result(&self) -> Result<(), String> {
+        let metadata = get_self_metadata()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let agent_id = wire_agent_id(metadata.agent_id);
         GetOplog::new(agent_id, 0)
             .get_next()
@@ -972,9 +1005,10 @@ impl GolemHostApi for GolemHostApiImpl {
             })
     }
 
-    fn search_own_oplog_result(&self, query: String) -> Result<(), String> {
+    async fn search_own_oplog_result(&self, query: String) -> Result<(), String> {
         let agent_id = wire_agent_id(
             get_self_metadata()
+                .await
                 .map_err(|error| format!("{error:?}"))?
                 .agent_id,
         );
@@ -984,9 +1018,14 @@ impl GolemHostApi for GolemHostApiImpl {
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn search_own_oplog_to_end(&self, query: String, max_batches: u64) -> Result<u64, String> {
+    async fn search_own_oplog_to_end(
+        &self,
+        query: String,
+        max_batches: u64,
+    ) -> Result<u64, String> {
         let agent_id = wire_agent_id(
             get_self_metadata()
+                .await
                 .map_err(|error| format!("{error:?}"))?
                 .agent_id,
         );
@@ -1005,9 +1044,10 @@ impl GolemHostApi for GolemHostApiImpl {
         ))
     }
 
-    fn open_kept_oplog_search(&mut self, query: String) -> Result<(), String> {
+    async fn open_kept_oplog_search(&mut self, query: String) -> Result<(), String> {
         let agent_id = wire_agent_id(
             get_self_metadata()
+                .await
                 .map_err(|error| format!("{error:?}"))?
                 .agent_id,
         );
@@ -1204,14 +1244,16 @@ impl GolemHostApi for GolemHostApiImpl {
         }))
     }
 
-    fn enrich_forged_failed_update_result(
+    async fn enrich_forged_failed_update_result(
         &self,
         entry_index: u64,
         divergence_index: Option<u64>,
     ) -> Result<(), String> {
         use gated_host_bindings::golem::api::oplog;
 
-        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let metadata = host_api::get_self_metadata()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let divergence = divergence_index.map(|oplog_index| oplog::ReplayDivergence {
             oplog_index,
             expected: oplog::ReplayStep::HostCall(oplog::ReplayHostCall {
@@ -1262,38 +1304,52 @@ impl GolemHostApi for GolemHostApiImpl {
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String> {
-        Ok(host_api::get_agent_metadata(wire_agent_id(agent_id)).is_some())
+    async fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String> {
+        Ok(host_api::get_agent_metadata(wire_agent_id(agent_id))
+            .await
+            .is_some())
     }
 
-    fn update_agent_result(&self, agent_id: AgentId, revision: u64) -> Result<(), String> {
+    async fn update_agent_result(&self, agent_id: AgentId, revision: u64) -> Result<(), String> {
         host_api::update_agent(
             wire_agent_id(agent_id),
             revision,
             host_api::UpdateMode::Automatic,
         )
+        .await
         .map_err(|error| format!("{error:?}"))
     }
 
-    fn fork_agent_result(&self, source_agent_id: AgentId, oplog_index: u64) -> Result<(), String> {
+    async fn fork_agent_result(
+        &self,
+        source_agent_id: AgentId,
+        oplog_index: u64,
+    ) -> Result<(), String> {
         host_api::fork_agent(wire_agent_id(source_agent_id), oplog_index)
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn revert_agent_result(&self, agent_id: AgentId, oplog_index: u64) -> Result<(), String> {
+    async fn revert_agent_result(&self, agent_id: AgentId, oplog_index: u64) -> Result<(), String> {
         host_api::revert_agent(
             wire_agent_id(agent_id),
             host_api::RevertAgentTarget::RevertToOplogIndex(oplog_index),
         )
+        .await
         .map_err(|error| format!("{error:?}"))
     }
 
-    fn revert_last_invocations_result(&self, agent_id: AgentId, count: u64) -> Result<(), String> {
+    async fn revert_last_invocations_result(
+        &self,
+        agent_id: AgentId,
+        count: u64,
+    ) -> Result<(), String> {
         host_api::revert_agent(
             wire_agent_id(agent_id),
             host_api::RevertAgentTarget::RevertLastInvocations(count),
         )
+        .await
         .map_err(|error| format!("{error:?}"))
     }
 

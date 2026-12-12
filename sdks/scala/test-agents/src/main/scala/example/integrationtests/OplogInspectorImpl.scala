@@ -17,6 +17,7 @@
 package example.integrationtests
 
 import golem.HostApi
+import golem.concurrent.Implicits.global
 import golem.host.OplogApi
 import golem.runtime.annotations.agentImplementation
 import golem.schema.TypedSchemaValue
@@ -27,9 +28,8 @@ import scala.concurrent.Future
 @agentImplementation()
 final class OplogInspectorImpl(@unused private val name: String) extends OplogInspector {
 
-  override def inspectRecent(): Future[String] = Future.successful {
+  override def inspectRecent(): Future[String] = HostApi.getSelfMetadata().map { meta =>
     val sb       = new StringBuilder
-    val meta     = HostApi.getSelfMetadata()
     val startIdx = BigInt(0)
 
     sb.append(s"=== Oplog Inspector (agent=${meta.agentId}) ===\n")
@@ -47,9 +47,8 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
     sb.toString()
   }
 
-  override def searchOplog(text: String): Future[String] = Future.successful {
-    val sb   = new StringBuilder
-    val meta = HostApi.getSelfMetadata()
+  override def searchOplog(text: String): Future[String] = HostApi.getSelfMetadata().map { meta =>
+    val sb = new StringBuilder
     sb.append(s"=== Searching oplog for '$text' ===\n")
 
     val search = OplogApi.SearchOplog(meta.agentId, text)

@@ -34,5 +34,6 @@ import { agentIdFromWit } from "./internal/agentId.js"
  */
 export const SelfAgentId: Effect.Effect<AgentId, never, AgentHostClient> = Effect.gen(function* () {
   const host = yield* AgentHostClient
-  return yield* Effect.sync(() => agentIdFromWit(host.getSelfMetadata().agentId))
+  const metadata = yield* Effect.promise(() => host.getSelfMetadata())
+  return agentIdFromWit(metadata.agentId)
 })

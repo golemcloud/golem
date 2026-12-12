@@ -209,7 +209,7 @@ pub async fn infallible_transaction<Out, Err: Clone + 'static>(
                     return Err(failure);
                 };
                 attempt = attempt.saturating_add(1);
-                match saga_next(&state, saga_host::now().saturating_sub(started), attempt) {
+                match saga_next(&state, saga_host::now().saturating_sub(started), attempt).await {
                     Ok(decision) => {
                         state = decision.state;
                         match decision.delay {
@@ -229,13 +229,13 @@ pub async fn infallible_transaction<Out, Err: Clone + 'static>(
     }
 }
 
-fn saga_next(
+async fn saga_next(
     state: &[u8],
     elapsed: u64,
     attempt: i64,
 ) -> Result<crate::bindings::golem::api::retry::RetryDecision, String> {
     use crate::bindings::golem::api::retry::PredicateValue;
-    let noun = saga_host::noun()?;
+    let noun = saga_host::noun().await?;
     let properties = vec![
         ("attempt".to_string(), PredicateValue::Integer(attempt)),
         (
@@ -263,7 +263,7 @@ mod saga_host {
     pub async fn wait(delay: u64) {
         CLOCK.set(CLOCK.get() + delay);
     }
-    pub fn noun() -> Result<String, String> {
+    pub async fn noun() -> Result<String, String> {
         Ok("urn:worker:component/agent".into())
     }
     pub fn resolve(
@@ -324,8 +324,10 @@ mod saga_host {
     pub async fn wait(delay: u64) {
         crate::wasip3::clocks::monotonic_clock::wait_for(delay).await;
     }
-    pub fn noun() -> Result<String, String> {
-        let metadata = crate::get_self_metadata().map_err(|e| format!("{e:?}"))?;
+    pub async fn noun() -> Result<String, String> {
+        let metadata = crate::get_self_metadata()
+            .await
+            .map_err(|e| format!("{e:?}"))?;
         Ok(format!(
             "urn:agent:{}/{}",
             metadata.environment_id.uuid, metadata.agent_id.uuid

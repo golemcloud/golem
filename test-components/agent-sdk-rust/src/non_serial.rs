@@ -547,6 +547,27 @@ impl SharedTally for SharedTallyImpl {
                         let id = rpc.agent_id().await.expect("bound agent identity");
                         Ok(vec![golem_rust::Uuid::from(id.uuid).to_string()])
                     }
+                    "api-self-metadata" => Ok(vec![
+                        golem_rust::get_self_metadata()
+                            .await
+                            .expect("self metadata")
+                            .agent_id
+                            .uuid
+                            .to_string(),
+                    ]),
+                    "api-agent-metadata" => Ok(golem_rust::get_agent_metadata(&agent_id)
+                        .await
+                        .into_iter()
+                        .map(|metadata| metadata.agent_id.uuid.to_string())
+                        .collect()),
+                    "api-get-next" => Ok(golem_rust::GetAgents::new("SharedTally", None, false)
+                        .get_next()
+                        .await
+                        .expect("agent page")
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|metadata| metadata.agent_id.uuid.to_string())
+                        .collect()),
                     lookup if lookup.starts_with("api-resolve-component:") => {
                         let name = &lookup["api-resolve-component:".len()..];
                         Ok(golem_rust::resolve_component_id(name)

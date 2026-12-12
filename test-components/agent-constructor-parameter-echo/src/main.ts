@@ -170,7 +170,7 @@ export const SaveFaultAgentImpl = SaveFaultAgent.implement({
     },
     snapshot: {
         async save() {
-            const stored = (await openBucket('save-fault')).get('fault');
+            const stored = await (await openBucket('save-fault')).get('fault');
             const fault = stored === undefined ? 'ok' : new TextDecoder().decode(stored);
             if (fault === 'trap') {
                 trap('save fault');

@@ -68,6 +68,72 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         super::oplog_commit_access(accessor, replicas).await
     }
 
+    async fn get_self_metadata(
+        accessor: &Accessor<U, Self>,
+    ) -> anyhow::Result<
+        Result<golem_api_1_x::host::AgentMetadata, golem_api_1_x::host::AgentOperationError>,
+    > {
+        super::get_self_metadata_access(accessor).await
+    }
+
+    async fn get_agent_metadata(
+        accessor: &Accessor<U, Self>,
+        agent_id: golem_api_1_x::host::AgentId,
+    ) -> anyhow::Result<Option<golem_api_1_x::host::AgentMetadata>> {
+        super::get_agent_metadata_access(accessor, agent_id.into()).await
+    }
+
+    async fn update_agent(
+        accessor: &Accessor<U, Self>,
+        agent_id: golem_api_1_x::host::AgentId,
+        target_version: u64,
+        mode: golem_api_1_x::host::UpdateMode,
+    ) -> anyhow::Result<Result<(), golem_api_1_x::host::AgentOperationError>> {
+        // Mode-changing updates are rejected by the target worker-executor's gRPC
+        // `update_worker` handler, and that error reaches the caller as a regular update error.
+        let mode = match mode {
+            golem_api_1_x::host::UpdateMode::Automatic => {
+                golem_api_grpc::proto::golem::worker::UpdateMode::Automatic
+            }
+            golem_api_1_x::host::UpdateMode::SnapshotBased => {
+                golem_api_grpc::proto::golem::worker::UpdateMode::Manual
+            }
+        };
+        let target_revision = target_version.try_into().map_err(|e: String| anyhow!(e))?;
+        super::update_agent_access(accessor, agent_id.into(), target_revision, mode).await
+    }
+
+    async fn fork_agent(
+        accessor: &Accessor<U, Self>,
+        source_agent_id: golem_api_1_x::host::AgentId,
+        oplog_idx_cut_off: golem_api_1_x::host::OplogIndex,
+    ) -> anyhow::Result<
+        Result<golem_api_1_x::host::AgentId, golem_api_1_x::host::AgentOperationError>,
+    > {
+        super::fork_agent_access(
+            accessor,
+            source_agent_id.into(),
+            golem_common::model::OplogIndex::from_u64(oplog_idx_cut_off),
+        )
+        .await
+    }
+
+    async fn revert_agent(
+        accessor: &Accessor<U, Self>,
+        agent_id: golem_api_1_x::host::AgentId,
+        revert_target: golem_api_1_x::host::RevertAgentTarget,
+    ) -> anyhow::Result<Result<(), golem_api_1_x::host::AgentOperationError>> {
+        super::revert_agent_access(accessor, agent_id.into(), revert_target.into()).await
+    }
+
+    async fn fork(
+        accessor: &Accessor<U, Self>,
+    ) -> anyhow::Result<
+        Result<golem_api_1_x::host::ForkResult, golem_api_1_x::host::AgentOperationError>,
+    > {
+        super::fork_access(accessor).await
+    }
+
     async fn create_promise(
         accessor: &Accessor<U, Self>,
     ) -> anyhow::Result<golem_api_1_x::host::PromiseId> {

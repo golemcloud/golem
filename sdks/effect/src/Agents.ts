@@ -325,7 +325,7 @@ const isFilter = (v: unknown): v is Filter => v instanceof Filter
 export const getSelfMetadata: Effect.Effect<RawAgentMetadata, AgentsHostError, AgentHostClient> =
   Effect.gen(function* () {
     const ah = yield* AgentHostClient
-    return yield* Effect.try({
+    return yield* Effect.tryPromise({
       try: () => ah.getSelfMetadata(),
       catch: (e) => new AgentsHostError(e),
     })
@@ -342,7 +342,7 @@ export const getAgentMetadata = (
 ): Effect.Effect<RawAgentMetadata | undefined, AgentsHostError, AgentHostClient> =>
   Effect.gen(function* () {
     const ah = yield* AgentHostClient
-    return yield* Effect.try({
+    return yield* Effect.tryPromise({
       try: () => ah.getAgentMetadata(id),
       catch: (e) => new AgentsHostError(e),
     })
@@ -367,8 +367,9 @@ export const resolveComponentId = (
 
 /**
  * Initiate an update of the given agent to `targetRevision`. The
- * revision is validated to fit a `u64`. Returns immediately — the
- * actual update is asynchronous on the host side.
+ * revision is validated to fit a `u64`. Completes once the worker
+ * service accepts the request; the update itself runs later on the
+ * host side.
  *
  * @since 1.5.0
  * @category operations
@@ -381,7 +382,7 @@ export const updateAgent = (input: {
   Effect.gen(function* () {
     const target = yield* toUint64(input.targetRevision, "updateAgent.targetRevision")
     const ah = yield* AgentHostClient
-    yield* Effect.try({
+    yield* Effect.tryPromise({
       try: () => ah.updateAgent(input.agentId, target, input.mode),
       catch: (e) => new AgentsHostError(e),
     })
@@ -400,7 +401,7 @@ export const forkAgent = (input: {
 }): Effect.Effect<RawAgentId, AgentsHostError, AgentHostClient> =>
   Effect.gen(function* () {
     const ah = yield* AgentHostClient
-    return yield* Effect.try({
+    return yield* Effect.tryPromise({
       try: () => ah.forkAgent(input.source, input.oplogIdxCutOff),
       catch: (e) => new AgentsHostError(e),
     })
@@ -419,7 +420,7 @@ export const revertAgent = (
 ): Effect.Effect<void, AgentsHostError, AgentHostClient> =>
   Effect.gen(function* () {
     const ah = yield* AgentHostClient
-    yield* Effect.try({
+    yield* Effect.tryPromise({
       try: () => ah.revertAgent(agentId, target),
       catch: (e) => new AgentsHostError(e),
     })
@@ -436,7 +437,7 @@ export const revertAgent = (
 export const fork: Effect.Effect<RawForkResult, AgentsHostError, AgentHostClient> = Effect.gen(
   function* () {
     const ah = yield* AgentHostClient
-    return yield* Effect.try({
+    return yield* Effect.tryPromise({
       try: () => ah.fork(),
       catch: (e) => new AgentsHostError(e),
     })
@@ -474,7 +475,7 @@ export const getAgents = (input: {
         return Stream.paginate<ApiHost.GetAgents, RawAgentMetadata, AgentsHostError>(
           handle,
           (state) =>
-            Effect.try({
+            Effect.tryPromise({
               try: () => state.getNext(),
               catch: (e) => new AgentsHostError(e),
             }).pipe(

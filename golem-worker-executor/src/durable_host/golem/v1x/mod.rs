@@ -18,12 +18,14 @@ use crate::durable_host::InternalRetryResult;
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::targets::agent_worker_target;
 use crate::durable_host::concurrent::AccessClaimOptions;
-use crate::durable_host::concurrent::CallReplayOutcome;
+use crate::durable_host::concurrent::AccessPermissionCheck;
+use crate::durable_host::concurrent::CompletionDelivery;
 use crate::durable_host::concurrent::DeferredCallReplayOutcome;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::DurableContext;
 use crate::durable_host::concurrent::NotCancellable;
-use crate::durable_host::concurrent::ResolvedCall;
+use crate::durable_host::concurrent::PermissionDecision;
+use crate::durable_host::concurrent::PermissionTargets;
 use crate::durable_host::concurrent::access_invocation_id;
 use crate::durable_host::durability::HostFailureKind;
 use crate::preview2::golem_api_1_x;
@@ -31,25 +33,38 @@ use crate::preview2::golem_api_1_x::host::ForkDetails;
 use crate::preview2::golem_api_1_x::host::ForkResult;
 use crate::preview2::golem_api_1_x::host::Host;
 use crate::services::HasWorker;
+use crate::services::agent_types::AgentTypesService;
+use crate::services::component::ComponentService;
+use crate::services::golem_config::GolemConfig;
 use crate::services::oplog::CommitLevel;
+use crate::services::oplog::OplogService;
+use crate::services::worker::WorkerService;
+use crate::services::worker_enumeration::WorkerEnumerationService;
 use crate::services::worker_fork::ForkCallOwner;
 use crate::services::worker_proxy::WorkerProxyError;
+use crate::services::{HasComponentService, HasConfig, HasOplogService, HasWorkerService};
 use crate::worker::Worker;
 use crate::worker::status::calculate_last_known_status_with_checkpoint;
 use crate::workerctx::InvocationContextManagement;
 use crate::workerctx::StatusManagement;
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
+use futures::future::BoxFuture;
 use golem_common::model::AgentId;
+use golem_common::model::InterruptKind;
 use golem_common::model::OplogIndex;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::RetryContext;
+use golem_common::model::agent::{AgentTypeName, RegisteredAgentType};
 use golem_common::model::card::AgentResourcePattern;
 use golem_common::model::card::AgentVerb;
+use golem_common::model::card::PermissionTarget;
 use golem_common::model::card::owner::AgentOwnerLeafPattern;
 use golem_common::model::card::owner::AgentOwnerPattern;
 use golem_common::model::component::ComponentId;
 use golem_common::model::component::ComponentRevision;
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::DeniablePair;
 use golem_common::model::oplog::DurableFunctionType;
 use golem_common::model::oplog::HostRequestGolemApiAgentId;
 use golem_common::model::oplog::HostRequestGolemApiComponentSlug;
@@ -72,9 +87,12 @@ use golem_common::model::oplog::host_functions::GolemApiGetSelfMetadata;
 use golem_common::model::oplog::host_functions::GolemApiResolveComponentId;
 use golem_common::model::oplog::host_functions::GolemApiRevertWorker;
 use golem_common::model::oplog::host_functions::GolemApiUpdateWorker;
+use golem_common::model::oplog::payload::HostPayloadPair;
 use golem_common::model::oplog::types::AgentMetadataForGuests;
 use golem_common::model::oplog::{CreateRequest, CreateRequestKind};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
 use uuid::Uuid;
@@ -143,90 +161,9 @@ pub(crate) async fn resolve_agent_owner<Ctx: WorkerCtx>(
     ctx: &mut (impl DurableContext<Ctx> + Send),
     agent_id: &AgentId,
 ) -> Result<Option<AgentOwnerPattern>, WorkerExecutorError> {
-    let (environment_id, self_id, self_component, self_type, workers, agent_types) =
-        ctx.with_ctx(|ctx| {
-            (
-                ctx.owned_agent_id.environment_id,
-                *ctx.agent_id(),
-                ctx.owner_component_metadata().id,
-                ctx.public_state
-                    .worker()
-                    .get_initial_worker_metadata()
-                    .agent_type_name,
-                ctx.state.worker_service.clone(),
-                ctx.state.agent_types_service.clone(),
-            )
-        });
-    let (component_id, agent_type) = if agent_id == &self_id {
-        (self_component, self_type)
-    } else {
-        let owned_agent_id = OwnedAgentId::new(environment_id, agent_id);
-        match workers.get(&owned_agent_id).await? {
-            Some(metadata) => (
-                metadata.initial_worker_metadata.component_id,
-                metadata.initial_worker_metadata.agent_type_name,
-            ),
-            None => {
-                let registered = match agent_id.type_id() {
-                    Some(type_id) => agent_types.get_by_type_id(environment_id, type_id).await?,
-                    None => None,
-                };
-                let Some(registered) = registered else {
-                    return Ok(None);
-                };
-                (
-                    registered.implemented_by.component_id,
-                    Some(registered.agent_type.type_name),
-                )
-            }
-        }
-    };
-    let component = component_owner(ctx, component_id).await?;
-    Ok(Some(AgentOwnerPattern::Agent {
-        account: component.account_email,
-        application: component.application_name,
-        environment: component.environment_name,
-        component: component.component_name,
-        agent: AgentOwnerLeafPattern::agent(*agent_id, agent_type),
-    }))
-}
-
-/// The metadata of a component of the caller's environment.
-pub(super) async fn component_owner<Ctx: WorkerCtx>(
-    ctx: &mut (impl DurableContext<Ctx> + Send),
-    component_id: ComponentId,
-) -> Result<golem_service_base::model::component::Component, WorkerExecutorError> {
-    let (owner_component, component_service, environment_id) = ctx.with_ctx(|ctx| {
-        (
-            ctx.owner_component_metadata().clone(),
-            ctx.state.component_service.clone(),
-            ctx.owned_agent_id.environment_id,
-        )
-    });
-    let component = if component_id == owner_component.id {
-        owner_component
-    } else {
-        component_service.get_metadata(component_id, None).await?
-    };
-    if component.environment_id != environment_id {
-        return Err(WorkerExecutorError::invalid_request(
-            "The component does not belong to the caller's environment",
-        ));
-    }
-    Ok(component)
-}
-
-pub(crate) async fn agent_operation_denied<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    agent_id: &AgentId,
-    verb: AgentVerb,
-    resource: AgentResourcePattern,
-) -> Result<bool, WorkerExecutorError> {
-    let Some(owner) = resolve_agent_owner(ctx, agent_id).await? else {
-        return Ok(true);
-    };
-    let target = agent_worker_target(owner, verb, resource);
-    Ok(ctx.authorize_live_permission(&target).await?.is_err())
+    ctx.with_ctx(|ctx| AgentOwnerResolver::capture(ctx))
+        .agent_owner(agent_id)
+        .await
 }
 
 /// Waits until the oplog reaches `replicas` replicas. The wait runs outside the Store, so sibling
@@ -383,6 +320,1070 @@ pub(crate) async fn resolve_component_id_access<U: Send + 'static, Ctx: WorkerCt
     Ok(result)
 }
 
+/// The services an agent operation's Store task uses outside the Store.
+#[derive(Clone)]
+pub(crate) struct AgentOperationDeps {
+    worker_service: Arc<dyn WorkerService>,
+    oplog_service: Arc<dyn OplogService>,
+    component_service: Arc<dyn ComponentService>,
+    agent_types_service: Arc<dyn AgentTypesService>,
+    worker_enumeration_service: Arc<dyn WorkerEnumerationService>,
+    config: Arc<GolemConfig>,
+}
+
+impl HasWorkerService for AgentOperationDeps {
+    fn worker_service(&self) -> Arc<dyn WorkerService> {
+        self.worker_service.clone()
+    }
+}
+
+impl HasOplogService for AgentOperationDeps {
+    fn oplog_service(&self) -> Arc<dyn OplogService> {
+        self.oplog_service.clone()
+    }
+}
+
+impl HasComponentService for AgentOperationDeps {
+    fn component_service(&self) -> Arc<dyn ComponentService> {
+        self.component_service.clone()
+    }
+}
+
+impl HasConfig for AgentOperationDeps {
+    fn config(&self) -> Arc<GolemConfig> {
+        self.config.clone()
+    }
+}
+
+/// Resolves owner patterns in the caller's environment from values taken from the Store, so a
+/// permission check can resolve them while the guest keeps running.
+#[derive(Clone)]
+pub(crate) struct AgentOwnerResolver {
+    environment_id: EnvironmentId,
+    self_id: AgentId,
+    self_type: Option<AgentTypeName>,
+    owner_component: golem_service_base::model::component::Component,
+    deps: AgentOperationDeps,
+}
+
+impl AgentOwnerResolver {
+    pub(crate) fn capture<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Self {
+        Self {
+            environment_id: ctx.owned_agent_id.environment_id,
+            self_id: *ctx.agent_id(),
+            self_type: ctx
+                .public_state
+                .worker()
+                .get_initial_worker_metadata()
+                .agent_type_name,
+            owner_component: ctx.owner_component_metadata().clone(),
+            deps: AgentOperationDeps {
+                worker_service: ctx.state.worker_service.clone(),
+                oplog_service: ctx.state.oplog_service.clone(),
+                component_service: ctx.state.component_service.clone(),
+                agent_types_service: ctx.state.agent_types_service.clone(),
+                worker_enumeration_service: ctx.state.worker_enumeration_service.clone(),
+                config: ctx.state.config.clone(),
+            },
+        }
+    }
+
+    /// The owner pattern of the calling agent itself.
+    fn self_owner(&self) -> AgentOwnerPattern {
+        let component = &self.owner_component;
+        AgentOwnerPattern::Agent {
+            account: component.account_email.clone(),
+            application: component.application_name.clone(),
+            environment: component.environment_name.clone(),
+            component: component.component_name.clone(),
+            agent: AgentOwnerLeafPattern::agent(self.self_id, self.self_type.clone()),
+        }
+    }
+
+    /// See [`resolve_agent_owner`].
+    async fn agent_owner(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<AgentOwnerPattern>, WorkerExecutorError> {
+        let (component_id, agent_type) = if agent_id == &self.self_id {
+            (self.owner_component.id, self.self_type.clone())
+        } else {
+            let owned_agent_id = OwnedAgentId::new(self.environment_id, agent_id);
+            match self.deps.worker_service.get(&owned_agent_id).await? {
+                Some(metadata) => (
+                    metadata.initial_worker_metadata.component_id,
+                    metadata.initial_worker_metadata.agent_type_name,
+                ),
+                None => {
+                    let registered = match agent_id.type_id() {
+                        Some(type_id) => {
+                            self.deps
+                                .agent_types_service
+                                .get_by_type_id(self.environment_id, type_id)
+                                .await?
+                        }
+                        None => None,
+                    };
+                    let Some(registered) = registered else {
+                        return Ok(None);
+                    };
+                    (
+                        registered.implemented_by.component_id,
+                        Some(registered.agent_type.type_name),
+                    )
+                }
+            }
+        };
+        let component = self.component(component_id).await?;
+        Ok(Some(AgentOwnerPattern::Agent {
+            account: component.account_email,
+            application: component.application_name,
+            environment: component.environment_name,
+            component: component.component_name,
+            agent: AgentOwnerLeafPattern::agent(*agent_id, agent_type),
+        }))
+    }
+
+    /// The metadata of a component of the caller's environment.
+    async fn component(
+        &self,
+        component_id: ComponentId,
+    ) -> Result<golem_service_base::model::component::Component, WorkerExecutorError> {
+        let component = if component_id == self.owner_component.id {
+            self.owner_component.clone()
+        } else {
+            self.deps
+                .component_service
+                .get_metadata(component_id, None)
+                .await?
+        };
+        if component.environment_id != self.environment_id {
+            return Err(WorkerExecutorError::invalid_request(
+                "The component does not belong to the caller's environment",
+            ));
+        }
+        Ok(component)
+    }
+
+    /// The deployed agent type of the name in the caller's environment, with the target that
+    /// viewing its agents requires.
+    pub(crate) async fn agent_type_view(
+        &self,
+        agent_type_name: &AgentTypeName,
+    ) -> Result<Option<(RegisteredAgentType, PermissionTarget)>, WorkerExecutorError> {
+        let Some(registered) = self
+            .deps
+            .agent_types_service
+            .get(
+                self.environment_id,
+                self.owner_component.id,
+                self.owner_component.revision,
+                agent_type_name,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let component = self
+            .component(registered.implemented_by.component_id)
+            .await?;
+        let owner = AgentOwnerPattern::Agent {
+            account: component.account_email,
+            application: component.application_name,
+            environment: component.environment_name,
+            component: component.component_name,
+            agent: AgentOwnerLeafPattern::AgentTypeWildcard(
+                registered.agent_type.type_name.clone(),
+            ),
+        };
+        let target = agent_worker_target(owner, AgentVerb::View, AgentResourcePattern::Empty);
+        Ok(Some((registered, target)))
+    }
+
+    /// The targets of an operation on an agent, resolved only when the call starts live work.
+    /// An agent without an owner gets the canonical denial, so the caller cannot tell whether it
+    /// exists. The lookup races the agent's interrupt signal.
+    fn operation_targets(
+        self,
+        agent_id: AgentId,
+        verb: AgentVerb,
+        resource: AgentResourcePattern,
+        interrupt: InterruptSignal,
+    ) -> PermissionTargets {
+        PermissionTargets::deferred(async move {
+            let owner = tokio::select! {
+                kind = interrupt => return Err(WorkerExecutorError::from(kind)),
+                owner = self.agent_owner(&agent_id) => owner?,
+            };
+            Ok(match owner {
+                Some(owner) => Ok(vec![agent_worker_target(owner, verb, resource)]),
+                None => Err(AGENT_OPERATION_PERMISSION_DENIED.to_string()),
+            })
+        })
+    }
+}
+
+type InterruptSignal = std::pin::Pin<Box<dyn Future<Output = InterruptKind> + Send>>;
+
+/// A permission check whose failed authorization records the canonical agent-operation denial.
+fn agent_operation_check(
+    targets: PermissionTargets,
+) -> (AccessPermissionCheck, PermissionDecision) {
+    let (check, decision) = AccessPermissionCheck::with_targets(targets);
+    (
+        check.map_denial(|_| AGENT_OPERATION_PERMISSION_DENIED.to_string()),
+        decision,
+    )
+}
+
+/// The denial that a call's start decided, or `None` when the call is allowed or claimed a
+/// recorded `Start`, which keeps its recorded decision.
+async fn live_denial(decision: PermissionDecision) -> Result<Option<String>, WorkerExecutorError> {
+    Ok(decision
+        .await
+        .map_err(|_| {
+            WorkerExecutorError::runtime("durable call start lost its authorization decision")
+        })?
+        .and_then(Result::err))
+}
+
+/// Runs `task` in a Store task with the import's attribution and tail-work activity, and returns
+/// its result. The task does not belong to the import's future: a guest that drops the import
+/// leaves the task running to its terminal.
+async fn retained_access<U, Ctx, R>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    what: &'static str,
+    task: impl for<'a> FnOnce(
+        &'a Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    ) -> BoxFuture<'a, anyhow::Result<R>>
+    + Send
+    + 'static,
+) -> anyhow::Result<R>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+    R: Send + 'static,
+{
+    let (captured, activity) = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        (
+            ctx.attribution.capture(),
+            ctx.tail_work_tracker().activity(),
+        )
+    });
+    let (send, receive) = tokio::sync::oneshot::channel();
+    accessor.spawn(async move |accessor| {
+        captured
+            .run(async move {
+                let _activity = activity;
+                let result = task(accessor).await;
+                match send.send(result) {
+                    Ok(()) | Err(Ok(_)) => Ok(()),
+                    Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                }
+            })
+            .await
+    })?;
+    receive.await.map_err(|_| {
+        WorkerExecutorError::runtime(format!("{what} continuation ended without a result"))
+    })?
+}
+
+/// Reads the calling agent's own metadata. The permission check needs no lookup; the read runs
+/// in a Store task, so sibling guest tasks progress while the worker answers.
+pub(crate) async fn get_self_metadata_access<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+) -> anyhow::Result<
+    Result<golem_api_1_x::host::AgentMetadata, golem_api_1_x::host::AgentOperationError>,
+> {
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    let (target, worker) = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        (
+            agent_worker_target(
+                AgentOwnerResolver::capture(ctx).self_owner(),
+                AgentVerb::View,
+                AgentResourcePattern::Empty,
+            ),
+            ctx.public_state.worker(),
+        )
+    });
+    let (response, delivery) = retained_access(accessor, "self metadata read", move |accessor| {
+        Box::pin(async move {
+            let (check, decision) =
+                agent_operation_check(PermissionTargets::Ready(Ok(vec![target])));
+            let mut handle = DurableCallSession::<GolemApiGetSelfMetadata, NotCancellable>::start_access_with_options(
+                accessor,
+                accessor.getter(),
+                DurableFunctionType::ReadLocal,
+                AccessClaimOptions {
+                    invocation_id,
+                    permission_check: Some(check),
+                    ..Default::default()
+                },
+                HostRequestNoInput {},
+            )
+            .await?;
+            let denial = live_denial(decision).await?;
+            if !handle.is_live() {
+                match handle
+                    .replay_access_deferred(accessor, accessor.getter())
+                    .await?
+                {
+                    DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                        return Ok((response, delivery));
+                    }
+                    DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                }
+            }
+            let response = match denial {
+                Some(denial) => GolemApiGetSelfMetadata::denied(&HostRequestNoInput {}, &denial),
+                None => HostResponseGolemApiSelfAgentMetadata {
+                    result: Ok(worker.get_latest_worker_metadata().await.into()),
+                },
+            };
+            Ok(handle
+                .complete_access_deferred(accessor, accessor.getter(), response)
+                .await?)
+        })
+    })
+    .await?;
+    delivery.deliver_at_accessor_terminal(accessor).await?;
+    Ok(response
+        .result
+        .map(Into::into)
+        .map_err(agent_operation_error))
+}
+
+/// Reads another agent's metadata. The owner lookup of the permission check and the metadata
+/// read run in a Store task and race the interrupt signal. A denied read reports no agent.
+pub(crate) async fn get_agent_metadata_access<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    agent_id: AgentId,
+) -> anyhow::Result<Option<golem_api_1_x::host::AgentMetadata>> {
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    let (resolver, lookup_interrupt, interrupt) = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        (
+            AgentOwnerResolver::capture(ctx),
+            ctx.create_interrupt_signal(),
+            ctx.create_interrupt_signal(),
+        )
+    });
+    let (response, delivery) = retained_access(accessor, "agent metadata read", move |accessor| {
+        Box::pin(async move {
+            let deps = resolver.deps.clone();
+            let environment_id = resolver.environment_id;
+            let (check, decision) = agent_operation_check(resolver.operation_targets(
+                agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Empty,
+                lookup_interrupt,
+            ));
+            let request = HostRequestGolemApiAgentId { agent_id };
+            let mut handle = DurableCallSession::<GolemApiGetAgentMetadata, NotCancellable>::start_access_with_options(
+                accessor,
+                accessor.getter(),
+                DurableFunctionType::ReadRemote,
+                AccessClaimOptions {
+                    invocation_id,
+                    permission_check: Some(check),
+                    ..Default::default()
+                },
+                request.clone(),
+            )
+            .await?;
+            let denial = live_denial(decision).await?;
+            if !handle.is_live() {
+                match handle
+                    .replay_access_deferred(accessor, accessor.getter())
+                    .await?
+                {
+                    DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                        return Ok((response, delivery));
+                    }
+                    DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                }
+            }
+            let response = match denial {
+                Some(denial) => GolemApiGetAgentMetadata::denied(&request, &denial),
+                None => {
+                    let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+                    let metadata = tokio::select! {
+                        kind = interrupt => {
+                            return Err(handle.trap(anyhow::Error::from(kind)));
+                        }
+                        metadata = agent_metadata_for_guests(&deps, &owned_agent_id) => metadata,
+                    };
+                    match metadata {
+                        Ok(metadata) => HostResponseGolemApiAgentMetadata {
+                            result: Ok(metadata),
+                        },
+                        Err(error) => return Err(handle.trap(error)),
+                    }
+                }
+            };
+            Ok(handle
+                .complete_access_deferred(accessor, accessor.getter(), response)
+                .await?)
+        })
+    })
+    .await?;
+    let result = response
+        .result
+        .map(|metadata| metadata.map(Into::into))
+        .map_err(|error| anyhow!(error))?;
+    delivery.deliver_at_accessor_terminal(accessor).await?;
+    Ok(result)
+}
+
+/// The metadata of an agent of the caller's environment with its status reconstructed from the
+/// latest checkpoint, or `None` when the agent does not exist.
+async fn agent_metadata_for_guests(
+    deps: &AgentOperationDeps,
+    owned_agent_id: &OwnedAgentId,
+) -> anyhow::Result<Option<AgentMetadataForGuests>> {
+    let Some(result) = deps.worker_service.get(owned_agent_id).await? else {
+        return Ok(None);
+    };
+    let mut metadata = result.initial_worker_metadata;
+    if let Some(last_known_status) = &result.last_known_status {
+        metadata.last_known_status = last_known_status.clone();
+    }
+    let agent_mode = metadata.agent_mode;
+    if let Some(status) = calculate_last_known_status_with_checkpoint(
+        deps,
+        owned_agent_id,
+        metadata.fingerprint,
+        agent_mode,
+        result.last_known_status,
+    )
+    .await
+    .map_err(|error| anyhow::Error::from(WorkerExecutorError::from(error)))?
+    {
+        metadata.last_known_status = status;
+    }
+    Ok(Some(metadata.into()))
+}
+
+/// Replays a claimed call or returns the live session. A call whose `Start` is recorded without
+/// a terminal continues live.
+async fn replay_or_live<U, Ctx, Pair>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    handle: DurableCallSession<Pair, NotCancellable>,
+) -> anyhow::Result<
+    Result<DurableCallSession<Pair, NotCancellable>, (Pair::Resp, CompletionDelivery)>,
+>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+    Pair: HostPayloadPair + Sync,
+{
+    if handle.is_live() {
+        return Ok(Ok(handle));
+    }
+    Ok(
+        match handle
+            .replay_access_deferred(accessor, accessor.getter())
+            .await?
+        {
+            DeferredCallReplayOutcome::Replayed(response, delivery) => Err((response, delivery)),
+            DeferredCallReplayOutcome::Incomplete(live) => Ok(live),
+        },
+    )
+}
+
+/// Requests a revision update of an agent through the worker service. The owner lookup of the
+/// permission check and the request run in a Store task that races the interrupt signal.
+pub(crate) async fn update_agent_access<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    agent_id: AgentId,
+    target_revision: ComponentRevision,
+    mode: golem_api_grpc::proto::golem::worker::UpdateMode,
+) -> anyhow::Result<Result<(), golem_api_1_x::host::AgentOperationError>> {
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    let (resolver, caller, worker_proxy, lookup_interrupt, interrupt) =
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            (
+                AgentOwnerResolver::capture(ctx),
+                ctx.outgoing_caller(),
+                ctx.state.worker_proxy.clone(),
+                ctx.create_interrupt_signal(),
+                ctx.create_interrupt_signal(),
+            )
+        });
+    let (response, delivery) = retained_access(accessor, "agent update", move |accessor| {
+        Box::pin(async move {
+            let owned_agent_id = OwnedAgentId::new(resolver.environment_id, &agent_id);
+            let (check, decision) = agent_operation_check(resolver.operation_targets(
+                agent_id,
+                AgentVerb::UpdateRevision,
+                AgentResourcePattern::Empty,
+                lookup_interrupt,
+            ));
+            let request = HostRequestGolemApiUpdateAgent {
+                agent_id,
+                target_revision,
+                mode,
+            };
+            let start_request = request.clone();
+            let handle = DurableCallSession::<GolemApiUpdateWorker, NotCancellable>::start_access_with_agent_authority_and_indexed_request(
+                accessor,
+                accessor.getter(),
+                DurableFunctionType::WriteRemote,
+                AccessClaimOptions {
+                    invocation_id,
+                    permission_check: Some(check),
+                    ..Default::default()
+                },
+                move |_, _| Ok((start_request, None)),
+            )
+            .await?;
+            let denial = live_denial(decision).await?;
+            let mut handle = match replay_or_live(accessor, handle).await? {
+                Ok(handle) => handle,
+                Err(replayed) => return Ok(replayed),
+            };
+            let response = match denial {
+                Some(denial) => GolemApiUpdateWorker::denied(&request, &denial),
+                None => {
+                    let retry_properties = RetryContext::golem_api("update-agent");
+                    let mut interrupt = interrupt;
+                    let result = loop {
+                        let auth_ctx = handle.agent_auth_ctx().clone();
+                        let result = tokio::select! {
+                            kind = &mut interrupt => {
+                                return Err(handle.trap(anyhow::Error::from(kind)));
+                            }
+                            // The requester is the caller of every call that this code makes:
+                            // the original caller of the chain, and this code as the immediate one.
+                            result = worker_proxy.update(
+                                &owned_agent_id,
+                                target_revision,
+                                mode,
+                                false,
+                                caller.clone(),
+                                &auth_ctx,
+                            ) => result,
+                        };
+                        match handle
+                            .try_trigger_retry_or_loop_context(
+                                accessor,
+                                accessor.getter(),
+                                &result,
+                                classify_worker_proxy_error,
+                                retry_properties.clone(),
+                            )
+                            .await?
+                        {
+                            InternalRetryResult::Persist => break result,
+                            InternalRetryResult::RetryInternally => continue,
+                        }
+                    };
+                    HostResponseGolemApiUnit {
+                        result: result.map_err(|err| err.to_string()),
+                    }
+                }
+            };
+            Ok(handle
+                .complete_access_deferred(accessor, accessor.getter(), response)
+                .await?)
+        })
+    })
+    .await?;
+    delivery.deliver_at_accessor_terminal(accessor).await?;
+    Ok(response.result.map_err(agent_operation_error))
+}
+
+/// Forks another agent through the worker service. The fork target derives from the call's
+/// `Start` index, so a replay, and a repair of an incomplete call, reach the agent that the first
+/// attempt created.
+pub(crate) async fn fork_agent_access<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    source_agent_id: AgentId,
+    oplog_index_cut_off: OplogIndex,
+) -> anyhow::Result<Result<golem_api_1_x::host::AgentId, golem_api_1_x::host::AgentOperationError>>
+{
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    let (
+        resolver,
+        key_position,
+        caller_fingerprint,
+        caller,
+        worker_proxy,
+        lookup_interrupt,
+        interrupt,
+    ) = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        let logical = ctx.state.take_logical_key_position();
+        (
+            AgentOwnerResolver::capture(ctx),
+            ctx.idempotency_key_position(logical),
+            ctx.public_state
+                .worker()
+                .get_initial_worker_metadata()
+                .fingerprint,
+            ctx.outgoing_caller(),
+            ctx.state.worker_proxy.clone(),
+            ctx.create_interrupt_signal(),
+            ctx.create_interrupt_signal(),
+        )
+    });
+    let (target_agent_id, response, delivery) =
+        retained_access(accessor, "agent fork", move |accessor| {
+            Box::pin(async move {
+                let environment_id = resolver.environment_id;
+                let caller_agent_id = resolver.self_id;
+                let (check, decision) = agent_operation_check(resolver.operation_targets(
+                    source_agent_id,
+                    AgentVerb::Fork,
+                    AgentResourcePattern::Empty,
+                    lookup_interrupt,
+                ));
+                let mut handle = DurableCallSession::<GolemApiForkWorker, NotCancellable>::start_access_with_agent_authority_and_indexed_request(
+                    accessor,
+                    accessor.getter(),
+                    DurableFunctionType::WriteRemote,
+                    AccessClaimOptions {
+                        invocation_id,
+                        permission_check: Some(check),
+                        ..Default::default()
+                    },
+                    move |start_index, _| {
+                        Ok((
+                            HostRequestGolemApiForkAgent {
+                                source_agent_id,
+                                target_agent_id: AgentId::allocated(
+                                    environment_id,
+                                    source_agent_id.type_tag(),
+                                    caller_agent_id,
+                                    caller_fingerprint,
+                                    &key_position.derive(start_index),
+                                ),
+                                oplog_index_cut_off,
+                            },
+                            None,
+                        ))
+                    },
+                )
+                .await?;
+                let denial = live_denial(decision).await?;
+                let request = match handle
+                    .recorded_request_access(accessor, accessor.getter())
+                    .await
+                {
+                    Ok(request) => request,
+                    Err(error) => return Err(handle.trap(error)),
+                };
+                let target_agent_id = request.target_agent_id;
+                let mut handle = match replay_or_live(accessor, handle).await? {
+                    Ok(handle) => handle,
+                    Err((response, delivery)) => {
+                        return Ok((target_agent_id, response, delivery));
+                    }
+                };
+                let response = match denial {
+                    Some(denial) => GolemApiForkWorker::denied(&request, &denial),
+                    None => {
+                        let owned_source_agent_id =
+                            OwnedAgentId::new(environment_id, &source_agent_id);
+                        let retry_properties = RetryContext::golem_api("fork-agent");
+                        let mut interrupt = interrupt;
+                        let result = loop {
+                            let auth_ctx = handle.agent_auth_ctx().clone();
+                            let result = tokio::select! {
+                                kind = &mut interrupt => {
+                                    return Err(handle.trap(anyhow::Error::from(kind)));
+                                }
+                                result = worker_proxy.fork_worker(
+                                    &owned_source_agent_id,
+                                    &target_agent_id,
+                                    &oplog_index_cut_off,
+                                    caller.clone(),
+                                    &auth_ctx,
+                                ) => result,
+                            };
+                            match handle
+                                .try_trigger_retry_or_loop_context(
+                                    accessor,
+                                    accessor.getter(),
+                                    &result,
+                                    classify_worker_proxy_error,
+                                    retry_properties.clone(),
+                                )
+                                .await?
+                            {
+                                InternalRetryResult::Persist => break result,
+                                InternalRetryResult::RetryInternally => continue,
+                            }
+                        };
+                        HostResponseGolemApiUnit {
+                            result: result.map_err(|err| err.to_string()),
+                        }
+                    }
+                };
+                let (response, delivery) = handle
+                    .complete_access_deferred(accessor, accessor.getter(), response)
+                    .await?;
+                Ok((target_agent_id, response, delivery))
+            })
+        })
+        .await?;
+    delivery.deliver_at_accessor_terminal(accessor).await?;
+    Ok(response
+        .result
+        .map(|()| target_agent_id.into())
+        .map_err(agent_operation_error))
+}
+
+/// Reverts another agent through the worker service. A revert of the last invocations resolves
+/// its cut point before the `Start`, which records it, so a repair of an incomplete call never
+/// resolves it against newer history; a resolution failure is recorded as the call's denial.
+/// The agent cannot revert itself; that call records no permission decision.
+pub(crate) async fn revert_agent_access<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    agent_id: AgentId,
+    target: golem_common::model::agent::RevertWorkerTarget,
+) -> anyhow::Result<Result<(), golem_api_1_x::host::AgentOperationError>> {
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    let (resolver, worker_proxy, lookup_interrupt, interrupt) =
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            (
+                AgentOwnerResolver::capture(ctx),
+                ctx.state.worker_proxy.clone(),
+                ctx.create_interrupt_signal(),
+                ctx.create_interrupt_signal(),
+            )
+        });
+    let (response, delivery) = retained_access(accessor, "agent revert", move |accessor| {
+        Box::pin(async move {
+            let is_self = agent_id == resolver.self_id;
+            let owned_agent_id = OwnedAgentId::new(resolver.environment_id, &agent_id);
+            let resolved_at_start = Arc::new(std::sync::Mutex::new(None));
+            let permission_check = (!is_self).then(|| {
+                let deps = resolver.deps.clone();
+                let target = target.clone();
+                let owned_agent_id = owned_agent_id.clone();
+                let resolved_at_start = resolved_at_start.clone();
+                let resolver = resolver.clone();
+                let targets = async move {
+                    let resolved = match &target {
+                        golem_common::model::agent::RevertWorkerTarget::RevertLastInvocations(
+                            count,
+                        ) => match Worker::<Ctx>::resolve_revert_last_invocations(
+                            &deps,
+                            &owned_agent_id,
+                            count.number_of_invocations,
+                        )
+                        .await
+                        {
+                            Ok(resolved) => Some(resolved),
+                            Err(WorkerExecutorError::AgentNotFound { .. }) => {
+                                return Ok(Err(format!("agent {owned_agent_id} does not exist")));
+                            }
+                            Err(error) => return Ok(Err(error.to_string())),
+                        },
+                        golem_common::model::agent::RevertWorkerTarget::RevertToOplogIndex(_) => {
+                            None
+                        }
+                    };
+                    let resource = match (&target, &resolved) {
+                        (
+                            golem_common::model::agent::RevertWorkerTarget::RevertToOplogIndex(
+                                index,
+                            ),
+                            _,
+                        ) => AgentResourcePattern::OplogIndex(index.last_oplog_index.into()),
+                        (_, Some(resolved)) => {
+                            AgentResourcePattern::OplogIndex(resolved.last_oplog_index.into())
+                        }
+                        (_, None) => AgentResourcePattern::Empty,
+                    };
+                    *resolved_at_start.lock().unwrap() = resolved;
+                    Ok(match resolver.agent_owner(&agent_id).await? {
+                        Some(owner) => Ok(vec![agent_worker_target(
+                            owner,
+                            AgentVerb::Revert,
+                            resource,
+                        )]),
+                        None => Err(AGENT_OPERATION_PERMISSION_DENIED.to_string()),
+                    })
+                };
+                PermissionTargets::deferred(async move {
+                    tokio::select! {
+                        kind = lookup_interrupt => Err(WorkerExecutorError::from(kind)),
+                        targets = targets => targets,
+                    }
+                })
+            });
+            let (check, decision) = match permission_check {
+                Some(targets) => {
+                    let (check, decision) = agent_operation_check(targets);
+                    (Some(check), Some(decision))
+                }
+                None => (None, None),
+            };
+            let start_target = target.clone();
+            let start_resolved = resolved_at_start.clone();
+            let mut handle = DurableCallSession::<GolemApiRevertWorker, NotCancellable>::start_access_with_agent_authority_and_indexed_request(
+                accessor,
+                accessor.getter(),
+                DurableFunctionType::WriteRemote,
+                AccessClaimOptions {
+                    invocation_id,
+                    permission_check: check,
+                    ..Default::default()
+                },
+                move |_, _| {
+                    Ok((
+                        HostRequestGolemApiRevertAgent {
+                            agent_id,
+                            target: start_target,
+                            resolved_revert: start_resolved.lock().unwrap().clone(),
+                        },
+                        None,
+                    ))
+                },
+            )
+            .await?;
+            let denial = match decision {
+                Some(decision) => live_denial(decision).await?,
+                None => None,
+            };
+            let request = match handle
+                .recorded_request_access(accessor, accessor.getter())
+                .await
+            {
+                Ok(request) => request,
+                Err(error) => return Err(handle.trap(error)),
+            };
+            let mut handle = match replay_or_live(accessor, handle).await? {
+                Ok(handle) => handle,
+                Err(replayed) => return Ok(replayed),
+            };
+            let response = if let Some(denial) = denial {
+                GolemApiRevertWorker::denied(&request, &denial)
+            } else if is_self {
+                HostResponseGolemApiUnit {
+                    result: Err(
+                        "Self-revert is not supported; revert this agent through the external API or CLI"
+                            .to_string(),
+                    ),
+                }
+            } else {
+                let retry_properties = RetryContext::golem_api("revert-agent");
+                let mut interrupt = interrupt;
+                let result = loop {
+                    let auth_ctx = handle.agent_auth_ctx().clone();
+                    let result = tokio::select! {
+                        kind = &mut interrupt => {
+                            return Err(handle.trap(anyhow::Error::from(kind)));
+                        }
+                        result = worker_proxy.revert(
+                            &owned_agent_id,
+                            request.target.clone(),
+                            request.resolved_revert.clone(),
+                            &auth_ctx,
+                        ) => result,
+                    };
+                    match handle
+                        .try_trigger_retry_or_loop_context(
+                            accessor,
+                            accessor.getter(),
+                            &result,
+                            classify_worker_proxy_error,
+                            retry_properties.clone(),
+                        )
+                        .await?
+                    {
+                        InternalRetryResult::Persist => break result,
+                        InternalRetryResult::RetryInternally => continue,
+                    }
+                };
+                HostResponseGolemApiUnit {
+                    result: result.map_err(|err| err.to_string()),
+                }
+            };
+            Ok(handle
+                .complete_access_deferred(accessor, accessor.getter(), response)
+                .await?)
+        })
+    })
+    .await?;
+    delivery.deliver_at_accessor_terminal(accessor).await?;
+    Ok(response.result.map_err(agent_operation_error))
+}
+
+/// Forks the calling agent. The fork copies the oplog up to the entry before the call's `Start`
+/// and writes the copy's own `Forked` result, so the copy continues from this call; the caller
+/// gets `Original`. The target derives from the `Start` index.
+pub(crate) async fn fork_access<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+) -> anyhow::Result<Result<ForkResult, golem_api_1_x::host::AgentOperationError>> {
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    let (
+        target,
+        key_position,
+        fingerprint,
+        owned_agent_id,
+        created_by,
+        fork_request,
+        oplog,
+        worker,
+        worker_fork,
+        interrupt,
+    ) = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        let logical = ctx.state.take_logical_key_position();
+        (
+            agent_worker_target(
+                AgentOwnerResolver::capture(ctx).self_owner(),
+                AgentVerb::Fork,
+                AgentResourcePattern::Empty,
+            ),
+            ctx.idempotency_key_position(logical),
+            ctx.public_state
+                .worker()
+                .get_initial_worker_metadata()
+                .fingerprint,
+            ctx.owned_agent_id.clone(),
+            ctx.created_by(),
+            CreateRequest::new(
+                CreateRequestKind::Fork,
+                None,
+                ctx.outgoing_caller(),
+                &ctx.clone_as_inherited_stack(&ctx.state.invocation_state().current_span_id),
+            ),
+            ctx.state.oplog.clone(),
+            ctx.public_state.worker(),
+            ctx.state.worker_fork.clone(),
+            ctx.create_interrupt_signal(),
+        )
+    });
+    let (response, delivery) = retained_access(accessor, "fork", move |accessor| {
+        Box::pin(async move {
+            let (check, decision) =
+                agent_operation_check(PermissionTargets::Ready(Ok(vec![target])));
+            let handle = DurableCallSession::<GolemApiFork, NotCancellable>::start_access_with_agent_authority_and_indexed_request(
+                accessor,
+                accessor.getter(),
+                DurableFunctionType::WriteRemote,
+                AccessClaimOptions {
+                    invocation_id,
+                    permission_check: Some(check),
+                    ..Default::default()
+                },
+                move |_, _| Ok((HostRequestNoInput {}, None)),
+            )
+            .await?;
+            let denial = live_denial(decision).await?;
+            let target_agent_id = AgentId::allocated(
+                owned_agent_id.environment_id,
+                owned_agent_id.agent_id.type_tag(),
+                owned_agent_id.agent_id,
+                fingerprint,
+                &key_position.derive(handle.start_index()),
+            );
+            let mut handle = match replay_or_live(accessor, handle).await? {
+                Ok(handle) => handle,
+                Err(replayed) => return Ok(replayed),
+            };
+            let response = match denial {
+                Some(denial) => GolemApiFork::denied(&HostRequestNoInput {}, &denial),
+                None => {
+                    // The forked agent inherits the source state from this call's durable replay
+                    // point. Force a commit so the eager `Start` is durable for the source's
+                    // crash recovery.
+                    let owner = match oplog.read(handle.start_index()).await {
+                        Ok(OplogEntry::Start {
+                            parent_start_index,
+                            invocation_id,
+                            observational_owner,
+                            ..
+                        }) => ForkCallOwner {
+                            parent_start_index,
+                            invocation_id,
+                            observational_owner,
+                        },
+                        Ok(other) => {
+                            return Err(handle.trap(anyhow!(
+                                "the fork call's Start at {} is {other:?}",
+                                handle.start_index()
+                            )));
+                        }
+                        Err(error) => return Err(handle.trap(anyhow!(error))),
+                    };
+                    let oplog_index_cut_off = handle.start_index().previous();
+                    worker
+                        .commit_oplog_and_update_state(CommitLevel::Always)
+                        .await
+                        .map_err(|error| handle.trap(error))?;
+                    let retry_properties = RetryContext::golem_api("fork");
+                    let mut interrupt = interrupt;
+                    let result = loop {
+                        let auth_ctx = handle.agent_auth_ctx().clone();
+                        let result = tokio::select! {
+                            kind = &mut interrupt => {
+                                return Err(handle.trap(anyhow::Error::from(kind)));
+                            }
+                            result = worker_fork.fork_and_write_fork_result(
+                                created_by,
+                                &owned_agent_id,
+                                &target_agent_id,
+                                oplog_index_cut_off,
+                                owner,
+                                &auth_ctx,
+                                fork_request.clone(),
+                            ) => result,
+                        };
+                        match handle
+                            .try_trigger_retry_or_loop_context(
+                                accessor,
+                                accessor.getter(),
+                                &result,
+                                classify_worker_executor_error,
+                                retry_properties.clone(),
+                            )
+                            .await?
+                        {
+                            InternalRetryResult::Persist => break result,
+                            InternalRetryResult::RetryInternally => continue,
+                        }
+                    };
+                    HostResponseGolemApiFork {
+                        forked_agent_id: Some(target_agent_id),
+                        result: result
+                            .map(|()| golem_common::model::ForkResult::Original)
+                            .map_err(|err| err.to_string()),
+                    }
+                }
+            };
+            Ok(handle
+                .complete_access_deferred(accessor, accessor.getter(), response)
+                .await?)
+        })
+    })
+    .await?;
+    delivery.deliver_at_accessor_terminal(accessor).await?;
+    match response.result {
+        Ok(fork_result) => {
+            let forked_agent_id = response
+                .forked_agent_id
+                .ok_or_else(|| anyhow!("a successful fork recorded no target"))?;
+            let details = ForkDetails {
+                forked_agent_id: forked_agent_id.into(),
+            };
+            Ok(Ok(match fork_result {
+                golem_common::model::ForkResult::Original => ForkResult::Original(details),
+                golem_common::model::ForkResult::Forked => ForkResult::Forked(details),
+            }))
+        }
+        Err(error) => Ok(Err(agent_operation_error(error))),
+    }
+}
+
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     async fn get_promise(
         &mut self,
@@ -424,633 +1425,6 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             })
             .await?;
         Ok(result.uuid.into())
-    }
-
-    async fn update_agent(
-        &mut self,
-        agent_id: golem_api_1_x::host::AgentId,
-        target_version: u64,
-        mode: golem_api_1_x::host::UpdateMode,
-    ) -> anyhow::Result<Result<(), golem_api_1_x::host::AgentOperationError>> {
-        // NOTE: Mode-changing updates are rejected by the target worker-executor's gRPC
-        // `update_worker` handler. The error returned by `worker_proxy.update` below
-        // propagates back to the caller agent as a regular update error, so no additional
-        // local check is needed here.
-        let agent_id: AgentId = agent_id.into();
-        let owned_agent_id = OwnedAgentId::new(self.owned_agent_id.environment_id, &agent_id);
-
-        let mode = match mode {
-            golem_api_1_x::host::UpdateMode::Automatic => {
-                golem_api_grpc::proto::golem::worker::UpdateMode::Automatic
-            }
-            golem_api_1_x::host::UpdateMode::SnapshotBased => {
-                golem_api_grpc::proto::golem::worker::UpdateMode::Manual
-            }
-        };
-
-        let target_revision: ComponentRevision =
-            target_version.try_into().map_err(|e: String| anyhow!(e))?;
-
-        let begun =
-            DurableCallSession::<GolemApiUpdateWorker, NotCancellable>::begin_with_agent_authority(
-                self,
-                DurableFunctionType::WriteRemote,
-            )
-            .await?;
-
-        let result = 'result: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let denied = agent_operation_denied(
-                        self,
-                        &agent_id,
-                        AgentVerb::UpdateRevision,
-                        AgentResourcePattern::Empty,
-                    )
-                    .await?;
-                    let request = HostRequestGolemApiUpdateAgent {
-                        agent_id,
-                        target_revision,
-                        mode,
-                    };
-                    if let Some(denial) = agent_operation_denial(denied) {
-                        break 'result begun.start_live_denied(self, request, denial).await?;
-                    }
-                    begun.start_live(self, request).await?
-                }
-                ResolvedCall::Replay(handle) => handle,
-            };
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-
-            let retry_properties = RetryContext::golem_api("update-agent");
-            let result = loop {
-                let result = self
-                    .state
-                    .worker_proxy
-                    .update(
-                        &owned_agent_id,
-                        target_revision,
-                        mode,
-                        false,
-                        // The requester is the caller of every call that this code makes:
-                        // the original caller of the chain, and this code as the immediate one.
-                        self.outgoing_caller(),
-                        handle.agent_auth_ctx(),
-                    )
-                    .await;
-                match handle
-                    .try_trigger_retry_or_loop_with_properties(
-                        self,
-                        &result,
-                        classify_worker_proxy_error,
-                        retry_properties.clone(),
-                    )
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            let result = result.map_err(|err| err.to_string());
-            handle
-                .complete(self, HostResponseGolemApiUnit { result })
-                .await?
-        };
-
-        Ok(result.result.map_err(agent_operation_error))
-    }
-
-    async fn get_self_metadata(
-        &mut self,
-    ) -> anyhow::Result<
-        Result<golem_api_1_x::host::AgentMetadata, golem_api_1_x::host::AgentOperationError>,
-    > {
-        let begun = DurableCallSession::<GolemApiGetSelfMetadata, NotCancellable>::begin(
-            self,
-            DurableFunctionType::ReadLocal,
-        )
-        .await?;
-
-        let result = 'result: {
-            let handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let self_agent_id = *self.agent_id();
-                    let denied = agent_operation_denied(
-                        self,
-                        &self_agent_id,
-                        AgentVerb::View,
-                        AgentResourcePattern::Empty,
-                    )
-                    .await?;
-                    let request = HostRequestNoInput {};
-                    if let Some(denial) = agent_operation_denial(denied) {
-                        break 'result begun.start_live_denied(self, request, denial).await?;
-                    }
-                    begun.start_live(self, request).await?
-                }
-                ResolvedCall::Replay(handle) => handle,
-            };
-            handle
-                .run(self, async |ctx| {
-                    let metadata = ctx
-                        .public_state
-                        .worker()
-                        .get_latest_worker_metadata()
-                        .await
-                        .into();
-                    Ok::<_, anyhow::Error>(HostResponseGolemApiSelfAgentMetadata {
-                        result: Ok(metadata),
-                    })
-                })
-                .await?
-        };
-
-        Ok(result.result.map(Into::into).map_err(agent_operation_error))
-    }
-
-    async fn get_agent_metadata(
-        &mut self,
-        agent_id: golem_api_1_x::host::AgentId,
-    ) -> anyhow::Result<Option<golem_api_1_x::host::AgentMetadata>> {
-        let agent_id: AgentId = agent_id.into();
-
-        let begun = DurableCallSession::<GolemApiGetAgentMetadata, NotCancellable>::begin(
-            self,
-            DurableFunctionType::ReadRemote,
-        )
-        .await?;
-
-        let result = 'result: {
-            let handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let denied = agent_operation_denied(
-                        self,
-                        &agent_id,
-                        AgentVerb::View,
-                        AgentResourcePattern::Empty,
-                    )
-                    .await?;
-                    let request = HostRequestGolemApiAgentId { agent_id };
-                    if let Some(denial) = agent_operation_denial(denied) {
-                        break 'result begun.start_live_denied(self, request, denial).await?;
-                    }
-                    begun.start_live(self, request).await?
-                }
-                ResolvedCall::Replay(handle) => handle,
-            };
-            handle
-                .run(self, async |ctx| {
-                    let owned_agent_id =
-                        OwnedAgentId::new(ctx.owned_agent_id.environment_id, &agent_id);
-                    let result = ctx.state.worker_service.get(&owned_agent_id).await?;
-                    let metadata: Option<AgentMetadataForGuests> = if let Some(result) = result {
-                        let mut metadata = result.initial_worker_metadata;
-                        if let Some(last_known_status) = &result.last_known_status {
-                            metadata.last_known_status = last_known_status.clone();
-                        }
-                        let agent_mode = metadata.agent_mode;
-                        if let Some(status) = calculate_last_known_status_with_checkpoint(
-                            &ctx.state,
-                            &owned_agent_id,
-                            metadata.fingerprint,
-                            agent_mode,
-                            result.last_known_status,
-                        )
-                        .await
-                        .map_err(|error| anyhow::Error::from(WorkerExecutorError::from(error)))?
-                        {
-                            metadata.last_known_status = status;
-                        }
-                        Some(metadata.into())
-                    } else {
-                        None
-                    };
-                    Ok::<_, anyhow::Error>(HostResponseGolemApiAgentMetadata {
-                        result: Ok(metadata),
-                    })
-                })
-                .await?
-        };
-
-        result
-            .result
-            .map(|metadata| metadata.map(Into::into))
-            .map_err(|error| anyhow!(error))
-    }
-
-    async fn fork_agent(
-        &mut self,
-        source_agent_id: golem_api_1_x::host::AgentId,
-        oplog_idx_cut_off: golem_api_1_x::host::OplogIndex,
-    ) -> anyhow::Result<
-        Result<golem_api_1_x::host::AgentId, golem_api_1_x::host::AgentOperationError>,
-    > {
-        let source_agent_id: AgentId = source_agent_id.into();
-        let oplog_index_cut_off: OplogIndex = OplogIndex::from_u64(oplog_idx_cut_off);
-        let environment_id = self.owned_agent_id.environment_id;
-        let caller = *self.agent_id();
-        let caller_fingerprint = self
-            .public_state
-            .worker()
-            .get_initial_worker_metadata()
-            .fingerprint;
-
-        let begun =
-            DurableCallSession::<GolemApiForkWorker, NotCancellable>::begin_with_agent_authority(
-                self,
-                DurableFunctionType::WriteRemote,
-            )
-            .await?;
-        let key_position = begun.idempotency_key_position(self);
-        // The fork target is allocated from the call's position, so a replay of the call, and a
-        // retry of an incomplete one, reaches the agent that the first attempt created.
-        let request_at = move |start_index: OplogIndex| HostRequestGolemApiForkAgent {
-            source_agent_id,
-            target_agent_id: AgentId::allocated(
-                environment_id,
-                source_agent_id.type_tag(),
-                caller,
-                caller_fingerprint,
-                &key_position.derive(start_index),
-            ),
-            oplog_index_cut_off,
-        };
-
-        let (target_agent_id, result) = 'result: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let denied = agent_operation_denied(
-                        self,
-                        &source_agent_id,
-                        AgentVerb::Fork,
-                        AgentResourcePattern::Empty,
-                    )
-                    .await?;
-                    if let Some(denial) = agent_operation_denial(denied) {
-                        let (_, response, _) = begun
-                            .start_live_denied_at_index(self, denial, move |start_index| {
-                                Ok((request_at(start_index), None))
-                            })
-                            .await?;
-                        break 'result (None, response);
-                    }
-                    begun
-                        .start_live_at_index(self, move |start_index| Ok(request_at(start_index)))
-                        .await?
-                }
-                ResolvedCall::Replay(handle) => handle,
-            };
-            let request = match handle.recorded_request(self).await {
-                Ok(request) => request,
-                Err(error) => return Err(handle.trap(error)),
-            };
-            let target_agent_id = request.target_agent_id;
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => {
-                        break 'result (Some(target_agent_id), replayed);
-                    }
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-
-            let owned_source_agent_id = OwnedAgentId::new(environment_id, &source_agent_id);
-            let retry_properties = RetryContext::golem_api("fork-agent");
-            let caller = self.outgoing_caller();
-            let result = loop {
-                let result = self
-                    .state
-                    .worker_proxy
-                    .fork_worker(
-                        &owned_source_agent_id,
-                        &target_agent_id,
-                        &oplog_index_cut_off,
-                        caller.clone(),
-                        handle.agent_auth_ctx(),
-                    )
-                    .await;
-                match handle
-                    .try_trigger_retry_or_loop_with_properties(
-                        self,
-                        &result,
-                        classify_worker_proxy_error,
-                        retry_properties.clone(),
-                    )
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            let result = result.map_err(|err| err.to_string());
-            (
-                Some(target_agent_id),
-                handle
-                    .complete(self, HostResponseGolemApiUnit { result })
-                    .await?,
-            )
-        };
-
-        Ok(match (result.result, target_agent_id) {
-            (Ok(()), Some(target_agent_id)) => Ok(target_agent_id.into()),
-            (Ok(()), None) => {
-                return Err(anyhow!("a fork without a recorded target succeeded"));
-            }
-            (Err(error), _) => Err(agent_operation_error(error)),
-        })
-    }
-
-    async fn revert_agent(
-        &mut self,
-        agent_id: golem_api_1_x::host::AgentId,
-        revert_target: golem_api_1_x::host::RevertAgentTarget,
-    ) -> anyhow::Result<Result<(), golem_api_1_x::host::AgentOperationError>> {
-        let agent_id: AgentId = agent_id.into();
-        let is_self = agent_id == self.owned_agent_id.agent_id;
-        let target: golem_common::model::agent::RevertWorkerTarget = revert_target.into();
-
-        let mut resolved_revert = None;
-        let begun =
-            DurableCallSession::<GolemApiRevertWorker, NotCancellable>::begin_with_agent_authority(
-                self,
-                DurableFunctionType::WriteRemote,
-            )
-            .await?;
-
-        let result = 'result: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    if !is_self
-                        && let golem_common::model::agent::RevertWorkerTarget::RevertLastInvocations(
-                            count,
-                        ) = &target
-                    {
-                        let owned_agent_id =
-                            OwnedAgentId::new(self.owned_agent_id.environment_id, &agent_id);
-                        resolved_revert = match Worker::<Ctx>::resolve_revert_last_invocations(
-                            &self.state,
-                            &owned_agent_id,
-                            count.number_of_invocations,
-                        )
-                        .await
-                        {
-                            Ok(resolved) => Some(resolved),
-                            Err(error) => {
-                                let error = match error {
-                                    WorkerExecutorError::AgentNotFound { .. } => {
-                                        format!("agent {owned_agent_id} does not exist")
-                                    }
-                                    error => error.to_string(),
-                                };
-                                // Freeze the refusal in Start too: incomplete recovery must
-                                // not resolve a formerly invalid target against newer history.
-                                break 'result begun
-                                    .start_live_denied(
-                                        self,
-                                        HostRequestGolemApiRevertAgent {
-                                            agent_id,
-                                            target: target.clone(),
-                                            resolved_revert: None,
-                                        },
-                                        error,
-                                    )
-                                    .await?;
-                            }
-                        };
-                    }
-                    let resource = match (&target, &resolved_revert) {
-                        (
-                            golem_common::model::agent::RevertWorkerTarget::RevertToOplogIndex(
-                                index,
-                            ),
-                            _,
-                        ) => AgentResourcePattern::OplogIndex(index.last_oplog_index.into()),
-                        (_, Some(resolved)) => {
-                            AgentResourcePattern::OplogIndex(resolved.last_oplog_index.into())
-                        }
-                        (_, None) => AgentResourcePattern::Empty,
-                    };
-                    let denied = !is_self
-                        && agent_operation_denied(self, &agent_id, AgentVerb::Revert, resource)
-                            .await?;
-                    let request = HostRequestGolemApiRevertAgent {
-                        agent_id,
-                        target: target.clone(),
-                        resolved_revert: resolved_revert.clone(),
-                    };
-                    if let Some(denial) = agent_operation_denial(denied) {
-                        break 'result begun.start_live_denied(self, request, denial).await?;
-                    }
-                    begun.start_live(self, request).await?
-                }
-                ResolvedCall::Replay(handle) => handle,
-            };
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                    CallReplayOutcome::Incomplete(live) => {
-                        let recorded_request = live.recorded_request(self).await?;
-                        resolved_revert = recorded_request.resolved_revert;
-                        handle = live;
-                    }
-                }
-            }
-
-            if is_self {
-                break 'result handle
-                    .complete(
-                        self,
-                        HostResponseGolemApiUnit {
-                            result: Err(
-                                "Self-revert is not supported; revert this agent through the external API or CLI"
-                                    .to_string(),
-                            ),
-                        },
-                    )
-                    .await?;
-            }
-
-            let retry_properties = RetryContext::golem_api("revert-agent");
-            let owned_agent_id = OwnedAgentId::new(self.owned_agent_id.environment_id, &agent_id);
-            let result = loop {
-                let result = self
-                    .worker_proxy()
-                    .revert(
-                        &owned_agent_id,
-                        target.clone(),
-                        resolved_revert.clone(),
-                        handle.agent_auth_ctx(),
-                    )
-                    .await;
-                match handle
-                    .try_trigger_retry_or_loop_with_properties(
-                        self,
-                        &result,
-                        classify_worker_proxy_error,
-                        retry_properties.clone(),
-                    )
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            let result = result.map_err(|err| err.to_string());
-            handle
-                .complete(self, HostResponseGolemApiUnit { result })
-                .await?
-        };
-
-        Ok(result.result.map_err(agent_operation_error))
-    }
-
-    async fn fork(
-        &mut self,
-    ) -> anyhow::Result<Result<ForkResult, golem_api_1_x::host::AgentOperationError>> {
-        let begun = DurableCallSession::<GolemApiFork, NotCancellable>::begin_with_agent_authority(
-            self,
-            DurableFunctionType::WriteRemote,
-        )
-        .await?;
-        let key_position = begun.idempotency_key_position(self);
-        let result = 'result: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let self_agent_id = *self.agent_id();
-                    let denied = agent_operation_denied(
-                        self,
-                        &self_agent_id,
-                        AgentVerb::Fork,
-                        AgentResourcePattern::Empty,
-                    )
-                    .await?;
-                    let request = HostRequestNoInput {};
-                    if let Some(denial) = agent_operation_denial(denied) {
-                        break 'result begun.start_live_denied(self, request, denial).await?;
-                    }
-                    begun.start_live(self, request).await?
-                }
-                ResolvedCall::Replay(handle) => handle,
-            };
-
-            let fork_key = key_position.derive(handle.start_index());
-            let source_fingerprint = self
-                .public_state
-                .worker()
-                .get_initial_worker_metadata()
-                .fingerprint;
-            let target_agent_id = AgentId::allocated(
-                self.owned_agent_id.environment_id,
-                self.agent_id().type_tag(),
-                *self.agent_id(),
-                source_fingerprint,
-                &fork_key,
-            );
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-
-            let retry_properties = RetryContext::golem_api("fork");
-
-            // The forked worker must inherit the source state from the source-side fork call's
-            // durable replay point. The source call completes with `ForkResult::Original`.
-            // Force a commit so the eager `Start` is durable for the source's crash recovery.
-            let owner = match self.state.oplog.read(handle.start_index()).await? {
-                OplogEntry::Start {
-                    parent_start_index,
-                    invocation_id,
-                    observational_owner,
-                    ..
-                } => ForkCallOwner {
-                    parent_start_index,
-                    invocation_id,
-                    observational_owner,
-                },
-                other => {
-                    return Err(handle.trap(anyhow!(
-                        "the fork call's Start at {} is {other:?}",
-                        handle.start_index()
-                    )));
-                }
-            };
-            let oplog_index_cut_off = handle.start_index().previous();
-            self.public_state
-                .worker()
-                .commit_oplog_and_update_state(CommitLevel::Always)
-                .await?;
-
-            let created_by = self.created_by();
-            let fork_request = CreateRequest::new(
-                CreateRequestKind::Fork,
-                None,
-                self.outgoing_caller(),
-                &self.clone_as_inherited_stack(&self.state.invocation_state().current_span_id),
-            );
-            let fork_result = loop {
-                let fork_result = self
-                    .state
-                    .worker_fork
-                    .fork_and_write_fork_result(
-                        created_by,
-                        &self.owned_agent_id,
-                        &target_agent_id,
-                        oplog_index_cut_off,
-                        owner,
-                        handle.agent_auth_ctx(),
-                        fork_request.clone(),
-                    )
-                    .await;
-                match handle
-                    .try_trigger_retry_or_loop_with_properties(
-                        self,
-                        &fork_result,
-                        classify_worker_executor_error,
-                        retry_properties.clone(),
-                    )
-                    .await?
-                {
-                    InternalRetryResult::Persist => break fork_result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-
-            let fork_result = fork_result
-                .map(|_| golem_common::model::ForkResult::Original)
-                .map_err(|err| err.to_string());
-            handle
-                .complete(
-                    self,
-                    HostResponseGolemApiFork {
-                        forked_agent_id: Some(target_agent_id),
-                        result: fork_result,
-                    },
-                )
-                .await?
-        };
-
-        match result.result {
-            Ok(fork_result) => {
-                let forked_agent_id = result
-                    .forked_agent_id
-                    .ok_or_else(|| anyhow!("a successful fork recorded no target"))?;
-                let details = ForkDetails {
-                    forked_agent_id: forked_agent_id.into(),
-                };
-                Ok(Ok(match fork_result {
-                    golem_common::model::ForkResult::Original => ForkResult::Original(details),
-                    golem_common::model::ForkResult::Forked => ForkResult::Forked(details),
-                }))
-            }
-            Err(err) => Ok(Err(agent_operation_error(err))),
-        }
     }
 }
 

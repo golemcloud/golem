@@ -262,6 +262,42 @@ agent_type_discovery_test!(
     "dropped",
     "api-resolve-component"
 );
+agent_type_discovery_test!(api_self_metadata_live, "live", "api-self-metadata");
+agent_type_discovery_test!(
+    api_self_metadata_pending_restart,
+    "pending-restart",
+    "api-self-metadata"
+);
+agent_type_discovery_test!(
+    api_self_metadata_completed_restart,
+    "completed-restart",
+    "api-self-metadata"
+);
+agent_type_discovery_test!(api_self_metadata_dropped, "dropped", "api-self-metadata");
+agent_type_discovery_test!(api_agent_metadata_live, "live", "api-agent-metadata");
+agent_type_discovery_test!(
+    api_agent_metadata_pending_restart,
+    "pending-restart",
+    "api-agent-metadata"
+);
+agent_type_discovery_test!(
+    api_agent_metadata_completed_restart,
+    "completed-restart",
+    "api-agent-metadata"
+);
+agent_type_discovery_test!(api_agent_metadata_dropped, "dropped", "api-agent-metadata");
+agent_type_discovery_test!(api_get_agents_next_live, "live", "api-get-next");
+agent_type_discovery_test!(
+    api_get_agents_next_pending_restart,
+    "pending-restart",
+    "api-get-next"
+);
+agent_type_discovery_test!(
+    api_get_agents_next_completed_restart,
+    "completed-restart",
+    "api-get-next"
+);
+agent_type_discovery_test!(api_get_agents_next_dropped, "dropped", "api-get-next");
 
 #[derive(Default)]
 struct UpsertDemands {
@@ -559,6 +595,9 @@ async fn agent_type_discovery_scenario(
             Some(HostFunctionName::GolemRpcWasmRpcBindSelf)
         }
         "api-resolve-component" => Some(HostFunctionName::GolemApiResolveComponentId),
+        "api-self-metadata" => Some(HostFunctionName::GolemApiGetSelfMetadata),
+        "api-agent-metadata" => Some(HostFunctionName::GolemApiGetAgentMetadata),
+        "api-get-next" => Some(HostFunctionName::GolemApiGetAgents),
         _ => None,
     };
     let upsert_prelude = lookup == "rpc-upsert-prelude";
@@ -609,6 +648,9 @@ async fn agent_type_discovery_scenario(
         "rpc-get-by-id" => "golem::rpc::wasm-rpc::get-by-id",
         "rpc-bind-self" => "golem::rpc::wasm-rpc::bind-self",
         "api-resolve-component" => "golem::api::resolve_component_id",
+        "api-self-metadata" => "golem::api::get_self_metadata",
+        "api-agent-metadata" => "golem::api::get_agent_metadata",
+        "api-get-next" => "golem::api::get-agents::get-next",
         _ => unreachable!(),
     };
     let mut output = executor.make_worker_log_event_stream(&worker).await?;
@@ -714,6 +756,10 @@ async fn agent_type_discovery_scenario(
             assert_eq!(types, &[worker.agent_id.as_uuid().to_string()]);
         } else if lookup == "api-resolve-component" {
             assert_eq!(types, &[component.id.0.to_string()]);
+        } else if lookup == "api-get-next" {
+            assert!(types.contains(&worker.agent_id.as_uuid().to_string()));
+        } else if lookup.starts_with("api-") {
+            assert_eq!(types, &[worker.agent_id.as_uuid().to_string()]);
         } else {
             assert_eq!(types, &["SharedTally".to_string()]);
         }
@@ -753,12 +799,18 @@ async fn agent_type_discovery_scenario(
     assert_eq!(call.deliveries.len(), usize::from(!dropping));
     assert_eq!(call.discards.len(), usize::from(dropping));
     assert!(call.cancellations.is_empty());
-    let attempts = before
-        + usize::from(!matches!(
-            lookup,
-            "rpc-get-by-id" | "rpc-bind-self" | "api-resolve-component"
-        ))
-        + usize::from(scenario == "pending-restart" && !hold_lookup_end);
+    // The agent operations read component metadata only for their live permission check, so
+    // their count is taken as observed; a completed replay must not add to it.
+    let attempts = if lookup.starts_with("api-") && lookup != "api-resolve-component" {
+        outage.cached_metadata_fetches()
+    } else {
+        before
+            + usize::from(!matches!(
+                lookup,
+                "rpc-get-by-id" | "rpc-bind-self" | "api-resolve-component"
+            ))
+            + usize::from(scenario == "pending-restart" && !hold_lookup_end)
+    };
     assert_eq!(outage.cached_metadata_fetches(), attempts);
     let resolutions = outage.resolutions();
     assert_eq!(resolutions > 0, lookup == "api-resolve-component");

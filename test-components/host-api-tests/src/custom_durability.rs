@@ -46,9 +46,9 @@ impl Display for UnusedError {
 pub trait CustomDurability {
     fn new(name: String) -> Self;
 
-    fn callback(&self, payload: String) -> String;
+    async fn callback(&self, payload: String) -> String;
 
-    fn callback_after_probe(&self, payload: String) -> String;
+    async fn callback_after_probe(&self, payload: String) -> String;
 
     fn warmup_environment(&self);
 
@@ -89,12 +89,12 @@ impl CustomDurability for CustomDurabilityImpl {
         }
     }
 
-    fn callback(&self, payload: String) -> String {
-        self.durable_callback(payload, false)
+    async fn callback(&self, payload: String) -> String {
+        self.durable_callback(payload, false).await
     }
 
-    fn callback_after_probe(&self, payload: String) -> String {
-        self.durable_callback(payload, true)
+    async fn callback_after_probe(&self, payload: String) -> String {
+        self.durable_callback(payload, true).await
     }
 
     fn warmup_environment(&self) {
@@ -416,7 +416,7 @@ impl std::future::Future for ReadyWithDrop {
 }
 
 impl CustomDurabilityImpl {
-    fn durable_callback(&self, payload: String, probe_first: bool) -> String {
+    async fn durable_callback(&self, payload: String, probe_first: bool) -> String {
         let input = StructuredInput {
             payload: payload.clone(),
         };
@@ -426,10 +426,11 @@ impl CustomDurabilityImpl {
             DurableFunctionType::WriteRemote,
             &input,
         )
-        .run_infallible(|| {
+        .run_infallible_async(|| async {
             let result = {
                 assert!(
                     !get_self_metadata()
+                        .await
                         .expect("self metadata access should be allowed")
                         .agent_id
                         .uuid
@@ -442,6 +443,7 @@ impl CustomDurabilityImpl {
             };
             StructuredResult { result }
         })
+        .await
         .result
     }
 }

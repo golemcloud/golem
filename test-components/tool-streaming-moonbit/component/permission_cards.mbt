@@ -58,7 +58,7 @@ fn inspect_bounds(grant : @permissions.PatternGrant) -> @permissions.Bounds {
 
 ///|
 /// The text form of this agent's ID.
-fn self_agent_id_text() -> String {
+async fn self_agent_id_text() -> String {
   @schema.AgentId::from_wit(@api.get_self_metadata().agent_id).to_string()
 }
 

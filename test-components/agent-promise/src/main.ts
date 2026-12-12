@@ -61,7 +61,7 @@ export const PromiseAgentImpl = PromiseAgent.implement({
     },
     async forkAndSyncWithPromise() {
       const promiseId = await createPromise();
-      const forkResult = fork();
+      const forkResult = await fork();
       switch (forkResult.tag) {
         case "original": {
           const result = await awaitPromise(promiseId);

@@ -287,12 +287,10 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::retry_policy::NamedRetryPolicy;
-use golem_common::model::type_id::TypeId;
 use golem_common::model::{
-    AgentFilter, AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationResult,
-    AgentMetadata, AgentStatus, AgentStatusRecord, IdempotencyKey, OwnedAgentId,
-    PendingCardEventRef, PendingUpdateRef, RetryContext, RetryVerdict, ScanCursor, ScheduledAction,
-    Timestamp,
+    AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationResult, AgentStatus,
+    AgentStatusRecord, IdempotencyKey, OwnedAgentId, PendingCardEventRef, PendingUpdateRef,
+    RetryContext, RetryVerdict, ScheduledAction, Timestamp,
 };
 use golem_common::model::{PredicateValue, RetryPolicyState, RetryProperties};
 use golem_common::resource_runtime::Uri;
@@ -1876,28 +1874,6 @@ impl PrivateDurableWorkerState {
     /// The execution state of the invocation the invocation loop runs.
     pub fn loop_invocation_state_mut(&mut self) -> &mut execution_state::InvocationExecutionState {
         self.invocations.loop_entry_mut()
-    }
-
-    pub async fn get_workers(
-        &self,
-        type_id: TypeId,
-        filter: Option<AgentFilter>,
-        cursor: ScanCursor,
-        count: u64,
-        precise: bool,
-    ) -> Result<(Option<ScanCursor>, Vec<AgentMetadata>), WorkerExecutorError> {
-        self.worker_enumeration_service
-            .get(
-                &self.owned_agent_id.environment_id,
-                type_id,
-                filter,
-                cursor,
-                count,
-                precise,
-                None,
-            )
-            .await
-            .map(|listing| (listing.cursor, listing.agents))
     }
 }
 

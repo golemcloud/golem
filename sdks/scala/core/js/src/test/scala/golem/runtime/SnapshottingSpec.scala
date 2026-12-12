@@ -18,7 +18,7 @@ package golem.runtime
 
 import golem.{BaseAgent, FutureInterop, Snapshotted}
 import golem.config.{AgentConfig, Config, ConfigHolder}
-import golem.host.js.{JsAgentId, JsSnapshot}
+import golem.host.js.JsSnapshot
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
 import golem.runtime.autowire.{AgentDefinition, AgentImplementation, SchemaPayload}
 import golem.runtime.guest.Guest
@@ -203,8 +203,11 @@ object SnapshottingSpec extends ZIOSpecDefault {
     val globalThis = js.Dynamic.global.selectDynamic("globalThis")
     globalThis.updateDynamic("__golemScalaTestHost")(
       js.Dynamic.literal(
-        "getSelfMetadata" -> (() =>
-          js.Dynamic.literal("agentId" -> JsAgentId.fromAgentId(testAgentId), "agentTypeName" -> typeName)
+        "getEnvironment" -> (() =>
+          js.Array(
+            js.Array("GOLEM_AGENT_ID", testAgentId.toString),
+            js.Array("GOLEM_AGENT_TYPE", typeName)
+          )
         )
       )
     )

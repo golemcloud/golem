@@ -16,15 +16,26 @@
 
 package golem
 
-import golem.host.js.JsAgentId
-import golem.runtime.rpc.host.AgentHostApi
+import golem.wasi.Environment
 
+/**
+ * Reads the running agent's identity from the environment variables that Golem
+ * sets. The agent reads them only when its permission card allows
+ * `env(?agent) @ ?agent : read : GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE`.
+ */
 private[golem] object BaseAgentPlatform {
-  private def self = AgentHostApi.getSelfMetadata()
-
-  def agentId: AgentId =
-    JsAgentId.toAgentId(self.agentId)
+  def agentId: AgentId = {
+    val text = Environment
+      .getEnvironment()
+      .getOrElse(
+        "GOLEM_AGENT_ID",
+        throw new IllegalStateException(
+          "GOLEM_AGENT_ID is not readable: the agent's permission card must allow env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
+        )
+      )
+    AgentId.parse(text).fold(error => throw new IllegalStateException(error), identity)
+  }
 
   def agentType: String =
-    self.agentTypeName.getOrElse("")
+    Environment.getEnvironment().getOrElse("GOLEM_AGENT_TYPE", "")
 }

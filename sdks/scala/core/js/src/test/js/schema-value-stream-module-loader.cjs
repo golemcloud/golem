@@ -309,6 +309,9 @@ Module._load = function (request) {
       },
     };
   }
+  if (request === "wasi:cli/environment@0.2.6") {
+    return { getEnvironment: missingHostImport("getEnvironment") };
+  }
   if (request === "wasi:clocks/monotonic-clock@0.3.0") {
     return {
       now: missingHostImport("now"),

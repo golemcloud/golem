@@ -139,15 +139,15 @@ export async function resolveComponentId(
  * Requires view permission on the running agent. Stored env/config fields
  * are not filtered by the per-key permissions used for WASI reads.
  */
-export function getSelfMetadata(): AgentMetadata {
-  return wrapAgentMetadata(rawGetSelfMetadata());
+export async function getSelfMetadata(): Promise<AgentMetadata> {
+  return wrapAgentMetadata(await rawGetSelfMetadata());
 }
 
 /**
  * Get agent metadata.
  */
-export function getAgentMetadata(agentId: AgentId): AgentMetadata | undefined {
-  const raw = rawGetAgentMetadata(AgentId.toWit(agentId));
+export async function getAgentMetadata(agentId: AgentId): Promise<AgentMetadata | undefined> {
+  const raw = await rawGetAgentMetadata(AgentId.toWit(agentId));
   return raw ? wrapAgentMetadata(raw) : undefined;
 }
 
@@ -155,8 +155,11 @@ export function getAgentMetadata(agentId: AgentId): AgentMetadata | undefined {
  * Forks an agent at a given oplog index into a new agent of the same type, and returns the ID
  * that Golem issued for the new agent. The new agent has no key.
  */
-export function forkAgent(sourceAgentId: AgentId, oplogIdxCutOff: OplogIndex): AgentId {
-  return AgentId.fromWit(rawForkAgent(AgentId.toWit(sourceAgentId), oplogIdxCutOff));
+export async function forkAgent(
+  sourceAgentId: AgentId,
+  oplogIdxCutOff: OplogIndex,
+): Promise<AgentId> {
+  return AgentId.fromWit(await rawForkAgent(AgentId.toWit(sourceAgentId), oplogIdxCutOff));
 }
 
 /**
@@ -170,8 +173,8 @@ export class GetAgents {
     this.inner = new RawGetAgents(agentTypeName, filter, precise);
   }
 
-  getNext(): AgentMetadata[] | undefined {
-    const raw = this.inner.getNext();
+  async getNext(): Promise<AgentMetadata[] | undefined> {
+    const raw = await this.inner.getNext();
     return raw ? raw.map(wrapAgentMetadata) : undefined;
   }
 }
@@ -272,20 +275,20 @@ function toDnf(node: FilterNode): AgentPropertyFilter[][] {
 
 /**
  * Enumerate the agents of an agent type in the current environment, optionally filtered. Lazily
- * pages through the host `get-agents` resource, yielding enriched {@link AgentMetadata}. Collect
- * with `[...getAgents(agentTypeName, filter)]` or iterate directly.
+ * pages through the host `get-agents` resource, yielding enriched {@link AgentMetadata}. Iterate
+ * with `for await (const agent of getAgents(agentTypeName, filter))`.
  */
-export function* getAgents(
+export async function* getAgents(
   agentTypeName: string,
   filter?: Filter | AgentAnyFilter,
   precise = false,
-): Generator<AgentMetadata> {
+): AsyncGenerator<AgentMetadata> {
   const raw = filter instanceof Filter ? filter.toRaw() : filter;
   const pager = new GetAgents(agentTypeName, raw, precise);
-  let page = pager.getNext();
+  let page = await pager.getNext();
   while (page !== undefined) {
     yield* page;
-    page = pager.getNext();
+    page = await pager.getNext();
   }
 }
 
@@ -319,8 +322,8 @@ export type ForkResult =
  * Forks the current agent. The new agent has the same type, a new ID that Golem issues and no
  * key; both sides receive its ID.
  */
-export function fork(): ForkResult {
-  const raw: RawForkResult = rawFork();
+export async function fork(): Promise<ForkResult> {
+  const raw: RawForkResult = await rawFork();
   return {
     tag: raw.tag,
     val: { forkedAgentId: AgentId.fromWit(raw.val.forkedAgentId) },

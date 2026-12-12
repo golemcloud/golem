@@ -22,17 +22,19 @@ automatically derive all the serialization, RPC bindings, and metadata generatio
 
 ## Metadata permissions
 
-`AgentHostApi.getSelfMetadata()` requires view permission on the running agent.
-The `BaseAgent` identity getters (`agentId` and `agentType`) use this
-operation and therefore require the same permission. Snapshot loading also reads
-self metadata unconditionally. Ordinary agent initialization does not read self
-metadata unless application code calls an identity getter or a metadata operation.
-`AgentHostApi.getAgentMetadata(agentId)` requires view permission on the target agent.
+`HostApi.getSelfMetadata()` returns a `Future` and requires view permission on the
+running agent. Snapshot loading and the `BaseAgent` identity getters (`agentId` and
+`agentType`) read the `GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE` environment variables
+instead, so they require the permission card to allow
+`env(?agent) @ ?agent : read : GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE`, not self-view.
+Ordinary agent initialization does not read self metadata unless application code
+calls a metadata operation. `HostApi.getAgentMetadata(agentId)` returns a `Future`
+and requires view permission on the target agent.
 
 If metadata access is denied, check the effective permission card and the
 `initialCard` upper bound. The effective card must grant the required view permission;
-it cannot exceed that upper bound. The SDK propagates the original host exception
-without replacing its tagged payload or retrying with broader permissions.
+it cannot exceed that upper bound. The returned `Future` fails with the original host
+exception, without replacing its tagged payload or retrying with broader permissions.
 
 **Self-view is not identity-only.** Metadata returns the stored environment and
 configuration without the per-key WASI environment or configuration filters.

@@ -13,68 +13,37 @@
 // limitations under the License.
 
 use super::{
-    AGENT_OPERATION_PERMISSION_DENIED, agent_operation_denial, agent_operation_error,
-    component_owner,
+    AGENT_OPERATION_PERMISSION_DENIED, AgentOwnerResolver, PermissionTargets,
+    agent_operation_check, agent_operation_error, live_denial, retained_access,
 };
 use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
-use crate::durable_host::authorization::targets::agent_worker_target;
-use crate::durable_host::concurrent::DurableCallSession;
-use crate::durable_host::concurrent::NotCancellable;
-use crate::durable_host::concurrent::ResolvedCall;
+use crate::durable_host::attribution::with_import_access;
+use crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation;
+use crate::durable_host::concurrent::initiation::InlineInitiationAccess;
+use crate::durable_host::concurrent::{
+    AccessClaimOptions, AccessorContext, DeferredCallReplayOutcome, DurableCallSession,
+    NotCancellable, access_invocation_id,
+};
 use crate::preview2::golem_api_1_x;
 use crate::preview2::golem_api_1_x::host::AgentAnyFilter;
 use crate::preview2::golem_api_1_x::host::GetAgents;
 use crate::preview2::golem_api_1_x::host::HostGetAgents;
+use crate::preview2::golem_api_1_x::host::HostGetAgentsWithStore;
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 use golem_common::model::ScanCursor;
-use golem_common::model::agent::{AgentTypeName, RegisteredAgentType};
-use golem_common::model::card::AgentResourcePattern;
-use golem_common::model::card::AgentVerb;
-use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
+use golem_common::model::agent::AgentTypeName;
+use golem_common::model::oplog::DeniablePair;
 use golem_common::model::oplog::DurableFunctionType;
 use golem_common::model::oplog::HostRequestGolemApiGetAgents;
 use golem_common::model::oplog::HostResponseGolemApiAgents;
 use golem_common::model::oplog::host_functions::GolemApiGetAgents;
 use golem_common::model::oplog::types::AgentMetadataForGuests;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use wasmtime::component::Resource;
+use std::sync::Arc;
+use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime_wasi::IoView;
-
-/// Whether the caller may not view the agents of the agent type.
-async fn agent_type_view_denied<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    registered: &RegisteredAgentType,
-) -> Result<bool, WorkerExecutorError> {
-    let component = component_owner(ctx, registered.implemented_by.component_id).await?;
-    let owner = AgentOwnerPattern::Agent {
-        account: component.account_email,
-        application: component.application_name,
-        environment: component.environment_name,
-        component: component.component_name,
-        agent: AgentOwnerLeafPattern::AgentTypeWildcard(registered.agent_type.type_name.clone()),
-    };
-    let target = agent_worker_target(owner, AgentVerb::View, AgentResourcePattern::Empty);
-    Ok(ctx.authorize_live_permission(&target).await?.is_err())
-}
-
-/// The deployed agent type of the name in the caller's environment.
-async fn deployed_agent_type<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
-    agent_type_name: &AgentTypeName,
-) -> Result<Option<RegisteredAgentType>, WorkerExecutorError> {
-    let owner = ctx.owner_component_metadata();
-    ctx.state
-        .agent_types_service
-        .get(
-            ctx.owned_agent_id.environment_id,
-            owner.id,
-            owner.revision,
-            agent_type_name,
-        )
-        .await
-}
 
 impl<Ctx: WorkerCtx> HostGetAgents for DurableWorkerCtx<Ctx> {
     async fn new(
@@ -96,8 +65,22 @@ impl<Ctx: WorkerCtx> HostGetAgents for DurableWorkerCtx<Ctx> {
         Ok(resource)
     }
 
+    async fn drop(&mut self, rep: Resource<GetAgents>) -> anyhow::Result<()> {
+        self.observe_function_call("golem::api::get-workers", "drop");
+        self.as_wasi_view().table().delete::<GetAgentsEntry>(rep)?;
+        Ok(())
+    }
+}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> HostGetAgentsWithStore<U>
+    for HasSelf<DurableWorkerCtx<Ctx>>
+{
+    /// Reads the next page of agents. Pages of one resource are read one at a time, so two
+    /// guest tasks reading the same resource never read the same page. The type lookup of the
+    /// permission check and the page read run in a Store task, so sibling guest tasks progress
+    /// meanwhile; both race the agent's interrupt signal.
     async fn get_next(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         self_: Resource<GetAgents>,
     ) -> anyhow::Result<
         Result<
@@ -105,111 +88,181 @@ impl<Ctx: WorkerCtx> HostGetAgents for DurableWorkerCtx<Ctx> {
             golem_api_1_x::host::AgentOperationError,
         >,
     > {
-        self.observe_function_call("golem::api::get-workers", "get-next");
-        let (agent_type_name, filter, count, precise, cursor) = self
-            .as_wasi_view()
-            .table()
-            .get::<GetAgentsEntry>(&self_)
-            .map(|e| {
-                (
-                    e.agent_type_name.clone(),
-                    e.filter.clone(),
-                    e.count,
-                    e.precise,
-                    e.next_cursor.clone(),
-                )
-            })?;
-
-        if let Some(cursor) = cursor {
-            let begun = DurableCallSession::<GolemApiGetAgents, NotCancellable>::begin(
-                self,
-                DurableFunctionType::ReadRemote,
-            )
-            .await?;
-            let result = 'result: {
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (
+            agent_type_name,
+            filter,
+            count,
+            precise,
+            next_cursor,
+            resolver,
+            lookup_interrupt,
+            interrupt,
+        ) = with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            ctx.observe_function_call("golem::api::get-workers", "get-next");
+            let mut view = ctx.as_wasi_view();
+            let entry = view.table().get::<GetAgentsEntry>(&self_)?;
+            let fields = (
+                entry.agent_type_name.clone(),
+                entry.filter.clone(),
+                entry.count,
+                entry.precise,
+                entry.next_cursor.clone(),
+            );
+            Ok::<_, anyhow::Error>((
+                fields.0,
+                fields.1,
+                fields.2,
+                fields.3,
+                fields.4,
+                AgentOwnerResolver::capture(ctx),
+                ctx.create_interrupt_signal(),
+                ctx.create_interrupt_signal(),
+            ))
+        })?;
+        let mut next_cursor = next_cursor.lock_owned().await;
+        let Some(cursor) = next_cursor.clone() else {
+            return Ok(Ok(None));
+        };
+        let (response, delivery) = retained_access(accessor, "agent page read", move |accessor| {
+            Box::pin(async move {
+                let enumeration = resolver.deps.worker_enumeration_service.clone();
+                let environment_id = resolver.environment_id;
+                let resolved_at_start = Arc::new(std::sync::Mutex::new(None));
+                let targets = {
+                    let resolver = resolver.clone();
+                    let agent_type_name = agent_type_name.clone();
+                    let resolved_at_start = resolved_at_start.clone();
+                    PermissionTargets::deferred(async move {
+                        let resolved = tokio::select! {
+                            kind = lookup_interrupt => return Err(WorkerExecutorError::from(kind)),
+                            resolved = resolver.agent_type_view(&agent_type_name) => resolved?,
+                        };
+                        let targets = resolved
+                            .iter()
+                            .map(|(_, target)| target.clone())
+                            .collect();
+                        *resolved_at_start.lock().unwrap() =
+                            Some(resolved.map(|(registered, _)| registered));
+                        Ok(Ok(targets))
+                    })
+                };
+                let (check, decision) = agent_operation_check(targets);
                 let request = HostRequestGolemApiGetAgents {
                     agent_type_name: agent_type_name.clone(),
                 };
-                let (handle, resolved) = match begun.resolve(self).await? {
-                    ResolvedCall::Live(begun) => {
-                        let resolved = deployed_agent_type(self, &agent_type_name).await?;
-                        if let Some(registered) = &resolved {
-                            let denied = agent_type_view_denied(self, registered).await?;
-                            if let Some(denial) = agent_operation_denial(denied) {
-                                break 'result begun
-                                    .start_live_denied(self, request, denial)
-                                    .await?;
+                let mut handle = DurableCallSession::<GolemApiGetAgents, NotCancellable>::start_access_with_options(
+                    accessor,
+                    accessor.getter(),
+                    DurableFunctionType::ReadRemote,
+                    AccessClaimOptions {
+                        invocation_id,
+                        permission_check: Some(check),
+                        ..Default::default()
+                    },
+                    request.clone(),
+                )
+                .await?;
+                let denial = live_denial(decision).await?;
+                if !handle.is_live() {
+                    match handle
+                        .replay_access_deferred(accessor, accessor.getter())
+                        .await?
+                    {
+                        DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                            return Ok((response, delivery));
+                        }
+                        DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                    }
+                }
+                let response = 'response: {
+                    if let Some(denial) = denial {
+                        break 'response GolemApiGetAgents::denied(&request, &denial);
+                    }
+                    let resolved_at_start = resolved_at_start.lock().unwrap().take();
+                    let mut interrupt = interrupt;
+                    let registered = match resolved_at_start {
+                        Some(resolved) => resolved,
+                        None => {
+                            // A repaired call resolves the type only now, so the check that a
+                            // live call runs before its Start runs here.
+                            let resolved = tokio::select! {
+                                kind = &mut interrupt => {
+                                    return Err(handle.trap(anyhow::Error::from(kind)));
+                                }
+                                resolved = resolver.agent_type_view(&agent_type_name) => resolved,
+                            };
+                            match resolved.map_err(|error| handle.trap(error))? {
+                                Some((registered, target)) => {
+                                    let authorized = authorize_live_permissions_at_serialized_initiation(
+                                        &mut InlineInitiationAccess::new(&mut AccessorContext::new(
+                                            accessor,
+                                            accessor.getter(),
+                                        )),
+                                        &[target],
+                                    )
+                                    .await
+                                    .map_err(|error| handle.trap(error))?;
+                                    if authorized.is_err() {
+                                        break 'response HostResponseGolemApiAgents {
+                                            result: Err(AGENT_OPERATION_PERMISSION_DENIED.to_string()),
+                                        };
+                                    }
+                                    Some(registered)
+                                }
+                                None => None,
                             }
                         }
-                        (begun.start_live(self, request).await?, Some(resolved))
-                    }
-                    ResolvedCall::Replay(handle) => (handle, None),
-                };
-                handle
-                    .run(self, async |ctx| {
-                        let authorized = resolved.is_some();
-                        let resolved = match resolved {
-                            Some(resolved) => resolved,
-                            None => deployed_agent_type(ctx, &agent_type_name).await?,
+                    };
+                    let Some(registered) = registered else {
+                        break 'response HostResponseGolemApiAgents {
+                            result: Err(format!("Agent type {agent_type_name} is not deployed")),
                         };
-                        let registered = match resolved {
-                            Some(registered) if authorized => registered,
-                            Some(registered) => {
-                                // A repaired call resolves the type only now, so the check
-                                // that a live call runs before its Start runs here.
-                                if agent_type_view_denied(ctx, &registered).await? {
-                                    return Ok(HostResponseGolemApiAgents {
-                                        result: Err(AGENT_OPERATION_PERMISSION_DENIED.to_string()),
-                                    });
-                                }
-                                registered
-                            }
-                            None => {
-                                return Ok::<_, anyhow::Error>(HostResponseGolemApiAgents {
-                                    result: Err(format!(
-                                        "Agent type {agent_type_name} is not deployed"
-                                    )),
-                                });
-                            }
-                        };
-                        let result = ctx
-                            .state
-                            .get_workers(registered.type_id, filter, cursor, count, precise)
-                            .await
-                            .map(|(new_cursor, workers)| {
+                    };
+                    let page = tokio::select! {
+                        kind = &mut interrupt => {
+                            return Err(handle.trap(anyhow::Error::from(kind)));
+                        }
+                        page = enumeration.get(
+                            &environment_id,
+                            registered.type_id,
+                            filter,
+                            cursor,
+                            count,
+                            precise,
+                            None,
+                        ) => page,
+                    };
+                    HostResponseGolemApiAgents {
+                        result: page
+                            .map(|listing| {
                                 (
-                                    new_cursor,
-                                    workers
+                                    listing.cursor,
+                                    listing
+                                        .agents
                                         .into_iter()
                                         .map(AgentMetadataForGuests::from)
                                         .collect(),
                                 )
                             })
-                            .map_err(|error| error.to_string());
-                        Ok::<_, anyhow::Error>(HostResponseGolemApiAgents { result })
-                    })
-                    .await?
-            };
-            let (new_cursor, workers) = match result.result {
-                Ok((cursor, workers)) => (cursor, workers),
-                Err(error) => return Ok(Err(agent_operation_error(error))),
-            };
-
-            self.as_wasi_view()
-                .table()
-                .get_mut::<GetAgentsEntry>(&self_)
-                .map(|e| e.set_next_cursor(new_cursor))?;
-
-            Ok(Ok(Some(workers.into_iter().map(Into::into).collect())))
-        } else {
-            Ok(Ok(None))
+                            .map_err(|error| error.to_string()),
+                    }
+                };
+                Ok(handle
+                    .complete_access_deferred(accessor, accessor.getter(), response)
+                    .await?)
+            })
+        })
+        .await?;
+        delivery.deliver_at_accessor_terminal(accessor).await?;
+        match response.result {
+            Ok((cursor, agents)) => {
+                *next_cursor = cursor;
+                Ok(Ok(Some(agents.into_iter().map(Into::into).collect())))
+            }
+            Err(error) => Ok(Err(agent_operation_error(error))),
         }
-    }
-
-    async fn drop(&mut self, rep: Resource<GetAgents>) -> anyhow::Result<()> {
-        self.observe_function_call("golem::api::get-workers", "drop");
-        self.as_wasi_view().table().delete::<GetAgentsEntry>(rep)?;
-        Ok(())
     }
 }
 
@@ -218,7 +271,9 @@ pub struct GetAgentsEntry {
     filter: Option<golem_common::model::AgentFilter>,
     precise: bool,
     count: u64,
-    next_cursor: Option<ScanCursor>,
+    /// The cursor of the next page, `None` after the last page. A page read holds it until the
+    /// page is delivered, so the pages of one resource are read one at a time.
+    next_cursor: Arc<tokio::sync::Mutex<Option<ScanCursor>>>,
 }
 
 impl GetAgentsEntry {
@@ -232,11 +287,7 @@ impl GetAgentsEntry {
             filter,
             precise,
             count: 50,
-            next_cursor: Some(ScanCursor::default()),
+            next_cursor: Arc::new(tokio::sync::Mutex::new(Some(ScanCursor::default()))),
         }
-    }
-
-    fn set_next_cursor(&mut self, cursor: Option<ScanCursor>) {
-        self.next_cursor = cursor;
     }
 }

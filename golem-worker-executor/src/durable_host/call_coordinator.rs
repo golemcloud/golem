@@ -151,14 +151,6 @@ impl<'a, Ctx: WorkerCtx> DurableCallCoordinator<'a, Ctx> {
         self.ctx.begin_function(admission.function_type).await
     }
 
-    pub(crate) async fn admit_with_agent_authority(
-        self,
-        admission: DurableCallAdmission<'_>,
-    ) -> Result<Option<AuthCtx>, WorkerExecutorError> {
-        self.admit_with_agent_authority_capture(admission, |ctx| ctx.agent_auth_ctx())
-            .await
-    }
-
     pub(crate) async fn admit_with_agent_authority_capture<T>(
         self,
         admission: DurableCallAdmission<'_>,

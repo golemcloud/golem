@@ -1746,7 +1746,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
             .await
             .increment_gated_stream(gate)
             .await;
-        if golem_rust::get_self_metadata()
+        if golem_rust::get_self_metadata().await
             .unwrap()
             .agent_id
             .uuid

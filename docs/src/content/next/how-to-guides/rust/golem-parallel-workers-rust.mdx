@@ -221,7 +221,7 @@ use golem_rust::{
 async fn parallel_compute(&mut self) -> Result<String, String> {
     let promise_id = create_promise().await;
 
-    Ok(match fork().map_err(|e| format!("Fork failed: {e:?}"))? {
+    Ok(match fork().await.map_err(|e| format!("Fork failed: {e:?}"))? {
         ForkResult::Original(_details) => {
             // Wait for the forked agent to complete the promise
             let bytes = await_promise(&promise_id).await;
@@ -256,7 +256,7 @@ async fn multi_fork(&mut self, n: u32) -> Result<Vec<String>, String> {
     }
 
     for i in 0..n {
-        match fork().map_err(|e| format!("Fork failed: {e:?}"))? {
+        match fork().await.map_err(|e| format!("Fork failed: {e:?}"))? {
             ForkResult::Original(_) => {
                 // Continue to next fork
             }

@@ -24,11 +24,11 @@ wallet. Slot tool owners do not resolve aliases using caller metadata.
 
 ## Self metadata and restrictive permissions
 
-`getSelfMetadata()` requires view permission on the running agent:
+`await getSelfMetadata()` requires view permission on the running agent:
 `agent(?agent) @ ?agent : view : *`. The effective permission card must admit that
-operation and the `initialCard` upper bound must permit it. The SDK propagates the
-original host failure without replacing its tagged payload or retrying with broader
-permissions.
+operation and the `initialCard` upper bound must permit it. The returned promise rejects
+with the original host failure, without replacing its tagged payload or retrying with
+broader permissions.
 
 Pure initialization does not implicitly read self metadata. Keep metadata calls out
 of an untrusted evaluator's initialization and handler rather than adding self-view
