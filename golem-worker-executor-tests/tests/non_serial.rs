@@ -24,12 +24,15 @@ use golem_api_grpc::proto::golem::worker::{
 };
 use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::card::{CardId, ScopeCard, parse_polymorphic_permission};
+use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
-use golem_common::schema::{SchemaValue, TypedSchemaValue};
+use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
@@ -3428,6 +3431,786 @@ async fn a_recovered_stream_result_invocation_keeps_producing_while_a_sibling_ru
         .invoke_and_await_typed(&component, &tally, "additions", data_value!())
         .await?;
     assert_eq!(additions, vec![10, 3]);
+
+    drop(executor);
+    Ok(())
+}
+
+// Callers of overlapping invocations (5.2 Rule 9; 1.2 Rules 8 and 18). Each invocation's code,
+// also its background work after its result, calls out with its own invocation's caller. A task
+// that waits on in-guest state belongs to the invocation that started it, also after that
+// invocation settled, so it keeps that invocation's caller, never the caller of the invocation
+// that runs when the task resumes.
+
+/// The start of the text of an agent principal. The rest is the agent's fingerprint.
+fn agent_text_prefix(agent_id: &golem_common::model::AgentId) -> String {
+    format!(
+        "agent (\"{}\",\"agent:{}/",
+        callers::GOLEM_ISSUER,
+        golem_common::model::caller::agent_subject_uuid(agent_id).hyphenated()
+    )
+}
+
+/// The original and the immediate caller of `original=<text> immediate=<text>`, with or
+/// without a ` tokens=<count>` tail.
+fn caller_roles(summary: &str) -> (String, String) {
+    let rest = summary
+        .strip_prefix("original=")
+        .unwrap_or_else(|| panic!("{summary} does not start with the original caller"));
+    let (original, rest) = rest
+        .split_once(" immediate=")
+        .unwrap_or_else(|| panic!("{summary} does not name the immediate caller"));
+    let immediate = rest.split(" tokens=").next().unwrap_or(rest);
+    (original.to_string(), immediate.to_string())
+}
+
+/// The accounts that call the agent in a test, and the start of the agent's own text.
+struct Cast {
+    alice: AccountId,
+    bob: AccountId,
+    carol: AccountId,
+    agent_prefix: String,
+}
+
+impl Cast {
+    fn new(agent_id: &golem_common::model::AgentId) -> Self {
+        Self {
+            alice: AccountId::new(),
+            bob: AccountId::new(),
+            carol: AccountId::new(),
+            agent_prefix: agent_text_prefix(agent_id),
+        }
+    }
+
+    /// Who a principal text names: `Alice`, `Bob`, `Carol`, `the agent`, or the text itself.
+    fn who(&self, principal: &str) -> String {
+        if principal.contains(&self.alice.to_string()) {
+            "Alice".to_string()
+        } else if principal.contains(&self.bob.to_string()) {
+            "Bob".to_string()
+        } else if principal.contains(&self.carol.to_string()) {
+            "Carol".to_string()
+        } else if principal.starts_with(&self.agent_prefix) {
+            "the agent".to_string()
+        } else {
+            principal.to_string()
+        }
+    }
+
+    /// Who `summary` (`original=<text> immediate=<text>`) names in each role.
+    fn roles(&self, summary: &str) -> (String, String) {
+        let (original, immediate) = caller_roles(summary);
+        (self.who(&original), self.who(&immediate))
+    }
+}
+
+fn roles_of(original: &str, immediate: &str) -> (String, String) {
+    (original.to_string(), immediate.to_string())
+}
+
+async fn invoke_as<T: FromSchema>(
+    executor: &(impl TestDsl + Sync),
+    component: &ComponentDto,
+    agent: &ParsedAgentKey,
+    account: AccountId,
+    method: &str,
+    params: TypedSchemaValue,
+) -> anyhow::Result<T> {
+    executor
+        .invoke_and_await_agent_as_caller(
+            component,
+            agent,
+            callers::account(account),
+            method,
+            params,
+        )
+        .await?
+        .into_typed::<T>()
+}
+
+/// Creates the probe agent `InvocationContextProbe(<prefix>-<suffix>)`, whose `caller_summary`
+/// reports the caller of each call, and returns its name and ID.
+async fn start_probe(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    context: &TestContext,
+    suffix: &str,
+) -> anyhow::Result<(String, OwnedAgentId)> {
+    let name = format!("{}-{suffix}", context.redis_prefix());
+    let id = executor
+        .start_agent(
+            &component.id,
+            agent_key!("InvocationContextProbe", name.clone()),
+        )
+        .await?;
+    Ok((name, id))
+}
+
+/// Waits until `n` `caller_summary` calls of the probe `probe_id` finished.
+async fn await_probe_calls(
+    executor: &impl TestDsl,
+    probe_id: &OwnedAgentId,
+    n: usize,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let finished = method_invocations(executor, probe_id, "caller_summary")
+            .await?
+            .into_iter()
+            .filter(|(_, _, finished)| finished.is_some())
+            .count();
+        if finished >= n {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the probe was not called {n} times"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits until the first invocation of `method` on `agent_id` settled: its result is recorded
+/// and its background work drained.
+async fn await_settled(
+    executor: &impl TestDsl,
+    agent_id: &OwnedAgentId,
+    method: &str,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let oplog = executor.get_oplog(agent_id, OplogIndex::INITIAL).await?;
+        let started = oplog.iter().find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.method_name == method =>
+                {
+                    Some(call.invocation_id)
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        let settled = started.is_some_and(|invocation_id| {
+            oplog.iter().any(|entry| {
+                matches!(
+                    &entry.entry,
+                    PublicOplogEntry::AgentInvocationSettled(params)
+                        if params.invocation_id == invocation_id
+                )
+            })
+        });
+        if settled {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the invocation of {method} did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Reads the agent's probe reports until it has kept `n` of them.
+async fn await_probe_reports(
+    executor: &(impl TestDsl + Sync),
+    component: &ComponentDto,
+    agent: &ParsedAgentKey,
+    n: usize,
+) -> anyhow::Result<Vec<String>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let reports: Vec<String> = executor
+            .invoke_and_await_typed(component, agent, "probe_reports", data_value!())
+            .await?;
+        if reports.len() >= n {
+            return Ok(reports);
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the agent kept {} of {n} probe reports",
+            reports.len()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Two overlapping invocations of a `serial = false` agent, with different callers, each call
+/// another agent while both run. Each callee sees its own invocation's caller as the original
+/// caller and the agent as the immediate caller: there is no agent-wide caller. A real restart
+/// replays what both callees saw.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn overlapping_invocations_call_out_with_their_own_callers(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let cast = Cast::new(&agent_id.agent_id);
+    let (probe_a, _) = start_probe(&executor, &component, &context, "probe-a").await?;
+    let (probe_b, _) = start_probe(&executor, &component, &context, "probe-b").await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+
+    let (alice, bob) = (cast.alice, cast.bob);
+    let call_as = |account: AccountId, probe: String| {
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        let release = release.clone();
+        tokio::spawn(async move {
+            invoke_as::<String>(
+                &executor,
+                &component,
+                &agent,
+                account,
+                "probe_when_released",
+                data_value!(Some(release), probe),
+            )
+            .await
+        })
+    };
+    let first = call_as(alice, probe_a);
+    let second = call_as(bob, probe_b);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while method_invocations(&executor, &agent_id, "probe_when_released")
+        .await?
+        .len()
+        < 2
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the two invocations did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    let first = first.await??;
+    let second = second.await??;
+    assert_eq!(
+        cast.roles(&first),
+        roles_of("Alice", "the agent"),
+        "{first}"
+    );
+    assert_eq!(
+        cast.roles(&second),
+        roles_of("Bob", "the agent"),
+        "{second}"
+    );
+
+    let invocations = method_invocations(&executor, &agent_id, "probe_when_released").await?;
+    let first_finished = invocations
+        .iter()
+        .filter_map(|(_, _, finished)| *finished)
+        .min()
+        .expect("the invocations finished");
+    assert!(
+        invocations
+            .iter()
+            .all(|(_, started, _)| *started < first_finished),
+        "both invocations started before either finished: {invocations:?}"
+    );
+
+    // Each invocation also kept the caller it read; a restart reads it again in replay.
+    let live = await_probe_reports(&executor, &component, &agent, 4).await?;
+    let mut reads = live
+        .iter()
+        .filter_map(|report| report.strip_prefix("read "))
+        .map(|read| cast.roles(read))
+        .collect::<Vec<_>>();
+    reads.sort();
+    assert_eq!(
+        reads,
+        vec![roles_of("Alice", "Alice"), roles_of("Bob", "Bob")],
+        "{live:?}"
+    );
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(replayed, live);
+
+    drop(executor);
+    Ok(())
+}
+
+/// An invocation returns its result and leaves background work, which waits for a promise and a
+/// timer and then calls another agent, while an overlapping invocation with another caller runs.
+/// The background work calls out with its own invocation's caller, and the overlapping
+/// invocation with its own. A real restart replays what both callees saw.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn background_work_after_the_result_calls_out_with_its_invocations_caller(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let cast = Cast::new(&agent_id.agent_id);
+    let (probe_a, probe_a_id) = start_probe(&executor, &component, &context, "probe-a").await?;
+    let (probe_b, _) = start_probe(&executor, &component, &context, "probe-b").await?;
+    let release_a: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let release_b: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+
+    let (alice, bob) = (cast.alice, cast.bob);
+    let returned: String = invoke_as(
+        &executor,
+        &component,
+        &agent,
+        alice,
+        "probe_in_background",
+        data_value!(release_a.clone(), probe_a),
+    )
+    .await?;
+    assert_eq!(returned, "returned");
+
+    let sibling = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        let release_b = release_b.clone();
+        async move {
+            invoke_as::<String>(
+                &executor,
+                &component,
+                &agent,
+                bob,
+                "probe_when_released",
+                data_value!(Some(release_b), probe_b),
+            )
+            .await
+        }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while method_invocations(&executor, &agent_id, "probe_when_released")
+        .await?
+        .is_empty()
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the overlapping invocation did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    executor
+        .complete_promise(&component.environment_id, &release_a, vec![1])
+        .await?;
+    await_probe_calls(&executor, &probe_a_id, 1).await?;
+    assert!(
+        !sibling.is_finished(),
+        "the overlapping invocation runs while the background work calls out"
+    );
+    executor
+        .complete_promise(&component.environment_id, &release_b, vec![1])
+        .await?;
+    let second = sibling.await??;
+    assert_eq!(
+        cast.roles(&second),
+        roles_of("Bob", "the agent"),
+        "{second}"
+    );
+
+    // The background work's read and probe report come first, then the overlapping invocation's.
+    let live = await_probe_reports(&executor, &component, &agent, 4).await?;
+    assert_eq!(live.len(), 4, "{live:?}");
+    let report = |index: usize, kind: &str| {
+        live[index]
+            .strip_prefix(kind)
+            .unwrap_or_else(|| panic!("report {index} is not a {kind}one: {live:?}"))
+    };
+    assert_eq!(
+        cast.roles(report(0, "read ")),
+        roles_of("Alice", "Alice"),
+        "{live:?}"
+    );
+    assert_eq!(
+        cast.roles(report(1, "probe ")),
+        roles_of("Alice", "the agent"),
+        "{live:?}"
+    );
+    assert_eq!(
+        cast.roles(report(2, "read ")),
+        roles_of("Bob", "Bob"),
+        "{live:?}"
+    );
+    assert_eq!(live[3], format!("probe {second}"));
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(replayed, live);
+
+    drop(executor);
+    Ok(())
+}
+
+/// A task of Alice's invocation waits on in-guest state, so the invocation settles without it.
+/// Bob's invocation wakes the task and keeps running. The task still belongs to Alice's
+/// invocation (1.2 Rule 8): it reads Alice as its caller, and calls another agent with Alice as
+/// the original caller, never with Bob's caller. A real restart replays the same.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_task_resumed_after_its_invocation_settled_keeps_its_caller_beside_a_running_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let cast = Cast::new(&agent_id.agent_id);
+    let (probe, probe_id) = start_probe(&executor, &component, &context, "probe").await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+
+    let (alice, bob) = (cast.alice, cast.bob);
+    let left: String = invoke_as(
+        &executor,
+        &component,
+        &agent,
+        alice,
+        "leave_probe_waiter",
+        data_value!(0u64, probe),
+    )
+    .await?;
+    assert_eq!(left, "returned");
+    await_settled(&executor, &agent_id, "leave_probe_waiter").await?;
+
+    let waker = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        let release = release.clone();
+        async move {
+            invoke_as::<u64>(
+                &executor,
+                &component,
+                &agent,
+                bob,
+                "wake_waiters_and_wait",
+                data_value!(release),
+            )
+            .await
+        }
+    });
+    await_probe_calls(&executor, &probe_id, 1).await?;
+    assert!(
+        !waker.is_finished(),
+        "the waking invocation runs while the task calls out"
+    );
+    let live = await_probe_reports(&executor, &component, &agent, 2).await?;
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    assert_eq!(waker.await??, 1);
+
+    assert_eq!(live.len(), 2, "{live:?}");
+    let read = live[0]
+        .strip_prefix("read ")
+        .unwrap_or_else(|| panic!("the task's read comes first: {live:?}"));
+    let probed = live[1]
+        .strip_prefix("probe ")
+        .unwrap_or_else(|| panic!("the probe report comes second: {live:?}"));
+    assert_eq!(
+        cast.roles(read),
+        roles_of("Alice", "Alice"),
+        "the task reads the caller of the invocation that started it: {read}"
+    );
+    assert_eq!(
+        cast.roles(probed),
+        roles_of("Alice", "the agent"),
+        "the task calls out with the caller of the invocation that started it: {probed}"
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(replayed, live);
+
+    drop(executor);
+    Ok(())
+}
+
+/// The same task, woken by Bob's invocation that returns at once, first waits on a timer, so it
+/// reads its caller and calls out after the waking call returned. It keeps Alice's caller. A real
+/// restart replays the same.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_task_resumed_after_its_invocation_settled_keeps_its_caller_after_the_waker_returned(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let cast = Cast::new(&agent_id.agent_id);
+    let (probe, probe_id) = start_probe(&executor, &component, &context, "probe").await?;
+
+    let (alice, bob) = (cast.alice, cast.bob);
+    let left: String = invoke_as(
+        &executor,
+        &component,
+        &agent,
+        alice,
+        "leave_probe_waiter",
+        data_value!(300u64, probe),
+    )
+    .await?;
+    assert_eq!(left, "returned");
+    await_settled(&executor, &agent_id, "leave_probe_waiter").await?;
+    let woken: u64 = invoke_as(
+        &executor,
+        &component,
+        &agent,
+        bob,
+        "wake_waiters",
+        data_value!(),
+    )
+    .await?;
+    assert_eq!(woken, 1);
+
+    await_probe_calls(&executor, &probe_id, 1).await?;
+    let live = await_probe_reports(&executor, &component, &agent, 2).await?;
+    assert_eq!(live.len(), 2, "{live:?}");
+    let read = live[0]
+        .strip_prefix("read ")
+        .unwrap_or_else(|| panic!("the task's read comes first: {live:?}"));
+    let probed = live[1]
+        .strip_prefix("probe ")
+        .unwrap_or_else(|| panic!("the probe report comes second: {live:?}"));
+    assert_eq!(
+        cast.roles(read),
+        roles_of("Alice", "Alice"),
+        "the task reads the caller of the invocation that started it: {read}"
+    );
+    assert_eq!(
+        cast.roles(probed),
+        roles_of("Alice", "the agent"),
+        "the task calls out with the caller of the invocation that started it: {probed}"
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(replayed, live);
+
+    drop(executor);
+    Ok(())
+}
+
+/// Bob's call settles while a task that it woke keeps the agent busy, so the executor ends Bob's
+/// call only when the next call runs. Carol's call starts in that moment, with a scope card. The
+/// late end of Bob's call must not touch Carol's invocation: Carol's code reads Carol, its own
+/// invocation ID, and its scope card.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn the_late_end_of_a_settled_invocation_keeps_the_caller_of_a_newer_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    // The wallet lists a lent scope card only to an agent that may inspect cards.
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .grant(
+            "SharedTally",
+            [parse_polymorphic_permission("card(*) @ * : inspect : *")?],
+        )
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let cast = Cast::new(&agent_id.agent_id);
+    let (probe, probe_id) = start_probe(&executor, &component, &context, "probe").await?;
+
+    // Alice's call leaves a task that, once woken, keeps the agent busy for 3 s on a timer.
+    let left: String = invoke_as(
+        &executor,
+        &component,
+        &agent,
+        cast.alice,
+        "leave_probe_waiter",
+        data_value!(3000u64, probe),
+    )
+    .await?;
+    assert_eq!(left, "returned");
+    await_settled(&executor, &agent_id, "leave_probe_waiter").await?;
+    // Bob's call wakes the task and settles, and then waits for the agent to be idle.
+    let woken: u64 = invoke_as(
+        &executor,
+        &component,
+        &agent,
+        cast.bob,
+        "wake_waiters",
+        data_value!(),
+    )
+    .await?;
+    assert_eq!(woken, 1);
+    await_settled(&executor, &agent_id, "wake_waiters").await?;
+    // Carol's call starts while the woken task still waits on its timer.
+    let scope_card = ScopeCard {
+        scope_card_id: CardId::new(),
+        root_card_ids: vec![CardId::new()],
+        lower_positive: Vec::new(),
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        expires_at: None,
+    };
+    let observed: String = executor
+        .invoke_and_await_agent_with_scope_card(
+            &component,
+            &agent,
+            callers::account(cast.carol),
+            &scope_card,
+            "observe_scope",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    anyhow::ensure!(
+        method_invocations(&executor, &probe_id, "caller_summary")
+            .await?
+            .is_empty(),
+        "the woken task called out before Carol's call ended, so the agent may have been idle"
+    );
+    let (invocation_id, rest) = observed
+        .split_once(' ')
+        .expect("an invocation ID, a caller and a scope");
+    let (caller, scope) = rest
+        .rsplit_once(' ')
+        .expect("an invocation ID, a caller and a scope");
+    assert_eq!(
+        cast.who(caller),
+        "Carol",
+        "Carol's call reads its own caller: {observed}"
+    );
+    let carols = method_invocations(&executor, &agent_id, "observe_scope").await?;
+    assert_eq!(
+        invocation_id,
+        carols.first().expect("Carol's call started").0,
+        "Carol's call reads its own invocation ID: {observed}"
+    );
+    assert_eq!(
+        scope, "scope=yes",
+        "Carol's call keeps its scope card: {observed}"
+    );
+
+    await_probe_calls(&executor, &probe_id, 1).await?;
+    drop(executor);
+    Ok(())
+}
+
+/// A serial agent's method returns a stream at once, and the stream's producer calls another
+/// agent after the method returned. The producer is background work of the method's invocation,
+/// so the other agent sees the method's original caller, and the producing agent as the
+/// immediate caller.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_stream_producer_calls_out_with_its_methods_caller(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let collector = agent_key!(
+        "SharedTallyStreamCaller",
+        format!("{}-collector", context.redis_prefix())
+    );
+    let producer_name = format!("{}-producer", context.redis_prefix());
+    let producer = agent_key!("SharedTallyStreamCaller", producer_name.clone());
+    executor
+        .start_agent(&component.id, collector.clone())
+        .await?;
+    let producer_id = executor
+        .start_agent(&component.id, producer.clone())
+        .await?;
+    let (probe, _) = start_probe(&executor, &component, &context, "probe").await?;
+
+    let alice = AccountId::new();
+    let items: Vec<String> = invoke_as(
+        &executor,
+        &component,
+        &collector,
+        alice,
+        "collect_probe_stream",
+        data_value!(producer_name, probe),
+    )
+    .await?;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let (original, immediate) = caller_roles(&items[0]);
+    assert!(
+        original.contains(&alice.to_string()),
+        "the producer calls out with the method's original caller: {}",
+        items[0]
+    );
+    assert!(
+        immediate.starts_with(&agent_text_prefix(&producer_id.agent_id)),
+        "the producing agent is the immediate caller: {}",
+        items[0]
+    );
 
     drop(executor);
     Ok(())

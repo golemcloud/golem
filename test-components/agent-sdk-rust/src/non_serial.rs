@@ -9,6 +9,8 @@ use golem_rust::schema::wit::wire::InvocationOwner;
 use golem_rust::{
     PromiseId, agent_definition, agent_implementation, await_promise, create_promise, read_only,
 };
+
+use crate::invocation_context_probe::InvocationContextProbeClient;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -33,6 +35,11 @@ pub trait SharedTally {
     /// attributes to this call after the wait: `<invocation id> <original caller>`, where the
     /// invocation id is `<agent uuid>.<id>`.
     async fn observe_when_released(&self, release: Option<PromiseId>, amount: u64) -> String;
+
+    /// Returns what the host attributes to this call, in the form of `observe_when_released`,
+    /// and whether the wallet lists a scope card lent to the call:
+    /// `<invocation id> <original caller> scope=<yes|no>`.
+    fn observe_scope(&self) -> String;
 
     /// Waits `secs` seconds on a durable timer, then adds `amount` and returns the new total.
     async fn add_after_sleep(&self, secs: u64, amount: u64) -> u64;
@@ -87,6 +94,33 @@ pub trait SharedTally {
     /// Waits on a local channel that only `wake_waiters` completes, so until then the invocation
     /// waits on in-guest state alone, then adds `amount` and returns the new total.
     async fn wait_local(&self, amount: u64) -> u64;
+
+    /// Waits for `release` when it is given, then calls `caller_summary` on
+    /// `InvocationContextProbe(probe)` and returns what the probe saw. Keeps it in the probe
+    /// reports too.
+    async fn probe_when_released(&self, release: Option<PromiseId>, probe: String) -> String;
+
+    /// Spawns background work and returns at once. The background work waits for `release`,
+    /// then on a short timer, then calls `caller_summary` on `InvocationContextProbe(probe)` and
+    /// keeps what the probe saw in the probe reports.
+    async fn probe_in_background(&self, release: PromiseId, probe: String) -> String;
+
+    /// Spawns background work and returns at once. The background work waits on a local
+    /// channel that only `wake_waiters` or `wake_waiters_and_wait` completes, so until then it
+    /// waits on in-guest state alone. Once woken, it waits `millis` milliseconds on a timer when
+    /// `millis` is not zero. Then it keeps the caller that `invocation-context` gives it, calls
+    /// `caller_summary` on `InvocationContextProbe(probe)` and keeps what the probe saw.
+    async fn leave_probe_waiter(&self, millis: u64, probe: String) -> String;
+
+    /// Completes the channels of the waiting background work, then waits for `release`.
+    /// Returns how many channels it completed.
+    async fn wake_waiters_and_wait(&self, release: PromiseId) -> u64;
+
+    /// What the probes saw (`probe <summary>`) and the callers that the background work read
+    /// (`read <summary>`), in the order they were kept. A probe's summary is
+    /// `original=<text> immediate=<text> tokens=<count>`; a read is
+    /// `original=<text> immediate=<text>`.
+    fn probe_reports(&self) -> Vec<String>;
 
     /// Waits for `release`, then sets a named retry policy called `name`.
     async fn set_policy_when_released(&self, release: PromiseId, name: String);
@@ -161,6 +195,7 @@ struct SharedTallyImpl {
     waiters: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
     directory_counts: RefCell<Vec<u64>>,
     file_lengths: RefCell<Vec<u64>>,
+    probe_reports: Rc<RefCell<Vec<String>>>,
 }
 
 impl SharedTallyImpl {
@@ -169,6 +204,42 @@ impl SharedTallyImpl {
         additions.borrow_mut().push(amount);
         total.get()
     }
+
+    /// `original=<text> immediate=<text>` of the caller that `invocation-context` gives now.
+    fn read_caller() -> String {
+        let caller = invocation_context::caller();
+        format!(
+            "original={} immediate={}",
+            Principal::from(caller.original),
+            Principal::from(caller.immediate)
+        )
+    }
+
+    /// Calls `caller_summary` on `InvocationContextProbe(probe)` and keeps what it saw.
+    async fn call_probe(reports: &RefCell<Vec<String>>, probe: String) -> String {
+        let summary = InvocationContextProbeClient::upsert(probe)
+            .caller_summary()
+            .await;
+        reports.borrow_mut().push(format!("probe {summary}"));
+        summary
+    }
+}
+
+/// What the host attributes to the running call: `<invocation id> <original caller>`, where the
+/// invocation id is `<agent uuid>.<id>`, or `none`.
+fn observed_attribution() -> String {
+    let invocation_id = invocation_context::invocation_id().map(|id| {
+        let owner = match id.owner {
+            InvocationOwner::Agent(agent_id) => golem_rust::Uuid::from(agent_id.uuid).to_string(),
+            InvocationOwner::Tool(name) => format!("tool:{name}"),
+        };
+        format!("{owner}.{}", golem_rust::Uuid::from(id.id))
+    });
+    let caller = Principal::from(invocation_context::caller().original);
+    format!(
+        "{} {caller}",
+        invocation_id.unwrap_or_else(|| "none".to_string())
+    )
 }
 
 #[agent_implementation]
@@ -181,6 +252,7 @@ impl SharedTally for SharedTallyImpl {
             waiters: RefCell::default(),
             directory_counts: RefCell::default(),
             file_lengths: RefCell::default(),
+            probe_reports: Rc::default(),
         }
     }
 
@@ -210,19 +282,17 @@ impl SharedTally for SharedTallyImpl {
             await_promise(&release).await;
         }
         Self::add(&self.total, &self.additions, amount);
-        let invocation_id = invocation_context::invocation_id().map(|id| {
-            let owner = match id.owner {
-                InvocationOwner::Agent(agent_id) => {
-                    golem_rust::Uuid::from(agent_id.uuid).to_string()
-                }
-                InvocationOwner::Tool(name) => format!("tool:{name}"),
-            };
-            format!("{owner}.{}", golem_rust::Uuid::from(id.id))
-        });
-        let caller = Principal::from(invocation_context::caller().original);
+        observed_attribution()
+    }
+
+    fn observe_scope(&self) -> String {
+        let scope = golem_rust::permissions::wallet()
+            .iter()
+            .any(|card| matches!(card, golem_rust::permissions::WalletCard::Scope(_)));
         format!(
-            "{} {caller}",
-            invocation_id.unwrap_or_else(|| "none".to_string())
+            "{} scope={}",
+            observed_attribution(),
+            if scope { "yes" } else { "no" }
         )
     }
 
@@ -383,6 +453,63 @@ impl SharedTally for SharedTallyImpl {
         self.waiters.borrow_mut().push(wake);
         let _ = woken.await;
         Self::add(&self.total, &self.additions, amount)
+    }
+
+    async fn probe_when_released(&self, release: Option<PromiseId>, probe: String) -> String {
+        if let Some(release) = release {
+            await_promise(&release).await;
+        }
+        self.probe_reports
+            .borrow_mut()
+            .push(format!("read {}", Self::read_caller()));
+        Self::call_probe(&self.probe_reports, probe).await
+    }
+
+    async fn probe_in_background(&self, release: PromiseId, probe: String) -> String {
+        let reports = self.probe_reports.clone();
+        spawn_local(async move {
+            await_promise(&release).await;
+            golem_rust::wasip3::clocks::monotonic_clock::wait_for(10_000_000).await;
+            reports
+                .borrow_mut()
+                .push(format!("read {}", Self::read_caller()));
+            Self::call_probe(&reports, probe).await;
+        });
+        "returned".to_string()
+    }
+
+    async fn leave_probe_waiter(&self, millis: u64, probe: String) -> String {
+        let (wake, woken) = futures::channel::oneshot::channel::<()>();
+        self.waiters.borrow_mut().push(wake);
+        let reports = self.probe_reports.clone();
+        spawn_local(async move {
+            let _ = woken.await;
+            if millis > 0 {
+                golem_rust::wasip3::clocks::monotonic_clock::wait_for(
+                    millis.saturating_mul(1_000_000),
+                )
+                .await;
+            }
+            reports
+                .borrow_mut()
+                .push(format!("read {}", Self::read_caller()));
+            Self::call_probe(&reports, probe).await;
+        });
+        "returned".to_string()
+    }
+
+    async fn wake_waiters_and_wait(&self, release: PromiseId) -> u64 {
+        let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
+        let count = waiters.len() as u64;
+        for waiter in waiters {
+            let _ = waiter.send(());
+        }
+        await_promise(&release).await;
+        count
+    }
+
+    fn probe_reports(&self) -> Vec<String> {
+        self.probe_reports.borrow().clone()
     }
 
     async fn set_policy_when_released(&self, release: PromiseId, name: String) {
@@ -698,6 +825,15 @@ pub trait SharedTallyStreamCaller {
 
     /// Calls `count_to` on `SharedTally(tally)` and collects the stream it returns.
     async fn collect_count(&self, tally: String, release: Option<PromiseId>, n: u64) -> Vec<u64>;
+
+    /// Returns a stream at once. Its producer, which runs after this method returned, calls
+    /// `caller_summary` on `InvocationContextProbe(probe)`, writes what the probe saw and closes
+    /// the stream.
+    fn probe_stream(&self, probe: String) -> AgentStream<String>;
+
+    /// Calls `probe_stream` on `SharedTallyStreamCaller(target)` and collects the stream it
+    /// returns.
+    async fn collect_probe_stream(&self, target: String, probe: String) -> Vec<String>;
 }
 
 struct SharedTallyStreamCallerImpl;
@@ -738,6 +874,30 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
     async fn collect_count(&self, tally: String, release: Option<PromiseId>, n: u64) -> Vec<u64> {
         SharedTallyClient::upsert(tally)
             .count_to(release, n)
+            .await
+            .collect()
+            .await
+            .expect("the output stream is read to its end")
+    }
+
+    fn probe_stream(&self, probe: String) -> AgentStream<String> {
+        let (mut writer, output) = AgentStream::new();
+        spawn_local(async move {
+            let summary = InvocationContextProbeClient::upsert(probe)
+                .caller_summary()
+                .await;
+            writer
+                .write_one(summary)
+                .await
+                .expect("the output stream accepts the probe's summary");
+            writer.close().await.expect("the output stream closes");
+        });
+        output
+    }
+
+    async fn collect_probe_stream(&self, target: String, probe: String) -> Vec<String> {
+        SharedTallyStreamCallerClient::upsert(target)
+            .probe_stream(probe)
             .await
             .collect()
             .await

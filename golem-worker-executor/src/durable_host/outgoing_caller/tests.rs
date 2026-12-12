@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{CallingCode, outgoing_caller};
+use super::{CallingCode, InvocationCallers, MissingCaller, outgoing_caller, running_code_caller};
+use crate::durable_host::InvocationKey;
+use crate::durable_host::execution_state::Invocations;
 use crate::test_callers::{TEST_ISSUER, agent_principal, sample_caller, user_principal};
+use golem_common::model::InvocationId;
 use golem_common::model::caller::{Caller, Principal, ToolPrincipal};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::tool::ToolName;
@@ -183,4 +186,107 @@ fn outgoing_callers_come_from_one_function() {
         "callers built outside outgoing_caller:\n{}",
         found.join("\n")
     );
+}
+
+/// The invocations of one Store, and the callers kept for their tasks, as the executor keeps
+/// them: each begun invocation is in flight and gets its caller at its start.
+#[derive(Default)]
+struct Store {
+    invocations: Invocations,
+    callers: InvocationCallers,
+}
+
+impl Store {
+    /// Begins a new invocation called by `caller` as the one the loop runs, and returns its key.
+    fn begin(&mut self, caller: &Caller) -> InvocationKey {
+        let key = InvocationKey::Invocation(InvocationId(Uuid::new_v4()));
+        self.invocations.begin(key);
+        self.invocations.set_in_flight(key, true);
+        self.invocations.loop_entry_mut().caller = Some(caller.clone());
+        let invocations = &self.invocations;
+        self.callers
+            .keep(key, caller, |kept| invocations.is_open(kept));
+        key
+    }
+
+    fn caller_of(&self, attributed: Option<InvocationKey>) -> Result<Caller, MissingCaller> {
+        running_code_caller(&self.invocations, &self.callers, attributed, || {
+            agent("tally")
+        })
+    }
+}
+
+fn alice() -> Caller {
+    entry_by_user()
+}
+
+fn bob() -> Caller {
+    Caller::entry(agent("bob"))
+}
+
+#[test]
+fn the_code_of_an_open_invocation_has_its_own_caller_beside_another_open_invocation() {
+    let mut store = Store::default();
+    let a = store.begin(&alice());
+    let b = store.begin(&bob());
+    assert_eq!(store.caller_of(Some(a)), Ok(alice()));
+    assert_eq!(store.caller_of(Some(b)), Ok(bob()));
+}
+
+/// The loop runs B when a task of the settled invocation A runs. The task keeps A's caller; the
+/// executor before this rule answered with B's.
+#[test]
+fn a_task_of_a_settled_invocation_keeps_its_caller_while_another_invocation_runs() {
+    let mut store = Store::default();
+    let a = store.begin(&alice());
+    store.begin(&bob());
+    store.invocations.close(a);
+    assert!(!store.invocations.is_open(a));
+    assert_eq!(store.caller_of(Some(a)), Ok(alice()));
+}
+
+#[test]
+fn agent_level_work_is_the_agent_in_both_roles_while_an_invocation_runs() {
+    let mut store = Store::default();
+    store.begin(&bob());
+    assert_eq!(
+        store.caller_of(Some(InvocationKey::AgentLevel)),
+        Ok(Caller::entry(agent("tally")))
+    );
+}
+
+#[test]
+fn the_loops_own_work_has_the_caller_of_the_open_invocation_it_runs_and_none_after_it() {
+    let mut store = Store::default();
+    let b = store.begin(&bob());
+    assert_eq!(store.caller_of(None), Ok(bob()));
+    store.invocations.close(b);
+    assert_eq!(store.caller_of(None), Ok(Caller::entry(agent("tally"))));
+}
+
+#[test]
+fn an_open_invocation_without_a_caller_is_missing_its_caller() {
+    let mut invocations = Invocations::default();
+    let key = InvocationKey::Invocation(InvocationId(Uuid::new_v4()));
+    invocations.begin(key);
+    assert_eq!(
+        running_code_caller(
+            &invocations,
+            &InvocationCallers::default(),
+            Some(key),
+            || { agent("tally") }
+        ),
+        Err(MissingCaller(key))
+    );
+}
+
+/// A settled invocation's caller is forgotten once none of its tasks lives; a task attributed to
+/// it after that (which cannot happen) would be the agent.
+#[test]
+fn the_caller_of_a_settled_invocation_is_forgotten_once_its_last_task_ended() {
+    let mut store = Store::default();
+    let a = store.begin(&alice());
+    store.invocations.close(a);
+    store.begin(&bob());
+    assert_eq!(store.caller_of(Some(a)), Ok(Caller::entry(agent("tally"))));
 }
