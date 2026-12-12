@@ -84,21 +84,18 @@ final class AgentRegistryDemoImpl(@unused private val name: String) extends Agen
       selfAgentMeta <- HostApi.getAgentMetadata(self.agentId)
       _              = sb.append(s"getAgentMetadata(self.agentId)=${selfAgentMeta.map(_.agentId)}\n")
       // getAgents + nextAgentBatch
-      _ <- Future(HostApi.getAgents(self.agentTypeName.getOrElse(""), None, false))
-             .flatMap { handle =>
-               sb.append(s"getAgents handle obtained\n")
-               HostApi.nextAgentBatch(handle)
-             }
-             .map { batch =>
-               sb.append(s"nextAgentBatch count=${batch.map(_.size).getOrElse(0)}\n")
-               batch.foreach { agents =>
-                 agents.take(3).foreach { a =>
-                   sb.append(s"  agent: ${a.agentId} (type=${a.agentTypeName.getOrElse("")})\n")
-                 }
-                 if (agents.size > 3) sb.append(s"  ... and ${agents.size - 3} more\n")
+      _ <- Future(HostApi.getAgents(self.agentTypeName.getOrElse(""), None, false)).flatMap { handle =>
+             sb.append(s"getAgents handle obtained\n")
+             HostApi.nextAgentBatch(handle)
+           }.map { batch =>
+             sb.append(s"nextAgentBatch count=${batch.map(_.size).getOrElse(0)}\n")
+             batch.foreach { agents =>
+               agents.take(3).foreach { a =>
+                 sb.append(s"  agent: ${a.agentId} (type=${a.agentTypeName.getOrElse("")})\n")
                }
+               if (agents.size > 3) sb.append(s"  ... and ${agents.size - 3} more\n")
              }
-             .recover { case e: Throwable => sb.append(s"getAgents error: ${e.getMessage}\n") }
+           }.recover { case e: Throwable => sb.append(s"getAgents error: ${e.getMessage}\n") }
     } yield {
       // generateIdempotencyKey
       val key1 = HostApi.generateIdempotencyKey()

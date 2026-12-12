@@ -567,7 +567,7 @@ impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
 
     async fn native_filesystem_roundtrip(&self, uri: String) -> String {
         let rpc = ToolRpc::create("native-streaming").unwrap();
-        let (target, stdout) = tool_host::create_output();
+        let (target, stdout) = tool_host::create_output().await;
         let invocation = rpc.async_invoke_and_await(
             &["run".to_string()],
             raw_input(&format!("filesystem-overlap:{uri}")),
@@ -601,14 +601,16 @@ impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
 // at once.
 async fn cancel_run_then_receive(mode: String, websocket_url: String) -> String {
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-    let (stdout_target, mut stdout) = tool_host::create_output();
-    let invocation = rpc.async_invoke_and_await(
-        &["run".to_string()],
-        raw_input(&mode),
-        Some(closed_raw_stdin()),
-        Some(stdout_target),
-        None,
-    );
+    let (stdout_target, mut stdout) = tool_host::create_output().await;
+    let invocation = rpc
+        .async_invoke_and_await(
+            vec!["run".to_string()],
+            raw_input(&mode),
+            Some(closed_raw_stdin()),
+            Some(stdout_target),
+            None,
+        )
+        .await;
     let first = raw_chunk(&mut stdout).await;
     invocation.cancel();
     let result = raw_result(&invocation).await;
@@ -899,7 +901,7 @@ pub trait ToolStreamingCaller {
     async fn recover_direct_stdin(&self) -> Vec<u8>;
     async fn drop_cancelled_fire_and_forget_stdin(&self);
     async fn abandon_stdin_and_wait_closed(&self) -> String;
-    fn retain_stdin_closed(&self);
+    async fn retain_stdin_closed(&self);
     async fn wait_retained_stdin_closed(&self) -> String;
     fn drop_retained_stdin_closed(&self);
     async fn drop_direct_stdin_write_and_spin(&self);
@@ -1685,8 +1687,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
-            Ok("stdin") => drop(tool_host::create_stdin()),
-            Ok("output") => drop(tool_host::create_output()),
+            Ok("stdin") => drop(tool_host::create_stdin().await),
+            Ok("output") => drop(tool_host::create_output().await),
             Ok("stream") => drop(closed_raw_stdin()),
             _ => {}
         }
@@ -1698,8 +1700,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
         match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
-            Ok("load-stdin") => drop(tool_host::create_stdin()),
-            Ok("load-output") => drop(tool_host::create_output()),
+            Ok("load-stdin") => drop(tool_host::create_stdin().await),
+            Ok("load-output") => drop(tool_host::create_output().await),
             Ok("load-stream") => drop(closed_raw_stdin()),
             _ => {}
         }
@@ -1815,13 +1817,15 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     /// tool result reached the guest before it blocked again.
     async fn yielding_tool_result_observation(&self, yields: u32) -> bool {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let invocation = rpc.async_invoke_and_await(
-            &["no-stream".to_string()],
-            raw_no_stream_input("ok"),
-            None,
-            None,
-            None,
-        );
+        let invocation = rpc
+            .async_invoke_and_await(
+                vec!["no-stream".to_string()],
+                raw_no_stream_input("ok"),
+                None,
+                None,
+                None,
+            )
+            .await;
         // A delivery consumes every guest block before it. This wait blocks the guest before its
         // timer completes, so no earlier block is left for the tool result.
         golem_rust::wasip3::clocks::monotonic_clock::wait_for(10_000_000).await;
@@ -2035,6 +2039,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .await
             .expect("invoke generated client");
         let command = golem_rust::agentic::get_tool_type("streaming")
+            .await
             .expect("discover streaming tool")
             .client()
             .command(&["no-stream"])
@@ -2062,6 +2067,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .expect("generated principal stream succeeds");
         assert!(matches!(generated_stream.stderr, Ok(None)));
         let stream_command = golem_rust::agentic::get_tool_type("streaming")
+            .await
             .expect("discover streaming tool")
             .client()
             .command(&["run"])
@@ -2153,6 +2159,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .expect("generated capable stream succeeds");
         assert!(matches!(generated_capable.stderr, Ok(None)));
         let capable_command = golem_rust::agentic::get_tool_type("capable-streaming")
+            .await
             .expect("discover capable streaming tool")
             .client()
             .command(&["run-capable"])
@@ -2312,14 +2319,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let command = ["run".to_string()];
         let (mut cancel_source, cancel_stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-        let (cancel_target, mut cancel_stdout) = tool_host::create_output();
-        let cancelled = rpc.async_invoke_and_await(
-            &command,
-            raw_input("marker-echo"),
-            Some(pump_tool_stdin(cancel_stdin)),
-            Some(cancel_target),
-            None,
-        );
+        let (cancel_target, mut cancel_stdout) = tool_host::create_output().await;
+        let cancelled = rpc
+            .async_invoke_and_await(
+                command.to_vec(),
+                raw_input("marker-echo"),
+                Some(pump_tool_stdin(cancel_stdin)),
+                Some(cancel_target),
+                None,
+            )
+            .await;
         assert_eq!(raw_chunk(&mut cancel_stdout).await, b"marker:");
         cancelled.cancel();
         let cancellation_result = format!("{:?}", raw_result(&cancelled).await);
@@ -2359,14 +2368,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
         let (mut resumed_source, resumed_stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-        let (resumed_target, mut resumed_stdout) = tool_host::create_output();
-        let resumed_result = rpc.async_invoke_and_await(
-            &command,
-            raw_input("marker-echo"),
-            Some(pump_tool_stdin(resumed_stdin)),
-            Some(resumed_target),
-            None,
-        );
+        let (resumed_target, mut resumed_stdout) = tool_host::create_output().await;
+        let resumed_result = rpc
+            .async_invoke_and_await(
+                command.to_vec(),
+                raw_input("marker-echo"),
+                Some(pump_tool_stdin(resumed_stdin)),
+                Some(resumed_target),
+                None,
+            )
+            .await;
         assert_eq!(raw_chunk(&mut resumed_stdout).await, b"marker:");
         for _ in 0..2 {
             let mut pending_read = Box::pin(resumed_stdout.read(Vec::with_capacity(1)));
@@ -2397,14 +2408,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert!(read_all(resumed_stdout).await.is_empty());
         let cancelled_reader_result = raw_result(&resumed_result).await.is_ok();
 
-        let (detached_target, detached_stdout) = tool_host::create_output();
-        let detached = rpc.async_invoke_and_await(
-            &command,
-            raw_input("marker-echo"),
-            Some(raw_stdin(vec![b"detached".to_vec()])),
-            Some(detached_target),
-            None,
-        );
+        let (detached_target, detached_stdout) = tool_host::create_output().await;
+        let detached = rpc
+            .async_invoke_and_await(
+                command.to_vec(),
+                raw_input("marker-echo"),
+                Some(raw_stdin(vec![b"detached".to_vec()])),
+                Some(detached_target),
+                None,
+            )
+            .await;
         drop(detached);
         let dropped_observer_bytes = read_all(detached_stdout).await;
 
@@ -2442,14 +2455,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn gol40_rust_sdk_exception(&self) {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (stdout_target, stdout) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("trap-after-clean-eof"),
-            Some(closed_raw_stdin()),
-            Some(stdout_target),
-            None,
-        );
+        let (stdout_target, stdout) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("trap-after-clean-eof"),
+                Some(closed_raw_stdin()),
+                Some(stdout_target),
+                None,
+            )
+            .await;
         let bytes = read_all(stdout).await;
         assert_eq!(bytes, b"marker:");
         wait_at_crash_checkpoint("gol40-rust-sdk-exception-bytes-observed").await;
@@ -2920,7 +2935,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         )
         .await
         .expect("optional command with stdin only");
-        let (optional_target, optional_stdout) = tool_host::create_output();
+        let (optional_target, optional_stdout) = tool_host::create_output().await;
         let optional = rpc.invoke_and_await(
             vec!["optional-streams".to_string()],
             raw_optional_streams_input(),
@@ -2932,7 +2947,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         optional.expect("optional command with both streams");
         assert_eq!(optional_output, b"both");
 
-        let (rejected_target, mut rejected_stdout) = tool_host::create_output();
+        let (rejected_target, mut rejected_stdout) = tool_host::create_output().await;
         let rejected = rpc
             .invoke_and_await(
                 vec!["run".to_string()],
@@ -2948,7 +2963,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             Some(Err(ByteStreamFailure::Failed(_)))
         ));
 
-        let (unused_target, mut unused_stdout) = tool_host::create_output();
+        let (unused_target, mut unused_stdout) = tool_host::create_output().await;
         drop(unused_target);
         assert!(matches!(
             unused_stdout.next().await,
@@ -2971,7 +2986,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
         let path = ["run".to_string()];
 
-        let (sync_stdout_target, sync_stdout) = tool_host::create_output();
+        let (sync_stdout_target, sync_stdout) = tool_host::create_output().await;
         let sync_call = rpc.invoke_and_await(
             path.to_vec(),
             raw_input("marker-echo"),
@@ -2983,17 +2998,24 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         sync_result.expect("raw invoke-and-await result");
         assert_eq!(sync_output, b"marker:sync");
 
-        rpc.invoke(&path, raw_input("large"), Some(raw_stdin(Vec::new())))
-            .expect("raw fire-and-forget admission with discarded stdout");
+        rpc.invoke(
+            path.to_vec(),
+            raw_input("large"),
+            Some(raw_stdin(Vec::new())),
+        )
+        .await
+        .expect("raw fire-and-forget admission with discarded stdout");
 
-        let (async_stdout_target, mut async_stdout) = tool_host::create_output();
-        let async_result = rpc.async_invoke_and_await(
-            &path,
-            raw_input("marker-echo"),
-            Some(raw_stdin(vec![b"async".to_vec()])),
-            Some(async_stdout_target),
-            None,
-        );
+        let (async_stdout_target, mut async_stdout) = tool_host::create_output().await;
+        let async_result = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_input("marker-echo"),
+                Some(raw_stdin(vec![b"async".to_vec()])),
+                Some(async_stdout_target),
+                None,
+            )
+            .await;
         assert_eq!(raw_chunk(&mut async_stdout).await, b"marker:");
         raw_result(&async_result).await.expect("raw async result");
         assert_eq!(read_all(async_stdout).await, b"async");
@@ -3019,18 +3041,21 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .await
             .expect("synchronous middleware probe");
         rpc.invoke(
-            &path,
+            path.to_vec(),
             raw_middleware_probe_input(&format!("fire-{value}")),
             None,
         )
+        .await
         .expect("fire-and-forget middleware probe");
-        let asynchronous = rpc.async_invoke_and_await(
-            &path,
-            raw_middleware_probe_input(&format!("async-{value}")),
-            None,
-            None,
-            None,
-        );
+        let asynchronous = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_middleware_probe_input(&format!("async-{value}")),
+                None,
+                None,
+                None,
+            )
+            .await;
         let asynchronous = raw_result(&asynchronous)
             .await
             .expect("asynchronous middleware probe");
@@ -3102,7 +3127,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     }
 
     async fn dynamic_mcp_chain_probe(&self, value: String) -> Vec<String> {
-        let (stdout_target, stdout) = tool_host::create_output();
+        let (stdout_target, stdout) = tool_host::create_output().await;
         let rpc = ToolRpc::create("middleware-probe").expect("tool RPC creation failed");
         let result = rpc.invoke_and_await(
             Vec::new(),
@@ -3119,7 +3144,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     }
 
     async fn dynamic_mcp_stdout_probe(&self, value: String) -> String {
-        let (stdout_target, stdout) = tool_host::create_output();
+        let (stdout_target, stdout) = tool_host::create_output().await;
         let rpc = ToolRpc::create("middleware-probe").expect("tool RPC creation failed");
         let result = rpc.invoke_and_await(
             Vec::new(),
@@ -3215,20 +3240,21 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             secs: Vec<u64>,
         }
         let rpc = ToolRpc::create("clock-race").expect("clock tool RPC creation");
-        let start = |secs| {
+        let start = async |secs: u64| {
             let input = Input { secs: vec![secs] }
                 .into_typed_schema_value()
                 .expect("encode clock input");
             rpc.async_invoke_and_await(
-                &vec!["race-p3-sleeps".to_string()],
+                vec!["race-p3-sleeps".to_string()],
                 golem_rust::encode_typed_schema_value(&input).expect("encode clock wire input"),
                 None,
                 None,
                 None,
             )
+            .await
         };
-        let long = start(20);
-        let short = start(2);
+        let long = start(20).await;
+        let short = start(2).await;
         let results = tool_host::get_invoke_results(vec![&long, &short]).await;
         let mut evidence: Vec<String> = results
             .into_iter()
@@ -3465,8 +3491,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn builtin_cli(&self, tool: String, cwd: String, args: Vec<String>) -> CliToolEvidence {
         let rpc = ToolRpc::create(&tool).expect("built-in CLI tool RPC creation failed");
-        let (stdout_target, stdout) = tool_host::create_output();
-        let (stderr_target, stderr) = tool_host::create_output();
+        let (stdout_target, stdout) = tool_host::create_output().await;
+        let (stderr_target, stderr) = tool_host::create_output().await;
         let invoke = rpc.invoke_and_await(
             Vec::new(),
             raw_cli_input(&tool, cwd, args),
@@ -3508,7 +3534,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         directory: String,
         gate: golem_rust::PromiseId,
     ) -> bool {
-        let tool = golem_rust::agentic::get_tool_type("git").expect("discover Git tool");
+        let tool = golem_rust::agentic::get_tool_type("git")
+            .await
+            .expect("discover Git tool");
         let definition = tool.definition();
         let command_path = vec!["clone".to_string()];
         let index = definition
@@ -3544,7 +3572,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         ))
         .expect("encode Git clone input");
         let rpc = ToolRpc::create("git").expect("Git tool RPC creation");
-        let invocation = rpc.async_invoke_and_await(&command_path, input, None, None, None);
+        let invocation = rpc
+            .async_invoke_and_await(command_path.to_vec(), input, None, None, None)
+            .await;
         let cancel = async {
             golem_rust::await_promise(&gate).await;
             invocation.cancel();
@@ -3781,7 +3811,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .await
             .unwrap();
         let rpc = ToolRpc::create("typed-input-stream").unwrap();
-        let result = rpc.async_invoke_and_await(&["consume".to_string()], input, None, None, None);
+        let result = rpc
+            .async_invoke_and_await(vec!["consume".to_string()], input, None, None, None)
+            .await;
         wait_at_promise_checkpoint("typed-input-before-cancel").await;
         result.cancel();
         matches!(raw_result(&result).await, Err(ToolRpcError::Cancelled))
@@ -3797,13 +3829,15 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn native_veto_with_long_clock(&self, gate: golem_rust::PromiseId) -> Vec<String> {
         let rpc = ToolRpc::create("native-streaming").expect("native tool RPC creation");
-        let native = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("wait-cancel"),
-            None,
-            None,
-            None,
-        );
+        let native = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("wait-cancel"),
+                None,
+                None,
+                None,
+            )
+            .await;
         let cancel = async {
             golem_rust::await_promise(&gate).await;
             native.cancel();
@@ -3834,8 +3868,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let rpc = ToolRpc::create("native-streaming").expect("tool RPC creation failed");
         let path = ["run".to_string()];
 
-        let (sync_target, sync_stdout) = tool_host::create_output();
-        let (sync_stderr_target, sync_stderr) = tool_host::create_output();
+        let (sync_target, sync_stdout) = tool_host::create_output().await;
+        let (sync_stderr_target, sync_stderr) = tool_host::create_output().await;
         let sync = rpc.invoke_and_await(
             path.to_vec(),
             raw_input("echo"),
@@ -3850,27 +3884,32 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert_eq!(sync_output, b"native:sync");
         assert_eq!(sync_error, b"diagnostic:echo");
 
-        rpc.invoke(&path, raw_input("fire"), Some(closed_raw_stdin()))
+        rpc.invoke(path.to_vec(), raw_input("fire"), Some(closed_raw_stdin()))
+            .await
             .expect("native fire-and-forget invocation");
 
-        let (left_target, left_stdout) = tool_host::create_output();
-        let (left_stderr_target, left_stderr) = tool_host::create_output();
-        let (right_target, right_stdout) = tool_host::create_output();
-        let (right_stderr_target, right_stderr) = tool_host::create_output();
-        let left = rpc.async_invoke_and_await(
-            &path,
-            raw_input("left"),
-            Some(raw_stdin(vec![b"left".to_vec()])),
-            Some(left_target),
-            Some(left_stderr_target),
-        );
-        let right = rpc.async_invoke_and_await(
-            &path,
-            raw_input("right"),
-            Some(raw_stdin(vec![b"right".to_vec()])),
-            Some(right_target),
-            Some(right_stderr_target),
-        );
+        let (left_target, left_stdout) = tool_host::create_output().await;
+        let (left_stderr_target, left_stderr) = tool_host::create_output().await;
+        let (right_target, right_stdout) = tool_host::create_output().await;
+        let (right_stderr_target, right_stderr) = tool_host::create_output().await;
+        let left = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_input("left"),
+                Some(raw_stdin(vec![b"left".to_vec()])),
+                Some(left_target),
+                Some(left_stderr_target),
+            )
+            .await;
+        let right = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_input("right"),
+                Some(raw_stdin(vec![b"right".to_vec()])),
+                Some(right_target),
+                Some(right_stderr_target),
+            )
+            .await;
         let (left_result, right_result, left_output, left_error, right_output, right_error) = (
             raw_result(&left),
             raw_result(&right),
@@ -3888,21 +3927,23 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert_eq!(left_error, b"diagnostic:left");
         assert_eq!(right_error, b"diagnostic:right");
 
-        let (cancel_target, mut cancel_stdout) = tool_host::create_output();
-        let (cancel_stderr_target, mut cancel_stderr) = tool_host::create_output();
-        let cancelled = rpc.async_invoke_and_await(
-            &path,
-            raw_input("wait-cancel"),
-            Some(closed_raw_stdin()),
-            Some(cancel_target),
-            Some(cancel_stderr_target),
-        );
+        let (cancel_target, mut cancel_stdout) = tool_host::create_output().await;
+        let (cancel_stderr_target, mut cancel_stderr) = tool_host::create_output().await;
+        let cancelled = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_input("wait-cancel"),
+                Some(closed_raw_stdin()),
+                Some(cancel_target),
+                Some(cancel_stderr_target),
+            )
+            .await;
         assert_eq!(raw_chunk(&mut cancel_stdout).await, b"native:started");
         assert_eq!(raw_chunk(&mut cancel_stderr).await, b"diagnostic:started");
         cancelled.cancel();
         assert!(raw_result(&cancelled).await.is_err());
 
-        let (counter_target, counter_stdout) = tool_host::create_output();
+        let (counter_target, counter_stdout) = tool_host::create_output().await;
         rpc.invoke_and_await(
             path.to_vec(),
             raw_input("wait-counter:5"),
@@ -3939,7 +3980,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn native_effect_count(&self) -> String {
         let rpc = ToolRpc::create("native-streaming").expect("tool RPC creation failed");
-        let (target, stdout) = tool_host::create_output();
+        let (target, stdout) = tool_host::create_output().await;
         rpc.invoke_and_await(
             vec!["run".to_string()],
             raw_input("read-counter"),
@@ -3954,7 +3995,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn native_config(&self, key: String) -> String {
         let rpc = ToolRpc::create("native-streaming").expect("tool RPC creation failed");
-        let (target, stdout) = tool_host::create_output();
+        let (target, stdout) = tool_host::create_output().await;
         rpc.invoke_and_await(
             vec!["run".to_string()],
             raw_input(&format!("config:{key}")),
@@ -3969,15 +4010,17 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn native_replay_upgrade_rejection(&self) -> Vec<String> {
         let rpc = ToolRpc::create("native-streaming").expect("native tool RPC");
-        let (stdout_target, mut stdout) = tool_host::create_output();
-        let (stderr_target, mut stderr) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("upgrade-pressure"),
-            None,
-            Some(stdout_target),
-            Some(stderr_target),
-        );
+        let (stdout_target, mut stdout) = tool_host::create_output().await;
+        let (stderr_target, mut stderr) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("upgrade-pressure"),
+                None,
+                Some(stdout_target),
+                Some(stderr_target),
+            )
+            .await;
         assert!(matches!(
             raw_result(&result).await,
             Err(ToolRpcError::ResourceExhausted(_))
@@ -4000,7 +4043,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         use std::future::{Future, poll_fn};
         use std::task::Poll;
 
-        let (writer, _stdin, closed) = tool_host::create_stdin();
+        let (writer, _stdin, closed) = tool_host::create_stdin().await;
         let mut first = Box::pin(closed.wait());
         poll_fn(|cx| {
             assert!(first.as_mut().poll(cx).is_pending());
@@ -4026,7 +4069,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         use std::future::{Future, poll_fn};
         use std::task::Poll;
 
-        let (writer, _stdin, closed) = tool_host::create_stdin();
+        let (writer, _stdin, closed) = tool_host::create_stdin().await;
         let mut first = Box::pin(writer.write(vec![0xa7; 7]));
         poll_fn(|cx| {
             assert!(first.as_mut().poll(cx).is_pending());
@@ -4045,8 +4088,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         use std::future::{Future, poll_fn};
         use std::task::Poll;
 
-        let (first_writer, _first_stdin, first_closed) = tool_host::create_stdin();
-        let (second_writer, _second_stdin, second_closed) = tool_host::create_stdin();
+        let (first_writer, _first_stdin, first_closed) = tool_host::create_stdin().await;
+        let (second_writer, _second_stdin, second_closed) = tool_host::create_stdin().await;
         let mut first_write = Box::pin(first_writer.write(vec![0x13; 11]));
         poll_fn(|cx| {
             assert!(first_write.as_mut().poll(cx).is_pending());
@@ -4072,8 +4115,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         use std::future::{Future, poll_fn};
         use std::task::Poll;
 
-        let (first_writer, _first_stdin, first_closed) = tool_host::create_stdin();
-        let (second_writer, _second_stdin, second_closed) = tool_host::create_stdin();
+        let (first_writer, _first_stdin, first_closed) = tool_host::create_stdin().await;
+        let (second_writer, _second_stdin, second_closed) = tool_host::create_stdin().await;
         second_writer
             .fail(ByteStreamFailure::Failed("second".to_string()))
             .await
@@ -4096,7 +4139,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     }
 
     async fn fail_direct_stdin_without_tool(&self) {
-        let (writer, _stdin, _closed) = tool_host::create_stdin();
+        let (writer, _stdin, _closed) = tool_host::create_stdin().await;
         writer.write(vec![0x13, 0xa7, 0x42]).await.unwrap();
     }
 
@@ -4105,15 +4148,17 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         use std::task::Poll;
 
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (writer, stdin, _closed) = tool_host::create_stdin();
-        let (target, _stdout) = tool_host::create_output();
-        let _invocation = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("piped-unread-sink"),
-            Some(stdin),
-            Some(target),
-            None,
-        );
+        let (writer, stdin, _closed) = tool_host::create_stdin().await;
+        let (target, _stdout) = tool_host::create_output().await;
+        let _invocation = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("piped-unread-sink"),
+                Some(stdin),
+                Some(target),
+                None,
+            )
+            .await;
         let mut write = Box::pin(writer.write(vec![0x13, 0xa7, 0x42]));
         poll_fn(|cx| {
             assert!(write.as_mut().poll(cx).is_pending());
@@ -4134,15 +4179,17 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn recover_direct_stdin(&self) -> Vec<u8> {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (writer, stdin, closed) = tool_host::create_stdin();
-        let (target, stdout) = tool_host::create_output();
-        let invocation = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("piped-unread-sink"),
-            Some(stdin),
-            Some(target),
-            None,
-        );
+        let (writer, stdin, closed) = tool_host::create_stdin().await;
+        let (target, stdout) = tool_host::create_output().await;
+        let invocation = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("piped-unread-sink"),
+                Some(stdin),
+                Some(target),
+                None,
+            )
+            .await;
         for (byte, length) in [(0x13, 11), (0xa7, 19), (0x42, 34)] {
             writer.write(vec![byte; length]).await.expect("write stdin");
         }
@@ -4165,14 +4212,15 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     }
 
     async fn drop_cancelled_fire_and_forget_stdin(&self) {
-        let (writer, stdin, closed) = tool_host::create_stdin();
+        let (writer, stdin, closed) = tool_host::create_stdin().await;
         ToolRpc::create("streaming")
             .expect("tool RPC creation failed")
             .invoke(
-                &["run".to_string()],
+                vec!["run".to_string()],
                 raw_input("early-stdin-close"),
                 Some(stdin),
             )
+            .await
             .expect("start fire-and-forget early stdin close");
         assert!(matches!(
             closed.wait().await,
@@ -4182,14 +4230,14 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     }
 
     async fn abandon_stdin_and_wait_closed(&self) -> String {
-        let (writer, stdin, closed) = tool_host::create_stdin();
+        let (writer, stdin, closed) = tool_host::create_stdin().await;
         drop(writer);
         drop(stdin);
         format!("{:?}", closed.wait().await)
     }
 
-    fn retain_stdin_closed(&self) {
-        let (writer, stdin, closed) = tool_host::create_stdin();
+    async fn retain_stdin_closed(&self) {
+        let (writer, stdin, closed) = tool_host::create_stdin().await;
         drop(writer);
         drop(stdin);
         *self.retained_stdin_closed.borrow_mut() = Some(closed);
@@ -4215,14 +4263,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         use std::task::Poll;
 
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (source_target, mut source_stdout) = tool_host::create_output();
-        let source = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input(&format!("piped-unread-source:{chunk_size}")),
-            Some(closed_raw_stdin()),
-            Some(source_target),
-            None,
-        );
+        let (source_target, mut source_stdout) = tool_host::create_output().await;
+        let source = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input(&format!("piped-unread-source:{chunk_size}")),
+                Some(closed_raw_stdin()),
+                Some(source_target),
+                None,
+            )
+            .await;
         if cancel_read {
             wait_at_promise_checkpoint("piped-before-cancel").await;
             let mut pending = Box::pin(source_stdout.read(Vec::with_capacity(1)));
@@ -4235,14 +4285,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             assert_eq!(format!("{status:?}"), "Cancelled");
             assert!(bytes.is_empty());
         }
-        let (sink_target, sink_stdout) = tool_host::create_output();
-        let sink = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("piped-unread-sink"),
-            Some(pump_tool_stdin(source_stdout)),
-            Some(sink_target),
-            None,
-        );
+        let (sink_target, sink_stdout) = tool_host::create_output().await;
+        let sink = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("piped-unread-sink"),
+                Some(pump_tool_stdin(source_stdout)),
+                Some(sink_target),
+                None,
+            )
+            .await;
         let output = read_all(sink_stdout).await;
         raw_result(&source).await.expect("source result");
         raw_result(&sink).await.expect("sink result");
@@ -4253,18 +4305,20 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
         let (mut source, stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-        let (target, mut stdout) = tool_host::create_output();
-        let invocation = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input(if cancel_write {
-                "cancel-pending-write"
-            } else {
-                "accepted-unread"
-            }),
-            Some(pump_tool_stdin(stdin)),
-            Some(target),
-            None,
-        );
+        let (target, mut stdout) = tool_host::create_output().await;
+        let invocation = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input(if cancel_write {
+                    "cancel-pending-write"
+                } else {
+                    "accepted-unread"
+                }),
+                Some(pump_tool_stdin(stdin)),
+                Some(target),
+                None,
+            )
+            .await;
         wait_at_promise_checkpoint("unread-before-cancel").await;
         if cancel_write {
             assert!(
@@ -4312,14 +4366,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
         let (mut source, stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-        let (target, mut stdout) = tool_host::create_output();
-        let invocation = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("marker-echo"),
-            Some(pump_tool_stdin(stdin)),
-            Some(target),
-            None,
-        );
+        let (target, mut stdout) = tool_host::create_output().await;
+        let invocation = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("marker-echo"),
+                Some(pump_tool_stdin(stdin)),
+                Some(target),
+                None,
+            )
+            .await;
         assert_eq!(raw_chunk(&mut stdout).await, b"marker:");
         if cancel_read {
             for _ in 0..2 {
@@ -4374,14 +4430,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     async fn retain_failed_tool_output(&self) {
         assert!(self.retained_output.borrow().is_none());
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (target, mut stdout) = tool_host::create_output();
-        let invocation = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("stream-failure-success"),
-            Some(raw_stdin(Vec::new())),
-            Some(target),
-            None,
-        );
+        let (target, mut stdout) = tool_host::create_output().await;
+        let invocation = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("stream-failure-success"),
+                Some(raw_stdin(Vec::new())),
+                Some(target),
+                None,
+            )
+            .await;
         let mut bytes = Vec::new();
         loop {
             match stdout.next().await {
@@ -4428,14 +4486,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             assert!(bytes.is_empty());
         }
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (target, stdout) = tool_host::create_output();
-        let invocation = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("echo"),
-            Some(pump_tool_stdin(source)),
-            Some(target),
-            None,
-        );
+        let (target, stdout) = tool_host::create_output().await;
+        let invocation = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("echo"),
+                Some(pump_tool_stdin(source)),
+                Some(target),
+                None,
+            )
+            .await;
         let bytes = read_all(stdout).await;
         raw_result(&invocation).await.expect("piped tool succeeds");
         bytes
@@ -4448,22 +4508,26 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
         let path = ["run".to_string()];
 
-        let (left_target, mut left_stdout) = tool_host::create_output();
-        let (right_target, mut right_stdout) = tool_host::create_output();
-        let left = rpc.async_invoke_and_await(
-            &path,
-            raw_input("marker-echo"),
-            Some(raw_stdin(vec![b"left".to_vec()])),
-            Some(left_target),
-            None,
-        );
-        let right = rpc.async_invoke_and_await(
-            &path,
-            raw_input("marker-echo"),
-            Some(raw_stdin(vec![b"right".to_vec()])),
-            Some(right_target),
-            None,
-        );
+        let (left_target, mut left_stdout) = tool_host::create_output().await;
+        let (right_target, mut right_stdout) = tool_host::create_output().await;
+        let left = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_input("marker-echo"),
+                Some(raw_stdin(vec![b"left".to_vec()])),
+                Some(left_target),
+                None,
+            )
+            .await;
+        let right = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_input("marker-echo"),
+                Some(raw_stdin(vec![b"right".to_vec()])),
+                Some(right_target),
+                None,
+            )
+            .await;
         assert_eq!(raw_chunk(&mut left_stdout).await, b"marker:");
         assert_eq!(raw_chunk(&mut right_stdout).await, b"marker:");
         raw_result(&right)
@@ -4477,14 +4541,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
         let (mut cancel_source, cancel_stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-        let (cancel_target, mut cancel_stdout) = tool_host::create_output();
-        let cancelled = rpc.async_invoke_and_await(
-            &path,
-            raw_input("marker-echo"),
-            Some(pump_tool_stdin(cancel_stdin)),
-            Some(cancel_target),
-            None,
-        );
+        let (cancel_target, mut cancel_stdout) = tool_host::create_output().await;
+        let cancelled = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_input("marker-echo"),
+                Some(pump_tool_stdin(cancel_stdin)),
+                Some(cancel_target),
+                None,
+            )
+            .await;
         assert_eq!(raw_chunk(&mut cancel_stdout).await, b"marker:");
         cancelled.cancel();
         assert!(
@@ -4499,25 +4565,29 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             "cancellation must close the stdin pump"
         );
 
-        let (detached_target, detached_stdout) = tool_host::create_output();
-        let detached = rpc.async_invoke_and_await(
-            &path,
-            raw_input("marker-echo"),
-            Some(raw_stdin(vec![b"detached".to_vec()])),
-            Some(detached_target),
-            None,
-        );
+        let (detached_target, detached_stdout) = tool_host::create_output().await;
+        let detached = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_input("marker-echo"),
+                Some(raw_stdin(vec![b"detached".to_vec()])),
+                Some(detached_target),
+                None,
+            )
+            .await;
         drop(detached);
         assert_eq!(read_all(detached_stdout).await, b"marker:detached");
 
-        let (dropped_output_target, dropped_output) = tool_host::create_output();
-        let dropped_output_result = rpc.async_invoke_and_await(
-            &path,
-            raw_input("marker-echo"),
-            Some(raw_stdin(vec![b"ignored".to_vec()])),
-            Some(dropped_output_target),
-            None,
-        );
+        let (dropped_output_target, dropped_output) = tool_host::create_output().await;
+        let dropped_output_result = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_input("marker-echo"),
+                Some(raw_stdin(vec![b"ignored".to_vec()])),
+                Some(dropped_output_target),
+                None,
+            )
+            .await;
         drop(dropped_output);
         raw_result(&dropped_output_result)
             .await
@@ -4526,14 +4596,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
         let (mut resumed_source, resumed_stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-        let (resumed_target, mut resumed_stdout) = tool_host::create_output();
-        let resumed_result = rpc.async_invoke_and_await(
-            &path,
-            raw_input("marker-echo"),
-            Some(pump_tool_stdin(resumed_stdin)),
-            Some(resumed_target),
-            None,
-        );
+        let (resumed_target, mut resumed_stdout) = tool_host::create_output().await;
+        let resumed_result = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_input("marker-echo"),
+                Some(pump_tool_stdin(resumed_stdin)),
+                Some(resumed_target),
+                None,
+            )
+            .await;
         assert_eq!(raw_chunk(&mut resumed_stdout).await, b"marker:");
         let mut pending_read = Box::pin(resumed_stdout.read(Vec::with_capacity(1)));
         poll_fn(|cx| match pending_read.as_mut().poll(cx) {
@@ -4577,10 +4649,11 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let (mut fire_source, fire_stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
         rpc.invoke(
-            &path,
+            path.to_vec(),
             raw_input("marker-echo"),
             Some(pump_tool_stdin(fire_stdin)),
         )
+        .await
         .expect("raw fire-and-forget admission with open stdin and discarded stdout");
         assert!(
             fire_source
@@ -4589,7 +4662,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 .is_empty()
         );
 
-        let (observer_target, mut observer_stdout) = tool_host::create_output();
+        let (observer_target, mut observer_stdout) = tool_host::create_output().await;
         let synchronous_observer = rpc.invoke_and_await(
             path.to_vec(),
             raw_input("marker-echo"),
@@ -4687,14 +4760,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         for _ in 0..calls {
             let (source, stdin) =
                 golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-            let (stdout_target, mut stdout) = tool_host::create_output();
-            let result = rpc.async_invoke_and_await(
-                &path,
-                raw_input("marker-echo"),
-                Some(pump_tool_stdin(stdin)),
-                Some(stdout_target),
-                None,
-            );
+            let (stdout_target, mut stdout) = tool_host::create_output().await;
+            let result = rpc
+                .async_invoke_and_await(
+                    path.to_vec(),
+                    raw_input("marker-echo"),
+                    Some(pump_tool_stdin(stdin)),
+                    Some(stdout_target),
+                    None,
+                )
+                .await;
             assert_eq!(raw_chunk(&mut stdout).await, b"marker:");
             sources.push(source);
             outputs.push(stdout);
@@ -4725,14 +4800,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn capable_stdout_before_result(&self, path: String, input: Vec<u8>) -> Vec<u8> {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
-        let (stdout_target, mut stdout) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &["run-capable".to_string()],
-            raw_capable_input(&path),
-            Some(raw_stdin(vec![input])),
-            Some(stdout_target),
-            None,
-        );
+        let (stdout_target, mut stdout) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                vec!["run-capable".to_string()],
+                raw_capable_input(&path),
+                Some(raw_stdin(vec![input])),
+                Some(stdout_target),
+                None,
+            )
+            .await;
         let item = stdout
             .next()
             .await
@@ -4750,7 +4827,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         expected_output.extend_from_slice(&input);
         let (mut source, stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-        let (stdout_target, stdout) = tool_host::create_output();
+        let (stdout_target, stdout) = tool_host::create_output().await;
         let result = rpc.invoke_and_await(
             vec!["run-capable".to_string()],
             raw_capable_input("hold-body:/sync-capable-input.bin"),
@@ -4774,10 +4851,11 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let (mut source, stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
         rpc.invoke(
-            &["run-capable".to_string()],
+            vec!["run-capable".to_string()],
             raw_capable_input("hold-body:/fire-capable-input.bin"),
             Some(pump_tool_stdin(stdin)),
         )
+        .await
         .expect("fire-and-forget capable admission");
         assert!(source.write_all(vec![Ok(input)]).await.is_empty());
         wait_at_crash_checkpoint("fire-capable-input").await;
@@ -4792,10 +4870,11 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             let (mut source, stdin) =
                 golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
             rpc.invoke(
-                &["run-capable".to_string()],
+                vec!["run-capable".to_string()],
                 raw_capable_input("hold-body:/after-return-hold.bin"),
                 Some(pump_tool_stdin(stdin)),
             )
+            .await
             .expect("capable admission after the return");
             assert!(source.write_all(vec![Ok(input)]).await.is_empty());
             drop(source);
@@ -4836,7 +4915,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let path = ["run-capable".to_string()];
 
-        let (sync_target, sync_stdout) = tool_host::create_output();
+        let (sync_target, sync_stdout) = tool_host::create_output().await;
         let sync = rpc.invoke_and_await(
             path.to_vec(),
             raw_capable_input("/capable-sync.bin"),
@@ -4852,8 +4931,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
         let (mut reverse_second_source, reverse_second_stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-        let (reverse_first_target, reverse_first_stdout) = tool_host::create_output();
-        let (reverse_second_target, reverse_second_stdout) = tool_host::create_output();
+        let (reverse_first_target, reverse_first_stdout) = tool_host::create_output().await;
+        let (reverse_second_target, reverse_second_stdout) = tool_host::create_output().await;
         let reverse_first = rpc.invoke_and_await(
             path.to_vec(),
             raw_capable_input("order:R1:/capable-r1.bin"),
@@ -4901,22 +4980,26 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
         let (mut second_source, second_stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-        let (first_target, first_stdout) = tool_host::create_output();
-        let (second_target, second_stdout) = tool_host::create_output();
-        let first = rpc.async_invoke_and_await(
-            &path,
-            raw_capable_input("order:S1:/capable-s1.bin"),
-            Some(pump_tool_stdin(first_stdin)),
-            Some(first_target),
-            None,
-        );
-        let second = rpc.async_invoke_and_await(
-            &path,
-            raw_capable_input("order:S2:/capable-s2.bin"),
-            Some(pump_tool_stdin(second_stdin)),
-            Some(second_target),
-            None,
-        );
+        let (first_target, first_stdout) = tool_host::create_output().await;
+        let (second_target, second_stdout) = tool_host::create_output().await;
+        let first = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_capable_input("order:S1:/capable-s1.bin"),
+                Some(pump_tool_stdin(first_stdin)),
+                Some(first_target),
+                None,
+            )
+            .await;
+        let second = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_capable_input("order:S2:/capable-s2.bin"),
+                Some(pump_tool_stdin(second_stdin)),
+                Some(second_target),
+                None,
+            )
+            .await;
         assert!(
             second_source
                 .write_all(vec![Ok(b"second".to_vec())])
@@ -4938,26 +5021,30 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert!(first_results.into_iter().all(|result| result.is_ok()));
         assert_eq!(read_all(first_stdout).await, b"first");
 
-        let (dropped_target, dropped_stdout) = tool_host::create_output();
-        let dropped = rpc.async_invoke_and_await(
-            &path,
-            raw_capable_input("order:P1:/capable-dropped-async.bin"),
-            Some(raw_stdin(vec![b"dropped-async".to_vec()])),
-            Some(dropped_target),
-            None,
-        );
+        let (dropped_target, dropped_stdout) = tool_host::create_output().await;
+        let dropped = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_capable_input("order:P1:/capable-dropped-async.bin"),
+                Some(raw_stdin(vec![b"dropped-async".to_vec()])),
+                Some(dropped_target),
+                None,
+            )
+            .await;
         drop(dropped);
         drop(dropped_stdout);
         let (mut cancelled_source, cancelled_stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-        let (cancelled_target, cancelled_stdout) = tool_host::create_output();
-        let cancelled = rpc.async_invoke_and_await(
-            &path,
-            raw_capable_input("order:PN:/capable-cancelled.bin"),
-            Some(pump_tool_stdin(cancelled_stdin)),
-            Some(cancelled_target),
-            None,
-        );
+        let (cancelled_target, cancelled_stdout) = tool_host::create_output().await;
+        let cancelled = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_capable_input("order:PN:/capable-cancelled.bin"),
+                Some(pump_tool_stdin(cancelled_stdin)),
+                Some(cancelled_target),
+                None,
+            )
+            .await;
         assert!(
             cancelled_source
                 .write_all(vec![Ok(b"must-not-finish".to_vec())])
@@ -4970,10 +5057,11 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         drop(cancelled);
         drop(cancelled_stdout);
         rpc.invoke(
-            &path,
+            path.to_vec(),
             raw_capable_input("order:P2:/capable-fire.bin"),
             Some(raw_stdin(vec![b"fire".to_vec()])),
         )
+        .await
         .expect("fire-and-forget capable admission");
 
         vec![
@@ -4989,22 +5077,26 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     async fn capable_file_views(&self) -> Vec<String> {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let path = ["run-capable".to_string()];
-        let (a_target, a_stdout) = tool_host::create_output();
-        let (b_target, b_stdout) = tool_host::create_output();
-        let a = rpc.async_invoke_and_await(
-            &path,
-            raw_capable_input("file-view:a:b"),
-            Some(raw_stdin(vec![b"a".to_vec()])),
-            Some(a_target),
-            None,
-        );
-        let b = rpc.async_invoke_and_await(
-            &path,
-            raw_capable_input("file-view:b:a"),
-            Some(raw_stdin(vec![b"b".to_vec()])),
-            Some(b_target),
-            None,
-        );
+        let (a_target, a_stdout) = tool_host::create_output().await;
+        let (b_target, b_stdout) = tool_host::create_output().await;
+        let a = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_capable_input("file-view:a:b"),
+                Some(raw_stdin(vec![b"a".to_vec()])),
+                Some(a_target),
+                None,
+            )
+            .await;
+        let b = rpc
+            .async_invoke_and_await(
+                path.to_vec(),
+                raw_capable_input("file-view:b:a"),
+                Some(raw_stdin(vec![b"b".to_vec()])),
+                Some(b_target),
+                None,
+            )
+            .await;
         let results = tool_host::get_invoke_results(vec![&a, &b]).await;
         assert!(results.into_iter().all(|result| result.is_ok()));
         let (a_view, b_view) = (read_all(a_stdout), read_all(b_stdout)).join().await;
@@ -5016,14 +5108,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn capable_body_overlaps_its_caller(&self, input: Vec<u8>) -> Vec<u8> {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
-        let (target, stdout) = tool_host::create_output();
-        let body = rpc.async_invoke_and_await(
-            &["run-capable".to_string()],
-            raw_capable_input("file-write-hold:/capable-overlap.bin"),
-            Some(raw_stdin(vec![input])),
-            Some(target),
-            None,
-        );
+        let (target, stdout) = tool_host::create_output().await;
+        let body = rpc
+            .async_invoke_and_await(
+                vec!["run-capable".to_string()],
+                raw_capable_input("file-write-hold:/capable-overlap.bin"),
+                Some(raw_stdin(vec![input])),
+                Some(target),
+                None,
+            )
+            .await;
         wait_at_crash_checkpoint("caller-read-window").await;
         let seen = std::fs::read("/capable-overlap.bin").unwrap_or_else(|_| b"missing".to_vec());
         raw_result(&body)
@@ -5170,14 +5264,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn clean_stdout_then_trap(&self) {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (stdout_target, stdout) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("trap-after-clean-eof"),
-            Some(raw_stdin(Vec::new())),
-            Some(stdout_target),
-            None,
-        );
+        let (stdout_target, stdout) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("trap-after-clean-eof"),
+                Some(raw_stdin(Vec::new())),
+                Some(stdout_target),
+                None,
+            )
+            .await;
         assert_eq!(read_all(stdout).await, b"marker:");
         wait_at_crash_checkpoint("caller-observed-clean-stdout").await;
         raw_result(&result)
@@ -5272,14 +5368,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn drop_trapping_result(&self) {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (stdout_target, stdout) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("trap"),
-            Some(raw_stdin(Vec::new())),
-            Some(stdout_target),
-            None,
-        );
+        let (stdout_target, stdout) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("trap"),
+                Some(raw_stdin(Vec::new())),
+                Some(stdout_target),
+                None,
+            )
+            .await;
         drop(result);
         drop(stdout);
     }
@@ -5288,10 +5386,11 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         ToolRpc::create("streaming")
             .expect("tool RPC creation failed")
             .invoke(
-                &["run".to_string()],
+                vec!["run".to_string()],
                 raw_input("trap"),
                 Some(raw_stdin(Vec::new())),
             )
+            .await
             .expect("start fire-and-forget trapping tool");
     }
 
@@ -5303,14 +5402,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 let (source, stdin) = golem_rust::golem_agentic::wit_stream::new::<
                     Result<Vec<u8>, ByteStreamFailure>,
                 >();
-                let (stdout_target, stdout) = tool_host::create_output();
-                let result = rpc.async_invoke_and_await(
-                    &path,
-                    raw_input("echo"),
-                    Some(pump_tool_stdin(stdin)),
-                    Some(stdout_target),
-                    None,
-                );
+                let (stdout_target, stdout) = tool_host::create_output().await;
+                let result = rpc
+                    .async_invoke_and_await(
+                        path.to_vec(),
+                        raw_input("echo"),
+                        Some(pump_tool_stdin(stdin)),
+                        Some(stdout_target),
+                        None,
+                    )
+                    .await;
                 wait_at_crash_checkpoint("before-input").await;
                 drop(source);
                 drop(stdout);
@@ -5344,14 +5445,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 let _ = invocation.result().await;
             }
             "after-eof-before-terminal" => {
-                let (stdout_target, mut stdout) = tool_host::create_output();
-                let result = rpc.async_invoke_and_await(
-                    &path,
-                    raw_input("hold-after-eof"),
-                    Some(raw_stdin(vec![b"checkpoint".to_vec()])),
-                    Some(stdout_target),
-                    None,
-                );
+                let (stdout_target, mut stdout) = tool_host::create_output().await;
+                let result = rpc
+                    .async_invoke_and_await(
+                        path.to_vec(),
+                        raw_input("hold-after-eof"),
+                        Some(raw_stdin(vec![b"checkpoint".to_vec()])),
+                        Some(stdout_target),
+                        None,
+                    )
+                    .await;
                 std::fs::write("/after-eof-before-terminal.checkpoint", b"reached")
                     .expect("write caller EOF checkpoint");
                 golem_rust::oplog_commit(0).await;
@@ -5363,14 +5466,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 let (mut source, stdin) = golem_rust::golem_agentic::wit_stream::new::<
                     Result<Vec<u8>, ByteStreamFailure>,
                 >();
-                let (stdout_target, mut stdout) = tool_host::create_output();
-                let result = rpc.async_invoke_and_await(
-                    &path,
-                    raw_input("hold-after-stdout-terminal"),
-                    Some(pump_tool_stdin(stdin)),
-                    Some(stdout_target),
-                    None,
-                );
+                let (stdout_target, mut stdout) = tool_host::create_output().await;
+                let result = rpc
+                    .async_invoke_and_await(
+                        path.to_vec(),
+                        raw_input("hold-after-stdout-terminal"),
+                        Some(pump_tool_stdin(stdin)),
+                        Some(stdout_target),
+                        None,
+                    )
+                    .await;
                 assert_eq!(raw_chunk(&mut stdout).await, b"ready");
                 assert!(
                     source
@@ -5390,14 +5495,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 let (mut source, stdin) = golem_rust::golem_agentic::wit_stream::new::<
                     Result<Vec<u8>, ByteStreamFailure>,
                 >();
-                let (stdout_target, stdout) = tool_host::create_output();
-                let result = rpc.async_invoke_and_await(
-                    &path,
-                    raw_input("echo"),
-                    Some(pump_tool_stdin(stdin)),
-                    Some(stdout_target),
-                    None,
-                );
+                let (stdout_target, stdout) = tool_host::create_output().await;
+                let result = rpc
+                    .async_invoke_and_await(
+                        path.to_vec(),
+                        raw_input("echo"),
+                        Some(pump_tool_stdin(stdin)),
+                        Some(stdout_target),
+                        None,
+                    )
+                    .await;
                 assert!(
                     source
                         .write_all(vec![Ok(b"checkpoint".to_vec())])
@@ -5442,14 +5549,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let command = ["run-capable".to_string()];
         let (mut source, stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
-        let (stdout_target, stdout) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &command,
-            raw_capable_input("/must-not-finish.bin"),
-            Some(pump_tool_stdin(stdin)),
-            Some(stdout_target),
-            None,
-        );
+        let (stdout_target, stdout) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                command.to_vec(),
+                raw_capable_input("/must-not-finish.bin"),
+                Some(pump_tool_stdin(stdin)),
+                Some(stdout_target),
+                None,
+            )
+            .await;
         assert!(source.write_all(vec![Ok(input)]).await.is_empty());
         wait_at_crash_checkpoint("capable-open-input").await;
         result.cancel();
@@ -5461,14 +5570,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     async fn hold_capable_checkpoint(&self, path: String, input: Vec<u8>) {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let command = ["run-capable".to_string()];
-        let (stdout_target, stdout) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &command,
-            raw_capable_input(&path),
-            Some(raw_stdin(vec![input])),
-            Some(stdout_target),
-            None,
-        );
+        let (stdout_target, stdout) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                command.to_vec(),
+                raw_capable_input(&path),
+                Some(raw_stdin(vec![input])),
+                Some(stdout_target),
+                None,
+            )
+            .await;
         let _ = raw_result(&result).await;
         drop(stdout);
     }
@@ -5513,14 +5624,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn hold_completed_reconstruction_barrier(&self) {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (stdout_target, stdout) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("historical-reconstruction-gate"),
-            Some(raw_stdin(Vec::new())),
-            Some(stdout_target),
-            None,
-        );
+        let (stdout_target, stdout) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("historical-reconstruction-gate"),
+                Some(raw_stdin(Vec::new())),
+                Some(stdout_target),
+                None,
+            )
+            .await;
         assert!(read_all(stdout).await.is_empty());
         raw_result(&result)
             .await
@@ -5595,14 +5708,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn hold_completed_reconstruction_before_exclusive_clock(&self) {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (stdout_target, stdout) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("historical-reconstruction-exclusive"),
-            Some(closed_raw_stdin()),
-            Some(stdout_target),
-            None,
-        );
+        let (stdout_target, stdout) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("historical-reconstruction-exclusive"),
+                Some(closed_raw_stdin()),
+                Some(stdout_target),
+                None,
+            )
+            .await;
         let tool = async {
             assert!(read_all(stdout).await.is_empty());
             raw_result(&result)
@@ -5617,14 +5732,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn hold_entity_custom_root_reconstruction_before_exclusive_clock(&self) {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (stdout_target, stdout) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("entity-custom-root"),
-            Some(closed_raw_stdin()),
-            Some(stdout_target),
-            None,
-        );
+        let (stdout_target, stdout) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("entity-custom-root"),
+                Some(closed_raw_stdin()),
+                Some(stdout_target),
+                None,
+            )
+            .await;
         let tool = async {
             assert!(read_all(stdout).await.is_empty());
             raw_result(&result)
@@ -5679,17 +5796,19 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn hold_completed_reconstruction_before_incomplete_custom(&self) {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (stdout_target, stdout) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("historical-reconstruction-exclusive"),
-            Some(raw_stdin(vec![
-                b"reconstruction-left".to_vec(),
-                b"reconstruction-right".to_vec(),
-            ])),
-            Some(stdout_target),
-            None,
-        );
+        let (stdout_target, stdout) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("historical-reconstruction-exclusive"),
+                Some(raw_stdin(vec![
+                    b"reconstruction-left".to_vec(),
+                    b"reconstruction-right".to_vec(),
+                ])),
+                Some(stdout_target),
+                None,
+            )
+            .await;
         assert!(read_all(stdout).await.is_empty());
         let tool = async {
             raw_result(&result)
@@ -5726,17 +5845,19 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         // caller Store performs its own checkpoint HTTP request and TCP gate, so the two
         // Stores record interleaved positional entries against the same oplog.
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (stdout_target, stdout) = tool_host::create_output();
-        let result = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input("historical-reconstruction-gate"),
-            Some(raw_stdin(vec![
-                b"reconstruction-left".to_vec(),
-                b"reconstruction-right".to_vec(),
-            ])),
-            Some(stdout_target),
-            None,
-        );
+        let (stdout_target, stdout) = tool_host::create_output().await;
+        let result = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input("historical-reconstruction-gate"),
+                Some(raw_stdin(vec![
+                    b"reconstruction-left".to_vec(),
+                    b"reconstruction-right".to_vec(),
+                ])),
+                Some(stdout_target),
+                None,
+            )
+            .await;
         assert!(read_all(stdout).await.is_empty());
         let tool = async {
             raw_result(&result)

@@ -396,6 +396,9 @@ where
         .await?;
     }
     ctx.process_pending_replay_events().await?;
+    if executed_live && let Some(hook) = ctx.replay_admission_hook() {
+        hook.after_live_runtime_card_audit(start).await;
+    }
 
     Ok(Ok(created))
 }

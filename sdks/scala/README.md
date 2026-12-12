@@ -44,8 +44,8 @@ considering this broader access.
 
 ## Runtime tool reflection
 
-`golem.reflection.Reflection.getToolType(name)` and `getAllToolTypes()` discover tools visible to
-the calling component. `ToolType.command(path)` resolves aliases to a canonical command path and
+`golem.reflection.Reflection.getToolType(name)` and `getAllToolTypes()` return `Future`s that
+discover tools visible to the calling component. `ToolType.command(path)` resolves aliases to a canonical command path and
 returns the selected arguments, input schema, result schema, and declared errors in an `Either`.
 Use `ToolCommand.invokeJson` for canonical JSON or `invokeValue` for schema-native values. Both
 validate inputs before opening RPC and check declared results after invocation.

@@ -922,11 +922,11 @@ for (const imported of WebAssembly.Module.imports(module)) {
         }
         case "[resource-drop]tool-rpc":
           return
-        case "create-output": {
+        case "[async-lower]create-output": {
           const resultPtr = args[0]
           memory.setInt32(resultPtr, toolNextOutput++, true)
           memory.setInt32(resultPtr + 4, toolNextOutput++, true)
-          return
+          return 2
         }
         case "[async-lower][stream-read-0]create-output": {
           if (toolHostMode === 8 && !toolOutputReads.has(args[0])) {
@@ -946,8 +946,9 @@ for (const imported of WebAssembly.Module.imports(module)) {
         case "[stream-drop-readable-0]create-output":
           resourceDrops["tool-output-readable"]++
           return
-        case "[method]tool-rpc.async-invoke-and-await":
-          return 2001
+        case "[async-lower][method]tool-rpc.async-invoke-and-await":
+          memory.setInt32(args[1], 2001, true)
+          return 2
         case "[method]future-invoke-result.cancel":
           resourceDrops["future-invoke-result-cancel"]++
           return

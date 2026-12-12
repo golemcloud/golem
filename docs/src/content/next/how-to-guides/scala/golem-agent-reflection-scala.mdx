@@ -98,33 +98,34 @@ def invokeDiscoveredToolDynamically(
   toolName: String,
   path: List[String],
   json: Json
-)(using ExecutionContext): Future[Either[String, Option[Json]]] = {
-  val prepared = for {
-    tool    <- Reflection.getToolType(toolName).left.map(_.toString)
-    command <- tool.command(path).left.map(_.toString)
-    input   <- command.packJson(json).left.map(_.toString)
-  } yield (tool, command, TypedSchemaValue(command.inputSchema.graph, input))
+)(using ExecutionContext): Future[Either[String, Option[Json]]] =
+  Reflection.getToolType(toolName).flatMap { found =>
+    val prepared = for {
+      tool    <- found.left.map(_.toString)
+      command <- tool.command(path).left.map(_.toString)
+      input   <- command.packJson(json).left.map(_.toString)
+    } yield (tool, command, TypedSchemaValue(command.inputSchema.graph, input))
 
-  prepared match {
-    case Left(error) => Future.successful(Left(error))
-    case Right((tool, command, input)) =>
-      new DynamicToolClient(tool.lookupName).invoke(command.path, input).map {
-        case Left(error) => Left(error.toString)
-        case Right(raw)  =>
-          (command.result, raw.result) match {
-            case (None, None) => Right(None)
-            case (Some(schema), Some(output)) =>
-              schema
-                .validateValue(output.value)
-                .left
-                .map(_.map(_.message).mkString("; "))
-                .flatMap(_ => schema.unpackJson(output.value).left.map(_.message))
-                .map(Some(_))
-            case _ => Left("missing or unexpected tool result")
-          }
-      }
+    prepared match {
+      case Left(error) => Future.successful(Left(error))
+      case Right((tool, command, input)) =>
+        new DynamicToolClient(tool.lookupName).invoke(command.path, input).map {
+          case Left(error) => Left(error.toString)
+          case Right(raw)  =>
+            (command.result, raw.result) match {
+              case (None, None) => Right(None)
+              case (Some(schema), Some(output)) =>
+                schema
+                  .validateValue(output.value)
+                  .left
+                  .map(_.map(_.message).mkString("; "))
+                  .flatMap(_ => schema.unpackJson(output.value).left.map(_.message))
+                  .map(Some(_))
+              case _ => Left("missing or unexpected tool result")
+            }
+        }
+    }
   }
-}
 ```
 
 Moving `tool.lookupName`, `command.path`, and schema values into

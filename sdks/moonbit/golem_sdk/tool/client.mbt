@@ -433,7 +433,7 @@ pub fn ToolClient::drop(self : ToolClient) -> Unit {
 }
 
 ///|
-pub fn[E] ToolClient::start(
+pub async fn[E] ToolClient::start(
   self : ToolClient,
   command_path : Array[String],
   input : @types.TypedSchemaValue,
@@ -484,7 +484,7 @@ pub fn[E] ToolClient::start(
 }
 
 ///|
-pub fn[E] ToolClient::trigger(
+pub async fn[E] ToolClient::trigger(
   self : ToolClient,
   command_path : Array[String],
   input : @model.TypedSchemaValue,

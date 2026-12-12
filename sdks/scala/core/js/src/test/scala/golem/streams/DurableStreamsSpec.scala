@@ -205,10 +205,10 @@ object DurableStreamsSpec extends ZIOSpecDefault {
                       )
                     )
           constructedBeforeRead = resources("readers").length == 1 && reads == 0
-          first  <- stream.pull()
-          second <- stream.pull()
-          eof    <- stream.pull()
-          _      <- stream.close()
+          first                <- stream.pull()
+          second               <- stream.pull()
+          eof                  <- stream.pull()
+          _                    <- stream.close()
         } yield {
           val resource = resources("readers")(0)
           val requests = resource.requests.asInstanceOf[js.Array[js.Dynamic]]
@@ -260,7 +260,11 @@ object DurableStreamsSpec extends ZIOSpecDefault {
         )
         for {
           stream <- DurableStreams.json[Int](url, auth = Some(secret))
-          first  <- stream.pull(); second <- stream.pull(); _ <- stream.close()
+          first  <-
+            stream.pull();
+          second <-
+            stream.pull();
+          _ <- stream.close()
         } yield assertTrue(
           first.contains(1),
           second.contains(2),
@@ -352,9 +356,9 @@ object DurableStreamsSpec extends ZIOSpecDefault {
           y      <- DurableStreams.jsonWriter[Int](url + "/other", DurableStreamProducer("b", 6, 7))
           readers = resources("readers").toVector
           writers = resources("writers").toVector
-          _     <- a.close(); _   <- a.close(); _   <- b.close()
-          _     <- x.dispose(); _ <- x.dispose(); _ <- y.dispose()
-          error <- x.append(Vector(1.toByte)).failed
+          _      <- a.close(); _   <- a.close(); _   <- b.close()
+          _      <- x.dispose(); _ <- x.dispose(); _ <- y.dispose()
+          error  <- x.append(Vector(1.toByte)).failed
         } yield assertTrue(
           readers.size == 2,
           writers.size == 2,
@@ -398,12 +402,12 @@ object DurableStreamsSpec extends ZIOSpecDefault {
                       retry = DurableStreamRetry(maxRetries = 0)
                     )
           constructedBeforeAppend = resources("writers").length == 1 && calls == 0
-          _        <- writer.append(values).failed
-          _         = values(0) = 3L
-          rejected <- writer.append(Vector(99L)).failed
-          retried  <- writer.retryPending()
-          closed   <- writer.close()
-          _        <- writer.dispose()
+          _                      <- writer.append(values).failed
+          _                       = values(0) = 3L
+          rejected               <- writer.append(Vector(99L)).failed
+          retried                <- writer.retryPending()
+          closed                 <- writer.close()
+          _                      <- writer.dispose()
         } yield {
           val resource = resources("writers")(0)
           val requests = resource.requests.asInstanceOf[js.Array[js.Dynamic]].toVector

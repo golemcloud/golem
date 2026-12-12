@@ -161,7 +161,7 @@ object ToolRpcErrorSpec extends ZIOSpecDefault {
       val transport = new JsWireToolRpcTransport(
         null.asInstanceOf[ToolHostApi.RawToolRpc],
         _ => Future.failed(new RuntimeException("codec failed")),
-        () => (null.asInstanceOf[ToolHostApi.RawToolOutput], stream)
+        () => Future.successful((null.asInstanceOf[ToolHostApi.RawToolOutput], stream))
       )
       val started = transport
         .start(Nil, null.asInstanceOf[WitTypedSchemaValue], None, stdout = true, stderr = false)

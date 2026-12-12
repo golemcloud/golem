@@ -652,6 +652,17 @@ impl SharedTally for SharedTallyImpl {
                         );
                         Ok(vec![agent_id.uuid.to_string()])
                     }
+                    "tool-all" | "tool-get" | "tool-create-stdin" | "tool-create-output" => {
+                        use golem_rust::golem_agentic::golem::tool::host;
+                        match lookup.as_str() {
+                            "tool-all" => drop(host::get_all_tools().await),
+                            "tool-get" => drop(host::get_tool("discovery-missing".into()).await),
+                            "tool-create-stdin" => drop(host::create_stdin().await),
+                            "tool-create-output" => drop(host::create_output().await),
+                            _ => unreachable!(),
+                        }
+                        Ok(vec![agent_id.uuid.to_string()])
+                    }
                     lookup if lookup.starts_with("api-resolve-component:") => {
                         let name = &lookup["api-resolve-component:".len()..];
                         Ok(golem_rust::resolve_component_id(name)

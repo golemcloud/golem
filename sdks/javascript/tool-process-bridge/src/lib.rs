@@ -5,6 +5,7 @@ use futures::{
     FutureExt,
     future::{Either, select},
 };
+use golem_rust::wasip3::wit_bindgen::rt::async_support::block_on;
 use golem_rust::{
     bindings::golem::tool::{host, streams},
     golem_schema::tool::{
@@ -127,7 +128,7 @@ fn prepare_command<'js>(
     args: Vec<String>,
     variables: Vec<List<(String, String)>>,
 ) -> rquickjs::Result<Value<'js>> {
-    let Some(registered) = host::get_tool(&name) else {
+    let Some(registered) = block_on(host::get_tool(name.clone())) else {
         return Ok(Value::new_undefined(ctx));
     };
     let tool =
@@ -202,7 +203,7 @@ fn create_input(ctx: Ctx<'_>, bytes: Option<TypedArray<'_, u8>>) -> rquickjs::Re
                 .ok_or_else(|| error(&ctx, "detached stdin buffer"))
         })
         .transpose()?;
-    let (writer, source, closed) = host::create_stdin();
+    let (writer, source, closed) = block_on(host::create_stdin());
     let closed = if bytes.is_some() {
         drop(closed);
         None
@@ -221,7 +222,7 @@ fn create_input(ctx: Ctx<'_>, bytes: Option<TypedArray<'_, u8>>) -> rquickjs::Re
 
 #[rquickjs::function]
 fn create_output(max: Option<f64>) -> Output {
-    let (target, reader) = host::create_output();
+    let (target, reader) = block_on(host::create_output());
     // JavaScript limits can exceed a 32-bit usize; any limit beyond it is unbounded.
     let max = max.map(|max| {
         if max.is_finite() && max >= 0.0 {
@@ -278,8 +279,13 @@ fn invoke(
     }
     let rpc =
         host::ToolRpc::create(&command.name).map_err(|reason| rejected(&ctx, &command, reason))?;
-    let future =
-        rpc.async_invoke_and_await(&command.path, value, source, stdout_target, stderr_target);
+    let future = block_on(rpc.async_invoke_and_await(
+        command.path.clone(),
+        value,
+        source,
+        stdout_target,
+        stderr_target,
+    ));
     Ok(Process {
         inner: Some(Rc::new(Call {
             _rpc: rpc,
@@ -733,7 +739,7 @@ fn collect_sync<'js>(
     let call = process
         .inner
         .ok_or_else(|| error(&ctx, "tool process disposed"))?;
-    let collected = golem_rust::wasip3::wit_bindgen::rt::async_support::block_on(collect_inner(
+    let collected = block_on(collect_inner(
         call.clone(),
         timeout,
         true,

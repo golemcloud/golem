@@ -290,7 +290,7 @@ describe('public bridge runtime', () => {
 
     bridge.createToolClientTransport('empty-stdin-chunk').start([], {} as never, source, false);
 
-    expect(callOrder).toEqual(['stdin', 'result']);
+    await vi.waitFor(() => expect(callOrder).toEqual(['stdin', 'result']));
     await vi.waitFor(() => expect(writer.finish).toHaveBeenCalledOnce());
     expect(writer.write).toHaveBeenCalledOnce();
     expect(writer.write).toHaveBeenCalledWith(Uint8Array.of(1, 2));

@@ -8,7 +8,6 @@ import {
   "golemcloud/golem_sdk/config",
   "golemcloud/golem_sdk/http",
   "golemcloud/golem_sdk/interface/golem/agent/common",
-  "golemcloud/golem_sdk/interface/golem/agent/host",
   "golemcloud/golem_sdk/interface/wasi/clocks/system-clock",
   "golemcloud/golem_sdk/multimodal",
   "golemcloud/golem_sdk/permissions",
@@ -21,59 +20,9 @@ import {
 }
 
 // Values
-pub fn cabi_realloc(Int32, Int32, Int32, Int32) -> Int32
-
 pub fn collect_app_config_overrides(AppConfigOverride, Array[String]) -> Array[@common.TypedAgentConfigValue] raise @common.AgentError
 
 pub fn collect_database_config_overrides(DatabaseConfigOverride, Array[String]) -> Array[@common.TypedAgentConfigValue] raise @common.AgentError
-
-pub fn wasmExportAsyncInitialize(Int32, Int32, Int32) -> Int32
-
-pub fn wasmExportAsyncInvokeGolemAgentGuest(Int32, Int32, Int32) -> Int32
-
-pub fn wasmExportAsyncInvokeGolemToolGuest(Int32, Int32, Int32) -> Int32
-
-pub fn wasmExportAsyncInvokeToolMiddleware(Int32, Int32, Int32) -> Int32
-
-pub fn wasmExportAsyncLoad(Int32, Int32, Int32) -> Int32
-
-pub fn wasmExportAsyncSave(Int32, Int32, Int32) -> Int32
-
-pub fn wasmExportDiscoverAgentTypes() -> Int32
-
-pub fn wasmExportDiscoverAgentTypesPostReturn(Int32) -> Unit
-
-pub fn wasmExportDiscoverToolMiddlewares() -> Int32
-
-pub fn wasmExportDiscoverToolMiddlewaresPostReturn(Int32) -> Unit
-
-pub fn wasmExportDiscoverTools() -> Int32
-
-pub fn wasmExportDiscoverToolsPostReturn(Int32) -> Unit
-
-pub fn wasmExportGetDefinition() -> Int32
-
-pub fn wasmExportGetDefinitionPostReturn(Int32) -> Unit
-
-pub fn wasmExportGetTool(Int32, Int32) -> Int32
-
-pub fn wasmExportGetToolMiddleware(Int32, Int32) -> Int32
-
-pub fn wasmExportGetToolMiddlewarePostReturn(Int32) -> Unit
-
-pub fn wasmExportGetToolPostReturn(Int32) -> Unit
-
-pub fn wasmExportInitialize(Int32, Int32, Int32, Int32, Int32) -> Int32
-
-pub fn wasmExportInvokeGolemAgentGuest(Int32, Int32, Int32, Int32, Int32) -> Int32
-
-pub fn wasmExportInvokeGolemToolGuest(Int32) -> Int32
-
-pub fn wasmExportInvokeToolMiddleware(Int32) -> Int32
-
-pub fn wasmExportLoad(Int32, Int32, Int32, Int32, Int32, Int32, Int32) -> Int32
-
-pub fn wasmExportSave() -> Int32
 
 // Errors
 
@@ -107,7 +56,7 @@ pub async fn AuditLogClient::bind_self() -> Self
 pub async fn AuditLogClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn AuditLogClient::drop(Self) -> Unit
 pub fn AuditLogClient::get_add_entry_invocation(@rpc.InvocationId) -> @rpc.Invocation[Unit]
-pub fn AuditLogClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn AuditLogClient::get_by_id(@schema.AgentId) -> Self
 pub async fn AuditLogClient::get_creator(Self, scope_card? : @permissions.ScopeCard) -> String
 pub async fn AuditLogClient::get_entries(Self, scope_card? : @permissions.ScopeCard) -> Array[String]
 pub fn AuditLogClient::get_get_creator_invocation(@rpc.InvocationId) -> @rpc.Invocation[String]
@@ -122,7 +71,7 @@ pub fn AuditLogClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> 
 pub async fn AuditLogClient::trigger_add_entry(Self, String) -> @rpc.Invocation[Unit]
 pub async fn AuditLogClient::trigger_get_creator(Self) -> @rpc.Invocation[String]
 pub async fn AuditLogClient::trigger_get_entries(Self) -> @rpc.Invocation[Array[String]]
-pub fn AuditLogClient::upsert(String) -> Self raise
+pub async fn AuditLogClient::upsert(String) -> Self
 
 pub(all) struct AuditLogConstructor {
   name : String
@@ -213,7 +162,7 @@ pub fn CanonicalGrep::replace(Bool, CanonicalGrepColorMode, String, String, Arra
 pub(all) struct CanonicalGrepClient {
   client : @tool.ToolClient
 }
-pub fn CanonicalGrepClient::canonical_grep(Self, Bool, CanonicalGrepColorMode, String, Array[String], UInt32?, Array[@schema.Path], @async-core.Stream[Byte]) -> Result[@tool.TypedToolInvocation[Array[CanonicalGrepHit], CanonicalGrepError], @tool.ToolError[CanonicalGrepError]]
+pub async fn CanonicalGrepClient::canonical_grep(Self, Bool, CanonicalGrepColorMode, String, Array[String], UInt32?, Array[@schema.Path], @async-core.Stream[Byte]) -> Result[@tool.TypedToolInvocation[Array[CanonicalGrepHit], CanonicalGrepError], @tool.ToolError[CanonicalGrepError]]
 pub fn CanonicalGrepClient::drop(Self) -> Unit
 pub fn CanonicalGrepClient::new() -> Self
 pub fn CanonicalGrepClient::new_for(String) -> Self
@@ -291,7 +240,7 @@ pub async fn ConfiguredAgentClient::agent_id(Self) -> @schema.AgentId
 pub async fn ConfiguredAgentClient::bind_self() -> Self
 pub async fn ConfiguredAgentClient::create(keyed? : Bool, config? : AppConfigOverride, env? : Array[(String, String)]) -> Self
 pub fn ConfiguredAgentClient::drop(Self) -> Unit
-pub fn ConfiguredAgentClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn ConfiguredAgentClient::get_by_id(@schema.AgentId) -> Self
 pub fn ConfiguredAgentClient::get_get_request_count_invocation(@rpc.InvocationId) -> @rpc.Invocation[UInt64]
 pub fn ConfiguredAgentClient::get_handle_request_invocation(@rpc.InvocationId) -> @rpc.Invocation[Unit]
 pub async fn ConfiguredAgentClient::get_request_count(Self, scope_card? : @permissions.ScopeCard) -> UInt64
@@ -308,7 +257,7 @@ pub async fn ConfiguredAgentClient::settings(Self, scope_card? : @permissions.Sc
 pub async fn ConfiguredAgentClient::trigger_get_request_count(Self) -> @rpc.Invocation[UInt64]
 pub async fn ConfiguredAgentClient::trigger_handle_request(Self) -> @rpc.Invocation[Unit]
 pub async fn ConfiguredAgentClient::trigger_settings(Self) -> @rpc.Invocation[String]
-pub fn ConfiguredAgentClient::upsert() -> Self raise
+pub async fn ConfiguredAgentClient::upsert() -> Self
 
 #derive(@json.FromJson, @json.ToJson)
 type Counter
@@ -324,7 +273,7 @@ pub async fn CounterClient::bind_self() -> Self
 pub async fn CounterClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub async fn CounterClient::decrement(Self, scope_card? : @permissions.ScopeCard) -> Unit
 pub fn CounterClient::drop(Self) -> Unit
-pub fn CounterClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn CounterClient::get_by_id(@schema.AgentId) -> Self
 pub fn CounterClient::get_decrement_invocation(@rpc.InvocationId) -> @rpc.Invocation[Unit]
 pub fn CounterClient::get_get_value_invocation(@rpc.InvocationId) -> @rpc.Invocation[UInt64]
 pub fn CounterClient::get_increment_invocation(@rpc.InvocationId) -> @rpc.Invocation[Unit]
@@ -340,7 +289,7 @@ pub fn CounterClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> U
 pub async fn CounterClient::trigger_decrement(Self) -> @rpc.Invocation[Unit]
 pub async fn CounterClient::trigger_get_value(Self) -> @rpc.Invocation[UInt64]
 pub async fn CounterClient::trigger_increment(Self) -> @rpc.Invocation[Unit]
-pub fn CounterClient::upsert(String) -> Self raise
+pub async fn CounterClient::upsert(String) -> Self
 
 pub(all) struct DatabaseConfig {
   host : String
@@ -370,7 +319,7 @@ pub async fn FileOwnerClient::agent_id(Self) -> @schema.AgentId
 pub async fn FileOwnerClient::bind_self() -> Self
 pub async fn FileOwnerClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn FileOwnerClient::drop(Self) -> Unit
-pub fn FileOwnerClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn FileOwnerClient::get_by_id(@schema.AgentId) -> Self
 pub fn FileOwnerClient::get_update_invocation(@rpc.InvocationId) -> @rpc.Invocation[Unit]
 pub async fn FileOwnerClient::schedule_update(Self, @system-clock.Instant, String) -> @rpc.Invocation[Unit]
 pub async fn[T] FileOwnerClient::scoped_create(String, keyed? : Bool, env? : Array[(String, String)], async (Self) -> T) -> T
@@ -379,7 +328,7 @@ pub async fn[T] FileOwnerClient::scoped_upsert(String, async (Self) -> T) -> T
 pub fn FileOwnerClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub async fn FileOwnerClient::trigger_update(Self, String) -> @rpc.Invocation[Unit]
 pub async fn FileOwnerClient::update(Self, String, scope_card? : @permissions.ScopeCard) -> Unit
-pub fn FileOwnerClient::upsert(String) -> Self raise
+pub async fn FileOwnerClient::upsert(String) -> Self
 
 type MoonBitReflectionTest
 pub fn MoonBitReflectionTest::canonical_values(Int64, UInt64, @schema.Duration, @schema.Quantity[ReflectionMeters], String?) -> String
@@ -406,7 +355,7 @@ pub async fn MoonBitToolReflectionCallerClient::canonical_round_trip(Self, scope
 pub async fn MoonBitToolReflectionCallerClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn MoonBitToolReflectionCallerClient::drop(Self) -> Unit
 pub fn MoonBitToolReflectionCallerClient::get_agent_round_trip_invocation(@rpc.InvocationId) -> @rpc.Invocation[String]
-pub fn MoonBitToolReflectionCallerClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn MoonBitToolReflectionCallerClient::get_by_id(@schema.AgentId) -> Self
 pub fn MoonBitToolReflectionCallerClient::get_canonical_round_trip_invocation(@rpc.InvocationId) -> @rpc.Invocation[String]
 pub fn MoonBitToolReflectionCallerClient::get_optional_round_trip_invocation(@rpc.InvocationId) -> @rpc.Invocation[String]
 pub fn MoonBitToolReflectionCallerClient::get_principal_round_trip_invocation(@rpc.InvocationId) -> @rpc.Invocation[String]
@@ -428,7 +377,7 @@ pub async fn MoonBitToolReflectionCallerClient::trigger_canonical_round_trip(Sel
 pub async fn MoonBitToolReflectionCallerClient::trigger_optional_round_trip(Self) -> @rpc.Invocation[String]
 pub async fn MoonBitToolReflectionCallerClient::trigger_principal_round_trip(Self) -> @rpc.Invocation[String]
 pub async fn MoonBitToolReflectionCallerClient::trigger_round_trip(Self) -> @rpc.Invocation[String]
-pub fn MoonBitToolReflectionCallerClient::upsert(String) -> Self raise
+pub async fn MoonBitToolReflectionCallerClient::upsert(String) -> Self
 
 type MoonBitToolStreamingCaller
 pub async fn MoonBitToolStreamingCaller::marker_before_eof(Self, Bytes) -> UInt64
@@ -440,7 +389,7 @@ pub async fn MoonBitToolStreamingCallerClient::agent_id(Self) -> @schema.AgentId
 pub async fn MoonBitToolStreamingCallerClient::bind_self() -> Self
 pub async fn MoonBitToolStreamingCallerClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn MoonBitToolStreamingCallerClient::drop(Self) -> Unit
-pub fn MoonBitToolStreamingCallerClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn MoonBitToolStreamingCallerClient::get_by_id(@schema.AgentId) -> Self
 pub fn MoonBitToolStreamingCallerClient::get_marker_before_eof_invocation(@rpc.InvocationId) -> @rpc.Invocation[UInt64]
 pub async fn MoonBitToolStreamingCallerClient::marker_before_eof(Self, Bytes, scope_card? : @permissions.ScopeCard) -> UInt64
 pub async fn MoonBitToolStreamingCallerClient::schedule_marker_before_eof(Self, @system-clock.Instant, Bytes) -> @rpc.Invocation[UInt64]
@@ -449,7 +398,7 @@ pub async fn[T] MoonBitToolStreamingCallerClient::scoped_get_by_id(@schema.Agent
 pub async fn[T] MoonBitToolStreamingCallerClient::scoped_upsert(String, async (Self) -> T) -> T
 pub fn MoonBitToolStreamingCallerClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub async fn MoonBitToolStreamingCallerClient::trigger_marker_before_eof(Self, Bytes) -> @rpc.Invocation[UInt64]
-pub fn MoonBitToolStreamingCallerClient::upsert(String) -> Self raise
+pub async fn MoonBitToolStreamingCallerClient::upsert(String) -> Self
 
 pub(all) struct MoonbitReflectionTestClient {
   client : @tool.ToolClient
@@ -467,7 +416,7 @@ pub(all) struct MoonbitStreamingClient {
 pub fn MoonbitStreamingClient::drop(Self) -> Unit
 pub fn MoonbitStreamingClient::new() -> Self
 pub fn MoonbitStreamingClient::new_for(String) -> Self
-pub fn MoonbitStreamingClient::stream(Self, String, @async-core.Stream[Byte]) -> Result[@tool.TypedToolInvocation[UInt64, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn MoonbitStreamingClient::stream(Self, String, @async-core.Stream[Byte]) -> Result[@tool.TypedToolInvocation[UInt64, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
 
 type MultipartIndex
 pub fn MultipartIndex::append(Self, Bytes) -> Int32
@@ -483,7 +432,7 @@ pub async fn MultipartIndexClient::bind_self() -> Self
 pub async fn MultipartIndexClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn MultipartIndexClient::drop(Self) -> Unit
 pub fn MultipartIndexClient::get_append_invocation(@rpc.InvocationId) -> @rpc.Invocation[Int32]
-pub fn MultipartIndexClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn MultipartIndexClient::get_by_id(@schema.AgentId) -> Self
 pub fn MultipartIndexClient::get_read_index_invocation(@rpc.InvocationId) -> @rpc.Invocation[(Int32, Bytes)]
 pub async fn MultipartIndexClient::read_index(Self, scope_card? : @permissions.ScopeCard) -> (Int32, Bytes)
 pub async fn MultipartIndexClient::schedule_append(Self, @system-clock.Instant, Bytes) -> @rpc.Invocation[Int32]
@@ -494,7 +443,7 @@ pub async fn[T] MultipartIndexClient::scoped_upsert(String, async (Self) -> T) -
 pub fn MultipartIndexClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub async fn MultipartIndexClient::trigger_append(Self, Bytes) -> @rpc.Invocation[Int32]
 pub async fn MultipartIndexClient::trigger_read_index(Self) -> @rpc.Invocation[(Int32, Bytes)]
-pub fn MultipartIndexClient::upsert(String) -> Self raise
+pub async fn MultipartIndexClient::upsert(String) -> Self
 
 #derive(Eq, @json.FromJson, @json.ToJson)
 pub(all) enum Priority {
@@ -523,7 +472,7 @@ pub async fn RpcExampleAgentClient::bind_self() -> Self
 pub async fn RpcExampleAgentClient::counter_rpc_example(Self, scope_card? : @permissions.ScopeCard) -> UInt64
 pub async fn RpcExampleAgentClient::create(keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn RpcExampleAgentClient::drop(Self) -> Unit
-pub fn RpcExampleAgentClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn RpcExampleAgentClient::get_by_id(@schema.AgentId) -> Self
 pub fn RpcExampleAgentClient::get_counter_rpc_example_invocation(@rpc.InvocationId) -> @rpc.Invocation[UInt64]
 pub fn RpcExampleAgentClient::get_get_last_value_invocation(@rpc.InvocationId) -> @rpc.Invocation[UInt64]
 pub async fn RpcExampleAgentClient::get_last_value(Self, scope_card? : @permissions.ScopeCard) -> UInt64
@@ -539,7 +488,7 @@ pub async fn RpcExampleAgentClient::task_rpc_example(Self, scope_card? : @permis
 pub async fn RpcExampleAgentClient::trigger_counter_rpc_example(Self) -> @rpc.Invocation[UInt64]
 pub async fn RpcExampleAgentClient::trigger_get_last_value(Self) -> @rpc.Invocation[UInt64]
 pub async fn RpcExampleAgentClient::trigger_task_rpc_example(Self) -> @rpc.Invocation[UInt64]
-pub fn RpcExampleAgentClient::upsert() -> Self raise
+pub async fn RpcExampleAgentClient::upsert() -> Self
 
 type Site
 pub fn Site::describe(Self) -> String raise @http.OpenApiJsonError
@@ -574,7 +523,7 @@ pub async fn TaskManagerClient::bind_self() -> Self
 pub async fn TaskManagerClient::create(keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn TaskManagerClient::drop(Self) -> Unit
 pub fn TaskManagerClient::get_add_task_invocation(@rpc.InvocationId) -> @rpc.Invocation[UInt64]
-pub fn TaskManagerClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn TaskManagerClient::get_by_id(@schema.AgentId) -> Self
 pub async fn TaskManagerClient::get_by_priority(Self, Priority, scope_card? : @permissions.ScopeCard) -> Array[TaskInfo]
 pub fn TaskManagerClient::get_get_by_priority_invocation(@rpc.InvocationId) -> @rpc.Invocation[Array[TaskInfo]]
 pub fn TaskManagerClient::get_get_tasks_invocation(@rpc.InvocationId) -> @rpc.Invocation[Array[TaskInfo]]
@@ -589,7 +538,7 @@ pub fn TaskManagerClient::set_default_scope_card(Self, @permissions.ScopeCard?) 
 pub async fn TaskManagerClient::trigger_add_task(Self, TaskInfo) -> @rpc.Invocation[UInt64]
 pub async fn TaskManagerClient::trigger_get_by_priority(Self, Priority) -> @rpc.Invocation[Array[TaskInfo]]
 pub async fn TaskManagerClient::trigger_get_tasks(Self) -> @rpc.Invocation[Array[TaskInfo]]
-pub fn TaskManagerClient::upsert() -> Self raise
+pub async fn TaskManagerClient::upsert() -> Self
 
 pub(all) enum TextOrImage {
   Text(String)
@@ -617,7 +566,7 @@ pub async fn VisionAgentClient::describe(Self, String, @multimodal.Multimodal[Te
 pub fn VisionAgentClient::drop(Self) -> Unit
 pub async fn VisionAgentClient::echo(Self, @multimodal.Multimodal[TextOrImage], scope_card? : @permissions.ScopeCard) -> @multimodal.Multimodal[TextOrImage]
 pub fn VisionAgentClient::get_analyze_invocation(@rpc.InvocationId) -> @rpc.Invocation[String]
-pub fn VisionAgentClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn VisionAgentClient::get_by_id(@schema.AgentId) -> Self
 pub async fn VisionAgentClient::get_count(Self, scope_card? : @permissions.ScopeCard) -> UInt64
 pub fn VisionAgentClient::get_describe_invocation(@rpc.InvocationId) -> @rpc.Invocation[String]
 pub fn VisionAgentClient::get_echo_invocation(@rpc.InvocationId) -> @rpc.Invocation[@multimodal.Multimodal[TextOrImage]]
@@ -634,7 +583,7 @@ pub async fn VisionAgentClient::trigger_analyze(Self, @multimodal.Multimodal[Tex
 pub async fn VisionAgentClient::trigger_describe(Self, String, @multimodal.Multimodal[TextOrImage]) -> @rpc.Invocation[String]
 pub async fn VisionAgentClient::trigger_echo(Self, @multimodal.Multimodal[TextOrImage]) -> @rpc.Invocation[@multimodal.Multimodal[TextOrImage]]
 pub async fn VisionAgentClient::trigger_get_count(Self) -> @rpc.Invocation[UInt64]
-pub fn VisionAgentClient::upsert() -> Self raise
+pub async fn VisionAgentClient::upsert() -> Self
 
 pub(all) struct WeatherAgent {
   city : String
@@ -651,7 +600,7 @@ pub async fn WeatherAgentClient::agent_id(Self) -> @schema.AgentId
 pub async fn WeatherAgentClient::bind_self() -> Self
 pub async fn WeatherAgentClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn WeatherAgentClient::drop(Self) -> Unit
-pub fn WeatherAgentClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn WeatherAgentClient::get_by_id(@schema.AgentId) -> Self
 pub fn WeatherAgentClient::get_get_report_invocation(@rpc.InvocationId) -> @rpc.Invocation[Result[@schema.UnstructuredBinary[WeatherReportMimeTypes]?, String]]
 pub fn WeatherAgentClient::get_get_temperature_invocation(@rpc.InvocationId) -> @rpc.Invocation[Double]
 pub async fn WeatherAgentClient::get_report(Self, String, scope_card? : @permissions.ScopeCard) -> Result[@schema.UnstructuredBinary[WeatherReportMimeTypes]?, String]
@@ -668,7 +617,7 @@ pub async fn WeatherAgentClient::set_temperature(Self, Double, String, scope_car
 pub async fn WeatherAgentClient::trigger_get_report(Self, String) -> @rpc.Invocation[Result[@schema.UnstructuredBinary[WeatherReportMimeTypes]?, String]]
 pub async fn WeatherAgentClient::trigger_get_temperature(Self, String) -> @rpc.Invocation[Double]
 pub async fn WeatherAgentClient::trigger_set_temperature(Self, Double, String) -> @rpc.Invocation[String]
-pub fn WeatherAgentClient::upsert(String) -> Self raise
+pub async fn WeatherAgentClient::upsert(String) -> Self
 
 pub(all) struct WeatherReportMimeTypes {
 }
@@ -684,7 +633,7 @@ pub async fn WebhookAgentClient::agent_id(Self) -> @schema.AgentId
 pub async fn WebhookAgentClient::bind_self() -> Self
 pub async fn WebhookAgentClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn WebhookAgentClient::drop(Self) -> Unit
-pub fn WebhookAgentClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
+pub async fn WebhookAgentClient::get_by_id(@schema.AgentId) -> Self
 pub fn WebhookAgentClient::get_get_last_payload_invocation(@rpc.InvocationId) -> @rpc.Invocation[String]
 pub async fn WebhookAgentClient::get_last_payload(Self, scope_card? : @permissions.ScopeCard) -> String
 pub fn WebhookAgentClient::get_wait_for_webhook_invocation(@rpc.InvocationId) -> @rpc.Invocation[String]
@@ -696,7 +645,7 @@ pub async fn[T] WebhookAgentClient::scoped_upsert(String, async (Self) -> T) -> 
 pub fn WebhookAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub async fn WebhookAgentClient::trigger_get_last_payload(Self) -> @rpc.Invocation[String]
 pub async fn WebhookAgentClient::trigger_wait_for_webhook(Self) -> @rpc.Invocation[String]
-pub fn WebhookAgentClient::upsert(String) -> Self raise
+pub async fn WebhookAgentClient::upsert(String) -> Self
 pub async fn WebhookAgentClient::wait_for_webhook(Self, scope_card? : @permissions.ScopeCard) -> String
 
 // Type aliases

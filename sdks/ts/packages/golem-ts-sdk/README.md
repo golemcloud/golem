@@ -552,8 +552,8 @@ whose method spec decodes the result. Invocation metadata is only part of awaite
 
 ## Runtime tool reflection
 
-Use `reflection.getToolType(name)` or `reflection.getAllToolTypes()` to discover tools visible to
-the calling component. A `ToolType` is an immutable metadata snapshot. Resolve command names or
+Await `reflection.getToolType(name)` or `reflection.getAllToolTypes()` to discover tools visible
+to the calling component. A `ToolType` is an immutable metadata snapshot. Resolve command names or
 aliases with `tool.client.command(path)`; the returned command exposes its canonical `path`,
 ordered arguments, input schema, result schema, and child commands. Namespace commands appear in
 the tree but cannot be invoked until a command body is selected.
@@ -561,7 +561,7 @@ the tree but cannot be invoked until a command body is selected.
 ```ts
 import { reflection } from '@golemcloud/golem-ts-sdk';
 
-const tool = reflection.getToolType('weather');
+const tool = await reflection.getToolType('weather');
 if (tool) {
   const forecast = tool.client.command(['forecast']);
   const result = await forecast.invokeJson({ city: 'Budapest' });

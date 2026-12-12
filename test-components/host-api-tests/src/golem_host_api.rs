@@ -176,9 +176,9 @@ pub trait GolemHostApi {
     fn remove_named_retry_policy(&self, name: String);
     fn has_retry_policy(&self, name: String) -> bool;
 
-    fn get_all_tools(&self) -> Vec<ToolSummary>;
-    fn get_tool(&self, name: String) -> Option<ToolSummary>;
-    fn record_all_tools(&mut self) -> Vec<ToolSummary>;
+    async fn get_all_tools(&self) -> Vec<ToolSummary>;
+    async fn get_tool(&self, name: String) -> Option<ToolSummary>;
+    async fn record_all_tools(&mut self) -> Vec<ToolSummary>;
     fn get_recorded_tools(&self) -> Vec<ToolSummary>;
     async fn outbound_agent_rpc_trigger_result(
         &self,
@@ -252,7 +252,11 @@ pub trait GolemHostApi {
     async fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String>;
     /// Reads the first batch of the agent's oplog from `start`, and gives the number of its
     /// entries.
-    async fn read_oplog_batch_size(&self, agent_id: AgentId, start: u64) -> Result<Option<u64>, String>;
+    async fn read_oplog_batch_size(
+        &self,
+        agent_id: AgentId,
+        start: u64,
+    ) -> Result<Option<u64>, String>;
     /// Reads the first batch of the agent's oplog from `start`, and gives the name of each agent
     /// method invocation in it with the `u64` values of its decoded input.
     async fn read_oplog_method_inputs(
@@ -402,7 +406,7 @@ fn summarize_tool(tool: tool_host::RegisteredTool) -> ToolSummary {
 pub trait ToolDiscoveryOther {
     fn new(name: String) -> Self;
 
-    fn get_all_tools(&self) -> Vec<ToolSummary>;
+    async fn get_all_tools(&self) -> Vec<ToolSummary>;
 }
 
 pub struct ToolDiscoveryOtherImpl {
@@ -415,8 +419,9 @@ impl ToolDiscoveryOther for ToolDiscoveryOtherImpl {
         Self { _name: name }
     }
 
-    fn get_all_tools(&self) -> Vec<ToolSummary> {
+    async fn get_all_tools(&self) -> Vec<ToolSummary> {
         tool_host::get_all_tools()
+            .await
             .into_iter()
             .map(summarize_tool)
             .collect()
@@ -751,19 +756,20 @@ impl GolemHostApi for GolemHostApiImpl {
         get_retry_policy_by_name(&name).is_some()
     }
 
-    fn get_all_tools(&self) -> Vec<ToolSummary> {
+    async fn get_all_tools(&self) -> Vec<ToolSummary> {
         tool_host::get_all_tools()
+            .await
             .into_iter()
             .map(summarize_tool)
             .collect()
     }
 
-    fn get_tool(&self, name: String) -> Option<ToolSummary> {
-        tool_host::get_tool(&name).map(summarize_tool)
+    async fn get_tool(&self, name: String) -> Option<ToolSummary> {
+        tool_host::get_tool(name).await.map(summarize_tool)
     }
 
-    fn record_all_tools(&mut self) -> Vec<ToolSummary> {
-        let tools = self.get_all_tools();
+    async fn record_all_tools(&mut self) -> Vec<ToolSummary> {
+        let tools = self.get_all_tools().await;
         self.recorded_tools = Some(tools.clone());
         tools
     }
@@ -1055,7 +1061,10 @@ impl GolemHostApi for GolemHostApiImpl {
                 .agent_id,
         );
         let search = SearchOplog::new(agent_id, &query);
-        search.get_next().await.map_err(|error| format!("{error:?}"))?;
+        search
+            .get_next()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         self.kept_search = Some(search);
         Ok(())
     }
@@ -1067,7 +1076,11 @@ impl GolemHostApi for GolemHostApiImpl {
             .ok_or("open_kept_oplog_search must be called first")?;
         let mut found = Vec::new();
         for _ in 0..max_batches {
-            match search.get_next().await.map_err(|error| format!("{error:?}"))? {
+            match search
+                .get_next()
+                .await
+                .map_err(|error| format!("{error:?}"))?
+            {
                 Some(batch) => found.extend(batch.into_iter().map(|(index, _)| index)),
                 None => return Ok(found),
             }
@@ -1085,7 +1098,11 @@ impl GolemHostApi for GolemHostApiImpl {
             .map_err(|error| format!("{error:?}"))
     }
 
-    async fn read_oplog_batch_size(&self, agent_id: AgentId, start: u64) -> Result<Option<u64>, String> {
+    async fn read_oplog_batch_size(
+        &self,
+        agent_id: AgentId,
+        start: u64,
+    ) -> Result<Option<u64>, String> {
         GetOplog::new(wire_agent_id(agent_id), start)
             .get_next()
             .await
@@ -1219,7 +1236,10 @@ impl GolemHostApi for GolemHostApiImpl {
         query: String,
     ) -> Result<Option<Vec<u64>>, String> {
         let search = SearchOplog::new(wire_agent_id(agent_id), &query);
-        let batch = search.get_next().await.map_err(|error| format!("{error:?}"))?;
+        let batch = search
+            .get_next()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         self.kept_search = Some(search);
         Ok(batch.map(|entries| entries.into_iter().map(|(index, _)| index).collect()))
     }
@@ -1372,7 +1392,8 @@ impl GolemHostApi for GolemHostApiImpl {
     ) -> Result<(), String> {
         tool_host::ToolRpc::create(&tool_name)
             .map_err(|error| format!("{error:?}"))?
-            .invoke(&command_path, encode_tool_input(input)?, None)
+            .invoke(command_path.to_vec(), encode_tool_input(input)?, None)
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
@@ -1385,7 +1406,14 @@ impl GolemHostApi for GolemHostApiImpl {
     ) -> Result<(), String> {
         tool_host::ToolRpc::create(&tool_name)
             .map_err(|error| format!("{error:?}"))?
-            .async_invoke_and_await(&command_path, encode_tool_input(input)?, None, None, None)
+            .async_invoke_and_await(
+                command_path.to_vec(),
+                encode_tool_input(input)?,
+                None,
+                None,
+                None,
+            )
+            .await
             .get()
             .await
             .map(|_| ())
@@ -1411,16 +1439,17 @@ impl GolemHostApi for GolemHostApiImpl {
         tool_name: String,
         checkpoint: Option<String>,
     ) -> (Result<(), String>, Result<Vec<u8>, String>) {
-        let (stdout_target, mut stdout) = tool_host::create_output();
+        let (stdout_target, mut stdout) = tool_host::create_output().await;
         let result = tool_host::ToolRpc::create(&tool_name)
             .expect("tool RPC creation failed")
             .async_invoke_and_await(
-                &[],
+                vec![],
                 encode_tool_input(String::new()).expect("encode empty tool input"),
                 None,
                 Some(stdout_target),
                 None,
-            );
+            )
+            .await;
         if let Some(checkpoint) = checkpoint {
             let port = std::env::var("MCP_STDOUT_CHECKPOINT_PORT")
                 .expect("MCP_STDOUT_CHECKPOINT_PORT is configured");
@@ -1454,16 +1483,17 @@ impl GolemHostApi for GolemHostApiImpl {
         &self,
         tool_name: String,
     ) -> (Result<(), String>, Result<Vec<u8>, String>) {
-        let (stdout_target, mut stdout) = tool_host::create_output();
+        let (stdout_target, mut stdout) = tool_host::create_output().await;
         let result = tool_host::ToolRpc::create(&tool_name)
             .expect("tool RPC creation failed")
             .async_invoke_and_await(
-                &[],
+                vec![],
                 encode_tool_input(String::new()).expect("encode empty tool input"),
                 None,
                 Some(stdout_target),
                 None,
-            );
+            )
+            .await;
         let port = std::env::var("MCP_STDOUT_CHECKPOINT_PORT")
             .expect("MCP_STDOUT_CHECKPOINT_PORT is configured");
         let response = wasi_fetch::Client::new()

@@ -64,6 +64,8 @@ pub(crate) use call::{ExternalToolCall, invoke_external_tool};
 use command::resolve_tool_command;
 use command::validate_stream_attachments;
 use discovery::classify_tool_discovery_error;
+use discovery::get_all_tools_access;
+use discovery::get_tool_access;
 use endpoints::admit_tool_response_secret_holds;
 use endpoints::cleanup_failed_tool_dispatch;
 use endpoints::close_stdin;

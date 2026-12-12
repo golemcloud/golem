@@ -23,7 +23,7 @@ declare module 'golem:tool/host@0.1.0' {
    * want a stable ordering should sort by
    * `lookup-name`.
    */
-  export function getAllTools(): RegisteredTool[];
+  export function getAllTools(): Promise<RegisteredTool[]>;
   /**
    * Returns the registered tool with the given name iff the
    * calling agent has access to it (per the same per-env and
@@ -31,7 +31,7 @@ declare module 'golem:tool/host@0.1.0' {
    * either if the tool is not registered or if the calling agent
    * has no binding for it; the two cases are not distinguished.
    */
-  export function getTool(name: string): RegisteredTool | undefined;
+  export function getTool(name: string): Promise<RegisteredTool | undefined>;
   /**
    * Creates caller stdin endpoints. The writer and closure watcher remain
    * with the caller; the source is moved into one invocation. Before passing
@@ -41,7 +41,7 @@ declare module 'golem:tool/host@0.1.0' {
    * synchronous invocation returns can deadlock. SDK convenience adapters
    * must start their producer pump before awaiting the invocation terminal.
    */
-  export function createStdin(): [ToolStdinWriter, ToolStdin, ToolStdinClosed];
+  export function createStdin(): Promise<[ToolStdinWriter, ToolStdin, ToolStdinClosed]>;
   /**
    * Transfers an SDK-native input stream across the component boundary and
    * pumps it into a directional stdin attachment. This is equivalent to
@@ -53,7 +53,7 @@ declare module 'golem:tool/host@0.1.0' {
    * Creates the output target and caller-readable stream before invocation.
    * Dropping the reader cancels only this attachment's consumer role.
    */
-  export function createOutput(): [ToolOutput, AsyncIterable<ByteStreamItem>];
+  export function createOutput(): Promise<[ToolOutput, AsyncIterable<ByteStreamItem>]>;
   /**
    * Waits for an explicit set of result observers as one causal batch. The
    * input order controls the result order; filesystem-capable bodies become
@@ -104,13 +104,13 @@ declare module 'golem:tool/host@0.1.0' {
      * the host so an absent caller reader cannot apply backpressure.
      * @throws ToolRpcError
      */
-    invoke(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined): void;
+    invoke(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined): Promise<void>;
     /**
      * Durably admits work and returns an independently owned structured
      * result observer. Each requested output was created by the caller and is
      * observed independently from this future.
      */
-    asyncInvokeAndAwait(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined, stdout: ToolOutput | undefined, stderr: ToolOutput | undefined): FutureInvokeResult;
+    asyncInvokeAndAwait(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined, stdout: ToolOutput | undefined, stderr: ToolOutput | undefined): Promise<FutureInvokeResult>;
   }
   export class FutureInvokeResult {
     /**

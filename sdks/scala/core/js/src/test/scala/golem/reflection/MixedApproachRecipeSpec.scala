@@ -22,9 +22,9 @@ object MixedApproachRecipeSpec extends ZIOSpecDefault {
     toolName: String,
     path: List[String],
     json: Json
-  )(using ExecutionContext): Future[Either[String, Option[Json]]] = {
+  )(using ExecutionContext): Future[Either[String, Option[Json]]] = Reflection.getToolType(toolName).flatMap { found =>
     val prepared = for {
-      tool    <- Reflection.getToolType(toolName).left.map(_.toString)
+      tool    <- found.left.map(_.toString)
       command <- tool.command(path).left.map(_.toString)
       input   <- command.packJson(json).left.map(_.toString)
       _       <- command.inputSchema

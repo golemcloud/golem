@@ -82,15 +82,17 @@ final class MatrixArtifactToolImpl extends MatrixArtifactTool {
     context: InvocationContext
   ): Future[Either[MatrixError, MatrixResult]] =
     if (request.source == "reject.me")
-      Future.successful(Left(
-        MatrixError.Rejected(
-          MatrixRejectedPayload(
-            field = "request.source",
-            reason = "unsupported source",
-            retryable = false
+      Future.successful(
+        Left(
+          MatrixError.Rejected(
+            MatrixRejectedPayload(
+              field = "request.source",
+              reason = "unsupported source",
+              retryable = false
+            )
           )
         )
-      ))
+      )
     else
       HostApi.getSelfMetadata().map { self =>
         Right(

@@ -26,9 +26,9 @@ match client.run("printf 'hello\\n'", "", 600U) {
 
 Handle the actual tool error as appropriate for the agent, and check the script's
 exit code in the successful result. Bash returns stdout and stderr as strings.
-For output attachments, the generated method starts a `TypedToolInvocation`
-synchronously; use its `collect()` helper from async code to drain outputs and
-check result, stdout, and stderr outcomes independently.
+For output attachments, the generated async method starts a `TypedToolInvocation`;
+use its `collect()` helper to drain outputs and check result, stdout, and stderr
+outcomes independently.
 
 ## Call from a definition owned by the application
 

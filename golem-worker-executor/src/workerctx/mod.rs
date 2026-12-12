@@ -181,6 +181,10 @@ pub trait ReplayAdmissionHook: Send + Sync {
     /// Runs after normal card replay advancement, before consuming the owner's audit receipt.
     async fn before_runtime_card_audit_lookup(&self, start_index: OplogIndex);
 
+    /// Runs on a live runtime-card derivation after its `CardDerived` audit is committed,
+    /// before the derivation returns to the guest.
+    async fn after_live_runtime_card_audit(&self, _start_index: OplogIndex) {}
+
     /// Runs synchronously on the Store-holding direct path right before a positional replay
     /// read expecting the `expected` marker entry.
     fn before_positional_replay_read(&self, expected: &str);

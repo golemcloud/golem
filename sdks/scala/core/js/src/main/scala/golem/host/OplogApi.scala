@@ -1455,13 +1455,15 @@ object OplogApi {
   final class GetOplog private (private val handle: JsGetOplog) {
 
     def getNext(): Future[Option[List[AttributedOplogEntry]]] =
-      FutureInterop.fromPromise(handle.getNext()).map { batch =>
-        if (js.isUndefined(batch) || batch == null) None
-        else {
-          val arr = batch.asInstanceOf[js.Array[js.Any]]
-          Some(arr.toList.map(AttributedOplogEntry.fromJs))
-        }
-      }(golem.concurrent.Implicits.global)
+      FutureInterop
+        .fromPromise(handle.getNext())
+        .map { batch =>
+          if (js.isUndefined(batch) || batch == null) None
+          else {
+            val arr = batch.asInstanceOf[js.Array[js.Any]]
+            Some(arr.toList.map(AttributedOplogEntry.fromJs))
+          }
+        }(golem.concurrent.Implicits.global)
   }
 
   object GetOplog {
@@ -1479,17 +1481,19 @@ object OplogApi {
   final class SearchOplog private (private val handle: JsSearchOplog) {
 
     def getNext(): Future[Option[List[(OplogIndex, AttributedOplogEntry)]]] =
-      FutureInterop.fromPromise(handle.getNext()).map { batch =>
-        if (js.isUndefined(batch) || batch == null) None
-        else {
-          val arr = batch.asInstanceOf[js.Array[js.Tuple2[js.Any, js.Any]]]
-          Some(arr.toList.map { t =>
-            val idx   = BigInt(t._1.toString)
-            val entry = AttributedOplogEntry.fromJs(t._2)
-            (idx, entry)
-          })
-        }
-      }(golem.concurrent.Implicits.global)
+      FutureInterop
+        .fromPromise(handle.getNext())
+        .map { batch =>
+          if (js.isUndefined(batch) || batch == null) None
+          else {
+            val arr = batch.asInstanceOf[js.Array[js.Tuple2[js.Any, js.Any]]]
+            Some(arr.toList.map { t =>
+              val idx   = BigInt(t._1.toString)
+              val entry = AttributedOplogEntry.fromJs(t._2)
+              (idx, entry)
+            })
+          }
+        }(golem.concurrent.Implicits.global)
   }
 
   object SearchOplog {

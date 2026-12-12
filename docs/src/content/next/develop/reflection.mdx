@@ -1019,7 +1019,7 @@ These examples assume a visible tool named `reports` with a callable `summary` c
 ```typescript
 import { getReflectedToolType } from "@golemcloud/golem-ts-sdk"
 
-const reports = getReflectedToolType("reports")
+const reports = await getReflectedToolType("reports")
 const summary = reports?.command(["summary"])
 if (!summary?.inputSchema) throw new Error("summary command unavailable")
 console.log(summary.inputSchema.toJsonSchema())
@@ -1046,7 +1046,7 @@ const result = yield* summary.invokeJson({ name: "main" })
 Inside an async function whose error type can contain tool reflection errors:
 
 ```rust
-let reports = golem_rust::get_tool_type("reports")?;
+let reports = golem_rust::get_tool_type("reports").await?;
 let summary = reports.command(&["summary"])?;
 let input_schema = summary.input_schema().to_json_schema(true)?;
 let result = summary.invoke_json(&json!({ "name": "main" })).await?;
@@ -1057,10 +1057,12 @@ let result = summary.invoke_json(&json!({ "name": "main" })).await?;
   <Tabs.Tab>
 
 ```scala
-val toolCall = for {
-  reports <- Reflection.getToolType("reports")
-  summary <- reports.command(List("summary"))
-} yield summary.invokeJson(Json.Object("name" -> Json.String("main")))
+val toolCall = Reflection.getToolType("reports").map { found =>
+  for {
+    reports <- found
+    summary <- reports.command(List("summary"))
+  } yield summary.invokeJson(Json.Object("name" -> Json.String("main")))
+}
 ```
 
 `Reflection.getAllToolTypes()` lists visible tools. Check that a selected node has a command body before invocation. Started calls expose output streams and cancellation; see [Calling tools](/next/how-to-guides/scala/golem-call-tool-scala).

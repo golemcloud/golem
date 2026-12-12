@@ -2017,6 +2017,37 @@ impl TestWorkerExecutor {
         (entered_rx, release_tx)
     }
 
+    /// Pauses a live runtime-card derivation after its `CardDerived` audit is committed, before
+    /// it returns to the guest. Dropping the release sender also unblocks it.
+    pub fn gate_after_live_runtime_card_audit(
+        &self,
+        agent_id: &AgentId,
+        start: OplogIndex,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let previous = self
+            .additional_test_deps
+            .live_runtime_card_audit_gates
+            .lock()
+            .unwrap()
+            .insert(
+                (*agent_id, start),
+                OplogReadGate {
+                    entered_tx,
+                    release_rx,
+                },
+            );
+        assert!(
+            previous.is_none(),
+            "live runtime-card audit gate is already armed"
+        );
+        (entered_rx, release_tx)
+    }
+
     /// Pauses after a card install commits to storage, before the status owner can publish it.
     pub fn gate_next_wallet_install_commit(
         &self,
@@ -8298,6 +8329,8 @@ pub struct AdditionalTestDeps {
     oplog_delete_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, AgentMode), OplogReadGate>>>,
     runtime_card_audit_gates:
         Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
+    live_runtime_card_audit_gates:
+        Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
     wallet_install_commit_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     replica_wait_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     prepared_instance_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
@@ -8394,6 +8427,7 @@ impl AdditionalTestDeps {
             oplog_payload_read_gates: Arc::default(),
             oplog_delete_gates: Arc::default(),
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            live_runtime_card_audit_gates: Arc::default(),
             wallet_install_commit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             replica_wait_gates: Arc::default(),
             prepared_instance_gates: Arc::default(),
@@ -8647,6 +8681,7 @@ impl AdditionalTestDeps {
             signals: self.direct_replay_wait_signals.clone(),
             http_contents_write_ready_signals: self.http_contents_write_ready_signals.clone(),
             card_audits: self.runtime_card_audit_gates.clone(),
+            live_card_audits: self.live_runtime_card_audit_gates.clone(),
         })
             as Arc<
                 dyn golem_worker_executor::workerctx::ReplayAdmissionHook,
@@ -9579,6 +9614,7 @@ struct TestReplayAdmissionHook {
     http_contents_write_ready_signals:
         Arc<std::sync::Mutex<HashMap<AgentId, tokio::sync::oneshot::Sender<()>>>>,
     card_audits: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
+    live_card_audits: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
 }
 
 #[async_trait]
@@ -9645,6 +9681,18 @@ impl golem_worker_executor::workerctx::ReplayAdmissionHook for TestReplayAdmissi
         if let Some(gate) = gate {
             let _ = gate.pause.entered_tx.send(());
             let _ = gate.pause.release_rx.await;
+        }
+    }
+
+    async fn after_live_runtime_card_audit(&self, start_index: OplogIndex) {
+        let gate = self
+            .live_card_audits
+            .lock()
+            .unwrap()
+            .remove(&(self.agent_id, start_index));
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.await;
         }
     }
 
@@ -9761,6 +9809,7 @@ mod replay_admission_gate_tests {
             signals,
             http_contents_write_ready_signals: Default::default(),
             card_audits: Default::default(),
+            live_card_audits: Default::default(),
         };
 
         tokio::join!(

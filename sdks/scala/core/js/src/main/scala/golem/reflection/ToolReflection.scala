@@ -33,6 +33,18 @@ private[reflection] object ToolReflectionFailures {
         Left(ToolError.Rpc(RpcError.Protocol(Option(error.getMessage).getOrElse(error.toString))))
     }
 
+  def attemptAsync[A](
+    call: => Future[Either[ToolError[NamedToolError], A]]
+  ): Future[Either[ToolError[NamedToolError], A]] =
+    try
+      call.recover { case NonFatal(error) =>
+        Left(ToolError.Rpc(RpcError.Protocol(Option(error.getMessage).getOrElse(error.toString))))
+      }(ToolInvokerRuntime.executionContext)
+    catch {
+      case NonFatal(error) =>
+        Future.successful(Left(ToolError.Rpc(RpcError.Protocol(Option(error.getMessage).getOrElse(error.toString)))))
+    }
+
   def recover[A](future: Future[Either[ToolError[NamedToolError], A]])(implicit
     ec: ExecutionContext
   ): Future[Either[ToolError[NamedToolError], A]] =
@@ -489,21 +501,33 @@ final class ToolCommand private[reflection] (
   def triggerValue(
     value: SchemaValue,
     stdin: Option[ToolInputStream] = None
-  ): Either[ToolError[NamedToolError], Unit] = ToolReflectionFailures.attempt {
+  ): Future[Either[ToolError[NamedToolError], Unit]] = ToolReflectionFailures.attemptAsync {
     if (body.isEmpty)
-      Left(ToolError.InvalidInput("selected command is a namespace and cannot be invoked"))
+      Future.successful(Left(ToolError.InvalidInput("selected command is a namespace and cannot be invoked")))
     else if (body.exists(callable => callable.stdout.exists(_.required) || callable.stderr.exists(_.required)))
-      Left(ToolError.InvalidInput("command requires caller-readable output"))
+      Future.successful(Left(ToolError.InvalidInput("command requires caller-readable output")))
     else if (body.exists(_.stdin.exists(_.required)) && stdin.isEmpty)
-      Left(ToolError.InvalidInput("command requires stdin"))
+      Future.successful(Left(ToolError.InvalidInput("command requires stdin")))
     else
-      checkedInput(value).flatMap(input =>
-        ToolRpcClient.trigger(tool.lookupName, path, input, stdin).left.map(mapFailure)
-      )
+      checkedInput(value) match {
+        case Left(error)  => Future.successful(Left(error))
+        case Right(input) =>
+          ToolRpcClient
+            .trigger(tool.lookupName, path, input, stdin)
+            .map(_.left.map(mapFailure))(
+              ToolInvokerRuntime.executionContext
+            )
+      }
   }
 
-  def triggerJson(value: Json, stdin: Option[ToolInputStream] = None): Either[ToolError[NamedToolError], Unit] =
-    packJson(value).flatMap(triggerValue(_, stdin))
+  def triggerJson(
+    value: Json,
+    stdin: Option[ToolInputStream] = None
+  ): Future[Either[ToolError[NamedToolError], Unit]] =
+    packJson(value) match {
+      case Left(error)  => Future.successful(Left(error))
+      case Right(input) => triggerValue(input, stdin)
+    }
 }
 
 final case class ReflectedToolInvocation(
@@ -585,8 +609,14 @@ final class DynamicToolClient(val toolName: String) {
     path: List[String],
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream] = None
-  ): Either[ToolError[NamedToolError], Unit] =
-    ToolReflectionFailures.attempt(ToolRpcClient.trigger(toolName, path, input, stdin).left.map(mapFailure))
+  ): Future[Either[ToolError[NamedToolError], Unit]] =
+    ToolReflectionFailures.attemptAsync(
+      ToolRpcClient
+        .trigger(toolName, path, input, stdin)
+        .map(_.left.map(mapFailure))(
+          ToolInvokerRuntime.executionContext
+        )
+    )
 }
 
 final case class DynamicToolInvocation(

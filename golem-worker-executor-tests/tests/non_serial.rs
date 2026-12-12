@@ -378,6 +378,50 @@ agent_type_discovery_test!(
     "dropped",
     "stream-writer-open"
 );
+agent_type_discovery_test!(tool_get_all_tools_live, "live", "tool-all");
+agent_type_discovery_test!(
+    tool_get_all_tools_pending_restart,
+    "pending-restart",
+    "tool-all"
+);
+agent_type_discovery_test!(
+    tool_get_all_tools_completed_restart,
+    "completed-restart",
+    "tool-all"
+);
+agent_type_discovery_test!(tool_get_all_tools_dropped, "dropped", "tool-all");
+agent_type_discovery_test!(tool_get_tool_live, "live", "tool-get");
+agent_type_discovery_test!(tool_get_tool_pending_restart, "pending-restart", "tool-get");
+agent_type_discovery_test!(
+    tool_get_tool_completed_restart,
+    "completed-restart",
+    "tool-get"
+);
+agent_type_discovery_test!(tool_get_tool_dropped, "dropped", "tool-get");
+agent_type_discovery_test!(tool_create_stdin_live, "live", "tool-create-stdin");
+agent_type_discovery_test!(
+    tool_create_stdin_pending_restart,
+    "pending-restart",
+    "tool-create-stdin"
+);
+agent_type_discovery_test!(
+    tool_create_stdin_completed_restart,
+    "completed-restart",
+    "tool-create-stdin"
+);
+agent_type_discovery_test!(tool_create_stdin_dropped, "dropped", "tool-create-stdin");
+agent_type_discovery_test!(tool_create_output_live, "live", "tool-create-output");
+agent_type_discovery_test!(
+    tool_create_output_pending_restart,
+    "pending-restart",
+    "tool-create-output"
+);
+agent_type_discovery_test!(
+    tool_create_output_completed_restart,
+    "completed-restart",
+    "tool-create-output"
+);
+agent_type_discovery_test!(tool_create_output_dropped, "dropped", "tool-create-output");
 
 #[derive(Default)]
 struct UpsertDemands {
@@ -683,6 +727,10 @@ async fn agent_type_discovery_scenario(
         "api-enrich-oplog" => Some(HostFunctionName::GolemApiEnrichOplogEntries),
         "stream-reader-open" => Some(HostFunctionName::GolemAgentDurableStreamReaderOpen),
         "stream-writer-open" => Some(HostFunctionName::GolemAgentDurableStreamWriterOpen),
+        "tool-all" => Some(HostFunctionName::GolemToolGetAllTools),
+        "tool-get" => Some(HostFunctionName::GolemToolGetTool),
+        "tool-create-stdin" => Some(HostFunctionName::GolemToolCreateStdin),
+        "tool-create-output" => Some(HostFunctionName::GolemToolCreateOutput),
         _ => None,
     };
     let upsert_prelude = lookup == "rpc-upsert-prelude";
@@ -741,6 +789,10 @@ async fn agent_type_discovery_scenario(
         "api-enrich-oplog" => "golem::api::oplog::enrich-oplog-entries",
         "stream-reader-open" => "golem::agent::durable-streams::durable-stream-reader::open",
         "stream-writer-open" => "golem::agent::durable-streams::durable-stream-writer::open",
+        "tool-all" => "golem::tool::host::get_all_tools",
+        "tool-get" => "golem::tool::host::get_tool",
+        "tool-create-stdin" => "golem::tool::host::create-stdin",
+        "tool-create-output" => "golem::tool::host::create-output",
         _ => unreachable!(),
     };
     let mut output = executor.make_worker_log_event_stream(&worker).await?;
@@ -842,7 +894,11 @@ async fn agent_type_discovery_scenario(
     if let Some(types) = &result {
         if lookup == "all" {
             assert!(types.iter().any(|name| name == "SharedTally"));
-        } else if lookup == "keyed" || lookup.starts_with("rpc-") || lookup.starts_with("stream-") {
+        } else if lookup == "keyed"
+            || lookup.starts_with("rpc-")
+            || lookup.starts_with("stream-")
+            || lookup.starts_with("tool-")
+        {
             assert_eq!(types, &[worker.agent_id.as_uuid().to_string()]);
         } else if lookup == "api-resolve-component" {
             assert_eq!(types, &[component.id.0.to_string()]);
@@ -902,6 +958,10 @@ async fn agent_type_discovery_scenario(
                     | "api-resolve-component"
                     | "stream-reader-open"
                     | "stream-writer-open"
+                    | "tool-all"
+                    | "tool-get"
+                    | "tool-create-stdin"
+                    | "tool-create-output"
             ))
             + usize::from(scenario == "pending-restart" && !hold_lookup_end)
     };

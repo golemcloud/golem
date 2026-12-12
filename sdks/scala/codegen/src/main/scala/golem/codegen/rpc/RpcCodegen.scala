@@ -320,7 +320,9 @@ object RpcCodegen {
       sb.append("   * an error. Replay preserves the recorded incarnation.\n")
       sb.append("   */\n")
       sb.append(s"  def bindSelf(): $FutureType[_root_.scala.Either[_root_.scala.Predef.String, $remoteName]] =\n")
-      sb.append(s"    _root_.golem.runtime.rpc.AgentClientRuntime.bindSelfWire(agentType).map(_.map(bindRemote))($JsQueue)\n\n")
+      sb.append(
+        s"    _root_.golem.runtime.rpc.AgentClientRuntime.bindSelfWire(agentType).map(_.map(bindRemote))($JsQueue)\n\n"
+      )
     }
 
     // Mode-aware constructors
