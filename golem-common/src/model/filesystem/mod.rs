@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::base_model::path::{CanonicalFilePath, unescape_file_path};
 use crate::model::oplog::OplogIndex;
 use golem_api_grpc::proto::golem::worker as proto;
 use golem_schema::http::valid_decoded_segment;
@@ -34,6 +35,19 @@ pub fn validate_file_read_path(path: &str) -> Result<(), FileReadError> {
         return Err(FileReadError::InvalidTarget);
     }
     Ok(())
+}
+
+/// The raw path that the escaped path `escaped` of a read or a listing names
+/// ([`unescape_file_path`]), checked as a read checks it. A path that no raw path escapes to, a
+/// raw path that is not UTF-8 and a raw path that a read refuses give `InvalidTarget`.
+pub fn unescape_file_read_path(
+    escaped: &CanonicalFilePath,
+) -> Result<CanonicalFilePath, FileReadError> {
+    let raw = unescape_file_path(escaped.as_abs_str())
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .ok_or(FileReadError::InvalidTarget)?;
+    validate_file_read_path(&raw)?;
+    CanonicalFilePath::from_abs_str(&raw).map_err(|_| FileReadError::InvalidTarget)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
