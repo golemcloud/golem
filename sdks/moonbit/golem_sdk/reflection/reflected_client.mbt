@@ -322,10 +322,10 @@ pub async fn AgentType::upsert_json(
 ///|
 /// Connects to the existing agent of this type with the given ID. An unknown
 /// ID, or the ID of an agent of another type, raises `Remote(NotFound(_))`.
-pub fn AgentType::get_by_id(
+pub async fn AgentType::get_by_id(
   self : AgentType,
   agent_id : @schema.AgentId,
-) -> ReflectedAgentClient raise ReflectError {
+) -> ReflectedAgentClient {
   self.require_durable("get by ID")
   self.client(Transport::get_by_id(self.name, agent_id))
 }

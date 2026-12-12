@@ -534,11 +534,12 @@ const importObject = {
       rpcHostWriteClientResult(retPtr, 4)
       return 2
     },
-    "[static]wasm-rpc.get-by-id"(namePtr, nameLen, high, low, retPtr) {
+    "[async-lower][static]wasm-rpc.get-by-id"(namePtr, nameLen, high, low, retPtr) {
       rpcHost.calls.push(
         `get-by-id ${permissionHostReadString(namePtr, nameLen)} ${rpcHostUuid(high, low)}`,
       )
       rpcHostWriteClientResult(retPtr, 4)
+      return 2
     },
     "[async-lower][static]wasm-rpc.create"(lowerPtr, resultPtr) {
       const memory = new DataView(instance.exports.memory.buffer)

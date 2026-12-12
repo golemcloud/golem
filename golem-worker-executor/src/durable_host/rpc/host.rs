@@ -13,10 +13,7 @@
 // limitations under the License.
 
 use super::EphemeralRpcTarget;
-use super::{
-    WasmRpcEntry, WasmRpcEntryPayload, WasmRpcTargetActivation, discard_owned_rpc_input,
-    reconstruct_wasm_rpc_resource, start_rpc_binding_call,
-};
+use super::{WasmRpcEntry, WasmRpcEntryPayload, WasmRpcTargetActivation, discard_owned_rpc_input};
 use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::attribution::with_import_access;
@@ -27,8 +24,8 @@ use crate::durable_host::concurrent::NotCancellable;
 use crate::durable_host::concurrent::finish_span_in_memory;
 use crate::durable_host::concurrent::record_released_resource_span;
 use crate::durable_host::concurrent::{
-    AccessClaimOptions, AccessorContext, CallReplayOutcome, CompletionDelivery,
-    DeferredCallReplayOutcome, access_invocation_id,
+    AccessClaimOptions, AccessorContext, CompletionDelivery, DeferredCallReplayOutcome,
+    access_invocation_id,
 };
 use crate::durable_host::golem::agent::{
     lookup_agent_type_access, schema_value_tree_to_typed_constructor_parameters,
@@ -659,6 +656,234 @@ pub(super) async fn upsert_access<U: Send + 'static, Ctx: WorkerCtx>(
     }
 }
 
+pub(super) async fn get_by_id_access<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    agent_type_name: String,
+    agent_id: core_wire::AgentId,
+) -> anyhow::Result<Result<Resource<WasmRpcEntry>, RpcError>> {
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    let agent_id = AgentId::from(agent_id);
+    let name = AgentTypeName(agent_type_name);
+    let (workers, components, environment, owner_component, captured, activity) =
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            ctx.check_rpc_admission("golem::rpc::wasm-rpc::get-by-id")?;
+            Ok::<_, anyhow::Error>((
+                ctx.state.worker_service.clone(),
+                ctx.component_service().clone(),
+                ctx.owned_agent_id.environment_id,
+                ctx.owner_component_metadata().clone(),
+                ctx.attribution.capture(),
+                ctx.tail_work_tracker().activity(),
+            ))
+        })?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    accessor.spawn(async move |accessor| {
+        let task = async move {
+            let _activity = activity;
+            let result = async {
+                let request = HostRequestGolemRpcGetById {
+                    remote_agent_id: agent_id,
+                    agent_type_name: name.clone(),
+                };
+                let (mut handle, span, recorded, ownership) =
+                    super::start_rpc_binding_access::<_, _, GolemRpcWasmRpcGetById>(
+                        accessor,
+                        invocation_id,
+                        request.clone(),
+                        &agent_id,
+                        true,
+                    )
+                    .await?;
+                if recorded != request {
+                    return Err(handle.trap(WorkerExecutorError::unexpected_oplog_entry(
+                        handle.start_index(),
+                        format!("get-by-id {request:?}"),
+                        format!("get-by-id {recorded:?}"),
+                    )));
+                }
+                let start_index = handle.start_index();
+                let creation_index = with_import_access(accessor, |mut access| {
+                    (!access.get().state.snapshotting_mode).then_some(start_index)
+                });
+                let (response, delivery) = 'binding: {
+                    if !handle.is_live() {
+                        match handle
+                            .replay_access_deferred(accessor, accessor.getter())
+                            .await?
+                        {
+                            DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                break 'binding (response, delivery);
+                            }
+                            DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                        }
+                    }
+                    let auth_ctx = handle.agent_auth_ctx().clone();
+                    let interrupt = with_import_access(accessor, |mut access| {
+                        access.get().create_interrupt_signal()
+                    });
+                    let lookup = async {
+                        let metadata = workers
+                            .get(&OwnedAgentId::new(environment, &agent_id))
+                            .await?
+                            .filter(|metadata| {
+                                metadata.initial_worker_metadata.agent_type_name.as_ref()
+                                    == Some(&name)
+                                    && metadata.initial_worker_metadata.environment_id
+                                        == environment
+                            })
+                            .ok_or_else(|| WorkerExecutorError::worker_not_found(agent_id))?;
+                        let initial = metadata.initial_worker_metadata;
+                        let revision = metadata
+                            .last_known_status
+                            .ok_or_else(|| {
+                                WorkerExecutorError::runtime(
+                                    "Cannot resolve the existing agent's revision",
+                                )
+                            })?
+                            .component_revision;
+                        let component = components
+                            .get_metadata(initial.component_id, Some(revision))
+                            .await?;
+                        let agent_type = component
+                            .metadata
+                            .find_agent_type_by_name(&name)
+                            .ok_or_else(|| WorkerExecutorError::worker_not_found(agent_id))?
+                            .clone();
+                        let type_id = agent_id
+                            .type_id()
+                            .ok_or_else(|| WorkerExecutorError::worker_not_found(agent_id))?;
+                        let registered = RegisteredAgentType {
+                            type_id,
+                            agent_type,
+                            implemented_by:
+                                golem_common::model::agent::RegisteredAgentTypeImplementer {
+                                    component_id: component.id,
+                                    component_revision: component.revision,
+                                    component_name: component.component_name.0.clone(),
+                                    account_id: component.account_id,
+                                    account_email: component.account_email.clone(),
+                                },
+                        };
+                        let remote =
+                            RemoteAgentType::new(registered.clone(), &component, &owner_component)
+                                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                        let mut owner = remote.owner;
+                        if let AgentOwnerPattern::Agent { agent, .. } = &mut owner {
+                            *agent = AgentOwnerLeafPattern::agent(agent_id, Some(name.clone()));
+                        }
+                        auth_ctx
+                            .authorize_permission(
+                                &crate::durable_host::authorization::targets::agent_target(
+                                    owner,
+                                    AgentVerb::Invoke,
+                                    AgentResourcePattern::Any,
+                                ),
+                            )
+                            .map_err(|error| {
+                                WorkerExecutorError::permission_denied(error.to_string())
+                            })?;
+                        Ok::<_, WorkerExecutorError>((initial.fingerprint, registered))
+                    };
+                    tokio::pin!(lookup);
+                    let result =
+                        match futures::future::select(lookup, interrupt.map(Error::from)).await {
+                            Either::Left((result, _)) => result,
+                            Either::Right((error, _)) => return Err(handle.trap(error)),
+                        };
+                    let (result, agent_type) = match result {
+                        Ok((fingerprint, registered)) => (
+                            Ok((agent_id, fingerprint)),
+                            Some(RpcAgentTypeReference::from(&registered)),
+                        ),
+                        Err(
+                            error @ (WorkerExecutorError::AgentNotFound { .. }
+                            | WorkerExecutorError::PermissionDenied { .. }),
+                        ) => (Err(InternalRpcError::from(error)), None),
+                        Err(error) => return Err(handle.trap(error)),
+                    };
+                    let finished = result.as_ref().err().map(|error| {
+                        super::rpc_span_finished::<()>(span.span_id(), &Err(error.clone()))
+                    });
+                    let response = HostResponseGolemRpcCreated {
+                        result: result.map_err(Into::into),
+                        agent_type,
+                        target_environment_id: environment,
+                    };
+                    match finished {
+                        Some(finished) => {
+                            handle
+                                .complete_access_deferred_with_span(
+                                    accessor,
+                                    accessor.getter(),
+                                    response,
+                                    finished,
+                                )
+                                .await?
+                        }
+                        None => {
+                            handle
+                                .complete_access_deferred(accessor, accessor.getter(), response)
+                                .await?
+                        }
+                    }
+                };
+                let (bound_id, fingerprint) = match response.result {
+                    Ok(binding) => binding,
+                    Err(error) => return Ok((Err(InternalRpcError::from(error).into()), delivery)),
+                };
+                let (remote, delivery) = delivery
+                    .continue_with(async {
+                        let Some(reference) = response.agent_type else {
+                            return Err(anyhow::Error::from(
+                                WorkerExecutorError::unexpected_oplog_entry(
+                                    start_index,
+                                    "get-by-id End with the recorded agent type",
+                                    "get-by-id End without the recorded agent type",
+                                ),
+                            ));
+                        };
+                        let component = components
+                            .get_metadata(
+                                reference.implemented_by.component_id,
+                                Some(reference.implemented_by.component_revision),
+                            )
+                            .await?;
+                        RemoteAgentType::from_reference(reference, &component, &owner_component)
+                    })
+                    .await?;
+                let payload = remote.client_payload(
+                    OwnedAgentId::new(response.target_environment_id, &bound_id),
+                    span.span_id().clone(),
+                    creation_index,
+                    WasmRpcTargetActivation::ReplayPending {
+                        target_fingerprint: fingerprint,
+                        env: vec![],
+                        config: vec![],
+                    },
+                );
+                Ok::<_, anyhow::Error>((Ok(PreparedRpcBinding { payload, ownership }), delivery))
+            }
+            .await;
+            match send.send(result) {
+                Ok(()) | Err(Ok(_)) => Ok(()),
+                Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+            }
+        };
+        captured.run(task).await
+    })?;
+    let (binding, delivery) = receive.await.map_err(|_| {
+        WorkerExecutorError::runtime("get-by-id continuation ended without a result")
+    })??;
+    match binding {
+        Ok(binding) => binding.deliver(accessor, delivery).await.map(Ok),
+        Err(error) => {
+            delivery.deliver_at_accessor_terminal(accessor).await?;
+            Ok(Err(error))
+        }
+    }
+}
+
 pub(crate) async fn lookup_keyed_agent_id_access<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     agent_type_name: String,
@@ -1027,190 +1252,6 @@ impl RemoteAgentType {
 }
 
 impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
-    async fn get_by_id(
-        &mut self,
-        agent_type_name: String,
-        agent_id: core_wire::AgentId,
-    ) -> anyhow::Result<Result<Resource<WasmRpcEntry>, RpcError>> {
-        self.check_rpc_admission("golem::rpc::wasm-rpc::get-by-id")?;
-        let agent_id = AgentId::from(agent_id);
-        let name = AgentTypeName(agent_type_name);
-        let request = HostRequestGolemRpcGetById {
-            remote_agent_id: agent_id,
-            agent_type_name: name.clone(),
-        };
-        let (mut handle, span, recorded) = start_rpc_binding_call::<_, GolemRpcWasmRpcGetById>(
-            self,
-            request.clone(),
-            &agent_id,
-            true,
-        )
-        .await?;
-        let start_index = handle.start_index();
-        if recorded != request {
-            return Err(handle.trap(WorkerExecutorError::unexpected_oplog_entry(
-                start_index,
-                format!("get-by-id {request:?}"),
-                format!("get-by-id {recorded:?}"),
-            )));
-        }
-        let creation_index = (!self.state.snapshotting_mode).then(|| handle.start_index());
-        let target_environment_id = self.owned_agent_id.environment_id;
-        let response = 'binding: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(response) => break 'binding response,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-            let lookup_result = {
-                let auth_ctx = handle.agent_auth_ctx().clone();
-                let lookup = async {
-                    let metadata = self
-                        .state
-                        .worker_service
-                        .get(&OwnedAgentId::new(target_environment_id, &agent_id))
-                        .await?
-                        .filter(|metadata| {
-                            metadata.initial_worker_metadata.agent_type_name.as_ref() == Some(&name)
-                                && metadata.initial_worker_metadata.environment_id
-                                    == target_environment_id
-                        })
-                        .ok_or_else(|| WorkerExecutorError::worker_not_found(agent_id))?;
-                    let initial = metadata.initial_worker_metadata;
-                    let revision = metadata
-                        .last_known_status
-                        .ok_or_else(|| {
-                            WorkerExecutorError::runtime(
-                                "Cannot resolve the existing agent's revision",
-                            )
-                        })?
-                        .component_revision;
-                    let component = self
-                        .component_service()
-                        .get_metadata(initial.component_id, Some(revision))
-                        .await?;
-                    let agent_type = component
-                        .metadata
-                        .find_agent_type_by_name(&name)
-                        .ok_or_else(|| WorkerExecutorError::worker_not_found(agent_id))?
-                        .clone();
-                    let type_id = agent_id
-                        .type_id()
-                        .ok_or_else(|| WorkerExecutorError::worker_not_found(agent_id))?;
-                    let registered = RegisteredAgentType {
-                        type_id,
-                        agent_type,
-                        implemented_by:
-                            golem_common::model::agent::RegisteredAgentTypeImplementer {
-                                component_id: component.id,
-                                component_revision: component.revision,
-                                component_name: component.component_name.0.clone(),
-                                account_id: component.account_id,
-                                account_email: component.account_email.clone(),
-                            },
-                    };
-                    let remote = RemoteAgentType::new(
-                        registered.clone(),
-                        &component,
-                        self.owner_component_metadata(),
-                    )
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-                    let mut owner = remote.owner;
-                    if let AgentOwnerPattern::Agent { agent, .. } = &mut owner {
-                        *agent = AgentOwnerLeafPattern::agent(agent_id, Some(name.clone()));
-                    }
-                    auth_ctx
-                        .authorize_permission(
-                            &crate::durable_host::authorization::targets::agent_target(
-                                owner,
-                                AgentVerb::Invoke,
-                                AgentResourcePattern::Any,
-                            ),
-                        )
-                        .map_err(|error| {
-                            WorkerExecutorError::permission_denied(error.to_string())
-                        })?;
-                    Ok::<_, WorkerExecutorError>((initial.fingerprint, registered))
-                };
-                let interrupt = self.create_interrupt_signal().map(Error::from);
-                tokio::pin!(lookup);
-                match futures::future::select(lookup, interrupt).await {
-                    Either::Left((result, _)) => Ok(result),
-                    Either::Right((error, _)) => Err(error),
-                }
-            };
-            let result = match lookup_result {
-                Ok(result) => result,
-                Err(error) => return Err(handle.trap(error)),
-            };
-            let (result, agent_type) = match result {
-                Ok((fingerprint, registered)) => (
-                    Ok((agent_id, fingerprint)),
-                    Some(RpcAgentTypeReference::from(&registered)),
-                ),
-                Err(
-                    error @ (WorkerExecutorError::AgentNotFound { .. }
-                    | WorkerExecutorError::PermissionDenied { .. }),
-                ) => (Err(InternalRpcError::from(error).into()), None),
-                Err(error) => return Err(handle.trap(error)),
-            };
-            handle
-                .complete(
-                    self,
-                    HostResponseGolemRpcCreated {
-                        result,
-                        agent_type,
-                        target_environment_id,
-                    },
-                )
-                .await?
-        };
-        let (bound_id, fingerprint) = match response.result {
-            Ok(binding) => binding,
-            Err(error) => {
-                finish_span_in_memory(self, span.span_id())?;
-                return Ok(Err(InternalRpcError::from(error).into()));
-            }
-        };
-        let Some(reference) = response.agent_type else {
-            return Err(WorkerExecutorError::unexpected_oplog_entry(
-                start_index,
-                "get-by-id End with the recorded agent type",
-                "get-by-id End without the recorded agent type",
-            )
-            .into());
-        };
-        let component = self
-            .component_service()
-            .get_metadata(
-                reference.implemented_by.component_id,
-                Some(reference.implemented_by.component_revision),
-            )
-            .await?;
-        let remote = RemoteAgentType::from_reference(
-            reference,
-            &component,
-            self.owner_component_metadata(),
-        )?;
-        reconstruct_wasm_rpc_resource(
-            self,
-            bound_id,
-            response.target_environment_id,
-            fingerprint,
-            vec![],
-            vec![],
-            span,
-            remote.agent_type,
-            remote.registered.implemented_by.component_id,
-            remote.method_streams,
-            remote.owner,
-            creation_index,
-        )
-        .await
-        .map(Ok)
-    }
-
     async fn drop(&mut self, rep: Resource<WasmRpcEntry>) -> anyhow::Result<()> {
         let payload = self.table().delete(rep)?.payload;
         record_released_resource_span(self, payload.creation_index, &payload.span_id).await?;

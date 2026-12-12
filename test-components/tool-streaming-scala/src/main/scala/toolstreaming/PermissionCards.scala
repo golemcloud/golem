@@ -107,8 +107,7 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
     val parent = PermissionsApi.deriveScope(List(scope), Bounds.empty)
     ScalaPermissionCardTargetClient
       .upsert(target)
-      .inspectAllowed
-      .withScopeCard(scope)()
+      .flatMap(_.inspectAllowed.withScopeCard(scope)())
       .map(allowed => s"attach=$allowed")
       .recover { case error => s"attach-failed=${String.valueOf(error.getMessage).contains("denied")}" }
       .map { attach =>
@@ -141,8 +140,8 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
   override def sendTemplate(target: String): Future[List[String]] =
     rootEntry() match {
       case WalletCard.Template(template) =>
-        val remote = ScalaPermissionCardTargetClient.upsert(target)
         for {
+          remote   <- ScalaPermissionCardTargetClient.upsert(target)
           received <- remote.receiveTemplate(template)
           kinds    <- remote.walletKinds()
         } yield received ++ List(s"sent-moved=${!template.isPresent}", s"receiver-kinds=$kinds")
@@ -192,8 +191,7 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
     val timedRoots = children.sortBy(e => timedIds.indexOf(e.card.id)).map(_.card)
 
     // 4. Derive a scope card and send it with awaited RPC calls.
-    val scope  = unwrap("deriveScope", PermissionsApi.deriveScope(List(root), inspectOnly))
-    val remote = ScalaPermissionCardTargetClient.upsert(target)
+    val scope = unwrap("deriveScope", PermissionsApi.deriveScope(List(root), inspectOnly))
 
     // A scope card expires with its earliest root card, also for the callee:
     // the roots are a card without expiry and the cards with 2h, 1h and 3h
@@ -204,6 +202,7 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
     val scopeExpiry = shortExpiry.nonEmpty && expiringScope.expiresAt == shortExpiry
 
     for {
+      remote        <- ScalaPermissionCardTargetClient.upsert(target)
       targetAgentId <- remote.selfAgentId()
       before        <- remote.inspectAllowed()
       perCall       <- remote.inspectAllowed.withScopeCard(scope)()

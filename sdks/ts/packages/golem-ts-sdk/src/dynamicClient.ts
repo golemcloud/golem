@@ -66,7 +66,7 @@ export class DynamicAgentClient implements DynamicAgentClientSurface {
     }
     return new DynamicAgentClient(
       agentId,
-      getRemoteAgentById(registered.agentType.typeName, agentId),
+      await getRemoteAgentById(registered.agentType.typeName, agentId),
     );
   }
 

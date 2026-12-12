@@ -73,10 +73,10 @@ agentId.client;
 agentId.parts;
 // @ts-expect-error reflected agent types no longer name the implementing component
 (await getAgentType('ExampleAgent'))!.implementedBy;
-// @ts-expect-error getById returns the client at once
 (await getAgentType('ExampleAgent'))!.client.getById(agentId) satisfies Promise<unknown>;
-(await (await getAgentType('ExampleAgent'))!.client.upsert({ name: 'example' }))
-  .agentId() satisfies Promise<AgentId>;
+(
+  await (await getAgentType('ExampleAgent'))!.client.upsert({ name: 'example' })
+).agentId() satisfies Promise<AgentId>;
 
 const definition = defineAgentClient({
   methods: { ping: method({ input: { message: z.string() }, returns: z.string() }) },
@@ -100,8 +100,7 @@ upserted.agentId() satisfies Promise<AgentId>;
 fullDefinition.client
   .create({ name: 'example' }, { keyed: true, env: { MODE: 'test' } })
   .then((client) => client.ping({ message: 'create' }));
-fullDefinition.client.getById(agentId).agentId() satisfies Promise<AgentId>;
-// @ts-expect-error getById returns the client at once
+(await fullDefinition.client.getById(agentId)).agentId() satisfies Promise<AgentId>;
 fullDefinition.client.getById(agentId) satisfies Promise<unknown>;
 // @ts-expect-error upsert takes no configuration overrides
 fullDefinition.client.upsert({ name: 'example' }, { config: {} });

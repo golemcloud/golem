@@ -76,7 +76,10 @@ final class AgentClientDefinition[Capability <: AgentClientCapability, Construct
     contractName
       .map(name => Future.successful(Right(name)))
       .getOrElse(Transport.typeNameOf(agentId))
-      .map(_.flatMap(Transport.getById(_, agentId)).map(new CallerCodecAgentClient(_)))
+      .flatMap {
+        case Left(error)     => Future.successful(Left(error))
+        case Right(typeName) => Transport.getById(typeName, agentId).map(_.map(new CallerCodecAgentClient(_)))
+      }
 }
 
 object AgentClientDefinition {
@@ -173,10 +176,12 @@ final class CallerCodecClientFactory[Constructor, Config] private[reflection] (
     }
 
   /** See [[AgentClientDefinition.getById]]. */
-  def getById(agentId: AgentId): Either[GolemReflectError, CallerCodecAgentClient] =
-    requireDurable("getById")
-      .flatMap(_ => Transport.getById(definition.contractName.get, agentId))
-      .map(new CallerCodecAgentClient(_))
+  def getById(agentId: AgentId): Future[Either[GolemReflectError, CallerCodecAgentClient]] =
+    requireDurable("getById") match {
+      case Left(error) => Future.successful(Left(error))
+      case Right(_)    =>
+        Transport.getById(definition.contractName.get, agentId).map(_.map(new CallerCodecAgentClient(_)))
+    }
 
   private def createWithOverrides(
     input: Constructor,

@@ -23,7 +23,7 @@ To connect to an existing agent by its agent ID (a UUID that Golem issues), use 
 
 ```rust
 let id: golem_rust::AgentId = counter.agent_id().await?;
-let same = CounterAgentClient::get_by_id(&id)?;
+let same = CounterAgentClient::get_by_id(&id).await?;
 ```
 
 ## Awaited Call

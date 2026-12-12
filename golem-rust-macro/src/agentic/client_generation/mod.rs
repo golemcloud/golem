@@ -182,8 +182,8 @@ pub fn get_remote_client_for_type(
             /// Connects to the existing agent of this type with the given ID. Never creates the
             /// agent: an unknown ID, or the ID of an agent of another type, is
             /// [`golem_rust::GolemReflectError::RemoteNotFound`].
-            pub fn #get_by_id_method_ident(agent_id: &golem_rust::AgentId) -> Result<Self, golem_rust::GolemReflectError> {
-                let wasm_rpc = golem_rust::agentic::__get_agent_by_id(#type_name, agent_id)?;
+            pub async fn #get_by_id_method_ident(agent_id: &golem_rust::AgentId) -> Result<Self, golem_rust::GolemReflectError> {
+                let wasm_rpc = golem_rust::agentic::__get_agent_by_id(#type_name, agent_id).await?;
                 Ok(#new_client)
             }
         }

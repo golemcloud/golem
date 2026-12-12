@@ -163,7 +163,7 @@ fn write_rust_caller(ctx: &TestContext) {
                     let key = $key;
                     let nil = Uuid::nil();
                     let max = Uuid::from_u128(u128::MAX);
-                    let target = $agent::upsert(key).unwrap();
+                    let target = $agent::upsert(key).await.unwrap();
                     for value in [key, nil, max] {
                         assert_eq!(target.echo(value).await.unwrap(), value);
                     }
@@ -209,7 +209,7 @@ fn write_rust_caller(ctx: &TestContext) {
                 async fn probe(&self, key: String) -> String {
                     use rust_uuid_target_guest_client::RustUuidTarget;
                     let key = Uuid::parse_str(&key).unwrap();
-                    assert_eq!(RustUuidTarget::upsert(key).unwrap().label().await.unwrap(), "manifest");
+                    assert_eq!(RustUuidTarget::upsert(key).await.unwrap().label().await.unwrap(), "manifest");
                     let configured = RustUuidTarget::create(
                         Uuid::from_u128(11),
                         golem_rust::CreateOptions { keyed: true, config: Some("rust".to_string()), ..Default::default() },
@@ -217,8 +217,8 @@ fn write_rust_caller(ctx: &TestContext) {
                     assert_eq!(configured.label().await.unwrap(), "rust");
                     let unkeyed = RustUuidTarget::create(key, Default::default()).await.unwrap();
                     let unkeyed_id = unkeyed.agent_id().await.unwrap();
-                    RustUuidTarget::get_by_id(&unkeyed_id).unwrap().trigger_touch().await.unwrap();
-                    assert_eq!(RustUuidTarget::get_by_id(&unkeyed_id).unwrap().touch().await.unwrap(), 2);
+                    RustUuidTarget::get_by_id(&unkeyed_id).await.unwrap().trigger_touch().await.unwrap();
+                    assert_eq!(RustUuidTarget::get_by_id(&unkeyed_id).await.unwrap().touch().await.unwrap(), 2);
                     assert_eq!(RustUuidTarget::create(key, Default::default()).await.unwrap().touch().await.unwrap(), 1);
                     "probed".to_string()
                 }
@@ -309,7 +309,7 @@ fn write_ts(ctx: &TestContext) {
                   const id = Uuid.parse(key);
                   const nil = Uuid.parse('00000000-0000-0000-0000-000000000000');
                   const max = Uuid.parse('ffffffff-ffff-ffff-ffff-ffffffffffff');
-                  const target = RustUuidTarget.upsert(id);
+                  const target = await RustUuidTarget.upsert(id);
                   for (const value of [id, nil, max]) {
                     check(text(await target.echo(value)) === text(value), `echo ${text(value)}`);
                   }
@@ -326,8 +326,8 @@ fn write_ts(ctx: &TestContext) {
                   );
                   check(await configured.label() === 'ts', 'config override');
                   const unkeyedId = await (await RustUuidTarget.create(id)).agentId();
-                  await RustUuidTarget.getById(unkeyedId).touch.trigger();
-                  check(await RustUuidTarget.getById(unkeyedId).touch() === 2, 'trigger by agent ID');
+                  await (await RustUuidTarget.getById(unkeyedId)).touch.trigger();
+                  check(await (await RustUuidTarget.getById(unkeyedId)).touch() === 2, 'trigger by agent ID');
                   return `ok:${await target.touch()}`;
                 },
               },
@@ -526,8 +526,8 @@ fn write_scala(ctx: &TestContext) {
                 val id = UUID.fromString(key)
                 val nil = new UUID(0L, 0L)
                 val max = new UUID(-1L, -1L)
-                val target = RustUuidTargetClient.upsert(id)
                 for {
+                  target <- RustUuidTargetClient.upsert(id)
                   echoed <- Future.sequence(List(id, nil, max).map(v => target.echo(v)))
                   withSome <- target.nested(RustHolder(id, Some(max), List(id, nil, max)))
                   withNone <- target.nested(RustHolder(id, None, List(id, nil, max)))
@@ -579,8 +579,8 @@ fn write_scala_caller(ctx: &TestContext) {
                 val id = UUID.fromString(key)
                 val nil = new UUID(0L, 0L)
                 val max = new UUID(-1L, -1L)
-                val target = ScalaUuidTargetClient.upsert(id)
                 for {
+                  target <- ScalaUuidTargetClient.upsert(id)
                   echoed <- Future.sequence(List(id, nil, max).map(v => target.echo(v)))
                   withSome <- target.nested(UuidHolder(id, Some(max), List(id, nil, max)))
                   withNone <- target.nested(UuidHolder(id, None, List(id, nil, max)))

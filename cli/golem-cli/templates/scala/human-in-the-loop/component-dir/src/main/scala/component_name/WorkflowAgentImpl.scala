@@ -11,7 +11,8 @@ final class WorkflowAgentImpl(private val workflowId: String) extends WorkflowAg
   override def start(approver: String): Future[String] = {
     for {
       promiseId <- HostApi.createPromise()
-      _     <- HumanAgentClient.upsert(approver).requestApproval(workflowId, ApprovalPromiseId.fromHost(promiseId))
+      human <- HumanAgentClient.upsert(approver)
+      _     <- human.requestApproval(workflowId, ApprovalPromiseId.fromHost(promiseId))
       bytes <- HostApi.awaitPromise(promiseId)
     } yield {
       val decision = new String(bytes, "UTF-8")

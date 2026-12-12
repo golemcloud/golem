@@ -84,7 +84,7 @@ final class FaultMatrixFixtureImpl(name: String) extends FaultMatrixFixture {
   }
 
   override def create_gate(): Future[Gate] =
-    Future.successful(Gate.fromHost(HostApi.createPromise()))
+    HostApi.createPromise().map(Gate.fromHost)
 
   override def produce(run: UInt, count: UInt, pause_after: UInt, gate: Gate): Future[AgentStream[UInt]] =
     Future.successful(records(run, count.value) { seq =>
@@ -109,9 +109,10 @@ final class FaultMatrixFixtureImpl(name: String) extends FaultMatrixFixture {
     collect(input, keep.value)
 
   override def pipe(target: String, run: UInt, count: UInt, keep: UInt): Future[Vector[UInt]] = {
-    val client = FaultMatrixFixtureClient.upsert(target)
-    val input  = records(run, count.value)(_ => Future.unit)
-    if (keep.value >= count.value) client.consume(input) else client.consume_then_drop(input, keep)
+    FaultMatrixFixtureClient.upsert(target).flatMap { client =>
+      val input = records(run, count.value)(_ => Future.unit)
+      if (keep.value >= count.value) client.consume(input) else client.consume_then_drop(input, keep)
+    }
   }
 
   override def read_remote(
@@ -123,6 +124,6 @@ final class FaultMatrixFixtureImpl(name: String) extends FaultMatrixFixture {
   ): Future[Vector[UInt]] =
     FaultMatrixFixtureClient
       .upsert(target)
-      .produce(run, count, pause_after, gate)
+      .flatMap(_.produce(run, count, pause_after, gate))
       .flatMap(collect(_, Long.MaxValue))
 }

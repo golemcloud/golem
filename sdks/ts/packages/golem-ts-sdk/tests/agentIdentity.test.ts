@@ -104,18 +104,16 @@ describe('identity boundaries', () => {
     expect((error as RemoteCallError).message).toContain('conflict: key is current');
   });
 
-  it('gets by ID through the host get-by-id and never creates', () => {
-    getRemoteAgentById('Durable', targetId);
+  it('gets by ID through the host get-by-id and never creates', async () => {
+    await getRemoteAgentById('Durable', targetId);
     expect(WasmRpc.getById).toHaveBeenCalledWith('Durable', AgentId.toWit(targetId));
     expect(WasmRpc.upsert).not.toHaveBeenCalled();
     expect(WasmRpc.create).not.toHaveBeenCalled();
 
-    vi.mocked(WasmRpc.getById).mockImplementationOnce(() => {
-      throw { tag: 'not-found', val: 'no agent' };
-    });
+    vi.mocked(WasmRpc.getById).mockRejectedValueOnce({ tag: 'not-found', val: 'no agent' });
     let missing: unknown;
     try {
-      getRemoteAgentById('Durable', targetId);
+      await getRemoteAgentById('Durable', targetId);
     } catch (thrown) {
       missing = thrown;
     }

@@ -93,7 +93,7 @@ pub fn AgentType::description(Self) -> String
 pub async fn AgentType::ephemeral_json(Self, @json.Json) -> ReflectedAgentClient
 pub async fn AgentType::ephemeral_value(Self, @schema_model.SchemaValue) -> ReflectedAgentClient
 pub fn AgentType::find_method(Self, String) -> AgentMethod?
-pub fn AgentType::get_by_id(Self, @schema.AgentId) -> ReflectedAgentClient raise ReflectError
+pub async fn AgentType::get_by_id(Self, @schema.AgentId) -> ReflectedAgentClient
 pub fn AgentType::methods(Self) -> Array[AgentMethod]
 pub fn AgentType::mode(Self) -> AgentMode
 pub fn AgentType::name(Self) -> String
@@ -110,7 +110,7 @@ pub(all) struct DynamicAgentClient {
 pub async fn DynamicAgentClient::agent_id(Self) -> @schema.AgentId
 pub async fn DynamicAgentClient::create(String, @schema_model.SchemaValue, keyed? : Bool, config? : Array[@golemcloud/golem_sdk/interface/golem/agent/common.TypedAgentConfigValue], env? : Array[(String, String)]) -> Self
 pub fn DynamicAgentClient::drop(Self) -> Unit
-pub fn DynamicAgentClient::get_by_id(String, @schema.AgentId) -> Self raise ReflectError
+pub async fn DynamicAgentClient::get_by_id(String, @schema.AgentId) -> Self
 pub async fn DynamicAgentClient::invoke_value(Self, String, @schema_model.SchemaValue, scope_card? : @permissions.ScopeCard) -> InvocationOutput[@schema_model.SchemaValue?]
 pub async fn DynamicAgentClient::schedule_value(Self, @system-clock.Instant, String, @schema_model.SchemaValue) -> @rpc.Invocation[@schema_model.SchemaValue?]
 pub fn DynamicAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
@@ -133,7 +133,7 @@ pub async fn FullAgentClient::agent_id(Self) -> @schema.AgentId
 pub async fn[C : @schema.IntoSchema] FullAgentClient::create(String, C, keyed? : Bool, config? : &@rpc.AgentConfigOverrides, env? : Array[(String, String)]) -> Self
 pub fn FullAgentClient::drop(Self) -> Unit
 pub async fn[C : @schema.IntoSchema] FullAgentClient::ephemeral(String, C) -> Self
-pub fn FullAgentClient::get_by_id(String, @schema.AgentId) -> Self raise ReflectError
+pub async fn FullAgentClient::get_by_id(String, @schema.AgentId) -> Self
 pub async fn[I : @schema.IntoSchema, O : @schema.FromSchema] FullAgentClient::invoke(Self, String, I, scope_card? : @permissions.ScopeCard) -> InvocationOutput[O]
 pub async fn[I : @schema.IntoSchema] FullAgentClient::invoke_unit(Self, String, I, scope_card? : @permissions.ScopeCard) -> InvocationOutput[Unit]
 pub async fn[I : @schema.IntoSchema, O : @schema.IntoSchema + @schema.FromSchema] FullAgentClient::schedule(Self, @system-clock.Instant, String, I, @schema.TypeTag[O]) -> @rpc.Invocation[O]

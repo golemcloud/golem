@@ -14,16 +14,14 @@
 
 use super::EphemeralRpcTarget;
 use super::{
-    RpcTargetActivation, WasmRpcEntry, WasmRpcEntryPayload, WasmRpcTargetActivation,
-    classified_host_error, classify_rpc_error, install_embedded_span, restore_embedded_span,
+    RpcTargetActivation, WasmRpcEntry, WasmRpcTargetActivation, classified_host_error,
+    classify_rpc_error, install_embedded_span, restore_embedded_span,
 };
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::IdempotencyKeyPosition;
 use crate::durable_host::authorization::targets::agent_method_target;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::NotCancellable;
-use crate::durable_host::concurrent::ResolvedCall;
-use crate::durable_host::concurrent::finish_span_in_memory;
 use crate::durable_host::with_import_access;
 use crate::services::rpc::ReplayedDemand;
 use crate::services::rpc::Rpc;
@@ -45,8 +43,6 @@ use golem_common::model::caller::Caller;
 use golem_common::model::card::AgentVerb;
 use golem_common::model::card::owner::AgentOwnerLeafPattern;
 use golem_common::model::card::owner::AgentOwnerPattern;
-use golem_common::model::component::ComponentId;
-use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::AttributeValue;
 use golem_common::model::invocation_context::InvocationContextSpan;
 use golem_common::model::invocation_context::InvocationContextStack;
@@ -55,7 +51,6 @@ use golem_common::model::oplog::AttributeMap;
 use golem_common::model::oplog::DurableFunctionType;
 use golem_common::model::oplog::SpanKind;
 use golem_common::model::oplog::SpanStarted;
-use golem_common::schema::agent::AgentTypeSchema;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use std::collections::BTreeMap;
@@ -142,42 +137,6 @@ impl RpcCallTarget {
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
         Ok((idempotency_key, remote_agent_id))
     }
-}
-
-pub async fn reconstruct_wasm_rpc_resource<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    remote_agent_id: AgentId,
-    target_environment_id: EnvironmentId,
-    target_fingerprint: AgentFingerprint,
-    env: Vec<(String, String)>,
-    config: Vec<AgentConfigEntryDto>,
-    span: Arc<InvocationContextSpan>,
-    remote_agent_type: Arc<AgentTypeSchema>,
-    remote_component_id: ComponentId,
-    remote_method_streams: Arc<BTreeMap<String, bool>>,
-    remote_owner: AgentOwnerPattern,
-    creation_index: Option<OplogIndex>,
-) -> anyhow::Result<Resource<WasmRpcEntry>> {
-    let remote_agent_id = OwnedAgentId::new(target_environment_id, &remote_agent_id);
-    let target_activation = WasmRpcTargetActivation::ReplayPending {
-        target_fingerprint,
-        env,
-        config,
-    };
-    let entry = ctx.table().push(WasmRpcEntry {
-        payload: Box::new(WasmRpcEntryPayload {
-            remote_agent_id,
-            ephemeral: None,
-            span_id: span.span_id().clone(),
-            target_activation,
-            remote_agent_type,
-            remote_component_id,
-            remote_method_streams,
-            remote_owner,
-            creation_index,
-        }),
-    })?;
-    Ok(entry)
 }
 
 /// Activates the remote RPC target. With `expected_fingerprint`, the activation was recorded
@@ -271,97 +230,6 @@ pub fn rpc_connection_function_type(with_agent_authority: bool) -> DurableFuncti
         DurableFunctionType::WriteRemote
     } else {
         DurableFunctionType::WriteLocal
-    }
-}
-
-pub async fn start_rpc_binding_call<Ctx, F>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    request: F::Req,
-    target_agent_id: &AgentId,
-    with_agent_authority: bool,
-) -> anyhow::Result<(
-    DurableCallSession<F, NotCancellable>,
-    Arc<InvocationContextSpan>,
-    F::Req,
-)>
-where
-    Ctx: WorkerCtx,
-    F: golem_common::model::oplog::payload::HostPayloadPair,
-    F::Req: Clone,
-{
-    let function_type = rpc_connection_function_type(with_agent_authority);
-    let begun = if with_agent_authority {
-        DurableCallSession::<F, NotCancellable>::begin_with_agent_authority(
-            ctx,
-            function_type.clone(),
-        )
-        .await?
-    } else {
-        DurableCallSession::<F, NotCancellable>::begin(ctx, function_type.clone()).await?
-    };
-    match begun.resolve(ctx).await? {
-        ResolvedCall::Live(begun) => {
-            let attributes = BTreeMap::from([
-                (
-                    "name".to_string(),
-                    AttributeValue::String("rpc-connection".to_string()),
-                ),
-                (
-                    "target_agent_id".to_string(),
-                    AttributeValue::String(target_agent_id.to_string()),
-                ),
-            ]);
-            let started = SpanStarted {
-                span_id: SpanId::generate(),
-                trace_id: ctx
-                    .state
-                    .invocation_state()
-                    .invocation_context
-                    .trace_id
-                    .clone(),
-                trace_states: ctx
-                    .state
-                    .invocation_state()
-                    .invocation_context
-                    .trace_states
-                    .clone(),
-                parent_span_id: Some(ctx.state.invocation_state().current_span_id.clone()),
-                links: Vec::new(),
-                started_at: golem_common::model::Timestamp::now_utc(),
-                attributes: AttributeMap(attributes),
-                kind: SpanKind::Client,
-            };
-            let parent = ctx.state.invocation_state().current_span_id.clone();
-            let span = install_embedded_span(ctx, &started, &parent)?;
-            match begun
-                .start_live_with_span(ctx, request.clone(), started)
-                .await
-            {
-                Ok(handle) => Ok((handle, span, request)),
-                Err(error) => {
-                    finish_span_in_memory(ctx, span.span_id())?;
-                    Err(error.into())
-                }
-            }
-        }
-        ResolvedCall::Replay(mut handle) => {
-            let recorded = match handle.recorded_request(ctx).await {
-                Ok(recorded) => recorded,
-                Err(error) => return Err(handle.trap(error)),
-            };
-            let started = handle.recorded_span_started(ctx).await?.ok_or_else(|| {
-                WorkerExecutorError::unexpected_oplog_entry(
-                    handle.start_index(),
-                    "RPC connection Start carrying span_started",
-                    format!(
-                        "RPC connection Start at {} without span metadata",
-                        handle.start_index()
-                    ),
-                )
-            })?;
-            let span = restore_embedded_span(ctx, &started)?;
-            Ok((handle, span, recorded))
-        }
     }
 }
 

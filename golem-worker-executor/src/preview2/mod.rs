@@ -64,6 +64,7 @@ wasmtime::component::bindgen!({
         "golem:agent/host.get-agent-type-by-agent-id": concurrent | trappable,
         "golem:agent/host.lookup-agent-id": concurrent | trappable,
         "golem:agent/host.[static]wasm-rpc.upsert": concurrent | trappable,
+        "golem:agent/host.[static]wasm-rpc.get-by-id": concurrent | trappable,
         "golem:agent/host.[static]wasm-rpc.bind-self": concurrent | trappable,
         "golem:agent/host.create-webhook": concurrent | trappable,
         "golem:api/host.create-promise": concurrent | trappable,

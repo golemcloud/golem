@@ -1551,10 +1551,10 @@ fn guest_generation_emits_wasm_rpc_cargo_dependencies_and_api_shape() {
     let lib_rs = std::fs::read_to_string(target_path.join("src/lib.rs")).unwrap();
     for guest_shape in [
         "wasm_rpc: golem_rust::golem_agentic::golem::agent::host::WasmRpc",
-        "pub fn upsert(",
+        "pub async fn upsert(",
         "pub async fn create(",
         "golem_rust::CreateOptions<()>",
-        "pub fn get_by_id(\n        agent_id: &golem_rust::AgentId,\n    )",
+        "pub async fn get_by_id(\n        agent_id: &golem_rust::AgentId,\n    )",
         "pub async fn agent_id(",
         "golem_rust::agentic::__agent_id(&self.wasm_rpc)",
         "golem_rust::agentic::__upsert_agent(\n                \"AlphaAgent\",\n                constructor_value,\n            )",

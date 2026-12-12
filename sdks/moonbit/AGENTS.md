@@ -445,8 +445,8 @@ Generates, from source annotations:
    Both subcommands are required, including for empty and tool-only components. There is no role
    argument or role-specific world. Generated imports are removed when a category disappears.
 
-Each `<Name>Client` connects through `upsert(params)` (the keyed agent, created when missing; the
-only entry point of an ephemeral agent). A durable client also has `get_by_id(agent_id)` (never
+Each `<Name>Client` connects through async `upsert(params)` (the keyed agent, created when missing;
+the only entry point of an ephemeral agent). A durable client also has async `get_by_id(agent_id)` (never
 creates; an unknown or wrong-type ID raises `RpcError::NotFound`), async
 `create(params, keyed?, config?, env?)` (a keyed create of an existing key raises
 `RpcError::Conflict`; `config?` exists only when the agent has overridable config), async

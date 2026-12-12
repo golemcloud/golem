@@ -98,10 +98,10 @@ pub async fn AgentClient::upsert(
 /// Connects to the existing agent with the given ID. Never creates an agent:
 /// an unknown ID, or the ID of an agent of another type, raises
 /// `RpcError::NotFound`.
-pub fn AgentClient::get_by_id(
+pub async fn AgentClient::get_by_id(
   agent_type_name : String,
   agent_id : @schema.AgentId,
-) -> AgentClient raise @agentHost.RpcError {
+) -> AgentClient {
   match @agentHost.WasmRpc::get_by_id(agent_type_name, agent_id.to_wit()) {
     Ok(rpc) => make_client(agent_type_name, rpc)
     Err(error) => raise error

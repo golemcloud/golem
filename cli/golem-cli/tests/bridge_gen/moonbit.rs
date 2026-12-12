@@ -972,7 +972,7 @@ fn guest_mode_emits_native_agent_client_and_exact_config_graph() {
     ));
     assert!(source.contains("@rpc.AgentClient::get_by_id(\"ConfiguredCounter\", agent_id)"));
     assert!(source.contains(
-        "pub fn ConfiguredCounterClient::get_by_id(agent_id : @schema.AgentId) -> ConfiguredCounterClient raise {"
+        "pub async fn ConfiguredCounterClient::get_by_id(agent_id : @schema.AgentId) -> ConfiguredCounterClient raise {"
     ));
     assert!(source.contains("pub async fn[T] ConfiguredCounterClient::scoped("));
     assert!(source.contains("let client = ConfiguredCounterClient::upsert("));

@@ -245,7 +245,7 @@ export interface RemoteClientFactory<
    * Address the existing agent with this ID. Never creates the agent: an unknown ID, or the ID of
    * an agent of another type, throws a `not-found` {@link RemoteCallError}.
    */
-  getById(agentId: AgentId, options?: RemoteClientOptions): RemoteClient<Methods>;
+  getById(agentId: AgentId, options?: RemoteClientOptions): Promise<RemoteClient<Methods>>;
 }
 
 /** Creates logical ephemeral clients whose final identity is allocated per invocation. */
@@ -254,7 +254,10 @@ export interface EphemeralRemoteClientFactory<Id extends IdRecord, Methods exten
    * Create a logical client; each invocation runs on a new one-shot instance whose identity the
    * invocation returns. Host failures throw a {@link RemoteCallError}.
    */
-  upsert(id: InferRecord<Id>, options?: RemoteClientOptions): Promise<RemoteClient<Methods, 'ephemeral'>>;
+  upsert(
+    id: InferRecord<Id>,
+    options?: RemoteClientOptions,
+  ): Promise<RemoteClient<Methods, 'ephemeral'>>;
 }
 
 export type FullAgentClientFactory<
@@ -369,7 +372,7 @@ function defineAgentClientImpl(spec: {
       return createRemoteClient<MethodsRecord, 'durable'>(
         methodCodecs,
         'durable',
-        getRemoteAgentById(registered.agentType.typeName, agentId),
+        await getRemoteAgentById(registered.agentType.typeName, agentId),
         options,
       );
     },
@@ -631,7 +634,8 @@ export function buildAgentClientSurface<
         });
         return durableClient(remote, options);
       },
-      getById: (agentId, options) => durableClient(getRemoteAgentById(def.name, agentId), options),
+      getById: async (agentId, options) =>
+        durableClient(await getRemoteAgentById(def.name, agentId), options),
     } as RemoteClientFactory<Id, Methods, Config>;
   }
 

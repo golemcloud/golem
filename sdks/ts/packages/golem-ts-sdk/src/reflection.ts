@@ -238,7 +238,10 @@ export class ReflectedAgentClientFactory {
     return this.upsertValue(this.agentType.constructorInput.packJson(input), options);
   }
 
-  async upsertValue(input: SchemaValue, options?: RemoteClientOptions): Promise<ReflectedAgentClient> {
+  async upsertValue(
+    input: SchemaValue,
+    options?: RemoteClientOptions,
+  ): Promise<ReflectedAgentClient> {
     this.validateConstructorValue(input);
     return new ReflectedAgentClient(
       this.agentType,
@@ -279,11 +282,11 @@ export class ReflectedAgentClientFactory {
    * Address the existing durable agent with this ID. Never creates the agent: an unknown ID, or
    * the ID of an agent of another type, throws a `not-found` `RemoteCallError`.
    */
-  getById(agentId: AgentId, options?: RemoteClientOptions): ReflectedAgentClient {
+  async getById(agentId: AgentId, options?: RemoteClientOptions): Promise<ReflectedAgentClient> {
     this.requireMode('durable', 'getById');
     return new ReflectedAgentClient(
       this.agentType,
-      getRemoteAgentById(this.agentType.name, agentId),
+      await getRemoteAgentById(this.agentType.name, agentId),
       options?.scopeCard,
     );
   }

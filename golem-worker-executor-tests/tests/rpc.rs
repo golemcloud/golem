@@ -13358,6 +13358,20 @@ async fn guest_get_by_id_of_another_environments_or_a_deleted_agent_is_not_found
     let result = get_child_by_id(&deleted).await?;
     assert!(result.starts_with("RemoteNotFound"), "{result}");
     assert!(executor.get_worker_metadata_opt(&deleted).await?.is_none());
+
+    // The next invocation after a restart replays both recorded not-found lookups first.
+    let executor = executor.restart(Teardown::Drop).await?;
+    let result = executor
+        .invoke_and_await_agent(
+            &component,
+            &parent,
+            "get_child_by_id",
+            data_value!(live.agent_id.as_uuid()),
+        )
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(result, "found", "the parent replays its not-found lookups");
+    assert!(executor.get_worker_metadata_opt(&deleted).await?.is_none());
     Ok(())
 }
 

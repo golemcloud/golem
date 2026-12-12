@@ -126,23 +126,24 @@ agent, get a client of a remote agent:
 
 ```scala
 import golem.AgentId
+import golem.concurrent.Implicits.global
 import scala.concurrent.Future
 
 // The keyed agent of the constructor parameters. The host creates it when it is missing.
-// Throws `AgentRpcException` when the host rejects the client.
-val counter: CounterAgentRemote = CounterAgentClient.upsert("shard-id")
+// Fails with `AgentRpcException` when the host rejects the client.
+val counter: Future[CounterAgentRemote] = CounterAgentClient.upsert("shard-id")
 
 // A new agent. Without `keyed`, the agent has no key and gets a new ID. With `keyed = true`, it
 // is the keyed agent, and an existing one fails with `AgentRpcError.Conflict`. Config
 // overrides are optional named parameters, and `env` is added to the manifest environment.
 val created: Future[CounterAgentRemote] = CounterAgentClient.create("shard-id", env = Map("MODE" -> "test"))
 
-// The existing agent with the given ID. Never creates the agent; an unknown ID throws
+// The existing agent with the given ID. Never creates the agent; an unknown ID fails with
 // `AgentRpcException` with `AgentRpcError.NotFound`.
-def byId(id: AgentId): CounterAgentRemote = CounterAgentClient.getById(id)
+def byId(id: AgentId): Future[CounterAgentRemote] = CounterAgentClient.getById(id)
 
 // The host-assigned ID of the agent behind a client.
-val id: Future[AgentId] = counter.agentId()
+val id: Future[AgentId] = counter.flatMap(_.agentId())
 ```
 
 `AgentId` is a UUID. It does not hold the agent type or the constructor parameters, so the SDK
@@ -151,27 +152,29 @@ only have `upsert`; every invocation runs on a new one-shot instance.
 
 ### Remote invocation variants (await/trigger/schedule)
 
-All agent methods support three invocation styles. Use the `trigger` / `schedule` members on the
-client:
+All agent methods support three invocation styles. Use the `trigger` / `scheduleAt` members of a
+client method:
 
 ```scala
 import golem.Datetime
+import golem.concurrent.Implicits.global
+import scala.concurrent.Future
 
-val agent = CounterAgentClient.upsert("shard-id")
+val agent: Future[CounterAgentRemote] = CounterAgentClient.upsert("shard-id")
 
 // Await (normal method call)
-agent.increment()
+agent.flatMap(_.increment())
 
 // Fire-and-forget trigger
-agent.trigger.increment()
+agent.flatMap(_.increment.trigger())
 
 // Schedule (run 5 seconds later)
-agent.schedule.increment(Datetime.afterSeconds(5))
+agent.flatMap(_.increment.scheduleAt(Datetime.afterSeconds(5)))
 ```
 
 Notes:
 
-- `trigger.*` / `schedule.*` always return `Future[Unit]` by design.
+- `trigger` and `scheduleAt` return `Future[Invocation[Out]]`: the handle of the accepted invocation.
 
 ### Custom data types (Schemas)
 

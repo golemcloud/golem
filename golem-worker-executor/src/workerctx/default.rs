@@ -21,7 +21,7 @@ use crate::durable_host::{
 use crate::metrics::wasm::record_allocated_memory;
 use crate::model::{AgentConfig, ExecutionStatus, HydratedUpdate, LastError, TrapType};
 use crate::preview2::golem::agent::host::{
-    Host as AgentHost, HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
+    Host as AgentHost, HostInvocation, HostWasmRpc, Invocation, WasmRpc,
 };
 use crate::services::active_agents::ActiveAgents;
 use crate::services::agent_types::AgentTypesService;
@@ -903,14 +903,6 @@ impl UpdateManagement for Context {
 }
 
 impl HostWasmRpc for Context {
-    async fn get_by_id(
-        &mut self,
-        agent_type_name: String,
-        agent_id: golem_schema::schema::wit::wire::AgentId,
-    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx.get_by_id(agent_type_name, agent_id).await
-    }
-
     async fn drop(&mut self, rep: Resource<WasmRpc>) -> anyhow::Result<()> {
         HostWasmRpc::drop(&mut self.durable_ctx, rep).await
     }

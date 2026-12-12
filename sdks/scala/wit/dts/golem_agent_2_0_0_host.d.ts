@@ -48,7 +48,7 @@ declare module 'golem:agent/host@2.0.0' {
      * creates the agent. Fails with `not-found` when no agent of the given type has the ID.
      * @throws RpcError
      */
-    static getById(agentTypeName: string, agentId: AgentId): WasmRpc;
+    static getById(agentTypeName: string, agentId: AgentId): Promise<WasmRpc>;
     /**
      * Creates a durable agent of the given type, and returns after its successful
      * initialization. The creation is durable: replay returns the same agent.

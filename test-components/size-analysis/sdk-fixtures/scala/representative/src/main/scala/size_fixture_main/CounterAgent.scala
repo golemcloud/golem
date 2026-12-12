@@ -38,7 +38,7 @@ final class CounterAgentImpl(name: String, config: Config[Settings]) extends Cou
   def payloadLength(): Future[Int] = Future.successful(payload.length)
   def slice(start: Int, length: Int): Future[String] = Future.successful(payload.substring(start, start + length))
   def dependency(start: Int, length: Int): Future[String] = Future.successful(ujson.write(payload.substring(start, start + length)))
-  def rpcAdd(by: Int): Future[Int] = SizeHelperClient.upsert(name).add(by)
+  def rpcAdd(by: Int): Future[Int] = SizeHelperClient.upsert(name).flatMap(_.add(by))
   def tool(): Future[String] = ScalaStreamingClient().plain().map {
     case Right(value) => value
     case Left(error) => throw new IllegalStateException(s"plain tool failed: $error")

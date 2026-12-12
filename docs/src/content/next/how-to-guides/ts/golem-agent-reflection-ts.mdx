@@ -116,7 +116,7 @@ const result = await client.ping();
 A method-only client contains only `methods`; it cannot declare `name`,
 `id`, `config`, or `mode`. It performs no discovery and uses durable result
 semantics. An ID whose type tag names no deployed agent type, an ephemeral agent
-type, or an unknown agent throws a `not-found` `RemoteCallError`.
+type, or an unknown agent rejects with a `not-found` `RemoteCallError`.
 `AgentId.parse` checks only the text form and throws a `TypeError` for text that
 is not a UUID.
 
@@ -143,14 +143,14 @@ const counter = await CounterClient.client.upsert({ name: 'main' });
 const first = await counter.echo({ message: 'from Zod' });
 
 const agentId = await counter.agentId();
-const same = CounterClient.client.getById(agentId);
+const same = await CounterClient.client.getById(agentId);
 const second = await same.echo({ message: 'by ID' });
 ```
 
 The factories validate and pack constructor fields through the caller's
 schema library before opening RPC. `getById` connects only to an agent of the
 declared agent type; an unknown ID, or the ID of an agent of another type,
-throws a `not-found` `RemoteCallError`. For infrastructure that already
+rejects with a `not-found` `RemoteCallError`. For infrastructure that already
 owns a Golem `SchemaValue` for the constructor, use the reflected factory's
 `upsertValue(value)` or `createValue(value, options)`; record fields must be in
 the target constructor's declared order. When runtime metadata is available,
@@ -169,14 +169,14 @@ async function bindExisting(agentId: AgentId) {
   if (!reflected || reflected.mode !== 'durable') {
     throw new Error('No deployed durable agent type has the type tag of this ID');
   }
-  return reflected.client.getById(agentId);
+  return await reflected.client.getById(agentId);
 }
 ```
 
 `getAgentTypeByAgentId` reads the agent type from the type tag of the ID. It
 does not check that the agent exists, and returns `undefined` when no deployed
-agent type has that tag. `getById` never creates the agent: an unknown ID throws
-a `not-found` `RemoteCallError`. `AgentId.parse(text)` is the strict local
+agent type has that tag. `getById` never creates the agent: an unknown ID rejects
+with a `not-found` `RemoteCallError`. `AgentId.parse(text)` is the strict local
 operation when malformed ID text must be reported. Use
 `DynamicAgentClient.getById(agentId)` only for lifecycle-free
 infrastructure that already holds schema-native values and intentionally
@@ -191,12 +191,12 @@ without a key; only its ID reaches it again:
 ```typescript
 const created = await counterType.client.create({ name: 'main' });
 const createdId = await created.agentId();
-const again = counterType.client.getById(createdId);
+const again = await counterType.client.getById(createdId);
 ```
 
 For an ephemeral reflected type, only `upsert` and `upsertValue` are available;
-`create` rejects with a `TypeError`, and `getById` and the client's `agentId()`
-throw one. Each invocation returns its allocated one-shot identity in metadata:
+`create` and `getById` reject with a `TypeError`, and the client's `agentId()`
+throws one. Each invocation returns its allocated one-shot identity in metadata:
 
 ```typescript
 const requestType = await getReflectedAgentType('RequestAgent');

@@ -62,7 +62,9 @@ impl Caller for CallerImpl {
     }
 
     async fn call(&self, agent_id: golem_rust::AgentId) -> u32 {
-        let mut client = CounterAgentClient::get_by_id(&agent_id).expect("counter must exist");
+        let mut client = CounterAgentClient::get_by_id(&agent_id)
+            .await
+            .expect("counter must exist");
         client.increment().await
     }
 }

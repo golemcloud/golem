@@ -149,7 +149,10 @@ export const reserve = (
       }).pipe(
         Effect.onInterrupt(() =>
           Effect.promise(async (signal) => {
-            await pending?.then((value) => release(value, signal), () => undefined)
+            await pending?.then(
+              (value) => release(value, signal),
+              () => undefined,
+            )
           }),
         ),
       ),

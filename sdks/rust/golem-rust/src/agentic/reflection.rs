@@ -716,13 +716,16 @@ impl ReflectedAgentClientFactory {
 
     /// Connects to the existing agent with the given ID. Never creates the agent; an unknown
     /// ID or the ID of an agent of another type is [`GolemReflectError::RemoteNotFound`].
-    pub fn get_by_id(&self, agent_id: &AgentId) -> Result<ReflectedAgentClient, GolemReflectError> {
+    pub async fn get_by_id(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<ReflectedAgentClient, GolemReflectError> {
         if self.agent_type.mode == AgentMode::Ephemeral {
             return Err(GolemReflectError::KnownEphemeralBinding(
                 self.agent_type.name().to_string(),
             ));
         }
-        let transport = RpcTransport::get_by_id(self.agent_type.name(), agent_id)?;
+        let transport = RpcTransport::get_by_id(self.agent_type.name(), agent_id).await?;
         Ok(self.client(transport))
     }
 
@@ -1428,8 +1431,8 @@ impl RpcTransport {
         Ok(Self { raw })
     }
 
-    fn get_by_id(type_name: &str, agent_id: &AgentId) -> Result<Self, GolemReflectError> {
-        let raw = super::identity::get_by_id(type_name, agent_id)?;
+    async fn get_by_id(type_name: &str, agent_id: &AgentId) -> Result<Self, GolemReflectError> {
+        let raw = super::identity::get_by_id(type_name, agent_id).await?;
         Ok(Self { raw })
     }
 
@@ -1444,7 +1447,7 @@ impl RpcTransport {
                     agent_id.uuid
                 ))
             })?;
-        Self::get_by_id(&registered.agent_type.type_name, agent_id)
+        Self::get_by_id(&registered.agent_type.type_name, agent_id).await
     }
 
     async fn agent_id(&self) -> Result<AgentId, GolemReflectError> {
@@ -2734,8 +2737,11 @@ where
     /// Connects to the existing agent of this type with the given ID. Never creates the agent;
     /// an unknown ID or the ID of an agent of another type is
     /// [`GolemReflectError::RemoteNotFound`].
-    pub fn get_by_id(&self, agent_id: &AgentId) -> Result<TypedAgentClient, GolemReflectError> {
-        Ok(self.client(RpcTransport::get_by_id(self.type_name(), agent_id)?))
+    pub async fn get_by_id(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<TypedAgentClient, GolemReflectError> {
+        Ok(self.client(RpcTransport::get_by_id(self.type_name(), agent_id).await?))
     }
 }
 

@@ -103,7 +103,9 @@ export interface RecordedRpcCall {
  * returned invocation handle awaits.
  */
 export type RpcResponse =
-  { tag: "ok"; val: any } | { tag: "err"; val: any } | { tag: "throw"; error: any }
+  | { tag: "ok"; val: any }
+  | { tag: "err"; val: any }
+  | { tag: "throw"; error: any }
 
 export type RpcResponder = (
   call: Pick<RecordedRpcCall, "agentTypeName" | "methodName" | "input">,
@@ -202,11 +204,11 @@ export class WasmRpc {
     return new WasmRpc(agentTypeName, target)
   }
 
-  static upsert(agentTypeName: string, constructorValue: any): WasmRpc {
+  static async upsert(agentTypeName: string, constructorValue: any): Promise<WasmRpc> {
     return WasmRpc.open(agentTypeName, { kind: "upsert", constructorValue })
   }
 
-  static getById(agentTypeName: string, agentId: any): WasmRpc {
+  static async getById(agentTypeName: string, agentId: any): Promise<WasmRpc> {
     return WasmRpc.open(agentTypeName, { kind: "getById", agentId })
   }
 

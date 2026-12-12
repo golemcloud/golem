@@ -31,10 +31,10 @@ pub async fn[C : @schema.IntoSchema] FullAgentClient::upsert(
 ///|
 /// Connects to the existing agent of the type with the given ID. An unknown
 /// ID, or the ID of an agent of another type, raises `Remote(NotFound(_))`.
-pub fn FullAgentClient::get_by_id(
+pub async fn FullAgentClient::get_by_id(
   type_name : String,
   agent_id : @schema.AgentId,
-) -> FullAgentClient raise ReflectError {
+) -> FullAgentClient {
   { transport: Transport::get_by_id(type_name, agent_id), }
 }
 

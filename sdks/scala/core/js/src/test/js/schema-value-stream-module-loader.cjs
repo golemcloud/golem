@@ -230,8 +230,8 @@ Module._load = function (request) {
           await globalThis.__golemScalaTestHost?.wasmRpcUpsert?.(...args);
           return new this("upsert", ...args);
         }
-        static getById(...args) {
-          globalThis.__golemScalaTestHost?.wasmRpcGetById?.(...args);
+        static async getById(...args) {
+          await globalThis.__golemScalaTestHost?.wasmRpcGetById?.(...args);
           return new this("get-by-id", ...args);
         }
         static async create(...args) {

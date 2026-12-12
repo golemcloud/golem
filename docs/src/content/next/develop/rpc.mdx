@@ -699,7 +699,7 @@ Every durable client returns the ID of its agent. If we know the **agent ID** of
   ```typescript
   const newAgent = await WeatherAgent.client.create({ location: "London" });
   const agentId = await newAgent.agentId();
-  const sameAgent = WeatherAgent.client.getById(agentId);
+  const sameAgent = await WeatherAgent.client.getById(agentId);
   ```
   </Tabs.Tab>
   <Tabs.Tab>
@@ -713,7 +713,7 @@ Every durable client returns the ID of its agent. If we know the **agent ID** of
     ```rust
     let new_agent = WeatherAgentClient::create("London".to_string(), Default::default()).await?;
     let agent_id = new_agent.agent_id().await?;
-    let same_agent = WeatherAgentClient::get_by_id(&agent_id)?;
+    let same_agent = WeatherAgentClient::get_by_id(&agent_id).await?;
     ```
   </Tabs.Tab>
   <Tabs.Tab>

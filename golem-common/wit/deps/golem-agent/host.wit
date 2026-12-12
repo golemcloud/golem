@@ -126,7 +126,7 @@ interface host {
 
       /// Creates an RPC client connecting to the existing agent with the given ID. Never
       /// creates the agent. Fails with `not-found` when no agent of the given type has the ID.
-      get-by-id: static func(agent-type-name: string, agent-id: agent-id) -> result<wasm-rpc, rpc-error>;
+      get-by-id: static async func(agent-type-name: string, agent-id: agent-id) -> result<wasm-rpc, rpc-error>;
 
       /// Creates a durable agent of the given type, and returns after its successful
       /// initialization. The creation is durable: replay returns the same agent.

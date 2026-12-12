@@ -34,7 +34,7 @@ pub async fn AgentClient::bind_self(String) -> Self
 pub fn AgentClient::check_scope_card(Self, scope_card? : @permissions.ScopeCard) -> Unit
 pub async fn AgentClient::create(String, @types.SchemaValueTree, keyed? : Bool, config? : Array[@common.TypedAgentConfigValue], env? : Array[(String, String)]) -> Self
 pub fn AgentClient::drop(Self) -> Unit
-pub fn AgentClient::get_by_id(String, @schema.AgentId) -> Self raise @host.RpcError
+pub async fn AgentClient::get_by_id(String, @schema.AgentId) -> Self
 pub async fn AgentClient::invoke_and_await(Self, String, @types.SchemaValueTree, scope_card? : @permissions.ScopeCard) -> InvocationResult[@types.SchemaValueTree?]
 pub async fn[T] AgentClient::schedule(Self, @system-clock.Instant, String, @types.SchemaValueTree, (@types.SchemaValueTree?) -> T raise) -> Invocation[T]
 pub fn AgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit

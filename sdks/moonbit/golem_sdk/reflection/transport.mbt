@@ -35,10 +35,10 @@ async fn Transport::upsert(
 
 ///|
 /// Connects to the existing agent with the given ID; never creates one.
-fn Transport::get_by_id(
+async fn Transport::get_by_id(
   type_name : String,
   agent_id : @schema.AgentId,
-) -> Transport raise ReflectError {
+) -> Transport {
   match @agentHost.WasmRpc::get_by_id(type_name, agent_id.to_wit()) {
     Ok(raw) => Transport::new(raw)
     Err(error) => raise rpc_error(error)

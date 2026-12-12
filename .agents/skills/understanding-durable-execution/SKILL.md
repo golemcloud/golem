@@ -3505,7 +3505,7 @@ lent_scope_card_handles_are_refused_after_the_callee_export_return_live_and_afte
 
 ## Durable RPC exactly-once
 
-`wasm-rpc.get-by-id` binds the existing agent's recorded component revision and schema together with its fingerprint. Live binding authorizes against that recorded owner; method validation and stream classification must not use the type's current implementer. The durable result records the schema, type ID, environment and fingerprint. Completed replay reconstructs that binding without current-deployment resolution. A missing or wrong-type ID returns not-found without creation.
+`wasm-rpc.get-by-id` binds the existing agent's recorded component revision and schema together with its fingerprint. Live binding authorizes against that recorded owner; method validation and stream classification must not use the type's current implementer. The durable result records the schema, type ID, environment and fingerprint. Completed replay reconstructs that binding without current-deployment resolution. A missing or wrong-type ID returns not-found without creation. The import is async: the lookup, authorization and binding run in an attributed, non-cancellable Store task, and the original accessor delivers the resource. A not-found or denied result records its span finish in the `End` through `complete_access_deferred_with_span`. The post-`End` schema rebuild runs in `delivery.continue_with`, so its failure suppresses the armed delivery.
 
 Concrete durable client creation calls `Rpc::create_and_initialize` and waits for the child's
 recorded constructor outcome. Explicit creation requires `Invoke` on `Any` for the concrete child;

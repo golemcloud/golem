@@ -114,9 +114,9 @@ println!("{:?}", result.value);
 println!("{}", result.metadata.agent_id.uuid);
 ```
 
-The reflected factory has `upsert_json` / `upsert_value` (the keyed agent of the
-constructor, created when missing), the async `create_json` / `create_value`, and
-`get_by_id(&agent_id)` for an existing durable agent. Ephemeral types support only
+The reflected factory has the async `upsert_json` / `upsert_value` (the keyed agent of the
+constructor, created when missing), the async `create_json` / `create_value`, and the
+async `get_by_id(&agent_id)` for an existing durable agent. Ephemeral types support only
 `upsert_*`. A reflected client's async `agent_id()` returns its `AgentId`.
 
 Creation-time overrides go into the `golem_rust::CreateOptions` of `create_json`
@@ -207,7 +207,7 @@ let fresh = CounterApiClient::create(
     },
 )
 .await?;
-let existing = CounterApiClient::get_by_id(&agent_id)?;
+let existing = CounterApiClient::get_by_id(&agent_id).await?;
 let id = fresh.agent_id().await?;
 ```
 
@@ -244,8 +244,8 @@ let configured = full
         },
     )
     .await?;
-let existing = full.get_by_id(&agent_id)?;
-let any_type = method_only.get_by_id(&agent_id)?;
+let existing = full.get_by_id(&agent_id).await?;
+let any_type = method_only.get_by_id(&agent_id).await?;
 
 let ephemeral = MethodOnlyAgentClientDefinition::builder()
     .ephemeral::<CounterId>("CounterRequest")
@@ -277,7 +277,7 @@ of these constructor parameters exists:
 use serde_json::json;
 
 if let Some(agent_id) = counter_type.lookup_agent_id_json(&json!({ "name": "main" })).await? {
-    let reflected = counter_type.client().get_by_id(&agent_id)?;
+    let reflected = counter_type.client().get_by_id(&agent_id).await?;
     let typed = CounterApiClient::get_by_id(&agent_id).await?;
 }
 ```

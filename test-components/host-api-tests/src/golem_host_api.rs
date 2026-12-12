@@ -846,7 +846,8 @@ impl GolemHostApi for GolemHostApiImpl {
         agent_id: Uuid,
         method: String,
     ) -> Result<(), String> {
-        let rpc = WasmRpc::get_by_id(&agent_type, AgentId { uuid: agent_id }.into())
+        let rpc = WasmRpc::get_by_id(agent_type, AgentId { uuid: agent_id }.into())
+            .await
             .map_err(|error| format!("{error:?}"))?;
         rpc.invoke_and_await(method, encode_parameters(Vec::new())?, None)
             .await

@@ -533,7 +533,8 @@ impl SharedTally for SharedTallyImpl {
                                     .expect("upsert binding")
                             }
                             "rpc-get-by-id" => {
-                                WasmRpc::get_by_id("SharedTally", (&agent_id).into())
+                                WasmRpc::get_by_id("SharedTally".into(), (&agent_id).into())
+                                    .await
                                     .expect("existing agent binding")
                             }
                             "rpc-bind-self" => WasmRpc::bind_self().await.expect("self binding").1,

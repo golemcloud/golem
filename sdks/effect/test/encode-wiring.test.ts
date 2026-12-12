@@ -83,7 +83,9 @@ const layers = (calls: Array<string>) => {
     Layer.succeed(
       AgentHostClient,
       AgentHostClient.of({
-        getAgentTypeByAgentId: async () => ({ agentType: { typeName: "WiringReader", mode: "durable" } }),
+        getAgentTypeByAgentId: async () => ({
+          agentType: { typeName: "WiringReader", mode: "durable" },
+        }),
       } as never),
     ),
   )
