@@ -27,8 +27,8 @@ use crate::model::invocation::{
     InvocationCancelView, InvocationGetMatchesView, InvocationGetView, InvocationListView,
     InvocationTraceView,
 };
-use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use crate::model::timeline::InvocationTimelineView;
+use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use anyhow::{anyhow, bail};
 use golem_client::api::InvocationClient;
 use golem_client::model::{InvocationKind, InvocationState};
