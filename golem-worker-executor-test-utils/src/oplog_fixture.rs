@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{AdditionalTestDeps, TestOplog};
+use super::{AdditionalTestDeps, IdentityReadFault, TestOplog};
 use async_trait::async_trait;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
@@ -27,8 +27,8 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::model::ExecutionStatus;
 use golem_worker_executor::services::oplog::retention::OplogRetention;
 use golem_worker_executor::services::oplog::{
-    Oplog, OplogError, OplogLifecycleGuard, OplogService, RawOplogPayloadDownloadError, ScanPage,
-    StagePublication, UnreadableOplog,
+    Oplog, OplogError, OplogLifecycleGuard, OplogReadError, OplogReadSource, OplogService,
+    RawOplogPayloadDownloadError, ScanPage, StagePublication, UnreadableOplog,
 };
 use golem_worker_executor::services::stream_session_index::StreamSessionIndexService;
 use std::collections::BTreeMap;
@@ -265,6 +265,33 @@ impl OplogService for OplogFixtureService {
         index: OplogIndex,
         count: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        let fault = if index == OplogIndex::INITIAL && count == 1 {
+            let mut faults = self.deps.identity_read_faults.lock().unwrap();
+            let key = (id.clone(), mode);
+            match faults.get_mut(&key) {
+                Some((0, _)) => faults.remove(&key).map(|(_, fault)| fault),
+                Some((remaining, _)) => {
+                    *remaining -= 1;
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        match fault {
+            Some(IdentityReadFault::Pause(gate)) => {
+                let _ = gate.entered_tx.send(());
+                let _ = gate.release_rx.await;
+            }
+            Some(IdentityReadFault::Unavailable(detail)) => {
+                return Err(UnreadableOplog::new(
+                    &id.agent_id,
+                    OplogReadError::source_unavailable(OplogReadSource::Primary, detail),
+                ));
+            }
+            None => {}
+        }
         self.inner.read_source(id, mode, index, count).await
     }
 

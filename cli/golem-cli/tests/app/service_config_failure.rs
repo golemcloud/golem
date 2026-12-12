@@ -495,6 +495,10 @@ async fn unreachable_s3_fails_startup_without_local_blob_storage() {
         let allowed_files = state_databases
             .iter()
             .flat_map(|db| ["", "-wal", "-shm"].map(|suffix| data.join(format!("{db}{suffix}"))))
+            .chain(
+                matches!(binary, "worker-executor" | "golem")
+                    .then(|| data.join("kv-store/.indexed-storage.lock")),
+            )
             .chain([
                 data.join("filesystem-snapshots.repository-key"),
                 data.join(if binary == "worker-executor" {

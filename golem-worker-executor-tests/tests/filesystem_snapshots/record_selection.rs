@@ -366,6 +366,24 @@ async fn a_failed_snapshot_load_preserves_the_recovered_calls_and_tree(
             failing.restart_and_describe(&executor, &context).await?;
         let (mut clean_kinds, clean_tree) = clean.restart_and_describe(&executor, &context).await?;
 
+        let rejections = executor
+            .get_oplog(&failing.worker_id, OplogIndex::INITIAL)
+            .await?
+            .into_iter()
+            .filter_map(|entry| match entry.entry {
+                PublicOplogEntry::PeriodicSnapshotRejections(params) => Some(params.indexes),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rejections, vec![vec![newer]]);
+        assert!(
+            !clean_kinds
+                .iter()
+                .any(|kind| kind == "PeriodicSnapshotRejections")
+        );
+
+        // The rejected record adds a recovery hint, not a recovered guest call.
+        failing_kinds.retain(|kind| kind != "PeriodicSnapshotRejections");
         // Loading the newest record can reset a live memory baseline, while replaying the
         // suffix of an older record can reach the saved total without another baseline.
         failing_kinds.retain(|kind| kind != "MemorySizeReconciled");
