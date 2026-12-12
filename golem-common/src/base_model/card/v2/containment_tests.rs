@@ -1213,6 +1213,146 @@ fn restrictions_flow_down() {
 }
 
 #[test]
+fn attaching_gives_a_child_confined_to_the_callee_invocation() {
+    let w = world();
+    let invocation = |n: usize, id: u128| InvocationRef::Agent {
+        agent_id: w.agents[n].id,
+        fingerprint: w.agents[n].fingerprint,
+        invocation_id: crate::base_model::InvocationId(Uuid::from_u128(id)),
+    };
+    let (lender, callee) = (invocation(0, 11), invocation(1, 12));
+    let id = |n: u128| CardId::Stored(Uuid::from_u128(n));
+    let grant = "agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : invoke : *";
+    let held = Card {
+        token_permission: true,
+        ..w.card(1, &[grant], &[])
+    };
+
+    let lent = held
+        .attach(&w.agent_pair(0), lender.clone(), id(2), at(NOW), &w)
+        .unwrap();
+    assert_eq!(lent.grants, held.grants);
+    assert_eq!(lent.bounds, vec![Bound::Invocation(lender.clone())]);
+    assert_eq!(lent.confinement, Some(lender.clone()));
+    assert_eq!(lent.ancestors, vec![held.id.clone()]);
+    assert!(lent.token_permission);
+
+    let passed_on = lent
+        .attach(&w.agent_pair(1), callee.clone(), id(3), at(NOW), &w)
+        .unwrap();
+    let both = vec![
+        Bound::Invocation(lender.clone()),
+        Bound::Invocation(callee.clone()),
+    ];
+    assert_eq!(passed_on.bounds, both);
+    assert_eq!(passed_on.confinement, Some(callee.clone()));
+    assert_eq!(passed_on.ancestors, vec![held.id.clone(), lent.id.clone()]);
+    let unbound = Card {
+        bounds: vec![],
+        ..lent.clone()
+    };
+    assert_eq!(
+        unbound
+            .attach(&w.agent_pair(1), callee.clone(), id(4), at(NOW), &w)
+            .unwrap()
+            .bounds,
+        both
+    );
+
+    let derived = passed_on
+        .derive(w.derivation(&[grant], &[]), id(5), at(NOW), &w)
+        .unwrap();
+    assert_eq!(derived.confinement, Some(callee.clone()));
+    assert_eq!(derived.bounds, both);
+    assert!(matches!(
+        passed_on.contains(
+            &Card {
+                confinement: Some(lender.clone()),
+                ..derived.clone()
+            },
+            &w
+        ),
+        Err(ContainmentError::ConfinementChanged)
+    ));
+
+    let placeholder = w.card(
+        6,
+        &["filesystem(?agent) @ /acme/customer-1/-/shop/prod/Worker(*) : read : /data/**"],
+        &[],
+    );
+    let narrowed = placeholder
+        .attach(&w.agent_pair(1), callee.clone(), id(7), at(NOW), &w)
+        .unwrap();
+    assert_eq!(
+        narrowed
+            .grants
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![
+            w.grant(&format!("filesystem({0}) @ {0} : read : /data/**", w.id(1)))
+                .to_string()
+        ]
+    );
+    assert_eq!(narrowed.confinement, Some(callee.clone()));
+
+    let literal = Pair::new("example", "literal?env");
+    let quoted = w.card(
+        13,
+        &[
+            "agent(/acme/customer-1/-/shop/prod/Worker(*)) @ (\"example\",\"literal?env\") : invoke : *",
+            "agent(/acme/customer-1/-/shop/prod/Worker(*)) @ /acme/customer-1/-/shop/prod/Support(*) : invoke : *",
+        ],
+        &[],
+    );
+    let copied = quoted
+        .attach(&literal, callee.clone(), id(14), at(NOW), &w)
+        .unwrap();
+    assert_eq!(copied.grants, quoted.grants);
+
+    let tool_self = w.card(
+        11,
+        &["principal-secret({ self }) @ * : hold : upstream.*"],
+        &[],
+    );
+    let for_tool = tool_self
+        .attach(&w.tool_pair(0, "pdf"), callee.clone(), id(12), at(NOW), &w)
+        .unwrap();
+    assert!(
+        for_tool
+            .grants
+            .iter()
+            .all(|grant| matches!(grant.owner(), OwnerPattern::Tool { .. })),
+        "{:?}",
+        for_tool.grants
+    );
+
+    let support_only = w.card(
+        8,
+        &["agent(/acme/customer-1/-/shop/prod/Worker(*)) @ /acme/customer-1/-/shop/prod/Support(*) : invoke : *"],
+        &[],
+    );
+    assert!(matches!(
+        support_only.attach(&w.agent_pair(1), callee.clone(), id(9), at(NOW), &w),
+        Err(ContainmentError::NotAdmitted)
+    ));
+    let revoked = Card {
+        revoked_at: Some(at(NOW - 1)),
+        ..held.clone()
+    };
+    let expired = Card {
+        bounds: vec![Bound::Time(at(NOW))],
+        ..held.clone()
+    };
+    for ended in [revoked, expired] {
+        assert!(matches!(
+            ended.attach(&w.agent_pair(1), callee.clone(), id(10), at(NOW), &w),
+            Err(ContainmentError::SourceEnded)
+        ));
+    }
+}
+
+#[test]
 fn ancestry_is_complete_at_any_length() {
     let w = world();
     let grant = "filesystem(?agent) @ ?agent : read : /data/**";
