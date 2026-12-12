@@ -3551,13 +3551,7 @@ fn assert_single_websocket_call_incomplete(oplog: &[PublicOplogEntryWithIndex], 
 
 /// Asserts the given websocket client function's single durable call kept its
 /// durable session identity and completed: exactly one `Start` and one `End`
-/// referencing it, with no `Cancelled`. The direct calls — `send` and `close` —
-/// never record a `CompletionDelivered` marker even when the call spans an
-/// interrupt: the guest task is synchronously blocked inside the host call, so
-/// its delivery coincides with the host return and has no pre-delivery
-/// divergence window. The marker records the accessor calls' separate
-/// guest-facing delivery boundary, which the receive correlation asserts
-/// cover.
+/// referencing it, with no `Cancelled`, and exactly one guest delivery.
 fn assert_single_websocket_call_completed(oplog: &[PublicOplogEntryWithIndex], function: &str) {
     OplogRules::of(oplog)
         .count(
@@ -3568,6 +3562,9 @@ fn assert_single_websocket_call_completed(oplog: &[PublicOplogEntryWithIndex], f
         .calls(Calls::named(function))
         .each_has(Terminals::exactly(1).ends_only().no_cancelled())
         .check();
+    let start = starts_of_websocket_function(oplog, function)[0];
+    assert_eq!(oplog.call(start).deliveries.len(), 1);
+    assert!(oplog.call(start).discards.is_empty());
 }
 
 /// Accepts the `Start` entries of the host function `function`.
@@ -4709,9 +4706,7 @@ async fn websocket_reconnect_direct_send_is_interruptible_and_continues(
         )
         .await?;
     assert_eq!(sent, Ok(()));
-    // The send is a direct call: its guest is blocked inside the host call, so
-    // the completed call records one Start and one End with no
-    // CompletionDelivered marker even though it spans the interrupt.
+    // The retained send keeps its Start across interruption and delivers once.
     assert_single_websocket_call_completed(&agent.oplog(&executor).await?, WEBSOCKET_SEND_FUNCTION);
     assert_eq!(
         (
@@ -4758,6 +4753,171 @@ async fn websocket_reconnect_direct_send_is_interruptible_and_continues(
     executor.check_oplog_is_queryable(&agent.worker_id).await?;
     drop(executor);
     ws_server.stop().await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn dropped_websocket_writes_keep_their_socket_after_handle_replacement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for close in [false, true] {
+        let ExecutorTest {
+            executor,
+            component,
+            ..
+        } = ExecutorTest::start_with_overrides(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            connection_limit(2),
+        )
+        .await?;
+        let mut old_peer = ReconnectTestServer::start_with_reconnect_messages(&[]).await;
+        let mut replacement_peer = ReconnectTestServer::start_with_reconnect_messages(&[]).await;
+        let agent = WebsocketAgent::start(&executor, &component, "retained-write-owner").await?;
+        connect_persisted_handle(&executor, &agent, &old_peer).await?;
+        let cancel: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent.agent_id, "create_promise", data_value!())
+            .await?;
+        let executor = executor.restart(Teardown::Shutdown).await?;
+        let mut output = executor
+            .make_worker_log_event_stream(&agent.worker_id)
+            .await?;
+        old_peer.arm_hold();
+        let key = IdempotencyKey::fresh();
+        let args = data_value!(replacement_peer.url(), close, cancel.clone());
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent.agent_id,
+                &key,
+                "drop_pending_write_and_replace",
+                args.clone(),
+            )
+            .await?;
+        old_peer
+            .wait_for_upgrade_requests(2, "hold the retained write's reconnect")
+            .await?;
+        executor
+            .complete_promise(&component.environment_id, &cancel, vec![])
+            .await?;
+        output
+            .wait_for_stdout("replacement websocket ready\n", GATE_TIMEOUT)
+            .await?;
+        replacement_peer
+            .wait_for_count(
+                1,
+                |event| matches!(event, ReconnectServerEvent::FrameReceived(_)),
+                "receive the replacement socket's frame",
+            )
+            .await?;
+        old_peer.release_hold();
+        let completed: bool = executor
+            .invoke_and_await_typed_with_key(
+                &component,
+                &agent.agent_id,
+                &key,
+                "drop_pending_write_and_replace",
+                args,
+            )
+            .await?;
+        assert!(!completed, "the guest must drop the still-pending write");
+        executor
+            .wait_for_status(&agent.worker_id, AgentStatus::Idle, IDLE_TIMEOUT)
+            .await?;
+        old_peer
+            .wait_for_count(
+                1,
+                |event| {
+                    if close {
+                        matches!(event, ReconnectServerEvent::CloseFrameReceived)
+                    } else {
+                        matches!(event, ReconnectServerEvent::FrameReceived(_))
+                    }
+                },
+                "receive the retained write on its original socket",
+            )
+            .await?;
+        assert_eq!(
+            replacement_peer.frames_received(),
+            vec!["replacement only".to_string()]
+        );
+        assert_eq!(replacement_peer.close_frames_received(), 0);
+        assert_eq!(
+            old_peer.frames_received(),
+            if close {
+                vec![]
+            } else {
+                vec!["retained send".to_string()]
+            }
+        );
+        assert_eq!(old_peer.close_frames_received(), usize::from(close));
+        let history = agent.oplog(&executor).await?;
+        let function = if close {
+            WEBSOCKET_CLOSE_FUNCTION
+        } else {
+            WEBSOCKET_SEND_FUNCTION
+        };
+        let retained_start = starts_of_websocket_function(&history, function)[0];
+        let retained = history.call(retained_start);
+        assert_eq!(retained.ends.len(), 1);
+        assert_eq!(retained.discards.len(), 1);
+        assert!(retained.deliveries.is_empty());
+        assert!(retained.cancellations.is_empty());
+
+        let old_connections = old_peer.accepted();
+        let replacement_connections = replacement_peer.accepted();
+        let executor = executor.restart(Teardown::Shutdown).await?;
+        let sent: Result<(), String> = executor
+            .invoke_and_await_typed(
+                &component,
+                &agent.agent_id,
+                "send_persisted_result",
+                data_value!("replacement after replay"),
+            )
+            .await?;
+        assert_eq!(sent, Ok(()));
+        replacement_peer
+            .wait_for_frame(
+                "replacement after replay",
+                "receive the replacement socket's frame after reconstruction",
+            )
+            .await?;
+        assert_eq!(old_peer.accepted(), old_connections);
+        assert_eq!(old_peer.close_frames_received(), usize::from(close));
+        assert_eq!(
+            old_peer.frames_received(),
+            if close {
+                vec![]
+            } else {
+                vec!["retained send".to_string()]
+            }
+        );
+        assert_eq!(replacement_peer.accepted(), replacement_connections + 1);
+        assert_eq!(replacement_peer.close_frames_received(), 0);
+        assert_eq!(
+            replacement_peer.frames_received(),
+            vec![
+                "replacement only".to_string(),
+                "replacement after replay".to_string()
+            ]
+        );
+        let replayed = agent.oplog(&executor).await?;
+        let retained = replayed.call(retained_start);
+        assert_eq!(retained.ends.len(), 1);
+        assert_eq!(retained.discards.len(), 1);
+        assert!(retained.deliveries.is_empty());
+        assert!(retained.cancellations.is_empty());
+        executor.check_oplog_is_queryable(&agent.worker_id).await?;
+        drop(executor);
+        old_peer.stop().await?;
+        replacement_peer.stop().await?;
+    }
     Ok(())
 }
 
