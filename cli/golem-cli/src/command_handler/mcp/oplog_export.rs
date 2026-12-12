@@ -222,7 +222,8 @@ pub fn export_failure(error: &anyhow::Error) -> Option<(&'static str, String, Ma
         | OplogExportError::CreateMissing
         | OplogExportError::ReadFailed { .. }
         | OplogExportError::ReadFailedWithoutResponse
-        | OplogExportError::RangePageInvalid => ("command-failed", Map::new()),
+        | OplogExportError::RangePageInvalid
+        | OplogExportError::GraphReadsFailed { .. } => ("command-failed", Map::new()),
     };
     Some((code, message, details))
 }

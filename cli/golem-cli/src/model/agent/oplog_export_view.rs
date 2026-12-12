@@ -18,9 +18,9 @@ use crate::log::logln;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::*;
 use crate::oplog_export::model::{
-    CaseNode, CoverageList, KnownRole, ListNode, MapNode, OplogExportCoverage, OplogExportHeader,
-    OplogExportReport, QuantityNode, RecordNode, ReportEntry, ReportNode, ReportToken, ScalarNode,
-    StrNode, TypeDescription,
+    CaseNode, CoverageList, GraphCoverage, KnownRole, ListNode, MapNode, OplogExportCoverage,
+    OplogExportHeader, OplogExportReport, Pairing, QuantityNode, RecordNode, ReportAgentDocument,
+    ReportEntry, ReportLink, ReportNode, ReportToken, ScalarNode, StrNode, TypeDescription,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AgentOplogExportHeaderView(pub OplogExportHeader);
+
+/// The agent of the entries that follow in a graph export.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentOplogExportAgentView(pub ReportAgentDocument);
+
+/// One link of a graph export, after the entry that records it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentOplogExportLinkView(pub ReportLink);
 
 /// One entry of an export.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +82,14 @@ impl StructuredOutput for AgentOplogExportHeaderView {
     const KIND: &'static str = "agent.oplog-export-header";
 }
 
+impl StructuredOutput for AgentOplogExportAgentView {
+    const KIND: &'static str = "agent.oplog-export-agent";
+}
+
+impl StructuredOutput for AgentOplogExportLinkView {
+    const KIND: &'static str = "agent.oplog-export-link";
+}
+
 impl StructuredOutput for AgentOplogExportEntryView {
     const KIND: &'static str = "agent.oplog-export-entry";
 }
@@ -87,6 +105,49 @@ impl TextOutput for AgentOplogExportHeaderView {
         for line in header_lines(&self.0) {
             logln(line);
         }
+    }
+}
+
+impl TextOutput for AgentOplogExportAgentView {
+    fn log(&self) {
+        let call = match &self.0.call {
+            Some(call) => format!(
+                ", called at {} #{}",
+                call.caller_agent_id, call.caller_index
+            ),
+            None => String::new(),
+        };
+        logln(format_message_highlight(&format!(
+            "AGENT {} (depth {}{call})",
+            self.0.agent.label(),
+            self.0.depth
+        )));
+    }
+}
+
+impl TextOutput for AgentOplogExportLinkView {
+    fn log(&self) {
+        let ReportLink {
+            target,
+            oplog_index,
+            kind,
+            not_exported,
+            pairing,
+        } = &self.0;
+        let mut line = format!("{PAD}link #{oplog_index} {} -> {target}", serde_text(kind));
+        if let Some(reason) = not_exported {
+            line.push_str(&format!(", not exported: {}", serde_text(reason)));
+        }
+        match pairing {
+            Some(Pairing::Paired { callee_index }) => {
+                line.push_str(&format!(", callee invocation at #{callee_index}"));
+            }
+            Some(Pairing::NotPaired { reason }) => {
+                line.push_str(&format!(", not paired: {}", serde_text(reason)));
+            }
+            None => {}
+        }
+        logln(line);
     }
 }
 
@@ -209,6 +270,7 @@ fn coverage_lines(coverage: &OplogExportCoverage) -> Vec<String> {
         schema_less_rpc_values,
         host_type_mismatches,
         notes,
+        graph,
     } = coverage;
     let mut lines = vec![format_message_highlight("COVERAGE")];
     push_list(&mut lines, "omitted entries", hydration_failures, |item| {
@@ -246,6 +308,49 @@ fn coverage_lines(coverage: &OplogExportCoverage) -> Vec<String> {
             )
         },
     );
+    if let Some(GraphCoverage {
+        follow_rpc,
+        truncated_agents,
+        not_exported,
+        links_unknown,
+        not_paired,
+    }) = graph.as_deref()
+    {
+        lines.push(format!(
+            "{PAD}followed RPC depth: {} of {}",
+            follow_rpc.reached, follow_rpc.requested
+        ));
+        push_list(&mut lines, "truncated agents", truncated_agents, |item| {
+            let last = item
+                .last_exported_index
+                .map_or("no entries".to_string(), |index| format!("to #{index:0>5}"));
+            format!("{} {} ({})", item.agent_id, last, serde_text(&item.reason))
+        });
+        push_list(&mut lines, "links not exported", not_exported, |item| {
+            format!(
+                "{} #{:0>5} {} {} ({})",
+                item.source_agent_id,
+                item.oplog_index,
+                serde_text(&item.kind),
+                item.target,
+                serde_text(&item.reason)
+            )
+        });
+        push_list(
+            &mut lines,
+            "entries with unknown links",
+            links_unknown,
+            |item| format!("{} #{:0>5} {}", item.agent_id, item.index, item.kind),
+        );
+        push_list(&mut lines, "calls not paired", not_paired, |item| {
+            format!(
+                "{} #{:0>5} ({})",
+                item.caller_agent_id,
+                item.caller_index,
+                serde_text(&item.reason)
+            )
+        });
+    }
     for note in notes {
         lines.push(format!("{PAD}note: {note}"));
     }

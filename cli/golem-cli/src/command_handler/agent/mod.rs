@@ -61,6 +61,7 @@ use crate::model::help::{
 };
 use crate::model::invoke_result_view::InvokeResultView;
 use crate::model::text_format::{log_fuzzy_match, log_text_view};
+use crate::oplog_export::graph::{DEFAULT_MAX_AGENTS, FollowOptions};
 use anyhow::{anyhow, bail};
 use colored::Colorize;
 use golem_client::model::AgentFilesSourceKind;
@@ -966,17 +967,17 @@ impl AgentCommandHandler {
         export: OplogExportArgs,
     ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
-        let lookup_error = |error| {
-            if export.obfuscate {
-                oplog_export::read_failed(error)
+        // `--follow-rpc` without `--obfuscate` gives the raw graph export.
+        let export_path = export.obfuscate || export.follow_rpc.is_some();
+        let lookup_error = |error: anyhow::Error| {
+            if export_path {
+                oplog_export::read_failed(error).into()
             } else {
                 error
             }
         };
         let (agent_id_match, component, agent_id) = {
-            let _log_output = export
-                .obfuscate
-                .then(|| LogOutput::new(LogOutputTarget::TracingDebug));
+            let _log_output = export_path.then(|| LogOutput::new(LogOutputTarget::TracingDebug));
             let agent_id_match = self
                 .match_agent_id(agent_id.agent_id)
                 .await
@@ -989,8 +990,22 @@ impl AgentCommandHandler {
         };
 
         let batch_size = self.ctx.http_batch_size();
-        if export.obfuscate {
+        if export_path {
             let options = oplog_export::export_options(&export, from, query, batch_size);
+            if let Some(depth) = export.follow_rpc {
+                return oplog_export::cmd_oplog_graph_export(
+                    self.ctx.clone(),
+                    agent_id_match.environment.environment_id,
+                    agent_id,
+                    options,
+                    FollowOptions {
+                        depth,
+                        max_agents: export.max_agents.unwrap_or(DEFAULT_MAX_AGENTS),
+                    },
+                    export.obfuscate,
+                )
+                .await;
+            }
             if viewer.serve {
                 return oplog_serve::serve_oplog_export_viewer(
                     self.ctx.clone(),

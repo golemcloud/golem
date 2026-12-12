@@ -26,8 +26,8 @@
 
 use crate::oplog_export::model::{
     KEEP_SCALARS_WITHOUT_SHAPE_NOTE, OmittedEntryRef, OmittedReason, OplogExportCoverage,
-    OplogExportHeader, OplogExportReport, OplogReportHeader, ReportAgentRef, ReportEntry,
-    StartUnknownRef,
+    OplogExportHeader, OplogExportReport, OplogReportHeader, ReportAgentDocument, ReportAgentRef,
+    ReportEntry, ReportLink, StartUnknownRef,
 };
 use crate::oplog_export::obfuscator::{
     ExportMode, KeepFlags, ObfuscationContext, OwnAgent, own_agent_reference, render_entry,
@@ -35,12 +35,14 @@ use crate::oplog_export::obfuscator::{
 };
 use async_trait::async_trait;
 use golem_common::model::component::ComponentRevision;
-use golem_common::model::oplog::public_oplog_entry::CreateParams;
+use golem_common::model::oplog::call_link::is_link_function;
+use golem_common::model::oplog::public_oplog_entry::{CreateParams, StartParams};
 use golem_common::model::oplog::{
     OmittedOplogEntry, OplogCursor, OplogScan, OplogScanAllowance, PublicOplogEntry,
     PublicOplogEntryWithIndex, PublicOplogPageEntry,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
 /// One page of an oplog read.
@@ -63,6 +65,27 @@ pub struct OplogRangePage {
     pub scan: OplogScan,
 }
 
+/// A failed oplog read.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The server refused the read or did not find the agent, with the HTTP status (403 or
+    /// 404). The export never tells the two apart: a denied agent answers like an unknown agent,
+    /// and a read of another incarnation than the expected one answers as not found.
+    Unavailable {
+        status: u16,
+    },
+    Other(anyhow::Error),
+}
+
+impl From<ReadError> for anyhow::Error {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Unavailable { status } => OplogExportError::ReadFailed { status }.into(),
+            ReadError::Other(error) => error,
+        }
+    }
+}
+
 /// The oplog reads of the export. With `expected_fingerprint`, the server answers a read of
 /// another incarnation of the agent as a missing agent.
 #[async_trait]
@@ -75,7 +98,7 @@ pub trait OplogReads: Send + Sync {
         cursor: Option<&OplogCursor>,
         query: Option<&str>,
         expected_fingerprint: Option<Uuid>,
-    ) -> anyhow::Result<OplogPage>;
+    ) -> Result<OplogPage, ReadError>;
 
     /// Reads one page of the range from `from` to `to`, inclusive, within `allowance`, or
     /// within the configured allowance of the server without one. A failed read is not retried,
@@ -88,7 +111,7 @@ pub trait OplogReads: Send + Sync {
         cursor: Option<&OplogCursor>,
         allowance: Option<OplogScanAllowance>,
         expected_fingerprint: Option<Uuid>,
-    ) -> anyhow::Result<OplogRangePage>;
+    ) -> Result<OplogRangePage, ReadError>;
 
     /// Reads the full form of one entry that a page omitted.
     async fn read_entry(
@@ -96,19 +119,7 @@ pub trait OplogReads: Send + Sync {
         oplog_index: u64,
         component_revision: ComponentRevision,
         expected_fingerprint: Option<Uuid>,
-    ) -> anyhow::Result<PublicOplogEntryWithIndex>;
-}
-
-/// `true` when the server refused a read or did not find the agent. The export never tells the
-/// two apart: a denied agent answers like an unknown agent, and a read of another incarnation
-/// than the expected one answers as not found.
-pub fn is_unavailable(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<OplogExportError>(),
-            Some(OplogExportError::ReadFailed { status: 403 | 404 })
-        )
-    })
+    ) -> Result<PublicOplogEntryWithIndex, ReadError>;
 }
 
 /// The default largest omitted entry, in bytes, that an export reads in full.
@@ -128,8 +139,14 @@ pub struct OplogExportOptions {
 
 /// Receives the documents of an export in order: one header, the entries in index order and
 /// one coverage document. A failed export never calls `coverage`.
+///
+/// A graph export also gives an agent document before the entries of each agent, and a link
+/// document after the entry that records each link. A graph export gives the coverage also
+/// after a read failed for an unexpected reason, and then fails.
 pub trait OplogExportSink {
     fn header(&mut self, header: &OplogExportHeader) -> anyhow::Result<()>;
+    fn agent(&mut self, agent: &ReportAgentDocument) -> anyhow::Result<()>;
+    fn link(&mut self, link: &ReportLink) -> anyhow::Result<()>;
     fn entry(&mut self, entry: &ReportEntry) -> anyhow::Result<()>;
     fn coverage(&mut self, coverage: &OplogExportCoverage) -> anyhow::Result<()>;
 }
@@ -176,6 +193,10 @@ pub enum OplogExportError {
     },
     #[error("The server returned an oplog page that does not continue the range")]
     RangePageInvalid,
+    #[error(
+        "{count} reads of the graph export failed for an unexpected reason; the coverage names the agents and links that they cut"
+    )]
+    GraphReadsFailed { count: u64 },
 }
 
 /// The rendered entries of one page, the cursor of the next page and the coverage of the page.
@@ -201,6 +222,26 @@ pub struct OplogExportSession<R: OplogReads> {
     /// to read, or not a `Start`). The `End` or `Cancelled` removes the entry, so the map holds
     /// only open invocations.
     start_functions: HashMap<u64, Option<String>>,
+    /// The number of hydrations and `Start` lookups that failed for another reason than a
+    /// refused or missing agent since the last [`Self::take_failed_reads`].
+    failed_reads: AtomicU64,
+}
+
+/// What a rendered entry was read from, for the links of a graph export.
+pub(crate) enum EntrySource {
+    /// The full entry, with the function of its `Start` for an `End` or a `Cancelled`, and the
+    /// `Start` itself when the session read it only for this entry.
+    Full {
+        entry: Box<PublicOplogEntryWithIndex>,
+        start_function: Option<String>,
+        start: Option<Box<StartParams>>,
+    },
+    /// An entry that stays omitted. `open_link_call` is `true` when a `Start` that the session
+    /// read and whose `End` it has not rendered is a link call or unknown.
+    Omitted {
+        omitted: OmittedOplogEntry,
+        open_link_call: bool,
+    },
 }
 
 impl<R: OplogReads> OplogExportSession<R> {
@@ -209,24 +250,27 @@ impl<R: OplogReads> OplogExportSession<R> {
     ///
     /// With `expected_fingerprint`, the read of the `Create` entry sends it. When that read finds
     /// no agent, `pin` fails with [`OplogExportError::RootChanged`] when another incarnation
-    /// exists, and with [`OplogExportError::RootUnavailable`] otherwise.
+    /// exists, and with [`ReadError::Unavailable`] otherwise.
     pub async fn pin(
         reads: R,
         mode: ExportMode<'static>,
         options: OplogExportOptions,
         expected_fingerprint: Option<Uuid>,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, ReadError> {
         let (create, last_index) =
             match read_create(&reads, options.max_entry_bytes, expected_fingerprint).await {
                 Ok(create) => create,
                 Err(error) => {
-                    return Err(match expected_fingerprint {
-                        Some(expected) if is_unavailable(&error) => {
-                            confirm(&reads, expected, options.max_entry_bytes)
-                                .await
-                                .into()
+                    return Err(match (error, expected_fingerprint) {
+                        (ReadError::Unavailable { status }, Some(expected)) => {
+                            match confirm(&reads, expected, options.max_entry_bytes).await {
+                                OplogExportError::RootChanged => {
+                                    ReadError::Other(OplogExportError::RootChanged.into())
+                                }
+                                _ => ReadError::Unavailable { status },
+                            }
                         }
-                        _ => error,
+                        (error, _) => error,
                     });
                 }
             };
@@ -245,7 +289,35 @@ impl<R: OplogReads> OplogExportSession<R> {
             root,
             last_index,
             start_functions: HashMap::new(),
+            failed_reads: AtomicU64::new(0),
         })
+    }
+
+    /// The number of hydrations and `Start` lookups that failed for another reason than a
+    /// refused or missing agent since the last call. The session reads on after such a failure
+    /// and shows the entry as omitted or its provenance as unknown.
+    pub(crate) fn take_failed_reads(&self) -> u64 {
+        self.failed_reads.swap(0, Ordering::Relaxed)
+    }
+
+    fn read_failed(&self, error: &ReadError) {
+        if matches!(error, ReadError::Other(_)) {
+            self.failed_reads.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The `instance_id` of the pinned incarnation.
+    pub fn fingerprint(&self) -> Uuid {
+        self.fingerprint
+    }
+
+    pub fn page_size(&self) -> u64 {
+        self.options.page_size
+    }
+
+    /// The reference of the pinned agent, with its agent type.
+    pub fn agent(&self) -> &ReportAgentRef {
+        &self.root
     }
 
     pub fn header(&self) -> OplogExportHeader {
@@ -273,13 +345,14 @@ impl<R: OplogReads> OplogExportSession<R> {
 
     /// The error of a failed page read: the result of the confirmation read when the read found
     /// no agent, else `error`.
-    async fn page_failed(&self, error: anyhow::Error) -> anyhow::Error {
-        if is_unavailable(&error) {
-            confirm(&self.reads, self.fingerprint, self.options.max_entry_bytes)
-                .await
-                .into()
-        } else {
-            error
+    async fn page_failed(&self, error: ReadError) -> anyhow::Error {
+        match error {
+            ReadError::Unavailable { .. } => {
+                confirm(&self.reads, self.fingerprint, self.options.max_entry_bytes)
+                    .await
+                    .into()
+            }
+            ReadError::Other(error) => error,
         }
     }
 
@@ -301,14 +374,7 @@ impl<R: OplogReads> OplogExportSession<R> {
         count: u64,
         query: Option<&str>,
     ) -> anyhow::Result<RenderedPage> {
-        let page = match self
-            .reads
-            .read_page(from, count, cursor, query, Some(self.fingerprint))
-            .await
-        {
-            Ok(page) => page,
-            Err(error) => return Err(self.page_failed(error).await),
-        };
+        let page = self.read_page(from, cursor, count, query).await?;
         let mut coverage = self.empty_coverage();
         let mut entries = Vec::with_capacity(page.entries.len());
         for page_entry in page.entries {
@@ -322,14 +388,62 @@ impl<R: OplogReads> OplogExportSession<R> {
         })
     }
 
+    /// Reads one page of the pinned incarnation. When the read finds no agent, it fails with
+    /// [`OplogExportError::RootChanged`] or [`OplogExportError::RootUnavailable`].
+    pub(crate) async fn read_page(
+        &self,
+        from: Option<u64>,
+        cursor: Option<&OplogCursor>,
+        count: u64,
+        query: Option<&str>,
+    ) -> anyhow::Result<OplogPage> {
+        match self
+            .reads
+            .read_page(from, count, cursor, query, Some(self.fingerprint))
+            .await
+        {
+            Ok(page) => Ok(page),
+            Err(error) => Err(self.page_failed(error).await),
+        }
+    }
+
+    /// The full form of an entry that a page omitted, read only within `--max-entry-bytes`, or
+    /// `None` when the session does not read it.
+    pub(crate) async fn read_omitted(
+        &self,
+        omitted: &OmittedOplogEntry,
+    ) -> Option<PublicOplogEntryWithIndex> {
+        if omitted.size > self.options.max_entry_bytes {
+            return None;
+        }
+        self.reads
+            .read_entry(
+                omitted.oplog_index.as_u64(),
+                omitted.component_revision,
+                Some(self.fingerprint),
+            )
+            .await
+            .inspect_err(|error| self.read_failed(error))
+            .ok()
+    }
+
     /// Renders one entry of a page, and adds what it does not show in full to `coverage`.
     async fn render_entry(
         &mut self,
         page_entry: PublicOplogPageEntry,
         coverage: &mut OplogExportCoverage,
     ) -> ReportEntry {
+        self.render_with_source(page_entry, coverage).await.0
+    }
+
+    /// [`Self::render_entry`], with what the entry was read from.
+    pub(crate) async fn render_with_source(
+        &mut self,
+        page_entry: PublicOplogPageEntry,
+        coverage: &mut OplogExportCoverage,
+    ) -> (ReportEntry, EntrySource) {
         match page_entry {
-            PublicOplogPageEntry::Included(entry) => self.render_full(&entry, coverage).await,
+            PublicOplogPageEntry::Included(entry) => self.render_full(entry, coverage).await,
             PublicOplogPageEntry::Omitted(omitted) => {
                 self.render_omitted_entry(omitted, coverage).await
             }
@@ -340,7 +454,7 @@ impl<R: OplogReads> OplogExportSession<R> {
         &mut self,
         omitted: OmittedOplogEntry,
         coverage: &mut OplogExportCoverage,
-    ) -> ReportEntry {
+    ) -> (ReportEntry, EntrySource) {
         let index = omitted.oplog_index.as_u64();
         let reason = if omitted.size <= self.options.max_entry_bytes {
             match self
@@ -348,11 +462,12 @@ impl<R: OplogReads> OplogExportSession<R> {
                 .read_entry(index, omitted.component_revision, Some(self.fingerprint))
                 .await
             {
-                Ok(entry) => return self.render_full(&entry, coverage).await,
+                Ok(entry) => return self.render_full(entry, coverage).await,
                 Err(error) => {
+                    self.read_failed(&error);
                     tracing::debug!(
                         oplog_index = index,
-                        error = format!("{error:#}"),
+                        error = format!("{:#}", anyhow::Error::from(error)),
                         "Failed to read an omitted oplog entry for the export"
                     );
                     OmittedReason::HydrationFailed
@@ -361,6 +476,12 @@ impl<R: OplogReads> OplogExportSession<R> {
         } else {
             OmittedReason::TooLarge
         };
+        // An omitted `End` has no `Start` index, so it can hold a link when any open `Start` is
+        // a link call or unknown.
+        let open_link_call = self
+            .start_functions
+            .values()
+            .any(|function| function.as_deref().is_none_or(is_link_function));
         if omitted.entry_type == "Start" {
             self.start_functions.insert(index, None);
         }
@@ -371,14 +492,21 @@ impl<R: OplogReads> OplogExportSession<R> {
             size: omitted.size,
             reason,
         });
-        render_omitted(&self.ctx, &omitted, reason)
+        let rendered = render_omitted(&self.ctx, &omitted, reason);
+        (
+            rendered,
+            EntrySource::Omitted {
+                omitted,
+                open_link_call,
+            },
+        )
     }
 
     async fn render_full(
         &mut self,
-        entry: &PublicOplogEntryWithIndex,
+        entry: PublicOplogEntryWithIndex,
         coverage: &mut OplogExportCoverage,
-    ) -> ReportEntry {
+    ) -> (ReportEntry, EntrySource) {
         let index = entry.oplog_index.as_u64();
         let start_index = match &entry.entry {
             PublicOplogEntry::Start(params) => {
@@ -390,11 +518,11 @@ impl<R: OplogReads> OplogExportSession<R> {
             PublicOplogEntry::Cancelled(params) => Some(params.start_index.as_u64()),
             _ => None,
         };
-        let start_function = match start_index {
+        let (start_function, start) = match start_index {
             Some(start_index) => self.start_function(start_index).await,
-            None => None,
+            None => (None, None),
         };
-        let rendered = render_entry(&self.ctx, entry, start_function.as_deref());
+        let rendered = render_entry(&self.ctx, &entry, start_function.as_deref());
         if rendered.provenance_unknown
             && let Some(start_index) = start_index
         {
@@ -410,20 +538,36 @@ impl<R: OplogReads> OplogExportSession<R> {
         for mismatch in rendered.host_type_mismatches {
             coverage.host_type_mismatches.push(mismatch);
         }
-        rendered.entry
+        (
+            rendered.entry,
+            EntrySource::Full {
+                entry: Box::new(entry),
+                start_function,
+                start,
+            },
+        )
     }
 
     /// The function name of the `Start` at `start_index`, for its `End` or `Cancelled`. The
     /// session takes it from the map, or reads the `Start` with no query, and reads an omitted
-    /// `Start` only within `--max-entry-bytes`.
-    async fn start_function(&mut self, start_index: u64) -> Option<String> {
+    /// `Start` only within `--max-entry-bytes`. It also gives the `Start` when it read it.
+    async fn start_function(
+        &mut self,
+        start_index: u64,
+    ) -> (Option<String>, Option<Box<StartParams>>) {
         match self.start_functions.remove(&start_index) {
-            Some(known) => known,
-            None => self.read_start_function(start_index).await,
+            Some(known) => (known, None),
+            None => match self.read_start(start_index).await {
+                Some(start) => (Some(start.function_name.clone()), Some(Box::new(start))),
+                None => (None, None),
+            },
         }
     }
 
-    async fn read_start_function(&self, start_index: u64) -> Option<String> {
+    /// The `Start` at `start_index`, read with no query, or `None` when the entry is no `Start`
+    /// or the session cannot read it. An omitted `Start` is read only within
+    /// `--max-entry-bytes`.
+    pub(crate) async fn read_start(&self, start_index: u64) -> Option<StartParams> {
         let page = match self
             .reads
             .read_page(Some(start_index), 1, None, None, Some(self.fingerprint))
@@ -431,9 +575,10 @@ impl<R: OplogReads> OplogExportSession<R> {
         {
             Ok(page) => page,
             Err(error) => {
+                self.read_failed(&error);
                 tracing::debug!(
                     start_index,
-                    error = format!("{error:#}"),
+                    error = format!("{:#}", anyhow::Error::from(error)),
                     "Failed to read the Start entry of an End for the export"
                 );
                 return None;
@@ -453,13 +598,14 @@ impl<R: OplogReads> OplogExportSession<R> {
                         Some(self.fingerprint),
                     )
                     .await
+                    .inspect_err(|error| self.read_failed(error))
                     .ok()?
             }
             PublicOplogPageEntry::Omitted(_) => return None,
         };
         match entry.entry {
             PublicOplogEntry::Start(params) if entry.oplog_index.as_u64() == start_index => {
-                Some(params.function_name)
+                Some(params)
             }
             _ => None,
         }
@@ -487,7 +633,7 @@ async fn read_create<R: OplogReads>(
     reads: &R,
     max_entry_bytes: u64,
     expected_fingerprint: Option<Uuid>,
-) -> anyhow::Result<(Box<CreateParams>, u64)> {
+) -> Result<(Box<CreateParams>, u64), ReadError> {
     let page = reads
         .read_page(Some(1), 1, None, None, expected_fingerprint)
         .await?;
@@ -498,23 +644,25 @@ async fn read_create<R: OplogReads>(
             if omitted.oplog_index.as_u64() == 1 && omitted.entry_type == "Create" =>
         {
             if omitted.size > max_entry_bytes {
-                return Err(OplogExportError::CreateTooLarge {
-                    size: omitted.size,
-                    max_entry_bytes,
-                }
-                .into());
+                return Err(ReadError::Other(
+                    OplogExportError::CreateTooLarge {
+                        size: omitted.size,
+                        max_entry_bytes,
+                    }
+                    .into(),
+                ));
             }
             reads
                 .read_entry(1, omitted.component_revision, expected_fingerprint)
                 .await?
         }
-        _ => return Err(OplogExportError::CreateMissing.into()),
+        _ => return Err(ReadError::Other(OplogExportError::CreateMissing.into())),
     };
     match entry.entry {
         PublicOplogEntry::Create(create) if entry.oplog_index.as_u64() == 1 => {
             Ok((Box::new(create), last_index))
         }
-        _ => Err(OplogExportError::CreateMissing.into()),
+        _ => Err(ReadError::Other(OplogExportError::CreateMissing.into())),
     }
 }
 

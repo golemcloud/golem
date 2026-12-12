@@ -122,10 +122,10 @@ impl FakeReads {
 
     /// Counts one read and returns the instance ID that it reads, or fails as the server does
     /// when it finds no agent.
-    fn read(&self, expected_fingerprint: Option<Uuid>) -> anyhow::Result<Uuid> {
+    fn read(&self, expected_fingerprint: Option<Uuid>) -> Result<Uuid, ReadError> {
         self.fingerprints.lock().unwrap().push(expected_fingerprint);
         let n = self.reads.fetch_add(1, Ordering::SeqCst);
-        let not_found = || anyhow::Error::from(OplogExportError::ReadFailed { status: 404 });
+        let not_found = || ReadError::Unavailable { status: 404 };
         if self.delete_at.is_some_and(|at| n >= at) {
             return Err(not_found());
         }
@@ -176,7 +176,7 @@ impl OplogReads for FakeReads {
         cursor: Option<&OplogCursor>,
         query: Option<&str>,
         expected_fingerprint: Option<Uuid>,
-    ) -> anyhow::Result<OplogPage> {
+    ) -> Result<OplogPage, ReadError> {
         self.log.lock().unwrap().push(Event::Page {
             from,
             count,
@@ -227,7 +227,7 @@ impl OplogReads for FakeReads {
         cursor: Option<&OplogCursor>,
         allowance: Option<OplogScanAllowance>,
         expected_fingerprint: Option<Uuid>,
-    ) -> anyhow::Result<OplogRangePage> {
+    ) -> Result<OplogRangePage, ReadError> {
         self.log.lock().unwrap().push(Event::RangePage {
             from,
             to,
@@ -294,7 +294,7 @@ impl OplogReads for FakeReads {
         oplog_index: u64,
         component_revision: ComponentRevision,
         expected_fingerprint: Option<Uuid>,
-    ) -> anyhow::Result<PublicOplogEntryWithIndex> {
+    ) -> Result<PublicOplogEntryWithIndex, ReadError> {
         self.log.lock().unwrap().push(Event::Entry {
             index: oplog_index,
             revision: component_revision.get(),
@@ -304,9 +304,9 @@ impl OplogReads for FakeReads {
             .entries
             .iter()
             .find(|e| e.entry.oplog_index.as_u64() == oplog_index)
-            .ok_or_else(|| anyhow::anyhow!("no entry"))?;
+            .ok_or_else(|| ReadError::Other(anyhow::anyhow!("no entry")))?;
         if fake.hydration_fails {
-            anyhow::bail!("read failed");
+            return Err(ReadError::Other(anyhow::anyhow!("read failed")));
         }
         let mut entry = fake.entry.clone();
         if let PublicOplogEntry::Create(create) = &mut entry.entry {
@@ -344,6 +344,14 @@ impl OplogExportSink for RecordingSink {
         self.documents.push(serde_json::to_value(header)?);
         self.header = Some(header.clone());
         Ok(())
+    }
+
+    fn agent(&mut self, _agent: &ReportAgentDocument) -> anyhow::Result<()> {
+        unreachable!("an export without --follow-rpc writes no agent document")
+    }
+
+    fn link(&mut self, _link: &ReportLink) -> anyhow::Result<()> {
+        unreachable!("an export without --follow-rpc writes no link document")
     }
 
     fn entry(&mut self, entry: &ReportEntry) -> anyhow::Result<()> {
@@ -1171,6 +1179,9 @@ async fn pin_with_an_expected_fingerprint_tells_replaced_from_unavailable() {
     .await
     .err()
     .unwrap();
+    let ReadError::Other(error) = error else {
+        panic!("not a replaced agent: {error:?}");
+    };
     assert_eq!(
         error.downcast::<OplogExportError>().unwrap(),
         OplogExportError::RootChanged
@@ -1194,10 +1205,7 @@ async fn pin_with_an_expected_fingerprint_tells_replaced_from_unavailable() {
     .await
     .err()
     .unwrap();
-    assert_eq!(
-        error.downcast::<OplogExportError>().unwrap(),
-        OplogExportError::RootUnavailable
-    );
+    assert!(matches!(error, ReadError::Unavailable { status: 404 }));
     assert_eq!(root_reads(&log), 2);
 
     // Without an expected fingerprint a missing agent needs no confirmation read.
@@ -1208,10 +1216,7 @@ async fn pin_with_an_expected_fingerprint_tells_replaced_from_unavailable() {
         .await
         .err()
         .unwrap();
-    assert_eq!(
-        error.downcast::<OplogExportError>().unwrap(),
-        OplogExportError::ReadFailed { status: 404 }
-    );
+    assert!(matches!(error, ReadError::Unavailable { status: 404 }));
     assert_eq!(root_reads(&log), 1);
 }
 
