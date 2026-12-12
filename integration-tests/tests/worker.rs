@@ -35,9 +35,7 @@ use golem_common::model::caller::{
 use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath, ComponentDto};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
-use golem_common::model::oplog::{
-    OplogIndex, OplogRange, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-};
+use golem_common::model::oplog::{OplogIndex, OplogRange, PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::permission_share::{
     PermissionShareCreation, PermissionShareData, PermissionShareName,
 };
