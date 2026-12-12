@@ -12,8 +12,13 @@ use golem_service_base::custom_api::{
 const OFFSET: &str = "GolemDSOffset";
 const READ_OFFSET: &str = "GolemDSReadOffset";
 const SESSION: &str = "GolemDSSessionId";
+const FORK: &str = "GolemDSForkName";
+const STREAM_ERROR: &str = "GolemDSStreamError";
+const TERMINAL: &str = "GolemDSStreamTerminal";
+const OUTCOME: &str = "GolemDSInvocationOutcome";
 const MANIFEST: &str = "GolemDSManifest";
 const PROBLEM: &str = "GolemDSProblem";
+const CONFLICT: &str = "GolemDSIdempotencyKeyConflict";
 
 pub(super) fn emit(
     route: &RichCompiledRoute,
@@ -139,18 +144,11 @@ pub(super) fn emit(
     };
 
     let mut create_responses = responses(
-        &[
-            ("201", "Session created"),
-            ("200", "Existing invocation"),
-            ("400", "Invalid arguments"),
-            ("409", "Invocation arguments conflict"),
-        ],
+        &[("201", "Session created"), ("400", "Invalid arguments")],
         false,
     );
-    for code in ["201", "200"] {
-        create_responses[code]["headers"] =
-            json!({"Location": header("Created session URL", string_schema())});
-    }
+    create_responses["201"]["headers"] =
+        json!({"Location": header("Created session URL", string_schema())});
     add_invocation_response_headers(&mut create_responses);
     let mut create_parameters = creation_parameters.clone();
     create_parameters.extend(expiry_parameters());
@@ -171,10 +169,10 @@ pub(super) fn emit(
             ("201", "Session created"),
             ("200", "Existing invocation"),
             ("400", "Invalid arguments"),
-            ("409", "Invocation arguments conflict"),
         ],
         false,
     );
+    add_idempotency_key_conflict(&mut ensure_responses);
     add_invocation_response_headers(&mut ensure_responses);
     operation(
         &session_path,
@@ -241,7 +239,7 @@ pub(super) fn emit(
         base.trim_end_matches('/')
     );
     let mut fork_parameters = session_parameters.clone();
-    fork_parameters.push(path_parameter(&fork_name, reference(SESSION)));
+    fork_parameters.push(path_parameter(&fork_name, reference(FORK)));
     for method in ["get", "head"] {
         let mut r = responses(&[("200", "Fork manifest and immutable fork point")], false);
         r["200"]["headers"] = json!({"Stream-Closed": header("Present as true only when all slots are closed or deleted; otherwise omitted", json!({"type":"string","enum":["true"]})), "Cache-Control": header("Session metadata is not cached", string_schema())});
@@ -371,7 +369,7 @@ pub(super) fn emit(
         for path in [&path, &fork_path] {
             let mut parameters = parameters.clone();
             if path == &fork_path {
-                parameters.push(path_parameter(&fork_name, reference(SESSION)));
+                parameters.push(path_parameter(&fork_name, reference(FORK)));
             }
             operation(
                 path,
@@ -487,7 +485,7 @@ pub(super) fn emit(
                 let mut parameters = parameters.clone();
                 if path == &fork_path {
                     parameters.retain(|p| p["in"] == "path" || p["in"] == "header");
-                    parameters.push(path_parameter(&fork_name, reference(SESSION)));
+                    parameters.push(path_parameter(&fork_name, reference(FORK)));
                 }
                 let mut responses = r.clone();
                 if path != &fork_path && url_bound {
@@ -619,6 +617,13 @@ fn add_expiry_response_headers(headers: &mut Value) {
     );
 }
 
+fn add_idempotency_key_conflict(responses: &mut Value) {
+    responses["422"] = json!({
+        "description": "The session ID was already used for a different request",
+        "content": {"application/problem+json": {"schema": reference(CONFLICT)}},
+    });
+}
+
 fn responses(entries: &[(&str, &str)], problem: bool) -> Value {
     let mut result = json!({
         "400":{"description":"Invalid request, malformed expiry policy, or conflicting Stream-TTL and Stream-Expires-At headers"},
@@ -666,6 +671,10 @@ fn add_components(components: &mut Map<String, Value>) -> Result<(), String> {
         ),
         (
             SESSION,
+            json!({"type":"string","format":"uuid","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}),
+        ),
+        (
+            FORK,
             json!({"type":"string","pattern":"^[A-Za-z0-9._-]{1,128}$"}),
         ),
         (
@@ -673,14 +682,51 @@ fn add_components(components: &mut Map<String, Value>) -> Result<(), String> {
             json!({"type":"object","required":["path","detail"],"properties":{"path":{"type":"string"},"detail":{"type":"string"}}}),
         ),
         (
+            CONFLICT,
+            json!({"type":"object","required":["error"],"properties":{
+                "type":{"type":"string"},"status":{"type":"integer"},
+                "error":{"type":"string","const":"idempotency-key-conflict"}
+            }}),
+        ),
+        (
+            STREAM_ERROR,
+            json!({"oneOf":[
+                {"type":"object","required":["kind","value"],"properties":{
+                    "kind":{"const":"failed"},
+                    "value":{"type":"object","required":["graph","value"],"properties":{"graph":{"type":"object"},"value":{}}}
+                }},
+                {"type":"object","required":["kind","message"],"properties":{"kind":{"const":"trapped"},"message":{"type":"string"}}},
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"cancelled"}}},
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"abandoned"}}},
+                {"type":"object","required":["kind","message"],"properties":{"kind":{"const":"interrupted"},"message":{"type":"string"}}},
+                {"type":"object","required":["kind","message"],"properties":{"kind":{"const":"resource-exhausted"},"message":{"type":"string"}}}
+            ]}),
+        ),
+        (
+            TERMINAL,
+            json!({"oneOf":[
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"finished"}}},
+                {"type":"object","required":["kind","error"],"properties":{"kind":{"const":"failed"},"error":reference(STREAM_ERROR)}},
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"consumer-cancelled"},"details":{"type":["string","null"]}}}
+            ]}),
+        ),
+        (
+            OUTCOME,
+            json!({"oneOf":[
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"completed"}}},
+                {"type":"object","required":["kind","error"],"properties":{"kind":{"const":"failed"},"error":{"type":"string"}}}
+            ]}),
+        ),
+        (
             MANIFEST,
             json!({"type":"object","required":["session","streams","closed","fork"],"properties":{
                 "session":reference(SESSION),"closed":{"type":"boolean"},"streams":{"type":"array","items":{
                     "type":"object","required":["name","contentType","nextOffset","closed","cancelled","deleted"],"properties":{
                         "name":{"type":"string"},"contentType":{"type":"string"},"nextOffset":reference(OFFSET),
-                        "closed":{"type":"boolean"},"cancelled":{"type":"boolean"},"deleted":{"type":"boolean"}
+                        "closed":{"type":"boolean"},"cancelled":{"type":"boolean"},"deleted":{"type":"boolean"},
+                        "terminal":reference(TERMINAL)
                     }
-                }},"fork":{"anyOf":[{"type":"object","required":["sourcePath","forkOffset","subOffset"],"properties":{
+                }},"outcome":reference(OUTCOME),"fork":{"anyOf":[{"type":"object","required":["sourcePath","forkOffset","subOffset"],"properties":{
                     "sourcePath":{"type":"string"},"forkOffset":reference(OFFSET),"subOffset":{"type":"integer","minimum":0}
                 }},{"type":"null"}]}
             }}),

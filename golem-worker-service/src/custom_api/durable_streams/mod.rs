@@ -4,6 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
+mod access;
 mod append;
 mod encoding;
 mod expiry;
@@ -24,7 +25,8 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_session_public::{
-    new_durable_stream_session_id, validate_durable_stream_session_id,
+    new_durable_stream_session_id, validate_durable_stream_fork_name,
+    validate_durable_stream_session_id,
 };
 use golem_common::model::{AgentId, IdempotencyKey};
 use golem_service_base::custom_api::{
@@ -81,6 +83,7 @@ pub struct DurableStreamsHandler {
     long_poll_timeout: Duration,
     max_append_body_bytes: usize,
     forks: crate::config::DurableStreamsForksConfig,
+    route_authority: Arc<super::route_authority::RouteAuthority>,
 }
 
 impl DurableStreamsHandler {
@@ -89,6 +92,7 @@ impl DurableStreamsHandler {
         worker_service: Arc<WorkerService>,
         call_agent: Arc<CallAgentHandler>,
         config: &DurableStreamsConfig,
+        route_authority: Arc<super::route_authority::RouteAuthority>,
     ) -> Self {
         Self {
             worker_service,
@@ -97,6 +101,7 @@ impl DurableStreamsHandler {
             long_poll_timeout: config.long_poll_timeout,
             max_append_body_bytes: config.max_append_body_bytes,
             forks: config.forks.clone(),
+            route_authority,
         }
     }
 
@@ -178,12 +183,19 @@ impl DurableStreamsHandler {
             .as_deref()
             .is_some_and(|session| validate_durable_stream_session_id(session).is_err())
         {
-            return Ok(response(StatusCode::NOT_FOUND));
+            // A creating request names a session that cannot exist; any other request names an
+            // unknown one.
+            let creating = request.underlying.method() == Method::PUT && suffix.fork.is_none();
+            return Ok(response(if creating {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::NOT_FOUND
+            }));
         }
         if suffix
             .fork
             .as_deref()
-            .is_some_and(|fork| validate_durable_stream_session_id(fork).is_err())
+            .is_some_and(|fork| validate_durable_stream_fork_name(fork).is_err())
         {
             return Ok(response(StatusCode::NOT_FOUND));
         }
@@ -373,7 +385,9 @@ pub(super) fn error_response(
     let status = match &error {
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
             WorkerExecutorError::InvalidRequest { details },
-        )) if details.starts_with("IdempotencyConflict:") => StatusCode::UNPROCESSABLE_ENTITY,
+        )) if details.starts_with("IdempotencyConflict:") => {
+            return Ok(idempotency_key_conflict());
+        }
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
             WorkerExecutorError::InvalidRequest { details },
         )) if details.starts_with("NotFound:") => StatusCode::NOT_FOUND,
@@ -603,6 +617,22 @@ pub(crate) fn response(status: StatusCode) -> RouteExecutionResult {
     }
 }
 
+/// A creating request that repeats a session ID with a different request.
+fn idempotency_key_conflict() -> RouteExecutionResult {
+    let status = StatusCode::UNPROCESSABLE_ENTITY;
+    body_response(
+        status,
+        serde_json::json!({
+            "type": "about:blank",
+            "status": status.as_u16(),
+            "error": "idempotency-key-conflict",
+        })
+        .to_string()
+        .into_bytes(),
+        "application/problem+json",
+    )
+}
+
 fn body_response(status: StatusCode, body: Vec<u8>, ct: &'static str) -> RouteExecutionResult {
     let mut result = response(status);
     result.body = ResponseBody::PoemBody {
@@ -633,7 +663,7 @@ mod tests {
     async fn creation_replay_and_existing_slot_put_retain_invocation_receipts() {
         use crate::custom_api::route_resolver::tests::{test_resolver, test_route};
         use golem_api_grpc::proto::golem::workerexecutor::v1::{
-            CreateStreamSessionSuccess, ReadStreamSlotSuccess, StreamSessionCreationIntent,
+            CreateStreamSessionSuccess, ReadStreamSlotSuccess,
         };
         use golem_common::model::OwnedInvocationId;
         use golem_service_base::custom_api::{
@@ -645,6 +675,7 @@ mod tests {
             harness.worker_service.clone(),
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
+            crate::custom_api::route_authority::test_route_authority(),
         );
         let mut compiled = test_route(1, "/run", Some("PUT"), "typed");
         let RouteBehaviour::CallAgent(call) = &mut compiled.behavior else {
@@ -698,15 +729,7 @@ mod tests {
             );
             let mut request = request();
             let created = handler
-                .create(
-                    &mut request,
-                    &route,
-                    &call,
-                    &target,
-                    "session",
-                    StreamSessionCreationIntent::ExplicitPut,
-                    None,
-                )
+                .create(&mut request, &route, &call, &target, "session", None)
                 .await
                 .unwrap();
             assert_eq!(created.replayed, replayed);
@@ -719,6 +742,7 @@ mod tests {
                 harness.durable_stream_reads.lock().unwrap().push_back(Some(
                     ReadStreamSlotSuccess {
                         invocation_key: Some(key.into()),
+                        agent_fingerprint: Some(Uuid::from_u128(1).into()),
                         content_type: "application/json".into(),
                         writable: true,
                         ..Default::default()
@@ -771,6 +795,7 @@ mod tests {
                 .unwrap()
                 .push_back(Some(ReadStreamSlotSuccess {
                     invocation_key: Some(key.into()),
+                    agent_fingerprint: Some(Uuid::from_u128(1).into()),
                     content_type: "application/json".into(),
                     writable: true,
                     tombstoned: rejected,
@@ -809,6 +834,195 @@ mod tests {
     }
 
     #[test]
+    async fn the_manifest_shows_each_slot_terminal_and_the_outcome_once_ended() {
+        use crate::custom_api::route_resolver::tests::{test_resolver, test_route};
+        use crate::service::worker::WorkerServiceError;
+        use golem_api_grpc::proto::golem::worker::StreamTerminal as ProtoTerminal;
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            ReadStreamSlotSuccess, StreamSlotInvocationOutcome, stream_slot_invocation_outcome,
+        };
+        use golem_common::SafeDisplay;
+        use golem_common::model::durable_stream::{StreamError, StreamTerminal};
+        use golem_service_base::custom_api::RouteBehaviour;
+        use golem_service_base::error::worker_executor::WorkerExecutorError;
+
+        let harness = crate::mcp::InvocationHarness::with_run_method(AgentMode::Durable);
+        let handler = DurableStreamsHandler::new(
+            harness.worker_service.clone(),
+            Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
+            &DurableStreamsConfig::default(),
+            crate::custom_api::route_authority::test_route_authority(),
+        );
+        let mut compiled = test_route(1, "/run/invocations/{session}", Some("GET"), "typed");
+        let RouteBehaviour::CallAgent(call) = &mut compiled.behavior else {
+            unreachable!()
+        };
+        let slot = |canonical: &str, public: &str, direction| DurableStreamSlot {
+            canonical_name: canonical.into(),
+            public_name: public.into(),
+            direction,
+            content_type: "application/json".into(),
+            representation: DurableStreamRepresentation::Json,
+        };
+        call.durable_streams = Some(DurableStreamRoutePolicy {
+            family_id: 1,
+            slots: vec![
+                slot("$result", "responses", DurableStreamSlotDirection::Output),
+                slot("events", "events", DurableStreamSlotDirection::Input),
+                slot("summary", "summary", DurableStreamSlotDirection::Output),
+            ],
+            allow_external_writes: true,
+            allow_stream_delete: true,
+            allow_invocation_delete: true,
+            load: None,
+        });
+        let resolver = test_resolver(vec![compiled]);
+        let request = || {
+            RichRequest::new(
+                poem::Request::builder()
+                    .method(Method::GET)
+                    .uri("/run/invocations/session".parse().unwrap())
+                    .header("host", "example.com")
+                    .finish(),
+            )
+        };
+        let route = resolver
+            .resolve_matching_route(&request().underlying)
+            .await
+            .unwrap();
+        let super::super::RichRouteBehaviour::CallAgent(call) = &route.route.behavior else {
+            unreachable!()
+        };
+        let agent_id = AgentId::random(harness.type_id);
+        let terminal = |terminal: StreamTerminal| Some(ProtoTerminal::try_from(terminal).unwrap());
+        let failed = |error: WorkerExecutorError| {
+            Some(StreamSlotInvocationOutcome {
+                outcome: Some(stream_slot_invocation_outcome::Outcome::Failed(
+                    error.into(),
+                )),
+            })
+        };
+        let completed = Some(StreamSlotInvocationOutcome {
+            outcome: Some(stream_slot_invocation_outcome::Outcome::Completed(
+                Default::default(),
+            )),
+        });
+        let manifest =
+            |outcome: Option<StreamSlotInvocationOutcome>,
+             slots: Vec<(&str, bool, bool, Option<ProtoTerminal>)>| {
+                let names = slots.iter().map(|(name, ..)| name.to_string()).collect();
+                let mut reads = harness.durable_stream_reads.lock().unwrap();
+                let session = ReadStreamSlotSuccess {
+                    slots: names,
+                    outcome: outcome.clone(),
+                    invocation_key: Some(Uuid::from_u128(1).into()),
+                    agent_fingerprint: Some(Uuid::from_u128(2).into()),
+                    ..Default::default()
+                };
+                // The resolve before the decision, then the touching read.
+                reads.push_back(Some(session.clone()));
+                reads.push_back(Some(session));
+                for (_, closed, tombstoned, terminal) in slots {
+                    reads.push_back(Some(ReadStreamSlotSuccess {
+                        closed,
+                        tombstoned,
+                        terminal,
+                        outcome: outcome.clone(),
+                        ..Default::default()
+                    }));
+                }
+            };
+        let describe = || async {
+            let response = handler
+                .describe(&request(), &route, call, &agent_id, "session")
+                .await
+                .unwrap();
+            assert_eq!(response.status, StatusCode::OK);
+            let ResponseBody::PoemBody { body, .. } = response.body else {
+                panic!("manifest has no body")
+            };
+            serde_json::from_slice::<serde_json::Value>(&body.into_bytes().await.unwrap()).unwrap()
+        };
+
+        manifest(
+            completed,
+            vec![
+                (
+                    "$result",
+                    true,
+                    false,
+                    terminal(StreamTerminal::Failed(StreamError::Trapped("boom".into()))),
+                ),
+                (
+                    "events",
+                    false,
+                    true,
+                    terminal(StreamTerminal::Failed(StreamError::Interrupted(
+                        "deleted".into(),
+                    ))),
+                ),
+                ("summary", true, false, None),
+            ],
+        );
+        let body = describe().await;
+        assert_eq!(body["closed"], true);
+        assert_eq!(body["outcome"], serde_json::json!({"kind": "completed"}));
+        assert_eq!(body["streams"][0]["name"], "responses");
+        assert_eq!(
+            body["streams"][0]["terminal"],
+            serde_json::json!({"kind": "failed", "error": {"kind": "trapped", "message": "boom"}})
+        );
+        assert_eq!(
+            body["streams"][1]["terminal"],
+            serde_json::json!({"kind": "failed", "error": {"kind": "interrupted", "message": "deleted"}})
+        );
+        assert!(body["streams"][2].get("terminal").is_none());
+
+        manifest(
+            None,
+            vec![
+                (
+                    "$result",
+                    false,
+                    false,
+                    terminal(StreamTerminal::Failed(StreamError::Trapped("late".into()))),
+                ),
+                (
+                    "events",
+                    true,
+                    false,
+                    terminal(StreamTerminal::ConsumerCancelled { details: None }),
+                ),
+            ],
+        );
+        let body = describe().await;
+        assert_eq!(body["closed"], false);
+        assert!(body.get("outcome").is_none());
+        assert!(body["streams"][0].get("terminal").is_none());
+        assert_eq!(
+            body["streams"][1]["terminal"],
+            serde_json::json!({"kind": "consumer-cancelled", "details": null})
+        );
+
+        for error in [
+            WorkerExecutorError::InvalidRequest {
+                details: "bad input".into(),
+            },
+            WorkerExecutorError::InvocationCancelled,
+        ] {
+            let expected = WorkerServiceError::GolemError(error.clone()).to_safe_string();
+            manifest(failed(error), vec![("$result", true, false, None)]);
+            let body = describe().await;
+            assert_eq!(
+                body["outcome"],
+                serde_json::json!({"kind": "failed", "error": expected})
+            );
+            assert!(body["streams"][0].get("terminal").is_none());
+        }
+        assert!(harness.durable_stream_reads.lock().unwrap().is_empty());
+    }
+
+    #[test]
     async fn query_keys_are_checked_before_session_and_resource_side_effects() {
         use crate::custom_api::route_resolver::tests::{test_resolver, test_route};
         use golem_service_base::custom_api::{
@@ -819,6 +1033,7 @@ mod tests {
             harness.worker_service.clone(),
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
+            crate::custom_api::route_authority::test_route_authority(),
         );
         for (method, path) in [
             ("PUT", "/run"),
@@ -860,7 +1075,14 @@ mod tests {
             let resolver = test_resolver(vec![route]);
             let request = poem::Request::builder()
                 .method(method.parse().unwrap())
-                .uri(format!("{path}?unknown=x").parse().unwrap())
+                .uri(
+                    format!(
+                        "{}?unknown=x",
+                        path.replace("/session", "/0f8fad5b-d9cb-469f-a165-70867728950e")
+                    )
+                    .parse()
+                    .unwrap(),
+                )
                 .header("host", "example.com")
                 .body(poem::Body::from_bytes_stream(futures::stream::poll_fn(
                     |_| -> std::task::Poll<Option<Result<bytes::Bytes, std::io::Error>>> {
@@ -879,6 +1101,108 @@ mod tests {
                 matches!(error, RequestHandlerError::UnknownQueryParameter { ref name } if name == "unknown"),
                 "{method} {path}: {error}"
             );
+        }
+        assert!(harness.metadata_reads.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    async fn a_malformed_session_id_is_refused_before_any_effect() {
+        use crate::custom_api::route_resolver::tests::{test_resolver, test_route};
+        use golem_service_base::custom_api::{AgentRouteMode, RouteBehaviour};
+        let harness = crate::mcp::InvocationHarness::with_run_method(AgentMode::Durable);
+        let handler = DurableStreamsHandler::new(
+            harness.worker_service.clone(),
+            Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
+            &DurableStreamsConfig::default(),
+            crate::custom_api::route_authority::test_route_authority(),
+        );
+        let valid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let uppercase = valid.to_uppercase();
+        let braced = format!("{{{valid}}}");
+        let unhyphenated = valid.replace('-', "");
+        let sessions = [uppercase.as_str(), &braced, &unhyphenated, "report-42"];
+        let endpoints = [
+            ("PUT", "/run/invocations/{session}", StatusCode::BAD_REQUEST),
+            (
+                "PUT",
+                "/run/invocations/{session}/streams/events",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("HEAD", "/run/invocations/{session}", StatusCode::NOT_FOUND),
+            ("GET", "/run/invocations/{session}", StatusCode::NOT_FOUND),
+            (
+                "DELETE",
+                "/run/invocations/{session}",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "GET",
+                "/run/invocations/{session}/streams/events",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/run/invocations/{session}/streams/events",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "PUT",
+                "/run/forks/fork/invocations/{session}/streams/events",
+                StatusCode::NOT_FOUND,
+            ),
+        ];
+        let routes = endpoints
+            .iter()
+            .enumerate()
+            .map(|(index, (method, pattern, _))| {
+                let pattern = pattern
+                    .replace("/fork/", "/{fork}/")
+                    .replace("/events", "/{slot}");
+                let mut route = test_route(index as i32 + 1, &pattern, Some(method), "typed");
+                let RouteBehaviour::CallAgent(call) = &mut route.behavior else {
+                    unreachable!()
+                };
+                call.route_mode = AgentRouteMode::DurableStreams;
+                call.durable_streams = Some(DurableStreamRoutePolicy {
+                    family_id: 1,
+                    slots: vec![DurableStreamSlot {
+                        canonical_name: "events".into(),
+                        public_name: "events".into(),
+                        direction: DurableStreamSlotDirection::Input,
+                        content_type: "application/json".into(),
+                        representation: DurableStreamRepresentation::Json,
+                    }],
+                    allow_external_writes: true,
+                    allow_stream_delete: true,
+                    allow_invocation_delete: true,
+                    load: None,
+                });
+                route
+            })
+            .collect();
+        let resolver = test_resolver(routes);
+        for session in sessions {
+            for (method, pattern, expected) in &endpoints {
+                let path = pattern.replace(
+                    "{session}",
+                    &session.replace('{', "%7B").replace('}', "%7D"),
+                );
+                let request = poem::Request::builder()
+                    .method(method.parse().unwrap())
+                    .uri(path.parse().unwrap())
+                    .header("host", "example.com")
+                    .finish();
+                let route = resolver.resolve_matching_route(&request).await.unwrap();
+                let super::super::RichRouteBehaviour::CallAgent(call) = &route.route.behavior
+                else {
+                    unreachable!()
+                };
+                let response = handler
+                    .handle(&mut RichRequest::new(request), &route, call)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status, *expected, "{method} {path}");
+            }
         }
         assert!(harness.metadata_reads.lock().unwrap().is_empty());
     }
@@ -1030,7 +1354,7 @@ mod tests {
     }
 
     #[test]
-    fn invocation_identity_conflict_is_unprocessable_but_other_stream_errors_are_unchanged() {
+    async fn invocation_identity_conflict_is_unprocessable_but_other_stream_errors_are_unchanged() {
         for (details, expected) in [
             (
                 "IdempotencyConflict: invocation identity was already accepted with a different request",
@@ -1058,6 +1382,26 @@ mod tests {
             let response = error_response(error).unwrap();
             assert_eq!(response.status, expected, "{details}");
             assert!(!response.headers.contains_key(http::header::RETRY_AFTER));
+            match response.body {
+                ResponseBody::PoemBody { body, content_type }
+                    if expected == StatusCode::UNPROCESSABLE_ENTITY =>
+                {
+                    assert_eq!(content_type, Some("application/problem+json"));
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&body.into_vec().await.unwrap()).unwrap();
+                    assert_eq!(
+                        body,
+                        serde_json::json!({
+                            "type": "about:blank",
+                            "status": 422,
+                            "error": "idempotency-key-conflict",
+                        }),
+                        "{details}"
+                    );
+                }
+                ResponseBody::NoBody if expected != StatusCode::UNPROCESSABLE_ENTITY => {}
+                _ => panic!("unexpected body for {details}"),
+            }
         }
         let running = error_response(RequestHandlerError::AgentInvocationFailed(
             WorkerServiceError::GolemError(WorkerExecutorError::CannotCancelRunningInvocation),

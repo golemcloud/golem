@@ -1,6 +1,58 @@
 {
   "components": {
     "schemas": {
+      "GolemDSForkName": {
+        "pattern": "^[A-Za-z0-9._-]{1,128}$",
+        "type": "string"
+      },
+      "GolemDSIdempotencyKeyConflict": {
+        "properties": {
+          "error": {
+            "const": "idempotency-key-conflict",
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "GolemDSInvocationOutcome": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "completed"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "error": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "failed"
+              }
+            },
+            "required": [
+              "kind",
+              "error"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "GolemDSManifest": {
         "properties": {
           "closed": {
@@ -33,6 +85,9 @@
               }
             ]
           },
+          "outcome": {
+            "$ref": "#/components/schemas/GolemDSInvocationOutcome"
+          },
           "session": {
             "$ref": "#/components/schemas/GolemDSSessionId"
           },
@@ -56,6 +111,9 @@
                 },
                 "nextOffset": {
                   "$ref": "#/components/schemas/GolemDSOffset"
+                },
+                "terminal": {
+                  "$ref": "#/components/schemas/GolemDSStreamTerminal"
                 }
               },
               "required": [
@@ -104,11 +162,155 @@
         "type": "string"
       },
       "GolemDSSessionId": {
-        "pattern": "^[A-Za-z0-9._-]{1,128}$",
+        "format": "uuid",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
         "type": "string"
       },
       "GolemDSSlot_2f73747265616d_24726573756c74": {
         "type": "string"
+      },
+      "GolemDSStreamError": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "failed"
+              },
+              "value": {
+                "properties": {
+                  "graph": {
+                    "type": "object"
+                  },
+                  "value": {}
+                },
+                "required": [
+                  "graph",
+                  "value"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "trapped"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "cancelled"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "abandoned"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "interrupted"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "resource-exhausted"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "message"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "GolemDSStreamTerminal": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "finished"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "error": {
+                "$ref": "#/components/schemas/GolemDSStreamError"
+              },
+              "kind": {
+                "const": "failed"
+              }
+            },
+            "required": [
+              "kind",
+              "error"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "details": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "consumer-cancelled"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       }
     }
   },
@@ -150,31 +352,6 @@
           }
         ],
         "responses": {
-          "200": {
-            "description": "Existing invocation",
-            "headers": {
-              "Golem-Environment-Id": {
-                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
-                "required": false,
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Golem-Invocation-Id": {
-                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
-                "required": false,
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Location": {
-                "description": "Created session URL",
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
           "201": {
             "description": "Session created",
             "headers": {
@@ -221,25 +398,6 @@
           },
           "404": {
             "description": "Session or slot not found",
-            "headers": {
-              "Golem-Environment-Id": {
-                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
-                "required": false,
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Golem-Invocation-Id": {
-                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
-                "required": false,
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Invocation arguments conflict",
             "headers": {
               "Golem-Environment-Id": {
                 "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
@@ -330,7 +488,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -406,7 +564,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -492,7 +650,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -600,7 +758,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -847,7 +1005,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -958,7 +1116,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           },
@@ -1524,8 +1682,15 @@
               }
             }
           },
-          "409": {
-            "description": "Invocation arguments conflict",
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyConflict"
+                }
+              }
+            },
+            "description": "The session ID was already used for a different request",
             "headers": {
               "Golem-Environment-Id": {
                 "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",

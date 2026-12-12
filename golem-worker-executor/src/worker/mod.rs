@@ -67,9 +67,8 @@ pub mod durable_stream_slots;
 pub use durable_stream_slots::{
     AppendStreamSlotOutcome, AppendStreamSlotPayload, AppendToStreamSlotRequest,
     AppendToStreamSlotResult, CreateStreamSessionResult, ExportStreamControlRequest,
-    ExportStreamControlResult, ReadStreamSlotRequest, ReadStreamSlotResult,
-    StreamSessionCreationIntent, StreamSlotItem, StreamSlotItemContent, StreamSlotProducer,
-    StreamSlotReadAdmission,
+    ExportStreamControlResult, ReadStreamSlotRequest, ReadStreamSlotResult, StreamSlotItem,
+    StreamSlotItemContent, StreamSlotProducer, StreamSlotReadAdmission,
 };
 pub mod entity_invocation;
 pub mod entity_slot;

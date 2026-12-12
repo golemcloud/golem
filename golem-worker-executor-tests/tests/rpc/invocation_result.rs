@@ -975,10 +975,9 @@ async fn session_delete_preserves_the_early_result_and_its_terminal_after_restar
     use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState;
     use golem_api_grpc::proto::golem::workerexecutor::v1::{
         CreateStreamSessionRequest, DurableStreamAttachmentControlRequest, ExportStreamControl,
-        ReadStreamSlotRequest, StreamSessionCreationIntent, StreamSessionExpiryPolicy,
-        StreamSlotReadAdmission, create_stream_session_response,
-        durable_stream_attachment_control_response, read_stream_slot_response,
-        stream_session_expiry_policy,
+        ReadStreamSlotRequest, StreamSessionExpiryPolicy, StreamSlotReadAdmission,
+        create_stream_session_response, durable_stream_attachment_control_response,
+        read_stream_slot_response, stream_session_expiry_policy,
     };
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
@@ -999,7 +998,6 @@ async fn session_delete_preserves_the_early_result_and_its_terminal_after_restar
             expiry_policy: Some(StreamSessionExpiryPolicy {
                 kind: Some(stream_session_expiry_policy::Kind::None(Default::default())),
             }),
-            creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
             invocation: Some(InvocationStart {
                 target: Some(golem_test_framework::dsl::invocation_session::id_target(
                     &agent,
@@ -1152,11 +1150,10 @@ async fn a_retained_input_slot_rejects_appends_after_drain_or_existing_slot_dele
     use golem_api_grpc::proto::golem::workerexecutor::v1::{
         AppendToStreamSlotRequest, CreateStreamSessionRequest,
         DurableStreamAttachmentControlRequest, ExportStreamControl, ExternalStreamProducer,
-        ReadStreamSlotRequest, StreamSessionCreationIntent, StreamSessionExpiryPolicy,
-        StreamSlotReadAdmission, TypedStreamSlotItems, append_to_stream_slot_request,
-        append_to_stream_slot_response, create_stream_session_response,
-        durable_stream_attachment_control_response, read_stream_slot_response,
-        stream_session_expiry_policy,
+        ReadStreamSlotRequest, StreamSessionExpiryPolicy, StreamSlotReadAdmission,
+        TypedStreamSlotItems, append_to_stream_slot_request, append_to_stream_slot_response,
+        create_stream_session_response, durable_stream_attachment_control_response,
+        read_stream_slot_response, stream_session_expiry_policy,
     };
     use prost::Message;
     let context = TestContext::new(last_unique_id);
@@ -1200,7 +1197,6 @@ async fn a_retained_input_slot_rejects_appends_after_drain_or_existing_slot_dele
                 expiry_policy: Some(StreamSessionExpiryPolicy {
                     kind: Some(stream_session_expiry_policy::Kind::None(Default::default())),
                 }),
-                creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
                 invocation: Some(InvocationStart {
                     target: Some(golem_test_framework::dsl::invocation_session::id_target(
                         &agent,
@@ -1352,5 +1348,484 @@ async fn a_retained_input_slot_rejects_appends_after_drain_or_existing_slot_dele
             .into_typed::<Result<Option<u32>, String>>()?;
         assert_eq!(result, Ok(Some(43)));
     }
+    Ok(())
+}
+
+const ROUTE_SESSION_METHOD: &str = "json";
+
+fn route_scope(route: &str) -> String {
+    golem_common::model::durable_stream::durable_stream_route_scope("environment", "1", route)
+}
+
+async fn create_route_session(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &OwnedAgentId,
+    route_scope: &str,
+    session: &str,
+    expiry: golem_api_grpc::proto::golem::workerexecutor::v1::stream_session_expiry_policy::Kind,
+    caller: golem_common::base_model::caller::Caller,
+) -> anyhow::Result<
+    golem_api_grpc::proto::golem::workerexecutor::v1::create_stream_session_response::Result,
+> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        CreateStreamSessionRequest, StreamSessionExpiryPolicy,
+    };
+    executor
+        .client
+        .clone()
+        .create_stream_session(CreateStreamSessionRequest {
+            public_session_id: session.into(),
+            route_scope: route_scope.into(),
+            expiry_policy: Some(StreamSessionExpiryPolicy { kind: Some(expiry) }),
+            invocation: Some(InvocationStart {
+                target: Some(golem_test_framework::dsl::invocation_session::id_target(
+                    agent,
+                )),
+                environment_id: Some(component.environment_id.into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                component_owner_account_id: Some(component.account_id.into()),
+                idempotency_key: Some(IdempotencyKey::new(session.to_string()).into()),
+                method_name: Some(ROUTE_SESSION_METHOD.into()),
+                input: Some(
+                    data_value!(2u32, 0u64)
+                        .value()
+                        .clone()
+                        .try_into()
+                        .map_err(anyhow::Error::msg)?,
+                ),
+                caller: Some(caller.into()),
+                ..Default::default()
+            }),
+        })
+        .await?
+        .into_inner()
+        .result
+        .ok_or_else(|| anyhow::anyhow!("create_stream_session returned no result"))
+}
+
+async fn head_route_session(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &OwnedAgentId,
+    route_scope: &str,
+    session: &str,
+) -> anyhow::Result<
+    golem_api_grpc::proto::golem::workerexecutor::v1::read_stream_slot_response::Result,
+> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        ReadStreamSlotRequest, StreamSlotReadAdmission,
+    };
+    executor
+        .client
+        .clone()
+        .read_stream_slot(ReadStreamSlotRequest {
+            agent_id: Some(agent.agent_id.into()),
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(AuthCtx::System.into()),
+            session: session.into(),
+            slot: "$result".into(),
+            expected_method: ROUTE_SESSION_METHOD.into(),
+            admission: StreamSlotReadAdmission::Head as i32,
+            route_scope: route_scope.into(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .message()
+        .await?
+        .and_then(|response| response.result)
+        .ok_or_else(|| anyhow::anyhow!("read_stream_slot returned no result"))
+}
+
+/// A route session's invocation is a function of the route and the session ID: a repeated
+/// creation reaches the same invocation, another route or session ID reaches another one, and
+/// nothing outside the agent's oplog is needed to find it after a restart.
+#[test]
+#[timeout("3 minutes")]
+async fn a_route_session_resolves_from_its_route_and_session_id_after_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        create_stream_session_response::Result as Created,
+        read_stream_slot_response::Result as Read, stream_session_expiry_policy::Kind,
+    };
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "route-session"),
+        )
+        .await?;
+    let session = uuid::Uuid::new_v4().to_string();
+    let (first_route, second_route) = (route_scope("first"), route_scope("second"));
+    let create_as = async |executor: &TestWorkerExecutor,
+                           route: &str,
+                           session: &str,
+                           caller: golem_common::base_model::caller::Caller| {
+        match create_route_session(
+            executor,
+            &component,
+            &agent,
+            route,
+            session,
+            Kind::None(Default::default()),
+            caller,
+        )
+        .await?
+        {
+            Created::Success(created) => Ok::<_, anyhow::Error>((
+                golem_common::model::InvocationId::from(created.invocation_key.unwrap()),
+                created.replayed,
+            )),
+            Created::Failure(failure) => anyhow::bail!("{failure:?}"),
+        }
+    };
+    let create = async |executor: &TestWorkerExecutor, route: &str, session: &str| {
+        create_as(executor, route, session, callers::anonymous()).await
+    };
+
+    let (original, replayed) = create(&executor, &first_route, &session).await?;
+    assert!(!replayed);
+    let (repeated, replayed) = create(&executor, &first_route, &session).await?;
+    assert_eq!(
+        repeated, original,
+        "a repeated creation reaches the same invocation"
+    );
+    assert!(replayed);
+    let (from_another_caller, replayed) = create_as(
+        &executor,
+        &first_route,
+        &session,
+        callers::user("https://issuer.example", "another-caller"),
+    )
+    .await?;
+    assert_eq!(
+        from_another_caller, original,
+        "every caller of a route shares its sessions"
+    );
+    assert!(replayed);
+    let (other_route, _) = create(&executor, &second_route, &session).await?;
+    assert_ne!(
+        other_route, original,
+        "another route derives another invocation"
+    );
+    let (other_session, _) =
+        create(&executor, &first_route, &uuid::Uuid::new_v4().to_string()).await?;
+    assert_ne!(
+        other_session, original,
+        "another session ID derives another invocation"
+    );
+
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    let executor = start(deps, &context).await?;
+
+    assert!(matches!(
+        head_route_session(&executor, &component, &agent, &first_route, &session).await?,
+        Read::Success(_)
+    ));
+    assert!(matches!(
+        head_route_session(
+            &executor,
+            &component,
+            &agent,
+            &route_scope("unknown"),
+            &session
+        )
+        .await?,
+        Read::NotFound(_)
+    ));
+    let (after_restart, replayed) = create(&executor, &first_route, &session).await?;
+    assert_eq!(after_restart, original);
+    assert!(replayed);
+    Ok(())
+}
+
+/// An expired session answers as unknown to every request, a creating request included, and no
+/// request starts a second invocation under its key.
+#[test]
+#[timeout("3 minutes")]
+async fn an_expired_route_session_is_not_created_again(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error as ExecutionError;
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        create_stream_session_response::Result as Created,
+        read_stream_slot_response::Result as Read, stream_session_expiry_policy::Kind,
+    };
+    const EXPIRY: Duration = Duration::from_millis(1500);
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "expired-route-session"),
+        )
+        .await?;
+    let session = uuid::Uuid::new_v4().to_string();
+    let route = route_scope("route");
+    let expires_at_millis =
+        golem_common::model::Timestamp::now_utc().to_millis() + EXPIRY.as_millis() as u64;
+    let created = create_route_session(
+        &executor,
+        &component,
+        &agent,
+        &route,
+        &session,
+        Kind::ExpiresAtMillis(expires_at_millis),
+        callers::anonymous(),
+    )
+    .await?;
+    let Created::Success(created) = created else {
+        anyhow::bail!("{created:?}")
+    };
+    let invocation = golem_common::model::InvocationId::from(created.invocation_key.unwrap());
+
+    // The deadline is wall-clock time; nothing else can signal that it has passed.
+    tokio::time::sleep(EXPIRY + Duration::from_millis(500)).await;
+
+    assert!(matches!(
+        head_route_session(&executor, &component, &agent, &route, &session).await?,
+        Read::NotFound(_)
+    ));
+    let recreated = create_route_session(
+        &executor,
+        &component,
+        &agent,
+        &route,
+        &session,
+        Kind::ExpiresAtMillis(golem_common::model::Timestamp::now_utc().to_millis() + 60_000),
+        callers::anonymous(),
+    )
+    .await?;
+    let Created::Failure(failure) = recreated else {
+        anyhow::bail!("an expired session was created again: {recreated:?}")
+    };
+    // The worker service maps an `InvalidRequest` whose details start with `NotFound:` to 404.
+    assert!(
+        matches!(&failure.error, Some(ExecutionError::InvalidRequest(error)) if error.details.starts_with("NotFound:")),
+        "{failure:?}"
+    );
+    let raw = executor.stored_oplog(&agent.agent_id).await;
+    assert_eq!(
+        raw.iter()
+            .filter(|entry| matches!(entry, OplogEntry::PendingAgentInvocation { invocation_id, .. } if *invocation_id == invocation))
+            .count(),
+        1,
+        "the expired session's invocation was accepted once"
+    );
+    Ok(())
+}
+
+/// A slot read reports the owner's fingerprint, the slot's stream and the terminal that stream
+/// recorded, and the invocation's outcome once it ended. A stream method's result is recorded
+/// when its streams end, so a producer trap fails both the output stream and the invocation.
+#[test]
+#[timeout("3 minutes")]
+async fn a_route_session_slot_read_reports_its_terminal_and_the_invocation_outcome(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::worker::stream_error::Error as StreamFailure;
+    use golem_api_grpc::proto::golem::worker::stream_terminal::Terminal;
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        AppendToStreamSlotRequest, CreateStreamSessionRequest, ReadStreamSlotRequest,
+        StreamSessionExpiryPolicy, StreamSlotReadAdmission, TypedStreamSlotItems,
+        append_to_stream_slot_request, append_to_stream_slot_response,
+        create_stream_session_response, read_stream_slot_response, stream_session_expiry_policy,
+        stream_slot_invocation_outcome::Outcome,
+    };
+    use prost::Message;
+    const METHOD: &str = "trapped_output";
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "slot-terminal"),
+        )
+        .await?;
+    let fingerprint = executor.get_worker_metadata(&agent).await?.fingerprint;
+    let session = uuid::Uuid::new_v4().to_string();
+    let route = route_scope("trapped");
+    let created = executor
+        .client
+        .clone()
+        .create_stream_session(CreateStreamSessionRequest {
+            public_session_id: session.clone(),
+            route_scope: route.clone(),
+            expiry_policy: Some(StreamSessionExpiryPolicy {
+                kind: Some(stream_session_expiry_policy::Kind::None(Default::default())),
+            }),
+            invocation: Some(InvocationStart {
+                target: Some(golem_test_framework::dsl::invocation_session::id_target(
+                    &agent,
+                )),
+                environment_id: Some(component.environment_id.into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                component_owner_account_id: Some(component.account_id.into()),
+                idempotency_key: Some(IdempotencyKey::new(session.clone()).into()),
+                method_name: Some(METHOD.into()),
+                input: Some(golem_schema::proto::golem::schema::SchemaValue {
+                    value: Some(schema_value::Value::RecordValue(RecordValue {
+                        fields: vec![golem_schema::proto::golem::schema::SchemaValue {
+                            value: Some(schema_value::Value::StreamReference(
+                                SchemaValueStreamReference { stream_id: 1 },
+                            )),
+                        }],
+                    })),
+                }),
+                caller: Some(callers::anonymous().into()),
+                ..Default::default()
+            }),
+        })
+        .await?
+        .into_inner();
+    let Some(create_stream_session_response::Result::Success(_)) = created.result else {
+        anyhow::bail!("{created:?}")
+    };
+    let read =
+        async |executor: &TestWorkerExecutor, slot: &str, admission: StreamSlotReadAdmission| {
+            let response = executor
+                .client
+                .clone()
+                .read_stream_slot(ReadStreamSlotRequest {
+                    agent_id: Some(agent.agent_id.into()),
+                    environment_id: Some(component.environment_id.into()),
+                    auth_ctx: Some(AuthCtx::System.into()),
+                    session: session.clone(),
+                    slot: slot.into(),
+                    expected_method: METHOD.into(),
+                    admission: admission as i32,
+                    wait_millis: 30_000,
+                    route_scope: route.clone(),
+                    ..Default::default()
+                })
+                .await?
+                .into_inner()
+                .message()
+                .await?
+                .and_then(|response| response.result);
+            match response {
+                Some(read_stream_slot_response::Result::Success(success)) => Ok(success),
+                other => anyhow::bail!("{other:?}"),
+            }
+        };
+
+    let open = read(&executor, "$result", StreamSlotReadAdmission::WaitReady).await?;
+    assert!(!open.closed);
+    assert!(open.terminal.is_none(), "an open stream has no terminal");
+    assert!(
+        open.outcome.is_none(),
+        "a running invocation has no outcome"
+    );
+    assert_eq!(open.agent_fingerprint, Some(fingerprint.0.into()));
+
+    let appended = executor
+        .client
+        .clone()
+        .append_to_stream_slot(AppendToStreamSlotRequest {
+            agent_id: Some(agent.agent_id.into()),
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(AuthCtx::System.into()),
+            session: session.clone(),
+            slot: "input".into(),
+            payload: Some(append_to_stream_slot_request::Payload::Values(
+                TypedStreamSlotItems {
+                    values: vec![
+                        golem_schema::proto::golem::schema::SchemaValue::try_from(
+                            SchemaValue::String("trap".into()),
+                        )
+                        .map_err(anyhow::Error::msg)?
+                        .encode_to_vec(),
+                    ],
+                },
+            )),
+            close: true,
+            expected_method: METHOD.into(),
+            route_scope: route.clone(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert!(
+        matches!(
+            appended.result,
+            Some(append_to_stream_slot_response::Result::Accepted(_))
+        ),
+        "{appended:?}"
+    );
+
+    let assert_trapped = async |executor: &TestWorkerExecutor| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let output = loop {
+            let output = read(executor, "$result", StreamSlotReadAdmission::Head).await?;
+            if output.closed && output.outcome.is_some() {
+                break output;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "the output never closed: {output:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(
+            output.stream_id.is_some(),
+            "a started stream slot reports its stream"
+        );
+        assert_eq!(output.agent_fingerprint, Some(fingerprint.0.into()));
+        assert!(
+            matches!(
+                output.terminal.as_ref().and_then(|terminal| terminal.terminal.as_ref()),
+                Some(Terminal::Failed(failure))
+                    if matches!(&failure.error, Some(StreamFailure::Trapped(message)) if message.contains("trapped_output"))
+            ),
+            "the output reports its own trap terminal: {:?}",
+            output.terminal
+        );
+        assert!(
+            matches!(
+                output
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.outcome.as_ref()),
+                Some(Outcome::Failed(failure)) if matches!(
+                    failure.error,
+                    Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::InvocationFailed(_))
+                )
+            ),
+            "the trap fails the invocation: {:?}",
+            output.outcome
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    assert_trapped(&executor).await?;
+
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    assert_trapped(&executor).await?;
     Ok(())
 }

@@ -17,10 +17,10 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::stream_session_expiry_poli
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AppendToStreamSlotRequest, CreateStreamSessionRequest, CreateStreamSessionSuccess,
     ExternalStreamProducer, ForkStreamSlotRequest, ForkStreamSlotResponse, ForkStreamSlotSuccess,
-    ReadStreamSlotRequest, ReadStreamSlotSuccess, StreamSessionCreationIntent,
-    StreamSessionExpiryPolicy, StreamSlotReadAdmission, TypedStreamSlotItems,
-    append_to_stream_slot_request, append_to_stream_slot_response, create_stream_session_response,
-    fork_stream_slot_response, read_stream_slot_response, stream_slot_item,
+    ReadStreamSlotRequest, ReadStreamSlotSuccess, StreamSessionExpiryPolicy,
+    StreamSlotReadAdmission, TypedStreamSlotItems, append_to_stream_slot_request,
+    append_to_stream_slot_response, create_stream_session_response, fork_stream_slot_response,
+    read_stream_slot_response, stream_slot_item,
 };
 use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
@@ -596,7 +596,6 @@ impl SlotSession {
             route_scope: ROUTE_SCOPE.into(),
             public_session_id: self.session.clone(),
             expiry_policy: expiry.map(|kind| StreamSessionExpiryPolicy { kind: Some(kind) }),
-            creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
             invocation: Some(start),
         })
     }
@@ -1373,8 +1372,9 @@ async fn fork_limit_phase(executor: &TestWorkerExecutor, fork: &ExportFork) -> a
     Ok(())
 }
 
-/// A session queued behind the open session of the source expires without starting, and a
-/// scheduled expiry that is due while the executor is down is committed after the restart.
+/// A session queued behind the open session of the source expires without starting and is not
+/// created again, and a scheduled expiry that is due while the executor is down is committed
+/// after the restart.
 async fn expiry_phases(
     executor: TestWorkerExecutor,
     deps: &WorkerExecutorTestDependencies,
@@ -1457,8 +1457,26 @@ async fn expiry_phases(
         expired,
         read_stream_slot_response::Result::NotFound(_)
     ));
-    let recreated = create_session(&executor, expired_request).await?;
-    assert_ne!(recreated.invocation_key, first.invocation_key);
+    // An expired session stays expired: a creating request answers as for an unknown session.
+    let recreated = executor
+        .client
+        .clone()
+        .create_stream_session(expired_request)
+        .await?
+        .into_inner()
+        .result;
+    assert!(
+        matches!(
+            &recreated,
+            Some(create_stream_session_response::Result::Failure(failure))
+                if matches!(
+                    &failure.error,
+                    Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::InvalidRequest(error))
+                        if error.details.starts_with("NotFound:")
+                )
+        ),
+        "an expired session was created again: {recreated:?}"
+    );
 
     let restart_slot = SlotSession {
         session: Uuid::new_v4().to_string(),

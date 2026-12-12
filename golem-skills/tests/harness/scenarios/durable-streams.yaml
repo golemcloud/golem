@@ -55,14 +55,14 @@ steps:
 
   - id: "create-explicit-session"
     http:
-      url: "http://localhost:{{custom_request_port}}/durable/main/uppercase/invocations/harness-session"
+      url: "http://localhost:{{custom_request_port}}/durable/main/uppercase/invocations/6f1d2c3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f"
       method: "PUT"
     expect:
       status: 201
 
   - id: "append-and-close-input"
     http:
-      url: "http://localhost:{{custom_request_port}}/durable/main/uppercase/invocations/harness-session/streams/inbox"
+      url: "http://localhost:{{custom_request_port}}/durable/main/uppercase/invocations/6f1d2c3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f/streams/inbox"
       method: "POST"
       headers:
         Content-Type: "application/json"
@@ -80,7 +80,7 @@ steps:
 
   - id: "read-output-over-http"
     http:
-      url: "http://localhost:{{custom_request_port}}/durable/main/uppercase/invocations/harness-session/streams/outbox?offset=-1"
+      url: "http://localhost:{{custom_request_port}}/durable/main/uppercase/invocations/6f1d2c3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f/streams/outbox?offset=-1"
       method: "GET"
     retry:
       attempts: 20
@@ -105,7 +105,7 @@ steps:
         scala: "consumeUrl"
         moonbit: "consume_url"
         go: "consumeUrl"
-      args: '"http://localhost:{{custom_request_port}}/durable/main/uppercase/invocations/harness-session/streams/outbox"'
+      args: '"http://localhost:{{custom_request_port}}/durable/main/uppercase/invocations/6f1d2c3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f/streams/outbox"'
     expect:
       result_json:
         - path: "$"

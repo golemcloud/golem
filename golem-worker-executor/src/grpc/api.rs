@@ -1278,7 +1278,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             Err(error) => Err(error),
         };
         let result = match result {
-            Ok(Some(value)) => Outcome::Success(value.into()),
+            Ok(Some(value)) => match value.try_into() {
+                Ok(value) => Outcome::Success(value),
+                Err(error) => Outcome::Failure(error.into()),
+            },
             Ok(None) => Outcome::NotFound(golem_schema::proto::golem::common::Empty {}),
             Err(DurableStreamRemoteError::Other(error)) => Outcome::Failure(error.into()),
             Err(DurableStreamRemoteError::Unavailable) => {

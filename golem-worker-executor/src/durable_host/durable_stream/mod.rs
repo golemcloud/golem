@@ -370,6 +370,8 @@ pub struct StreamHandleReadResult {
     pub head_offset: Option<StreamOffset>,
     pub closed: bool,
     pub cancelled: bool,
+    /// The recorded terminal once the stream is closed.
+    pub terminal: Option<StreamTerminal>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

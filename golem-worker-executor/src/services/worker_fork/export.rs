@@ -103,6 +103,10 @@ async fn execute<Ctx: WorkerCtx>(
     service: &DefaultWorkerFork<Ctx>,
     request: &ForkStreamSlotRequest,
 ) -> Result<ForkStreamSlotSuccess, Error> {
+    golem_common::model::invocation_session_public::validate_durable_stream_session_id(
+        &request.session,
+    )
+    .map_err(WorkerExecutorError::invalid_request)?;
     let source_id: AgentId = request
         .source_agent_id
         .and_then(|id| id.try_into().ok())
@@ -371,7 +375,7 @@ async fn execute<Ctx: WorkerCtx>(
         let target_lifecycle = service.oplog_service.lock_lifecycle(&target.agent_id).await;
         let prepared = golem_common::model::invocation_id::InvocationRequestKey::RouteSession {
             scope: candidate.export.route_scope.clone(),
-            key: IdempotencyKey::from_uuid(candidate.target_session_key.0),
+            key: IdempotencyKey::new(candidate.export.session.clone()),
         };
         candidate.target_session_key = prepared
             .finalize(

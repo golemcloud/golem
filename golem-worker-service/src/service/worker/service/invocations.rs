@@ -785,7 +785,7 @@ pub(super) fn background_failure(failure: BackgroundFailure) -> InvocationFailur
 
 /// The recorded failure of an invocation, as the result lookup gives it. Any other error is a
 /// failure to read the result, such as an unavailable executor, and is not the outcome.
-fn recorded_failure(error: &WorkerServiceError) -> Option<InvocationFailure> {
+pub(crate) fn recorded_failure(error: &WorkerServiceError) -> Option<InvocationFailure> {
     match error {
         WorkerServiceError::AcceptedInvocation { source, .. } => recorded_failure(source),
         WorkerServiceError::GolemError(

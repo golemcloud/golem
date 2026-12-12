@@ -51,10 +51,9 @@ use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_common::model::regions::DeletedRegions;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatus, AgentStatusRecord,
-    DurableStreamPublicBinding, DurableStreamSessionStatus, FailedUpdateRecord, InvocationId,
-    InvocationResultMembership, InvocationResultPosition, OwnedAgentId, ReceivedCardTransferIndex,
-    ReceivedCardTransferState, ShardEpoch, ShardId, SourceCardTransferIndex,
-    SourceCardTransferState, SuccessfulUpdateRecord,
+    DurableStreamSessionStatus, FailedUpdateRecord, InvocationId, InvocationResultMembership,
+    InvocationResultPosition, OwnedAgentId, ReceivedCardTransferIndex, ReceivedCardTransferState,
+    ShardEpoch, ShardId, SourceCardTransferIndex, SourceCardTransferState, SuccessfulUpdateRecord,
 };
 use golem_common::serialization::{decode, serialize};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -255,15 +254,6 @@ pub trait WorkerService: Send + Sync {
         status: &AgentStatusRecord,
         key: &InvocationId,
     ) -> Result<Option<DurableStreamSessionStatus>, SessionError>;
-
-    async fn lookup_durable_stream_public_binding(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        agent_mode: AgentMode,
-        fingerprint: AgentFingerprint,
-        route_scope: &str,
-        public_session_id: &str,
-    ) -> Result<Option<DurableStreamPublicBinding>, SessionError>;
 
     /// Reads per-session metadata through a captured persisted horizon, independently of status
     /// publication. Payloads remain in the oplog and are addressed by index.

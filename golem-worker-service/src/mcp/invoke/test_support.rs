@@ -512,6 +512,7 @@ struct RecordingWorkerClient {
     durable_stream_reads: Arc<Mutex<VecDeque<
         Option<golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess>,
     >>>,
+    durable_stream_read_admissions: Arc<Mutex<Vec<i32>>>,
     durable_stream_creations: Arc<Mutex<VecDeque<
         golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess,
     >>>,
@@ -1075,9 +1076,13 @@ impl WorkerClient for RecordingWorkerClient {
     async fn read_stream_slot(
         &self,
         _: &AgentId,
-        _: golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotRequest,
+        request: golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotRequest,
     ) -> WorkerResult<Option<golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess>>
     {
+        self.durable_stream_read_admissions
+            .lock()
+            .unwrap()
+            .push(request.admission);
         self.durable_stream_reads
             .lock()
             .unwrap()
@@ -1143,6 +1148,8 @@ pub(crate) struct InvocationHarness {
     pub(crate) durable_stream_reads: Arc<Mutex<VecDeque<
         Option<golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess>,
     >>>,
+    /// The admission of each durable stream read, in order.
+    pub(crate) durable_stream_read_admissions: Arc<Mutex<Vec<i32>>>,
     pub(crate) durable_stream_creations: Arc<Mutex<VecDeque<
         golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess,
     >>>,
@@ -1307,6 +1314,7 @@ impl InvocationHarness {
         let durable_stream_forks = Arc::new(Mutex::new(Vec::new()));
         let durable_stream_fork_result = Arc::new(Mutex::new(None));
         let durable_stream_reads = Arc::new(Mutex::new(VecDeque::new()));
+        let durable_stream_read_admissions = Arc::new(Mutex::new(Vec::new()));
         let durable_stream_creations = Arc::new(Mutex::new(VecDeque::new()));
         let file_reads = Arc::new(FileReadMock::default());
         let creates = Arc::new(CreateMock::default());
@@ -1333,6 +1341,7 @@ impl InvocationHarness {
             durable_stream_forks: durable_stream_forks.clone(),
             durable_stream_fork_result: durable_stream_fork_result.clone(),
             durable_stream_reads: durable_stream_reads.clone(),
+            durable_stream_read_admissions: durable_stream_read_admissions.clone(),
             durable_stream_creations: durable_stream_creations.clone(),
             contexts: contexts.clone(),
             invocation_output,
@@ -1405,6 +1414,7 @@ impl InvocationHarness {
             durable_stream_forks,
             durable_stream_fork_result,
             durable_stream_reads,
+            durable_stream_read_admissions,
             durable_stream_creations,
             contexts,
             native_sessions,

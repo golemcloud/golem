@@ -883,16 +883,9 @@ message StreamSessionExpiryPolicy {
   }
 }
 
-enum StreamSessionCreationIntent {
-  STREAM_SESSION_CREATION_INTENT_UNSPECIFIED = 0;
-  STREAM_SESSION_CREATION_INTENT_EXPLICIT_PUT = 1;
-  STREAM_SESSION_CREATION_INTENT_LAZY_POST = 2;
-}
-
 message CreateStreamSessionRequest {
   string public_session_id = 1;
   StreamSessionExpiryPolicy expiry_policy = 2;
-  StreamSessionCreationIntent creation_intent = 3;
   golem.worker.InvocationStart invocation = 4;
   // Required canonical (environment_id, deployment_revision, route_id) tuple.
   string route_scope = 5;
@@ -977,6 +970,21 @@ message ReadStreamSlotSuccess {
   StreamSessionExpiryPolicy expiry_policy = 15;
   optional uint64 expiry_deadline_millis = 16;
   bool queued = 17;
+  // Fingerprint of the agent that owns the session.
+  golem.common.UUID agent_fingerprint = 18;
+  // The slot's stream; absent for a value slot and before the session started.
+  golem.common.UUID stream_id = 19;
+  // The terminal recorded by the slot's stream once it closed.
+  golem.worker.StreamTerminal terminal = 20;
+  // Present only once the session's invocation ended.
+  StreamSlotInvocationOutcome outcome = 21;
+}
+
+message StreamSlotInvocationOutcome {
+  oneof outcome {
+    golem.common.Empty completed = 1;
+    golem.worker.v1.WorkerExecutionError failed = 2;
+  }
 }
 
 message ReadStreamSlotResponse {

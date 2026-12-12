@@ -25,6 +25,9 @@ use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use uuid::Uuid;
 
+/// The Durable Streams session that the fork tests read from.
+const SESSION: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
 inherit_test_dep!(EnvBasedTestDependencies);
 
 /// How long a root whose stream slot was deleted may take to fail.
@@ -582,8 +585,8 @@ async fn selected_stream_roots_forks_receipts_and_links(
     let original = existing_agent(&agent, "SelectedQueryAgent", &id).await?;
     let roots = StreamRoots {
         base,
-        source: format!("{base}/invocations/s1/streams/input"),
-        fork_path: format!("{base}/forks/branch/invocations/s1/streams/input"),
+        source: format!("{base}/invocations/{SESSION}/streams/input"),
+        fork_path: format!("{base}/forks/branch/invocations/{SESSION}/streams/input"),
         original,
         p,
         q,
@@ -675,7 +678,10 @@ async fn diverge_source_and_fork(
         .error_for_status()?;
     read(agent, &p_source, json!(["P", "P-source-only"])).await?;
     let branch = read(agent, &p_fork, json!(["P", "fork-P", "P-fork-only"])).await?;
-    let nested_path = format!("{}/forks/nested/invocations/s1/streams/input", roots.base);
+    let nested_path = format!(
+        "{}/forks/nested/invocations/{SESSION}/streams/input",
+        roots.base
+    );
     let nested_url = selected(&nested_path, roots.p);
     let nested = fork_request(agent, &nested_url, &roots.fork_path)
         .offset(&header(branch.headers(), "stream-next-offset"))
@@ -709,7 +715,7 @@ async fn fork_by_known_fork_id(
     .await?;
     let direct_child_url = selected(
         &format!(
-            "{}/forks/direct-child/invocations/s1/streams/input",
+            "{}/forks/direct-child/invocations/{SESSION}/streams/input",
             roots.base
         ),
         known_fork,
