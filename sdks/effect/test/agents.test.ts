@@ -71,7 +71,7 @@ describe("Agents — metadata", () => {
         getAgentType: (async () => undefined) as never,
         getAgentTypeByAgentId: (async () => undefined) as never,
         getAllAgentTypes: (async () => []) as never,
-        getSelfMetadata: () => {
+        getSelfMetadata: async () => {
           throw new Error("nope")
         },
         createWebhook: (() => {

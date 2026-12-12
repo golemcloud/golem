@@ -35,7 +35,7 @@ object ForkState {
 final class ForkDemoImpl(@unused private val name: String) extends ForkDemo {
 
   override def runFork(): Future[String] = HostApi.createPromise().flatMap { promiseId =>
-    HostApi.fork() match {
+    HostApi.fork().flatMap {
       case ForkResult.Original(_) =>
         HostApi.awaitPromise(promiseId).map { result =>
           val msg = new String(result, "UTF-8")
@@ -49,7 +49,7 @@ final class ForkDemoImpl(@unused private val name: String) extends ForkDemo {
   }
 
   override def runForkJson(): Future[String] = HostApi.createPromise().flatMap { promiseId =>
-    HostApi.fork() match {
+    HostApi.fork().flatMap {
       case ForkResult.Original(_) =>
         HostApi.awaitPromiseJson[ForkState](promiseId).map { state =>
           s"original-joined-json: count=${state.count}"

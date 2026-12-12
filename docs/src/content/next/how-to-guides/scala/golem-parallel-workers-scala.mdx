@@ -174,7 +174,7 @@ import golem.HostApi.{ForkResult, PromiseId}
 
 override def parallelCompute(): Future[String] = HostApi.createPromise().flatMap { promiseId =>
 
-  HostApi.fork() match {
+  HostApi.fork().flatMap {
     case ForkResult.Original(_) =>
       // Wait for the forked agent to complete the promise
       HostApi.awaitPromise(promiseId).map { bytes =>
@@ -202,7 +202,7 @@ override def multiFork(n: Int): Future[List[String]] = {
         Future.traverse(promiseIds) { pid =>
           HostApi.awaitPromise(pid).map(bytes => new String(bytes, "UTF-8"))
         }
-      } else HostApi.fork() match {
+      } else HostApi.fork().flatMap {
         case ForkResult.Original(_) => runFork(i + 1)
         case ForkResult.Forked(_) =>
           val output = s"result-from-fork-$i"

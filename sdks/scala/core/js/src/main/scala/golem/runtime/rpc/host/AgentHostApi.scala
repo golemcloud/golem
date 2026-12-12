@@ -61,7 +61,7 @@ object AgentHostApi {
     @unused filter: js.UndefOr[JsAgentAnyFilter],
     @unused precise: Boolean
   ) extends js.Object {
-    def getNext(): js.UndefOr[js.Array[AgentMetadata]] = js.native
+    def getNext(): js.Promise[js.UndefOr[js.Array[AgentMetadata]]] = js.native
   }
 
   @js.native
@@ -89,11 +89,15 @@ object AgentHostApi {
       .fromPromise(HostModule.resolveComponentId(componentReference))
       .map(toOption[ComponentIdLiteral])(golem.concurrent.Implicits.global)
 
-  def getSelfMetadata(): AgentMetadata =
-    HostModule.getSelfMetadata().asInstanceOf[AgentMetadata]
+  def getSelfMetadata(): scala.concurrent.Future[AgentMetadata] =
+    golem.FutureInterop
+      .fromPromise(HostModule.getSelfMetadata())
+      .map(_.asInstanceOf[AgentMetadata])(golem.concurrent.Implicits.global)
 
-  def getAgentMetadata(agentId: AgentIdLiteral): Option[AgentMetadata] =
-    toOption(HostModule.getAgentMetadata(agentId))
+  def getAgentMetadata(agentId: AgentIdLiteral): scala.concurrent.Future[Option[AgentMetadata]] =
+    golem.FutureInterop
+      .fromPromise(HostModule.getAgentMetadata(agentId))
+      .map(toOption[AgentMetadata])(golem.concurrent.Implicits.global)
 
   private def toOption[A](value: js.Any): Option[A] =
     if (value == null || js.isUndefined(value)) None else Some(value.asInstanceOf[A])
@@ -101,8 +105,10 @@ object AgentHostApi {
   def getAgents(agentTypeName: String, filter: Option[AgentAnyFilter], precise: Boolean): GetAgentsHandle =
     new GetAgentsHandle(agentTypeName, filter.orUndefined, precise)
 
-  def nextAgentBatch(handle: GetAgentsHandle): Option[List[AgentMetadata]] =
-    handle.getNext().toOption.map(_.toList)
+  def nextAgentBatch(handle: GetAgentsHandle): scala.concurrent.Future[Option[List[AgentMetadata]]] =
+    golem.FutureInterop
+      .fromPromise(handle.getNext())
+      .map(_.toOption.map(_.toList))(golem.concurrent.Implicits.global)
 
   def createPromise(): js.Promise[PromiseIdLiteral] =
     HostModule.createPromise().asInstanceOf[js.Promise[PromiseIdLiteral]]
@@ -128,20 +134,27 @@ object AgentHostApi {
   def generateIdempotencyKey(): UuidLiteral =
     HostModule.generateIdempotencyKey()
 
-  def updateAgent(agentId: AgentIdLiteral, targetVersion: ComponentVersion, mode: UpdateMode): Unit =
-    HostModule.updateAgent(agentId, targetVersion, mode)
+  def updateAgent(
+    agentId: AgentIdLiteral,
+    targetVersion: ComponentVersion,
+    mode: UpdateMode
+  ): scala.concurrent.Future[Unit] =
+    golem.FutureInterop.fromPromise(HostModule.updateAgent(agentId, targetVersion, mode))
 
-  def forkAgent(sourceAgentId: AgentIdLiteral, cutOff: OplogIndex): AgentIdLiteral =
-    HostModule.forkAgent(sourceAgentId, cutOff)
+  def forkAgent(sourceAgentId: AgentIdLiteral, cutOff: OplogIndex): scala.concurrent.Future[AgentIdLiteral] =
+    golem.FutureInterop.fromPromise(HostModule.forkAgent(sourceAgentId, cutOff))
 
-  def revertAgent(agentId: AgentIdLiteral, target: RevertAgentTarget): Unit =
-    HostModule.revertAgent(agentId, target)
+  def revertAgent(agentId: AgentIdLiteral, target: RevertAgentTarget): scala.concurrent.Future[Unit] =
+    golem.FutureInterop.fromPromise(HostModule.revertAgent(agentId, target))
 
-  def fork(): (String, AgentIdLiteral) = {
-    val raw     = HostModule.fork().asInstanceOf[JsForkResult]
-    val details = raw.asInstanceOf[JsForkResultOriginal].value
-    (raw.tag, details.forkedAgentId)
-  }
+  def fork(): scala.concurrent.Future[(String, AgentIdLiteral)] =
+    golem.FutureInterop
+      .fromPromise(HostModule.fork())
+      .map { value =>
+        val raw     = value.asInstanceOf[JsForkResult]
+        val details = raw.asInstanceOf[JsForkResultOriginal].value
+        (raw.tag, details.forkedAgentId)
+      }(golem.concurrent.Implicits.global)
 
   object AgentStatus {
     def Running: AgentStatus = "running"
@@ -285,9 +298,9 @@ object AgentHostApi {
   private object HostModule extends js.Object {
     def resolveComponentId(componentReference: String): js.Promise[js.Any] = js.native
 
-    def getSelfMetadata(): js.Any = js.native
+    def getSelfMetadata(): js.Promise[js.Any] = js.native
 
-    def getAgentMetadata(agentId: AgentIdLiteral): js.Any = js.native
+    def getAgentMetadata(agentId: AgentIdLiteral): js.Promise[js.Any] = js.native
 
     def createPromise(): js.Promise[js.Any] = js.native
 
@@ -301,14 +314,18 @@ object AgentHostApi {
 
     def generateIdempotencyKey(): UuidLiteral = js.native
 
-    def updateAgent(agentId: AgentIdLiteral, targetVersion: ComponentVersion, mode: UpdateMode): Unit =
+    def updateAgent(
+      agentId: AgentIdLiteral,
+      targetVersion: ComponentVersion,
+      mode: UpdateMode
+    ): js.Promise[Unit] = js.native
+
+    def forkAgent(sourceAgentId: AgentIdLiteral, oplogIdxCutOff: OplogIndex): js.Promise[AgentIdLiteral] =
       js.native
 
-    def forkAgent(sourceAgentId: AgentIdLiteral, oplogIdxCutOff: OplogIndex): AgentIdLiteral = js.native
+    def revertAgent(agentId: AgentIdLiteral, target: RevertAgentTarget): js.Promise[Unit] = js.native
 
-    def revertAgent(agentId: AgentIdLiteral, target: RevertAgentTarget): Unit = js.native
-
-    def fork(): js.Any = js.native
+    def fork(): js.Promise[js.Any] = js.native
   }
 
   @js.native

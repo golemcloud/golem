@@ -45,6 +45,7 @@ object PermissionCardKinds {
 
 @agentImplementation()
 final class ScalaPermissionCardTargetImpl(name: String) extends ScalaPermissionCardTarget {
+  private implicit val ec: ExecutionContext = golem.concurrent.Implicits.global
 
   private def withWallet[A](f: List[WalletCard] => A): A = {
     val cards = PermissionsApi.wallet()
@@ -53,7 +54,7 @@ final class ScalaPermissionCardTargetImpl(name: String) extends ScalaPermissionC
   }
 
   override def selfAgentId(): Future[String] =
-    Future.successful(HostApi.getSelfMetadata().agentId.toString)
+    HostApi.getSelfMetadata().map(_.agentId.toString)
 
   override def inspectAllowed(): Future[Boolean] =
     Future.successful(withWallet(_.exists(_.card.inspect().isRight)))
@@ -177,7 +178,7 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
       case WalletCard.Template(card) => card
       case other                     => throw new IllegalStateException(s"the root card is ${PermissionCardKinds.kind(other)}")
     }
-    val self            = HostApi.getSelfMetadata()
+    HostApi.getSelfMetadata().flatMap { self =>
     val selfHolder      = Holder.Agent(self.agentId)
     val lifespans       = List(2.hours, 1.hour, 3.hours)
     val timed           = lifespans.map(l => unwrap(s"derive $l child", template.derive(inspectOnly, Some(Lifespan(l)))))
@@ -307,6 +308,7 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
         s"mismatch=${mismatch.left.map(_.getClass.getSimpleName)}",
         s"children-revoked=$childrenRevoked"
       )
+    }
     }
   }
 }

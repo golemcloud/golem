@@ -481,7 +481,9 @@ impl Artifact for MatrixArtifactImpl {
                 retryable: false,
             }));
         }
-        let metadata = golem_rust::get_self_metadata().expect("matrix owner metadata");
+        let metadata = golem_rust::get_self_metadata()
+            .await
+            .expect("matrix owner metadata");
         Ok(MatrixResult {
             provider: "rust".to_string(),
             command: "artifact/inspect".to_string(),
@@ -608,6 +610,7 @@ impl MatrixPermissionIssuer for MatrixPermissionIssuerImpl {
             panic!("matrix permission issuer expects a concrete card");
         };
         let owner_agent_id = golem_rust::get_self_metadata()
+            .await
             .expect("matrix permission issuer owner metadata")
             .agent_id
             .uuid
@@ -662,8 +665,11 @@ impl MatrixResource for MatrixResourceImpl {
     }
 }
 
-fn matrix_resource_evidence(caller: &golem_rust::agentic::Caller) -> (String, String, String) {
+async fn matrix_resource_evidence(
+    caller: &golem_rust::agentic::Caller,
+) -> (String, String, String) {
     let owner_agent_id = golem_rust::get_self_metadata()
+        .await
         .expect("matrix resource owner metadata")
         .agent_id
         .uuid
@@ -689,7 +695,8 @@ impl Secret for SecretImpl {
         secret: GuestSecretHandle,
         context: InvocationContext,
     ) -> SecretExchange {
-        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) =
+            matrix_resource_evidence(context.caller()).await;
         let revealed = reveal_string(&secret)
             .await
             .map(|value| value == "matrix-secret-value")
@@ -722,7 +729,8 @@ impl Quota for QuotaImpl {
         token: MatrixCapacityToken,
         context: InvocationContext,
     ) -> QuotaExchange {
-        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) =
+            matrix_resource_evidence(context.caller()).await;
         let reserved = match token.0.reserve(1).await {
             Ok(reservation) => {
                 reservation.commit(1).await;
@@ -760,7 +768,8 @@ impl Permissions for PermissionsImpl {
     ) -> PermissionExchange {
         // Panics unless the received card is present and known to the host.
         let _ = card.id();
-        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) =
+            matrix_resource_evidence(context.caller()).await;
         PermissionExchange {
             provider,
             principal,

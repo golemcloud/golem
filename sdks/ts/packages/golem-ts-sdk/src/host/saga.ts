@@ -256,7 +256,7 @@ export async function infallibleSaga<Out>(
       }
       if (e instanceof SagaRetryFailure) return Result.err(e);
       try {
-        const metadata = getSelfMetadata();
+        const metadata = await getSelfMetadata();
         const noun = `urn:agent:${metadata.environmentId}/${metadata.agentId}`;
         const properties: [string, PredicateValue][] = [
           ['attempt', { tag: 'integer', val: ++attempt }],

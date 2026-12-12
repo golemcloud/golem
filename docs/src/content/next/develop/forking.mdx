@@ -40,7 +40,7 @@ declare module 'golem:api/host@1.5.0' {
    * The newly created agent continues running from the same point,
    * but the return value is going to be different in this agent and the forked agent.
    */
-  export function fork(): ForkResult;
+  export function fork(): Promise<ForkResult>;
 }
 ```
 </Tabs.Tab>
@@ -78,7 +78,7 @@ pub enum ForkResult {
 /// The agent ID of the forked agent is returned in `fork-result` on both sides.
 /// The newly created agent continues running from the same point, but the return value is going to be different
 /// in this agent and the forked agent.
-pub fn fork() -> Result<ForkResult, AgentOperationError>;
+pub async fn fork() -> Result<ForkResult, AgentOperationError>;
 ```
 </Tabs.Tab>
 
@@ -87,6 +87,7 @@ pub fn fork() -> Result<ForkResult, AgentOperationError>;
 
 ```scala
 import golem.{AgentId, HostApi}
+import scala.concurrent.Future
 
 sealed trait ForkResult {
   def forkedAgentId: AgentId
@@ -97,7 +98,7 @@ object ForkResult {
   final case class Forked(forkedAgentId: AgentId)   extends ForkResult
 }
 
-def fork(): ForkResult = HostApi.fork()
+def fork(): Future[ForkResult] = HostApi.fork()
 ```
 </Tabs.Tab>
 
@@ -123,7 +124,7 @@ pub(all) enum ForkResult {
 /// The agent ID of the forked agent is returned in `fork-result` on both sides.
 /// The newly created agent continues running from the same point,
 /// but the return value is going to be different in this agent and the forked agent.
-pub fn fork() -> ForkResult
+pub async fn fork() -> ForkResult
 ```
 </Tabs.Tab>
 
@@ -167,8 +168,8 @@ The following code snippet demonstrates calling `fork` and continuing on two dif
   export const ExampleAgentImpl = ExampleAgent.implement({
     init: ({ id }) => ({ name: id.name }),
     methods: {
-      run(): void {
-        const result: ForkResult = fork();
+      async run(): Promise<void> {
+        const result: ForkResult = await fork();
 
         switch (result.tag) {
           case 'original': {
@@ -211,7 +212,7 @@ use golem_rust::{agent_definition, agent_implementation, fork, ForkResult};
 #[agent_definition]
 pub trait ExampleAgent {
     fn new(name: String) -> Self;
-    fn run(&self) -> Result<(), String>;
+    async fn run(&self) -> Result<(), String>;
 }
 
 struct ExampleAgentImpl {
@@ -224,8 +225,8 @@ impl ExampleAgent for ExampleAgentImpl {
         Self { _name: name }
     }
 
-    fn run(&self) -> Result<(), String> {
-        match fork().map_err(|err| err.to_string())? {
+    async fn run(&self) -> Result<(), String> {
+        match fork().await.map_err(|err| err.to_string())? {
             ForkResult::Original(_) => {
                 // ...
                 Ok(())
@@ -245,20 +246,22 @@ import golem.HostApi
 import golem.HostApi.ForkResult
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
 import golem.BaseAgent
+import golem.concurrent.Implicits.global
 
 import scala.annotation.unused
+import scala.concurrent.Future
 
 @agentDefinition()
 trait ExampleAgent extends BaseAgent {
   class Id(val name: String)
 
-  def run(): Unit
+  def run(): Future[Unit]
 }
 
 @agentImplementation()
 final class ExampleAgentImpl(@unused private val name: String) extends ExampleAgent {
-  override def run(): Unit =
-    HostApi.fork() match {
+  override def run(): Future[Unit] =
+    HostApi.fork().map {
       case ForkResult.Original(_) =>
         ()
       case ForkResult.Forked(_) =>
@@ -278,7 +281,7 @@ fn ExampleAgent::new(name : String) -> ExampleAgent {
   { name, }
 }
 
-pub fn ExampleAgent::run(self : Self) -> Unit {
+pub async fn ExampleAgent::run(self : Self) -> Unit {
   ignore(self.name)
   match @api.fork() {
     Original(_) => ()
@@ -376,7 +379,7 @@ Each example below creates a promise before forking. The original agent prepares
       async run(): Promise<void> {
         const promiseId: PromiseId = await createPromise();
 
-        switch (fork().tag) {
+        switch ((await fork()).tag) {
           case 'original': {
             const localResult: RunResult = {
               message: `Hello from original agent with name: ${this.name}`,
@@ -491,7 +494,7 @@ impl ExampleAgent for ExampleAgentImpl {
     async fn run(&self) -> Result<(), String> {
         let promise_id = create_promise().await;
 
-        match fork().map_err(|err| err.to_string())? {
+        match fork().await.map_err(|err| err.to_string())? {
             ForkResult::Original(_) => {
                 let local_result = RunResult {
                     message: format!("Hello from original agent with name: {}", self.name),
@@ -547,7 +550,7 @@ final case class RunResult(message: String) derives Schema
 final class ExampleAgentImpl(@unused private val name: String) extends ExampleAgent {
   override def run(): Future[Unit] = HostApi.createPromise().flatMap { promiseId =>
 
-    HostApi.fork() match {
+    HostApi.fork().flatMap {
       case ForkResult.Original(_) =>
         val localResult = RunResult(s"Hello from original agent with name: $name")
 

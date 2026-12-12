@@ -86,8 +86,8 @@ const STRING_GRAPH: SchemaGraph = {
   root: 0,
 };
 
-function revealString(secret: Secret): string {
-  const revealed = reveal(secret, STRING_GRAPH);
+async function revealString(secret: Secret): Promise<string> {
+  const revealed = await reveal(secret, STRING_GRAPH);
   const value = revealed.valueNodes[revealed.root];
   if (value?.tag !== "string-value") {
     throw new Error("matrix secret did not reveal as a string");
@@ -95,11 +95,11 @@ function revealString(secret: Secret): string {
   return value.val;
 }
 
-function resourceEvidence(context: { caller: Caller }) {
+async function resourceEvidence(context: { caller: Caller }) {
   return {
     provider: "typescript",
     principal: principalName(context.caller),
-    ownerAgentId: getSelfMetadata().agentId.toString(),
+    ownerAgentId: (await getSelfMetadata()).agentId.toString(),
   };
 }
 
@@ -139,8 +139,8 @@ toolDefinition("matrix-resource")
     secret: command({
       exchange: async ({ secret }: { secret: Secret }, context) =>
         ok({
-          ...resourceEvidence(context),
-          revealed: revealString(secret) === "matrix-secret-value",
+          ...(await resourceEvidence(context)),
+          revealed: (await revealString(secret)) === "matrix-secret-value",
           secret,
         }),
     }),
@@ -153,12 +153,12 @@ toolDefinition("matrix-resource")
         } catch {
           reserved = false;
         }
-        return ok({ ...resourceEvidence(context), reserved, token });
+        return ok({ ...(await resourceEvidence(context)), reserved, token });
       },
     }),
     permissions: command({
       exchange: async ({ card }: { card: PermissionCard }, context) =>
-        ok({ ...resourceEvidence(context), card }),
+        ok({ ...(await resourceEvidence(context)), card }),
     }),
     typed: command({
       transform: async ({ input }: { input: AgentStream<number> }) =>
@@ -213,7 +213,7 @@ toolDefinition("matrix-core")
             BigInt(request.labels.length),
           labelSummary: [...request.labels].reverse().join("|"),
           principal: principalName(context.caller),
-          ownerAgentId: getSelfMetadata().agentId.toString(),
+          ownerAgentId: (await getSelfMetadata()).agentId.toString(),
         });
       },
     }),

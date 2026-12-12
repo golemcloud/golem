@@ -419,9 +419,37 @@ pub struct AccessClaimOptions {
     pub(crate) permission_check: Option<AccessPermissionCheck>,
 }
 
+/// The permission targets of a call. A denial in place of the targets is recorded as it is.
+pub(crate) enum PermissionTargets {
+    Ready(Result<Vec<PermissionTarget>, String>),
+    /// Targets that need a lookup, such as the owner of another agent. They are resolved only when
+    /// a claim resolves to new work, so a replayed or repaired call never looks them up. The
+    /// mutex makes the targets `Sync`, as statements that hold their claim options across an
+    /// await need; only the call's initiation takes the lookup out.
+    Deferred(std::sync::Mutex<DeferredPermissionTargets>),
+}
+
+type DeferredPermissionTargets =
+    BoxFuture<'static, Result<Result<Vec<PermissionTarget>, String>, WorkerExecutorError>>;
+
+impl PermissionTargets {
+    pub(crate) fn deferred(
+        lookup: impl Future<Output = Result<Result<Vec<PermissionTarget>, String>, WorkerExecutorError>>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::Deferred(std::sync::Mutex::new(Box::pin(lookup)))
+    }
+}
+
+/// The decision of an [`AccessPermissionCheck`]: `None` when the call claimed a recorded `Start`,
+/// which keeps its recorded decision.
+pub(crate) type PermissionDecision =
+    oneshot::Receiver<Option<Result<LiveAuthorizationPermit, String>>>;
+
 /// Authorization owned by call initiation, evaluated only after a claim resolves to new work.
 pub(crate) struct AccessPermissionCheck {
-    targets: Result<Vec<PermissionTarget>, String>,
+    targets: PermissionTargets,
     describe_denial: Option<Box<dyn FnOnce(String) -> String + Send + Sync>>,
     decision: oneshot::Sender<Option<Result<LiveAuthorizationPermit, String>>>,
 }
@@ -429,10 +457,11 @@ pub(crate) struct AccessPermissionCheck {
 impl AccessPermissionCheck {
     pub(crate) fn new(
         targets: Result<Vec<PermissionTarget>, String>,
-    ) -> (
-        Self,
-        oneshot::Receiver<Option<Result<LiveAuthorizationPermit, String>>>,
-    ) {
+    ) -> (Self, PermissionDecision) {
+        Self::with_targets(PermissionTargets::Ready(targets))
+    }
+
+    pub(crate) fn with_targets(targets: PermissionTargets) -> (Self, PermissionDecision) {
         let (decision, receive) = oneshot::channel();
         (
             Self {
@@ -489,6 +518,11 @@ pub(crate) enum InvocationIdSource {
     /// [`access_invocation_id`] or [`import_invocation_id`] and passed to the task that makes the
     /// call. `None` means the import is not identified by an invocation id.
     Reserved(Option<DurableInvocationId>),
+    /// The issuing guest import ran inside the custom durable invocation whose `Start` is at this
+    /// index. The call records no id and records this index as its observational owner. A task
+    /// that the import spawns cannot read the guest's custom-invocation context, so the import
+    /// captures the owner when it is called.
+    Observed(OplogIndex),
     /// The call is made by a host task that no single guest import issued. It records no id, and
     /// replay claims it in oplog order.
     HostTask,
@@ -499,7 +533,15 @@ impl InvocationIdSource {
     pub(crate) fn reserved(self) -> Option<DurableInvocationId> {
         match self {
             Self::Reserved(invocation_id) => invocation_id,
-            Self::GuestImport | Self::HostTask => None,
+            Self::GuestImport | Self::Observed(_) | Self::HostTask => None,
+        }
+    }
+
+    /// The custom durable invocation that the issuing guest import ran inside, if it captured one.
+    pub(crate) fn observational_owner(self) -> Option<OplogIndex> {
+        match self {
+            Self::Observed(owner) => Some(owner),
+            Self::GuestImport | Self::Reserved(_) | Self::HostTask => None,
         }
     }
 }

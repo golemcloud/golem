@@ -56,16 +56,18 @@ object TransactionsSpec extends ZIOSpecDefault {
       }): js.Function1[js.BigInt, js.Promise[Unit]],
       getSelfMetadata = (
         () =>
-          js.Dynamic.literal(
-            status = "running",
-            agentId = js.Dynamic.literal(
-              uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("2"))
-            ),
-            fingerprint = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("3")),
-            environmentId =
-              js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("1")))
+          js.Promise.resolve[js.Dynamic](
+            js.Dynamic.literal(
+              status = "running",
+              agentId = js.Dynamic.literal(
+                uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("2"))
+              ),
+              fingerprint = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("3")),
+              environmentId =
+                js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("1")))
+            )
           )
-      ): js.Function0[js.Dynamic],
+      ): js.Function0[js.Promise[js.Dynamic]],
       resolveRetryPolicy = (
         (verb: String, noun: String, props: js.Array[js.Tuple2[String, js.Dynamic]]) => {
           context = describe(verb, noun, props)

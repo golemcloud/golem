@@ -205,7 +205,7 @@ export const ForkAgentImpl = ForkAgent.implement({
         async parallelCompute() {
             const promiseId = await createPromise();
 
-            const result = fork();
+            const result = await fork();
             switch (result.tag) {
                 case 'original': {
                     // Wait for the forked agent to complete the promise.
@@ -234,7 +234,7 @@ async multiFork({ n }) {
     const promiseIds = await Promise.all(Array.from({ length: n }, () => createPromise()));
 
     for (let i = 0; i < n; i++) {
-        const result = fork();
+        const result = await fork();
         if (result.tag === 'forked') {
             // Each forked agent does its slice of work.
             const output = `result-from-fork-${i}`;

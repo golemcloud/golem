@@ -40,21 +40,20 @@ pub async fn resolve_component_id(
 /// configuration fields are returned in full, without per-key WASI filtering.
 /// Snapshot restoration instead reads GOLEM_AGENT_ID and GOLEM_AGENT_TYPE
 /// through WASI and requires separate environment-read permission.
-pub fn get_self_metadata() -> AgentMetadata {
+pub async fn get_self_metadata() -> AgentMetadata {
   @raw.get_self_metadata().unwrap()
 }
 
 ///|
 /// Get agent metadata for a specific agent.
-pub fn get_agent_metadata(agent_id : @schema.AgentId) -> AgentMetadata? {
+pub async fn get_agent_metadata(agent_id : @schema.AgentId) -> AgentMetadata? {
   @raw.get_agent_metadata(agent_id.to_wit())
 }
 
 ///|
-/// Initiates an update attempt for the given agent. Returns immediately
-/// once the request has been processed, not waiting for the agent to
-/// get updated.
-pub fn update_agent(
+/// Initiates an update attempt for the given agent. Completes once the
+/// request has been processed, not waiting for the agent to get updated.
+pub async fn update_agent(
   agent_id : @schema.AgentId,
   target_revision : UInt64,
   mode : UpdateMode,
@@ -66,7 +65,7 @@ pub fn update_agent(
 /// Forks an agent at a given oplog index into a new agent of the same type,
 /// and returns the ID that Golem issued for the new agent. The new agent has
 /// no key.
-pub fn fork_agent(
+pub async fn fork_agent(
   source_agent_id : @schema.AgentId,
   oplog_idx_cut_off : UInt64,
 ) -> @schema.AgentId {
@@ -77,7 +76,7 @@ pub fn fork_agent(
 
 ///|
 /// Revert an agent to a previous state.
-pub fn revert_agent(
+pub async fn revert_agent(
   agent_id : @schema.AgentId,
   revert_target : RevertAgentTarget,
 ) -> Unit {
@@ -88,7 +87,7 @@ pub fn revert_agent(
 /// Forks the current agent at the current execution point. The new agent has
 /// the same type, a new ID that Golem issues and no key. Both sides receive
 /// the ID of the forked agent in the `ForkResult`.
-pub fn fork() -> ForkResult {
+pub async fn fork() -> ForkResult {
   @raw.fork().unwrap()
 }
 
@@ -115,13 +114,17 @@ pub fn get_agents(
 ///|
 /// Retrieves the next batch of agent metadata.
 /// Returns None when there are no more results.
-pub fn AgentsPager::next_page(self : AgentsPager) -> Array[AgentMetadata]? {
+pub async fn AgentsPager::next_page(
+  self : AgentsPager,
+) -> Array[AgentMetadata]? {
   self.inner.get_next().unwrap()
 }
 
 ///|
 /// Collects all remaining pages of agent metadata into a single array.
-pub fn AgentsPager::collect_all(self : AgentsPager) -> Array[AgentMetadata] {
+pub async fn AgentsPager::collect_all(
+  self : AgentsPager,
+) -> Array[AgentMetadata] {
   let result : Array[AgentMetadata] = []
   while true {
     match self.inner.get_next().unwrap() {

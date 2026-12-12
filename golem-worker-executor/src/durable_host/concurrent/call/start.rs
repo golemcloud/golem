@@ -50,7 +50,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         mut options: AccessClaimOptions,
         authorize: impl AsyncFnOnce(&mut DurableWorkerCtx<Ctx>) -> Result<Option<String>, E>,
     ) -> Result<Self, E> {
-        let mut begun = Self::begin_inner(ctx, function_type, false)
+        let mut begun = Self::begin_inner(ctx, function_type)
             .await
             .map_err(|error| E::from_durable_call_trap(error.into()))?;
         let started_replaying = !begun.is_live();
@@ -264,7 +264,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         };
         let observational_owner = resolve_observational_owner(
             ctx,
-            claim_options.observational_owner,
+            claim_options
+                .observational_owner
+                .or(claim_options.invocation_id.observational_owner()),
             custom_invocation_scope,
         )?;
         let is_live = durable_execution_state.is_live;
@@ -481,7 +483,16 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             let decision = if is_live
                 && !(prepared.unpersisted && access.window(|ctx| !ctx.state.is_live()).await?)
             {
-                Some(match check.targets {
+                let targets = match check.targets {
+                    super::PermissionTargets::Ready(targets) => targets,
+                    super::PermissionTargets::Deferred(lookup) => {
+                        lookup
+                            .into_inner()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .await?
+                    }
+                };
+                Some(match targets {
                     Ok(targets) => {
                         let describe_denial = check.describe_denial;
                         crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation(access, &targets)
@@ -824,14 +835,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         ctx: &mut DurableWorkerCtx<Ctx>,
         function_type: DurableFunctionType,
     ) -> wasmtime::Result<BegunCall<Pair, P, Ctx>> {
-        Self::begin_inner(ctx, function_type, false).await
-    }
-
-    pub(crate) async fn begin_with_agent_authority<Ctx: WorkerCtx>(
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        function_type: DurableFunctionType,
-    ) -> wasmtime::Result<BegunCall<Pair, P, Ctx>> {
-        Self::begin_inner(ctx, function_type, true).await
+        Self::begin_inner(ctx, function_type).await
     }
 
     pub(crate) async fn begin_with_agent_authority_capture<Ctx: WorkerCtx, T>(
@@ -871,7 +875,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     async fn begin_inner<Ctx: WorkerCtx>(
         ctx: &mut DurableWorkerCtx<Ctx>,
         function_type: DurableFunctionType,
-        requires_agent_authority: bool,
     ) -> wasmtime::Result<BegunCall<Pair, P, Ctx>> {
         // Capture and validate the host task's immutable initiation-time context before the first
         // await. Calls already in flight retain this owner after the guest leaves the lexical scope.
@@ -890,19 +893,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         // durable-call coordinator.
         let admission =
             DurableCallAdmission::new(&function_type, Pair::FQFN).with_invocation_id(invocation_id);
-        let agent_auth_ctx = if requires_agent_authority {
-            DurableCallCoordinator::new(ctx)
-                .admit_with_agent_authority(admission)
-                .await?
-        } else {
-            DurableCallCoordinator::new(ctx).admit(admission).await?;
-            None
-        };
+        DurableCallCoordinator::new(ctx).admit(admission).await?;
         Ok(Self::finish_begin(
             ctx,
             function_type,
-            requires_agent_authority,
-            agent_auth_ctx,
+            false,
+            None,
             observational_owner,
             invocation_id,
         ))
