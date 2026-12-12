@@ -4284,6 +4284,7 @@ dependencies = [
  "humantime-serde",
  "ident-mash",
  "im",
+ "indexmap 2.14.2",
  "indoc",
  "ipnet",
  "iso8601-timestamp",
