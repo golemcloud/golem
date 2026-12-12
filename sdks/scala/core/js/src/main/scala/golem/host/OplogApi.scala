@@ -237,14 +237,16 @@ object OplogApi {
     timestamp: ContextApi.DateTime,
     invocationId: UUID,
     response: Option[TypedSchemaValue],
-    consumedFuel: Long
+    consumedFuel: Long,
+    awaitsSettlement: Boolean
   )
 
   final case class AgentInvocationFailedParameters(
     timestamp: ContextApi.DateTime,
     invocationId: UUID,
     error: String,
-    startIndex: OplogIndex
+    startIndex: OplogIndex,
+    awaitsSettlement: Boolean
   )
 
   final case class AgentInvocationSettledParameters(
@@ -725,7 +727,8 @@ object OplogApi {
               timestamp = parseDateTime(p.timestamp),
               invocationId = JsUuid.toUuid(p.invocationId),
               error = p.error,
-              startIndex = BigInt(p.startIndex.toString)
+              startIndex = BigInt(p.startIndex.toString),
+              awaitsSettlement = p.awaitsSettlement
             )
           )
         case "agent-invocation-settled" =>
@@ -1175,7 +1178,8 @@ object OplogApi {
       timestamp = parseDateTime(raw.timestamp),
       invocationId = JsUuid.toUuid(raw.invocationId),
       response = response,
-      consumedFuel = BigInt(raw.consumedFuel.toString).toLong
+      consumedFuel = BigInt(raw.consumedFuel.toString).toLong,
+      awaitsSettlement = raw.awaitsSettlement
     )
   }
 

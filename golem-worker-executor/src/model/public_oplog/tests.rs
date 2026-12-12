@@ -1353,6 +1353,119 @@ async fn public_oplog_zero_start_reads_from_initial_index() {
 }
 
 #[test]
+async fn public_invocation_terminals_tell_whether_they_await_a_settlement() {
+    use crate::preview2::golem_api_1_x::oplog;
+    use golem_common::model::InvocationId;
+    use golem_common::model::oplog::{AgentError, FinishedResult};
+
+    let oplog_service = Arc::new(
+        PrimaryOplogService::new(
+            Arc::new(InMemoryIndexedStorage::new()),
+            Arc::new(InMemoryBlobStorage::new()),
+            1,
+            1,
+            100,
+            32,
+            RetryConfig::default(),
+        )
+        .await,
+    );
+    let account_id = AccountId::new();
+    let environment_id = EnvironmentId::new();
+    let agent_id = AgentId::from_parts(7, 4);
+    let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+    let agent_oplog = oplog_service
+        .open(
+            &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &owned_agent_id,
+            AgentMode::Durable,
+            None,
+            make_agent_metadata(agent_id, account_id, environment_id),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    let finished = |awaits_settlement| OplogEntry::AgentInvocationFinished {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: InvocationId::new(),
+        result: FinishedResult::Payload(OplogPayload::SerializedInline {
+            bytes: golem_common::serialization::serialize(
+                &AgentInvocationResult::AgentInitialization,
+            )
+            .unwrap(),
+            cached: None,
+        }),
+        method_name: None,
+        consumed_fuel: 0,
+        component_revision: ComponentRevision::INITIAL,
+        awaits_settlement,
+    };
+    let failed = |awaits_settlement| {
+        OplogEntry::agent_invocation_failed(
+            None,
+            InvocationId::new(),
+            AgentError::InternalError("method gave up".to_string()),
+            OplogIndex::INITIAL,
+            awaits_settlement,
+        )
+    };
+    for entry in [finished(true), finished(false), failed(true), failed(false)] {
+        agent_oplog.add(entry).await.unwrap();
+    }
+    agent_oplog.commit(CommitLevel::Always).await.unwrap();
+
+    let chunk = get_public_oplog_chunk(
+        Arc::new(PanicComponentService),
+        oplog_service,
+        &owned_agent_id,
+        AgentMode::Durable,
+        OplogRetention::FULL,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        ComponentRevision::INITIAL,
+        OplogIndex::INITIAL,
+        4,
+        ClaimVisibility::Hidden,
+    )
+    .await
+    .unwrap();
+
+    let public: Vec<_> = chunk
+        .entries
+        .iter()
+        .map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationFinished(params) => {
+                ("finished", params.awaits_settlement)
+            }
+            PublicOplogEntry::AgentInvocationFailed(params) => ("failed", params.awaits_settlement),
+            entry => panic!("unexpected public entry {entry:?}"),
+        })
+        .collect();
+    assert_eq!(
+        public,
+        vec![
+            ("finished", true),
+            ("finished", false),
+            ("failed", true),
+            ("failed", false)
+        ]
+    );
+    let wit: Vec<_> = chunk
+        .entries
+        .into_iter()
+        .map(|entry| match entry.entry.try_into().unwrap() {
+            oplog::PublicOplogEntry::AgentInvocationFinished(params) => params.awaits_settlement,
+            oplog::PublicOplogEntry::AgentInvocationFailed(params) => params.awaits_settlement,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(wit, vec![true, false, true, false]);
+}
+
+#[test]
 async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let indexed_storage = Arc::new(InMemoryIndexedStorage::new());
     let blob_storage = Arc::new(InMemoryBlobStorage::new());

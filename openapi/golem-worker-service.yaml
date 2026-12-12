@@ -12765,6 +12765,7 @@ components:
       - invocationId
       - error
       - startIndex
+      - awaitsSettlement
       properties:
         timestamp:
           type: string
@@ -12777,6 +12778,12 @@ components:
         startIndex:
           type: integer
           format: uint64
+        awaitsSettlement:
+          type: boolean
+          description: |-
+            An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            closes it, unless an entity body recorded it (entity attribution): such an entry
+            ends only that entity body.
     r#AgentInvocationFinishedParams:
       type: object
       title: r#AgentInvocationFinishedParams
@@ -12786,6 +12793,7 @@ components:
       - result
       - consumedFuel
       - componentRevision
+      - awaitsSettlement
       properties:
         timestamp:
           type: string
@@ -12803,6 +12811,11 @@ components:
         componentRevision:
           type: integer
           format: uint64
+        awaitsSettlement:
+          type: boolean
+          description: |-
+            An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            closes it.
     r#AgentInvocationReturnedParams:
       type: object
       title: r#AgentInvocationReturnedParams

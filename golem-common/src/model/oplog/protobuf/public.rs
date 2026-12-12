@@ -293,6 +293,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     method_name: agent_invocation_finished.method_name,
                     consumed_fuel: agent_invocation_finished.consumed_fuel,
                     component_revision: agent_invocation_finished.component_revision.try_into()?,
+                    awaits_settlement: agent_invocation_finished.awaits_settlement,
                 }),
             ),
             oplog_entry::Entry::AgentInvocationFailed(p) => Ok(
@@ -301,6 +302,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
                     error: p.error,
                     start_index: OplogIndex::from_u64(p.start_index),
+                    awaits_settlement: p.awaits_settlement,
                 }),
             ),
             oplog_entry::Entry::AgentInvocationSettled(p) => Ok(
@@ -1094,6 +1096,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                             consumed_fuel: agent_invocation_finished.consumed_fuel,
                             component_revision: agent_invocation_finished.component_revision.get(),
                             method_name: agent_invocation_finished.method_name,
+                            awaits_settlement: agent_invocation_finished.awaits_settlement,
                         },
                     )),
                 }
@@ -1105,6 +1108,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         invocation_id: Some(p.invocation_id.into()),
                         error: p.error,
                         start_index: p.start_index.into(),
+                        awaits_settlement: p.awaits_settlement,
                     },
                 )),
             },
@@ -2286,7 +2290,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                     method_name: finished.method_name,
                     consumed_fuel: finished.consumed_fuel,
                     component_revision: finished.component_revision,
-                    awaits_settlement: false,
+                    awaits_settlement: finished.awaits_settlement,
                 })
             }
             PublicOplogEntry::AgentInvocationFailed(p) => Ok(OplogEntry::AgentInvocationFailed {
@@ -2295,7 +2299,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 invocation_id: p.invocation_id,
                 error: AgentError::Unknown(p.error),
                 start_index: p.start_index,
-                awaits_settlement: false,
+                awaits_settlement: p.awaits_settlement,
             }),
             PublicOplogEntry::AgentInvocationSettled(p) => Ok(OplogEntry::AgentInvocationSettled {
                 timestamp: p.timestamp,

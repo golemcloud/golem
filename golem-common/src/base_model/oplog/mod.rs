@@ -253,6 +253,9 @@ oplog_entry! {
             method_name: Option<String>,
             consumed_fuel: i64,
             component_revision: ComponentRevision,
+            /// An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            /// closes it.
+            awaits_settlement: bool,
         }
     },
     /// A method returned an error, completing only this invocation.
@@ -275,6 +278,10 @@ oplog_entry! {
             invocation_id: InvocationId,
             error: String,
             start_index: OplogIndex,
+            /// An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            /// closes it, unless an entity body recorded it (entity attribution): such an entry
+            /// ends only that entity body.
+            awaits_settlement: bool,
         }
     },
     /// The background work of an agent invocation ended after its result was recorded.
