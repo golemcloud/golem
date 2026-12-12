@@ -69,17 +69,17 @@ pub async fn PresentedAdminClient::run(Self, String) -> Result[String, @tool.Too
 pub(all) struct PresentedClient {
   client : @tool.ToolClient
 }
-pub fn PresentedClient::abandon_stdout(Self) -> Result[@tool.TypedToolInvocation[Unit, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::abandon_stdout(Self) -> Result[@tool.TypedToolInvocation[Unit, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
 pub fn PresentedClient::admin(Self, Bool) -> PresentedAdminClient
 pub fn PresentedClient::drop(Self) -> Unit
-pub fn PresentedClient::io(Self, @async-core.Stream[Byte]) -> Result[@tool.TypedToolInvocation[String, RunError], @tool.ToolError[RunError]]
+pub async fn PresentedClient::io(Self, @async-core.Stream[Byte]) -> Result[@tool.TypedToolInvocation[String, RunError], @tool.ToolError[RunError]]
 pub fn PresentedClient::new() -> Self
 pub fn PresentedClient::new_for(String) -> Self
 pub async fn PresentedClient::retry(Self, String) -> Result[Int32, @tool.ToolError[@tool-core.NoToolError]]
-pub fn PresentedClient::stdout(Self) -> Result[@tool.TypedToolInvocation[Unit, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::stdout(Self) -> Result[@tool.TypedToolInvocation[Unit, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
 pub async fn PresentedClient::unit(Self) -> Result[Unit, @tool.ToolError[@tool-core.NoToolError]]
 pub async fn PresentedClient::value(Self, String) -> Result[Int32, @tool.ToolError[@tool-core.NoToolError]]
-pub fn PresentedClient::value_stdout(Self, String) -> Result[@tool.TypedToolInvocation[Int32, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::value_stdout(Self, String) -> Result[@tool.TypedToolInvocation[Int32, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
 
 pub struct PresentedUnderlying {
   // private fields

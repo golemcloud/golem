@@ -148,9 +148,9 @@ trait ScalaToolReflectionCaller extends BaseAgent {
 final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflectionCaller {
   private implicit val ec: ExecutionContext = ExecutionContext.global
 
-  override def optionalRoundTrip(): Future[String] = {
+  override def optionalRoundTrip(): Future[String] = Reflection.getToolType("scala-reflection-test").flatMap { found =>
     val prepared = for {
-      tool    <- Reflection.getToolType("scala-reflection-test").left.map(_.toString)
+      tool    <- found.left.map(_.toString)
       command <- tool.command(List("optional")).left.map(_.toString)
     } yield command
 
@@ -170,9 +170,9 @@ final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflect
     }
   }
 
-  override def canonicalRoundTrip(): Future[String] = {
+  override def canonicalRoundTrip(): Future[String] = Reflection.getToolType("scala-reflection-test").flatMap { found =>
     val prepared = for {
-      tool    <- Reflection.getToolType("scala-reflection-test").left.map(_.toString)
+      tool    <- found.left.map(_.toString)
       command <- tool.command(List("canonical-values")).left.map(_.toString)
     } yield command
 
@@ -247,9 +247,9 @@ final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflect
     }
   }
 
-  override def roundTrip(): Future[String] = {
+  override def roundTrip(): Future[String] = Reflection.getToolType("scala-reflection-test").flatMap { found =>
     val prepared = for {
-      tool    <- Reflection.getToolType("scala-reflection-test").left.map(_.toString)
+      tool    <- found.left.map(_.toString)
       command <- tool.command(List("echo")).left.map(_.toString)
       json    <- Json.parse("""{"label":"scala"}""").left.map(_.toString)
       input   <- command.packJson(json).left.map(_.toString)
@@ -310,13 +310,9 @@ final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflect
     } yield (asymmetric, nested, failure, identity, stream)
 
     val reflected = for {
-      tool <- Future.fromTry(
-                scala.util.Try(
-                  Reflection
-                    .getToolType("scala-reflection-test")
-                    .fold(error => throw new IllegalStateException(error.toString), identity)
-                )
-              )
+      tool <- Reflection
+                .getToolType("scala-reflection-test")
+                .map(_.fold(error => throw new IllegalStateException(error.toString), identity))
       asymmetric <- tool
                       .command(List("asymmetric"))
                       .fold(

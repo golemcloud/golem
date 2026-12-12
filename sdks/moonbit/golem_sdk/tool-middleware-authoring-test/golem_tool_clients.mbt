@@ -151,7 +151,7 @@ pub async fn PresentedClient::retry(
 
 ///|
 ///
-pub fn PresentedClient::stdout(
+pub async fn PresentedClient::stdout(
   self : PresentedClient,
 ) -> Result[
   @tool.TypedToolInvocation[Unit, @tool.NoToolError],
@@ -190,7 +190,7 @@ pub fn PresentedClient::stdout(
 
 ///|
 ///
-pub fn PresentedClient::abandon_stdout(
+pub async fn PresentedClient::abandon_stdout(
   self : PresentedClient,
 ) -> Result[
   @tool.TypedToolInvocation[Unit, @tool.NoToolError],
@@ -232,7 +232,7 @@ pub fn PresentedClient::abandon_stdout(
 
 ///|
 ///
-pub fn PresentedClient::value_stdout(
+pub async fn PresentedClient::value_stdout(
   self : PresentedClient,
   value : String,
 ) -> Result[
@@ -287,7 +287,7 @@ pub fn PresentedClient::value_stdout(
 
 ///|
 ///
-pub fn PresentedClient::io(
+pub async fn PresentedClient::io(
   self : PresentedClient,
   input : @asyncCore.Stream[Byte],
 ) -> Result[

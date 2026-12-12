@@ -384,7 +384,7 @@ agent schema helpers continue to use `GolemReflectError`.
 use golem_rust::{SchemaValue, get_tool_type};
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let tool = get_tool_type("search")?;
+    let tool = get_tool_type("search").await?;
     for child in tool.root().children() {
         println!("{} callable={}", child.name(), child.is_callable());
     }

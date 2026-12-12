@@ -74,9 +74,9 @@ fn empty_tool_input() -> @types.TypedSchemaValue raise {
 }
 
 ///|
-fn start_output_invocation(
+async fn start_output_invocation(
   client : ToolClient,
-) -> ToolInvocation[NoToolError] raise {
+) -> ToolInvocation[NoToolError] {
   match
     client.start(["stream"], empty_tool_input(), None, true, false, fn(_, _) {
       None

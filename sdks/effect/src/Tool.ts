@@ -137,14 +137,25 @@ export const liveToolStart = (
       try: () => (reflected ? host.createRpc(tool) : host.rpc(tool)),
       catch: (cause) => new ToolClientError("invoke", cause),
     })
-    const inputEndpoints = stdin ? host.createStdin() : undefined
-    const stdout = withStdout ? host.createOutput() : undefined
-    const stderr = withStderr ? host.createOutput() : undefined
-    const future = yield* Effect.try({
-      try: () =>
-        rpc.asyncInvokeAndAwait([...path], input, inputEndpoints?.[1], stdout?.[0], stderr?.[0]),
-      catch: (cause) => new ToolClientError("invoke", cause),
-    })
+    // Interruption must not lose endpoints or the admitted future that the host already created.
+    const { inputEndpoints, stdout, stderr, future } = yield* Effect.uninterruptible(
+      Effect.tryPromise({
+        try: async () => {
+          const inputEndpoints = stdin ? await host.createStdin() : undefined
+          const stdout = withStdout ? await host.createOutput() : undefined
+          const stderr = withStderr ? await host.createOutput() : undefined
+          const future = await rpc.asyncInvokeAndAwait(
+            [...path],
+            input,
+            inputEndpoints?.[1],
+            stdout?.[0],
+            stderr?.[0],
+          )
+          return { inputEndpoints, stdout, stderr, future }
+        },
+        catch: (cause) => new ToolClientError("invoke", cause),
+      }),
+    )
     if (inputEndpoints && stdin) {
       const [writer, , closed] = inputEndpoints
       const pump = decodeByteStream(stdin).pipe(

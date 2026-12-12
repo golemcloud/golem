@@ -38,14 +38,14 @@ interface host {
   /// unspecified; callers that
   /// want a stable ordering should sort by
   /// `lookup-name`.
-  get-all-tools: func() -> list<registered-tool>;
+  get-all-tools: async func() -> list<registered-tool>;
 
   /// Returns the registered tool with the given name iff the
   /// calling agent has access to it (per the same per-env and
   /// per-agent binding rules as `get-all-tools`). Returns `none`
   /// either if the tool is not registered or if the calling agent
   /// has no binding for it; the two cases are not distinguished.
-  get-tool: func(name: string) -> option<registered-tool>;
+  get-tool: async func(name: string) -> option<registered-tool>;
 
   /// Producer endpoint for caller-provided stdin. Exactly one write, finish,
   /// or fail operation may be outstanding. The first terminal is immutable;
@@ -73,7 +73,7 @@ interface host {
   /// while a concurrent producer can make progress; writing only after the
   /// synchronous invocation returns can deadlock. SDK convenience adapters
   /// must start their producer pump before awaiting the invocation terminal.
-  create-stdin: func() -> tuple<
+  create-stdin: async func() -> tuple<
     own<tool-stdin-writer>,
     own<tool-stdin>,
     own<tool-stdin-closed>
@@ -91,7 +91,7 @@ interface host {
 
   /// Creates the output target and caller-readable stream before invocation.
   /// Dropping the reader cancels only this attachment's consumer role.
-  create-output: func() -> tuple<own<tool-output>, stream<byte-stream-item>>;
+  create-output: async func() -> tuple<own<tool-output>, stream<byte-stream-item>>;
 
   resource tool-rpc {
     /// Binds an ordinary tool client to its configured tool name.
@@ -114,7 +114,7 @@ interface host {
 
     /// Durably admits fire-and-forget work. Declared output is discarded by
     /// the host so an absent caller reader cannot apply backpressure.
-    invoke: func(
+    invoke: async func(
       command-path: list<string>,
       input:        typed-schema-value,
       stdin:        option<own<tool-stdin>>,
@@ -123,7 +123,7 @@ interface host {
     /// Durably admits work and returns an independently owned structured
     /// result observer. Each requested output was created by the caller and is
     /// observed independently from this future.
-    async-invoke-and-await: func(
+    async-invoke-and-await: async func(
       command-path: list<string>,
       input:        typed-schema-value,
       stdin:        option<own<tool-stdin>>,

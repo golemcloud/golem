@@ -19,7 +19,7 @@ impl PlannerAgent for PlannerAgentImpl {
       .map(|a| format!("{}: {}", a.name(), a.methods().iter() //@
         .map(|m| m.name()).collect::<Vec<_>>().join(", "))) //@
       .collect();
-    let tools = reflection::get_all_tool_types()?.iter() //@
+    let tools = reflection::get_all_tool_types().await?.iter() //@
       .map(|t| t.lookup_name().to_string()).collect(); //@
     Ok(Plan { facts, agents, tools })
   }

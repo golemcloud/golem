@@ -52,10 +52,12 @@ impl RustPeer for RustPeerImpl {
     async fn reflected_ts_agent(&self) -> String {
         let result = async {
             let agent_type = get_agent_type("TsPeer").await?;
-            let client = agent_type.client().upsert_json(
-                &serde_json::json!({ "name": format!("rust-reflected-{}", self.name) }),
-            )
-            .await?;
+            let client = agent_type
+                .client()
+                .upsert_json(
+                    &serde_json::json!({ "name": format!("rust-reflected-{}", self.name) }),
+                )
+                .await?;
             let count = client.method("scheduledCount")?;
             let mark = client.method("markScheduled")?;
             let empty = SchemaValue::Record { fields: vec![] };
@@ -155,7 +157,7 @@ impl RustPeer for RustPeerImpl {
     }
     async fn reflected_ts_tool(&self, label: String) -> String {
         let result = async {
-            let tool = get_tool_type("ts-cross-plain")?;
+            let tool = get_tool_type("ts-cross-plain").await?;
             let command = tool.command(&[])?;
             let value = SchemaValue::Record {
                 fields: vec![SchemaValue::String(label.clone())],
@@ -200,7 +202,7 @@ impl RustPeer for RustPeerImpl {
     }
     async fn reflected_optional_tool(&self) -> String {
         let result = async {
-            let tool = get_tool_type("ts-optional-reflection")?;
+            let tool = get_tool_type("ts-optional-reflection").await?;
             let command = tool.command(&[])?;
             let omitted_json = command
                 .invoke_json(&serde_json::json!({ "maybe": null }))

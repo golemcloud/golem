@@ -16,7 +16,8 @@ export const Planner = defineAgent({
       const types = await reflection.getAllAgentTypes() //@
       const agents = types.map((a) => //@
         `${a.name}: ${a.methods.map((m) => m.name).join(', ')}`) //@
-      const tools = reflection.getAllToolTypes().map((t) => t.name) //@
+      const toolTypes = await reflection.getAllToolTypes() //@
+      const tools = toolTypes.map((t) => t.name) //@
       return { facts, agents, tools }
     },
   },

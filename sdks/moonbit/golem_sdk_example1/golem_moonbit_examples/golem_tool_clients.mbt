@@ -26,7 +26,7 @@ pub fn MoonbitStreamingClient::drop(self : MoonbitStreamingClient) -> Unit {
 
 ///|
 ///
-pub fn MoonbitStreamingClient::stream(
+pub async fn MoonbitStreamingClient::stream(
   self : MoonbitStreamingClient,
   mode : String,
   stdin : @asyncCore.Stream[Byte],
@@ -110,7 +110,7 @@ pub fn CanonicalGrepClient::drop(self : CanonicalGrepClient) -> Unit {
 
 ///|
 ///
-pub fn CanonicalGrepClient::canonical_grep(
+pub async fn CanonicalGrepClient::canonical_grep(
   self : CanonicalGrepClient,
   case_sensitive : Bool,
   color : CanonicalGrepColorMode,
