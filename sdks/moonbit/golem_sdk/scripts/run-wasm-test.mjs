@@ -580,7 +580,7 @@ const importObject = {
       rpcHost.calls.push(`get-agent-type-by-agent-id ${rpcHostUuid(high, low)}`)
       const memory = new DataView(instance.exports.memory.buffer)
       new Uint8Array(instance.exports.memory.buffer, retPtr, 248).fill(0)
-      if (rpcHost.selfType === null) return
+      if (rpcHost.selfType === null) return 2
       memory.setUint8(retPtr, 1)
       // Only the type name matters to the SDK. Every string and list of the
       // agent type still needs a guest allocation, because the generated
@@ -590,6 +590,7 @@ const importObject = {
       for (const offset of [12, 20, 60]) permissionHostWriteString(memory, agentType + offset, "")
       for (const offset of [28, 36, 84, 92, 100, 232])
         memory.setInt32(agentType + offset, permissionHostAllocate(1), true)
+      return 2
     },
     "[resource-drop]wasm-rpc"(handle) {
       if (handle !== RPC_HOST_HANDLE) throw new Error("dropped a different RPC resource")
@@ -1084,15 +1085,17 @@ for (const imported of WebAssembly.Module.imports(module)) {
         }
       }
       switch (imported.name) {
-        case "[static]websocket-connection.connect":
-          websocketHost.policies.push(args[5] ? args[6] : -1)
+        case "[async-lower][static]websocket-connection.connect": {
+          const request = args[0]
+          websocketHost.policies.push(memory.getUint8(request + 20) ? memory.getUint8(request + 21) : -1)
           new Uint8Array(instance.exports.memory.buffer, result, 24).fill(0)
           memory.setInt32(result + 4, 500, true)
-          return
-        case "[method]websocket-connection.send":
-        case "[method]websocket-connection.close":
+          return 2
+        }
+        case "[async-lower][method]websocket-connection.send":
+        case "[async-lower][method]websocket-connection.close":
           reply()
-          return
+          return 2
         case "[resource-drop]websocket-connection":
           return
         default:

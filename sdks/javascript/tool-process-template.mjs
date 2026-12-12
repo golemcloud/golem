@@ -38,6 +38,8 @@ export const templateGeneratorArgs = [
   `golem-js-tool-process-bridge={ path = ${JSON.stringify(bridge)} }`,
   "--dependency",
   `wit-bindgen-p3=${witBindgenP3}`,
+  "--dependency",
+  'golem-websocket={ git = "https://github.com/golemcloud/wasm-rquickjs", rev = "53f6d3cdcdc9f622204d359670c9ec5643894388", default-features = false, optional = true }',
   "--drain-before-return",
   "golem:tool/guest",
   "--drain-before-return",

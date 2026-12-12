@@ -37,6 +37,7 @@ test("generator arguments register the native bridge, the forked wit-bindgen and
       ["--native-module", "golem-tool-process-bridge"],
       ["--dependency", "golem-js-tool-process-bridge"],
       ["--dependency", "wit-bindgen-p3"],
+      ["--dependency", "golem-websocket"],
       ["--drain-before-return", "golem:tool/guest"],
       ["--drain-before-return", "golem:tool/tool-middleware-guest"],
     ],
@@ -48,6 +49,10 @@ test("generator arguments register the native bridge, the forked wit-bindgen and
   const path = JSON.parse(pairs[1][1].match(/path = ("[^"]*")/)[1]);
   assert.ok(existsSync(join(path, "Cargo.toml")));
   assert.match(pairs[2][1], /git = "https:\/\/github.com\/golemcloud\/wit-bindgen"/);
+  assert.equal(
+    pairs[3][1],
+    'golem-websocket={ git = "https://github.com/golemcloud/wasm-rquickjs", rev = "53f6d3cdcdc9f622204d359670c9ec5643894388", default-features = false, optional = true }',
+  );
 });
 
 test("every JavaScript SDK template generator embeds the modules and passes the arguments", () => {

@@ -32,7 +32,7 @@ describe("websocket reconstruction", () => {
     Effect.gen(function* () {
       const fake = yield* WsFake.make
       const conn = new WsMock.WebsocketConnection("wss://test", undefined)
-      conn.close = () => {
+      conn.close = async () => {
         throw { tag: "other", val: "close rejected" }
       }
       yield* fake.setResponder(() => conn)
@@ -162,7 +162,7 @@ describe("websocket reconstruction", () => {
           Effect.runSync(Deferred.succeed(reading, undefined))
           return new Promise(() => {})
         }
-        conn.send = (message) => {
+        conn.send = async (message) => {
           events.push(`new-${message.val}`)
         }
         yield* fake.setResponder(() => conn)
@@ -213,11 +213,11 @@ describe("websocket reconstruction", () => {
             }
             const reader = yield* Effect.forkChild(socket.runString<void, never, never>(() => {}))
             if (operation === "send")
-              conn.send = () => {
+              conn.send = async () => {
                 throw loss
               }
             else
-              conn.close = () => {
+              conn.close = async () => {
                 throw loss
               }
             const writer = yield* socket.writer
