@@ -14,6 +14,7 @@ const sharedModules = [
   ["effect", "dist/effect.mjs"],
   ["effect/http", "dist/effect-http.mjs"],
   ["effect/http-api", "dist/effect-httpapi.mjs"],
+  ["effect/workflow", "dist/effect-workflow.mjs"],
   ...toolProcessModules,
 ]
 
