@@ -111,13 +111,16 @@ statements and partial-index conflict predicates. Explicit operator classes and 
 methods must also be supported; an ordinary table grant does not authorize arbitrary executable
 implementations selected by index DDL.
 
-The supported PostgreSQL exceptions include zero-argument `pg_catalog.now()` and casts to
+The supported PostgreSQL exceptions include zero-argument `pg_catalog.now()`, a single-argument
+`pg_catalog.to_regclass()` lookup, and casts to
 `pg_catalog.regclass` or `pg_catalog.uuid` from a string literal or a parameter with the built-in
-text type. Golem qualifies unqualified `now()`, `::regclass`, and `::uuid` before execution. A custom-typed
-parameter does not qualify for these cast exceptions, even if the database can convert it.
+text type. The lookup also requires a string literal or a built-in text parameter. It does not
+accept computed arguments, named arguments, or aggregate and window forms. Golem qualifies
+unqualified `now()`, `to_regclass()`, `::regclass`, and `::uuid` before execution. A custom-typed
+parameter does not qualify for these exceptions, even if the database can convert it.
 Bare built-in PostgreSQL `DEFAULT CURRENT_TIMESTAMP` also works with ordinary grants, alongside
 `now()`. This does not authorize every timestamp routine or form.
-For approved `regclass` casts, Golem normalizes one-part string literals offline into safely
+For approved `regclass` casts and `to_regclass()` lookups, Golem normalizes one-part string literals offline into safely
 escaped `E'public.name'` literals. Explicitly schema-qualified literals remain unchanged. Keeping
 these casts constant preserves PostgreSQL early OID binding, stored constraints after table
 renames, and index predicate immutability. Only built-in text parameter placeholders use a trusted
@@ -128,6 +131,10 @@ quoting only at the beginning of a name part. Explicit multi-part input remains 
 native `regclass` spelling, including unquoted `migration-log`, rather than enforce SQL identifier
 grammar. They also preserve quoted case and explicit schemas. Golem changes
 only executable SQL: the original bound parameters and the durable SQL request remain unchanged.
+`to_regclass()` returns a relation identity, or NULL when the relation does not exist. Like a
+`regclass` cast, this lookup does not read table rows and does not add a table permission target.
+Any table reads or writes in the same statement still need their ordinary grants. This exception
+does not provide isolation of relation metadata or change the trusted session namespace described below.
 Literal and built-in text parameter normalization recognize exactly PostgreSQL scanner whitespace:
 ASCII space, tab, LF, CR, vertical tab, and form feed. Unicode whitespace remains part of an unquoted name.
 Ordinary MySQL `NOW()` uses the built-in `CURRENT_TIMESTAMP` form. Other explicit routines,

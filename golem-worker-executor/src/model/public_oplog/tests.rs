@@ -677,7 +677,6 @@ fn make_agent_metadata(
 
 #[test]
 async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
-    use golem_common::base_model::component_metadata::ComponentProvisionConfig;
     use golem_common::model::component::PluginInstallationId;
     use golem_common::model::component::PluginPriority;
     use golem_common::model::component_metadata::ComponentMetadata;
@@ -710,7 +709,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
                 component.revision = revision;
                 component.metadata = component
                     .metadata
-                    .with_component_provision_config(ComponentProvisionConfig::default());
+                    .with_provision_configs(Default::default());
             }
             Ok(component)
         }
@@ -767,10 +766,22 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
             Vec::new(),
             BTreeMap::new(),
         )
-        .with_component_provision_config(ComponentProvisionConfig {
-            plugins: vec![plugin.clone()],
-            ..Default::default()
-        }),
+        .with_provision_configs(BTreeMap::from([(
+            "Test".parse().unwrap(),
+            golem_common::model::component_metadata::AgentTypeProvisionConfig {
+                initial_permissions:
+                    golem_common::model::component::AgentTypeInitialPermissions::default_for_recipient(
+                        golem_common::model::card::recipient::RecipientPattern::Account {
+                            account: AccountEmail::new("test@golem"),
+                        },
+                    )
+                    .to_polymorphic_card(),
+                plugins: vec![plugin.clone()],
+                env: BTreeMap::new(),
+                config: Default::default(),
+                files: Vec::new(),
+            },
+        )])),
         created_at: jiff::Timestamp::now(),
         wasm_hash: golem_common::model::diff::Hash::empty(),
         package_metadata: None,
@@ -806,12 +817,13 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         &owner,
         AgentMode::Durable,
         component_id,
-        OwnerKind::EphemeralExternalTool,
-        None,
+        OwnerKind::ComponentAgent,
+        Some(&"Test".parse().unwrap()),
         source_revision,
         ClaimVisibility::Hidden,
         None,
         None,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -837,12 +849,13 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         &owner,
         AgentMode::Durable,
         component_id,
-        OwnerKind::EphemeralExternalTool,
-        None,
+        OwnerKind::ComponentAgent,
+        Some(&"Test".parse().unwrap()),
         updated_revision,
         ClaimVisibility::Hidden,
         None,
         None,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -991,7 +1004,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
         .await,
     );
     let timestamp = Timestamp::now_utc();
-    for owner_kind in [OwnerKind::OplogProcessor, OwnerKind::EphemeralExternalTool] {
+    for owner_kind in [OwnerKind::OplogProcessor] {
         let updated = PublicOplogEntry::from_oplog_entry(
             OplogIndex::INITIAL,
             OplogEntry::SuccessfulUpdate {
@@ -1017,16 +1030,14 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             ClaimVisibility::Hidden,
             None,
             None,
+            &mut UnrestrictedOwnerStarts,
         )
         .await
         .unwrap();
         let PublicOplogEntry::SuccessfulUpdate(updated) = updated else {
             panic!("expected update")
         };
-        assert_eq!(
-            updated.new_active_plugins.len(),
-            usize::from(owner_kind == OwnerKind::EphemeralExternalTool)
-        );
+        assert!(updated.new_active_plugins.is_empty());
         assert_eq!(
             updated.bootstrap,
             Some(OplogRegion {
@@ -1040,6 +1051,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             OplogEntry::ActivatePlugin {
                 timestamp,
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
             oplog_service.clone(),
             components.clone(),
@@ -1052,19 +1064,17 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             ClaimVisibility::Hidden,
             None,
             None,
+            &mut UnrestrictedOwnerStarts,
         )
         .await;
-        assert_eq!(
-            activated.is_ok(),
-            owner_kind == OwnerKind::EphemeralExternalTool
-        );
+        assert!(activated.is_err());
     }
 
     let projection = CreateProjectionParameters {
         standalone_tool: None,
         agent_id: AgentId::from_parts(0, 1),
         agent_type_name: None,
-        owner_kind: OwnerKind::EphemeralExternalTool,
+        owner_kind: OwnerKind::ComponentAgent,
         agent_mode: AgentMode::Ephemeral,
         component_revision: revision,
         env: vec![("observed".to_string(), "value".to_string())],
@@ -1095,6 +1105,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
         ClaimVisibility::Hidden,
         None,
         None,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -1117,11 +1128,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
     );
     assert_eq!(public.instance_id, projection.instance_id);
     assert!(public.never_live);
-    assert_eq!(public.initial_active_plugins.len(), 1);
-    assert_eq!(
-        public.initial_active_plugins.first().unwrap().plugin_name,
-        "component-plugin"
-    );
+    assert!(public.initial_active_plugins.is_empty());
     let wire = crate::preview2::golem_api_1_x::oplog::PublicOplogEntry::try_from(
         PublicOplogEntry::Create(CreateParams {
             owner_kind: OwnerKind::OplogProcessor,
@@ -3003,6 +3010,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             ClaimVisibility::Hidden,
             None,
             None,
+            &mut UnrestrictedOwnerStarts,
         )
         .await
         .unwrap_or_else(|err| panic!("rendering oplog entry {index} failed: {err}"));
@@ -3299,6 +3307,7 @@ async fn secret_disguise_public_result_redacts_the_stand_in() {
         ClaimVisibility::Hidden,
         None,
         None,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -3548,6 +3557,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 ClaimVisibility::Hidden,
                 None,
                 None,
+                &mut UnrestrictedOwnerStarts,
             )
             .await;
             if invalid {
@@ -3764,6 +3774,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                 ClaimVisibility::Hidden,
                 None,
                 None,
+                &mut UnrestrictedOwnerStarts,
             )
             .await
             .unwrap();
@@ -3838,6 +3849,7 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
             ClaimVisibility::Hidden,
             None,
             None,
+            &mut UnrestrictedOwnerStarts,
         )
         .await
         .unwrap();
@@ -4830,6 +4842,7 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
         ClaimVisibility::Hidden,
         Some(&[plugin]),
         None,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -5259,6 +5272,159 @@ async fn pending_update_public_form_shows_the_requester() {
     }
 }
 
+/// The records of a control's effect, a simulated crash and a resume request show their requester in both roles
+/// with its tokens, with claims only when they are shown, and keep their dropped region and
+/// invocation. An internal effect shows no requester. Guests get both roles through the WIT,
+/// never the claims.
+#[test]
+async fn control_records_public_forms_show_the_requester() {
+    use crate::preview2::golem_api_1_x::oplog;
+
+    let (oplog_service, owned_agent_id, raw_oplog) = open_test_oplog("control-requester").await;
+    let requester = crate::test_callers::sample_caller();
+    let cancelled = golem_common::model::InvocationId(Uuid::from_u128(0x301));
+    let at = Timestamp::from(1_000);
+    let dropped_region = OplogRegion {
+        start: OplogIndex::from_u64(2),
+        end: OplogIndex::from_u64(3),
+    };
+    for entry in [
+        OplogEntry::Interrupted {
+            timestamp: at,
+            requester: Some(Box::new(requester.clone())),
+        },
+        OplogEntry::Resumed {
+            timestamp: at,
+            requester: Some(Box::new(requester.clone())),
+        },
+        OplogEntry::SimulatedCrash {
+            timestamp: at,
+            requester: Box::new(requester.clone()),
+        },
+        OplogEntry::ResumeRequested {
+            timestamp: at,
+            requester: Box::new(requester.clone()),
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp: at,
+            invocation_id: cancelled,
+            requester: Some(Box::new(requester.clone())),
+        },
+        OplogEntry::Revert {
+            timestamp: at,
+            dropped_region: dropped_region.clone(),
+            restored_revision: ComponentRevision::INITIAL,
+            requester: Box::new(requester.clone()),
+        },
+        OplogEntry::Interrupted {
+            timestamp: at,
+            requester: None,
+        },
+    ] {
+        raw_oplog.add(entry).await.unwrap();
+    }
+    raw_oplog.commit(CommitLevel::Always).await.unwrap();
+    let components = metadata_component_service(&owned_agent_id);
+
+    for claims in [ClaimVisibility::Hidden, ClaimVisibility::Shown] {
+        let expected = PublicCaller::new(&requester, claims);
+        assert_eq!(expected.original.claims().is_some(), claims.is_shown());
+
+        let chunk = get_public_oplog_chunk(
+            components.clone(),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            ComponentRevision::INITIAL,
+            OplogIndex::INITIAL,
+            100,
+            claims,
+        )
+        .await
+        .unwrap();
+        let mut seen = Vec::new();
+        for entry in &chunk.entries {
+            let wit = oplog::PublicOplogEntry::try_from(entry.entry.clone())
+                .unwrap_or_else(|error| panic!("{:?}: {error}", entry.entry));
+            let (name, public, wit_requester) = match (&entry.entry, wit) {
+                (
+                    PublicOplogEntry::Interrupted(params),
+                    oplog::PublicOplogEntry::Interrupted(wit),
+                ) => ("interrupted", params.requester.clone(), wit.requester),
+                (PublicOplogEntry::Resumed(params), oplog::PublicOplogEntry::Resumed(wit)) => {
+                    ("resumed", params.requester.clone(), wit.requester)
+                }
+                (
+                    PublicOplogEntry::SimulatedCrash(params),
+                    oplog::PublicOplogEntry::SimulatedCrash(wit),
+                ) => (
+                    "simulated crash",
+                    Some(params.requester.clone()),
+                    Some(wit.requester),
+                ),
+                (
+                    PublicOplogEntry::ResumeRequested(params),
+                    oplog::PublicOplogEntry::ResumeRequested(wit),
+                ) => (
+                    "resume requested",
+                    Some(params.requester.clone()),
+                    Some(wit.requester),
+                ),
+                (
+                    PublicOplogEntry::CancelPendingInvocation(params),
+                    oplog::PublicOplogEntry::CancelPendingInvocation(wit),
+                ) => {
+                    assert_eq!(params.invocation_id, cancelled);
+                    assert_eq!(Uuid::from(wit.invocation_id), cancelled.0);
+                    ("cancel", params.requester.clone(), wit.requester)
+                }
+                (PublicOplogEntry::Revert(params), oplog::PublicOplogEntry::Revert(wit)) => {
+                    assert_eq!(params.dropped_region, dropped_region);
+                    (
+                        "revert",
+                        Some(params.requester.clone()),
+                        Some(wit.requester),
+                    )
+                }
+                _ => continue,
+            };
+            let Some(public) = public else {
+                assert!(wit_requester.is_none(), "{name}");
+                seen.push((name, false));
+                continue;
+            };
+            assert_eq!(public, expected, "{name}");
+            seen.push((name, true));
+            let wit_requester = wit_requester.expect("the WIT form keeps the requester");
+            let oplog::PublicPrincipal::User(user) = wit_requester.original else {
+                panic!("expected a user at the root of the requester");
+            };
+            assert_eq!(user.pair.subject, "user-1");
+            let oplog::PublicPrincipal::Agent(agent) = wit_requester.immediate else {
+                panic!("expected an agent as the immediate requester");
+            };
+            assert_eq!(agent.agent_type, "TestAgent");
+            assert_eq!(wit_requester.tokens.len(), 2);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("interrupted", true),
+                ("resumed", true),
+                ("simulated crash", true),
+                ("resume requested", true),
+                ("cancel", true),
+                ("revert", true),
+                ("interrupted", false),
+            ]
+        );
+    }
+}
+
 /// A range read shows the claims of a caller exactly when the reader asks for them, as a page
 /// read does.
 #[test]
@@ -5442,6 +5608,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             ClaimVisibility::Hidden,
             None,
             None,
+            &mut UnrestrictedOwnerStarts,
         )
         .await
         .unwrap();
@@ -6663,6 +6830,7 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
         log_entry(2),
         update(expired_revision),
         OplogEntry::ActivatePlugin {
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             timestamp: Timestamp::now_utc(),
             installation_id,
         },
@@ -7276,6 +7444,7 @@ async fn a_read_decodes_each_entry_around_a_revert_with_the_revision_that_the_ag
                 end: inside,
             },
             initial,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ))
         .await
         .unwrap();
@@ -7464,6 +7633,7 @@ async fn a_read_continued_after_a_later_revert_decodes_the_entries_after_it_with
                 end: inside,
             },
             initial,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ))
         .await
         .unwrap();
@@ -7569,4 +7739,436 @@ async fn a_read_continued_after_a_later_revert_decodes_the_entries_after_it_with
             ("guest batch", vec![(after.next(), initial)]),
         ]
     );
+}
+
+/// The kinds of entry whose public form reads the entry that holds its result.
+#[derive(Clone, Copy, Debug)]
+enum ReferredResult {
+    /// An `AgentInvocationFinished` that refers to its `AgentInvocationReturned`.
+    Returned,
+    /// An RPC `End` that refers to the `RemoteResult` session record of the call.
+    RpcSession,
+    /// A tool `End` that refers to the `RemoteResult` session record of the tool.
+    ToolSession,
+}
+
+/// An oplog whose last entry is a terminal of `kind` that refers to an entry before it, with the
+/// search query that matches the terminal, the index of the terminal, and the indexes outside the
+/// terminal that a guest batch of the terminal alone reads, in their order.
+async fn referred_result_oplog(
+    kind: ReferredResult,
+) -> (
+    Arc<PrimaryOplogService>,
+    OwnedAgentId,
+    OplogIndex,
+    Vec<OplogIndex>,
+    &'static str,
+) {
+    let (service, owner, oplog) = open_test_oplog("referred-result").await;
+    let (terminal, reads, query) = add_referred_result(&oplog, &owner, kind).await;
+    (service, owner, terminal, reads, query)
+}
+
+/// Adds a terminal of `kind` and the entries that it refers to to `oplog` of `owner`, and commits
+/// them. Returns the index of the terminal, the indexes outside the terminal that a guest batch of
+/// the terminal alone reads, in their order, and the search query that matches the terminal.
+async fn add_referred_result(
+    oplog: &Arc<dyn crate::services::oplog::Oplog>,
+    owner: &OwnedAgentId,
+    kind: ReferredResult,
+) -> (OplogIndex, Vec<OplogIndex>, &'static str) {
+    use golem_common::model::durable_stream::{
+        DURABLE_STREAM_FORMAT_VERSION, StreamRegistrationInvocation, StreamSessionRecord,
+        StreamSessionRemoteResultRecord,
+    };
+    use golem_common::model::oplog::payload::types::{
+        RecordedRpcResult, RecordedToolResult, RemoteResultReference,
+    };
+    use golem_common::model::oplog::{
+        FinishedResult, HostResponseGolemRpcInvokeAndAwait, ReturnedValue,
+    };
+
+    let value = golem_common::schema::streaming::encode_recursive_stream_value(
+        &SchemaValue::String("the referred result".into()),
+        |_, _| Ok(0),
+    )
+    .unwrap()
+    .encode_to_vec();
+    let (terminal, reads, query) = match kind {
+        ReferredResult::Returned => {
+            let invocation_id = Uuid::from_u128(0x2244).into();
+            let returned = oplog
+                .add(OplogEntry::AgentInvocationReturned {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id,
+                    result: oplog
+                        .upload_payload(&ReturnedValue {
+                            value,
+                            stream_bindings: vec![],
+                        })
+                        .await
+                        .unwrap(),
+                    method_name: None,
+                    component_revision: ComponentRevision::INITIAL,
+                })
+                .await
+                .unwrap();
+            let finished = oplog
+                .add(OplogEntry::AgentInvocationFinished {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id,
+                    result: FinishedResult::Returned(returned),
+                    method_name: None,
+                    consumed_fuel: 0,
+                    component_revision: ComponentRevision::INITIAL,
+                    awaits_settlement: false,
+                })
+                .await
+                .unwrap();
+            (finished, vec![returned], "agent-invocation-finished")
+        }
+        ReferredResult::RpcSession | ReferredResult::ToolSession => {
+            let tool = matches!(kind, ReferredResult::ToolSession);
+            let start = oplog
+                .add(OplogEntry::Start {
+                    timestamp: Timestamp::now_utc(),
+                    parent_start_index: None,
+                    function_name: if tool {
+                        HostFunctionName::GolemEntityInvoke
+                    } else {
+                        HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult
+                    },
+                    invocation_id: None,
+                    observational_owner: None,
+                    request: tool.then(|| {
+                        OplogPayload::Inline(Box::new(test_entity_request(
+                            owner,
+                            AgentEntity::Tool(ToolName::try_from("referred").unwrap()),
+                            EntityCallMode::Synchronous,
+                            None,
+                            "input".to_string().into_typed_schema_value().unwrap(),
+                        )))
+                    }),
+                    durable_function_type: DurableFunctionType::WriteRemote,
+                    span_started: None,
+                    denial: None,
+                })
+                .await
+                .unwrap();
+            let session_key = StreamRegistrationInvocation::Local(Uuid::from_u128(0x2245).into());
+            let session = oplog
+                .add(OplogEntry::StreamSession {
+                    timestamp: Timestamp::now_utc(),
+                    entity_parent_start_index: tool.then_some(start),
+                    record: oplog
+                        .upload_payload(&StreamSessionRecord::RemoteResult(
+                            StreamSessionRemoteResultRecord {
+                                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                                session_key: session_key.clone(),
+                                result: value,
+                                stream_mappings: vec![],
+                            },
+                        ))
+                        .await
+                        .unwrap(),
+                    summary: None,
+                })
+                .await
+                .unwrap();
+            let reference = RemoteResultReference {
+                index: session,
+                session_key,
+            };
+            let response: HostResponse = if tool {
+                HostResponseEntityInvocation {
+                    result: Ok(SerializableToolOperationTerminal {
+                        body_execution: SerializableEntityBodyExecution::Executed,
+                        result: RecordedToolResult::Remote {
+                            reference,
+                            graph: SchemaGraph::anonymous(SchemaType::string()),
+                            custom_error: None,
+                        },
+                        admission_refusal: None,
+                    }
+                    .into_typed_schema_value()
+                    .unwrap()),
+                }
+                .into()
+            } else {
+                HostResponseGolemRpcInvokeAndAwait {
+                    result: RecordedRpcResult::Remote(reference),
+                }
+                .into()
+            };
+            let end = oplog
+                .add(OplogEntry::end(
+                    start,
+                    Some(oplog.upload_payload(&response).await.unwrap()),
+                    false,
+                    None,
+                    None,
+                ))
+                .await
+                .unwrap();
+            (end, vec![start, session], "end")
+        }
+    };
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    (terminal, reads, query)
+}
+
+/// The public form of a terminal reads the entry that holds its result: the
+/// `AgentInvocationReturned` of an `AgentInvocationFinished`, or the `RemoteResult` session record
+/// of an RPC or a tool `End`. A guest batch whose grant check does not cover that entry reads it
+/// only after its access allows it, and fails without reading it when the access refuses it. The
+/// attribution of the `End` checks the `Start` of the call first. The public form of an RPC `End`
+/// reads that `Start` too, and checks it again, because the attribution reads the retention
+/// separately. With an access that allows every entry, the batch gives the same entry as a remote
+/// read.
+#[test]
+async fn a_guest_batch_reads_a_referred_result_outside_it_only_after_its_access_allows_it() {
+    for kind in [
+        ReferredResult::Returned,
+        ReferredResult::RpcSession,
+        ReferredResult::ToolSession,
+    ] {
+        let (service, owner, terminal, reads, query) = referred_result_oplog(kind).await;
+        let guest_chunk = async |access: &mut RecordingOwnerStarts| {
+            get_guest_oplog_chunk(
+                Arc::new(PanicComponentService),
+                service.clone(),
+                &owner,
+                AgentMode::Durable,
+                test_component_id(),
+                OwnerKind::ComponentAgent,
+                None,
+                terminal,
+                Some(ComponentRevision::INITIAL),
+                |_| async { Ok(ComponentRevision::INITIAL) },
+                1,
+                ClaimVisibility::Hidden,
+                access,
+            )
+            .await
+            .map(|chunk| chunk.entries)
+        };
+        let guest_search = async |access: &mut RecordingOwnerStarts| {
+            search_guest_oplog(
+                Arc::new(PanicComponentService),
+                service.clone(),
+                &owner,
+                AgentMode::Durable,
+                test_component_id(),
+                OwnerKind::ComponentAgent,
+                None,
+                terminal,
+                None,
+                1,
+                Some(ComponentRevision::INITIAL),
+                |_| async { Ok(ComponentRevision::INITIAL) },
+                query,
+                ScanBudget::default(),
+                ClaimVisibility::Hidden,
+                access,
+            )
+            .await
+            .map(|search| search.entries)
+        };
+        let remote = get_public_oplog_chunk(
+            Arc::new(PanicComponentService),
+            service.clone(),
+            &owner,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            ComponentRevision::INITIAL,
+            terminal,
+            1,
+            ClaimVisibility::Hidden,
+        )
+        .await
+        .unwrap()
+        .entries;
+        assert_eq!(remote.len(), 1, "{kind:?}");
+        let checks = match kind {
+            ReferredResult::RpcSession => vec![reads[0], reads[0], reads[1]],
+            _ => reads.clone(),
+        };
+
+        for search in [false, true] {
+            let read = async |access: &mut RecordingOwnerStarts| {
+                if search {
+                    guest_search(access).await
+                } else {
+                    guest_chunk(access).await
+                }
+            };
+            let mut access = RecordingOwnerStarts::default();
+            assert_eq!(
+                read(&mut access).await.as_ref(),
+                Ok(&remote),
+                "{kind:?}, search {search}"
+            );
+            assert_eq!(access.checked, checks, "{kind:?}, search {search}");
+            for index in &reads {
+                let denied = checks
+                    .iter()
+                    .position(|checked| checked == index)
+                    .expect("each read index is checked");
+                let mut access = RecordingOwnerStarts::denying(*index);
+                assert_eq!(
+                    read(&mut access).await,
+                    Err(RecordingOwnerStarts::DENIED.to_string()),
+                    "{kind:?}, search {search}, denied {index}"
+                );
+                assert_eq!(
+                    access.checked,
+                    checks[..=denied],
+                    "{kind:?}, search {search}: the batch reads nothing after the refused entry"
+                );
+            }
+        }
+    }
+}
+
+/// A guest batch neither checks nor reads a referred result below the retained start: the oplog
+/// no longer keeps it, so the batch fails as expired. This holds also at index 1, which the oplog
+/// lets a reader read alone below the retained start.
+#[test]
+async fn a_guest_batch_checks_and_reads_no_referred_result_below_the_retained_start() {
+    use golem_common::model::oplog::{FinishedResult, ReturnedValue};
+
+    let retained = RetainedAttribution::new().await;
+    let invocation_id = Uuid::from_u128(0x2246).into();
+    let returned = retained
+        .oplog
+        .add(OplogEntry::AgentInvocationReturned {
+            timestamp: Timestamp::now_utc(),
+            invocation_id,
+            result: retained
+                .oplog
+                .upload_payload(&ReturnedValue {
+                    value: vec![],
+                    stream_bindings: vec![],
+                })
+                .await
+                .unwrap(),
+            method_name: None,
+            component_revision: ComponentRevision::INITIAL,
+        })
+        .await
+        .unwrap();
+    let finished = retained
+        .oplog
+        .add(OplogEntry::AgentInvocationFinished {
+            timestamp: Timestamp::now_utc(),
+            invocation_id,
+            result: FinishedResult::Returned(returned),
+            method_name: None,
+            consumed_fuel: 0,
+            component_revision: ComponentRevision::INITIAL,
+            awaits_settlement: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(returned, OplogIndex::INITIAL);
+    retained.oplog.commit(CommitLevel::Always).await.unwrap();
+    retained.advance(finished).await;
+
+    let mut access = RecordingOwnerStarts::default();
+    let error = get_guest_oplog_chunk(
+        Arc::new(PanicComponentService),
+        retained.oplog_service.clone(),
+        &retained.owned_agent_id,
+        AgentMode::Durable,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        finished,
+        Some(ComponentRevision::INITIAL),
+        |_| async { Ok(ComponentRevision::INITIAL) },
+        1,
+        ClaimVisibility::Hidden,
+        &mut access,
+    )
+    .await
+    .err()
+    .expect("the referred result is expired");
+    assert!(
+        error.contains(&format!("expired: it starts at index {finished}")),
+        "{error}"
+    );
+    assert_eq!(access.checked, vec![]);
+}
+
+/// The public form of an RPC `End` reads the `Start` of the call. The attribution of the `End`
+/// reads no `Start` below the retained start, so a guest batch does not read it either, also at
+/// index 1, which the oplog lets a reader read alone: the batch fails as expired, and checks no
+/// index.
+#[test]
+async fn a_guest_batch_reads_no_rpc_start_below_the_retained_start() {
+    let retained = RetainedAttribution::new().await;
+    let (end, reads, query) = add_referred_result(
+        &retained.oplog,
+        &retained.owned_agent_id,
+        ReferredResult::RpcSession,
+    )
+    .await;
+    let [start, session] = reads[..] else {
+        panic!("an RPC `End` reads its `Start` and its session record: {reads:?}");
+    };
+    assert_eq!(start, OplogIndex::INITIAL);
+    retained.advance(session).await;
+
+    for search in [false, true] {
+        let mut access = RecordingOwnerStarts::default();
+        let error = if search {
+            search_guest_oplog(
+                Arc::new(PanicComponentService),
+                retained.oplog_service.clone(),
+                &retained.owned_agent_id,
+                AgentMode::Durable,
+                test_component_id(),
+                OwnerKind::ComponentAgent,
+                None,
+                end,
+                None,
+                1,
+                Some(ComponentRevision::INITIAL),
+                |_| async { Ok(ComponentRevision::INITIAL) },
+                query,
+                ScanBudget::default(),
+                ClaimVisibility::Hidden,
+                &mut access,
+            )
+            .await
+            .map(|search| search.entries)
+        } else {
+            get_guest_oplog_chunk(
+                Arc::new(PanicComponentService),
+                retained.oplog_service.clone(),
+                &retained.owned_agent_id,
+                AgentMode::Durable,
+                test_component_id(),
+                OwnerKind::ComponentAgent,
+                None,
+                end,
+                Some(ComponentRevision::INITIAL),
+                |_| async { Ok(ComponentRevision::INITIAL) },
+                1,
+                ClaimVisibility::Hidden,
+                &mut access,
+            )
+            .await
+            .map(|chunk| chunk.entries)
+        }
+        .expect_err("the `Start` of the call is expired");
+        assert!(
+            error.contains(&format!("expired: it starts at index {session}")),
+            "search {search}: {error}"
+        );
+        assert_eq!(access.checked, vec![], "search {search}");
+    }
 }

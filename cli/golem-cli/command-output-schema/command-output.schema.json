@@ -67,6 +67,9 @@
       "$ref": "#/definitions/invocation.list"
     },
     {
+      "$ref": "#/definitions/invocation.trace"
+    },
+    {
       "$ref": "#/definitions/agent.create"
     },
     {
@@ -1914,6 +1917,19 @@
       },
       "additionalProperties": false
     },
+    "invocation.trace": {
+      "type": "object",
+      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the tree reached `--max-nodes`.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation trace",
+      "required": ["$type", "root", "complete"],
+      "properties": {
+        "$type": { "const": "invocation.trace" },
+        "root": { "$ref": "#/definitions/CallTreeNode" },
+        "complete": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
     "agent.create": {
       "type": "object",
       "description": "Single structured output document emitted by `golem agent create`: the ID and fingerprint of the created agent.",
@@ -2015,7 +2031,8 @@
         "agentId",
         "path",
         "outputPath",
-        "bytes"
+        "bytes",
+        "source"
       ],
       "properties": {
         "$type": {
@@ -2037,6 +2054,9 @@
         "bytes": {
           "type": "integer",
           "minimum": 0
+        },
+        "source": {
+          "$ref": "#/definitions/AgentFileSource"
         }
       },
       "additionalProperties": false
@@ -2048,11 +2068,15 @@
       "x-golem-command": "agent files",
       "required": [
         "$type",
+        "source",
         "nodes"
       ],
       "properties": {
         "$type": {
           "const": "agent.files"
+        },
+        "source": {
+          "$ref": "#/definitions/AgentFileSource"
         },
         "nodes": {
           "type": "array",
@@ -4633,6 +4657,7 @@
       "required": [
         "$type",
         "deploymentDiff",
+        "deploymentVersion",
         "environmentSetup",
         "toolPublications",
         "uploadSizes"
@@ -4649,6 +4674,10 @@
         },
         "uploadSizes": {
           "$ref": "#/definitions/UploadSizes"
+        },
+        "deploymentVersion": {
+          "description": "The version that the manifest's version source resolves to, or null when the manifest has no version source or the source resolves to an empty version, such as an empty Git staticFallback.",
+          "type": ["string", "null"]
         },
         "environmentSetup": {
           "oneOf": [
@@ -7463,6 +7492,40 @@
       "type": "string",
       "enum": ["read-only", "read-write"]
     },
+    "AgentFileSource": {
+      "description": "Where a file read or a file listing found the files: the live files of the agent, or the filesystem snapshot whose record is at `oplogIndex`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "live"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "oplogIndex"
+          ],
+          "properties": {
+            "kind": {
+              "const": "snapshot"
+            },
+            "oplogIndex": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
     "CardId": {
       "type": "string",
       "format": "uuid"
@@ -7952,6 +8015,7 @@
         { "$ref": "#/definitions/PublicOplogEntryRolledBackRemoteTransaction" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshot" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshotConfirmed" },
+        { "$ref": "#/definitions/PublicOplogEntryPeriodicSnapshotRejections" },
         { "$ref": "#/definitions/PublicOplogEntrySpanClosed" },
         { "$ref": "#/definitions/PublicOplogEntryRpcWaiterRegistered" },
         { "$ref": "#/definitions/PublicOplogEntryRpcWaitersWoken" },
@@ -7968,7 +8032,9 @@
         { "$ref": "#/definitions/PublicOplogEntryCardTransferStarted" },
         { "$ref": "#/definitions/PublicOplogEntryCardTransferred" },
         { "$ref": "#/definitions/PublicOplogEntryCardRevokedCascade" },
-        { "$ref": "#/definitions/PublicOplogEntryCardTransferConfirmed" }
+        { "$ref": "#/definitions/PublicOplogEntryCardTransferConfirmed" },
+        { "$ref": "#/definitions/PublicOplogEntrySimulatedCrash" },
+        { "$ref": "#/definitions/PublicOplogEntryResumeRequested" }
       ]
     },
     "AgentId": {
@@ -8005,7 +8071,7 @@
         "timestamp": { "type": "string" },
         "agentId": { "$ref": "#/definitions/AgentId" },
         "agentTypeName": { "type": ["string", "null"] },
-        "ownerKind": { "type": "string", "enum": ["component-agent", "ephemeral-external-tool", "oplog-processor", "standalone-tool"] },
+        "ownerKind": { "type": "string", "enum": ["component-agent", "oplog-processor", "standalone-tool"] },
         "agentMode": { "$ref": "#/definitions/AgentMode" },
         "componentRevision": { "type": "integer", "minimum": 0 },
         "env": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -8156,10 +8222,20 @@
     },
     "PublicOplogEntrySuspend": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Suspend" } } }] },
     "PublicOplogEntryRecoverySucceeded": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "RecoverySucceeded" } } }] },
-    "PublicOplogEntryInterrupted": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Interrupted" } } }] },
+    "PublicOplogEntryInterrupted": {
+      "type": "object",
+      "required": ["type", "timestamp", "requester"],
+      "properties": { "type": { "const": "Interrupted" }, "timestamp": { "type": "string" }, "requester": { "oneOf": [{ "$ref": "#/definitions/PublicCaller" }, { "type": "null" }] } },
+      "additionalProperties": false
+    },
     "PublicOplogEntryExited": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Exited" } } }] },
     "PublicOplogEntryRestart": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Restart" } } }] },
-    "PublicOplogEntryResumed": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Resumed" } } }] },
+    "PublicOplogEntryResumed": {
+      "type": "object",
+      "required": ["type", "timestamp", "requester"],
+      "properties": { "type": { "const": "Resumed" }, "timestamp": { "type": "string" }, "requester": { "oneOf": [{ "$ref": "#/definitions/PublicCaller" }, { "type": "null" }] } },
+      "additionalProperties": false
+    },
     "PublicOplogEntryError": {
       "type": "object",
       "required": ["type", "timestamp", "kind", "error", "retryFrom"],
@@ -8289,26 +8365,38 @@
     },
     "PublicOplogEntryActivatePlugin": {
       "type": "object",
-      "required": ["type", "timestamp", "plugin"],
-      "properties": { "type": { "const": "ActivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" } },
+      "required": ["type", "timestamp", "plugin", "requester"],
+      "properties": { "type": { "const": "ActivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicOplogEntryDeactivatePlugin": {
       "type": "object",
-      "required": ["type", "timestamp", "plugin"],
-      "properties": { "type": { "const": "DeactivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" } },
+      "required": ["type", "timestamp", "plugin", "requester"],
+      "properties": { "type": { "const": "DeactivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicOplogEntryRevert": {
       "type": "object",
-      "required": ["type", "timestamp", "droppedRegion", "restoredRevision"],
-      "properties": { "type": { "const": "Revert" }, "timestamp": { "type": "string" }, "droppedRegion": { "$ref": "#/definitions/OplogRegion" }, "restoredRevision": { "type": "integer", "minimum": 0 } },
+      "required": ["type", "timestamp", "droppedRegion", "restoredRevision", "requester"],
+      "properties": { "type": { "const": "Revert" }, "timestamp": { "type": "string" }, "droppedRegion": { "$ref": "#/definitions/OplogRegion" }, "restoredRevision": { "type": "integer", "minimum": 0 }, "requester": { "$ref": "#/definitions/PublicCaller" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntrySimulatedCrash": {
+      "type": "object",
+      "required": ["type", "timestamp", "requester"],
+      "properties": { "type": { "const": "SimulatedCrash" }, "timestamp": { "type": "string" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryResumeRequested": {
+      "type": "object",
+      "required": ["type", "timestamp", "requester"],
+      "properties": { "type": { "const": "ResumeRequested" }, "timestamp": { "type": "string" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicOplogEntryCancelPendingInvocation": {
       "type": "object",
-      "required": ["type", "timestamp", "invocationId"],
-      "properties": { "type": { "const": "CancelPendingInvocation" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
+      "required": ["type", "timestamp", "invocationId", "requester"],
+      "properties": { "type": { "const": "CancelPendingInvocation" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "requester": { "oneOf": [{ "$ref": "#/definitions/PublicCaller" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicOplogEntryBeginRemoteTransaction": {
@@ -8376,6 +8464,12 @@
       "type": "object",
       "required": ["type", "timestamp", "filesystemSnapshot"],
       "properties": { "type": { "const": "SnapshotConfirmed" }, "timestamp": { "type": "string" }, "filesystemSnapshot": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryPeriodicSnapshotRejections": {
+      "type": "object",
+      "required": ["type", "timestamp", "indexes"],
+      "properties": { "type": { "const": "PeriodicSnapshotRejections" }, "timestamp": { "type": "string" }, "indexes": { "type": "array", "items": { "type": "integer", "minimum": 0 } } },
       "additionalProperties": false
     },
     "PublicOplogEntrySpanClosed": {
@@ -10148,6 +10242,26 @@
         "changedAt": { "type": "string" }
       },
       "additionalProperties": false
+    },
+    "CallTreeNode": {
+      "type": "object",
+      "required": ["call", "agentId", "invocationId", "operation", "startIndex", "state", "children"],
+      "properties": {
+        "call": { "oneOf": [{ "$ref": "#/definitions/CallTreeCall" }, { "type": "null" }] },
+        "agentId": { "$ref": "#/definitions/AgentId" },
+        "invocationId": { "type": ["string", "null"] },
+        "operation": { "type": ["string", "null"] },
+        "startIndex": { "type": ["integer", "null"], "minimum": 0 },
+        "state": { "$ref": "#/definitions/CallTreeNodeState" },
+        "children": { "type": "array", "items": { "$ref": "#/definitions/CallTreeNode" } }
+      },
+      "additionalProperties": false
+    },
+    "CallTreeCall": {
+      "enum": ["await", "trigger", "schedule", "tool", "tool-middleware"]
+    },
+    "CallTreeNodeState": {
+      "enum": ["read", "partial", "opaque", "not-started"]
     },
     "InvocationState": {
       "enum": ["scheduled", "pending", "running", "waiting", "retrying", "interrupted", "completed", "background-failed", "failed", "cancelled"]
@@ -12377,6 +12491,10 @@
     {
       "type": "invocation.list",
       "rustType": "InvocationListView"
+    },
+    {
+      "type": "invocation.trace",
+      "rustType": "InvocationTraceView"
     },
     {
       "type": "agent.create",

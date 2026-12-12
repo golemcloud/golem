@@ -473,26 +473,29 @@ impl WorkerInterruptState {
         matches!(self, Self::Pending(interrupt) if interrupt.is_terminal())
     }
 
-    pub(in crate::worker) fn queue(&mut self, mut interrupt: PendingWorkerInterrupt) -> bool {
+    /// Whether [`Self::queue`] accepts a request of `kind` in this state. A caller that holds the
+    /// guard can decide before it records the request, and queue it after the record.
+    pub(in crate::worker) fn accepts(&self, kind: InterruptKind) -> bool {
+        let terminal = !matches!(kind, InterruptKind::Restart | InterruptKind::Jump);
         match self {
-            Self::TerminalClaimed if interrupt.is_terminal() => {
-                *self = Self::Pending(interrupt);
-                true
-            }
-            Self::TerminalClaimed => false,
-            Self::Pending(current) if current.is_terminal() => false,
-            Self::Pending(current) => {
-                if matches!(interrupt.kind, InterruptKind::Restart) {
-                    interrupt.reacquire_permits |= current.reacquire_permits;
-                }
-                *self = Self::Pending(interrupt);
-                true
-            }
-            Self::Idle => {
-                *self = Self::Pending(interrupt);
-                true
-            }
+            Self::TerminalClaimed => terminal,
+            Self::Pending(current) => !current.is_terminal(),
+            Self::Idle => true,
         }
+    }
+
+    pub(in crate::worker) fn queue(&mut self, mut interrupt: PendingWorkerInterrupt) -> bool {
+        if !self.accepts(interrupt.kind) {
+            return false;
+        }
+        if let Self::Pending(current) = self
+            && !current.is_terminal()
+            && matches!(interrupt.kind, InterruptKind::Restart)
+        {
+            interrupt.reacquire_permits |= current.reacquire_permits;
+        }
+        *self = Self::Pending(interrupt);
+        true
     }
 
     pub(in crate::worker) fn take(&mut self) -> Option<PendingWorkerInterrupt> {

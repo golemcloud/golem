@@ -41,7 +41,7 @@ use golem_common::model::component::{
 use golem_common::model::component_metadata::ComponentMetadata;
 use golem_common::model::diff::Hash;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
-use golem_common::model::filesystem::FileByteSelection;
+use golem_common::model::filesystem::{FileByteSelection, FileReadMode};
 use golem_common::model::oplog::{OplogCursor, OplogIndex};
 use golem_common::model::type_id::{TypeId, TypeIdKind};
 use golem_common::model::{
@@ -66,10 +66,19 @@ use uuid::Uuid;
 struct HarnessRegistryService {
     environment_id: EnvironmentId,
     registered: RegisteredAgentType,
+    native_tool_type_id: TypeId,
 }
 
 #[async_trait]
 impl RegistryService for HarnessRegistryService {
+    async fn resolve_tool_type_id(
+        &self,
+        environment_id: EnvironmentId,
+        tool_name: &golem_common::model::tool::ToolName,
+    ) -> Result<Option<TypeId>, RegistryServiceError> {
+        assert_eq!(environment_id, self.environment_id);
+        Ok((tool_name.as_str() == "native").then_some(self.native_tool_type_id))
+    }
     async fn resolve_mcp_import(
         &self,
         _: &golem_common::model::mcp_import::McpImportSource,
@@ -414,6 +423,7 @@ pub(crate) struct FileReadCall {
     pub target: RoutedTarget,
     pub path: String,
     pub selection: FileByteSelection,
+    pub mode: FileReadMode,
     pub environment_id: EnvironmentId,
     pub account_id: AccountId,
     pub auth: AuthCtx,
@@ -625,6 +635,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: bool,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Option<Caller>,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -673,6 +684,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: bool,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -738,10 +750,14 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         _: &AgentId,
         _: CanonicalFilePath,
+        _: golem_common::model::filesystem::FileReadMode,
         _: EnvironmentId,
         _: AccountId,
         _: AuthCtx,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+    ) -> WorkerResult<(
+        golem_common::model::filesystem::FileReadSource,
+        Vec<ComponentFileSystemNode>,
+    )> {
         unimplemented!()
     }
 
@@ -760,6 +776,7 @@ impl WorkerClient for RecordingWorkerClient {
         target: &RoutedTarget,
         path: CanonicalFilePath,
         selection: FileByteSelection,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth: AuthCtx,
@@ -769,6 +786,7 @@ impl WorkerClient for RecordingWorkerClient {
             target: target.clone(),
             path: path.to_string(),
             selection,
+            mode,
             environment_id,
             account_id,
             auth,
@@ -789,6 +807,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: PluginPriority,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -800,6 +819,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: PluginPriority,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -827,6 +847,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: Option<ResolvedRevert>,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -847,6 +868,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: &AgentId,
         _: &golem_common::model::InvocationId,
         _: EnvironmentId,
+        _: Option<Caller>,
         _: AuthCtx,
         _: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {
@@ -1335,6 +1357,7 @@ impl InvocationHarness {
         let type_id = TypeId::try_from(42u32).unwrap();
         let registry = Arc::new(HarnessRegistryService {
             environment_id,
+            native_tool_type_id: TypeId::try_from(43u32).unwrap(),
             registered: RegisteredAgentType {
                 type_id,
                 agent_type: agent_type.clone(),

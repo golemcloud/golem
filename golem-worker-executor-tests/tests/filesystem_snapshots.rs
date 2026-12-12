@@ -71,6 +71,10 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(
+    #[tagged_as("host_api_tests")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
     #[tagged_as("agent_sdk_moonbit")]
     PrecompiledComponent
 );
@@ -91,6 +95,7 @@ fn uploads(confirmation_wait: Duration) -> FilesystemSnapshotUploadConfig {
     FilesystemSnapshotUploadConfig::new(FilesystemSnapshotUploadValues {
         max_concurrent_uploads: 4,
         max_concurrent_restores: 4,
+        snapshot_read_idle_timeout: Duration::from_secs(60),
         confirmation_wait,
         store_check_limit: Duration::from_secs(5),
         capture_wait: Duration::from_secs(5),
@@ -976,6 +981,7 @@ pub(crate) async fn newest_snapshot_confirmed(
 }
 
 mod assisted_updates;
+mod file_reads;
 mod generated_histories;
 mod manual_updates;
 mod never_live;

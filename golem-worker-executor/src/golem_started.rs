@@ -70,9 +70,6 @@ pub(crate) fn agent_principal(
 ) -> Principal {
     let agent_type = match (&metadata.agent_type_name, metadata.owner_kind) {
         (Some(agent_type), _) => agent_type.clone(),
-        (None, OwnerKind::EphemeralExternalTool) => {
-            AgentTypeName("~golem-external-tool-owner".to_string())
-        }
         (None, OwnerKind::StandaloneTool) => {
             AgentTypeName("~golem-standalone-tool-owner".to_string())
         }

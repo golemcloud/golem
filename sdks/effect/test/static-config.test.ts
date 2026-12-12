@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
 import { beforeEach, describe, expect, it } from "@effect/vitest"
-import { Effect, Layer, Schema } from "effect"
+import { Context, Effect, Layer, Schema, SchemaGetter } from "effect"
 import * as Config from "../src/Config.js"
 import { ConfigClient } from "../src/host/ConfigClient.js"
 import { SecretsLive } from "../src/host/SecretsClient.js"
@@ -86,7 +86,10 @@ const Node: Schema.Codec<Node> = Schema.suspend(() =>
   }),
 )
 
-const schemaFields: Record<string, Config.ConfigFields> = {
+const schemaFields: Record<
+  string,
+  Readonly<Record<string, Config.Static<Schema.Codec<unknown, unknown>>>>
+> = {
   reference: StaticDefaultsConfig.fields,
   recursive: {
     tree: Config.static(Node, {
@@ -223,16 +226,8 @@ describe("portable static config", () => {
             const expected = test.expected[leaf.path[0]!]
             const ref = new SchemaRef(leaf.codec.schemaGraph)
             const tree = ref.packJson(expected)
-            const value = yield* leaf.codec.decode(tree) as Effect.Effect<
-              unknown,
-              Schema.SchemaError
-            >
-            expect(
-              ref.unpackJson(
-                yield* leaf.codec.encode(value) as Effect.Effect<any, Schema.SchemaError>,
-              ),
-              test.id,
-            ).toEqual(expected)
+            const value = yield* leaf.codec.decode(tree)
+            expect(ref.unpackJson(yield* leaf.codec.encode(value)), test.id).toEqual(expected)
           }
         }
       }),
@@ -713,7 +708,8 @@ describe("portable static config", () => {
             }),
           ),
         ),
-      ) as Effect.Effect<{ max_chars: Effect.Effect<number, Config.ConfigError> }>
+        Effect.provide(SecretsLive),
+      )
       expect(yield* shape.max_chars).toBe(0)
       const metadata = guest
         .discoverAgentTypes()
@@ -809,6 +805,30 @@ describe("portable static config", () => {
         }
         expect(calls).toBe(0)
       }),
+  )
+
+  it.effect("rejects a serviceful static default without executing its encoder", () =>
+    Effect.gen(function* () {
+      class Prefix extends Context.Service<Prefix, string>()("test/StaticDefaultPrefix") {}
+      let calls = 0
+      const schema = Schema.String.pipe(
+        Schema.decodeTo(Schema.String, {
+          decode: SchemaGetter.transform((value) => value),
+          encode: SchemaGetter.transformEffect((value) =>
+            Effect.map(Prefix, (prefix) => {
+              calls++
+              return `${prefix}:${value}`
+            }),
+          ),
+        }),
+      )
+      const result = yield* Effect.result(
+        Config.compileConfig({ label: Config.static(schema, { defaultValue: "value" }) }, "test"),
+      )
+      expect(result._tag).toBe("Failure")
+      if (result._tag === "Failure") expect(result.failure).toBeInstanceOf(UnsupportedSchemaError)
+      expect(calls).toBe(0)
+    }),
   )
 
   it.effect(
@@ -924,7 +944,8 @@ describe("portable static config", () => {
                 ConfigClient,
                 ConfigClient.of({ getConfigValue: () => supplied }),
               ),
-            ) as Effect.Effect<{ delivery: Effect.Effect<unknown, Config.ConfigError> }>
+              Effect.provide(SecretsLive),
+            )
           expect(yield* shape.delivery).toEqual(valid)
           supplied = schemaValueToWit(v.record([v.string("Other"), v.u32(7)]))
           const fresh = yield* compiled
@@ -934,7 +955,8 @@ describe("portable static config", () => {
                 ConfigClient,
                 ConfigClient.of({ getConfigValue: () => supplied }),
               ),
-            ) as Effect.Effect<{ delivery: Effect.Effect<unknown, Config.ConfigError> }>
+              Effect.provide(SecretsLive),
+            )
           expect((yield* Effect.result(fresh.delivery))._tag).toBe("Failure")
         }
         expect(calls).toBe(0)

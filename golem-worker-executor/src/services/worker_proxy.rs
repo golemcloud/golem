@@ -242,10 +242,13 @@ pub trait WorkerProxy: Send + Sync {
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
+    /// Asks the worker service to resume an agent. `caller` is who asked for the resume; the
+    /// target records it.
     async fn resume(
         &self,
         owned_agent_id: &OwnedAgentId,
         force: bool,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
@@ -266,11 +269,14 @@ pub trait WorkerProxy: Send + Sync {
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
+    /// Asks the worker service to revert an agent. `caller` is who asked for the revert; the
+    /// target records it.
     async fn revert(
         &self,
         owned_agent_id: &OwnedAgentId,
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
@@ -282,10 +288,13 @@ pub trait WorkerProxy: Send + Sync {
         auth_ctx: &AuthCtx,
     ) -> Result<bool, WorkerProxyError>;
 
+    /// Asks the worker service to cancel a pending invocation. `caller` is who asked for the
+    /// cancel; the target records it.
     async fn cancel_invocation(
         &self,
         owned_agent_id: &OwnedAgentId,
         idempotency_key: InvocationId,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<bool, WorkerProxyError>;
 
@@ -983,6 +992,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         &self,
         owned_agent_id: &OwnedAgentId,
         force: bool,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         debug!("Resuming remote worker");
@@ -995,6 +1005,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     force: Some(force),
                     auth_ctx: Some(auth_ctx.clone().into()),
                     environment_id: Some(owned_agent_id.environment_id.into()),
+                    caller: Some(caller.clone().into()),
                     expected_fingerprint: None,
                     wake: false,
                 }))
@@ -1026,6 +1037,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     environment_id: Some(owned_agent_id.environment_id.into()),
                     expected_fingerprint: Some(fingerprint.0.into()),
                     wake: true,
+                    caller: None,
                 }))
             })
             .await?
@@ -1081,6 +1093,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         owned_agent_id: &OwnedAgentId,
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         let response: RevertWorkerResponse = self
@@ -1096,6 +1109,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                             last_oplog_index: resolved.last_oplog_index.as_u64(),
                         }
                     }),
+                    caller: Some(caller.clone().into()),
                 }))
             })
             .await?
@@ -1147,6 +1161,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         &self,
         owned_agent_id: &OwnedAgentId,
         idempotency_key: InvocationId,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
         debug!(agent_id=%owned_agent_id, idempotency_key=%idempotency_key, "Cancelling invocation on remote agent");
@@ -1159,6 +1174,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     idempotency_key: Some(idempotency_key.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
                     environment_id: Some(owned_agent_id.environment_id.into()),
+                    caller: Some(caller.clone().into()),
                 }))
             })
             .await?

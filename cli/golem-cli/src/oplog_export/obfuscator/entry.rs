@@ -1351,10 +1351,19 @@ impl Walker<'_, '_> {
                 .build(),
             PublicOplogEntry::Suspend(SuspendParams { timestamp: _ })
             | PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: _ })
-            | PublicOplogEntry::Interrupted(InterruptedParams { timestamp: _ })
             | PublicOplogEntry::Exited(ExitedParams { timestamp: _ })
-            | PublicOplogEntry::Restart(RestartParams { timestamp: _ })
-            | PublicOplogEntry::Resumed(ResumedParams { timestamp: _ }) => Fields::new().build(),
+            | PublicOplogEntry::Restart(RestartParams { timestamp: _ }) => Fields::new().build(),
+            PublicOplogEntry::Interrupted(InterruptedParams {
+                timestamp: _,
+                requester,
+            })
+            | PublicOplogEntry::Resumed(ResumedParams {
+                timestamp: _,
+                requester,
+            }) => {
+                let requester = requester.as_ref().map(|requester| self.caller(requester));
+                Fields::new().opt("requester", requester).build()
+            }
             PublicOplogEntry::Error(ErrorParams {
                 timestamp: _,
                 kind,
@@ -1382,9 +1391,23 @@ impl Walker<'_, '_> {
                 timestamp: _,
                 dropped_region,
                 restored_revision,
+                requester,
             }) => Fields::new()
                 .add("droppedRegion", oplog_region(dropped_region))
                 .add("restoredRevision", number(restored_revision.get()))
+                .add("requester", self.caller(requester))
+                .build(),
+            PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
+                timestamp: _,
+                requester,
+            }) => Fields::new()
+                .add("requester", self.caller(requester))
+                .build(),
+            PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+                timestamp: _,
+                requester,
+            }) => Fields::new()
+                .add("requester", self.caller(requester))
                 .build(),
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
                 timestamp: _,
@@ -1495,17 +1518,27 @@ impl Walker<'_, '_> {
             PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
                 timestamp: _,
                 plugin,
+                requester,
             })
             | PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
                 timestamp: _,
                 plugin,
-            }) => Fields::new().add("plugin", self.tok(plugin)).build(),
+                requester,
+            }) => Fields::new()
+                .add("plugin", self.tok(plugin))
+                .add("requester", self.caller(requester))
+                .build(),
             PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
                 timestamp: _,
                 invocation_id,
-            }) => Fields::new()
-                .add("invocationId", self.tok(invocation_id))
-                .build(),
+                requester,
+            }) => {
+                let requester = requester.as_ref().map(|requester| self.caller(requester));
+                Fields::new()
+                    .add("invocationId", self.tok(invocation_id))
+                    .opt("requester", requester)
+                    .build()
+            }
             PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
                 timestamp: _,
                 transaction_id,
@@ -1780,6 +1813,12 @@ impl Walker<'_, '_> {
                 filesystem_snapshot,
             }) => Fields::new()
                 .add("filesystemSnapshot", self.tok(filesystem_snapshot))
+                .build(),
+            PublicOplogEntry::PeriodicSnapshotRejections(PeriodicSnapshotRejectionsParams {
+                timestamp: _,
+                indexes,
+            }) => Fields::new()
+                .add("indexes", tuple(indexes.iter().map(idx).collect()))
                 .build(),
             PublicOplogEntry::SpanClosed(SpanClosedParams {
                 timestamp: _,

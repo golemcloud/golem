@@ -5,7 +5,8 @@ use crate::service::worker::{WorkerResult, WorkerServiceError};
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
 use golem_common::model::filesystem::{
-    FileByteSelection, FileReadError, FileReadExtent, FileReadHead, FileReadMetadata,
+    FileByteSelection, FileReadError, FileReadExtent, FileReadHead, FileReadMetadata, FileReadMode,
+    FileReadSource,
 };
 use golem_schema::http::{FileMapping, FileResponseHeader};
 use golem_service_base::custom_api::{ConstructorParameter, PathSegmentType};
@@ -188,7 +189,11 @@ fn read(head: FileReadHead, bytes: Vec<u8>) -> FileReadResponse {
         )
         .boxed()
     };
-    FileReadResponse { head, body }
+    FileReadResponse {
+        head,
+        source: FileReadSource::Live,
+        body,
+    }
 }
 
 fn file(total: u64, offset: u64, length: u64, bytes: &[u8]) -> FileReadResponse {
@@ -248,6 +253,7 @@ async fn live_http_wire_deadlines_disconnects_and_late_failure() {
                     } else {
                         Ok(FileReadResponse {
                             head: file(3, 0, 3, b"abc").head,
+                            source: FileReadSource::Live,
                             body: futures::stream::once(async { Ok(Bytes::from_static(b"abc")) })
                                 .chain(futures::stream::once(async move {
                                     let _guard = guard;
@@ -461,6 +467,7 @@ fn live_deadline_is_shared_by_mappings_head_and_body() {
                     tokio::time::sleep(Duration::from_secs(200)).await;
                     Ok(FileReadResponse {
                         head: file(3, 0, 3, b"abc").head,
+                        source: FileReadSource::Live,
                         body: source,
                     })
                 }
@@ -631,6 +638,7 @@ async fn live_file_representation_corpus_through_request_handler() {
         assert_eq!(calls[0].environment_id, EnvironmentId(uuid::Uuid::nil()));
         assert_eq!(calls[0].account_id, AccountId(uuid::Uuid::nil()));
         assert!(matches!(calls[0].auth, AuthCtx::System));
+        assert_eq!(calls[0].mode, FileReadMode::Live, "{id}");
         if metadata_only {
             assert_eq!(calls[0].selection, FileByteSelection::MetadataOnly, "{id}");
         }

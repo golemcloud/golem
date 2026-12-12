@@ -35,8 +35,8 @@ use golem_client::api::{
     WorkerClientLive, WorkerError,
 };
 use golem_client::model::{
-    AgentKeyRequest, CompleteParameters, CreateAgentRequest, UpdateWorkerRequest,
-    WorkersMetadataRequest,
+    AgentFilesSourceKind, AgentKeyRequest, CompleteParameters, CreateAgentRequest,
+    UpdateWorkerRequest, WorkersMetadataRequest,
 };
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -63,6 +63,7 @@ use golem_common::model::deployment::{DeploymentAgentSecretDefault, DeploymentRe
 use golem_common::model::environment::{
     Environment, EnvironmentCreation, EnvironmentId, EnvironmentName,
 };
+use golem_common::model::filesystem::FileReadSource;
 use golem_common::model::oplog::{OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry};
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
@@ -1095,36 +1096,63 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         Ok(invocation.state == golem_client::model::InvocationState::Cancelled)
     }
 
-    async fn get_file_system_node(
+    async fn list_files(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Vec<AgentFileSystemNode>> {
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
         let result = client
-            .get_files(&agent_id.environment_id.0, &agent_id.agent_id.0, path, None)
+            .get_files(
+                &agent_id.environment_id.0,
+                &agent_id.agent_id.0,
+                path,
+                None,
+                Some(latest),
+            )
             .await?;
-        Ok(result.nodes)
+        let source = match (result.source.kind, result.source.oplog_index) {
+            (AgentFilesSourceKind::Live, None) => FileReadSource::Live,
+            (AgentFilesSourceKind::Snapshot, Some(index)) => FileReadSource::Snapshot {
+                index: OplogIndex::from_u64(index),
+            },
+            _ => return Err(anyhow!("Invalid source of the listed files")),
+        };
+        Ok((source, result.nodes))
     }
 
-    async fn get_file_contents(
+    async fn read_file(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Bytes> {
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Bytes)> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
-        let result = client
-            .get_file_content(&agent_id.environment_id.0, &agent_id.agent_id.0, path, None)
+        let (bytes, headers) = client
+            .get_file_content(
+                &agent_id.environment_id.0,
+                &agent_id.agent_id.0,
+                path,
+                None,
+                Some(latest),
+            )
             .await?;
-        Ok(result)
+        let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+        let source = FileReadSource::from_header_values(
+            header(FileReadSource::SOURCE_HEADER),
+            header(FileReadSource::SNAPSHOT_INDEX_HEADER),
+        )
+        .map_err(|error| anyhow!(error))?;
+        Ok((source, bytes))
     }
 
     async fn fork_worker(

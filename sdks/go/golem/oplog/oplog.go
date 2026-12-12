@@ -72,9 +72,9 @@ type (
 type OwnerKind = oplogwit.OwnerKind
 
 const (
-	OwnerKindComponentAgent        = oplogwit.OwnerKindComponentAgent
-	OwnerKindEphemeralExternalTool = oplogwit.OwnerKindEphemeralExternalTool
-	OwnerKindOplogProcessor        = oplogwit.OwnerKindOplogProcessor
+	OwnerKindComponentAgent = oplogwit.OwnerKindComponentAgent
+	OwnerKindOplogProcessor = oplogwit.OwnerKindOplogProcessor
+	OwnerKindStandaloneTool = oplogwit.OwnerKindStandaloneTool
 )
 
 // The parameters of the commonly inspected cases.
@@ -85,6 +85,12 @@ type (
 	AgentInvocationFinishedParameters = oplogwit.AgentInvocationFinishedParameters
 	AgentInvocationFailedParameters   = oplogwit.AgentInvocationFailedParameters
 	AgentInvocationSettledParameters  = oplogwit.AgentInvocationSettledParameters
+	InterruptedParameters             = oplogwit.InterruptedParameters
+	ResumedParameters                 = oplogwit.ResumedParameters
+	SimulatedCrashParameters          = oplogwit.SimulatedCrashParameters
+	ResumeRequestedParameters         = oplogwit.ResumeRequestedParameters
+	CancelPendingInvocationParameters = oplogwit.CancelPendingInvocationParameters
+	RevertParameters                  = oplogwit.RevertParameters
 	ErrorParameters                   = oplogwit.ErrorParameters
 	LogParameters                     = oplogwit.LogParameters
 	// Timestamp is the time of an entry: seconds and nanoseconds since the epoch.

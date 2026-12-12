@@ -25,6 +25,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         oom_retry_count: u32,
         existing_start_attempt: Option<Uuid>,
     ) -> Result<Option<Uuid>, WorkerExecutorError> {
+        Self::start_if_needed_by(this, oom_retry_count, existing_start_attempt, None).await
+    }
+    /// Starts the agent if it is not running. `requester` is who asked for the start with a
+    /// management resume; the `Resumed` that a start of an interrupted invocation writes names
+    /// it. Every other start or wake that a management resume asked for commits a
+    /// `ResumeRequested` with the requester under the instance lock first. A start that no resume
+    /// asked for passes none.
+    pub(in crate::worker) async fn start_if_needed_by(
+        this: Arc<Worker<Ctx>>,
+        oom_retry_count: u32,
+        existing_start_attempt: Option<Uuid>,
+        requester: Option<Caller>,
+    ) -> Result<Option<Uuid>, WorkerExecutorError> {
         {
             *this.last_resume_request.lock().await = Timestamp::now_utc();
         }
@@ -88,19 +101,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     }
                     return Err(error);
                 }
-                // A never-live agent writes only the outcome of its update, so its interrupted
-                // invocation does not resume.
-                if this.agent_mode() == AgentMode::Durable
+                // A never-live agent does not continue its interrupted invocation: it starts only to
+                // write the outcome of its update. A management resume of it is still recorded.
+                let resumes_interrupted = this.agent_mode() == AgentMode::Durable
                     && !status.never_live
                     && status.status == AgentStatus::Interrupted
-                    && !status.running.is_empty()
-                {
-                    this.add_and_commit_oplog_internal(
-                        unloaded.lifecycle(),
-                        OplogEntry::resumed(),
-                        None,
-                    )
-                    .await?;
+                    && !status.running.is_empty();
+                let entry = match requester {
+                    _ if resumes_interrupted => Some(OplogEntry::resumed(requester.map(Box::new))),
+                    Some(requester) => Some(OplogEntry::resume_requested(Box::new(requester))),
+                    None => None,
+                };
+                if let Some(entry) = entry {
+                    this.add_and_commit_oplog_internal(unloaded.lifecycle(), entry, None)
+                        .await?;
                 }
                 let start_attempt = this.startup_attempt.begin(start_attempt);
                 this.mark_as_loading(start_attempt);
@@ -114,10 +128,32 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 Ok(Some(start_attempt))
             }
             LifecycleTransition::CleanupFailed(error) => Err(error.clone()),
-            LifecycleTransition::WaitingForPermit(waiting) => Ok(Some(waiting.start_attempt())),
+            LifecycleTransition::WaitingForPermit(waiting) => {
+                let start_attempt = waiting.start_attempt();
+                if let Some(requester) = requester {
+                    this.add_and_commit_oplog_internal(
+                        &instance_guard,
+                        OplogEntry::resume_requested(Box::new(requester)),
+                        None,
+                    )
+                    .await?;
+                }
+                Ok(Some(start_attempt))
+            }
             LifecycleTransition::Running(running) => {
-                running.sender.send(WorkerCommand::WorkAvailable).unwrap();
-                this.startup_attempt.current()
+                let sender = running.sender.clone();
+                // A start that already failed refuses the resume, so it is read before the record.
+                let current = this.startup_attempt.current();
+                if let (Ok(_), Some(requester)) = (&current, requester) {
+                    this.add_and_commit_oplog_internal(
+                        &instance_guard,
+                        OplogEntry::resume_requested(Box::new(requester)),
+                        None,
+                    )
+                    .await?;
+                }
+                sender.send(WorkerCommand::WorkAvailable).unwrap();
+                current
             }
             LifecycleTransition::Deleting => Err(WorkerExecutorError::invalid_request(
                 "Worker is being deleted",
@@ -231,7 +267,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) async fn start_waiting_worker(
         this: Arc<Worker<Ctx>>,
         memory_grant: MemoryGrant,
-        component_charge: WorkerComponentCharge,
+        component_charge: Option<WorkerComponentCharge>,
         concurrent_agent_permit: crate::services::active_agents::ConcurrentAgentPermit,
         oom_retry_count: u32,
         start_attempt: Uuid,
@@ -281,7 +317,7 @@ impl RunningWorker {
         queue: Arc<RwLock<resident_queue::ResidentQueue>>,
         parent: Arc<Worker<Ctx>>,
         memory_grant: MemoryGrant,
-        component_charge: WorkerComponentCharge,
+        component_charge: Option<WorkerComponentCharge>,
         concurrent_agent_permit: crate::services::active_agents::ConcurrentAgentPermit,
         oom_retry_count: u32,
         waiting: &WaitingPhase<'_>,
@@ -578,15 +614,29 @@ impl WaitingWorker {
             // Not spanned, for the same reason as the charge resolution above:
             // `acquire_memory` retries on the same 500ms delay and logs once per
             // attempt. Its duration is recorded as a metric instead.
-            let (mut memory_grant, component_charge) = parent
-                .active_agents()
-                .acquire_with_component_charge(
-                    memory_requirement,
-                    requirement.component_id,
-                    requirement.component_revision,
-                    requirement.module_bytes,
+            // A host primary loads no module, so it takes no share of the component's module
+            // charge; a zero-byte share would let a later Wasm owner of the component inherit
+            // an empty charge.
+            let (mut memory_grant, component_charge) = if parent.is_host_primary() {
+                (
+                    parent
+                        .active_agents()
+                        .acquire_memory(memory_requirement)
+                        .await,
+                    None,
                 )
-                .await;
+            } else {
+                let (grant, charge) = parent
+                    .active_agents()
+                    .acquire_with_component_charge(
+                        memory_requirement,
+                        requirement.component_id,
+                        requirement.component_revision,
+                        requirement.module_bytes,
+                    )
+                    .await;
+                (grant, Some(charge))
+            };
             memory_grant.observe_release(&release_scope);
             crate::metrics::workers::record_worker_admission_wait(
                 AdmissionPhase::Memory,

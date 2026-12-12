@@ -15,6 +15,7 @@
 use crate::Tracing;
 use crate::execution_observations::WorkerObservations;
 use anyhow::Context as _;
+use bytes::Bytes;
 use golem_api_grpc::proto::golem::worker::AgentTarget;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetFileContentsRequest, create_worker_response, get_file_contents_response,
@@ -26,7 +27,7 @@ use golem_common::model::component::{
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{
-    FileByteSelection, FileReadError, FileReadExtent, FileReadHead,
+    FileByteSelection, FileReadError, FileReadExtent, FileReadHead, FileReadMode,
 };
 use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{AgentStatus, InterruptKind, OplogIndex, OwnedAgentId, Timestamp};
@@ -115,7 +116,8 @@ async fn prepare(
     }
 }
 
-/// A request for the full contents of `path`, read anonymously with the executor's auth context.
+/// A request for the full contents of `path` in `mode`, read anonymously with the executor's auth
+/// context.
 fn file_contents_request(
     executor: &TestWorkerExecutor,
     target: AgentTarget,
@@ -123,6 +125,7 @@ fn file_contents_request(
     component_owner_account_id: AccountId,
     environment_id: EnvironmentId,
     path: &str,
+    mode: FileReadMode,
 ) -> GetFileContentsRequest {
     GetFileContentsRequest {
         target: Some(target),
@@ -133,14 +136,29 @@ fn file_contents_request(
         auth_ctx: Some(executor.auth_ctx().into()),
         caller: Some(callers::anonymous().into()),
         selection: Some(FileByteSelection::Full.into()),
+        mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
     }
 }
 
-/// The first frame of an exact file read, and whether more frames follow it.
+/// The full contents of `path`, read in `Live` mode as a file route reads them. A live corpus
+/// case reads this way, because a management read can take the filesystem snapshot instead.
+async fn read_live(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    path: &str,
+) -> anyhow::Result<Bytes> {
+    let (_, contents) = executor
+        .read_file_in_mode(agent, path, FileReadMode::Live)
+        .await?;
+    Ok(contents)
+}
+
+/// The first frame of an exact file read in `mode`, and whether more frames follow it.
 pub(crate) async fn first_read_frame(
     executor: &TestWorkerExecutor,
     agent: &OwnedAgentId,
     path: &str,
+    mode: FileReadMode,
 ) -> anyhow::Result<(Option<get_file_contents_response::Result>, bool)> {
     let mut stream = executor
         .client
@@ -152,6 +170,7 @@ pub(crate) async fn first_read_frame(
             executor.context.account_id,
             agent.environment_id,
             path,
+            mode,
         ))
         .await?
         .into_inner();
@@ -164,8 +183,9 @@ pub(crate) async fn assert_read_agent_not_found(
     executor: &TestWorkerExecutor,
     agent: &OwnedAgentId,
     path: &str,
+    mode: FileReadMode,
 ) -> anyhow::Result<()> {
-    let (frame, more) = first_read_frame(executor, agent, path).await?;
+    let (frame, more) = first_read_frame(executor, agent, path, mode).await?;
     let Some(get_file_contents_response::Result::Failure(error)) = frame else {
         anyhow::bail!("expected AgentNotFound, got {frame:?}");
     };
@@ -179,8 +199,9 @@ pub(crate) async fn read_head(
     executor: &TestWorkerExecutor,
     agent: &OwnedAgentId,
     path: &str,
+    mode: FileReadMode,
 ) -> anyhow::Result<FileReadHead> {
-    match first_read_frame(executor, agent, path).await? {
+    match first_read_frame(executor, agent, path, mode).await? {
         (Some(get_file_contents_response::Result::Header(header)), more) => {
             let head = FileReadHead::try_from(header)
                 .map_err(|error| anyhow::anyhow!("Invalid file metadata: {error}"))?;
@@ -244,6 +265,7 @@ async fn a_key_bound_file_read_rejects_another_keys_agent(
             component.account_id,
             context.default_environment_id,
             "/a.txt",
+            FileReadMode::NewestSnapshot,
         ))
         .await?
         .into_inner();
@@ -331,15 +353,15 @@ async fn check_first_read_initializes_and_restores_without_exports(
         "{id}"
     );
     // A missing agent is an error, not an absent file, and a read never creates it.
-    assert_read_agent_not_found(executor, &agent, "/a.txt").await?;
+    assert_read_agent_not_found(executor, &agent, "/a.txt", FileReadMode::Live).await?;
     assert!(
         executor.get_worker_metadata_opt(&agent).await?.is_none(),
         "{id}"
     );
     prepare(executor, &component.id, &parsed).await?;
     let (first, second) = tokio::join!(
-        executor.get_file_contents(&agent, "/a.txt"),
-        executor.get_file_contents(&agent, "/a.txt")
+        read_live(executor, &agent, "/a.txt"),
+        read_live(executor, &agent, "/a.txt")
     );
     let expected: &[u8] = if id == "file-live-initializer-created" {
         b"abc"
@@ -394,7 +416,7 @@ async fn check_first_read_initializes_and_restores_without_exports(
         "file-live-restore"
     );
     assert_eq!(
-        executor.get_file_contents(&agent, "/a.txt").await?.as_ref(),
+        read_live(executor, &agent, "/a.txt").await?.as_ref(),
         b"bcd",
         "file-live-restore"
     );
@@ -429,7 +451,7 @@ async fn live_file_inspection_initializer_failure_is_not_a_miss(
     let error = within(
         SETTLE_TIMEOUT,
         "the first read to drive the failing initialization",
-        executor.get_file_contents(&agent, "/a.txt"),
+        read_live(&executor, &agent, "/a.txt"),
     )
     .await?
     .unwrap_err();
@@ -443,10 +465,7 @@ async fn live_file_inspection_initializer_failure_is_not_a_miss(
         "{id}"
     );
     let before_rejected_read = executor.oplog_max_index(&agent).await?;
-    let error = executor
-        .get_file_contents(&agent, "/a.txt")
-        .await
-        .unwrap_err();
+    let error = read_live(&executor, &agent, "/a.txt").await.unwrap_err();
     assert!(
         error.to_string().contains("PreviousInvocationFailed")
             && error.to_string().contains("inspection initializer failed"),
@@ -1290,6 +1309,7 @@ async fn exact_file_read_grpc_rejects_unsafe_paths_before_activation(
                 component.account_id,
                 context.default_environment_id,
                 path,
+                FileReadMode::NewestSnapshot,
             ))
             .await?
             .into_inner();
@@ -1333,6 +1353,7 @@ pub(crate) async fn file_system_node_is_not_found(
             component_owner_account_id: Some(executor.context.account_id.into()),
             auth_ctx: Some(executor.auth_ctx().into()),
             caller: Some(callers::anonymous().into()),
+            mode: golem_api_grpc::proto::golem::worker::FileReadMode::NewestSnapshot as i32,
         })
         .await?
         .into_inner();
@@ -1374,15 +1395,12 @@ async fn file_reads_and_listings_of_a_missing_or_deleted_agent_are_not_found_and
         )
         .await?;
     assert_eq!(
-        executor
-            .get_file_contents(&deleted, "/a.txt")
-            .await?
-            .as_ref(),
+        read_live(&executor, &deleted, "/a.txt").await?.as_ref(),
         b"abc"
     );
     assert!(!file_system_node_is_not_found(&executor, &deleted, "/").await?);
     assert_eq!(
-        read_head(&executor, &deleted, "/missing.txt").await?,
+        read_head(&executor, &deleted, "/missing.txt", FileReadMode::Live).await?,
         FileReadHead::Absent,
         "a missing file on an existing agent is absent"
     );
@@ -1393,7 +1411,7 @@ async fn file_reads_and_listings_of_a_missing_or_deleted_agent_are_not_found_and
             executor.get_worker_metadata_opt(agent).await?.is_none(),
             "{name}"
         );
-        assert_read_agent_not_found(&executor, agent, "/a.txt").await?;
+        assert_read_agent_not_found(&executor, agent, "/a.txt", FileReadMode::Live).await?;
         assert!(
             file_system_node_is_not_found(&executor, agent, "/").await?,
             "{name}"

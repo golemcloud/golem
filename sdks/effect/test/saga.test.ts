@@ -429,6 +429,32 @@ describe("Saga", () => {
     }).pipe(Effect.provide(hostLayer)),
   )
 
+  for (const [name, unexpected] of [
+    ["defect", Cause.die("body defect")],
+    ["interrupt", Cause.interrupt()],
+  ] as const) {
+    it.effect(`wraps typed failures alongside ${name} after complete rollback`, () =>
+      Effect.gen(function* () {
+        const trace: string[] = []
+        const exit = yield* Effect.exit(
+          Saga.fallibleTransaction(
+            step(trace, "a").pipe(
+              Effect.andThen(Effect.failCause(Cause.combine(Cause.fail("body"), unexpected))),
+            ),
+          ),
+        )
+        expect(trace).toEqual(["a", "undo:a"])
+        if (!Exit.isFailure(exit)) throw new Error("expected failure")
+        expect(exit.cause.reasons.filter(Cause.isFailReason).map((reason) => reason.error)).toEqual(
+          [{ _tag: "FailedAndRolledBackCompletely", error: "body" }],
+        )
+        expect(exit.cause.reasons.filter((reason) => !Cause.isFailReason(reason))).toEqual(
+          unexpected.reasons,
+        )
+      }).pipe(Effect.provide(hostLayer)),
+    )
+  }
+
   it.effect("preserves mixed original and compensation causes", () =>
     Effect.gen(function* () {
       const original = Cause.combine(Cause.fail("body"), Cause.die("body defect"))

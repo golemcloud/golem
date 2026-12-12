@@ -14,14 +14,15 @@
 
 use crate::metrics::oplog::record_oplog_storage_retry;
 use crate::services::oplog::{
-    OplogArchiveError, OplogError, OplogFence, PrimaryOplogService, decode_scan_cursor,
-    epoch_record_service, epoch_record_verdict, next_scan_cursor, record_epoch_verdict,
-    refuse_if_fenced, retry_scan_storage_op,
+    ArchiveClaim, OplogArchiveError, OplogError, OplogFence, PrimaryOplogService, ScanPage,
+    decode_scan_cursor, epoch_record_service, epoch_record_verdict, next_scan_cursor,
+    record_epoch_verdict, refuse_if_fenced, retry_scan_storage_op,
 };
 use crate::storage::indexed::{
     IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageMetaNamespace,
     IndexedStorageNamespace,
 };
+use bytes::Bytes;
 use desert_rust::{BinaryDeserializer, BinarySerializer};
 use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
@@ -89,8 +90,8 @@ pub(crate) struct StreamLabels {
 /// One agent's entries at one archive level in indexed storage, each keyed by the last oplog
 /// index it covers, written as the owner of a shard epoch: the epoch is recorded on the key when
 /// the stream is opened and asserted on every write, and the first refusal latches, as it does for
-/// the primary oplog. A compressed level keeps its chunks here; a blob level keeps the manifest of
-/// its chunks.
+/// the primary oplog. A compressed level keeps its chunks here; a blob level keeps only the epoch
+/// record, which its writers check before they publish a chunk.
 ///
 /// A refused write is `OplogError::Fenced` and is never retried. Any other storage failure is
 /// returned as a maintenance failure, which archive maintenance retries later.
@@ -173,6 +174,11 @@ impl FencedIndexedStream {
         Ok(stream)
     }
 
+    /// The epoch this stream records and asserts, or `None` when it asserts none.
+    pub fn shard_epoch(&self) -> Option<ShardEpoch> {
+        self.shard_epoch
+    }
+
     pub fn fence(&self) -> Option<OplogFence> {
         self.fence.get().cloned()
     }
@@ -182,57 +188,95 @@ impl FencedIndexedStream {
         refuse_if_fenced(self.fence.get())
     }
 
-    /// Appends `value` under `id`, asserting the stream's epoch.
+    /// Checks that the stream's epoch is still exactly the recorded one, writing nothing. An
+    /// absent record refuses too, so a stream whose record a delete removed cannot pass. A stream
+    /// without an epoch asserts nothing.
+    pub async fn assert_epoch(&self) -> Result<(), OplogError> {
+        self.refuse_if_fenced()?;
+        match self.shard_epoch {
+            Some(shard_epoch) => self.check_epoch(shard_epoch).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Confirms, writing nothing, that the key's writer generation is exactly `epoch`; an absent
+    /// record refuses. A refusal latches.
+    pub async fn check_epoch(&self, shard_epoch: ShardEpoch) -> Result<(), OplogError> {
+        let labels = self.labels;
+        let checked = retry_storage_op(
+            &self.retry_config,
+            &format!("{}_assert_epoch", labels.op),
+            &self.key,
+            || {
+                let is = self.indexed_storage.clone();
+                let ns = self.namespace.clone();
+                let key = self.key.clone();
+                // Trimming up to index 0 removes nothing, and checks the generation in the same
+                // atomic step as any trim.
+                async move {
+                    is.with(labels.svc, "assert_epoch")
+                        .drop_prefix(ns, &key, 0, Some(shard_epoch))
+                        .await
+                }
+            },
+        )
+        .await;
+        record_epoch_verdict("archive_assert_epoch", &checked);
+        checked.map_err(|error| self.write_error("check the writer generation of", error))
+    }
+
+    /// Appends `value` under `id`, asserting the stream's epoch. With `claim`, the append lands
+    /// only while the agent's archive write claim still holds it.
     pub async fn append<V: BinarySerializer + Sync>(
         &self,
         id: OplogIndex,
         value: &V,
+        claim: Option<&ArchiveClaim>,
     ) -> Result<(), OplogError> {
-        let (appended, _) = self.try_append(id, value).await;
-        appended.map_err(|error| self.write_error("append", error))
-    }
-
-    /// Appends like [`Self::append`], and returns `Ok(false)` when the storage answered that `id`
-    /// is already held. Nothing was stored then, and nothing of this append is still on its way.
-    /// The answer is passed on only when the first attempt received it: an attempt repeated after
-    /// a transient failure may follow one that was sent, so after a repeat it is a failure like
-    /// any other. Only a namespace whose storage reports [`IndexedStorageError::Conflict`] gives
-    /// the answer.
-    pub async fn append_unless_held<V: BinarySerializer + Sync>(
-        &self,
-        id: OplogIndex,
-        value: &V,
-    ) -> Result<bool, OplogError> {
-        match self.try_append(id, value).await {
-            (Ok(()), _) => Ok(true),
-            (Err(IndexedStorageError::Conflict(_)), 1) => Ok(false),
-            (Err(error), _) => Err(self.write_error("append", error)),
-        }
-    }
-
-    /// The outcome of an append under the retry policy, and how many attempts it took.
-    async fn try_append<V: BinarySerializer + Sync>(
-        &self,
-        id: OplogIndex,
-        value: &V,
-    ) -> (Result<(), IndexedStorageError>, u32) {
         let id: u64 = id.into();
         let labels = self.labels;
         let shard_epoch = self.shard_epoch;
-        let mut attempts = 0u32;
+        let guarded = match claim {
+            Some(claim) => Some((
+                claim,
+                Bytes::from(
+                    golem_common::serialization::serialize(value).map_err(|error| {
+                        OplogError::Maintenance(format!(
+                            "failed to encode {}: {error}",
+                            labels.what
+                        ))
+                    })?,
+                ),
+            )),
+            None => None,
+        };
         let appended = retry_storage_op(
             &self.retry_config,
             &format!("{}_append", labels.op),
             &self.key,
             || {
-                attempts += 1;
                 let is = self.indexed_storage.clone();
                 let ns = self.namespace.clone();
                 let key = self.key.clone();
+                let guarded = guarded.clone();
                 async move {
-                    is.with_entity(labels.svc, "append", labels.entity)
-                        .append(ns, &key, id, value, shard_epoch)
-                        .await
+                    match guarded {
+                        Some((claim, bytes)) => {
+                            is.append_if_archive_claim(
+                                &ns,
+                                &key,
+                                Arc::from([(id, bytes)]),
+                                shard_epoch,
+                                claim.bytes(),
+                            )
+                            .await
+                        }
+                        None => is
+                            .with_entity(labels.svc, "append", labels.entity)
+                            .append(ns, &key, id, value, shard_epoch)
+                            .await
+                            .map(|()| true),
+                    }
                 }
             },
         )
@@ -240,7 +284,11 @@ impl FencedIndexedStream {
         if shard_epoch.is_some() {
             record_epoch_verdict("archive_append", &appended);
         }
-        (appended, attempts)
+        match appended {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(self.claim_changed("append")),
+            Err(error) => Err(self.write_error("append", error)),
+        }
     }
 
     /// The first entry whose id is at least `id`.
@@ -267,36 +315,6 @@ impl FencedIndexedStream {
         .await
         .map_err(|error| self.read_error("read", error))?;
         found.map(|(id, value)| self.decoded(id, value)).transpose()
-    }
-
-    /// Every entry whose id lies in `from..=to`.
-    pub async fn read<V: BinaryDeserializer>(
-        &self,
-        from: OplogIndex,
-        to: OplogIndex,
-    ) -> Result<Vec<(OplogIndex, V)>, OplogArchiveError> {
-        let labels = self.labels;
-        let entries = retry_storage_op(
-            &self.retry_config,
-            &format!("{}_read", labels.op),
-            &self.key,
-            || {
-                let is = self.indexed_storage.clone();
-                let ns = self.namespace.clone();
-                let key = self.key.clone();
-                async move {
-                    is.with_entity(labels.svc, "read", labels.entity)
-                        .read_try_decode(ns, &key, from.into(), to.into())
-                        .await
-                }
-            },
-        )
-        .await
-        .map_err(|error| self.read_error("read", error))?;
-        entries
-            .into_iter()
-            .map(|(id, value)| self.decoded(id, value))
-            .collect()
     }
 
     fn decoded<V>(
@@ -375,7 +393,12 @@ impl FencedIndexedStream {
     /// key once it holds nothing: only while it is still empty, and the writer generation stays
     /// behind, so a newer owner's or a concurrent writer's entries are never removed and this
     /// owner can keep writing the key. Returns how many entries remain. A refusal removes nothing.
-    pub async fn drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
+    /// With `claim`, the trim lands only while the agent's archive write claim still holds it.
+    pub async fn drop_prefix(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: Option<&ArchiveClaim>,
+    ) -> Result<u64, OplogError> {
         let labels = self.labels;
         let dropped_id: u64 = last_dropped_id.into();
         let shard_epoch = self.shard_epoch;
@@ -388,9 +411,23 @@ impl FencedIndexedStream {
                 let ns = self.namespace.clone();
                 let key = self.key.clone();
                 async move {
-                    is.with(labels.svc, "drop_prefix")
-                        .drop_prefix(ns, &key, dropped_id, shard_epoch)
-                        .await
+                    match claim {
+                        Some(claim) => {
+                            is.drop_prefix_if_archive_claim(
+                                ns,
+                                &key,
+                                dropped_id,
+                                shard_epoch,
+                                claim.bytes(),
+                            )
+                            .await
+                        }
+                        None => is
+                            .with(labels.svc, "drop_prefix")
+                            .drop_prefix(ns, &key, dropped_id, shard_epoch)
+                            .await
+                            .map(|()| true),
+                    }
                 }
             },
         )
@@ -398,8 +435,10 @@ impl FencedIndexedStream {
         if shard_epoch.is_some() {
             record_epoch_verdict("archive_drop_prefix", &trimmed);
         }
-        if let Err(error) = trimmed {
-            return Err(self.write_error("drop the prefix of", error));
+        match trimmed {
+            Ok(true) => {}
+            Ok(false) => return Err(self.claim_changed("drop the prefix of")),
+            Err(error) => return Err(self.write_error("drop the prefix of", error)),
         }
         let remaining = self
             .length()
@@ -439,9 +478,51 @@ impl FencedIndexedStream {
         Ok(remaining)
     }
 
-    /// Deletes the key and its recorded generation, whatever epoch recorded it. For deleting the
-    /// agent, which runs after the fenced delete of its primary oplog.
-    pub async fn delete(&self) -> Result<(), OplogArchiveError> {
+    /// Deletes the key and its recorded generation, only while the generation is this stream's
+    /// epoch, for a release of the oplog rows of an agent whose key the caller found empty. A
+    /// stream without an epoch refuses: without the check it could remove a newer owner's key. A
+    /// newer owner's record refuses too, and latches.
+    pub async fn release(&self) -> Result<(), OplogError> {
+        let labels = self.labels;
+        let shard_epoch = self.shard_epoch.ok_or_else(|| {
+            OplogError::Maintenance(format!(
+                "cannot release {} of {} without an owning epoch",
+                labels.what, self.agent_id
+            ))
+        })?;
+        self.refuse_if_fenced()?;
+        let deleted = retry_storage_op(
+            &self.retry_config,
+            &format!("{}_release", labels.op),
+            &self.key,
+            || {
+                let is = self.indexed_storage.clone();
+                let ns = self.namespace.clone();
+                let key = self.key.clone();
+                async move {
+                    is.with(labels.svc, "release")
+                        .delete_with_epoch(ns, &key, Some(shard_epoch))
+                        .await
+                }
+            },
+        )
+        .await;
+        match deleted {
+            Ok(()) => Ok(()),
+            Err(error @ IndexedStorageError::Fenced { .. }) => Err(self.latch(error)),
+            Err(error) => Err(self.write_error("release", error)),
+        }
+    }
+
+    /// Deletes the key and its recorded generation. With `Some(epoch)` it first records the epoch
+    /// (the monotonic compare-and-set of an open; a release or an executor that never opened the
+    /// key at this epoch left no such record), then deletes only while the record is exactly that
+    /// epoch; a newer owner's record refuses with `OplogError::Fenced`, deleting nothing. `None`
+    /// deletes whatever epoch recorded it.
+    pub async fn delete(&self, expected_epoch: Option<ShardEpoch>) -> Result<(), OplogError> {
+        if let Some(shard_epoch) = expected_epoch {
+            self.record_epoch(shard_epoch).await?;
+        }
         let labels = self.labels;
         retry_storage_op(
             &self.retry_config,
@@ -453,13 +534,39 @@ impl FencedIndexedStream {
                 let key = self.key.clone();
                 async move {
                     is.with(labels.svc, "delete")
-                        .delete_with_epoch(ns, &key, None)
+                        .delete_with_epoch(ns, &key, expected_epoch)
                         .await
                 }
             },
         )
         .await
-        .map_err(|error| self.read_error("delete", error))
+        .map_err(|error| self.write_error("delete", error))
+    }
+
+    /// Records `shard_epoch` on the key as an open does; a newer record refuses and latches.
+    pub async fn record_epoch(&self, shard_epoch: ShardEpoch) -> Result<(), OplogError> {
+        let svc_name = epoch_record_service(&self.namespace);
+        retry_storage_op(&self.retry_config, "set_key_epoch", &self.key, || {
+            let storage = self.indexed_storage.clone();
+            let namespace = self.namespace.clone();
+            let key = self.key.clone();
+            async move {
+                storage
+                    .set_key_epoch(svc_name, "set_key_epoch", namespace, &key, shard_epoch)
+                    .await
+            }
+        })
+        .await
+        .map_err(|error| self.write_error("record the epoch of", error))
+    }
+
+    /// A guarded write that found the agent's archive write claim changed, by a takeover or the
+    /// agent's delete. It wrote nothing.
+    fn claim_changed(&self, action: &str) -> OplogError {
+        OplogError::Maintenance(format!(
+            "failed to {action} {} for {}: its archive write claim changed",
+            self.labels.what, self.agent_id
+        ))
     }
 
     /// Describes a failed read, keeping whether a later read can pass.
@@ -511,7 +618,7 @@ pub(crate) async fn scan_type_streams(
     cursor: ScanCursor,
     count: u64,
     meta: impl Fn(AgentMode) -> IndexedStorageMetaNamespace,
-) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
+) -> Result<ScanPage, WorkerExecutorError> {
     let state = decode_scan_cursor(&cursor, modes)?;
     let namespace = meta(state.mode);
     let prefix = OwnedAgentId::type_storage_key_prefix(*environment_id, type_id);
@@ -534,9 +641,10 @@ pub(crate) async fn scan_type_streams(
     )
     .await?;
 
-    let next_cursor = next_scan_cursor(state, modes, next_resume)?;
-    Ok((
-        next_cursor,
-        PrimaryOplogService::owned_agent_ids_of_keys(environment_id, keys),
-    ))
+    // Each key is the stream of one agent.
+    Ok(ScanPage {
+        cursor: next_scan_cursor(state, modes, next_resume)?,
+        examined_keys: keys.len() as u64,
+        agent_ids: PrimaryOplogService::owned_agent_ids_of_keys(environment_id, keys),
+    })
 }

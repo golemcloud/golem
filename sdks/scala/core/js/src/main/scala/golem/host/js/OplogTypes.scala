@@ -642,6 +642,7 @@ sealed trait JsLogParameters extends js.Object {
 sealed trait JsActivatePluginParameters extends js.Object {
   def timestamp: JsDatetime                   = js.native
   def plugin: JsPluginInstallationDescription = js.native
+  def requester: JsPublicCaller               = js.native
 }
 
 // --- DeactivatePluginParameters ---
@@ -650,6 +651,7 @@ sealed trait JsActivatePluginParameters extends js.Object {
 sealed trait JsDeactivatePluginParameters extends js.Object {
   def timestamp: JsDatetime                   = js.native
   def plugin: JsPluginInstallationDescription = js.native
+  def requester: JsPublicCaller               = js.native
 }
 
 // --- RevertParameters ---
@@ -659,14 +661,48 @@ sealed trait JsRevertParameters extends js.Object {
   def timestamp: JsDatetime        = js.native
   def droppedRegion: JsOplogRegion = js.native
   def restoredRevision: js.BigInt  = js.native
+  def requester: JsPublicCaller    = js.native
+}
+
+// --- InterruptedParameters ---
+
+@js.native
+sealed trait JsInterruptedParameters extends js.Object {
+  def timestamp: JsDatetime                 = js.native
+  def requester: js.UndefOr[JsPublicCaller] = js.native
+}
+
+// --- ResumedParameters ---
+
+@js.native
+sealed trait JsResumedParameters extends js.Object {
+  def timestamp: JsDatetime                 = js.native
+  def requester: js.UndefOr[JsPublicCaller] = js.native
+}
+
+// --- SimulatedCrashParameters ---
+
+@js.native
+sealed trait JsSimulatedCrashParameters extends js.Object {
+  def timestamp: JsDatetime     = js.native
+  def requester: JsPublicCaller = js.native
+}
+
+// --- ResumeRequestedParameters ---
+
+@js.native
+sealed trait JsResumeRequestedParameters extends js.Object {
+  def timestamp: JsDatetime     = js.native
+  def requester: JsPublicCaller = js.native
 }
 
 // --- CancelPendingInvocationParameters ---
 
 @js.native
 sealed trait JsCancelPendingInvocationParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def invocationId: JsUuid  = js.native
+  def timestamp: JsDatetime                 = js.native
+  def invocationId: JsUuid                  = js.native
+  def requester: js.UndefOr[JsPublicCaller] = js.native
 }
 
 // --- BeginRemoteTransactionParameters ---
@@ -708,6 +744,12 @@ sealed trait JsSnapshotParameters extends js.Object {
 sealed trait JsSnapshotConfirmedParameters extends js.Object {
   def timestamp: JsDatetime      = js.native
   def filesystemSnapshot: String = js.native
+}
+
+@js.native
+sealed trait JsPeriodicSnapshotRejectionsParameters extends js.Object {
+  def timestamp: JsDatetime        = js.native
+  def indexes: js.Array[js.BigInt] = js.native
 }
 
 // --- SecretStandInCreatedParameters ---

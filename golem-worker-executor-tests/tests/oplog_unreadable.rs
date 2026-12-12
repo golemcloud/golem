@@ -36,7 +36,8 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::worker::UpdateRecord;
 use golem_common::model::{
-    AgentId, AgentStatus, IdempotencyKey, OwnedAgentId, ScanCursor, ShardAssignment, ShardId,
+    AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, OwnedAgentId, ScanCursor,
+    ShardAssignment, ShardId,
 };
 use golem_common::{agent_key, data_value};
 use golem_service_base::replayable_stream::ErasedReplayableStream;
@@ -108,6 +109,7 @@ async fn an_unknown_primary_version_fails_only_its_agent_and_a_cache_version_is_
         configure: Some(Arc::new(move |runtime| {
             runtime.oplog = config.clone();
             runtime.suspend.suspend_after = Duration::from_secs(300);
+            runtime.agent_status_flush.enabled = false;
         })),
         ..Default::default()
     };
@@ -918,48 +920,18 @@ async fn archived_keyed_agents_resolve_by_key_and_by_id_from_their_oplog(
     // Archiving removes the caches only when its last action moves the whole oplog to the last
     // layer, so wait for every archive action, due or not.
     wait_until_archive_actions_finish(deps, &context).await?;
-    // Nothing reads the agents from here on: a metadata read or an identity resolution would
-    // write the caches again.
     executor.shutdown_and_wait_for_invocation_loops().await?;
     drop(executor);
+    assert_no_cached_state(deps, &context, &agents).await?;
 
-    let kv = SqliteKeyValueStorage::configured(&sqlite_storage_config(deps, &context)).await?;
-    for (agent_id, fingerprint) in &agents {
-        for namespace in [
-            KeyValueStorageNamespace::AgentStatus {
-                owned_agent_id: agent_id.clone(),
-                fingerprint: *fingerprint,
-            },
-            KeyValueStorageNamespace::AgentStatusCheckpoint {
-                owned_agent_id: agent_id.clone(),
-                fingerprint: *fingerprint,
-            },
-            KeyValueStorageNamespace::AgentInvocationResultIndex {
-                owned_agent_id: agent_id.clone(),
-                fingerprint: *fingerprint,
-            },
-        ] {
-            let cached = kv.keys("test", "archive", namespace.clone()).await?;
-            assert!(
-                cached.is_empty(),
-                "{namespace:?} is still cached for an archived agent: {cached:?}"
-            );
-        }
-        // The agent-mode hint key of `DefaultWorkerService::agent_mode_key`.
-        let agent_mode_key = format!("worker:agent_mode:{}", agent_id.storage_key());
-        assert!(
-            !kv.exists(
-                "test",
-                "archive",
-                KeyValueStorageNamespace::Worker {
-                    owned_agent_id: agent_id.clone(),
-                },
-                &agent_mode_key,
-            )
-            .await?,
-            "the agent mode of {agent_id} is still cached"
-        );
+    // A cold metadata read folds the status from the oplog and writes nothing back.
+    let executor = start_with_oplog_config(deps, &context, Some(archiving_config())).await?;
+    for (agent_id, _) in &agents {
+        executor.get_worker_metadata(agent_id).await?;
     }
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    assert_no_cached_state(deps, &context, &agents).await?;
 
     let executor = start_with_oplog_config(deps, &context, Some(archiving_config())).await?;
     let [first, second, _] = &agents[..] else {
@@ -1023,6 +995,43 @@ fn blob_archiving_config() -> OplogConfig {
     }
 }
 
+/// Asserts that the key-value storage keeps no derived cache of the archived agents.
+async fn assert_no_cached_state(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    agents: &[(OwnedAgentId, AgentFingerprint)],
+) -> anyhow::Result<()> {
+    let kv = SqliteKeyValueStorage::configured(&sqlite_storage_config(deps, context)).await?;
+    for (agent_id, fingerprint) in agents {
+        let owned_agent_id = agent_id.clone();
+        let fingerprint = *fingerprint;
+        for namespace in [
+            KeyValueStorageNamespace::AgentStatus {
+                owned_agent_id: owned_agent_id.clone(),
+                fingerprint,
+            },
+            KeyValueStorageNamespace::AgentStatusCheckpoint {
+                owned_agent_id: owned_agent_id.clone(),
+                fingerprint,
+            },
+            KeyValueStorageNamespace::AgentInvocationResultIndex {
+                owned_agent_id: owned_agent_id.clone(),
+                fingerprint,
+            },
+            KeyValueStorageNamespace::AgentDurableStreamSessionIndex {
+                owned_agent_id,
+                fingerprint,
+            },
+        ] {
+            let cached = kv.keys("test", "archive", namespace.clone()).await?;
+            assert!(
+                cached.is_empty(),
+                "{namespace:?} is still cached for an archived agent: {cached:?}"
+            );
+        }
+    }
+    Ok(())
+}
 #[test]
 #[timeout("2 minutes")]
 async fn an_ephemeral_constructor_completes_while_its_archive_write_is_pending(
@@ -1097,6 +1106,7 @@ const ARCHIVE_UNKNOWN_VERSION: u8 = 3;
 struct ArchiveFault {
     agent_path: OnceLock<String>,
     mode: AtomicU8,
+    injected_mode: AtomicU8,
     history_end: AtomicU64,
     unavailable_read: tokio::sync::Notify,
     write_release: Option<tokio_util::sync::CancellationToken>,
@@ -1105,17 +1115,24 @@ struct ArchiveFault {
 
 impl ArchiveFault {
     fn fail_history(&self, mode: u8, history_end: OplogIndex) {
+        self.injected_mode.store(ARCHIVE_UP, Ordering::SeqCst);
         self.history_end
             .store(u64::from(history_end), Ordering::SeqCst);
         self.mode.store(mode, Ordering::SeqCst);
     }
 
     fn restore(&self) {
+        assert_eq!(
+            self.injected_mode.load(Ordering::SeqCst),
+            self.mode.load(Ordering::SeqCst),
+            "the selected archive read fault must fire before restoring reads"
+        );
         self.mode.store(ARCHIVE_UP, Ordering::SeqCst);
     }
 
     async fn observe_write(&self, namespace: &BlobStorageNamespace, data: &[u8]) {
-        if !matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }) {
+        // Reservations are empty and retired reservations contain one marker byte.
+        if !matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }) || data.len() <= 1 {
             return;
         }
         let entries = golem_common::serialization::deserialize::<CompressedOplogChunk>(data)
@@ -1157,28 +1174,37 @@ impl ArchiveFault {
         {
             return None;
         }
-        // Archived chunk objects are named `<last index>-<uuid>`.
+        // Archived chunk objects are named `chunk-<first index>-<last index>-<uuid>`.
         let chunk_end = path
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| name.split('-').next())
+            .and_then(|name| name.strip_prefix("chunk-"))
+            .and_then(|name| name.split_once('-'))
+            .and_then(|(_, rest)| rest.split_once('-'))
+            .map(|(index, _)| index)
             .and_then(|index| index.parse::<u64>().ok());
         if chunk_end.is_none_or(|end| end > self.history_end.load(Ordering::SeqCst)) {
             return None;
         }
-        match self.mode.load(Ordering::SeqCst) {
+        let mode = self.mode.load(Ordering::SeqCst);
+        match mode {
             ARCHIVE_UNAVAILABLE => {
+                self.injected_mode.store(mode, Ordering::SeqCst);
                 self.unavailable_read.notify_one();
                 Some(Err(anyhow::anyhow!(
                     "injected 503: the oplog archive is down"
                 )))
             }
             ARCHIVE_CORRUPT => {
+                self.injected_mode.store(mode, Ordering::SeqCst);
                 let mut bytes = vec![golem_common::serialization::SERIALIZATION_VERSION_V3];
                 bytes.extend_from_slice(b"not a compressed oplog chunk");
                 Some(Ok(Some(bytes)))
             }
-            ARCHIVE_UNKNOWN_VERSION => Some(Ok(Some(b"not a compressed oplog chunk".to_vec()))),
+            ARCHIVE_UNKNOWN_VERSION => {
+                self.injected_mode.store(mode, Ordering::SeqCst);
+                Some(Ok(Some(b"not a compressed oplog chunk".to_vec())))
+            }
             _ => None,
         }
     }
@@ -1188,6 +1214,20 @@ impl ArchiveFault {
 /// the decorator wraps.
 #[async_trait::async_trait]
 impl BlobStorageDecorator for ArchiveFault {
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        validator: &str,
+        chunk: &[u8],
+    ) -> anyhow::Result<bool> {
+        self.observe_write(namespace, chunk).await;
+        inner
+            .replace_archive_chunk_reservation_at(namespace, path, validator, chunk)
+            .await
+    }
+
     async fn get_raw_at(
         &self,
         inner: &WrappedBlobStorage,

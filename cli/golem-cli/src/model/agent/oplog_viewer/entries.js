@@ -82,6 +82,19 @@ function dft(d) {
   );
 }
 const span = (cls, ...k) => h('span', { class: cls }, ...k);
+// A control records its original requester and its immediate requester when they differ.
+function principalText(pr) {
+  if (!pr) return '';
+  if (isReportNode(pr)) return fieldText(pr, 60);
+  return pr.kind + (pr.pair ? ` ${pr.pair.subject} (${pr.pair.issuer})` : '');
+}
+function requesterText(r) {
+  if (!r) return '';
+  if (isReportNode(r)) return ' · requested by ' + fieldText(r, 80);
+  const original = principalText(r.original);
+  const immediate = principalText(r.immediate);
+  return ' · requested by ' + original + (immediate !== original ? ' via ' + immediate : '');
+}
 const arrow = () => span('arrow', '→');
 
 function summary(e) {
@@ -189,9 +202,18 @@ function summary(e) {
           'invocation id ' +
             (EXPORT
               ? fieldText(p.invocationId)
-              : (p.invocationId && p.invocationId.value) || p.invocationId)
+              : (p.invocationId && p.invocationId.value) || p.invocationId) +
+            requesterText(p.requester)
         ),
       ];
+    case 'Interrupted':
+    case 'Resumed':
+      return [
+        span('val', p.requester ? requesterText(p.requester).replace(/^ · /, '') : 'internal'),
+      ];
+    case 'SimulatedCrash':
+    case 'ResumeRequested':
+      return [span('val', requesterText(p.requester).replace(/^ · /, ''))];
     case 'Error':
       return [
         span(
@@ -211,6 +233,7 @@ function summary(e) {
           'val',
           `dropped #${idxOf(p.droppedRegion.start)} … #${idxOf(p.droppedRegion.end)} · reverted to #${idxOf(p.droppedRegion.start) - 1}`
         ),
+        span('val', requesterText(p.requester)),
       ];
     case 'BeginRemoteTransaction':
       return [
@@ -282,10 +305,17 @@ function summary(e) {
     case 'ActivatePlugin':
     case 'DeactivatePlugin':
       if (isReportNode(p.plugin))
-        return [span('fn', 'plugin'), span('val', ' ' + fieldText(p.plugin))];
+        return [
+          span('fn', 'plugin'),
+          span('val', ' ' + fieldText(p.plugin) + requesterText(p.requester)),
+        ];
       return [
         span('fn', p.plugin.pluginName),
-        span('val', ` v${p.plugin.pluginVersion} · priority ${idxOf(p.plugin.pluginPriority)}`),
+        span(
+          'val',
+          ` v${p.plugin.pluginVersion} · priority ${idxOf(p.plugin.pluginPriority)}` +
+            requesterText(p.requester)
+        ),
       ];
     case 'OplogProcessorCheckpoint':
       return [
@@ -311,6 +341,14 @@ function summary(e) {
       ];
     case 'SnapshotConfirmed':
       return [span('val', 'fs snapshot ' + fieldText(p.filesystemSnapshot))];
+    case 'PeriodicSnapshotRejections':
+      return [
+        span(
+          'val',
+          'indexes ' +
+            (Array.isArray(p.indexes) ? p.indexes.map(idxOf).join(', ') : fieldText(p.indexes))
+        ),
+      ];
     case 'SpanClosed':
       return [
         span(

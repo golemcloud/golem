@@ -550,6 +550,9 @@ impl Default for InvocationExecutionState {
 pub struct Invocations {
     loop_key: InvocationKey,
     entries: HashMap<InvocationKey, InvocationExecutionState>,
+    /// The anchor and the import ordinals of each invocation whose entry closed while its tasks
+    /// can still make guest calls; see [`Self::closed_numbering`].
+    closed_numbering: HashMap<InvocationKey, (OplogIndex, ImportOrdinals)>,
 }
 
 impl Default for Invocations {
@@ -557,6 +560,7 @@ impl Default for Invocations {
         Self {
             loop_key: InvocationKey::AgentLevel,
             entries: HashMap::from([(InvocationKey::AgentLevel, Default::default())]),
+            closed_numbering: HashMap::new(),
         }
     }
 }
@@ -589,6 +593,7 @@ impl Invocations {
         for existing in ended {
             self.close(existing);
         }
+        self.closed_numbering.remove(&key);
         self.loop_key = key;
         if key == InvocationKey::AgentLevel {
             return;
@@ -635,6 +640,10 @@ impl Invocations {
         if let Some(mut entry) = self.entries.remove(&key) {
             entry.tail_work.close();
             entry.in_flight = false;
+            if let Some(anchor) = entry.start_index.filter(|index| *index != OplogIndex::NONE) {
+                self.closed_numbering
+                    .insert(key, (anchor, entry.import_ordinals.clone()));
+            }
             let agent_level = self
                 .entries
                 .get_mut(&InvocationKey::AgentLevel)
@@ -715,6 +724,36 @@ impl Invocations {
                 .filter(|key| self.is_open(*key))
                 .unwrap_or(self.loop_key),
         }
+    }
+
+    /// The anchor and the import ordinals of `attributed` when it is an invocation whose entry
+    /// closed. Its work that resumes after it settled still belongs to it, so its guest calls
+    /// continue its own numbering. [`Self::key`] counts such work as the invocation the loop runs
+    /// or last ran, which depends on scheduling.
+    pub fn closed_numbering(
+        &self,
+        attributed: Option<InvocationKey>,
+    ) -> Option<(OplogIndex, &ImportOrdinals)> {
+        let key = attributed.filter(|key| !self.is_open(*key))?;
+        self.closed_numbering
+            .get(&key)
+            .map(|(anchor, ordinals)| (*anchor, ordinals))
+    }
+
+    /// The invocation that owns what the guest calls of `attributed` open, such as custom
+    /// durable invocations and their scopes: `attributed` while it is a closed invocation whose
+    /// calls continue its own numbering ([`Self::closed_numbering`]), otherwise [`Self::key`].
+    pub fn owner_key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
+        match attributed {
+            Some(key) if self.closed_numbering(Some(key)).is_some() => key,
+            attributed => self.key(attributed),
+        }
+    }
+
+    /// Forgets the numbering of the closed invocations that `keep` does not keep: those whose
+    /// tasks all exited, so that no guest call of theirs can start anymore.
+    pub fn retain_closed_numbering(&mut self, keep: impl Fn(InvocationKey) -> bool) {
+        self.closed_numbering.retain(|key, _| keep(*key));
     }
 
     /// The key of the entry that `attributed` reads: the entry of [`Self::key`] while it is

@@ -15,6 +15,7 @@
 mod agent_config;
 mod api;
 mod audit_staging;
+mod call_tree;
 mod capabilities;
 mod custom_api;
 mod environment_probe;
@@ -131,7 +132,10 @@ async fn deps_for(db_type: DbType) -> EnvBasedTestDependencies {
     Tracing::init();
 
     let deps = EnvBasedTestDependencies::new(EnvBasedTestDependenciesConfig {
-        worker_executor_cluster_size: 3,
+        worker_executor_cluster_size: match db_type {
+            DbType::Sqlite => 1,
+            DbType::Postgres => 3,
+        },
         db_type,
         ..EnvBasedTestDependenciesConfig::new()
     })
@@ -238,8 +242,11 @@ mod supported_settings {
     ) -> EnvBasedTestDependenciesConfig {
         EnvBasedTestDependenciesConfig {
             service_inputs: TestServiceInputs::SupportedSettings,
+            worker_executor_cluster_size: match db_type {
+                DbType::Sqlite => 1,
+                DbType::Postgres => 3,
+            },
             db_type,
-            worker_executor_cluster_size: 3,
             redis_port: base,
             registry_http_port: base + 1,
             registry_grpc_port: base + 2,

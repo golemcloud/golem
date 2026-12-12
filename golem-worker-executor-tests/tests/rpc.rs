@@ -38,14 +38,16 @@ use golem_common::model::caller::Caller;
 use golem_common::model::card::{AgentResourcePattern, AgentVerb};
 use golem_common::model::component::{ComponentDto, ComponentId};
 use golem_common::model::durable_stream::{
-    SessionStreamRole, StreamAttachmentFinalizationReason, StreamEndpointSide, StreamError,
-    StreamId, StreamItemsPayload, StreamItemsRecord, StreamRecordReference, StreamSessionRecord,
-    StreamTerminal, StreamTerminalAuthor as RecordedTerminalAuthor, StreamTerminalOrigin,
-    StreamTerminalRecord,
+    AttachmentId, AttemptId, ResumeAttemptDescriptor, SessionStreamRole,
+    StreamAttachmentFinalizationReason, StreamEndpointSide, StreamError, StreamId,
+    StreamItemsPayload, StreamItemsRecord, StreamRecordReference, StreamResumeOperation,
+    StreamSessionKey, StreamSessionRecord, StreamTerminal,
+    StreamTerminalAuthor as RecordedTerminalAuthor, StreamTerminalOrigin, StreamTerminalRecord,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::payload::HostRequestGolemRpcInvoke;
+use golem_common::model::oplog::payload::HostResponseGolemRpcResolvedAgentType;
 use golem_common::model::oplog::{
     OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
     PublicSpanOutcome,
@@ -111,6 +113,7 @@ mod kept_handle_deleting_child;
 mod replay_barrier_probe;
 mod task_updates;
 mod transient_remote_failures;
+mod type_resolution;
 mod wake_rpc_waiters;
 mod websocket_crash_probe;
 
@@ -789,7 +792,15 @@ async fn raw_rpc_suspension_case(
 ) -> anyhow::Result<()> {
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let recorded_attempts = attempts.clone();
+    let type_lookups = Arc::new(Mutex::new(Vec::new()));
+    let recorded_type_lookups = type_lookups.clone();
     let overrides = TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new(move |inner| {
+            Arc::new(type_resolution::TypeResolutionComponents {
+                inner,
+                lookups: recorded_type_lookups.clone(),
+            })
+        })),
         configure: Some(Arc::new(|config| {
             config.suspend.rpc_suspend_after = Duration::from_secs(2);
             config.suspend.rpc_poll_after = Duration::from_secs(1);
@@ -808,18 +819,25 @@ async fn raw_rpc_suspension_case(
         component,
         ..
     } = ExecutorTest::start_with_overrides(deps, last_unique_id, fixture, overrides).await?;
+    let provider = executor
+        .component_dep(&executor.context.default_environment_id, fixture)
+        .name("rpc-resolution-provider")
+        .unique()
+        .store()
+        .await?;
+    // The discovery wrapper prefers the newest revision. Keep the provider ahead of the caller
+    // so both deployments can declare these types without sharing a component identity.
+    let provider = executor
+        .update_component(&provider.id, &fixture.wasm_name)
+        .await?;
+    assert_ne!(provider.id, component.id);
     let target_name = "raw-rpc-target";
     let target_id = agent_key!("RpcBlockingCounter", target_name);
     let target = executor
-        .start_agent(&component.id, target_id.clone())
+        .start_agent(&provider.id, target_id.clone())
         .await?;
     let promise = executor
-        .invoke_and_await_typed::<PromiseId>(
-            &component,
-            &target_id,
-            "create_promise",
-            data_value!(),
-        )
+        .invoke_and_await_typed::<PromiseId>(&provider, &target_id, "create_promise", data_value!())
         .await?;
     if !suspend {
         executor
@@ -868,7 +886,7 @@ async fn raw_rpc_suspension_case(
     }
 
     let count = executor
-        .invoke_and_await_typed::<u64>(&component, &target_id, "get_value", data_value!())
+        .invoke_and_await_typed::<u64>(&provider, &target_id, "get_value", data_value!())
         .await?;
 
     // The target ran the call once, and every attempt carried the same key.
@@ -900,29 +918,95 @@ async fn raw_rpc_suspension_case(
         let recorded_span_ids = converted_rpc_span_ids(&caller_oplog);
         let attempts_before = attempts.lock().unwrap().len();
 
+        let resolution = caller_oplog.starts_of("golem::rpc::wasm-rpc::resolve-agent-type");
+        assert_eq!(resolution.len(), 1);
+        assert!(
+            caller_oplog
+                .starts_of("golem::agent::get_agent_type")
+                .is_empty(),
+            "typed RPC must not record a reflection call"
+        );
+        let recorded = caller_oplog
+            .call(resolution[0].oplog_index)
+            .end_response::<HostResponseGolemRpcResolvedAgentType>()?
+            .result
+            .map_err(anyhow::Error::msg)?
+            .expect("target type exists");
+        assert_eq!(
+            recorded.agent_type_name,
+            AgentTypeName("RpcBlockingCounter".into())
+        );
+        assert_eq!(recorded.implemented_by.component_id, provider.id);
+        assert_eq!(
+            recorded.implemented_by.component_revision,
+            provider.revision
+        );
+
+        // Redeploy without changing the caller's revision. Completed resolution must keep
+        // the old selection, while the new invocation resolves the new deployment.
+        let updated = executor
+            .update_component(&provider.id, &fixture.wasm_name)
+            .await?;
         let executor = executor.restart(Teardown::Drop).await?;
-        // A fresh invocation forces reconstruction; looking up the original key can return
-        // its stored result without running the caller's guest again.
+        type_lookups.lock().unwrap().clear();
+        // A fresh invocation forces reconstruction rather than returning a stored result.
+        // Address the caller by ID to exclude keyed ingress discovery from the trace.
         let result = within(
             RESULT_TIMEOUT,
             "the fresh invocation on the restarted executor",
-            executor.invoke_and_await_agent(
+            executor.invoke_and_await_agent_by_id(
                 &component,
-                &caller_id,
+                &caller,
+                None,
                 "await_counter",
                 data_value!(target_name, promise),
             ),
         )
         .await;
+        let value = result
+            .map_err(|_| anyhow!("completed caller history did not replay"))??
+            .into_typed::<u64>()?;
+        {
+            use type_resolution::TypeResolutionLookup;
+            let lookups = type_lookups.lock().unwrap();
+            assert_eq!(
+                lookups
+                    .iter()
+                    .filter(|lookup| matches!(lookup, TypeResolutionLookup::Discovery))
+                    .count(),
+                1,
+                "only the fresh invocation may discover the deployed type: {lookups:?}"
+            );
+            let fresh_discovery = lookups
+                .iter()
+                .position(|lookup| matches!(lookup, TypeResolutionLookup::Discovery))
+                .expect("the fresh invocation resolves the current deployment");
+            let historical_revisions: Vec<_> = lookups[..fresh_discovery]
+                .iter()
+                .filter_map(|lookup| match lookup {
+                    TypeResolutionLookup::Metadata(id, revision) if *id == provider.id => {
+                        Some(*revision)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !historical_revisions.is_empty(),
+                "RPC replay must read provider metadata independently of caller acquisition: {lookups:?}"
+            );
+            assert!(
+                historical_revisions
+                    .iter()
+                    .all(|revision| *revision == Some(provider.revision)),
+                "reconstruction must load the recorded revision before fresh discovery: {lookups:?}"
+            );
+        }
         let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
         eprintln!("Caller after fresh invocation on restarted executor:");
         print_rpc_memory_oplog(&oplog);
         eprintln!("RPC attempts after restart: {:?}", attempts.lock().unwrap());
-        let value = result
-            .map_err(|_| anyhow!("completed caller history did not replay"))??
-            .into_typed::<u64>()?;
         let count = executor
-            .invoke_and_await_typed::<u64>(&component, &target_id, "get_value", data_value!())
+            .invoke_and_await_typed::<u64>(&provider, &target_id, "get_value", data_value!())
             .await?;
 
         // The replayed history dispatched only the fresh call, and kept its span identities.
@@ -935,6 +1019,23 @@ async fn raw_rpc_suspension_case(
         assert_eq!(
             count, 14,
             "replaying the completed call must not repeat its effect"
+        );
+        let resolutions = oplog.starts_of("golem::rpc::wasm-rpc::resolve-agent-type");
+        assert_eq!(
+            resolutions.len(),
+            2,
+            "completed replay must not record another resolution"
+        );
+        let fresh = oplog
+            .call(resolutions[1].oplog_index)
+            .end_response::<HostResponseGolemRpcResolvedAgentType>()?
+            .result
+            .map_err(anyhow::Error::msg)?
+            .expect("target type still exists");
+        assert_eq!(fresh.implemented_by.component_revision, updated.revision);
+        assert_ne!(
+            fresh.implemented_by.component_revision,
+            recorded.implemented_by.component_revision
         );
         assert_converted_rpc_span_lifecycle(&oplog, 2);
         assert_eq!(
@@ -5469,6 +5570,371 @@ async fn handle_await_of_a_queued_streaming_invocation_keeps_its_stream_handles(
         handle_result.component_revision,
         Some(component.revision.get())
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn queued_scalar_session_keeps_its_projection_across_execution_retirement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    queued_scalar_projection_retirement(last_unique_id, deps, agent_rpc_rust, false).await
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn resumed_queued_scalar_session_keeps_its_projection_across_execution_retirement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    queued_scalar_projection_retirement(last_unique_id, deps, agent_rpc_rust, true).await
+}
+
+async fn queued_scalar_projection_retirement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    agent_rpc_rust: &PrecompiledComponent,
+    resume: bool,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let target = executor
+        .start_agent(
+            &component.id,
+            agent_key!("StreamingRpcTarget", format!("queued-projection-{resume}")),
+        )
+        .await?;
+    let caller = crate::agent::keyed_agent_id(
+        component.environment_id,
+        &agent_key!("StreamingRpcCaller", "queued-projection"),
+    );
+    let fingerprint = executor.get_worker_metadata(&target).await?.fingerprint;
+    let holding = origin_observer_start(
+        &executor,
+        &component,
+        &target,
+        &caller,
+        "StreamingRpcCaller",
+        fingerprint.0,
+        &IdempotencyKey::fresh(),
+        "consume",
+    );
+    let (holding_tx, mut holding_rx, holding) = open_raw_session(&executor, holding).await?;
+    let active = executor.active_agent(&target).await.unwrap();
+    let worker = active.primary();
+    let mut start = origin_observer_start(
+        &executor,
+        &component,
+        &target,
+        &caller,
+        "StreamingRpcCaller",
+        fingerprint.0,
+        &IdempotencyKey::fresh(),
+        "ping",
+    );
+    start.input = Some(
+        data_value!()
+            .value()
+            .clone()
+            .try_into()
+            .map_err(anyhow::Error::msg)?,
+    );
+    let mut opening = InvocationRequest {
+        request: Some(invocation_request::Request::Start(start.clone())),
+    };
+    let (mut frames, receiver) = mpsc::channel(8);
+    frames.send(opening.clone()).await?;
+    let mut responses = executor
+        .client
+        .clone()
+        .invoke_agent_session(ReceiverStream::new(receiver))
+        .await?
+        .into_inner();
+    let mut state = InvocationSessionState::default();
+    state
+        .validate_trusted_request(&opening)
+        .map_err(anyhow::Error::msg)?;
+    let response = responses
+        .message()
+        .await?
+        .expect("queued scalar acceptance");
+    state
+        .validate_response(&response)
+        .map_err(anyhow::Error::msg)?;
+    let Some(invocation_response::Response::Accepted(mut accepted)) = response.response else {
+        anyhow::bail!("expected queued scalar acceptance: {response:?}");
+    };
+    assert!(accepted.component_revision.is_none());
+    assert!(accepted.stream_mappings.is_empty());
+    let session_key = StreamSessionKey {
+        callee_environment_id: component.environment_id,
+        callee: target.agent_id,
+        callee_fingerprint: fingerprint,
+        idempotency_key: accepted.idempotency_key.unwrap().into(),
+    };
+    if resume {
+        drop(frames);
+        drop(responses);
+        // The original Start handler must finish cleanup before the Resume handler can
+        // be the sole authority reader of this prepared scalar session.
+        within(
+            GATE_TIMEOUT,
+            "the original scalar attachment to detach",
+            async {
+                loop {
+                    let oplog = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+                    if oplog.into_iter().any(|entry| {
+                        matches!(entry.entry, PublicOplogEntry::StreamSession(session)
+                            if matches!(StreamSessionRecord::from_value(session.record.value()),
+                                Ok(StreamSessionRecord::Detached(record))
+                                    if record.session_key == session_key.idempotency_key
+                                        && record.epoch == accepted.epoch))
+                    }) {
+                        return anyhow::Ok(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await??;
+        opening = InvocationRequest {
+            request: Some(invocation_request::Request::ResumeAttach(ResumeAttach {
+                idempotency_key: accepted.idempotency_key,
+                agent_id: accepted.agent_id,
+                environment_id: start.environment_id,
+                attachment_id: accepted.attachment_id,
+                attempt_id: Some(uuid::Uuid::new_v4().into()),
+                expected_callee_fingerprint: start.expected_callee_fingerprint,
+                expected_epoch: accepted.epoch,
+                operation: ResumeOperation::Resume as i32,
+                cursors: Vec::new(),
+                auth_ctx: start.auth_ctx.clone(),
+                caller: start.caller.clone(),
+            })),
+        };
+        let (resumed_frames, receiver) = mpsc::channel(8);
+        frames = resumed_frames;
+        frames.send(opening.clone()).await?;
+        responses = executor
+            .client
+            .clone()
+            .invoke_agent_session(ReceiverStream::new(receiver))
+            .await?
+            .into_inner();
+        state = InvocationSessionState::default();
+        state
+            .validate_trusted_request(&opening)
+            .map_err(anyhow::Error::msg)?;
+        let response = responses
+            .message()
+            .await?
+            .expect("queued Resume acceptance");
+        state
+            .validate_response(&response)
+            .map_err(anyhow::Error::msg)?;
+        let Some(invocation_response::Response::Accepted(resumed)) = response.response else {
+            anyhow::bail!("expected queued Resume acceptance: {response:?}");
+        };
+        assert!(resumed.component_revision.is_none());
+        assert!(resumed.stream_mappings.is_empty());
+        accepted = resumed;
+    }
+    let attempt = AttemptId(accepted.attempt_id.unwrap().into());
+    let (entered, release) =
+        executor.gate_prepared_session_authority(session_key.clone(), attempt, accepted.epoch);
+    holding_tx
+        .send(InvocationRequest {
+            request: Some(invocation_request::Request::StreamEnd(StreamEnd {
+                transport_stream_id: 1,
+                producer_sequence: 0,
+                direction: StreamDirection::Input as i32,
+                authored_by: StreamTerminalAuthor::Guest as i32,
+                outcome: Some(StreamTerminal::Finished.try_into().unwrap()),
+                durable_stream_id: holding.stream_mappings[0]
+                    .handle
+                    .as_ref()
+                    .unwrap()
+                    .stream_id,
+                epoch: holding.epoch,
+                ..Default::default()
+            })),
+        })
+        .await?;
+    while let Some(response) = holding_rx.message().await? {
+        if matches!(
+            response.response,
+            Some(invocation_response::Response::Finished(_))
+        ) {
+            break;
+        }
+    }
+    within(GATE_TIMEOUT, "the scalar session authority gate", entered).await??;
+    // Keep the handler's prepared authority response paused, but let the scalar execution
+    // finish durably before Interrupt so only its pending projection crosses retirement.
+    let prepared = within(GATE_TIMEOUT, "the scalar result and session to finish durably", async {
+            loop {
+                let mut prepared = None;
+                let mut session_finished = false;
+                let mut invocation_finished = false;
+                for entry in executor.get_oplog(&target, OplogIndex::INITIAL).await? {
+                    match entry.entry {
+                        PublicOplogEntry::AgentInvocationFinished(finished)
+                            if finished.method_name.as_deref() == Some("ping") =>
+                        {
+                            invocation_finished = true;
+                        }
+                        PublicOplogEntry::StreamSession(session) => {
+                            match StreamSessionRecord::from_value(session.record.value())
+                                .map_err(anyhow::Error::msg)?
+                            {
+                                StreamSessionRecord::Prepared(record)
+                                    if record.session_key == session_key.idempotency_key =>
+                                {
+                                    assert!(record.stream_mappings.is_empty());
+                                    prepared = Some(record);
+                                }
+                                StreamSessionRecord::Finished(record)
+                                    if record.session_key
+                                        == golem_common::model::durable_stream::StreamRegistrationInvocation::Local(session_key.idempotency_key) =>
+                                {
+                                    assert_eq!(record.result, Ok(()));
+                                    session_finished = true;
+                                }
+                                StreamSessionRecord::TopologyPrepared(record) => {
+                                    assert_ne!(record.session_key, session_key)
+                                }
+                                StreamSessionRecord::TopologyActivated(record) => {
+                                    assert_ne!(record.session_key, session_key)
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if session_finished && invocation_finished {
+                    return anyhow::Ok(prepared.expect("the scalar session was prepared"));
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await??;
+    // Public Interrupt intentionally ignores an idle worker. Keep a different invocation
+    // running so this request actually retires execution, without changing the scalar session.
+    let control = origin_observer_start(
+        &executor,
+        &component,
+        &target,
+        &caller,
+        "StreamingRpcCaller",
+        fingerprint.0,
+        &IdempotencyKey::fresh(),
+        "consume",
+    );
+    let (_control_frames, _control_responses, _) = open_raw_session(&executor, control).await?;
+    within(
+        GATE_TIMEOUT,
+        "the control invocation to run before interruption",
+        async {
+            while executor.get_worker_metadata(&target).await?.status != AgentStatus::Running {
+                tokio::task::yield_now().await;
+            }
+            anyhow::Ok(())
+        },
+    )
+    .await??;
+    executor.interrupt(&target).await?;
+    assert!(Arc::ptr_eq(
+        &active,
+        &executor.active_agent(&target).await.unwrap()
+    ));
+    let refused = worker
+        .resume_durable_streaming_invocation(ResumeAttemptDescriptor {
+            format_version: 1,
+            operation: StreamResumeOperation::Resume,
+            session_key,
+            attachment_id: AttachmentId(accepted.attachment_id.unwrap().into()),
+            expected_callee_fingerprint: fingerprint,
+            attempt_id: AttemptId(uuid::Uuid::new_v4()),
+            expected_epoch: accepted.epoch,
+            effective_identity: prepared.attempt.effective_identity,
+            cursors: Vec::new(),
+            live_join_buffer_events: 32,
+        })
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(golem_service_base::error::worker_executor::WorkerExecutorError::Runtime { details })
+                if details == "RecoveryRequired"
+        ),
+        "fresh resume after public Interrupt returned {:?}",
+        refused.as_ref().err()
+    );
+    assert!(Arc::ptr_eq(
+        &active,
+        &executor.active_agent(&target).await.unwrap()
+    ));
+    // An explicit resume right after the acknowledged interrupt waits until the retiring
+    // generation has delivered its admitted projection, then starts the next generation instead
+    // of being refused by the retiring one.
+    let resumed = executor.resume(&target, false);
+    tokio::pin!(resumed);
+    tokio::select! {
+        result = &mut resumed => anyhow::bail!(
+            "resume finished while the retiring generation still held its projection: {result:?}"
+        ),
+        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    release.send(()).unwrap();
+    let ready = await_session_readiness(&mut responses, Some(&mut state), accepted).await?;
+    assert_eq!(ready.component_revision, Some(component.revision.get()));
+    assert!(ready.stream_mappings.is_empty());
+    let mut result = None;
+    while !state.is_complete() {
+        let response = responses
+            .message()
+            .await?
+            .expect("admitted scalar projection completion");
+        state
+            .validate_response(&response)
+            .map_err(anyhow::Error::msg)?;
+        match response.response {
+            Some(invocation_response::Response::Result(result_frame)) => {
+                let Some(invocation_session_result::Result::MethodResult(value)) =
+                    result_frame.result
+                else {
+                    anyhow::bail!("missing scalar method result");
+                };
+                result = Some(SchemaValue::try_from(value).map_err(anyhow::Error::msg)?);
+            }
+            Some(invocation_response::Response::Finished(finished)) => assert!(matches!(
+                finished.outcome,
+                Some(invocation_session_completion::Outcome::Success(_))
+            )),
+            other => anyhow::bail!("unexpected scalar projection frame: {other:?}"),
+        }
+    }
+    assert_eq!(result, Some(SchemaValue::U64(42)));
+    within(
+        GATE_TIMEOUT,
+        "the resume after the retiring projection drained",
+        resumed,
+    )
+    .await??;
+    assert!(!Arc::ptr_eq(
+        &active,
+        &executor.active_agent(&target).await.unwrap()
+    ));
+    drop(frames);
     Ok(())
 }
 

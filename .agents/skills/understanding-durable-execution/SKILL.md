@@ -42,7 +42,8 @@ and entity bodies), `retries.md` (in-function versus trap-based retries), and
    process, sockets, channels and subscriptions can vanish while work is pending. Suspension,
    eviction, restart and crash must all be recoverable the same way, on the same executor: throw
    the instance away, build a new `Store`, replay the oplog, continue. Lifecycle hints (`Suspend`,
-   `Interrupted`, `Restart`) change status and scheduling policy, not the recovery mechanism.
+   `Interrupted`, `Restart`, `SimulatedCrash`, `ResumeRequested`) change status and scheduling
+   policy or record who asked for a change, not the recovery mechanism.
    Losing the shard does not reconstruct in place: a durable agent's oplog asserts this
    executor's shard epoch whenever it appends or deletes entries in storage, and once another
    executor holds the shard, the write is refused (`OplogError::Fenced`) instead of accepted. The agent is then *retired for
@@ -133,8 +134,12 @@ the current `Create.instance_id` (`AgentFingerprint`). Readers select them only 
 authoritative `Create` entry, while resident workers carry that fingerprint directly. A delayed
 writer from a deleted incarnation therefore cannot mix fields into its replacement's derived state.
 These namespaces have a renewable expiry and are rebuilt from the oplog after expiry or cache loss;
-metadata compare-and-mutate operations make each multi-field publication atomic. The flat cached
-agent mode only chooses which oplog namespace to probe first and never proves existence or identity.
+metadata compare-and-mutate operations make each multi-field publication atomic. The PostgreSQL
+and SQLite key-value backends keep the expiry per namespace (`kv_namespace_expiry`), only for
+these four namespaces (`KeyValueStorageNamespace::expires_as_a_whole`), and a periodic sweep
+(`storage/keyvalue/mod.rs::run_expiry_sweep_loop`) deletes an expired namespace with its rows.
+Resolution keeps no per-agent record: it reads the durable oplog's `Create`, then the ephemeral
+one's.
 `RunningWorkers` entries also include the fingerprint, so shard recovery admits only the recorded
 incarnation and removes only an exact stale member. A member is stale when its agent has no oplog,
 or when the oplog of the agent belongs to another incarnation (`stale_reason` in
@@ -269,8 +274,8 @@ assert no epoch are never refused: a handle opened before this executor has an a
 fork stages and their publication. The archive transfer is fenced like the primary oplog (see
 "Resharding, revocation and the oplog epoch fence" below), and so is an ephemeral agent's oplog,
 which writes only through the compressed archive levels. The blob archive layer is fenced
-through its manifest in indexed storage, since blob storage has no conditional write. One write
-stays outside the fence: blob uploads of large payloads.
+through an epoch record in indexed storage and reserved chunk keys in blob storage (see "Blob
+archive layer" below). One write stays outside the fence: blob uploads of large payloads.
 
 A primary oplog read returns a decode error as `UnreadableOplog`, as an archive read does. A missing, unknown or unsupported codec version never means that an entry is absent. The diagnostic gives the agent ID, the entry index and the decode cause. It does not show the payload. A permanent failure of the agent's own history becomes `OplogFailed`. It fails only the agent of the oplog: the agent records its `Recovery` error and gets the `Failed` status. The stored entries stay as they are. A permanent failure of another agent's history is the error of the call that made the read. A temporary storage failure becomes `RecoveryRequired`, and the agent tries again later. `OplogReadError::is_transient()` is the only rule that separates the two kinds. This is also true during stream-index lineage discovery and scratch refolding. A suffix payload read failure returns typed `UnreadableOplog` instead of triggering full lineage discovery. When a commit report cannot read its missing prefix, it keeps the report watermark and clears the retained batches. The next report reads the whole unreported range, including the explicit commit. When a stream-index cache row does not decode, the reader rebuilds it from the oplog. When another writer wins the publication, the reader takes another snapshot and repairs it if necessary. Status reconstruction discards a cached baseline whose processor delivery snapshot does not decode. An unreadable delivery snapshot in retained oplog history gives `UnreadableOplog` with the index of its checkpoint.
 
@@ -335,16 +340,18 @@ golden tests pin each one.
 | `AgentId::durable_stream_fork` | environment, root ID, fork name (root's tag) | Durable Streams forks |
 | `AgentId::imported_phantom` | environment, type ID, stored 1.6 name | reserved for the 1.6 import of agents without a key; no caller yet |
 | `AgentId::ephemeral_invocation` / `ephemeral_proxy` / `durable_stream_session` | owner key, constructor, route session | ephemeral instances and `phantomAgent` route sessions only |
-| `AgentId::external_tool_owner` / `random_reserved` | reserved tag | native tool owners on a component; oplog processors |
+| `AgentId::standalone_tool_invocation` | environment, registered tool type ID, invocation UUID | standalone tool owners with the tool's registered type tag |
+| `AgentId::random_reserved` | random (reserved tag) | oplog processors only |
 
 Rules that follow from it:
 
 - **The ID is the address.** Every storage layer addresses the agent by its environment and agent
   ID (the indexed oplog by `OwnedAgentId::storage_key`, `{environment}/{agent}`; the blob archive
-  by a namespace with the environment and type tag, and a directory per agent ID). The shard comes
-  from `AgentId::routing_hash` (top 63 bits of H, never the tag). No key → ID table exists, and
-  resolving an agent needs no record outside the oplog: the agent-mode hint only picks which mode's
-  oplog to read first. Do not add a record that resolution needs.
+  by a namespace with the environment and type tag, a directory per agent ID, and in it a
+  directory per incarnation, `{agent}/{fingerprint}/`). The shard comes from
+  `AgentId::routing_hash` (top 63 bits of H, never the tag). No key → ID table exists, and
+  resolving an agent needs no record outside the oplog: it reads the durable oplog first, then the
+  ephemeral one. Do not add a record that resolution needs.
 - **Resolution** (`worker/target.rs::resolve_target`). A key target canonicalizes the key against
   the implementing component's constructor schema and derives the keyed ID; upsert records
   `CreateRequestKind::GetOrCreate`, keyed create `Exclusive`. An ID target with a constructor
@@ -357,11 +364,15 @@ Rules that follow from it:
   reach the successor carries the fingerprint: expected callee fingerprints, `PromiseId` and
   webhook IDs, pinned RPC, scheduled actions, stream sessions, export forks, ETags and session
   tokens.
-- **Derived caches are disposable.** The cached status, its checkpoint and the invocation-result
-  index are scoped by fingerprint; the agent-mode hint has one key per agent and carries the
-  fingerprint in its value. Archiving removes all four once the whole oplog is in the last layer
-  (`worker/persistence.rs` → `WorkerService::remove_cached_status`). The next load folds the status
-  caches from the oplog, and the next resolution writes the hint again. Test:
+- **Derived caches are disposable.** The cached status, its checkpoint, the invocation-result
+  index and the durable-stream session index are scoped by fingerprint. Archiving removes all four
+  once the whole oplog is in the last layer (`worker/persistence.rs` →
+  `WorkerService::remove_cached_status`), and the resident flusher and checkpointer write nothing
+  until the status changes again; their next write is a full one
+  (`AgentStatusFlusher::remove_cached`, `StatusCheckpointer::remove_cached`). A cold read
+  (`WorkerService::get`) folds the status from the oplog and writes no status back
+  (`GetWorkerMetadataResult::status_is_cached` is false). A cold catch-up of the session index
+  still writes it; the namespace expiry removes it. Test:
   `oplog_unreadable.rs::archived_keyed_agents_resolve_by_key_and_by_id_from_their_oplog`.
 
 ## Component map
@@ -443,8 +454,7 @@ without replacing an already published outcome. An active `Suspend` also becomes
 so a lowered memory limit or failed monthly monitor cannot leave a method suffix for constructor-only
 replay. Monthly capacity exhaustion retains its specific monthly error, and a monthly-policy outage
 keeps its `Monthly enforcement unavailable` reason. Idle and pre-method suspension remain safe:
-ordinary ephemeral agents keep their outer-loop `TryStop` unchanged;
-ephemeral external-tool owners also treat it as terminal. Startup retries before a Store exists
+ordinary ephemeral agents keep their outer-loop `TryStop` unchanged. Startup retries before a Store exists
 remain unchanged, except that a begun ephemeral agent interrupted by `Restart` or `Jump` before its
 Store exists terminates. A started method never runs again live.
 Replay starts from the chosen snapshot baseline
@@ -1380,11 +1390,18 @@ If normal archival already fenced the owner, lookup joins archival through cache
 resolves an observation-only owner from storage. Archive failure or cancellation rejects the lookup;
 it never grants access to the old poisoned producer or restarts the ephemeral invocation.
 
-Normal archival and explicit interruption share `Worker::quiesce_for_owner_retirement` under
-the owner-cleanup lock: stop execution, then retire the stream producer and drain that retirement
-and lifecycle/forwarding work, commit, then stop status writers. The producer is retired after the
-stop, so an interrupted streaming invocation records its session `Finished` while the stop unwinds
-it; only a lost shard fences the producer when the retirement is recorded, and writes no terminal.
+Owner retirement stops execution before retiring the stream producer, draining lifecycle and
+forwarding work, committing and stopping status writers. Ordinary API Interrupt acknowledges
+stopped execution and terminal establishment without waiting for transport capacity. Its existing
+owned retirement task keeps the cached generation and producer until admitted attachment
+projections finish pagination, nested mapping journals and detach. Queued-to-ready transitions
+transfer the projection lease; generic execution sessions and outward response consumption do not
+hold it. The task releases the owner-cleanup lock while waiting and rechecks ownership and deletion
+after reacquiring it. New projection admission closes at retirement. Normal ephemeral archival
+waits for both response and projection leases. Environment unload, lost shard, shutdown and actual
+producer poisoning can end projection waiting; destructive escalation latches before joining
+cleanup. A lost shard fences immediately and writes no terminal. Normal retirement never leaves an
+old writable projection behind after removing its cached generation.
 An interrupt queued while the Store is suspended reaches no guest; the invocation publishes it when
 it sets the Store running (`publish_interrupt_queued_before_running`), so a guest that blocks on a
 stream read still observes it. Only explicit interruption records a pending terminal interrupt.
@@ -1420,7 +1437,9 @@ retry.
 
 The retained start of an agent oplog is the first index that the oplog keeps
 (`services/oplog/retention/`). It is a key-value record in the persistent namespace
-`AgentOplogRetention`, with one field for each agent mode. An absent record means index 1. Oplog
+`AgentOplogRetention`, with one field for each agent mode, while the agent has oplog rows; a
+release of the rows moves it into the bottom blob archive (see *Release of a fully archived
+oplog*). An absent record in both places means index 1. Oplog
 indexes never renumber, and the start only moves forward. `advance_oplog_retention` folds the raw
 revision changes strictly before the new start. It writes the start and revision together with a
 compare-and-set. If another advance wins, it reads the new boundary and folds again. Only tests
@@ -1580,6 +1599,8 @@ Tests: `tests/worker_initialization.rs` exercises shared failure, real actor com
 existing-only acquisition, reciprocal cold topologies, and reconciler graph shutdown.
 
 Create admission is caller-specific even when construction is shared. After construction completes, `worker/acquisition.rs::ensure_created` checks exclusive followers, warm acquisitions and cold reloads against the original Create under the oplog lifecycle guard. Only the initiating caller whose attempt actually wrote Create gets the new-creation exemption; starting reconstruction does not qualify. That caller completes even if its shard left after Create committed; retirement then gives up the published worker. A caller's rejection never replaces shared construction success. Nonexclusive demand joins after owner-kind validation without taking the lifecycle guard, so maintenance does not block warm invocation acquisition. Exclusive Create without a matching supplied key returns `AgentAlreadyExists` (HTTP 409), even with identical overrides. With the same key, compare request kind, canonical key, the full caller record, environment overrides by name and config overrides by path: equal identity retains the original fingerprint; changed identity returns `CreateIdempotencyKeyConflict` (HTTP 422). Normalize incoming config through each stored override's projected schema, not current deployment defaults. Tracing context is not retry identity. If deletion wins exclusive admission, return a retryable routing error rather than an unknown-agent result; the retry can create after deletion removes the cached generation. The worker-service generates one internal key per logical create outside its routing retry closure; transport and shard retries retain that key and fingerprint. This key is independent of the user's Idempotency-Key. The gRPC preflight is absent; constructor startup and waiting remain separate from admission. Tests: `pre_create_single_flight_admits_each_caller_against_the_winner`, `exclusive_retry_after_partial_construction_uses_the_persisted_identity`, and `create_config_admission.rs::identical_keyed_record_config_retry_is_admitted`.
+
+RPC resolution is separate from reflection. `durable_host/rpc/host.rs::remote_agent_type` records a compact `RpcAgentTypeReference` in a non-cancellable `ReadRemote` call, `golem::rpc::wasm-rpc::resolve-agent-type`, before constructor validation and the upsert connection Start. It retains the type name, type ID and full implementer, including exact component revision and ownership fields; account metadata from a later fetch must not replace those recorded fields. Live execution and replay load that exact revision and find the schema by name, without rediscovering the current deployment or falling back to another revision. Create and get-by-ID retain their existing durable boundaries and record the reference inside their result; get-by-ID pins the existing agent's actual revision. Host validation and stream classification still use the full reconstructed schema. Explicit reflection retains full schema payloads. RPC reconstruction still depends on retaining the selected component metadata, as its stream classification already did.
 
 Constructor validation is independent of keyed addressing. `ParsedAgentKey::canonical_constructor` validates typed parameters against the implementing schema without a length limit; only constructing an `AgentKey` enforces the 512-byte canonical key limit. Unkeyed and ephemeral targets serialize and decode the constructor directly, including remote dispatch. An ephemeral RPC proxy has a domain-separated logical identity derived from its constructor; that identity never addresses an instance. Each invocation still derives its actual target from its invocation owner key.
 
@@ -1800,15 +1821,22 @@ success marker. Structured metadata reports the underlying `Failed`/`Retrying` s
 A queued update still starts a terminally failed worker but does not cosmetically change that
 durable health status until recovery succeeds.
 
-Resuming an interrupted **active durable invocation** appends and commits the timestamp-only
-`Resumed` hint while the instance lock still proves the worker is unloaded. This happens only
+Resuming an interrupted **active durable invocation** appends and commits the `Resumed` hint,
+with the requester of a management resume, while the instance lock still proves the worker is unloaded. This happens only
 after reading the worker's memory requirement succeeds and before changing the resident state to
 `WaitingForPermit`. The status fold therefore changes `Interrupted` back to `Running` immediately,
 even if permit admission is still blocked (for example while the interrupted invocation is parked
 in a pending p3 wait). `Resumed` does not enqueue an invocation: the existing
 `current_idempotency_key` identifies the invocation that reconstruction continues. A `Restart`
 does not use this marker and retains its normal `Idle`/automatic-recovery semantics; ephemeral
-agents retain their clean fail-stop lifecycle and never append it.
+agents retain their clean fail-stop lifecycle and never append it. Every other accepted management
+resume (of a suspended, idle or retrying agent, a forced resume, or a resume of an interrupted
+agent without running work) commits the status-neutral `ResumeRequested` hint with its requester
+under the instance lock instead, before it starts or wakes the agent. A refused resume writes
+nothing. `start_if_needed_by` sets `last_resume_request` before it takes the instance lock and
+before its own acceptance checks, so a resume refused by those checks still moves the resume
+timestamp, and the invocation loop can then ignore an older suspension request without a record
+of the resume.
 
 ### Resharding, revocation and the oplog epoch fence
 
@@ -1844,7 +1872,7 @@ owner leaves by:
   one retirement that fails the waiters and drops it.
 - **Archive transfer.** Opening the layered oplog records the owner's epoch on every archive
   level's own key (`services/oplog/fenced_stream.rs::FencedIndexedStream::opened`, used by the
-  compressed levels and by the blob layer's manifest) before the archive watermark is read, so
+  compressed levels and by the blob layer's fence) before the archive watermark is read, so
   an older owner's transfer either landed before the record,
   and the watermark covers it, or is refused after it. Each level asserts the epoch on its
   appends, trims and delete-when-empty, and the primary oplog asserts it on the trim that follows
@@ -1863,33 +1891,135 @@ owner leaves by:
   agent's archive back. An ephemeral oplog's writer task latches a refused batch, and the next add or commit fails with
   it; the open-oplog cache replaces an ephemeral handle for an opener at a newer epoch, as it
   replaces a primary one.
-- **Blob archive layer.** Blob storage has no conditional write, so a blob level's chunks exist
-  only as far as its manifest lists them: a per-agent key in indexed storage
-  (`IndexedStorageNamespace::BlobOplogManifest`) holding, per chunk, the object name and entry
-  count, fenced like a compressed level (`services/oplog/blob.rs`). An append stores the chunk
-  under an object name no other write uses, then appends its manifest entry. The rule for the
-  object is that it is deleted only when it is not listed and cannot become listed, which holds
-  in two cases. In the first, the storage answers the first attempt of the append that the
-  index is already held (`IndexedStorageError::Conflict`, which every backend reports for this
-  namespace as it does for a primary oplog insert): nothing was stored and nothing is on its
-  way, and the append counts as stored when the listed chunk holds the same entries, as it does
-  when a repeated transfer finds the chunk it listed before. In the second, the entry is refused
-  and the manifest does not list the object: no entry asserting the old epoch can be stored
-  after a refusal. A refused entry whose object the manifest lists keeps it, because an append
-  repeated after a lost reply is refused on its second run although its first run stored the
-  entry. A manifest append that fails in any other way keeps the object, because the entry may
-  still land, even under an index another chunk holds now, once a trim has freed it; that
-  includes a held index reported to a repeated attempt, since the attempt before it may have
-  been sent. Such an append is checked against the manifest: if this attempt's entry landed, or
-  another attempt listed a chunk holding the same entries, it counts as stored, and otherwise it
-  is a maintenance failure to retry. PostgreSQL and SQLite store oplogs and their epoch records. Redis holds only cache namespaces and cannot hold indexed storage or persistent key-value data. Losing Redis does not remove agent state.
+- **Blob archive layer.** A blob level holds what a listing of the agent's directory finds
+  (`services/oplog/blob.rs`, `blob/discovery.rs`): a chunk is the object
+  `{agent}/{fingerprint}/chunk-{first}-{last}-{uuid}`, and its name carries its index range, so a
+  listing never reads an object's bytes. The level's epoch record is a key in indexed storage
+  (`IndexedStorageNamespace::BlobOplogFence`) that holds no entries; a writer checks it with a
+  trim up to index 0 (`FencedIndexedStream::assert_epoch`), which passes only for exactly the
+  recorded epoch and refuses an absent record. An append publishes each chunk at a fresh key in
+  three steps: one request reserves the key with zero bytes
+  (`BlobStorage::reserve_archive_chunk_once`), the writer checks its epoch, and it replaces the
+  reservation only while the key still holds it (`replace_archive_chunk_reservation` with the
+  reservation's validator). A writer that records its epoch at an open first settles the level:
+  it retires every zero-byte reservation (replaces it with a one-byte marker, then deletes it),
+  so the replacement that a former owner may still send cannot land after the new owner reads
+  the archive. A writer whose check passed reserved its key before the newer record, so the
+  settling listing sees it. Deleting the agent retires the `Create` chunk (see the existence
+  anchor below), removes the record, then the directory, which removes any reservation still on
+  its way. A replacement whose answer is lost is read back: the
+  chunk landed, or the writer retires its own reservation before it reports the failure. A
+  listing ignores objects of at most one byte and names that are not chunk keys. A repeated
+  transfer can publish the same entries twice; reads keep one entry per index. A trim checks the
+  epoch, then deletes the chunks that hold only entries up to its index; a failed delete fails
+  the trim, which is retried. PostgreSQL and SQLite store oplogs and their epoch records. Redis holds only cache namespaces and cannot hold indexed storage or persistent key-value data. Losing Redis does not remove agent state.
   Do not use a SQLite cache with `KVStoreSqlite` blob storage. This combination can store durable blobs in the cache database.
-  Reads, lengths and scans go through the manifest, never a directory listing. A trim removes
-  the manifest entries first and deletes their objects after, and never deletes the agent's
-  directory, which is recursive and unfenced. An object no manifest lists is left behind by a
-  crash after its upload, by a crash after its trim, and by a manifest append that failed
-  without an answer and whose entry never landed; nothing reads it, and deleting the agent
-  removes it.
+- **Existence anchor.** The agent exists while some layer can read its `Create` entry, index 1
+  (`MultiLayerOplogService::exists` reads it); entries without it do not make an agent. A blob
+  level stores `Create` alone in its own chunk `{agent}/{fingerprint}/chunk-1-1-{uuid}`, which
+  carries a pin counter (`CompressedOplogChunk::pin`). A delete works from the lowest layer up,
+  so the first layer it removes holds `Create` (a transfer moves the oldest entries down). Every level first
+  records the delete's epoch, as an open does (`FencedIndexedStream::delete`; a release, or an
+  executor that never opened the level at that epoch, left no such record), so a newer owner's
+  record refuses the delete before it touches the level. A compressed level then removes its key
+  with `delete_with_epoch` at that epoch. The blob level checks the epoch with a check that
+  writes nothing, replaces each `Create` chunk with the retired marker only while the chunk holds
+  the bytes that the delete read with their validator (`BlobStorage::get_archive_chunk`), and
+  removes its fence record at that epoch before it removes the directory. A writable open of the
+  blob level pins the anchor after it settles reservations: it rewrites each `Create` chunk with
+  its pin counter raised, so its bytes and validator change (an S3 ETag is the MD5 of the
+  bytes). An older owner's delete that passed its check before a newer owner's open therefore
+  finds the anchor changed, checks the epoch again and is refused with `Fenced`, having removed
+  nothing. When the delete's retirement lands between the open's read of the chunk and its pin,
+  the pin finds the chunk retired and fails the open, and the delete stops at the newer record
+  with the rest of the level in place. A delete that retired the anchor first, and stopped, leaves debris of a deleted
+  incarnation: an open finds no agent, and a create that is not known fresh, durable or
+  ephemeral, and that finds entries or chunks but no anchor removes them first
+  (`MultiLayerOplogService::remove_debris`), under its epoch recorded on every layer, so the new
+  incarnation shares no index with them. Until such a create, the debris stays: the oplog
+  entries, the epoch and retention records, the promises and the filesystem snapshots of the
+  deleted incarnation. The worker service's delete reads the agent's metadata first and answers
+  `NotFound` for an agent without an anchor, so a second delete does not remove them, and the
+  promises stay orphaned even after a create, because they are keyed by the deleted
+  incarnation's fingerprint. First
+  admission after a delete is open to any epoch, as before: a constructor of an older owner
+  creates a new incarnation, and the newer owner's next open reads it and fences the older one
+  from then on.
+- **Layout rules of the layers.** The existence anchor, the transfers and the listings rely on
+  these rules. A change to them, such as an oplog cut that moves `Create` out of the layers,
+  must change the anchor with them.
+  - A layer holds `Create` alone, or in one contiguous run from index 1
+    (`validate_transfer_source` in `multilayer/transfer.rs` accepts one run).
+  - Only a transfer trim (`drop_prefix`) and a delete remove the chunk that holds `Create`.
+  - The directory `{agent}/` of a blob level holds one directory `{agent}/{fingerprint}/` for
+    each incarnation, named by the agent's fingerprint (`incarnation_directory` in
+    `blob/discovery.rs`). An incarnation directory holds only chunk objects, their reservations
+    and small named records, such as `retention`. Every listing of the agent pages through
+    `{agent}/`, and a scan charges each of its keys, so larger data of an agent goes to a
+    namespace of its own.
+  - A writer reads and writes only its own incarnation directory, and a read that does not know
+    the incarnation takes the one with a published `Create` chunk
+    (`discovery::current_incarnation`).
+  - A blob-level delete removes only the directories of the incarnations that it deletes
+    (`ArchiveIncarnations`): the deleted one for a delete of the agent, every other one for the
+    debris removal of a create. Once its fence is gone, a newer owner can record its epoch and
+    publish, but only in its own directory, so a late delete never removes a newer incarnation's
+    chunks or `retention` record (`BlobOplogArchiveService::delete`).
+  - The blob record `{agent}/{fingerprint}/retention` holds the retention of the released
+    incarnation only. A release whose handle has no retention record removes it
+    (`OplogArchive::keep_released_retention`).
+- **Archive write claim.** The epoch alone does not tell two incarnations apart: an agent deleted
+  and created again with the same ID can get the same shard epoch, and a request of the old
+  incarnation's transfer that lands late would then append its entries to the new incarnation's
+  compressed level, or trim the new incarnation's primary oplog. So a transfer from the primary
+  oplog, and a transfer between levels while the primary handle lives, first takes the agent's
+  archive write claim (`Oplog::acquire_archive_claim`), before it reads its source: fresh bytes
+  written to the `ArchiveWriteClaim` key with `compare_and_swap_archive_claim` under the primary
+  epoch, taking over any claim a stopped transfer left. Its appends into an indexed level
+  (`IndexedStorage::append_if_archive_claim`) and its source trims
+  (`drop_prefix_if_archive_claim`) check the epoch, the claim and the write in one atomic step,
+  and the transfer removes the claim at its end. A transfer that is aborted or crashes leaves its
+  claim until the next transfer takes it over or the agent is deleted. Deleting the primary oplog
+  (`delete_with_epoch` on its `OpLog` key) removes the claim in the same step, so a request still
+  on its way writes nothing. Blob chunks need no claim: the delete removes the incarnation
+  directory that holds every key that the stopped transfer reserved, so a late replacement finds
+  its reservation removed. A transfer between levels after the primary handle is gone runs
+  without a claim, under the level fences alone.
+- **Release of a fully archived oplog.** The drop of the last holder of a `MultiLayerOplog` that
+  writes as the owner of an epoch, and that no retirement, executor shutdown, delete or fence
+  stopped, releases the agent's indexed storage rows when every entry lies in the bottom blob
+  level (`MultiLayerOplog::release`, `services/oplog/multilayer/handle.rs`). The transfer task
+  holds the handle only weakly, so the handle drops with its last holder. The release checks
+  that the primary oplog and every compressed level hold no entries. Then it moves the retention
+  record: the blob level confirms, with a check that writes nothing, that its epoch record still
+  holds the handle's epoch, and stores the record at `{agent}/{fingerprint}/retention`
+  (`OplogArchive::keep_released_retention`); only then is it removed from
+  `AgentOplogRetention`, and only while it holds what the release read. A handle that a newer
+  owner replaced, or whose agent another executor deleted, stops at that check and writes no row
+  back. Then each level's epoch record goes with
+  `delete_with_epoch` at the handle's epoch (`OplogArchive::release_rows`), and the primary
+  oplog's `OpLog` key goes last with its record and its archive write claim
+  (`Oplog::release_rows`): a missing primary record marks a finished release. A newer owner's
+  record refuses a removal; a release that fails after it removed the retention record stores
+  the record again unless a writer stored one in between. The handle's close completion waits for
+  the release, and an open of the agent in this executor awaits that completion under the
+  lifecycle lock, so no open runs during a release. A release that stops part way leaves rows
+  without entries, which reads and opens treat as before; the next close of the agent removes
+  them. Without a retention record in the key-value storage, `RetentionOplogService` takes the
+  retention of the base service, and `MultiLayerOplogService::retention` reads the blob level's
+  record when the primary oplog holds no entries (`OplogArchiveService::released_retention`). A
+  writable open reads the record after its inner open, which waits for a release, and stores
+  the retention that it found only in the archive in `AgentOplogRetention` again
+  (`restore_oplog_retention`), because the agent writes rows again. A cold read of a
+  released agent writes nothing. An archived agent that stays loaded keeps its handle, so its
+  primary record and the epoch records of its levels stay until it stops (memory pressure stops
+  a loaded idle agent; the idle-expiry sweep drops only unloaded ones). Test on PostgreSQL with
+  S3: `archive_footprint.rs::archived_agents_keep_no_rows_in_postgres`, which counts every row
+  of the key-value, indexed and scheduler schemas. An agent with a wake that is still due is not
+  fully archived: a scheduled invocation is in the oplog, but its `WakeInvocation` row stays in
+  the scheduler storage until its deadline, because nothing else loads an unloaded agent then.
+  The same holds for the other timers of an agent (`Resume`, `ExpireDurableStreamSession`,
+  `DeleteFinishedInvocation`).
 
 Recording a `ShardLost` retirement cancels `owner_retirement_requested`, so every owner write gate
 refuses at once, fences the durable stream producer, and stops the `AgentStatusFlusher` and
@@ -1942,7 +2072,7 @@ order and skips hints. Key kinds:
   `HostResponse::GolemRdbmsTransactionTerminal { outcome }`; phase hints do not replace it.
 - `PendingUpdate`, `SuccessfulUpdate`, `FailedUpdate`, `Snapshot` (hint).
 - Lifecycle hints: `Suspend`, `Error`, `RecoverySucceeded`, `Interrupted`, `Resumed`, `Exited`,
-  `Restart`.
+  `Restart`, `SimulatedCrash`, `ResumeRequested`.
 
 Hints are skipped by `skip_forward` (the physical cursor moves past them, but
 `last_replayed_non_hint_index` does not), take part in no `Start`/terminal pairing, and never
@@ -1989,6 +2119,9 @@ Refusal readiness uses `AgentStatusRecord.entity_replay_progress`, folded increm
 the status. Completed entity boundaries freeze the terminal and last required entry; open scopes
 retain the routes needed to continue a later fold. Replay installs horizon-covering evidence
 through the FIFO repaired-status path before exposing its generation or an extended target.
+After the startup commit, both generation installation paths take the replay horizon from the
+same repaired-status snapshot that supplies the entity evidence. They do not sample the mutable
+oplog tip: it can include an append that the status has not folded yet.
 Readiness checks read no oplog entries or payloads: they require the matching boundary, cursor
 progress through its watermark, no retained Start in the entity subtree, and acknowledged guest
 delivery without a latched failure. Missing evidence is not readiness.
@@ -2409,6 +2542,16 @@ would capture host-task context too early for the per-poll switch.
 - Calls observed by a custom invocation, calls while snapshotting, and calls outside an
   invocation record no id. Replay never claims observed calls; calls without an id are claimed in
   oplog order.
+- A call of an invocation whose execution-state entry closed, such as a guest task that resumes
+  after its invocation settled, still belongs to that invocation (spec Rule 8): it continues the
+  closed invocation's anchor and ordinals (`Invocations::closed_numbering`, used by
+  `DurableWorkerCtx::numbering_root`), kept until the invocation's task groups exit. Every
+  identity replay must reproduce takes this anchor: import and direct-call ids, the positional
+  read of a retry-policy change, a root custom durable invocation and the owner of its scope
+  (`Invocations::owner_key`), native HTTP request-body writes and guest stream reads.
+  `Invocations::key` would read the entry of the invocation the loop runs at that call, which
+  depends on scheduling: a live run that numbered the call under that invocation made replay count
+  it as that invocation's own work and close it as abandoned.
 
 **Entry ownership.** A reader that drives the cursor without owning the entry at its head — a
 positional marker read, a direct call awaiting its own `End`, a sibling's terminal drain — is
@@ -3455,7 +3598,7 @@ is an interim restriction, not the permanent contract of the hooks: tool calls f
 functions are still open work, and the load hook is planned to gain scheduling.
 
 Which history the new instance replays is decided in `Worker` construction (`worker/mod.rs`,
-`create_instance`, through `Worker::decide_start`, which loads the persisted rejections and calls
+`create_instance`, through `Worker::decide_start`, which uses the folded rejections and calls
 the pure `worker/snapshot_selection.rs::decide_start`). The status keeps two automatic snapshot
 records: the last one, `last_automatic_snapshot` (an `AutomaticSnapshot` with its index, time,
 revision, filesystem snapshot name and confirmation), and `previous_usable_automatic_snapshot`,
@@ -3733,10 +3876,12 @@ exact index of that record (`Worker::reject_periodic`, which applies
 `SnapshotExclusions::rejecting`) and returns `RetryDecision::Immediate`. The outer loop recreates
 the entire Store, component metadata, revision, and plugin context, and selects again: the other
 usable record, the authoritative baseline, or a full replay. It never replays pre-migration
-history. Only after preparation succeeds, and before readiness is published, is the rejected set
-merged into the persisted set under the worker's `AgentFingerprint`
-(`Worker::settle_exclusions_after_prepare`, through `WorkerService::reject_periodic_snapshots`).
-The set holds exact indexes, so a newer record stays selectable.
+history. Only after preparation succeeds, and before readiness is published, does the state actor
+merge the rejected indexes with the folded set and keep only current candidates. A changed set is
+committed as a `PeriodicSnapshotRejections` hint and folded into `AgentStatusRecord` before the
+actor replies. The latest physical hint wins even after a revert; a fork does not adopt the
+source's rejections because the hint carries the source's `AgentFingerprint`. The set holds exact
+indexes, so a newer record stays selectable.
 
 An automatic snapshot payload-download failure, or a failed restore of its filesystem snapshot,
 instead adds the index to the unavailable set of that startup attempt
@@ -4202,7 +4347,12 @@ Unquoted PostgreSQL relation-modifier `ONLY` in SELECT/UPDATE/DELETE fails close
 explicit `unanalyzed`; supported `LOCK TABLE ONLY` retains ordinary grants. Bare built-in
 `DEFAULT CURRENT_TIMESTAMP` works with ordinary grants alongside supported `now()`, not every
 timestamp routine or form.
-Approved regclass/UUID cast placeholders require actual built-in text values. Approved regclass
+Approved `pg_catalog.to_regclass` accepts one unnamed string literal or built-in Text placeholder,
+without computed arguments or aggregate/window forms. Unqualified calls receive `pg_catalog.`.
+The lookup shares regclass namespace normalization and parameter checks. It returns a relation
+identity or NULL, not rows, and adds no table target. Table reads and writes in the same statement
+keep their ordinary checks; relation metadata and the trusted session namespace are not isolated.
+Approved regclass/UUID cast and to_regclass placeholders require actual built-in text values. Approved regclass
 string literals normalize one-part relation names offline into safely escaped `E'public.name'`
 literals; explicitly schema-qualified literals remain unchanged. Keep these casts constant to
 preserve PostgreSQL early OID binding, stored constraints after table renames and index predicate
@@ -4847,7 +4997,7 @@ parameters remain inputs to the processor invocation. With both snapshot exports
 otherwise they use `default_snapshotting`. Snapshot lowering branches on the resolved owner:
 a processor passes an empty constructor record to load-snapshot, while an agent passes its
 recorded constructor parameters. A component agent missing those parameters fails owner
-resolution; an ephemeral external-tool owner cannot load a snapshot and has snapshotting disabled.
+resolution; a standalone tool owner cannot load a snapshot and has snapshotting disabled.
 Before sending a batch, the source commits its target,
 range and serialized delivery snapshot in `OplogProcessorCheckpoint`. The snapshot pins the
 installed plugin and source metadata, including the guest-visible status, revision, environment
@@ -4933,7 +5083,21 @@ batch checks the grant for its own window. Completed calls replay their recorded
 `get-oplog` and `search-oplog` batches and `enrich-oplog-entries` attribute each entry. The
 attribution reads the owning `Start` entries of an entry; for each owner outside the window (or
 outside the entries passed to `enrich-oplog-entries`) it checks the grant first, and a denied owner
-refuses the call with `permission-denied` without reading the owner. When a `FailedUpdate` in a guest batch has
+refuses the call with `permission-denied` without reading the owner. The public form of an
+`AgentInvocationFinished` reads the `AgentInvocationReturned` that it refers to, and the public form
+of an RPC or a tool `End` reads its `RemoteResult` session record. A guest batch and
+`enrich-oplog-entries` check the grant for such an entry outside the window (or outside the passed
+entries) before they read it, and refuse the call with `permission-denied` without reading it. The
+public form of an RPC `End` also reads the RPC `Start` and checks it in the same way, although the
+`Start` owns the `End` and the attribution checks it too: the two read the retention separately, and
+the retained start can move back between them, as after the agent is deleted and created again,
+so the attribution can skip a `Start` that the public form reads. A referred entry or an RPC `Start` below the retained start is
+neither checked nor read: the call fails as expired. `enrich-oplog-entries` neither checks nor reads the divergence
+index of a `FailedUpdate` below the retained start; the expected request stays unknown. It names the
+divergence indexes with the retention that its grant check reads, and reads no divergence that this
+retention omits, also when the retained start moves back before the read, as after the agent is
+deleted and created again. When a
+`FailedUpdate` in a guest batch has
 its divergence index outside the window, the batch also checks the grant for that index, as
 `enrich-oplog-entries` does, and is refused with `permission-denied` when the grant does not cover
 it. A failed batch, such as a refused one, leaves the resource as it was, also its component

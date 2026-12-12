@@ -21,6 +21,7 @@ use futures::Stream;
 use futures::task::AtomicWaker;
 use golem_common::model::filesystem::{
     FILE_READ_CHUNK_SIZE, FileByteSelection, FileReadError, FileReadExtent, FileReadHead,
+    FileReadSource,
 };
 use golem_service_base::model::FileReadResponse;
 use std::pin::Pin;
@@ -167,6 +168,7 @@ pub(crate) async fn produce_file_read<Adapter: SandboxFilesystemAdapter>(
         Ok(FileInspection::Rejected(head)) => {
             let _ = response.send(Ok(FileReadResponse {
                 head,
+                source: FileReadSource::Live,
                 body: Box::pin(futures::stream::empty()),
             }));
             return;
@@ -180,6 +182,7 @@ pub(crate) async fn produce_file_read<Adapter: SandboxFilesystemAdapter>(
     if remaining == 0 {
         let _ = response.send(Ok(FileReadResponse {
             head: FileReadHead::File(metadata),
+            source: FileReadSource::Live,
             body: Box::pin(futures::stream::empty()),
         }));
         return;
@@ -195,6 +198,7 @@ pub(crate) async fn produce_file_read<Adapter: SandboxFilesystemAdapter>(
     if response
         .send(Ok(FileReadResponse {
             head: FileReadHead::File(metadata),
+            source: FileReadSource::Live,
             body: Box::pin(body),
         }))
         .is_err()

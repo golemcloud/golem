@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest"
-import { Context, Duration, Effect, Ref, Schema } from "effect"
+import { Context, Duration, Effect, Ref, Schema, SchemaGetter } from "effect"
+import { EnvironmentClient } from "../src/host/EnvironmentClient.js"
 import {
   __resetAgents,
   defineAgent,
@@ -476,6 +477,64 @@ describe("snapshotting", () => {
       expect(owner).toBe("alice")
     }),
   )
+
+  it("auto: asynchronous host codecs run during constructor decode, save, and restoration", async () => {
+    const calls: Array<string> = []
+    const transform = (operation: string) =>
+      SchemaGetter.transformEffect((value: string) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() => Promise.resolve())
+          const host = yield* EnvironmentClient
+          const env = yield* host.getEnvironment
+          const marker = env.find(([key]) => key === "CODEC_MARKER")?.[1]
+          calls.push(`${operation}:${marker}`)
+          return `${value}:${marker}`
+        }),
+      )
+    const constructorString = Schema.String.pipe(
+      Schema.decodeTo(Schema.String, {
+        decode: transform("constructor"),
+        encode: SchemaGetter.passthrough(),
+      }),
+    )
+    const savedString = Schema.String.pipe(
+      Schema.decodeTo(Schema.String, {
+        decode: transform("decode"),
+        encode: transform("encode"),
+      }),
+    )
+    defineAgent({
+      name: "HostCodecSnapshot",
+      id: { owner: constructorString },
+      snapshotting: Snapshot.define({
+        schema: Schema.Struct({ value: savedString }),
+        policy: Snapshot.policy.manual,
+      }),
+      methods: { read: method({ input: {}, success: Schema.String }) },
+    }).implement<{ readonly value: string }>({
+      init: ({ owner }) => Effect.succeed({ value: owner }),
+      methods: (state) => ({ read: () => Effect.succeed(state.value) }),
+    })
+
+    __setGetEnvironmentForTest([["CODEC_MARKER", "init"]])
+    await withCaller(anonymous, () =>
+      guest.initialize("HostCodecSnapshot", wire(v.string("alice"))),
+    )
+    __setGetEnvironmentForTest([["CODEC_MARKER", "save"]])
+    const snapshot = await dispatchSaveSnapshot()
+    const envelope = JSON.parse(new TextDecoder().decode(snapshot.payload))
+    expect(envelope.state).toEqual({ value: "alice:init:save" })
+
+    await __resetAgents()
+    __setGetEnvironmentForTest([
+      ["GOLEM_AGENT_TYPE", "HostCodecSnapshot"],
+      ["CODEC_MARKER", "load"],
+    ])
+    await withCaller(anonymous, () => dispatchLoadSnapshot(snapshot, wire(v.string("restored"))))
+    const result = await withCaller(anonymous, () => guest.invoke("read", wire()))
+    expect(read<string>(result!)).toBe("alice:init:save:load")
+    expect(calls).toEqual(["constructor:init", "encode:save", "decode:load", "constructor:load"])
+  })
 
   it("auto: init runs once for initialization and is skipped during restoration", async () => {
     await withCaller(anonymous, () => guest.initialize("DirectSnapshotAgent", wire()))

@@ -190,6 +190,19 @@ layer(MySqlStub)("MySqlClient (mocked golem:rdbms/mysql@1.5.0)", (it) => {
     }),
   )
 
+  it.effect("a failed begin releases the lock for the next transaction", () =>
+    Effect.gen(function* () {
+      const sql = yield* MySqlClient.make({ connectionAddress: ADDR })
+      vi.spyOn(MockMy.DbConnection.prototype, "beginTransaction").mockRejectedValueOnce({
+        tag: "query-execution-failure",
+        val: "begin failed",
+      })
+      const exit = yield* Effect.exit(sql.withTransaction(Effect.void))
+      expect(failureValue(exit)).toBeInstanceOf(SqlError)
+      expect(yield* sql.withTransaction(Effect.succeed("ok"))).toBe("ok")
+    }),
+  )
+
   it.effect("withTransaction rolls back on failure", () =>
     Effect.gen(function* () {
       const exit = yield* Effect.exit(

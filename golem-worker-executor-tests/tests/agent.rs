@@ -1271,7 +1271,14 @@ async fn ephemeral_method_failure_keeps_archived_results(
         .await
         .expect_err("an ephemeral method failure must remain terminal");
     assert_ephemeral_method_failure(&failure, incomplete);
-    wait_for_ephemeral_archive(&executor, deps, &context, &worker).await?;
+    if let Err(error) = wait_for_ephemeral_archive(&executor, deps, &context, &worker).await {
+        let cached = executor.worker_is_cached(&worker).await;
+        let layer_rows =
+            crate::oplog_sweep::ephemeral_layer_rows(deps, &context, &worker.agent_id).await?;
+        anyhow::bail!(
+            "ephemeral cleanup failed: incomplete={incomplete}, cached={cached}, layer_rows={layer_rows}: {error}"
+        );
+    }
     let invocation_id = executor
         .external_invocation_key(&worker.agent_id, &key, "fail_after_http")
         .await?;
@@ -4126,6 +4133,73 @@ async fn expected_fingerprint_admits_only_the_named_incarnation(
         1,
         "no refused call ran on the new incarnation"
     );
+    Ok(())
+}
+
+/// The worker service checks an oplog read against the agent's metadata before it asks the
+/// executor. An agent deleted between the two is not found, as it is for the metadata check, and
+/// not an invalid request: `golem invocation trace` shows a node that is not found as opaque.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn an_oplog_read_of_a_deleted_agent_is_agent_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
+    let agent = agent_key!("Counter", "deleted-oplog-read");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_typed::<u32>(&component, &agent, "increment", data_value!())
+        .await?;
+
+    executor.delete_worker(&worker_id).await?;
+
+    let reads = [
+        (
+            "get_oplog",
+            executor
+                .get_oplog(&worker_id, OplogIndex::INITIAL)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "get_oplog_entry",
+            executor
+                .get_oplog_entry(
+                    &worker_id.agent_id,
+                    worker_id.environment_id,
+                    OplogIndex::INITIAL,
+                    None,
+                )
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "search_oplog",
+            executor
+                .search_oplog(&worker_id, "increment")
+                .await
+                .map(|_| ()),
+        ),
+    ];
+    for (read, result) in reads {
+        let error = result.expect_err("the agent is deleted");
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::AgentNotFound { agent_id })
+                    if *agent_id == worker_id.agent_id
+            ),
+            "{read} of the deleted agent must be agent not found: {error:#}"
+        );
+    }
     Ok(())
 }
 

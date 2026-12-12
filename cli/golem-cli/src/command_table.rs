@@ -731,6 +731,20 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // The operation reads the oplog of the agent that owns the invocation. Each step of the
+    // walk below it is a read of its own, in the oplog of one agent of the tree: an agent whose
+    // oplog the reader may not read shows as opaque instead of failing the command.
+    CommandRow {
+        path: &["invocation", "trace"],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[("max_nodes", 100)],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // ── exec ─────────────────────────────────────────────────────────────
     // Without `-c`, a session; with `-c`, the script's raw stdout and stderr,
     // and no JSON output type. Each command of a session, and a script, is a
@@ -815,6 +829,7 @@ mod test {
         &["invocation", "get"],
         &["invocation", "list"],
         &["invocation", "cancel"],
+        &["invocation", "trace"],
         &["ssh"],
         &["tool", "invoke"],
     ];

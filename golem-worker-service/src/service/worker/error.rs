@@ -231,6 +231,10 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
                 errors: vec![error.to_safe_string()],
                 code: api::error_code::VALIDATION_ERROR.to_string(),
             }),
+            WorkerServiceError::FileRead(FileReadError::Busy) => Self::LimitExceeded(ErrorBody {
+                error: error.to_safe_string(),
+                code: api::error_code::AGENT_FILE_READS_BUSY.to_string(),
+            }),
             WorkerServiceError::FileRead(_) => Self::InternalError(WorkerExecutionError {
                 error: Some(GrpcError::Unknown(UnknownError {
                     details: error.to_safe_string(),
@@ -274,7 +278,9 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
                     details: error.to_safe_string(),
                 })),
             }),
-            WorkerServiceError::AuthError(_) | WorkerServiceError::AgentAccessDenied { .. } => {
+            WorkerServiceError::AuthError(_)
+            | WorkerServiceError::AgentAccessDenied { .. }
+            | WorkerServiceError::RegistryServiceError(RegistryServiceError::Unauthorized(_)) => {
                 Self::Unauthorized(ErrorBody {
                     error: error.to_safe_string(),
                     code: api::error_code::AUTH_UNAUTHORIZED.to_string(),
@@ -325,6 +331,18 @@ mod tests {
     }
 
     #[test]
+    fn busy_file_reads_are_a_limit_over_grpc() {
+        let error: GrpcAgentError = WorkerServiceError::FileRead(FileReadError::Busy).into();
+
+        match error {
+            GrpcAgentError::LimitExceeded(body) => {
+                assert_eq!(body.code, api::error_code::AGENT_FILE_READS_BUSY)
+            }
+            other => panic!("expected a limit, got: {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_denial_stays_unauthorized() {
         let error = over_grpc(AuthorizationError::SystemOnlyActionNotAllowed(
             "test".to_string(),
@@ -334,5 +352,17 @@ mod tests {
             matches!(error, GrpcAgentError::Unauthorized(_)),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn registry_discovery_denial_remains_unauthorized() {
+        let error: GrpcAgentError = WorkerServiceError::RegistryServiceError(
+            RegistryServiceError::Unauthorized("MCP import inspection denied".into()),
+        )
+        .into();
+        let GrpcAgentError::Unauthorized(body) = error else {
+            panic!("a discovery denial must not become an internal error: {error:?}");
+        };
+        assert_eq!(body.code, api::error_code::AUTH_UNAUTHORIZED);
     }
 }

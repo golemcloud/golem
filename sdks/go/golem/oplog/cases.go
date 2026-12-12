@@ -134,6 +134,8 @@ const (
 	// The store holds the named filesystem snapshot; the snapshot entry with the
 	// same name is usable
 	SnapshotConfirmed = oplogwit.PublicOplogEntrySnapshotConfirmed
+	// The replacement list of rejected periodic snapshot indexes.
+	PeriodicSnapshotRejections = oplogwit.PublicOplogEntryPeriodicSnapshotRejections
 	// The agent released a host resource and its span closed; the release is not a
 	// durable call
 	SpanClosed = oplogwit.PublicOplogEntrySpanClosed
@@ -146,4 +148,9 @@ const (
 	// The waiters of an invocation are no longer registered: they were woken, or a fork
 	// dropped them
 	RpcWaitersWoken = oplogwit.PublicOplogEntryRpcWaitersWoken
+	// An accepted simulated crash and who requested it
+	SimulatedCrash = oplogwit.PublicOplogEntrySimulatedCrash
+	// An accepted management resume that continues no interrupted invocation, and who
+	// requested it
+	ResumeRequested = oplogwit.PublicOplogEntryResumeRequested
 )

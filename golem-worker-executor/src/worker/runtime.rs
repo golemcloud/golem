@@ -447,9 +447,7 @@ impl RunningWorker {
         parent.hydrated_invocation_results.write().await.clear();
 
         let mut worker_metadata = parent.get_latest_worker_metadata().await;
-        let mut decision = parent
-            .decide_start(&worker_metadata.last_known_status)
-            .await?;
+        let mut decision = parent.decide_start(&worker_metadata.last_known_status);
         if let StartDecision::PersistStrategy {
             description,
             admission_index,
@@ -517,6 +515,7 @@ impl RunningWorker {
             .front()
             .cloned();
 
+        let host_primary = parent.is_host_primary();
         let (pending_update, component, component_metadata) = {
             let component_revision = pending_update_ref.as_ref().map_or(
                 worker_metadata.last_known_status.component_revision,
@@ -566,11 +565,20 @@ impl RunningWorker {
                 }
             }
 
-            match parent
-                .component_service()
-                .get(&parent.engine(), component_id, component_revision)
-                .await
-            {
+            let loaded = if host_primary {
+                parent
+                    .component_service()
+                    .get_metadata(component_id, Some(component_revision))
+                    .await
+                    .map(|metadata| (None, metadata))
+            } else {
+                parent
+                    .component_service()
+                    .get(&parent.engine(), component_id, component_revision)
+                    .await
+                    .map(|(component, metadata)| (Some(component), metadata))
+            };
+            match loaded {
                 Ok((component, component_metadata)) => {
                     if let Some(pending_update_ref) = &pending_update_ref
                         && let Some(agent_id) = &parent.parsed_agent_id
@@ -654,7 +662,9 @@ impl RunningWorker {
             }
         };
 
-        if let Some(reason) = component_support_error(&component_metadata.metadata) {
+        // A host primary instantiates no module, so Wasm feature support does not apply to it.
+        if !host_primary && let Some(reason) = component_support_error(&component_metadata.metadata)
+        {
             if let Some(head) = &pending_update_ref {
                 let action = Self::start_action(
                     &parent,
@@ -957,7 +967,8 @@ impl RunningWorker {
             parent
                 .commit_oplog_and_update_state(CommitLevel::Always)
                 .await?;
-            let horizon = parent.oplog.current_oplog_index().await;
+            let status = parent.get_repaired_status().await?;
+            let horizon = status.oplog_idx;
             let mut main_regions = skipped_regions.clone();
             if let Some(attempt) = replay.attempt_region(horizon) {
                 main_regions.add(attempt);
@@ -979,7 +990,7 @@ impl RunningWorker {
                     main_regions.clone(),
                     snapshot_index,
                     baseline,
-                    horizon,
+                    status,
                     parent.tasks.clone(),
                     overlap,
                     &wallet_installation_guard,
@@ -1127,6 +1138,12 @@ impl RunningWorker {
             .enter_bootstrap_phase(cursor)
             .await;
         let runtime = async {
+            let Some(component) = component else {
+                return Ok(ObservedPrimaryStore::from_value(
+                    instance::PrimaryRuntime::host(context),
+                    &parent.release_scope(),
+                ));
+            };
             let mut hosted = instance_host.instantiate(context, &component).await?;
             instance_host
                 .reconcile_linear_memories(&mut hosted)
@@ -1134,20 +1151,23 @@ impl RunningWorker {
                 .map_err(|error| {
                     InstanceCreationFailure::host(InstanceCreationStage::Storage, error)
                 })?;
-            Ok::<_, InstanceCreationFailure>(hosted.into_parts())
+            let (instance, store) = hosted.into_parts();
+            Ok::<_, InstanceCreationFailure>(
+                store.map(|store| instance::PrimaryRuntime::wasm(instance, store)),
+            )
         }
         .await;
         // A divergence of the core initializer from its recorded durable calls, inside
         // `instantiate` or in an unconsumed bootstrap block, is a replay divergence of the start.
         let runtime = match runtime {
-            Ok((instance, mut store)) => {
+            Ok(mut store) => {
                 match store
-                    .data_mut()
+                    .exclusive()?
                     .durable_ctx_mut()
                     .finish_bootstrap_phase()
                     .await
                 {
-                    Ok(()) => Ok((instance, store)),
+                    Ok(()) => Ok(store),
                     Err(error) => Err(InstanceCreationFailure::host(
                         InstanceCreationStage::Initializer,
                         error,
@@ -1156,7 +1176,7 @@ impl RunningWorker {
             }
             Err(failure) => Err(failure),
         };
-        let (instance, mut store) = match runtime {
+        let mut store = match runtime {
             Ok(runtime) => runtime,
             Err(failure) => {
                 let diverged = matches!(
@@ -1216,7 +1236,7 @@ impl RunningWorker {
             }
         }
         let prepare_result =
-            Ctx::prepare_instance(&parent.owned_agent_id.agent_id, &instance, &mut store).await;
+            Ctx::prepare_instance(&parent.owned_agent_id.agent_id, &mut store).await;
         let prepared_instance = match prepare_result {
             Ok(prepared_instance) => prepared_instance,
             Err(error) => {
@@ -1228,9 +1248,7 @@ impl RunningWorker {
         };
         let prepared = match PreparedAgent::finish(
             RunningAgentRuntime {
-                instance,
-                store: store
-                    .map(|store| async_lock::Mutex::new(instance::PrimaryStore::new(store))),
+                store: store.map(async_lock::Mutex::new),
             },
             reconstructing,
             &prepared_instance.retry_decision(),
@@ -1259,7 +1277,7 @@ impl RunningWorker {
                 .store
                 .lock()
                 .await
-                .data_mut()
+                .exclusive()?
                 .durable_ctx_mut()
                 .activate_resident_generation_handle(filesystem_generation.clone());
             filesystem_publication.commit(filesystem_generation);
@@ -1288,6 +1306,17 @@ impl<Ctx: 'static> ObservedPrimaryStore<Store<Ctx>> {
 }
 
 impl<T> ObservedPrimaryStore<T> {
+    fn from_value(value: T, scope: &crate::metrics::resource_release::ReleaseScope) -> Self {
+        use crate::metrics::resource_release::Stage;
+        Self {
+            store: Some(value),
+            receipts: Some((
+                scope.receipt(Stage::PrimaryExecutionStopped),
+                scope.receipt(Stage::PrimaryStoreDrop),
+            )),
+        }
+    }
+
     pub(in crate::worker) fn map<U>(
         mut self,
         transform: impl FnOnce(T) -> U,

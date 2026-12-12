@@ -317,11 +317,8 @@ where
             {
                 None
             } else {
-                ctx.invocation_anchor().map(|root| {
-                    ctx.guest_imports.reserve_builtin_identity(
-                        root,
-                        &ctx.state.invocation_state().import_ordinals,
-                    )
+                ctx.numbering_root().map(|(root, ordinals)| {
+                    ctx.guest_imports.reserve_builtin_identity(root, &ordinals)
                 })
             };
             Ok(WriteContext {

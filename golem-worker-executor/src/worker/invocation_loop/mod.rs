@@ -40,11 +40,10 @@ use crate::worker::filesystem_snapshots::{
     SnapshotSlot, UpdateSnapshot, UpdateSnapshotHost, confirm_by, periodic_snapshot,
     update_snapshot,
 };
-use crate::worker::instance::PrimaryStore;
+use crate::worker::instance::PrimaryRuntime;
 use crate::worker::interrupt::Interrupts;
 use crate::worker::invocation::{
-    InvokeResult, LoweredInvocation, invocation_uses_streams, invoke_live_observed_and_traced,
-    invoke_observed_and_traced, lower_invocation,
+    InvokeResult, LoweredInvocation, invocation_uses_streams, invoke_primary_live, lower_invocation,
 };
 use crate::worker::monthly_limits::ExecutionWindow;
 use crate::worker::resident_queue::ResidentQueue;
@@ -64,7 +63,7 @@ use futures::FutureExt;
 use futures::channel::oneshot::{self, Sender};
 use futures::future::{BoxFuture, Shared};
 use golem_common::model::InterruptKind;
-use golem_common::model::agent::{AgentMode, OwnerKind, ParsedAgentKey};
+use golem_common::model::agent::{AgentMode, ParsedAgentKey};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{
     AgentError, EphemeralCannotSuspendError, EphemeralFuelExhaustedError, FilesystemSnapshotName,
@@ -87,7 +86,6 @@ use golem_common::related_span;
 use golem_common::tracing::TraceOrigin;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
-use std::ops::DerefMut;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -96,8 +94,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 use tracing::{Instrument, Level, debug, error, span, warn};
-
-use wasmtime::component::Instance;
 
 /// Span for one bounded phase of a worker's lifecycle.
 ///
@@ -627,6 +623,12 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 }
             };
             self.permit_state.install_window(window);
+            let mut deferred_failure = prepared
+                .runtime()
+                .store
+                .lock()
+                .await
+                .take_deferred_failure();
             if let PreparedAgent::Resident(agent) = &prepared {
                 *self.filesystem_activity.lock().unwrap() =
                     Some(filesystem_activity(&agent.filesystem));
@@ -653,11 +655,12 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 // A completed recovery leaves no invocation running, so no invocation outcome
                 // records this stop. Like an idle demand of the resident loop, the unloaded path
                 // records its lifecycle marker after disposal.
-                if final_decision.is_none()
-                    && matches!(
-                        kind,
-                        InterruptKind::Suspend(_) | InterruptKind::Interrupt(_)
-                    )
+                if deferred_failure.is_some()
+                    || final_decision.is_none()
+                        && matches!(
+                            kind,
+                            InterruptKind::Suspend(_) | InterruptKind::Interrupt(_)
+                        )
                 {
                     unloaded_interrupt = Some(interrupt.clone());
                 }
@@ -672,19 +675,19 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 let PreparedAgent::Resident(mut agent) = prepared else {
                     unreachable!("aborted preparation must retain its retry decision");
                 };
-                let overlap = match &self.parent.parsed_agent_id {
-                    None => InvocationOverlap::of_agent_type(None),
-                    Some(agent_id) => InvocationOverlap::of_agent_type(
-                        agent
-                            .runtime
-                            .store
-                            .lock()
-                            .await
-                            .data()
-                            .component_metadata()
-                            .metadata
-                            .find_agent_type_by_name_ref(&agent_id.agent_type),
-                    ),
+                let overlap = {
+                    let mut runtime = agent.runtime.store.lock().await;
+                    match &self.parent.parsed_agent_id {
+                        // Only a Wasm primary has guest invocations that overlap.
+                        Some(agent_id) if runtime.wasm_mut().is_ok() => runtime.with_data(|ctx| {
+                            InvocationOverlap::of_agent_type(
+                                ctx.component_metadata()
+                                    .metadata
+                                    .find_agent_type_by_name_ref(&agent_id.agent_type),
+                            )
+                        }),
+                        _ => InvocationOverlap::Serial,
+                    }
                 };
                 let admission_policy = AdmissionPolicy::new(
                     self.parent
@@ -703,9 +706,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                             .store
                             .lock()
                             .await
-                            .data()
-                            .durable_ctx()
-                            .last_state_change(),
+                            .with_data(|ctx| ctx.durable_ctx().last_state_change()),
                         SnapshotPolicy::EveryNInvocation { .. } | SnapshotPolicy::Disabled => None,
                     };
                     let mut inner_loop = InnerInvocationLoop {
@@ -716,7 +717,6 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         parent: self.parent.clone(),
                         waiting_for_command: self.waiting_for_command.clone(),
                         interrupts: Arc::clone(&self.interrupts),
-                        instance: &agent.runtime.instance,
                         store: &agent.runtime.store,
                         filesystem: &agent.filesystem,
                         filesystem_snapshot_slot: &self.filesystem_snapshot_slot,
@@ -746,7 +746,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                             runtime,
                             filesystem,
                         } = agent;
-                        let RunningAgentRuntime { instance, store } = runtime;
+                        let RunningAgentRuntime { store } = runtime;
                         let limit_update = match self
                             .parent
                             .active_agents()
@@ -781,7 +781,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         match limit_update {
                             FilesystemLimitUpdateOutcome::Resident(filesystem) => {
                                 agent = RunningAgent {
-                                    runtime: RunningAgentRuntime { instance, store },
+                                    runtime: RunningAgentRuntime { store },
                                     filesystem,
                                 };
                                 *self.filesystem_activity.lock().unwrap() =
@@ -795,12 +795,9 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                 suspend,
                             } => {
                                 store.mark_primary_execution_stopped();
-                                store
-                                    .lock()
-                                    .await
-                                    .data()
-                                    .durable_ctx()
-                                    .begin_stream_runtime_teardown();
+                                store.lock().await.with_data(|ctx| {
+                                    ctx.durable_ctx().begin_stream_runtime_teardown()
+                                });
                                 if let Some(active_agent) =
                                     self.parent.active_agent_for_this_owner().await
                                 {
@@ -819,7 +816,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                 self.end_snapshot_generation();
                                 let unloading = unload_sealed_agent_ownership(
                                     SealedAgentOwnership {
-                                        runtime: RunningAgentRuntime { instance, store },
+                                        runtime: RunningAgentRuntime { store },
                                         filesystem,
                                         operations: Some(
                                             self.parent.owner_execution().tool_operations(),
@@ -881,8 +878,13 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     unloaded_interrupt = result.unloaded_interrupt;
                     recovery_failure = result.recovery_failure;
                     cleanup_failure = result.cleanup_failure;
+                    deferred_failure = agent.runtime.store.lock().await.take_deferred_failure();
                     // The taken idle demand keeps its cause; later requests remain queued.
                     if unloaded_interrupt.is_none()
+                        && !matches!(
+                            recovery_failure,
+                            Some(WorkerExecutorError::OplogFailed { .. })
+                        )
                         && let Some(interrupt) = self.pending_interrupt().await
                     {
                         let kind = interrupt.kind;
@@ -892,6 +894,9 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         }
                         final_unload_request = Some(interrupt.unload_request);
                         final_decision = Some(decision);
+                        if !agent.runtime.store.lock().await.is_exclusive() {
+                            unloaded_interrupt = Some(interrupt);
+                        }
                     }
                     cleanup_ephemeral_worker = result.cleanup_ephemeral_worker;
                     break 'resident;
@@ -911,6 +916,10 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 });
 
             if unloaded_interrupt.is_none()
+                && !matches!(
+                    recovery_failure,
+                    Some(WorkerExecutorError::OplogFailed { .. })
+                )
                 && let Some(interrupt) = self.pending_interrupt().await
             {
                 let kind = interrupt.kind;
@@ -920,10 +929,12 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 }
                 final_unload_request = Some(interrupt.unload_request);
                 final_decision = Some(decision);
+                if !prepared.runtime().store.lock().await.is_exclusive() {
+                    unloaded_interrupt = Some(interrupt);
+                }
             }
 
             let terminal_ephemeral_restart = should_terminally_interrupt_ephemeral(
-                self.parent.initial_worker_metadata.owner_kind,
                 self.parent.agent_mode(),
                 final_decision.as_ref(),
             );
@@ -932,22 +943,22 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 // fail in on_invocation_failure; storage and protocol retries stop here instead.
                 final_interrupt = Some(InterruptKind::Interrupt(Timestamp::now_utc()));
             }
-            if terminal_ephemeral_restart
-                || self.parent.initial_worker_metadata.owner_kind
-                    == OwnerKind::EphemeralExternalTool
-            {
+            if terminal_ephemeral_restart {
                 final_decision = Some(RetryDecision::None);
                 cleanup_ephemeral_worker = true;
             }
 
             retry_was_live = {
-                let store = prepared.runtime().store.lock().await;
-                store.data().durable_ctx().begin_stream_runtime_teardown();
-                store.data().is_live()
+                let mut store = prepared.runtime().store.lock().await;
+                store.with_data(|ctx| {
+                    ctx.durable_ctx().begin_stream_runtime_teardown();
+                    ctx.is_live()
+                })
             };
             self.suspend_worker(&prepared.runtime().store).await;
 
             if let Some(kind) = final_interrupt
+                && deferred_failure.is_none()
                 && (unloaded_interrupt.is_none() || cleanup_ephemeral_worker)
                 && !self.parent.state_actor.lifecycle_is_closed()
             {
@@ -1049,6 +1060,80 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 self.stop_cleanup_failed(error).await;
                 break;
             }
+            if self.parent.retired_for_lost_shard() {
+                self.stop_startup_retired().await;
+                break;
+            }
+            let mut post_unload_reason = unload_request.reason;
+            if let Some(mut failure) = deferred_failure {
+                // A taken request owns this invocation's terminal, not a second idle marker.
+                let interrupt = match unloaded_interrupt.take() {
+                    Some(interrupt) => Some(interrupt),
+                    None => self.pending_interrupt().await,
+                };
+                let selected_interrupt =
+                    interrupt.filter(|interrupt| failure.select_interrupt(interrupt.kind));
+                match failure.settle_after_disposal().await {
+                    Ok(decision) => {
+                        final_decision = Some(match selected_interrupt {
+                            Some(interrupt) => {
+                                post_unload_reason = interrupt.unload_request.reason;
+                                if matches!(
+                                    interrupt.kind,
+                                    InterruptKind::Restart | InterruptKind::Jump
+                                ) {
+                                    self.parent
+                                        .acknowledge_startup_interruption(interrupt.kind)
+                                        .await;
+                                }
+                                interrupt.retry_decision()
+                            }
+                            None => decision,
+                        });
+                    }
+                    Err(error) => {
+                        if !matches!(
+                            error,
+                            WorkerExecutorError::PreviousInvocationFailed { .. }
+                                | WorkerExecutorError::PreviousInvocationExited
+                        ) {
+                            self.parent.record_recovery_failure(&error).await;
+                        }
+                        final_decision = Some(
+                            if matches!(
+                                error,
+                                WorkerExecutorError::OplogFailed { .. }
+                                    | WorkerExecutorError::PreviousInvocationFailed { .. }
+                                    | WorkerExecutorError::PreviousInvocationExited
+                            ) || self.parent.retired_for_lost_shard()
+                            {
+                                RetryDecision::None
+                            } else {
+                                RetryDecision::Delayed(
+                                    self.parent.next_infrastructure_recovery_delay(),
+                                )
+                            },
+                        );
+                        recovery_failure = Some(error);
+                    }
+                }
+            }
+            if self.parent.retired_for_lost_shard() {
+                self.stop_startup_retired().await;
+                break;
+            }
+            if matches!(
+                recovery_failure,
+                Some(WorkerExecutorError::OplogFailed { .. })
+            ) {
+                self.stop_closed(
+                    None,
+                    recovery_failure,
+                    PendingLiveInvocationDisposition::Fail,
+                )
+                .await;
+                break;
+            }
             if self.parent.owner_retirement_requested.is_cancelled()
                 && !self.parent.retired_for_lost_shard()
                 && let Some(error) = recovery_failure.take()
@@ -1125,7 +1210,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                             %agent_id,
                             "Invocation queue loop notifying parent about being stopped"
                         );
-                        self.stop_suspended(ts, resident_work_disposition(unload_request.reason))
+                        self.stop_suspended(ts, resident_work_disposition(post_unload_reason))
                             .await;
                         break;
                     }
@@ -1171,7 +1256,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                                 self.parent.add_and_commit_oplog(OplogEntry::suspend()).await.map(|_| ())
                                             }
                                             InterruptKind::Interrupt(_) => {
-                                                self.parent.add_and_commit_oplog(OplogEntry::interrupted()).await.map(|_| ())
+                                                self.parent.add_and_commit_oplog(OplogEntry::interrupted(self.parent.interrupt_requester(kind))).await.map(|_| ())
                                             }
                                             InterruptKind::Restart
                                             | InterruptKind::Jump
@@ -1331,8 +1416,7 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
     waiting_for_command: Arc<AtomicBool>,
     interrupts: Arc<Interrupts>,
-    instance: &'a Instance,
-    store: &'a Mutex<PrimaryStore<Ctx>>,
+    store: &'a Mutex<PrimaryRuntime<Ctx>>,
     filesystem: &'a ResidentFilesystem,
     filesystem_snapshot_slot: &'a SnapshotSlot,
     /// When the last `SaveSnapshot` ended. Every `SaveSnapshot` sets it, and only the `Periodic`
@@ -1419,8 +1503,7 @@ fn resident_work_disposition(reason: UnloadReason) -> PendingLiveInvocationDispo
 struct Invocation<'a, Ctx: WorkerCtx> {
     owned_agent_id: OwnedAgentId,
     parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
-    instance: &'a Instance,
-    store: &'a mut PrimaryStore<Ctx>,
+    store: &'a mut PrimaryRuntime<Ctx>,
     filesystem: &'a ResidentFilesystem,
     filesystem_snapshot_slot: &'a SnapshotSlot,
     uses_streams: bool,

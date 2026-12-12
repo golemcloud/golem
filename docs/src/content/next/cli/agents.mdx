@@ -255,7 +255,7 @@ The terms and fields are interpreted in the following way:
 | `Suspend`                                                    | `suspend`                                                                                                                                                     |
 | `Error`                                                      | `error`, match on error message                                                                                                                               |
 | `RecoverySucceeded`                                          | `recovery-succeeded`                                                                                                                                          |
-| `Interrupted`                                                | `interrupted`                                                                                                                                                 |
+| `Interrupted`                                                | `interrupted`, match on the requester (see below)                                                                                                             |
 | `Exited`                                                     | `exited`                                                                                                                                                      |
 | `PendingUpdate`                                              | `pending-update`, `update`, match on target revision, match on the requester (see below)                                                                      |
 | `SuccessfulUpdate`                                           | `successful-update`, `update`, match on target revision                                                                                                       |
@@ -265,14 +265,17 @@ The terms and fields are interpreted in the following way:
 | `DropResource`                                               | `drop-resource`                                                                                                                                               |
 | `Log`                                                        | `log`, match on context, match on message                                                                                                                     |
 | `Restart`                                                    | `restart`                                                                                                                                                     |
-| `Resumed`                                                    | `resumed`                                                                                                                                                     |
-| `ActivatePlugin`                                             | `activate-plugin`                                                                                                                                             |
-| `DeactivatePlugin`                                           | `deactivate-plugin`                                                                                                                                           |
-| `Revert`                                                     | `revert`                                                                                                                                                      |
-| `CancelPendingInvocation`                                    | `cancel`, `cancel-invocation`, match on idempotency key                                                                                                       |
+| `Resumed`                                                    | `resumed`, match on the requester (see below)                                                                                                                 |
+| `ActivatePlugin`                                             | `activate-plugin`, match on the requester (see below)                                                                                                         |
+| `DeactivatePlugin`                                           | `deactivate-plugin`, match on the requester (see below)                                                                                                       |
+| `Revert`                                                     | `revert`, match on the requester (see below)                                                                                                                  |
+| `SimulatedCrash`                                             | `simulated-crash`, match on the requester (see below)                                                                                                         |
+| `ResumeRequested`                                            | `resume-requested`, match on the requester (see below)                                                                                                        |
+| `CancelPendingInvocation`                                    | `cancel`, `cancel-invocation`, match on idempotency key, match on the requester (see below)                                                                   |
 | `SetRetryPolicy` / `RemoveRetryPolicy`                       | `set-retry-policy` / `remove-retry-policy`                                                                                                                    |
 | `Snapshot`                                                   | `snapshot`                                                                                                                                                    |
 | `SnapshotConfirmed`                                          | `snapshot-confirmed` |
+| `PeriodicSnapshotRejections`                                | `periodic-snapshot-rejections` |
 | `SpanClosed`                                                 | `span-closed` |
 | `RpcWaiterRegistered` / `RpcWaitersWoken`                   | `rpc-waiter-registered` / `rpc-waiters-woken`; match on the invocation ID, and on the waiter's agent ID for `rpc-waiter-registered` |
 | `OplogProcessorCheckpoint`                                   | `oplog-processor-checkpoint`                                                                                                                                  |
@@ -289,7 +292,12 @@ The cases marked with **(\*)** support paths into typed values. For host calls, 
 
 Invocation entries also match on their caller. A bare term matches the kind (`user`, `account`, `agent`, `tool` or `anonymous`), the issuer and the subject of both roles, so `account` matches every call that an account made. The fields `caller`, `original`, `immediate`, `caller.original` and `caller.immediate` restrict the match, for example `original:bob` or `caller.immediate:agent`. Claims never match.
 
-Update entries also match on their requester: a `PendingUpdate` entry, and the manual update of an `AgentInvocationStarted` or `PendingAgentInvocation` entry. A bare term and the fields `original` and `immediate` match the requester as they match a caller, so `account` also matches every update that an account requested. The fields `requester`, `requester.original` and `requester.immediate` match only the requester, for example `requester:account`. The field `caller` does not match a requester.
+Update and control entries also match on their requester, the caller of the request: a `PendingUpdate` entry, the manual update of an `AgentInvocationStarted` or `PendingAgentInvocation` entry, and the `Interrupted`, `Resumed`, `ResumeRequested`, `CancelPendingInvocation`, `SimulatedCrash`, `Revert`, `ActivatePlugin` and `DeactivatePlugin` entries. A bare term and the fields `original` and `immediate` match the requester as they match a caller, so `account` also matches every update and every control that an account requested. The fields `requester`, `requester.original` and `requester.immediate` match only the requester, for example `requester:account`. The field `caller` does not match a requester. The query `requester:/.+/` finds every control and every update request.
+
+A control writes its requester on the entry that records its effect: an interrupt on `Interrupted`, a resume that continues an interrupted invocation on `Resumed`, an invocation cancel on each `CancelPendingInvocation` that it writes, and a simulated crash on a `SimulatedCrash` entry before the restart. Every other accepted resume writes a `ResumeRequested` entry before it starts or wakes the agent: a resume of a suspended, idle or retrying agent, a forced resume, and a resume of an interrupted agent without running work. `ResumeRequested` changes no status. A resume that the executor does not accept writes no entry, but it can still cancel a suspension that the agent requested and has not yet carried out. An `Interrupted`, `Resumed` or `CancelPendingInvocation` entry without a requester records internal work, such as the interrupt of an environment deletion or the interrupt and the cancel that clean up an unfinished HTTP session. Some controls leave no entry:
+
+- an interrupt that never reaches a terminal write, for example because the agent stops, suspends or loses its shard first;
+- a control that the agent refuses or ignores, such as an interrupt of an idle agent or a resume of a failed agent.
 
 Span information belongs to host-call entries, not separate `StartSpan`, `FinishSpan`, or `SetSpanAttribute` entries:
 
@@ -348,6 +356,18 @@ golem invocation cancel --agent 'CounterAgent("my-counter")' --idempotency-key m
 ```
 
 A running invocation cannot be cancelled. An invocation that already finished keeps its result, also while the background work it started still runs.
+
+### Tracing the calls of an invocation
+
+`golem invocation trace` shows the call tree below an invocation: the agent methods that it called, awaited or with `trigger` and `schedule`, the tools that its code called, and the calls that those made in turn:
+
+```shell copy
+golem invocation trace '<agent ID>.<UUID>'
+```
+
+The trace follows the calls that each oplog records, one agent at a time. Each agent of the tree needs `oplog : read`. An agent that you may not read shows as `opaque`: the trace shows how its caller called it, and nothing below it. A node is `partial` when the scan budget of the server ran out before the trace read all of its calls, or before it read whether the callee accepted a trigger or a schedule. A node is also `partial` when the trace needs an oplog entry larger than the entry limit of an oplog export (16 MiB), or when it does not find the start of the invocation and early entries of the agent's oplog expired. A node is `not-started` when the invocation is pending or scheduled, when the callee did not accept the call, or when the host denied the call before it ran. An awaited call shows the callee's invocation ID only when the callee's oplog has the start of that invocation; otherwise its node is `partial` and has no ID, for example when the callee was deleted and created again after the call. A trigger or a schedule shows the invocation ID that the call recorded. When the callee was deleted and created again after the call and its oplog has no start of that invocation, the node is `partial`, not `not-started`. `--max-nodes` (default 100) limits the number of nodes in the tree; a node whose calls did not fit is `partial`.
+
+A tool that agent code calls runs in the oplog of the agent that hosts it, and shows as a node of that agent with the index of its `Start` entry.
 
 ## Shell access
 

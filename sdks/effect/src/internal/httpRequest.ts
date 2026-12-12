@@ -8,7 +8,6 @@ import {
   Multipart,
   UrlParams,
 } from "effect/http"
-import type { HttpMethod } from "effect/http/HttpMethod"
 import { copyHttpHeaders, type HttpRequest } from "@golemcloud/http-contract"
 
 /** Native request view; inspecting it must never read or print body data. */
@@ -20,7 +19,7 @@ export class ServerRequest
   readonly [HttpIncomingMessage.TypeId] = HttpIncomingMessage.TypeId
   readonly source = {}
   readonly originalUrl: string
-  readonly method: HttpMethod
+  readonly method: string
   readonly headers: Headers.Headers
   readonly stream: Stream.Stream<Uint8Array, HttpServerError.HttpServerError>
   readonly arrayBuffer: Effect.Effect<ArrayBuffer, HttpServerError.HttpServerError>
@@ -31,12 +30,14 @@ export class ServerRequest
     headers?: Headers.Headers,
     readonly remoteAddress: Option.Option<string> = Option.none(),
     cachedBytes?: Effect.Effect<ArrayBuffer, HttpServerError.HttpServerError>,
+    readonly peerAddress: Option.Option<string> = remoteAddress,
+    readonly protocol: "http" | "https" | undefined = canonical.scheme === "https"
+      ? "https"
+      : "http",
   ) {
     super()
     this.originalUrl = `${canonical.scheme}://${canonical.authority}${canonical.path}${canonical.query === undefined ? "" : `?${canonical.query}`}`
-    // Effect's method type is narrower than its runtime router. Keep extension
-    // tokens unchanged; wildcard routes and the canonical service can read them.
-    this.method = canonical.method as HttpMethod
+    this.method = canonical.method
     const normalized: Record<string, string> = Object.create(null)
     for (const { name, value } of copyHttpHeaders(canonical.headers)) {
       let text = ""
@@ -98,6 +99,8 @@ export class ServerRequest
       options.headers ?? this.headers,
       options.remoteAddress ?? this.remoteAddress,
       this.arrayBuffer,
+      options.peerAddress ?? this.peerAddress,
+      options.protocol ?? this.protocol,
     )
     // Effect associates pre-response hooks with source identity across views.
     Object.defineProperty(view, "source", { value: this.source })
@@ -131,6 +134,9 @@ export class ServerRequest
     return Multipart.toPersisted(this.multipartStream)
   }
   get upgrade() {
+    return this.upgradeWith({})
+  }
+  upgradeWith(_options: Parameters<HttpServerRequest.HttpServerRequest["upgradeWith"]>[0]) {
     return Effect.fail(this.parseError())
   }
 }

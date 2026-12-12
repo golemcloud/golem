@@ -124,7 +124,7 @@ pub async fn create_deps_postgres() -> EnvBasedTestDependencies {
 pub async fn create_deps_sqlite() -> EnvBasedTestDependencies {
     Tracing::init();
     let deps = EnvBasedTestDependencies::new(EnvBasedTestDependenciesConfig {
-        worker_executor_cluster_size: 3,
+        worker_executor_cluster_size: 1,
         environment_state_cache_capacity: Some(0),
         db_type: DbType::Sqlite,
         ..EnvBasedTestDependenciesConfig::new()

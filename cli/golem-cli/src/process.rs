@@ -29,7 +29,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use which::which as wrapped_which;
 
-static PROGRAM_LOOKUP_CACHE: LazyLock<Mutex<HashMap<String, Option<PathBuf>>>> =
+// Only found programs are cached: a miss is looked up again, so one failed lookup does not fail
+// every later lookup of the same program in the process.
+static PROGRAM_LOOKUP_CACHE: LazyLock<Mutex<HashMap<String, PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn which(program: &str) -> anyhow::Result<PathBuf> {
@@ -45,17 +47,18 @@ pub fn which(program: &str) -> anyhow::Result<PathBuf> {
         .get(program)
         .cloned()
     {
-        return cached.ok_or_else(|| anyhow!("Program '{}' not found on PATH", program));
+        return Ok(cached);
     }
 
-    let resolved = wrapped_which(program_path).ok();
+    let resolved = wrapped_which(program_path)
+        .map_err(|_| anyhow!("Program '{}' not found on PATH", program))?;
 
     PROGRAM_LOOKUP_CACHE
         .lock()
         .expect("program lookup cache lock poisoned")
         .insert(program.to_string(), resolved.clone());
 
-    resolved.ok_or_else(|| anyhow!("Program '{}' not found on PATH", program))
+    Ok(resolved)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,7 +209,7 @@ fn is_explicit_program_path(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-fn cached_program_lookup(program: &str) -> Option<Option<PathBuf>> {
+fn cached_program_lookup(program: &str) -> Option<PathBuf> {
     PROGRAM_LOOKUP_CACHE
         .lock()
         .expect("program lookup cache lock poisoned")
@@ -415,10 +418,15 @@ mod tests {
         let cached = which(requested_program_name).unwrap();
 
         assert_eq!(first, cached);
-        assert_eq!(
-            cached_program_lookup(requested_program_name),
-            Some(Some(first))
-        );
+        assert_eq!(cached_program_lookup(requested_program_name), Some(first));
+    }
+
+    #[test]
+    fn which_does_not_cache_a_missing_program() {
+        let missing = "golem-cli-test-program-that-is-not-installed";
+
+        assert!(which(missing).is_err());
+        assert_eq!(cached_program_lookup(missing), None);
     }
 
     #[test]

@@ -28,6 +28,7 @@ impl FilesystemInvocation {
     /// retain their leases when abandoned, and can still create and close descriptors.
     pub(crate) async fn close_and_drain(&self) {
         self.activity.state.lock().unwrap().closed = true;
+        self.activity.changed.notify_waiters();
         loop {
             let changed = self.activity.changed.notified();
             if self.activity.state.lock().unwrap().active == 0 {
@@ -212,6 +213,7 @@ impl GenerationRegistry {
         Self {
             state: Mutex::new(RegistryState {
                 admission: Admission::new(),
+                resident: false,
                 calls: 0,
                 nodes: 0,
                 generation: NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),

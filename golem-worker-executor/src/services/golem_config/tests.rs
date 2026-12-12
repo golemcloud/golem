@@ -594,6 +594,7 @@ fn filesystem_snapshots_enabled_config_reads_the_upload_settings() {
         "repository_key": KEY,
         "max_concurrent_uploads": 3,
         "max_concurrent_restores": 5,
+        "snapshot_read_idle_timeout": "7s",
         "confirmation_wait": "10s",
         "store_check_limit": "3s",
         "capture_wait": "2s",
@@ -614,6 +615,7 @@ fn filesystem_snapshots_enabled_config_reads_the_upload_settings() {
         (
             uploads.max_concurrent_uploads().get(),
             uploads.max_concurrent_restores().get(),
+            uploads.snapshot_read_idle_timeout(),
             uploads.confirmation_wait(),
             uploads.store_check_limit(),
             uploads.capture_wait(),
@@ -625,6 +627,7 @@ fn filesystem_snapshots_enabled_config_reads_the_upload_settings() {
         (
             3,
             5,
+            Duration::from_secs(7),
             Duration::from_secs(10),
             Duration::from_secs(3),
             Duration::from_secs(2),
@@ -651,6 +654,7 @@ fn filesystem_snapshots_enabled_config_gives_the_upload_defaults() {
         (
             uploads.max_concurrent_uploads().get(),
             uploads.max_concurrent_restores().get(),
+            uploads.snapshot_read_idle_timeout(),
             uploads.confirmation_wait(),
             uploads.store_check_limit(),
             uploads.capture_wait(),
@@ -662,6 +666,7 @@ fn filesystem_snapshots_enabled_config_gives_the_upload_defaults() {
         (
             4,
             8,
+            Duration::from_secs(60),
             Duration::from_secs(60),
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -768,6 +773,10 @@ fn filesystem_snapshots_enabled_config_refuses_zero_counts_zero_waits_and_a_bad_
         (
             json!({ "repository_key": KEY, "max_concurrent_restores": 0 }),
             "max_concurrent_restores must be greater than zero",
+        ),
+        (
+            json!({ "repository_key": KEY, "snapshot_read_idle_timeout": "0s" }),
+            "snapshot_read_idle_timeout must be greater than zero",
         ),
         (
             json!({ "repository_key": KEY, "confirmation_wait": "0s" }),

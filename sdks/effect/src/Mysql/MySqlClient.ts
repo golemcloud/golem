@@ -54,17 +54,7 @@
  *
  * @since 1.5.0
  */
-import {
-  Context,
-  type Duration,
-  Effect,
-  Exit,
-  Layer,
-  Option,
-  Scope,
-  Semaphore,
-  Stream,
-} from "effect"
+import { Context, type Duration, Effect, Layer, Option, Scope, Semaphore, Stream } from "effect"
 import * as Reactivity from "effect/reactivity/Reactivity"
 import * as Client from "effect/sql/SqlClient"
 import type { Acquirer, Connection } from "effect/sql/SqlConnection"
@@ -439,6 +429,7 @@ const makeImpl = (
     ]
 
     const baseClient = yield* Client.make({
+      driver: "@golemcloud/effect-golem/mysql",
       acquirer,
       compiler,
       transactionService,
@@ -450,33 +441,19 @@ const makeImpl = (
     // the `release(1)` finalizer before the `take(1)` actually
     // succeeds, otherwise an interrupted waiter would over-release
     // the semaphore.
-    const acquireConnection: Effect.Effect<readonly [Scope.Closeable, Connection], SqlError> =
-      Effect.uninterruptibleMask((restore) =>
-        Effect.gen(function* () {
-          const scope = yield* Scope.make()
-          const acquired = yield* Effect.exit(restore(clientLock.take(1)))
-          if (Exit.isFailure(acquired)) {
-            yield* Scope.close(scope, Exit.void)
-            return yield* Effect.failCause(acquired.cause)
-          }
-          yield* Scope.addFinalizer(scope, clientLock.release(1).pipe(Effect.asVoid))
-          const txExit = yield* Effect.exit(
-            hostCall(
-              async () => await db.beginTransaction(),
-              (cause) => sqlError(cause, "Failed to begin transaction", "beginTransaction"),
-            ),
-          )
-          if (Exit.isFailure(txExit)) {
-            yield* Scope.close(scope, Exit.void)
-            return yield* Effect.failCause(txExit.cause)
-          }
-          const tx = txExit.value
-          const txLock = yield* Semaphore.make(1)
-          const target: TxTarget = { _tag: "tx", tx, txLock }
-          const conn = buildConnection(target, decodeTemporal)
-          return [scope, conn] as const
-        }),
+    const acquireConnection = Effect.fnUntraced(function* (
+      restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
+    ): Effect.fn.Return<Connection, SqlError, Scope.Scope> {
+      yield* restore(clientLock.take(1))
+      yield* Effect.addFinalizer(() => clientLock.release(1).pipe(Effect.asVoid))
+      const tx = yield* hostCall(
+        async () => await db.beginTransaction(),
+        (cause) => sqlError(cause, "Failed to begin transaction", "beginTransaction"),
       )
+      const txLock = yield* Semaphore.make(1)
+      const target: TxTarget = { _tag: "tx", tx, txLock }
+      return buildConnection(target, decodeTemporal)
+    })
 
     const begin = (_conn: Connection): Effect.Effect<void, SqlError> => Effect.void
 

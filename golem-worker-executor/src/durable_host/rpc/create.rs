@@ -46,11 +46,10 @@ use golem_common::model::card::{AgentResourcePattern, AgentVerb};
 use golem_common::model::invocation_context::{AttributeValue, SpanId};
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcCreate;
 use golem_common::model::oplog::payload::{
-    HostRequestGolemRpcCreateAgent, HostResponseGolemRpcCreated,
+    HostRequestGolemRpcCreateAgent, HostResponseGolemRpcCreated, RpcAgentTypeReference,
 };
 use golem_common::model::oplog::{AttributeMap, DurableFunctionType, SpanKind, SpanStarted};
 use golem_common::model::{AgentId, OwnedAgentId};
-use golem_common::schema::agent::RegisteredAgentTypeSchema;
 use golem_common::schema::agent::bindings::golem::agent::common::TypedAgentConfigValue;
 use golem_schema::schema::wit::PermissionCardHandleRep;
 use golem_schema::schema::wit::decode_typed_rejecting_quota_with;
@@ -227,8 +226,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
                         accessor.getter(),
                         HostResponseGolemRpcCreated {
                             result: Err(error.clone().into()),
-                            type_id: registered.as_ref().map(|registered| registered.type_id),
-                            agent_type: registered.map(schema_of),
+                            agent_type: registered.as_ref().map(RpcAgentTypeReference::from),
                             target_environment_id,
                         },
                         finished,
@@ -238,15 +236,15 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
                 return Ok(Err(error.into()));
             }
         };
-        let remote = remote_agent_type(accessor, creation.registered.clone()).await?;
+        let reference = RpcAgentTypeReference::from(&creation.registered);
+        let remote = remote_agent_type(accessor, reference.clone()).await?;
         handle
             .complete_access(
                 accessor,
                 accessor.getter(),
                 HostResponseGolemRpcCreated {
                     result: Ok((creation.agent_id, creation.fingerprint)),
-                    type_id: Some(creation.registered.type_id),
-                    agent_type: Some(schema_of(creation.registered)),
+                    agent_type: Some(reference),
                     target_environment_id,
                 },
             )
@@ -327,27 +325,20 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
     }
 }
 
-fn schema_of(registered: RegisteredAgentType) -> RegisteredAgentTypeSchema {
-    RegisteredAgentTypeSchema {
-        agent_type: registered.agent_type,
-        implemented_by: registered.implemented_by,
-    }
-}
-
 async fn remote_agent_type<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    registered: RegisteredAgentType,
+    reference: RpcAgentTypeReference,
 ) -> anyhow::Result<RemoteAgentType> {
     let component_service = accessor.with(|mut access| access.get().component_service());
     let remote_component = component_service
         .get_metadata(
-            registered.implemented_by.component_id,
-            Some(registered.implemented_by.component_revision),
+            reference.implemented_by.component_id,
+            Some(reference.implemented_by.component_revision),
         )
         .await?;
     accessor.with(|mut access| {
-        RemoteAgentType::new(
-            registered,
+        RemoteAgentType::from_reference(
+            reference,
             &remote_component,
             access.get().owner_component_metadata(),
         )
@@ -369,7 +360,7 @@ async fn replayed_creation<U: Send + 'static, Ctx: WorkerCtx>(
             return Ok(Err(InternalRpcError::from(error).into()));
         }
     };
-    let (Some(schema), Some(type_id)) = (response.agent_type, response.type_id) else {
+    let Some(reference) = response.agent_type else {
         return Err(WorkerExecutorError::unexpected_oplog_entry(
             start_index,
             "RPC create End with its agent type",
@@ -377,15 +368,7 @@ async fn replayed_creation<U: Send + 'static, Ctx: WorkerCtx>(
         )
         .into());
     };
-    let remote = remote_agent_type(
-        accessor,
-        RegisteredAgentType {
-            type_id,
-            agent_type: schema.agent_type,
-            implemented_by: schema.implemented_by,
-        },
-    )
-    .await?;
+    let remote = remote_agent_type(accessor, reference).await?;
     let client = accessor.with(|mut access| {
         access.get().table().push(WasmRpcEntry {
             payload: Box::new(remote.client_payload(
