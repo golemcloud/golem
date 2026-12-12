@@ -32,6 +32,18 @@ const ImplementedAgent = defineAgent({
   }),
 })
 
+const OverlappingAgent = defineAgent({
+  name: "OverlappingAgent",
+  id: { name: Schema.String },
+  serial: false,
+  methods: {
+    ping: method({ input: {}, success: Schema.Void }),
+  },
+}).implement({
+  init: () => Effect.void,
+  methods: () => ({ ping: () => Effect.void }),
+})
+
 interface RecursiveValue {
   readonly value: string
   readonly children: ReadonlyArray<RecursiveValue>
@@ -73,7 +85,17 @@ describe("defineAgent / .implement split", () => {
     void SpecOnlyAgent
     void ImplementedAgent
     void RecursiveGraphsAgent
+    void OverlappingAgent
   })
+
+  it.effect("reports serial unless the agent opts out with serial: false", () =>
+    Effect.gen(function* () {
+      const types = yield* Effect.sync(() => guest.discoverAgentTypes())
+      const serial = (name: string) => types.find((type) => type.typeName === name)!.serial
+      expect(serial("ImplementedAgent")).toBe(true)
+      expect(serial("OverlappingAgent")).toBe(false)
+    }),
+  )
 
   it.effect("spec-only agents are NOT discovered by the runtime", () =>
     Effect.gen(function* () {
