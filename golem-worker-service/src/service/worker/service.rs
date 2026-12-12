@@ -15388,6 +15388,8 @@ mod tests {
             let paths = [
                 ("/logs/a\\*b.log", "/logs/a*b.log"),
                 ("/logs/\\*", "/logs/*"),
+                ("/logs/two\\nlines.log", "/logs/two\nlines.log"),
+                ("/logs/back\\\\slash\\x7f", "/logs/back\\slash\u{7f}"),
             ];
             // Each grant names one escaped path, so a wildcard never covers the read.
             let auth_ctx = auth_ctx_with_permissions(

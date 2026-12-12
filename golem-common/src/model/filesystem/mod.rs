@@ -15,7 +15,6 @@
 use crate::base_model::path::{CanonicalFilePath, unescape_file_path};
 use crate::model::oplog::OplogIndex;
 use golem_api_grpc::proto::golem::worker as proto;
-use golem_schema::http::valid_decoded_segment;
 use jiff::Timestamp as JiffTimestamp;
 
 #[cfg(test)]
@@ -23,14 +22,16 @@ mod selection_tests;
 
 pub const FILE_READ_CHUNK_SIZE: usize = 64 * 1024;
 
-/// Rejects noncanonical raw filesystem text before any path normalization. No URI decoding.
+/// Rejects a noncanonical raw path before any path normalization: a relative path, an empty
+/// segment, a `.` or `..` segment, and a NUL. No URI decoding. A file name can hold every other
+/// character, such as a control character or a backslash, which its escaped form names.
 pub fn validate_file_read_path(path: &str) -> Result<(), FileReadError> {
     if !path.starts_with('/')
-        || path.chars().any(char::is_control)
+        || path.contains('\0')
         || (path != "/"
             && path[1..]
                 .split('/')
-                .any(|part| !valid_decoded_segment(part)))
+                .any(|part| part.is_empty() || part == "." || part == ".."))
     {
         return Err(FileReadError::InvalidTarget);
     }
@@ -467,8 +468,7 @@ mod tests {
     #[test]
     fn file_read_path_rejects_noncanonical_paths_before_normalization() {
         for path in [
-            "", "relative", "//", "/a/", "/a//b", "/./a", "/a/../b", "/a\\b", "/a\0b", "/a\nb",
-            "/a\u{7f}", "/a\u{85}",
+            "", "relative", "//", "/a/", "/a//b", "/./a", "/a/../b", "/a/.", "/a\0b",
         ] {
             assert_eq!(
                 validate_file_read_path(path),
@@ -484,6 +484,11 @@ mod tests {
             "/",
             "/public/sub/file",
             "/public/%2e%2e/%2f/$1/café+e\u{301}",
+            "/a\\b",
+            "/a\nb/c\td",
+            "/a\u{7f}\u{85}",
+            "/a*b/*/**",
+            "/...",
         ] {
             assert_eq!(validate_file_read_path(path), Ok(()), "{path:?}");
         }
