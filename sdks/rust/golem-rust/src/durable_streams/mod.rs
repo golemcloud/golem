@@ -191,8 +191,8 @@ pub struct ExternalDurableStream<T> {
 }
 
 impl<T: DeserializeOwned> ExternalDurableStream<T> {
-    pub fn json(url: impl Into<String>, options: ReadOptions) -> Self {
-        Self::new(
+    pub async fn json(url: impl Into<String>, options: ReadOptions) -> Self {
+        Self::open(
             url.into(),
             options,
             wire::DurableStreamMode::Json,
@@ -208,13 +208,14 @@ impl<T: DeserializeOwned> ExternalDurableStream<T> {
                 })
             },
         )
+        .await
     }
 }
 
 impl ExternalDurableStream<u8> {
     /// Bytes are a sequence, not the original append chunk boundaries.
-    pub fn bytes(url: impl Into<String>, options: ReadOptions) -> Self {
-        Self::new(
+    pub async fn bytes(url: impl Into<String>, options: ReadOptions) -> Self {
+        Self::open(
             url.into(),
             options,
             wire::DurableStreamMode::Bytes,
@@ -225,24 +226,26 @@ impl ExternalDurableStream<u8> {
                 Ok(items[index])
             },
         )
+        .await
     }
 }
 
 impl<T> ExternalDurableStream<T> {
-    fn new(
+    async fn open(
         url: String,
         mut options: ReadOptions,
         mode: wire::DurableStreamMode,
         decode: fn(&Items, usize) -> Result<T, Error>,
     ) -> Self {
-        let reader = calls::DurableStreamReader::new(
-            &wire::DurableStreamReaderOptions {
+        let reader = calls::DurableStreamReader::open(
+            wire::DurableStreamReaderOptions {
                 url,
                 mode,
                 timeout_ms: options.timeout_ms,
             },
             options.auth.as_deref(),
-        );
+        )
+        .await;
         options.auth = None;
         Self {
             reader,
@@ -442,7 +445,7 @@ pub struct DurableStreamWriter {
 const MAX_PRODUCER_NUMBER: u64 = (1u64 << 53) - 1;
 
 impl DurableStreamWriter {
-    pub fn new(
+    pub async fn new(
         url: impl Into<String>,
         content_type: impl Into<String>,
         options: WriteOptions,
@@ -458,8 +461,8 @@ impl DurableStreamWriter {
             .clone()
             .unwrap_or_else(|| crate::generate_idempotency_key().to_string());
         Ok(Self {
-            writer: calls::DurableStreamWriter::new(
-                &wire::DurableStreamWriterOptions {
+            writer: calls::DurableStreamWriter::open(
+                wire::DurableStreamWriterOptions {
                     url: url.into(),
                     content_type: content_type.into(),
                     producer_id: id.clone(),
@@ -467,7 +470,8 @@ impl DurableStreamWriter {
                     timeout_ms: options.timeout_ms,
                 },
                 options.auth.as_deref(),
-            ),
+            )
+            .await,
             producer: Producer {
                 id,
                 epoch: options.epoch,

@@ -320,11 +320,11 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemAgentGetConfigValue => {
             pair::<host_functions::GolemAgentGetConfigValue>(Bare::Neither)
         }
-        HostFunctionName::GolemAgentDurableStreamReaderNew => {
-            pair::<host_functions::GolemAgentDurableStreamReaderNew>(Bare::Neither)
+        HostFunctionName::GolemAgentDurableStreamReaderOpen => {
+            pair::<host_functions::GolemAgentDurableStreamReaderOpen>(Bare::Neither)
         }
-        HostFunctionName::GolemAgentDurableStreamWriterNew => {
-            pair::<host_functions::GolemAgentDurableStreamWriterNew>(Bare::Neither)
+        HostFunctionName::GolemAgentDurableStreamWriterOpen => {
+            pair::<host_functions::GolemAgentDurableStreamWriterOpen>(Bare::Neither)
         }
         HostFunctionName::GolemAgentDurableStreamReaderRead => projected_request::<
             host_functions::GolemAgentDurableStreamReaderRead,

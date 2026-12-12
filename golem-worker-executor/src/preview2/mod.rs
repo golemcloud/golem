@@ -59,6 +59,8 @@ wasmtime::component::bindgen!({
         "golem:rdbms/ignite2.[drop]db-transaction": store | async | trappable,
         "golem:agent/durable-streams.[method]durable-stream-reader.read": store | async | trappable,
         "golem:agent/durable-streams.[method]durable-stream-writer.append": store | async | trappable,
+        "golem:agent/durable-streams.[static]durable-stream-reader.open": concurrent | trappable,
+        "golem:agent/durable-streams.[static]durable-stream-writer.open": concurrent | trappable,
         "golem:agent/host.get-all-agent-types": concurrent | trappable,
         "golem:agent/host.get-agent-type": concurrent | trappable,
         "golem:agent/host.get-agent-type-by-agent-id": concurrent | trappable,

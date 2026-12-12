@@ -104,20 +104,20 @@ fn[T : @schema.WireSchema] Secret::load_handle(
 
 ///|
 /// Borrow a fresh opaque capability for this secret. The capability is dropped
-/// after `action` returns and the plaintext is never revealed.
-pub fn[T : @schema.WireSchema, R] Secret::with_handle(
+/// after `action` returns or is cancelled, and the plaintext is never revealed.
+pub async fn[T : @schema.WireSchema, R] Secret::with_handle(
   self : Secret[T],
-  action : (@types.Secret) -> R raise,
-) -> R raise {
+  action : async (@types.Secret) -> R,
+) -> R {
   let raw_handle = self.load_handle()
   with_owned_handle(raw_handle, action)
 }
 
 ///|
-fn[R] with_owned_handle(
+async fn[R] with_owned_handle(
   raw_handle : @types.Secret,
-  action : (@types.Secret) -> R raise,
-) -> R raise {
+  action : async (@types.Secret) -> R,
+) -> R {
   defer raw_handle.drop()
   action(raw_handle)
 }
