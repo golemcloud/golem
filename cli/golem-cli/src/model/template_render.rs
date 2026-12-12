@@ -24,20 +24,15 @@ where
     Self: Sized,
 {
     fn render(&self, env: &Environment, ctx: &C) -> Result<Self, Error>;
-
-    fn render_or_clone(&self, env: &Environment, ctx: Option<&C>) -> Result<Self, Error>
-    where
-        Self: Clone,
-    {
-        match ctx {
-            Some(ctx) => self.render(env, ctx),
-            None => Ok(self.clone()),
-        }
-    }
 }
 
 impl<C: Serialize> TemplateRender<C> for String {
     fn render(&self, env: &Environment, ctx: &C) -> Result<Self, Error> {
+        // A string without an expression or statement keeps its exact bytes, including
+        // shell syntax such as `${#NAME}` that MiniJinja would read as a comment.
+        if !self.contains("{{") && !self.contains("{%") {
+            return Ok(self.clone());
+        }
         let template = env.template_from_str(self)?;
         template.render(ctx).map_err(|error| {
             if error.kind() != ErrorKind::UndefinedError {
