@@ -9,3 +9,5 @@ export * from "effect"
 // HTTP facades and applications must use the same scope/hook registries.
 export * as GolemHttp from "effect/http"
 export * as GolemHttpApi from "./effect-httpapi-shared.mjs"
+// Workflow engines and user workflows must share Context keys and result classes.
+export * as GolemWorkflow from "effect/workflow"

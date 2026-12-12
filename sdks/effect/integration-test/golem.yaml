@@ -240,3 +240,4 @@ httpApi:
         agents:
           Counter: {}
           WebhookAgent: {}
+          WorkflowProxyRouter: {}
