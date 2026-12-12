@@ -97,9 +97,8 @@ export const QuotaRpcSenderImpl = QuotaRpcSender.implement({
       const childToken = split(token, BigInt(childExpectedUse));
 
       const receiverName = `${this.name}-receiver`;
-      await QuotaRpcReceiver.client
-        .upsert({ _name: receiverName })
-        .reserveAndCallInLoop.trigger({
+      const receiver = await QuotaRpcReceiver.client.upsert({ _name: receiverName });
+      await receiver.reserveAndCallInLoop.trigger({
           childToken,
           host,
           port,

@@ -1803,7 +1803,7 @@ pub(in crate::worker) struct AppendAdmission {
     pub caller_waits: bool,
     /// Whether a snapshot load or save of the agent runs, read when the job runs.
     pub agent_work_runs: Arc<std::sync::atomic::AtomicBool>,
-    /// The invocations of the agent that wait in a synchronous import, read when the job runs.
+    /// The invocations of the agent that wait in an import, read when the job runs.
     pub held: Arc<crate::worker::invocation_loop::HeldInvocations>,
     pub pending_bound: std::num::NonZeroUsize,
     pub pending_bound_retry_after: std::time::Duration,

@@ -132,7 +132,7 @@ and use them as `Map` / `Set` keys.
 ## Installing a card on another agent
 
 ```typescript
-const worker = Worker.client.upsert({ name: 'w1' });
+const worker = await Worker.client.upsert({ name: 'w1' });
 const target = permissions.Holder.agent(await worker.agentId());
 const installed = card.install(target); // card is moved, even on error
 if (installed.isErr() && installed.unwrapErr().kind === 'install-recipient-mismatch') {
@@ -174,10 +174,11 @@ const template = entry.card;
 const scope = permissions.deriveScope([template], { lowerPositive: [readSecretEnv] }).unwrap();
 
 // Per call:
-await Worker.client.upsert({ name: 'w1' }).run({ job }, { scopeCard: scope });
+const worker = await Worker.client.upsert({ name: 'w1' });
+await worker.run({ job }, { scopeCard: scope });
 
 // As the client default; `scopeCard: null` on a call sends no scope card:
-const scoped = Worker.client.upsert({ name: 'w1' }, { scopeCard: scope });
+const scoped = await Worker.client.upsert({ name: 'w1' }, { scopeCard: scope });
 await scoped.run({ job });
 await scoped.run({ job }, { scopeCard: null });
 

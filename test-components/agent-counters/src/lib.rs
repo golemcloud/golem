@@ -212,17 +212,17 @@ impl Counter for CounterImpl {
     }
 
     async fn increment_through_rpc(&mut self) -> u32 {
-        let mut client = CounterClient::upsert(format!("{}-inner", self.id));
+        let mut client = CounterClient::upsert(format!("{}-inner", self.id)).await;
         client.increment().await
     }
 
     async fn increment_through_rpc_to_ephemeral(&mut self) -> u32 {
-        let mut client = EphemeralCounterClient::upsert(format!("{}-ephemeral", self.id));
+        let mut client = EphemeralCounterClient::upsert(format!("{}-ephemeral", self.id)).await;
         client.increment().await.value
     }
 
     async fn increment_through_rpc_to_ephemeral_phantom(&mut self) -> u32 {
-        let mut client = EphemeralSingletonCounterClient::upsert();
+        let mut client = EphemeralSingletonCounterClient::upsert().await;
         client.increment().await.value
     }
 
@@ -248,7 +248,7 @@ impl Counter for CounterImpl {
     }
 
     async fn ephemeral_ids_through_rpc(&mut self) -> (String, String) {
-        let client = EphemeralCounterClient::upsert(format!("{}-ephemeral-ids", self.id));
+        let client = EphemeralCounterClient::upsert(format!("{}-ephemeral-ids", self.id)).await;
         let id1 = client.get_id().await.value;
         let id2 = client.get_id().await.value;
         (id1, id2)
@@ -403,7 +403,7 @@ impl EphemeralCounter for EphemeralCounterImpl {
     async fn spin_until_released(&mut self, gate: String, timeout_millis: u32) -> u32 {
         let timeout = std::time::Duration::from_millis(timeout_millis as u64);
         let start = std::time::Instant::now();
-        let client = CounterClient::upsert(gate);
+        let client = CounterClient::upsert(gate).await;
         while client.count().await == 0 {
             assert!(
                 start.elapsed() < timeout,
@@ -432,12 +432,12 @@ impl EphemeralCounter for EphemeralCounterImpl {
 
     async fn increment_via_self_rpc(&mut self) -> u32 {
         self.count += 1;
-        let mut client = EphemeralCounterClient::upsert(self.id.clone());
+        let mut client = EphemeralCounterClient::upsert(self.id.clone()).await;
         self.count + client.increment().await.value
     }
 
     async fn increment_remote_then_fail(&mut self, target: String) -> u32 {
-        let mut client = CounterClient::upsert(target);
+        let mut client = CounterClient::upsert(target).await;
         let count = client.increment().await;
         panic!("failing after remote increment to {count}")
     }
@@ -604,7 +604,7 @@ impl ScheduleEmitter for ScheduleEmitterImpl {
         let _spans: Vec<_> = (0..context_spans)
             .map(|_| start_span("schedule-density"))
             .collect();
-        let mut target = ScheduleCounterClient::upsert(target_name);
+        let mut target = ScheduleCounterClient::upsert(target_name).await;
         target
             .schedule_poll(Datetime {
                 seconds: i64::try_from(seconds).expect("schedule timestamp exceeds i64 range"),
@@ -621,7 +621,7 @@ impl ScheduleEmitter for ScheduleEmitterImpl {
         nanoseconds: u32,
         token: String,
     ) {
-        let mut target = ScheduleCounterClient::upsert(target_name);
+        let mut target = ScheduleCounterClient::upsert(target_name).await;
         let scheduled_millis = seconds * 1000 + (nanoseconds / 1_000_000) as u64;
         target
             .schedule_fire(
@@ -704,9 +704,11 @@ struct ConstructorCallsImpl {
 #[agent_implementation]
 impl ConstructorCalls for ConstructorCallsImpl {
     async fn new(name: String, self_call: bool) -> Self {
-        let mut effect = CounterClient::upsert(format!("{name}-constructor-effect"));
+        let mut effect = CounterClient::upsert(format!("{name}-constructor-effect")).await;
         assert_eq!(effect.increment().await, 1);
-        let mut this = ConstructorCallsClient::bind_self().await.expect("bind constructor owner");
+        let mut this = ConstructorCallsClient::bind_self()
+            .await
+            .expect("bind constructor owner");
         if self_call {
             this.increment().await;
             panic!("constructor self-call unexpectedly returned");
@@ -742,7 +744,7 @@ struct ConstructorEffectImpl {
 #[agent_implementation]
 impl ConstructorEffect for ConstructorEffectImpl {
     async fn new(name: String) -> Self {
-        let mut effect = CounterClient::upsert(format!("{name}-constructor-effect"));
+        let mut effect = CounterClient::upsert(format!("{name}-constructor-effect")).await;
         Self {
             observed: effect.increment().await,
         }
@@ -954,6 +956,7 @@ mod constructor_probe {
 
         async fn create_child(&self, name: String, fail: bool, block: bool) -> String {
             let child = ConstructorProbeClient::upsert(name, fail, block)
+                .await
                 .expect("failed to create ConstructorProbe client");
             child
                 .agent_id()
@@ -968,7 +971,7 @@ mod constructor_probe {
             name: String,
             fail: bool,
         ) -> Result<String, String> {
-            let result = match ConstructorProbeClient::upsert(name, fail, false) {
+            let result = match ConstructorProbeClient::upsert(name, fail, false).await {
                 Ok(child) => child.agent_id().await.map(|id| id.uuid.to_string()),
                 Err(error) => Err(error),
             }
@@ -987,6 +990,7 @@ mod constructor_probe {
             promise_id: PromiseId,
         ) -> String {
             let child = ConstructorProbeClient::upsert(name, fail, block)
+                .await
                 .expect("failed to create ConstructorProbe client");
             golem_rust::blocking_await_promise(&promise_id);
             child

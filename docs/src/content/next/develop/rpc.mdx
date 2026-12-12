@@ -12,7 +12,7 @@ The simplest way to achieve this is to keep all the agent types that need to cal
 
 ## Creating a client
 
-The first step of calling a remote agent is creating a _client_ for it by specifying which agent type it is and providing values for its constructor parameters. The `upsert` client constructor addresses the **keyed agent** of these parameters: its key is the agent type and the parameter values, such as `WeatherAgent("London")`. If the keyed agent does not exist yet, it is going to be created and its constructor is executed remotely. If it has been already created, the client just points to it and no action is taken until an _agent method_ is called using it.
+The first step of calling a remote agent is creating a _client_ for it by specifying which agent type it is and providing values for its constructor parameters. The asynchronous `upsert` client constructor addresses the **keyed agent** of these parameters: its key is the agent type and the parameter values, such as `WeatherAgent("London")`. For a durable target, it creates the agent when missing and waits for initialization before returning the client. It does not run the constructor again when the agent already exists. Other tasks in the calling agent can progress while client creation waits.
 
 The examples below return illustrative weather data for the selected location.
 The caller returns the remote method's result, rather than fetching a real weather service.
@@ -58,7 +58,7 @@ In the following example, we have two agents defined; a weather agent with a con
             init: () => ({}),
             methods: {
                 async run() {
-                    const weatherInLondon = WeatherAgent.client.upsert({ location: "London" });
+                    const weatherInLondon = await WeatherAgent.client.upsert({ location: "London" });
                     return await weatherInLondon.currentWeather({});
                 },
             },
@@ -152,7 +152,7 @@ impl ExampleAgent for ExampleAgentImpl {
     }
 
     async fn run(&self) -> String {
-        let weather_in_london = WeatherAgentClient::upsert("London".to_string());
+        let weather_in_london = WeatherAgentClient::upsert("London".to_string()).await;
         weather_in_london.current_weather().await
     }
 }
@@ -197,8 +197,7 @@ trait ExampleAgent extends BaseAgent {
 @agentImplementation()
 final class ExampleAgentImpl() extends ExampleAgent {
   override def run(): Future[String] = {
-    val weatherInLondon = WeatherAgentClient.upsert("London")
-    weatherInLondon.currentWeather()
+    WeatherAgentClient.upsert("London").flatMap(_.currentWeather())
   }
 }
 ```
@@ -371,7 +370,7 @@ Call the generated client from an agent method, without importing or registering
 import { WeatherAgent } from "weather-agent-guest-client"
 
 export async function weatherInLondon(): Promise<string> {
-  const weather = WeatherAgent.upsert("London")
+  const weather = await WeatherAgent.upsert("London")
   return await weather.currentWeather()
 }
 ```
@@ -452,6 +451,7 @@ use weather_agent_guest_client::WeatherAgent;
 
 pub async fn weather_in_london() -> Result<String, String> {
     let weather = WeatherAgent::upsert("London".to_string())
+        .await
         .map_err(|error| format!("{error:?}"))?;
     weather.current_weather().await
         .map_err(|error| format!("{error:?}"))
@@ -490,12 +490,11 @@ import golem.bridge.client.weather_agent.WeatherAgentClient
 import scala.concurrent.Future
 
 def weatherInLondon(): Future[String] = {
-  val weather = WeatherAgentClient.upsert("London")
-  weather.currentWeather()
+  WeatherAgentClient.upsert("London").flatMap(_.currentWeather())
 }
 ```
 
-Client resolution can throw; the awaited method returns a `Future` that fails when the remote call fails. No shared agent-definition module is needed.
+Client resolution and the remote call return `Future`s that fail when the host rejects them. No shared agent-definition module is needed.
   </Tabs.Tab>
 
   <Tabs.Tab>
@@ -809,7 +808,7 @@ It is possible to trigger the remote execution of an agent method without awaiti
     To trigger an agent method without waiting for its result, use the `trigger` method exposed on each remote method in the client. It resolves to an `Invocation<T>` handle:
 
     ```typescript
-    const remoteAgent = BackgroundTaskAgent.client.upsert({ jobId: backgroundJobId });
+    const remoteAgent = await BackgroundTaskAgent.client.upsert({ jobId: backgroundJobId });
     const invocation = await remoteAgent.runTask.trigger({ message: "hello", count: 1234 });
     ```
     </Tabs.Tab>
@@ -828,7 +827,7 @@ It is possible to trigger the remote execution of an agent method without awaiti
     Example: If there is a `run_task`, its trigger variant is `trigger_run_task`:
 
     ```rust
-    let remote_agent = BackgroundTaskAgentClient::upsert(background_job_id);
+    let remote_agent = BackgroundTaskAgentClient::upsert(background_job_id).await;
     let invocation = remote_agent.trigger_run_task("hello".to_string(), 1234).await?;
     ```
     </Tabs.Tab>
@@ -837,8 +836,8 @@ It is possible to trigger the remote execution of an agent method without awaiti
     To trigger an agent method without waiting for its result, use the `trigger` method exposed on each remote method in the generated client. It returns a `Future[golem.runtime.rpc.Invocation[Out]]` that completes with the handle once the target has durably accepted the invocation, and fails with `golem.runtime.rpc.AgentRpcException` when the target rejects it:
 
     ```scala
-    val remoteAgent = BackgroundTaskAgentClient.upsert(backgroundJobId)
-    val invocation = remoteAgent.runTask.trigger("hello", 1234)
+    val invocation = BackgroundTaskAgentClient.upsert(backgroundJobId)
+      .flatMap(_.runTask.trigger("hello", 1234))
     ```
     </Tabs.Tab>
 
@@ -872,7 +871,7 @@ An advanced case of triggering the execution of an agent method is to **schedule
     Similar to `.trigger`, there is a `.schedule` method as well on each remote agent method in the client:
 
     ```typescript
-    const remoteAgent = BackgroundTaskAgent.client.upsert({ jobId: backgroundJobId });
+    const remoteAgent = await BackgroundTaskAgent.client.upsert({ jobId: backgroundJobId });
     const scheduled = await remoteAgent.runTask.schedule(
       { seconds: 60n, nanoseconds: 0 },
       { message: "hello", count: 1234 },
@@ -902,7 +901,7 @@ An advanced case of triggering the execution of an agent method is to **schedule
         ```rust
         use golem_rust::ScheduledTime;
 
-        let remote_agent = BackgroundTaskAgentClient::upsert(background_job_id);
+        let remote_agent = BackgroundTaskAgentClient::upsert(background_job_id).await;
 
         let scheduled = remote_agent.schedule_run_task(
           "hello".to_string(),
@@ -922,8 +921,9 @@ An advanced case of triggering the execution of an agent method is to **schedule
         Similar to `trigger`, there is a `scheduleAt` method as well on each remote agent method in the generated client:
 
         ```scala
-        val remoteAgent = BackgroundTaskAgentClient.upsert(backgroundJobId)
-        remoteAgent.runTask.scheduleAt("hello", 1234, golem.Datetime.afterSeconds(60))
+        BackgroundTaskAgentClient.upsert(backgroundJobId).flatMap { remoteAgent =>
+          remoteAgent.runTask.scheduleAt("hello", 1234, golem.Datetime.afterSeconds(60))
+        }
         ```
 
         Here the last parameter is a `Datetime` object representing when the method should be executed. The rest of the parameters are the same as for the original method.

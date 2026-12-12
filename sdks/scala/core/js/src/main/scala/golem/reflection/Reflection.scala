@@ -255,13 +255,17 @@ final class ReflectedAgentClientFactory private[reflection] (agentType: AgentTyp
    * is created when it is missing; every invocation of an ephemeral agent runs
    * on a new one-shot instance.
    */
-  def upsert(input: Json): Either[GolemReflectError, ReflectedAgentClient] =
-    pack(input).flatMap(upsertValue)
+  def upsert(input: Json): Future[Either[GolemReflectError, ReflectedAgentClient]] =
+    pack(input) match {
+      case Left(error)  => Future.successful(Left(error))
+      case Right(value) => upsertValue(value)
+    }
 
-  def upsertValue(input: SchemaValue): Either[GolemReflectError, ReflectedAgentClient] =
-    validate(agentType.constructorInput, input)
-      .flatMap(_ => Transport.upsert(agentType.name, input))
-      .map(new ReflectedAgentClient(agentType, _))
+  def upsertValue(input: SchemaValue): Future[Either[GolemReflectError, ReflectedAgentClient]] =
+    validate(agentType.constructorInput, input) match {
+      case Left(error) => Future.successful(Left(error))
+      case Right(_)    => Transport.upsert(agentType.name, input).map(_.map(new ReflectedAgentClient(agentType, _)))
+    }
 
   /**
    * Creates a durable agent. With `keyed`, it is the keyed agent of the
@@ -465,8 +469,8 @@ object DynamicAgentClient {
    * A client of the keyed agent of the constructor parameters. For an ephemeral
    * type, invocation metadata reports the one-shot instance that ran each call.
    */
-  def upsert(typeName: String, constructor: SchemaValue): Either[GolemReflectError, DynamicAgentClient] =
-    Transport.upsert(typeName, constructor).map(new DynamicAgentClient(_))
+  def upsert(typeName: String, constructor: SchemaValue): Future[Either[GolemReflectError, DynamicAgentClient]] =
+    Transport.upsert(typeName, constructor).map(_.map(new DynamicAgentClient(_)))
 
   /**
    * A client of the existing agent with the given ID. The host registry
@@ -604,15 +608,19 @@ private[reflection] final class Transport private (raw: WasmRpcApi.WasmRpcClient
 }
 
 private[reflection] object Transport {
-  def upsert(typeName: String, constructor: SchemaValue): Either[GolemReflectError, Transport] =
-    encode(constructor).flatMap { payload =>
-      guarded(
-        WasmRpcApi
-          .upsert(typeName, payload)
-          .left
-          .map(error => GolemReflectError.Remote(AgentRpcError.fromRpcError(error)))
-          .map(new Transport(_, None))
-      )
+  def upsert(typeName: String, constructor: SchemaValue): Future[Either[GolemReflectError, Transport]] =
+    encode(constructor) match {
+      case Left(error)    => Future.successful(Left(error))
+      case Right(payload) =>
+        guardedFuture(
+          WasmRpcApi
+            .upsert(typeName, payload)
+            .map(
+              _.left
+                .map(error => GolemReflectError.Remote(AgentRpcError.fromRpcError(error)))
+                .map(new Transport(_, None))
+            )
+        )
     }
 
   def create(

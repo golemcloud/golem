@@ -78,26 +78,30 @@ fn counter_input() -> @types.SchemaValueTree {
 
 ///|
 test "upsert connects through the host upsert" {
-  fresh_rpc_host()
-  let client = AgentClient::upsert("Counter", counter_input())
-  assert_eq(client.agent_type_name, "Counter")
-  inspect(rpc_host_calls(), content="upsert Counter nodes=2 root=1")
-  client.drop()
-  assert_eq(rpc_host_drops(), 1)
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    let client = AgentClient::upsert("Counter", counter_input())
+    assert_eq(client.agent_type_name, "Counter")
+    inspect(rpc_host_calls(), content="upsert Counter nodes=2 root=1")
+    client.drop()
+    assert_eq(rpc_host_drops(), 1)
+  })
 }
 
 ///|
 test "upsert raises the typed host error" {
-  fresh_rpc_host()
-  set_rpc_host_error(DENIED)
-  try AgentClient::upsert("Counter", counter_input()) catch {
-    @agentHost.RpcError::Denied(message) =>
-      inspect(message, content="denied by the host")
-    error => fail("expected denied, got \{Repr(error)}")
-  } noraise {
-    _ => fail("expected the upsert to fail")
-  }
-  assert_eq(rpc_host_drops(), 0)
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    set_rpc_host_error(DENIED)
+    try AgentClient::upsert("Counter", counter_input()) catch {
+      @agentHost.RpcError::Denied(message) =>
+        inspect(message, content="denied by the host")
+      error => fail("expected denied, got \{Repr(error)}")
+    } noraise {
+      _ => fail("expected the upsert to fail")
+    }
+    assert_eq(rpc_host_drops(), 0)
+  })
 }
 
 ///|
@@ -184,19 +188,19 @@ test "keyed create of a current key raises the typed conflict" {
 
 ///|
 test "agent_id calls the host agent-id method and returns the typed ID" {
-  fresh_rpc_host()
-  let client = AgentClient::upsert("Counter", counter_input())
-  let mut id = None
-  @test_support.run_async(async fn() { id = Some(client.agent_id()) })
-  assert_eq(id, Some(host_agent_id))
-  inspect(
-    rpc_host_calls(),
-    content=(
-      #|upsert Counter nodes=2 root=1
-      #|agent-id
-    ),
-  )
-  client.drop()
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    let client = AgentClient::upsert("Counter", counter_input())
+    assert_eq(client.agent_id(), host_agent_id)
+    inspect(
+      rpc_host_calls(),
+      content=(
+        #|upsert Counter nodes=2 root=1
+        #|agent-id
+      ),
+    )
+    client.drop()
+  })
 }
 
 ///|

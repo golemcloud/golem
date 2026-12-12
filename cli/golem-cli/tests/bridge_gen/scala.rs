@@ -1691,7 +1691,7 @@ fn guest_agent_client_surface_targets_scala_sdk_rpc() {
     assert!(client_source.contains("object CounterAgentClient"));
     assert!(client_source.contains("trait CounterAgentRemote"));
     assert!(
-        client_source.contains("def upsert(name: _root_.scala.Predef.String): CounterAgentRemote")
+        client_source.contains("def upsert(name: _root_.scala.Predef.String): _root_.scala.concurrent.Future[CounterAgentRemote]")
     );
     assert!(!client_source.contains("sealed trait UnstructuredText"));
     assert!(client_source.contains("CounterAgentRemote"));
@@ -1702,7 +1702,7 @@ fn guest_agent_client_surface_targets_scala_sdk_rpc() {
         "_root_.golem.runtime.rpc.AgentIdentity.create(agentTypeName, constructorPayload, options)"
     ));
     assert!(
-        client_source.contains("def getById(agentId: _root_.golem.AgentId): CounterAgentRemote =")
+        client_source.contains("def getById(agentId: _root_.golem.AgentId): _root_.scala.concurrent.Future[CounterAgentRemote] =")
     );
     assert!(client_source.contains(
         "def agentId(): _root_.scala.concurrent.Future[_root_.golem.AgentId] = resolved.agentId()"
@@ -1889,7 +1889,7 @@ fn guest_ephemeral_agent_uses_per_invocation_identity() {
 
     assert!(
         client_source
-            .contains("def upsert(name: _root_.scala.Predef.String): EphemeralAgentRemote ="),
+            .contains("def upsert(name: _root_.scala.Predef.String): _root_.scala.concurrent.Future[EphemeralAgentRemote] ="),
         "ephemeral guest agent must expose upsert:\n{client_source}"
     );
     assert!(client_source.contains(
@@ -1907,7 +1907,7 @@ fn guest_ephemeral_agent_uses_per_invocation_identity() {
             "unexpected {absent}:\n{client_source}"
         );
     }
-    assert!(!client_source.contains("Future[EphemeralAgentRemote]"));
+    assert!(client_source.contains("Future[EphemeralAgentRemote]"));
     assert!(client_source.contains("_root_.golem.runtime.rpc.InvocationResult[_root_.scala.Unit]"));
     assert!(client_source.contains("InvocationResult(__invocation.metadata, __decoded)"));
     assert!(client_source.contains(
@@ -1955,11 +1955,11 @@ fn guest_durable_constructors_use_agent_identity() {
     .unwrap();
 
     for expected in [
-        "def upsert(name: _root_.scala.Predef.String): DurableAgentRemote =",
+        "def upsert(name: _root_.scala.Predef.String): _root_.scala.concurrent.Future[DurableAgentRemote] =",
         "def create(name: _root_.scala.Predef.String, keyed: _root_.scala.Boolean = false, region: _root_.scala.Option[_root_.scala.Predef.String] = _root_.scala.None, env: _root_.scala.Predef.Map[_root_.scala.Predef.String, _root_.scala.Predef.String] = _root_.scala.Predef.Map.empty): _root_.scala.concurrent.Future[DurableAgentRemote] =",
         "_root_.golem.runtime.rpc.CreateOptions(keyed, agentConfig, env)",
         "_root_.golem.runtime.rpc.AgentIdentity.create(agentTypeName, constructorPayload, options)",
-        "def getById(agentId: _root_.golem.AgentId): DurableAgentRemote =",
+        "def getById(agentId: _root_.golem.AgentId): _root_.scala.concurrent.Future[DurableAgentRemote] =",
         "_root_.golem.runtime.rpc.AgentIdentity.getById(agentTypeName, agentId)",
         "def agentId(): _root_.scala.concurrent.Future[_root_.golem.AgentId] = resolved.agentId()",
     ] {

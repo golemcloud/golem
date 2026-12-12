@@ -27,7 +27,7 @@ const Worker = defineAgentClient({
   },
 });
 
-const client = Worker.client.upsert({}, { scopeCard: scope });
+const client = await Worker.client.upsert({}, { scopeCard: scope });
 client.take({ card }, { scopeCard: scope });
 client.run({ scopeCard: null });
 permissions.deriveScope([card, scope], {});
@@ -114,7 +114,7 @@ const AnyFlagWorker = defineAgentClient({
   },
 });
 async function anyFlagTypesAsConcrete(): Promise<PermissionCard> {
-  const anyFlagClient = AnyFlagWorker.client.upsert({});
+  const anyFlagClient = await AnyFlagWorker.client.upsert({});
   // @ts-expect-error the `any` flag types the parameter as a concrete card
   await anyFlagClient.take({ card: template });
   return anyFlagClient.take({ card });

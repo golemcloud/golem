@@ -847,7 +847,7 @@ impl TypeScriptBridgeGenerator {
             },
             self.agent_type.constructor.description
         ));
-        let mut method = writer.begin_static_method("upsert");
+        let mut method = writer.begin_static_async_method("upsert");
         self.write_parameter_list(&mut method, &self.agent_type.constructor.input_schema)?;
         method.result(class_name);
         method.write_line(format!("const {constructor_payload}: base.SchemaValue = "));
@@ -857,7 +857,7 @@ impl TypeScriptBridgeGenerator {
             MULTIMODAL_INPUT_NAME,
         )?;
         method.write_line(format!(
-            "const {resolved} = base.upsertRemoteAgent({type_name}, {constructor_payload});"
+            "const {resolved} = await base.upsertRemoteAgent({type_name}, {constructor_payload});"
         ));
         method.write_line(format!("return new {class_name}({resolved});"));
         drop(method);

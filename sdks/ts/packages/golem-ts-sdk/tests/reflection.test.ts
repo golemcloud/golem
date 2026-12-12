@@ -207,7 +207,7 @@ describe('agent reflection', () => {
     const reflected = (await getAgentType('ReflectedEcho'))!;
     const upserts = vi.mocked(WasmRpc.upsert).mock.calls.length;
     const creates = vi.mocked(WasmRpc.create).mock.calls.length;
-    expect(() => reflected.client.upsert({ id: 1 })).toThrow(/expected .*string/);
+    await expect(reflected.client.upsert({ id: 1 })).rejects.toThrow(/expected .*string/);
     await expect(reflected.client.create({ id: 1 })).rejects.toThrow(/expected .*string/);
     expect(WasmRpc.upsert).toHaveBeenCalledTimes(upserts);
     expect(WasmRpc.create).toHaveBeenCalledTimes(creates);
@@ -215,7 +215,7 @@ describe('agent reflection', () => {
 
   it('maps a reflected upsert to the host upsert with the packed constructor value', async () => {
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType());
-    (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
+    await (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
 
     const call = vi.mocked(WasmRpc.upsert).mock.calls.at(-1)!;
     expect(call).toHaveLength(2);
@@ -226,8 +226,8 @@ describe('agent reflection', () => {
   it('discovers a type and invokes through its reflected schemas', async () => {
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType());
     const reflected = (await getAgentType('ReflectedEcho'))!;
-    const client = reflected.client.upsert({ id: 'one' });
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await reflected.client.upsert({ id: 'one' });
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     rpc.invokeAndAwait.mockResolvedValue(hostInvocationResult(schemaValueToWit(v.string('hello'))));
 
     await expect(client.method('echo').invokeJson({ message: 'hello' })).resolves.toEqual({
@@ -262,8 +262,8 @@ describe('agent reflection', () => {
   it('rejects missing and malformed values for a declared output', async () => {
     vi.mocked(hostGetAgentType).mockResolvedValue(registeredType());
     const reflected = (await getAgentType('ReflectedEcho'))!;
-    const client = reflected.client.upsert({ id: 'one' });
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await reflected.client.upsert({ id: 'one' });
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
 
     rpc.invokeAndAwait.mockResolvedValueOnce(hostInvocationResult());
     await expect(
@@ -278,8 +278,8 @@ describe('agent reflection', () => {
 
   it('rejects malformed schema-native inputs before opening an RPC call', async () => {
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType());
-    const client = (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     const method = client.method('echo');
     await expect(method.triggerValue(v.record([]))).rejects.toThrow(/Invalid input/);
     await expect(
@@ -291,8 +291,8 @@ describe('agent reflection', () => {
 
   it('rejects trigger and schedule of a reflected method with a stream output before the host call', async () => {
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(streamingOutputType());
-    const client = (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     const method = client.method('echo');
     const at = { seconds: 1n, nanoseconds: 0 };
     for (const pending of [
@@ -312,8 +312,8 @@ describe('agent reflection', () => {
 
   it('rebuilds a reflected handle from its ID with the deployed output schema', async () => {
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType());
-    const client = (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     const raw = fakeHostInvocation();
     raw.await_.mockResolvedValue(schemaValueToWit(v.string('hello')));
     vi.mocked(HostInvocation.get).mockReturnValue(raw as never);
@@ -348,8 +348,8 @@ describe('agent reflection', () => {
 
   it('checks the result of a reflected handle against the deployed output schema', async () => {
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType());
-    const client = (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     const raw = fakeHostInvocation();
     raw.await_.mockResolvedValue(schemaValueToWit(v.string('hello')));
     rpc.trigger.mockResolvedValue(raw);
@@ -371,8 +371,8 @@ describe('agent reflection', () => {
     const registered = registeredType();
     registered.agentType.methods[0].outputSchema = { tag: 'unit' };
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registered);
-    const client = (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     rpc.invokeAndAwait.mockResolvedValueOnce(
       hostInvocationResult(schemaValueToWit(v.string('unexpected'))),
     );
@@ -496,8 +496,8 @@ describe('agent reflection', () => {
 
   it('reads the agent ID of a reflected client from the host', async () => {
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType());
-    const client = (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
 
     await expect(client.agentId()).resolves.toEqual(AgentId.fromWit(MOCK_REMOTE_AGENT_ID));
     expect(rpc.agentId).toHaveBeenCalledTimes(1);
@@ -561,7 +561,10 @@ describe('agent reflection', () => {
       val: 'ReflectedEcho("one") already exists',
     });
 
-    const rejection = (await getAgentType('ReflectedEcho'))!.client.create({ id: 'one' }, { keyed: true });
+    const rejection = (await getAgentType('ReflectedEcho'))!.client.create(
+      { id: 'one' },
+      { keyed: true },
+    );
     await expect(rejection).rejects.toBeInstanceOf(RemoteCallError);
     await expect(rejection).rejects.toMatchObject({
       cause: { tag: 'conflict', details: 'ReflectedEcho("one") already exists' },
@@ -642,12 +645,10 @@ describe('agent reflection', () => {
   it('preserves the structured RPC error returned by client upsert', async () => {
     const rpcError = { tag: 'not-found' as const, val: 'missing deployment' };
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType());
-    vi.mocked(WasmRpc.upsert).mockImplementationOnce(() => {
-      throw rpcError;
-    });
+    vi.mocked(WasmRpc.upsert).mockRejectedValueOnce(rpcError);
 
     try {
-      (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
+      await (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
       throw new Error('expected client upsert to fail');
     } catch (error) {
       expect(error).toBeInstanceOf(RemoteCallError);
@@ -660,8 +661,8 @@ describe('agent reflection', () => {
   it('returns invocation metadata and no agent ID for ephemeral reflected clients', async () => {
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType('ephemeral'));
     const reflected = (await getAgentType('ReflectedEcho'))!;
-    const client = reflected.client.upsert({ id: 'one' });
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await reflected.client.upsert({ id: 'one' });
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     rpc.invokeAndAwait.mockResolvedValue(hostInvocationResult(schemaValueToWit(v.string('hello'))));
 
     expect(() => client.agentId()).toThrow('agentId is not available for ephemeral agent types');

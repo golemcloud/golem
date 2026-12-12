@@ -106,7 +106,10 @@ name:
 ```rust
 use serde_json::json;
 
-let counter = counter_type.client().upsert_json(&json!({ "name": "main" }))?;
+let counter = counter_type
+    .client()
+    .upsert_json(&json!({ "name": "main" }))
+    .await?;
 let result = counter
     .method("add")?
     .invoke_json(&json!({ "by": 5 }))
@@ -199,7 +202,7 @@ trait CounterApi {
     fn add(&self, by: u32) -> u32;
 }
 
-let keyed = CounterApiClient::upsert("main".to_string())?;
+let keyed = CounterApiClient::upsert("main".to_string()).await?;
 let fresh = CounterApiClient::create(
     "main".to_string(),
     golem_rust::CreateOptions {
@@ -235,7 +238,7 @@ let full = MethodOnlyAgentClientDefinition::builder()
     .build();
 
 let constructor = CounterId { name: "main".to_string() };
-let keyed = full.upsert(&constructor)?;
+let keyed = full.upsert(&constructor).await?;
 let configured = full
     .create(
         &constructor,
@@ -253,7 +256,7 @@ let ephemeral = MethodOnlyAgentClientDefinition::builder()
     .ephemeral::<CounterId>("CounterRequest")
     .method::<AddInput, u32>("add")?
     .build();
-let logical = ephemeral.upsert(&constructor)?;
+let logical = ephemeral.upsert(&constructor).await?;
 ```
 
 `upsert` and `create` validate the constructor value against `CounterId`
@@ -335,7 +338,8 @@ async fn search_dynamically() -> Result<Value, GolemReflectError> {
 
     let agent_id = agent_type
         .client()
-        .upsert_json(&json!({ "tenant": "docs" }))?
+        .upsert_json(&json!({ "tenant": "docs" }))
+        .await?
         .agent_id()
         .await?;
     let result = match DynamicAgentClient::from_agent_id(&agent_id).await?
@@ -468,7 +472,8 @@ if request_type.mode() != AgentMode::Ephemeral {
 }
 let request = request_type
     .client()
-    .upsert_json(&json!({ "task": "summarize" }))?;
+    .upsert_json(&json!({ "task": "summarize" }))
+    .await?;
 
 let result = request
     .method("run")?

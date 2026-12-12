@@ -206,9 +206,13 @@ fn decode_u64(tree: golem_rust::schema::wit::wire::SchemaValueTree) -> u64 {
     u64::from_value(&golem_rust::decode_schema_value(tree).unwrap()).unwrap()
 }
 
-fn target(name: &str) -> WasmRpc {
-    WasmRpc::upsert("GcTimingTarget", encode_single_parameter(name.to_string()))
-        .expect("failed to create the RPC client")
+async fn target(name: &str) -> WasmRpc {
+    WasmRpc::upsert(
+        "GcTimingTarget".into(),
+        encode_single_parameter(name.to_string()),
+    )
+    .await
+    .expect("failed to create the RPC client")
 }
 
 async fn increment(rpc: &WasmRpc) -> u64 {
@@ -249,7 +253,7 @@ impl GcTimingCallerImpl {
 
     async fn iterate(&mut self, count: u32) {
         for _ in 0..count {
-            let client = target(&self.name);
+            let client = target(&self.name).await;
             let observed = increment(&client).await;
             self.completed += 1;
             assert_eq!(
@@ -264,8 +268,8 @@ impl GcTimingCallerImpl {
     async fn iterate_two_targets(&mut self, count: u32) {
         let other = format!("{}-b", self.name);
         for _ in 0..count {
-            let a = target(&self.name);
-            let b = target(&other);
+            let a = target(&self.name).await;
+            let b = target(&other).await;
             let observed_b = increment(&b).await;
             let observed_a = increment(&a).await;
             self.completed += 1;
@@ -357,23 +361,24 @@ impl GcTimingCaller for GcTimingCallerImpl {
         if self.restored {
             match kind.as_str() {
                 "extra" => {
-                    let client = target(&self.name);
+                    let client = target(&self.name).await;
                     increment(&client).await;
                     increment(&client).await;
                 }
                 "function" => {
                     target(&self.name)
+                        .await
                         .trigger("increment".to_string(), no_input())
                         .await
                         .unwrap();
                 }
                 "owner" => {
-                    increment(&target(&format!("{}-other", self.name))).await;
+                    increment(&target(&format!("{}-other", self.name)).await).await;
                 }
                 _ => panic!("unknown divergence: {kind}"),
             }
         } else {
-            increment(&target(&self.name)).await;
+            increment(&target(&self.name).await).await;
         }
         golem_rust::await_promise(&promise_id).await;
         self.completed += 1;
@@ -388,9 +393,10 @@ impl GcTimingCaller for GcTimingCallerImpl {
         promise_id: PromiseId,
     ) -> u64 {
         let blocking = WasmRpc::upsert(
-            "RpcBlockingCounter",
+            "RpcBlockingCounter".into(),
             encode_single_parameter(blocking_counter),
         )
+        .await
         .expect("failed to create the RPC client");
         let invocation = blocking
             .trigger(
@@ -416,7 +422,7 @@ impl GcTimingCaller for GcTimingCallerImpl {
             drop(invocation.take());
         }
         golem_rust::retry::remove_retry_policy("gc-timing-unused");
-        let observed = increment(&target(&self.name)).await;
+        let observed = increment(&target(&self.name).await).await;
         self.completed += 1;
         assert_eq!(observed, self.completed);
         self.checksum += observed;

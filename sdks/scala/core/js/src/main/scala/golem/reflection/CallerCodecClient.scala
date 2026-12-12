@@ -139,10 +139,12 @@ final class CallerCodecClientFactory[Constructor, Config] private[reflection] (
    * is created when it is missing; every invocation of an ephemeral agent runs
    * on a new one-shot instance.
    */
-  def upsert(input: Constructor): Either[GolemReflectError, CallerCodecAgentClient] =
-    encodeConstructor(input)
-      .flatMap(Transport.upsert(definition.contractName.get, _))
-      .map(new CallerCodecAgentClient(_))
+  def upsert(input: Constructor): Future[Either[GolemReflectError, CallerCodecAgentClient]] =
+    encodeConstructor(input) match {
+      case Left(error)    => Future.successful(Left(error))
+      case Right(payload) =>
+        Transport.upsert(definition.contractName.get, payload).map(_.map(new CallerCodecAgentClient(_)))
+    }
 
   /**
    * Creates a durable agent. With `keyed`, it is the keyed agent of the

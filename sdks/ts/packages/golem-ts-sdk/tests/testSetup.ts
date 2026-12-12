@@ -32,7 +32,7 @@ function makeWasmRpc() {
 
 const MockWasmRpc = Object.assign(vi.fn(), {
   bindSelf: vi.fn(),
-  upsert: vi.fn(makeWasmRpc),
+  upsert: vi.fn(async () => makeWasmRpc()),
   getById: vi.fn(makeWasmRpc),
   create: vi.fn(async () => ({ client: makeWasmRpc(), agentId: MOCK_REMOTE_AGENT_ID })),
 });

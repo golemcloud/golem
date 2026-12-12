@@ -43,6 +43,7 @@ fn definition_is_caller_owned() -> MethodOnlyAgentClientDefinition {
 
 async fn full_clients(agent_id: &golem_rust::AgentId) {
     let complete = CompleteSearchApiClient::upsert("default".to_string())
+        .await
         .expect("fallible full client creation");
     let _status = complete.status();
     let _: Result<golem_rust::Invocation<String>, golem_rust::GolemReflectError> =
@@ -65,6 +66,7 @@ async fn full_clients(agent_id: &golem_rust::AgentId) {
         .expect("fallible creation");
     let _ = CompleteSearchApiClient::get_by_id(agent_id).expect("fallible lookup by id");
     let ephemeral = EphemeralSearchApiClient::upsert("default".to_string())
+        .await
         .expect("fallible ephemeral creation");
     let _status = ephemeral.status();
     let _: Result<golem_rust::Invocation<String>, golem_rust::GolemReflectError> =

@@ -31,7 +31,10 @@ describe('identity boundaries', () => {
     const trigger = vi.fn(async () => fakeHostInvocation());
     const rpc = { [Symbol.dispose]: drop, trigger } as unknown as WasmRpc;
     selectSelfAgent('Counter');
-    vi.mocked(WasmRpc.bindSelf).mockResolvedValue([AgentId.toWit(AgentId.parse(SELF_AGENT_ID)), rpc]);
+    vi.mocked(WasmRpc.bindSelf).mockResolvedValue([
+      AgentId.toWit(AgentId.parse(SELF_AGENT_ID)),
+      rpc,
+    ]);
     const counter = defineAgent({
       name: 'Counter',
       id: {},
@@ -51,8 +54,8 @@ describe('identity boundaries', () => {
     expect(WasmRpc.getById).not.toHaveBeenCalled();
   });
 
-  it('upserts through the host upsert only', () => {
-    const remote = upsertRemoteAgent('Durable', v.record([v.string('a')]));
+  it('upserts through the host upsert only', async () => {
+    const remote = await upsertRemoteAgent('Durable', v.record([v.string('a')]));
     expect(WasmRpc.upsert).toHaveBeenCalledWith(
       'Durable',
       schemaValueToWit(v.record([v.string('a')])),
@@ -123,8 +126,8 @@ describe('identity boundaries', () => {
   });
 
   it('reads the agent ID of a handle from the host agent-id method', async () => {
-    const remote = upsertRemoteAgent('Durable', v.record([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const remote = await upsertRemoteAgent('Durable', v.record([]));
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     const agentId = await remote.agentId();
     expect(rpc.agentId).toHaveBeenCalledTimes(1);
     expect(agentId).toBe(AgentId.fromWit(MOCK_REMOTE_AGENT_ID));

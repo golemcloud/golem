@@ -226,8 +226,8 @@ Module._load = function (request) {
         constructor(...args) {
           this.args = args;
         }
-        static upsert(...args) {
-          globalThis.__golemScalaTestHost?.wasmRpcUpsert?.(...args);
+        static async upsert(...args) {
+          await globalThis.__golemScalaTestHost?.wasmRpcUpsert?.(...args);
           return new this("upsert", ...args);
         }
         static getById(...args) {

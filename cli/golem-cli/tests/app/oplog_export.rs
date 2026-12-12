@@ -97,7 +97,10 @@ const PROBE_SOURCE: &str = indoc! { r#"
         }
 
         async fn call_helper(&self, text: String) -> u64 {
-            ExportHelperClient::upsert("helper".to_string()).measure(text).await
+            ExportHelperClient::upsert("helper".to_string())
+                .await
+                .measure(text)
+                .await
         }
 
         fn read_env(&self) -> u64 {
@@ -1379,13 +1382,17 @@ const GRAPH_SOURCE: &str = indoc! { r#"
         }
 
         async fn call_relay(&self, text: String) -> u64 {
-            GraphRelayClient::upsert("relay".to_string()).relay(text).await
+            GraphRelayClient::upsert("relay".to_string())
+                .await
+                .relay(text)
+                .await
         }
 
         async fn call_leaves(&self, text: String) -> u64 {
             let mut total = 0;
             for name in ["one", "two", "three"] {
                 total += GraphLeafClient::upsert(name.to_string())
+                    .await
                     .measure(text.clone())
                     .await;
             }
@@ -1408,7 +1415,10 @@ const GRAPH_SOURCE: &str = indoc! { r#"
         }
 
         async fn relay(&self, text: String) -> u64 {
-            GraphLeafClient::upsert("leaf".to_string()).measure(text).await
+            GraphLeafClient::upsert("leaf".to_string())
+                .await
+                .measure(text)
+                .await
         }
     }
 

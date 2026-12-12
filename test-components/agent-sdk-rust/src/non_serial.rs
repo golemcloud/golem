@@ -496,6 +496,7 @@ impl SharedTallyImpl {
     /// Calls `caller_summary` on `InvocationContextProbe(probe)` and keeps what it saw.
     async fn call_probe(reports: &RefCell<Vec<String>>, probe: String) -> String {
         let summary = InvocationContextProbeClient::upsert(probe)
+            .await
             .caller_summary()
             .await;
         reports.borrow_mut().push(format!("probe {summary}"));
@@ -601,19 +602,24 @@ impl SharedTally for SharedTallyImpl {
                             .map(|id| golem_rust::Uuid::from(id.uuid).to_string())
                             .collect())
                     }
-                    "rpc-upsert" | "rpc-get-by-id" | "rpc-bind-self" => {
+                    "rpc-upsert" | "rpc-upsert-new" | "rpc-get-by-id" | "rpc-bind-self" => {
                         use golem_rust::golem_agentic::golem::agent::host::WasmRpc;
                         let rpc = match lookup.as_str() {
-                            "rpc-upsert" => {
+                            "rpc-upsert" | "rpc-upsert-new" => {
+                                let name = if lookup == "rpc-upsert-new" {
+                                    format!("{}-new", self.name)
+                                } else {
+                                    self.name.clone()
+                                };
                                 let input = golem_rust::encode_schema_value(
                                     &golem_rust::SchemaValue::Record {
-                                        fields: vec![golem_rust::SchemaValue::String(
-                                            self.name.clone(),
-                                        )],
+                                        fields: vec![golem_rust::SchemaValue::String(name)],
                                     },
                                 )
                                 .expect("constructor input");
-                                WasmRpc::upsert("SharedTally", input).expect("upsert binding")
+                                WasmRpc::upsert("SharedTally".into(), input)
+                                    .await
+                                    .expect("upsert binding")
                             }
                             "rpc-get-by-id" => {
                                 WasmRpc::get_by_id("SharedTally", (&agent_id).into())
@@ -2098,7 +2104,7 @@ impl SharedTally for SharedTallyImpl {
 
         let mut tokens = match source {
             Some(source) => {
-                let mut client = SharedTallyClient::upsert(source);
+                let mut client = SharedTallyClient::upsert(source).await;
                 let invocation = client.trigger_split_and_merge_quota().await.unwrap();
                 let (first, _, _) = invocation.await_result().await.unwrap();
                 let (second, _, _) = invocation.await_result().await.unwrap();
@@ -2780,11 +2786,15 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
                 .expect("the input stream accepts the other items");
             writer.close().await.expect("the input stream closes");
         });
-        SharedTallyClient::upsert(tally).add_stream(input).await
+        SharedTallyClient::upsert(tally)
+            .await
+            .add_stream(input)
+            .await
     }
 
     async fn collect_count(&self, tally: String, release: Option<PromiseId>, n: u64) -> Vec<u64> {
         SharedTallyClient::upsert(tally)
+            .await
             .count_to(release, n)
             .await
             .collect()
@@ -2796,6 +2806,7 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
         let (mut writer, output) = AgentStream::new();
         spawn_local(async move {
             let summary = InvocationContextProbeClient::upsert(probe)
+                .await
                 .caller_summary()
                 .await;
             writer
@@ -2809,6 +2820,7 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
 
     async fn collect_probe_stream(&self, target: String, probe: String) -> Vec<String> {
         SharedTallyStreamCallerClient::upsert(target)
+            .await
             .probe_stream(probe)
             .await
             .collect()
@@ -2836,6 +2848,7 @@ impl SharedTallyCaller for SharedTallyCallerImpl {
 
     async fn add_when_released(&self, tally: String, release: PromiseId, amount: u64) -> u64 {
         SharedTallyClient::upsert(tally)
+            .await
             .add_when_released(Some(release), amount)
             .await
     }

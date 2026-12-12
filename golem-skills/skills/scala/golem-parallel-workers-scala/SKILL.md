@@ -37,7 +37,7 @@ class CoordinatorImpl() extends Coordinator {
     // Spawn one child per item and call concurrently
     val futures = items.zipWithIndex.map { case (item, i) =>
       val child = WorkerClient.upsert(i)
-      child.process(item)
+      child.flatMap(_.process(item))
     }
 
     // Wait for all children to finish
@@ -100,7 +100,7 @@ class CoordinatorImpl() extends Coordinator {
       // Fire-and-forget: trigger each child with its promise ID
       val accepted = regions.zip(promiseIds).map { case (region, pid) =>
         val child = RegionWorkerClient.upsert(region)
-        child.runReport.trigger(PromiseRef.fromHost(pid))
+        child.flatMap(_.runReport.trigger(PromiseRef.fromHost(pid)))
       }
 
       // Observe dispatch failures before waiting on promises that may never complete.
@@ -139,7 +139,7 @@ override def fanOutChunked(items: List[String]): Future[List[String]] = {
   chunks.foldLeft(Future.successful(List.empty[String])) { (accFut, chunk) =>
     accFut.flatMap { acc =>
       val futures = chunk.zipWithIndex.map { case (item, i) =>
-        WorkerClient.upsert(i).process(item)
+        WorkerClient.upsert(i).flatMap(_.process(item))
       }
       Future.sequence(futures).map(acc ++ _)
     }
@@ -154,7 +154,7 @@ Use `Future.traverse` with `recover` for partial failure handling:
 ```scala
 override def fanOutWithErrors(items: List[String]): Future[(List[String], List[String])] = {
   val futures = items.zipWithIndex.map { case (item, i) =>
-    WorkerClient.upsert(i).process(item)
+    WorkerClient.upsert(i).flatMap(_.process(item))
       .map(Right(_))
       .recover { case e: Throwable => Left(s"Item $item failed: ${e.getMessage}") }
   }

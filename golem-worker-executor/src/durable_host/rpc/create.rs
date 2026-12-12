@@ -98,6 +98,14 @@ struct LiveCreation {
 }
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<DurableWorkerCtx<Ctx>> {
+    async fn upsert(
+        accessor: &Accessor<U, Self>,
+        agent_type_name: String,
+        constructor: core_wire::SchemaValueTree,
+    ) -> anyhow::Result<Result<Resource<WasmRpcEntry>, RpcError>> {
+        super::host::upsert_access(accessor, agent_type_name, constructor).await
+    }
+
     async fn bind_self(
         accessor: &Accessor<U, Self>,
     ) -> anyhow::Result<Result<(core_wire::AgentId, Resource<WasmRpcEntry>), RpcError>> {

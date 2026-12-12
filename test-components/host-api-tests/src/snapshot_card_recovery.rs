@@ -311,9 +311,13 @@ fn lent_scope_card_observation(root_card_id: &CardId) -> (bool, bool, Option<Car
     }
 }
 
-fn scope_card_rpc(target: String) -> WasmRpc {
-    WasmRpc::upsert("ScopeCardAgent", encode_parameters(vec![target.to_value()]))
-        .expect("failed to create the RPC client")
+async fn scope_card_rpc(target: String) -> WasmRpc {
+    WasmRpc::upsert(
+        "ScopeCardAgent".into(),
+        encode_parameters(vec![target.to_value()]),
+    )
+    .await
+    .expect("failed to create the RPC client")
 }
 
 fn decode_scope_observation(
@@ -485,6 +489,13 @@ pub trait ScopeCardAgent {
     /// method returns. Background work that becomes ready only when the method
     /// returns lists it again, and keeps what it saw in agent state.
     async fn observe_lent_scope_around_return(&self, root_card_id: CardId) -> Option<CardId>;
+
+    async fn upsert_before_return(
+        &self,
+        witness: String,
+        begin: PromiseId,
+        discard: PromiseId,
+    ) -> Option<Result<(), String>>;
 
     /// What the background work of each `observe_lent_scope_around_return`
     /// listed after its method returned.
@@ -682,6 +693,7 @@ type HandleChecks = Vec<(String, bool)>;
 async fn lend_to_witness(witness: &str, card: &raw::Card) -> Result<(), RpcError> {
     let card_id = raw::id(card);
     scope_card_rpc(witness.to_string())
+        .await
         .invoke_and_await(
             "inspect_scope".to_string(),
             encode_parameters(vec![card_id.to_value(), card_id.to_value()]),
@@ -746,6 +758,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let scope_card_id = raw::id(&scope_card);
         let root_card_id = raw::id(&raw::template());
         let invocation = scope_card_rpc(target)
+            .await
             .invoke_and_await(
                 "inspect_scope".to_string(),
                 encode_parameters(vec![scope_card_id.to_value(), root_card_id.to_value()]),
@@ -770,6 +783,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let scope_card_id = raw::id(&scope_card);
         let root_card_id = raw::id(&raw::template());
         let invocation = scope_card_rpc(target)
+            .await
             .invoke_and_await(
                 "inspect_scope_after_promise".to_string(),
                 encode_parameters(vec![
@@ -798,7 +812,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         repetitions: u32,
     ) -> bool {
         let scope_card = derive_scope_card();
-        let mut client = ScopeCardAgentClient::upsert(target);
+        let mut client = ScopeCardAgentClient::upsert(target).await;
         client.set_default_scope_card(&scope_card);
         client.inspect_repeatedly(repetitions).await
     }
@@ -807,6 +821,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let parent = raw::template();
         matches!(
             scope_card_rpc(target)
+                .await
                 .invoke_and_await(
                     "inspect_scope".to_string(),
                     encode_parameters(vec![]),
@@ -1151,6 +1166,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
     async fn lend_scope_to_shared(&self, target: String, witness: String, release: PromiseId) {
         let scope_card = derive_scope_card();
         SharedScopeAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .hold_lent_scope(witness, release)
             .await
@@ -1167,7 +1183,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let mut check = |name: &str, passed: bool| checks.push((name.to_string(), passed));
         let template = parent_card();
         let grant = retained_inspect_grant(&template);
-        let target = ScopeCardAgentClient::upsert(target_name);
+        let target = ScopeCardAgentClient::upsert(target_name).await;
 
         let card = permissions::derive_from_wallet(&lower_positive(grant.clone()), None)
             .expect("wallet derivation failed");
@@ -1287,6 +1303,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let scope_card = derive_scope_card();
         let root_card_id = raw::id(&raw::template());
         let target_id = ScopeCardAgentClient::upsert(target)
+            .await
             .agent_id()
             .await
             .expect("failed to get the scope-card agent ID");
@@ -1359,6 +1376,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             "a stale scope card on a raw synchronous call is denied".to_string(),
             matches!(
                 scope_card_rpc(target)
+                    .await
                     .invoke_and_await(
                         "inspect_scope".to_string(),
                         encode_parameters(vec![
@@ -1415,11 +1433,13 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let root_card_id = raw::id(&raw::template());
         let (listed, value) = if sealed {
             SealedScopeAgentClient::upsert(target)
+                .await
                 .with_scope_card(&scope_card)
                 .lent_scope_observation(root_card_id.clone())
                 .await
         } else {
             ScopeCardAgentClient::upsert(target)
+                .await
                 .with_scope_card(&scope_card)
                 .lent_scope_observation(root_card_id.clone())
                 .await
@@ -1434,6 +1454,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
     async fn lend_scope_to_observer(&self, target: String) -> (bool, bool) {
         let scope_card = derive_scope_card();
         SealedScopeAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .observe_lent_scope(raw::id(&raw::template()))
             .await
@@ -1446,6 +1467,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
     async fn lend_scope_to_wallet_lister(&self, target: String) -> LabelledWallet {
         let scope_card = derive_scope_card();
         ScopeCardAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .labelled_wallet()
             .await
@@ -1454,6 +1476,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
     async fn lend_scope_around_return(&self, target: String) -> Option<CardId> {
         let scope_card = derive_scope_card();
         ScopeCardAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .observe_lent_scope_around_return(raw::id(&raw::template()))
             .await
@@ -1474,6 +1497,33 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         listed
     }
 
+    async fn upsert_before_return(
+        &self,
+        witness: String,
+        begin: PromiseId,
+        discard: PromiseId,
+    ) -> Option<Result<(), String>> {
+        use futures_concurrency::future::Race;
+        println!("waiting to begin scoped upsert");
+        await_promise(&begin).await;
+        let upsert = async {
+            Some(
+                WasmRpc::upsert(
+                    "GolemHostApi".to_string(),
+                    encode_parameters(vec![SchemaValue::String(witness)]),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}")),
+            )
+        };
+        let discard = async {
+            await_promise(&discard).await;
+            None
+        };
+        (upsert, discard).race().await
+    }
+
     fn lent_scope_observations_after_return(&self) -> Vec<Option<CardId>> {
         self.lent_scope_after_return.borrow().clone()
     }
@@ -1485,6 +1535,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
     ) -> Vec<(String, bool)> {
         let scope_card = derive_scope_card();
         ScopeCardAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .use_lent_scope_handles_around_return(witness)
             .await
@@ -1586,6 +1637,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         )
         .expect("scope-card derivation failed");
         ScopeCardAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .hold_lent_scope_through_drain(witness, witness_release)
             .await
@@ -1605,6 +1657,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             background_returned.opened().await;
             await_promise(&background_release).await;
             scope_card_rpc(witness)
+                .await
                 .invoke_and_await(
                     "await_release".to_string(),
                     encode_parameters(vec![witness_release.to_value()]),
@@ -1648,6 +1701,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let scope_card = permissions::derive_scope(&parents, &lower_positive(grant))
             .expect("scope-card derivation failed");
         let lent = ScopeCardAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .lent_scope_expiry()
             .await;
@@ -1726,6 +1780,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
     async fn send_derived_card(&self, target: String) -> Vec<String> {
         let card = derive_persistent_card_from_wallet();
         ScopeCardAgentClient::upsert(target)
+            .await
             .use_received_card(card)
             .await
     }
