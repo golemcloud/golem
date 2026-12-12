@@ -790,7 +790,7 @@ pub(crate) enum RetirementReason {
 /// under the worker lifecycle lock records the reason there; the stop starts once
 /// `interrupt_and_retire` runs.
 ///
-/// The interrupt is recorded once (the first wins), but the shard can be lost after that: an API
+/// The interrupt is recorded once (the first wins), but the shard can be lost after that: an
 /// interrupt or an environment unload may already be retiring the agent when its shard moves, and
 /// its waiters must still be sent to the new owner. So the lost shard is not part of this record:
 /// it is the watch of the worker, set once and later than the rest when it has to be.
@@ -798,8 +798,6 @@ pub(super) struct OwnerRetirement {
     kind: InterruptKind,
     execution_stopped: tokio::sync::watch::Sender<Option<Result<(), WorkerExecutorError>>>,
     projection_drain_cancelled: CancellationToken,
-    /// Who asked for the retirement with a management interrupt. An internal retirement has none.
-    requester: Option<Caller>,
     stop: tokio::sync::OnceCell<
         futures::future::Shared<
             futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>,

@@ -13,8 +13,9 @@
 // limitations under the License.
 
 //! The requesters of the management controls on the entries that record their effects:
-//! `Interrupted`, `Resumed`, `CancelPendingInvocation`, `SimulatedCrash` and `Revert`, across
-//! restarts and forks, for management and internal effects, and for requests with no effect.
+//! `Resumed`, `CancelPendingInvocation`, `SimulatedCrash` and `Revert`, across restarts and
+//! forks, for management and internal effects, and for requests with no effect. An interrupt is
+//! always Golem's own work, so its `Interrupted` names no requester.
 
 use crate::Tracing;
 use golem_common::model::agent::RevertWorkerTarget;
@@ -194,7 +195,7 @@ async fn every_control_records_its_requester_on_its_effect_across_a_restart(
     as_alice.simulated_crash(&worker_id).await?;
     assert_eq!(call.await??, 2);
 
-    // An interrupt during a call, and a resume that continues it.
+    // An interrupt during a call, and a resume that continues it. The interrupt names nobody.
     let call = start_long_call(&executor, &component, &agent, &worker_id, 3_000).await?;
     as_alice.interrupt(&worker_id).await?;
     assert!(call.await?.is_err());
@@ -235,7 +236,6 @@ async fn every_control_records_its_requester_on_its_effect_across_a_restart(
         vec![
             ("CancelPendingInvocation", bob()),
             ("SimulatedCrash", alice()),
-            ("Interrupted", alice()),
             ("Resumed", bob()),
             ("Revert", alice()),
         ],
@@ -258,13 +258,13 @@ async fn every_control_records_its_requester_on_its_effect_across_a_restart(
 }
 
 /// An interrupt of a running agent is recorded by live execution, and an interrupt of a
-/// suspended agent by the retirement fallback. Each `Interrupted` names its requester. The resume
-/// of the suspended, interrupted agent continues its invocation, so startup writes `Resumed` with
-/// the requester of the resume.
+/// suspended agent by the retirement fallback. No `Interrupted` names a requester, also when the
+/// interrupt request names a caller. The resume of the suspended, interrupted agent continues its
+/// invocation, so startup writes `Resumed` with the requester of the resume.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
-async fn each_interrupt_writer_names_the_requester(
+async fn no_interrupt_writer_names_a_requester(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
@@ -294,8 +294,8 @@ async fn each_interrupt_writer_names_the_requester(
         .await?;
     assert_eq!(
         requested(&executor.stored_oplog(&running.agent_id).await),
-        vec![("Interrupted", alice())],
-        "live execution names the requester"
+        vec![],
+        "live execution names no requester"
     );
 
     let suspended = suspended_agent(&executor, &host_api, "interrupt-suspended").await?;
@@ -309,8 +309,8 @@ async fn each_interrupt_writer_names_the_requester(
         .await?;
     assert_eq!(
         requested(&executor.stored_oplog(&suspended.agent_id).await),
-        vec![("Interrupted", bob())],
-        "the retirement fallback names the requester"
+        vec![],
+        "the retirement fallback names no requester"
     );
     as_alice.resume(&suspended, false).await?;
     executor
@@ -318,7 +318,7 @@ async fn each_interrupt_writer_names_the_requester(
         .await?;
     assert_eq!(
         requested(&executor.stored_oplog(&suspended.agent_id).await),
-        vec![("Interrupted", bob()), ("Resumed", alice())],
+        vec![("Resumed", alice())],
         "the resume that continues the interrupted invocation names its requester"
     );
     Ok(())
@@ -709,7 +709,8 @@ async fn a_fork_at_each_requester_recovers_and_keeps_the_requesters(
     assert!(as_bob.cancel_invocation(&worker_id, &queued).await?);
     assert_eq!(call.await??, 2);
 
-    // A call that counts 3, interrupted by alice and continued after bob's resume.
+    // A call that counts 3, interrupted, and continued after bob's resume. The interrupt names
+    // nobody.
     let call = start_long_call(&executor, &component, &agent, &worker_id, 3_000).await?;
     as_alice.interrupt(&worker_id).await?;
     assert!(call.await?.is_err());
@@ -742,12 +743,7 @@ async fn a_fork_at_each_requester_recovers_and_keeps_the_requesters(
         .collect::<Vec<_>>();
     assert_eq!(
         named.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
-        vec![
-            "CancelPendingInvocation",
-            "Interrupted",
-            "Resumed",
-            "Revert"
-        ]
+        vec!["CancelPendingInvocation", "Resumed", "Revert"]
     );
 
     for (position, name) in named {
