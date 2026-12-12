@@ -44,12 +44,13 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::types::SerializableWebsocketReconstructionPolicy;
+use golem_common::model::oplog::public_oplog_entry::EndParams;
 use golem_common::model::oplog::{
     HostRequestBlobStoreWriteData, HostRequestKVBucket, HostRequestKVBucketAndKeySizePairs,
     HostRequestKVBucketAndKeys, HostRequestKVBucketKeyAndSize, HostRequestKVCacheKey,
     HostRequestKVCacheKeyAndTtl, HostRequestKVCacheKeyValueAndTtl, HostRequestSecretReveal,
     HostRequestWebsocketConnect, HostResponseSecretRevealed, OplogEntry, OplogIndex,
-    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    PublicAgentInvocation, PublicAttributeValue, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::quota::{
     EnforcementAction, LeaseEpoch, Reservation, ReserveResult, ResourceConcurrencyLimit,
@@ -11345,6 +11346,128 @@ async fn a_second_invocation_runs_and_returns_while_the_first_waits(
         .await?;
     assert_eq!(total, 3);
     assert_eq!(additions, vec![2, 1]);
+
+    drop(executor);
+    Ok(())
+}
+
+/// A span stays in the invocation context of the invocation that started it, also when the
+/// code of another invocation uses its handle. A starts a span, keeps it in the agent value and
+/// waits; B sets an attribute on the span and finishes it. B does not trap, the attribute and the
+/// finish are recorded for A's span, and a real restart replays both invocations.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn another_invocation_sets_attributes_of_a_held_span(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+
+    let holder = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        let release = release.clone();
+        async move {
+            executor
+                .invoke_and_await_typed::<String>(
+                    &component,
+                    &agent,
+                    "hold_span_until_released",
+                    data_value!(release),
+                )
+                .await
+        }
+    });
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        "the start of the invocation that holds the span",
+        || async {
+            Ok(
+                if method_invocations(&executor, &agent_id, "hold_span_until_released")
+                    .await?
+                    .is_empty()
+                {
+                    Err("the holder did not start".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await?;
+
+    let finished: bool = within(
+        SETTLE_TIMEOUT,
+        "the invocation that finishes the held span",
+        executor.invoke_and_await_typed(
+            &component,
+            &agent,
+            "finish_held_span",
+            data_value!("from-b".to_string()),
+        ),
+    )
+    .await??;
+    assert!(finished, "B finds the span that A holds");
+
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    let span_id = holder.await??;
+
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let attributes: Vec<(String, String)> = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(EndParams {
+                span_attributes: Some(span_attributes),
+                ..
+            }) if span_attributes.span_id.to_string() == span_id => {
+                Some(span_attributes.attributes.iter().map(|attribute| {
+                    let PublicAttributeValue::String(value) = &attribute.value;
+                    (attribute.key.clone(), value.value.clone())
+                }))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        attributes,
+        vec![("value".to_string(), "from-b".to_string())],
+        "B's attribute is recorded for A's span"
+    );
+    assert!(
+        oplog.iter().any(|entry| matches!(
+            &entry.entry,
+            PublicOplogEntry::End(EndParams { span_finished: Some(span_finished), .. })
+                if span_finished.span_id.to_string() == span_id
+        )),
+        "B's finish is recorded for A's span"
+    );
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    assert_eq!(
+        total, 0,
+        "the agent replays both invocations after the restart"
+    );
 
     drop(executor);
     Ok(())

@@ -1,4 +1,7 @@
 use golem_rust::agentic::{AgentStream, Cancelled, InvocationContext, Principal, spawn_local};
+use golem_rust::bindings::golem::api::context::{
+    AttributeValue, Span, current_context, start_span,
+};
 use golem_rust::durability::{Durability, DurableFunctionType};
 use golem_rust::golem_agentic::golem::agent::invocation_context;
 use golem_rust::quota::QuotaToken;
@@ -350,6 +353,14 @@ pub trait SharedTally {
     /// Writes `lines` numbered lines to stderr and returns `lines`.
     fn write_stderr(&self, lines: u32) -> u32;
 
+    /// Starts a span named `held`, keeps it in the agent value, then waits for `release` and
+    /// returns the span's ID.
+    async fn hold_span_until_released(&self, release: PromiseId) -> String;
+
+    /// Sets the attribute `value` on the span that `hold_span_until_released` keeps, and
+    /// finishes it. Returns whether a span was kept.
+    fn finish_held_span(&self, value: String) -> bool;
+
     /// Sends a `POST` to `url` and reads the response, then adds `amount` and returns the new
     /// total.
     async fn add_after_http(&self, url: String, amount: u64) -> u64;
@@ -549,6 +560,7 @@ struct SharedTallyImpl {
     probe_reports: Rc<RefCell<Vec<String>>>,
     shared_quota_token: RefCell<Option<Rc<QuotaToken>>>,
     oplog_reader: RefCell<Option<Rc<golem_rust::bindings::golem::api::oplog::GetOplog>>>,
+    held_span: RefCell<Option<Span>>,
 }
 
 impl SharedTallyImpl {
@@ -611,6 +623,7 @@ impl SharedTally for SharedTallyImpl {
             probe_reports: Rc::default(),
             shared_quota_token: RefCell::default(),
             oplog_reader: RefCell::default(),
+            held_span: RefCell::default(),
         }
     }
 
@@ -2657,6 +2670,23 @@ impl SharedTally for SharedTallyImpl {
             eprintln!("write_stderr line {line}");
         }
         lines
+    }
+
+    async fn hold_span_until_released(&self, release: PromiseId) -> String {
+        let span = start_span("held");
+        let span_id = current_context().span_id();
+        *self.held_span.borrow_mut() = Some(span);
+        await_promise(&release).await;
+        span_id
+    }
+
+    fn finish_held_span(&self, value: String) -> bool {
+        let Some(span) = self.held_span.borrow_mut().take() else {
+            return false;
+        };
+        span.set_attribute("value", &AttributeValue::String(value));
+        span.finish();
+        true
     }
 
     async fn add_after_http(&self, url: String, amount: u64) -> u64 {
