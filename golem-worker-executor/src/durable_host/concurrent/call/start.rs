@@ -472,8 +472,22 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                             .await?
                     }
                 };
-                Some(match targets {
-                    Ok(targets) => {
+                // A lent scope card is decided first, at a synchronized card-event boundary, so a
+                // refused lend is the call's denial whatever its targets.
+                let lend = match check.lend {
+                    Some(lent) => {
+                        crate::durable_host::call_coordinator::lock_synchronized_card_event_boundary_initiation(access).await?;
+                        access
+                            .window(move |ctx| {
+                                crate::durable_host::permissions::decide_scope_card_lend(ctx, &lent)
+                            })
+                            .await?
+                    }
+                    None => Ok(()),
+                };
+                Some(match (lend, targets) {
+                    (Err(denial), _) => Err(denial),
+                    (Ok(()), Ok(targets)) => {
                         let describe_denial = check.describe_denial;
                         crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation(access, &targets)
                             .await?
@@ -485,7 +499,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 }
                             })
                     }
-                    Err(denial) => Err(denial),
+                    (Ok(()), Err(denial)) => Err(denial),
                 })
             } else {
                 None
