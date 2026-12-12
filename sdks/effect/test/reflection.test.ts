@@ -131,9 +131,10 @@ describe("reflection", () => {
       expect(
         yield* getAgentType("Recursive").pipe(Effect.provide(trapped), Effect.result),
       ).toMatchObject({ _tag: "Failure", failure: { _tag: "ReflectionHostError" } })
-      expect(
-        yield* getAllAgentTypes.pipe(Effect.provide(trapped), Effect.result),
-      ).toMatchObject({ _tag: "Failure", failure: { _tag: "ReflectionHostError" } })
+      expect(yield* getAllAgentTypes.pipe(Effect.provide(trapped), Effect.result)).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ReflectionHostError" },
+      })
 
       const malformed = registration()
       malformed.agentType.methods[0]!.outputSchema = { tag: "single", val: 999 }

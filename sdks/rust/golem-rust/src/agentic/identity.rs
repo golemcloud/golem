@@ -84,11 +84,13 @@ pub(crate) async fn create(
     Ok(created.client)
 }
 
-pub(crate) fn get_by_id(
+pub(crate) async fn get_by_id(
     type_name: &str,
     agent_id: &AgentId,
 ) -> Result<host::WasmRpc, GolemReflectError> {
-    host::WasmRpc::get_by_id(type_name, agent_id.into()).map_err(rpc_error_to_reflect)
+    host::WasmRpc::get_by_id(type_name.to_string(), agent_id.into())
+        .await
+        .map_err(rpc_error_to_reflect)
 }
 
 pub(crate) async fn agent_id(rpc: &host::WasmRpc) -> Result<AgentId, GolemReflectError> {
@@ -178,11 +180,12 @@ pub async fn __create_agent(
 }
 
 #[doc(hidden)]
-pub fn __get_agent_by_id(
+pub async fn __get_agent_by_id(
     type_name: &str,
     agent_id: &AgentId,
 ) -> Result<agentic_host::WasmRpc, GolemReflectError> {
-    agentic_host::WasmRpc::get_by_id(type_name, agent_id.into())
+    agentic_host::WasmRpc::get_by_id(type_name.to_string(), agent_id.into())
+        .await
         .map_err(agentic_rpc_error_to_reflect)
 }
 

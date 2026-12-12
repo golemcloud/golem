@@ -106,6 +106,14 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
         super::host::upsert_access(accessor, agent_type_name, constructor).await
     }
 
+    async fn get_by_id(
+        accessor: &Accessor<U, Self>,
+        agent_type_name: String,
+        agent_id: core_wire::AgentId,
+    ) -> anyhow::Result<Result<Resource<WasmRpcEntry>, RpcError>> {
+        super::host::get_by_id_access(accessor, agent_type_name, agent_id).await
+    }
+
     async fn bind_self(
         accessor: &Accessor<U, Self>,
     ) -> anyhow::Result<Result<(core_wire::AgentId, Resource<WasmRpcEntry>), RpcError>> {

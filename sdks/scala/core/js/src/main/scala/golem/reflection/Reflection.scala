@@ -101,7 +101,7 @@ final class AgentType private[reflection] (
    * ID, or the ID of an agent of another type, gives
    * [[golem.runtime.rpc.AgentRpcError.NotFound]].
    */
-  def getById(agentId: AgentId): Either[GolemReflectError, ReflectedAgentClient] =
+  def getById(agentId: AgentId): Future[Either[GolemReflectError, ReflectedAgentClient]] =
     client.getById(agentId)
 
   def packConfigJson(entries: List[ReflectedConfigJson]): Either[GolemReflectError, List[ConfigOverride]] =
@@ -315,10 +315,11 @@ final class ReflectedAgentClientFactory private[reflection] (agentType: AgentTyp
     }
 
   /** See [[AgentType.getById]]. */
-  def getById(agentId: AgentId): Either[GolemReflectError, ReflectedAgentClient] =
-    requireDurable("getById")
-      .flatMap(_ => Transport.getById(agentType.name, agentId))
-      .map(new ReflectedAgentClient(agentType, _))
+  def getById(agentId: AgentId): Future[Either[GolemReflectError, ReflectedAgentClient]] =
+    requireDurable("getById") match {
+      case Left(error) => Future.successful(Left(error))
+      case Right(_)    => Transport.getById(agentType.name, agentId).map(_.map(new ReflectedAgentClient(agentType, _)))
+    }
 
   private def pack(input: Json): Either[GolemReflectError, SchemaValue] =
     agentType.constructorInput.packJson(input).left.map(error => GolemReflectError.Validation(error.message))
@@ -492,7 +493,10 @@ object DynamicAgentClient {
   def getById(agentId: AgentId): Future[Either[GolemReflectError, DynamicAgentClient]] =
     Transport
       .typeNameOf(agentId)
-      .map(_.flatMap(Transport.getById(_, agentId)).map(new DynamicAgentClient(_)))
+      .flatMap {
+        case Left(error)     => Future.successful(Left(error))
+        case Right(typeName) => Transport.getById(typeName, agentId).map(_.map(new DynamicAgentClient(_)))
+      }
 }
 
 final class DynamicAgentMethod private[reflection] (val name: String, transport: Transport) {
@@ -655,13 +659,15 @@ private[reflection] object Transport {
         )
     }
 
-  def getById(typeName: String, agentId: AgentId): Either[GolemReflectError, Transport] =
-    guarded(
+  def getById(typeName: String, agentId: AgentId): Future[Either[GolemReflectError, Transport]] =
+    guardedFuture(
       WasmRpcApi
         .getById(typeName, JsAgentId.fromAgentId(agentId))
-        .left
-        .map(error => GolemReflectError.Remote(AgentRpcError.fromRpcError(error)))
-        .map(new Transport(_, Some(agentId)))
+        .map(
+          _.left
+            .map(error => GolemReflectError.Remote(AgentRpcError.fromRpcError(error)))
+            .map(new Transport(_, Some(agentId)))
+        )
     )
 
   /**
@@ -676,13 +682,6 @@ private[reflection] object Transport {
             .toRight(GolemReflectError.Remote(AgentRpcError.NotFound(s"No deployed agent type has the ID $agentId")))
         )
     )
-
-  private def guarded[A](thunk: => Either[GolemReflectError, A]): Either[GolemReflectError, A] =
-    try thunk
-    catch {
-      case NonFatal(error) =>
-        Left(GolemReflectError.Remote(AgentRpcError.Unknown("unknown", Option(error.getMessage))))
-    }
 
   private def guardedFuture[A](thunk: => Future[Either[GolemReflectError, A]]): Future[Either[GolemReflectError, A]] =
     (try thunk

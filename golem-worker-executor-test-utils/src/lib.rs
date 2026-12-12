@@ -149,7 +149,7 @@ use golem_worker_executor::native_tool::{
     NativeFileOptions, NativeToolAdapter, NativeToolCatalog, NativeToolRegistration,
 };
 use golem_worker_executor::preview2::golem::agent::host::{
-    HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
+    HostInvocation, HostWasmRpc, Invocation, WasmRpc,
 };
 use golem_worker_executor::resource_runtime::{ResourceStore, Uri};
 use golem_worker_executor::services::HasWorker;
@@ -5875,14 +5875,6 @@ impl ResourceLimiterAsync for TestWorkerCtx {
 }
 
 impl HostWasmRpc for TestWorkerCtx {
-    async fn get_by_id(
-        &mut self,
-        agent_type_name: String,
-        agent_id: golem_schema::schema::wit::wire::AgentId,
-    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx.get_by_id(agent_type_name, agent_id).await
-    }
-
     async fn drop(&mut self, rep: Resource<WasmRpc>) -> anyhow::Result<()> {
         HostWasmRpc::drop(&mut self.durable_ctx, rep).await
     }

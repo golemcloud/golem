@@ -448,7 +448,10 @@ impl SharedHop for SharedHopImpl {
     async fn peek_on(&self, target: String) -> String {
         let peeked = async {
             let agent_id = SerialHopClient::upsert(target).await.agent_id().await?;
-            SerialHopPeekerClient::get_by_id(&agent_id)?.peek().await
+            SerialHopPeekerClient::get_by_id(&agent_id)
+                .await?
+                .peek()
+                .await
         };
         match peeked.await {
             Ok(output) => format!("ok:{}", output.value),

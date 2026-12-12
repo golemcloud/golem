@@ -405,7 +405,7 @@ describe('agent reflection', () => {
       'ReflectedEcho',
       AgentId.toWit(ECHO_AGENT_ID),
     ]);
-    const rpc = vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
+    const rpc = await vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
     rpc.invokeAndAwait.mockResolvedValue(hostInvocationResult(schemaValueToWit(v.u32(7))));
 
     const result = await client.method(method.name).invokeValue(discoveredInput);
@@ -423,7 +423,7 @@ describe('agent reflection', () => {
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType());
     const reflected = (await getAgentType('ReflectedEcho'))!;
 
-    const client = reflected.client.getById(ECHO_AGENT_ID);
+    const client = await reflected.client.getById(ECHO_AGENT_ID);
 
     expect(vi.mocked(WasmRpc.getById).mock.calls.at(-1)).toEqual([
       'ReflectedEcho',
@@ -478,16 +478,17 @@ describe('agent reflection', () => {
     });
   });
 
-  it('throws on getById of an unknown or wrong-type ID with a typed not-found error', async () => {
+  it('rejects getById of an unknown or wrong-type ID with a typed not-found error', async () => {
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType());
     const reflected = (await getAgentType('ReflectedEcho'))!;
-    vi.mocked(WasmRpc.getById).mockImplementationOnce(() => {
-      throw { tag: 'not-found', val: 'no ReflectedEcho has this ID' };
+    vi.mocked(WasmRpc.getById).mockRejectedValueOnce({
+      tag: 'not-found',
+      val: 'no ReflectedEcho has this ID',
     });
 
     let error: unknown;
     try {
-      reflected.client.getById(ECHO_AGENT_ID);
+      await reflected.client.getById(ECHO_AGENT_ID);
     } catch (thrown) {
       error = thrown;
     }
@@ -640,7 +641,7 @@ describe('agent reflection', () => {
     await expect(reflected.client.create({ id: 'one' })).rejects.toThrow(
       'create is not available for ephemeral agent types',
     );
-    expect(() => reflected.client.getById(ECHO_AGENT_ID)).toThrow(
+    await expect(reflected.client.getById(ECHO_AGENT_ID)).rejects.toThrow(
       'getById is not available for ephemeral agent types',
     );
     expect(WasmRpc.create).toHaveBeenCalledTimes(creates);

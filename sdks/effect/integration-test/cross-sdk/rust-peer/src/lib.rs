@@ -54,7 +54,8 @@ impl RustPeer for RustPeerImpl {
             let agent_type = get_agent_type("TsPeer").await?;
             let client = agent_type.client().upsert_json(
                 &serde_json::json!({ "name": format!("rust-reflected-{}", self.name) }),
-            )?;
+            )
+            .await?;
             let count = client.method("scheduledCount")?;
             let mark = client.method("markScheduled")?;
             let empty = SchemaValue::Record { fields: vec![] };
@@ -65,7 +66,8 @@ impl RustPeer for RustPeerImpl {
             let discovered = get_agent_type_for(&before_json.metadata.agent_id).await?;
             let rebound = discovered
                 .client()
-                .get_by_id(&before_json.metadata.agent_id)?;
+                .get_by_id(&before_json.metadata.agent_id)
+                .await?;
             let rebound_count = rebound
                 .method("scheduledCount")?
                 .invoke_value(empty.clone())
@@ -95,10 +97,13 @@ impl RustPeer for RustPeerImpl {
             let tenant = format!("principal-rust-{}", self.name);
             let owner = PrincipalRef::new("https://cross-sdk.example", "rust");
             let agent_type = get_agent_type("TsPrincipalPeer").await?;
-            let reflected = agent_type.client().upsert_json(&serde_json::json!({
-                "tenant": tenant,
-                "owner": { "issuer": owner.issuer(), "subject": owner.subject() },
-            }))?;
+            let reflected = agent_type
+                .client()
+                .upsert_json(&serde_json::json!({
+                    "tenant": tenant,
+                    "owner": { "issuer": owner.issuer(), "subject": owner.subject() },
+                }))
+                .await?;
             let first = reflected
                 .method("value")?
                 .invoke_json(&serde_json::json!({}))
@@ -116,14 +121,16 @@ impl RustPeer for RustPeerImpl {
                 .upsert(&PrincipalPeerId {
                     tenant: tenant.clone(),
                     owner,
-                })?
+                })
+                .await?
                 .agent_id()
                 .await?;
             if local_id != host_id {
                 return Ok("identity-mismatch".to_string());
             }
             let full_call = full
-                .get_by_id(&host_id)?
+                .get_by_id(&host_id)
+                .await?
                 .method::<EmptyAgentInput, String>("value")?
                 .invoke(&EmptyAgentInput {})
                 .await?;
@@ -315,7 +322,9 @@ impl RustPeer for RustPeerImpl {
             }
         });
 
-        let client = EffectFixture::upsert(tenant).expect("generated Effect client");
+        let client = EffectFixture::upsert(tenant)
+            .await
+            .expect("generated Effect client");
         let mut output = client
             .transform_stream(TransformStreamInRequest {
                 prefix: "rusty".into(),
@@ -354,7 +363,9 @@ impl RustPeer for RustPeerImpl {
         let expected = card.id();
         let alias = GuestPermissionCardHandle::from_value(&card.to_value())
             .expect("permission card lowers to a card handle");
-        let client = EffectFixture::upsert(tenant).expect("generated Effect client");
+        let client = EffectFixture::upsert(tenant)
+            .await
+            .expect("generated Effect client");
         let returned = client
             .echo_permission_card(card)
             .await
