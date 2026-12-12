@@ -15,7 +15,7 @@ interface cache {
 
     // The `get` operation returns the value passed by a previous `set` for the
     // same key within the given TTL or none if there is no such value.
-    get: func(k: key) -> future-get-result;
+    get: async func(k: key) -> future-get-result;
 
     // Awaitable result of `get`. The inner `option` returns `none` when the
     // requested key wasn't present.
@@ -25,7 +25,7 @@ interface cache {
 
     // The `exists` operation returns whether a value was previously `set` for
     // the given key within the TTL.
-    exists: func(k: key) -> future-exists-result;
+    exists: async func(k: key) -> future-exists-result;
 
     // Awaitable result of `exists`.
     resource future-exists-result {
@@ -39,7 +39,7 @@ interface cache {
     // value is updated in-place. In the common case of computing and caching a
     // value if the given key is not already in the cache, consider using
     // `get-or-set` (below) intead of separate `get` and `set` operations.
-    set: func(k: key, v: borrow<outgoing-value>, TTL-ms: option<u32>) -> future-result;
+    set: async func(k: key, v: borrow<outgoing-value>, TTL-ms: option<u32>) -> future-result;
 
     // Awaitable result of `set` and `delete`.
     resource future-result {
@@ -60,7 +60,7 @@ interface cache {
       occupied(incoming-value),
       vacant(vacancy)
     }
-    get-or-set: func(k: key) -> future-get-or-set-result;
+    get-or-set: async func(k: key) -> future-get-or-set-result;
 
     // Awaitable result of `get-or-set`.
     resource future-get-or-set-result {
@@ -75,7 +75,7 @@ interface cache {
     // have a timeout that drops a vacancy that hasn't been filled in order
     // to unblock other waiting `get-or-set` callers.
     resource vacancy {
-        vacancy-fill: func(TTL-ms: option<u32>) -> outgoing-value;
+        vacancy-fill: async func(TTL-ms: option<u32>) -> outgoing-value;
     }
 
     // The `delete` operation removes any value with the given key from the
@@ -83,5 +83,5 @@ interface cache {
     // concurrent `get` calls may still see deleted keys for a period of time.
     // Additionally, due to weak ordering, concurrent `set` calls for the same
     // key may or may not get deleted.
-    delete: func(k: key) -> future-result;
+    delete: async func(k: key) -> future-result;
 }

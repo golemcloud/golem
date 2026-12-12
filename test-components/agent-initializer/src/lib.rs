@@ -1,7 +1,7 @@
 //! A component whose core initializer differs by revision, for the never-live tests. The base
-//! revision's initializer reads the agent's environment. The `key-value` variant, chosen by
+//! revision's initializer reads the agent's environment. The `config` variant, chosen by
 //! `INITIALIZER_VARIANT` at compile time, is a later revision that does the same read and then
-//! reads the key `PEER_PORT` of the bucket `snapshot-load`, a remote read.
+//! reads an agent configuration key through the synchronous config API.
 //!
 //! The variant acts only in an agent that has `PEER_PORT`. The component analysis of an upload
 //! runs the initializer without it, so every revision can be uploaded.
@@ -16,17 +16,14 @@ fn initialize() {
         return;
     };
     match VARIANT.unwrap_or("base") {
-        "key-value" => read_key(&port),
+        "config" => read_key(&port),
         _ => {}
     }
 }
 
-/// Reads the key `key` of the bucket `snapshot-load` with a synchronous key-value call.
+/// Reads an extra recorded input without suspending the core initializer.
 fn read_key(key: &str) {
-    use golem_rust::bindings::wasi::keyvalue::eventual::{Bucket, get};
-    if let Ok(bucket) = Bucket::open_bucket("snapshot-load") {
-        let _ = get(&bucket, key);
-    }
+    let _ = golem_rust::bindings::wasi::config::store::get(key);
 }
 
 #[agent_definition]

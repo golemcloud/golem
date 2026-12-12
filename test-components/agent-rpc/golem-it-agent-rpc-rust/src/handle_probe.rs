@@ -65,7 +65,7 @@ pub trait HandleProbe {
         nanoseconds: u32,
     ) -> String;
     /// The runs of the ephemeral target's constructor and of its `inc`.
-    fn ephemeral_effects(&self, target_name: String) -> (u64, u64);
+    async fn ephemeral_effects(&self, target_name: String) -> (u64, u64);
     /// Triggers a `CancelTester.inc_after_stdout` with an unknown mode, which fails, and
     /// returns its ID.
     async fn trigger_failing(&self, tester_name: String, counter_name: String) -> String;
@@ -289,10 +289,10 @@ impl HandleProbe for HandleProbeImpl {
             .to_string()
     }
 
-    fn ephemeral_effects(&self, target_name: String) -> (u64, u64) {
+    async fn ephemeral_effects(&self, target_name: String) -> (u64, u64) {
         (
-            read_effect(&format!("constructed:{target_name}")),
-            read_effect(&format!("inc:{target_name}")),
+            read_effect(&format!("constructed:{target_name}")).await,
+            read_effect(&format!("inc:{target_name}")).await,
         )
     }
 

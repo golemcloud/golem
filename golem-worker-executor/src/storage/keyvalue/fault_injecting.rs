@@ -28,6 +28,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// The control handle for a [`FaultInjectingKeyValueStorage`]. Clone it: one clone goes to the
 /// decorator, the test keeps another to arm faults and read call counts.
@@ -80,6 +81,7 @@ struct ArmedFault {
 struct GateState {
     entered: Notify,
     release: Notify,
+    exited: CancellationToken,
 }
 
 /// A paused operation. The test awaits [`entered`](Gate::entered) to learn the operation has
@@ -96,6 +98,11 @@ impl Gate {
 
     pub fn release(&self) {
         self.state.release.notify_one();
+    }
+
+    /// Waits until the intercepted operation leaves the gate, including cancellation.
+    pub async fn exited(&self) {
+        self.state.exited.cancelled().await;
     }
 }
 
@@ -305,6 +312,7 @@ impl KeyValueStorageFaults {
     async fn intercept(&self, api_name: &'static str, entity_name: &'static str) -> Decision {
         let (decision, gate) = self.decide(api_name, entity_name);
         if let Some(gate) = gate {
+            let _lifetime = gate.exited.clone().drop_guard();
             gate.entered.notify_one();
             gate.release.notified().await;
         }

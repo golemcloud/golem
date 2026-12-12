@@ -47,9 +47,14 @@ impl GcTimingTarget for GcTimingTargetImpl {
             value
                 .outgoing_value_write_body_sync(replacement.as_bytes())
                 .unwrap();
-            cache::set(&key, &value, None).get().await.unwrap();
+            cache::set(key.clone(), &value, None)
+                .await
+                .get()
+                .await
+                .unwrap();
         }
-        cache::get(&key)
+        cache::get(key)
+            .await
             .get()
             .await
             .unwrap()
@@ -446,17 +451,21 @@ impl GcTimingCaller for GcTimingCallerImpl {
         let key = format!("{}-cache", self.name);
         let value = OutgoingValue::new_outgoing_value();
         value.outgoing_value_write_body_sync(b"original").unwrap();
-        cache::set(&key, &value, None).get().await.unwrap();
+        cache::set(key.clone(), &value, None)
+            .await
+            .get()
+            .await
+            .unwrap();
         let replacement = OutgoingValue::new_outgoing_value();
         replacement
             .outgoing_value_write_body_sync(b"replacement")
             .unwrap();
         let mut futures = Some((
-            cache::get(&key),
-            cache::exists(&key),
-            cache::get_or_set(&key),
-            cache::set(&key, &replacement, None),
-            cache::delete(&key),
+            cache::get(key.clone()).await,
+            cache::exists(key.clone()).await,
+            cache::get_or_set(key.clone()).await,
+            cache::set(key.clone(), &replacement, None).await,
+            cache::delete(key).await,
         ));
         if self.abandon.drop_at == 0 {
             drop(futures.take());
@@ -476,13 +485,14 @@ impl GcTimingCaller for GcTimingCallerImpl {
 
     async fn inspect_cache(&self) -> bool {
         let key = format!("{}-cache", self.name);
-        let value = cache::get(&key).get().await.unwrap().unwrap();
+        let value = cache::get(key).await.get().await.unwrap().unwrap();
         value.incoming_value_consume_sync().unwrap() == b"original"
     }
 
     async fn fill_cache_then_await(&mut self, promise_id: PromiseId) {
         let key = format!("{}-fill", self.name);
-        let cache::GetOrSetEntry::Vacant(vacancy) = cache::get_or_set(&key).get().await.unwrap()
+        let cache::GetOrSetEntry::Vacant(vacancy) =
+            cache::get_or_set(key).await.get().await.unwrap()
         else {
             panic!("fill requires a vacant key")
         };

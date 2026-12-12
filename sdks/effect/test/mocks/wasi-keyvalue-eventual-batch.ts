@@ -8,10 +8,10 @@
 
 import { Bucket, IncomingValue, OutgoingValue, __getBackingMap } from "./wasi-keyvalue-types.js"
 
-export const getMany = (
+export const getMany = async (
   bucket: Bucket,
   keys: ReadonlyArray<string>,
-): Array<IncomingValue | undefined> => {
+): Promise<Array<IncomingValue | undefined>> => {
   const map = __getBackingMap(bucket)
   return keys.map((k) => {
     const bytes = map.get(k)
@@ -19,10 +19,10 @@ export const getMany = (
   })
 }
 
-export const setMany = (
+export const setMany = async (
   bucket: Bucket,
   pairs: ReadonlyArray<readonly [string, OutgoingValue]>,
-): void => {
+): Promise<void> => {
   const map = __getBackingMap(bucket)
   for (const [k, ov] of pairs) {
     const bytes = (ov as { __bytes?: Uint8Array }).__bytes
@@ -33,9 +33,10 @@ export const setMany = (
   }
 }
 
-export const deleteMany = (bucket: Bucket, keys: ReadonlyArray<string>): void => {
+export const deleteMany = async (bucket: Bucket, keys: ReadonlyArray<string>): Promise<void> => {
   const map = __getBackingMap(bucket)
   for (const k of keys) map.delete(k)
 }
 
-export const keys = (bucket: Bucket): Array<string> => Array.from(__getBackingMap(bucket).keys())
+export const keys = async (bucket: Bucket): Promise<Array<string>> =>
+  Array.from(__getBackingMap(bucket).keys())

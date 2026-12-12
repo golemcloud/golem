@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The core initializer of a never-live fork's target revision (`agent-initializer`): the
-//! `key-value` variant of the component is a later revision whose initializer reads a key after
+//! `config` variant of the component is a later revision whose initializer reads a key after
 //! the recorded environment read.
 
 use super::{
@@ -42,7 +42,7 @@ inherit_test_dep!(Tracing);
 
 /// A never-live fork whose last update fails stops for good: one `FailedUpdate`, no pending
 /// update, and no instance is created after the failure. A fork of the full history diverges at
-/// the key-value read that the target's initializer adds, and the store counts no read. Of two
+/// the configuration read that the target's initializer adds. Of two
 /// updates queued together, where the first fails, the second runs once in a later generation
 /// and succeeds.
 #[test]
@@ -56,7 +56,6 @@ async fn a_failed_update_of_a_never_live_fork_starts_no_further_generation(
     let Fixture {
         executor,
         component,
-        storage,
         ..
     } = Fixture::start(
         last_unique_id,
@@ -79,17 +78,23 @@ async fn a_failed_update_of_a_never_live_fork_starts_no_further_generation(
         .await?;
     let cut = tip(&executor, &source).await?;
     let diverging = executor
-        .update_component(&component.id, "it_agent_initializer_key-value_release")
+        .update_component(&component.id, "it_agent_initializer_config_release")
         .await?
         .revision;
     let plain = executor
         .update_component(&component.id, "it_agent_initializer_release")
         .await?
         .revision;
-    let reads = storage.calls("get");
     let (fork, outcomes) = marked_update(&executor, &source, cut, diverging).await?;
-    the_failure(&outcomes)?;
-    assert_eq!(storage.calls("get"), reads);
+    let failed = the_failure(&outcomes)?;
+    assert!(
+        failed
+            .details
+            .as_deref()
+            .unwrap_or_default()
+            .contains("wasi:config/store"),
+        "the added configuration read must cause the failure: {failed:?}"
+    );
     assert_stopped_for_good(&executor, &fork, 1).await?;
 
     let queued = executor.fork_worker_never_live(&source, cut).await?;

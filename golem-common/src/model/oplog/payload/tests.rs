@@ -927,7 +927,7 @@ use crate::model::oplog::{
     HostRequestMonotonicClockDuration, HostRequestMonotonicClockTimestamp, HostRequestNoInput,
     HostRequestP3HttpClientRequestBodyFrame, HostRequestP3HttpClientSend,
     HostRequestP3SocketsConnect, HostRequestP3SocketsUdpSend, HostRequestRandomBytes,
-    HostRequestSocketsTcpConnectPermissionCheck, HostResponse,
+    HostRequestSocketsTcpConnectPermissionCheck, HostResponse, HostResponseCacheAdmissionUnit,
     HostResponseCliEnvironmentGetEnvironment, HostResponseEntityInvocation,
     HostResponseGolemAgentAgentType, HostResponseGolemApiOplogChunk,
     HostResponseGolemApiOplogEntries, HostResponseGolemApiUnit,
@@ -1975,6 +1975,26 @@ fn p3_http_request_body_frame_host_request_roundtrips() {
 
 #[test]
 fn p3_keyvalue_cache_host_payload_pairs_roundtrip() {
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheGetAdmission>(
+        HostRequestKVCacheKey {
+            key: "cache-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheExistsAdmission>(
+        HostRequestKVCacheKey {
+            key: "exists-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheSetAdmission>(
+        HostRequestKVCacheKeyValueAndTtl {
+            key: "set-admission-key".to_string(),
+            length: 17,
+            ttl_ms: Some(73001),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueTypesIncomingValueConsumeAsync>(
         HostRequestNoInput {},
         HostResponseP3KeyvalueIncomingValueStream {
@@ -2009,17 +2029,36 @@ fn p3_keyvalue_cache_host_payload_pairs_roundtrip() {
         },
         HostResponseKVUnit { result: Ok(()) },
     );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheGetOrSetAdmission>(
+        HostRequestKVCacheKey {
+            key: "get-or-set-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheGetOrSet>(
         HostRequestKVCacheKey {
             key: "cache-key".to_string(),
         },
         HostResponseKVGet { result: Ok(None) },
     );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheDeleteAdmission>(
+        HostRequestKVCacheKey {
+            key: "delete-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheDelete>(
         HostRequestKVCacheKey {
             key: "cache-key".to_string(),
         },
         HostResponseKVUnit { result: Ok(()) },
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheVacancyFillAdmission>(
+        HostRequestKVCacheKeyAndTtl {
+            key: "fill-admission-key".to_string(),
+            ttl_ms: Some(73_001),
+        },
+        HostResponseCacheAdmissionUnit {},
     );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheVacancyFill>(
         HostRequestKVCacheKeyAndTtl {

@@ -21,7 +21,7 @@ import golem.wasi
 
 import scala.annotation.unused
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import golem.concurrent.Implicits.global
 
 @agentImplementation()
 final class HostApiExplorerImpl(@unused private val name: String) extends HostApiExplorer {
@@ -30,7 +30,7 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
   override def exploreDurability(): Future[String] = Future.successful(exploreDurabilitySync())
   override def exploreContext(): Future[String]    = Future.successful(exploreContextSync())
   override def exploreOplog(): Future[String]      = Future.successful(exploreOplogSync())
-  override def exploreKeyValue(): Future[String]   = Future.successful(exploreKeyValueSync())
+  override def exploreKeyValue(): Future[String]   = exploreKeyValueAsync()
   override def exploreBlobstore(): Future[String]  = exploreBlobstoreAsync()
   override def exploreRdbms(): Future[String]      = exploreRdbmsAsync()
 
@@ -47,7 +47,7 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
       durability <- run("DURABILITY", Future.successful(exploreDurabilitySync()))
       context    <- run("CONTEXT", Future.successful(exploreContextSync()))
       oplog      <- run("OPLOG", Future.successful(exploreOplogSync()))
-      keyValue   <- run("KEYVALUE", Future.successful(exploreKeyValueSync()))
+      keyValue   <- run("KEYVALUE", exploreKeyValueAsync())
       blobstore  <- run("BLOBSTORE", exploreBlobstoreAsync())
       rdbms      <- run("RDBMS", exploreRdbmsAsync())
     } yield config + durability + context + oplog + keyValue + blobstore + rdbms
@@ -107,33 +107,29 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
     sb.toString()
   }
 
-  private def exploreKeyValueSync(): String = {
+  private def exploreKeyValueAsync(): Future[String] = {
     val sb     = new StringBuilder
     val bucket = wasi.KeyValue.Bucket.open("test-bucket")
 
-    bucket.set("hello", "world".getBytes("UTF-8"))
-    sb.append(s"KeyValue set('hello', 'world') OK\n")
-
-    val got = bucket.get("hello")
-    val str = got.map(b => new String(b, "UTF-8"))
-    sb.append(s"KeyValue get('hello') = $str\n")
-
-    val ex = bucket.exists("hello")
-    sb.append(s"KeyValue exists('hello') = $ex\n")
-
-    val missing = bucket.get("missing-key")
-    sb.append(s"KeyValue get('missing-key') = $missing\n")
-
-    val allKeys = bucket.keys()
-    sb.append(s"KeyValue keys() = $allKeys\n")
-
-    bucket.delete("hello")
-    sb.append(s"KeyValue delete('hello') OK\n")
-
-    val afterDelete = bucket.exists("hello")
-    sb.append(s"KeyValue exists('hello') after delete = $afterDelete\n")
-
-    sb.toString()
+    for {
+      _           <- bucket.set("hello", "world".getBytes("UTF-8"))
+      _            = sb.append(s"KeyValue set('hello', 'world') OK\n")
+      got         <- bucket.get("hello")
+      str          = got.map(b => new String(b, "UTF-8"))
+      _            = sb.append(s"KeyValue get('hello') = $str\n")
+      ex          <- bucket.exists("hello")
+      _            = sb.append(s"KeyValue exists('hello') = $ex\n")
+      missing     <- bucket.get("missing-key")
+      _            = sb.append(s"KeyValue get('missing-key') = $missing\n")
+      allKeys     <- bucket.keys()
+      _            = sb.append(s"KeyValue keys() = $allKeys\n")
+      _           <- bucket.delete("hello")
+      _            = sb.append(s"KeyValue delete('hello') OK\n")
+      afterDelete <- bucket.exists("hello")
+    } yield {
+      sb.append(s"KeyValue exists('hello') after delete = $afterDelete\n")
+      sb.toString()
+    }
   }
 
   private def exploreBlobstoreAsync(): Future[String] = {
@@ -153,7 +149,6 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
       _         <- wasi.Blobstore.deleteContainer("test-blob-container")
     } yield {
       sb.append(s"deleteContainer('test-blob-container') OK\n")
-
       sb.toString()
     }
   }

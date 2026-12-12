@@ -887,14 +887,43 @@ async fn kv_delete_increments_storage_objects_deleted_metric(
         )
         .await?;
 
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "delete",
+            data_value!(bucket.clone(), "to-delete"),
+        )
+        .await?;
+
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "delete_many",
+            data_value!(
+                bucket.clone(),
+                vec!["missing", "to-delete", "to-delete", "other"]
+            ),
+        )
+        .await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "delete_many",
+            data_value!(bucket, Vec::<String>::new()),
+        )
+        .await?;
+
     drop(executor);
 
     assert!(
         STORAGE_OBJECTS_DELETED_TOTAL
             .with_label_values(&[STORAGE_TYPE_KV])
             .get()
-            >= objects_deleted_before + 1.0,
-        "objects_deleted should increase by at least 1 after delete"
+            >= objects_deleted_before + 6.0,
+        "objects_deleted should include requested batch positions, including absent and duplicate keys"
     );
 
     Ok(())

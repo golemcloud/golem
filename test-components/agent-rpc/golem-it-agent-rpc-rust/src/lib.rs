@@ -307,7 +307,7 @@ pub trait ScheduledInvocationClient {
         nanoseconds: u32,
     );
     /// Constructor and `inc` effect counts of the ephemeral targets named `target_name`
-    fn read_effects(&self, target_name: String) -> (u64, u64);
+    async fn read_effects(&self, target_name: String) -> (u64, u64);
 
     fn inc_global_by(&mut self, value: u64);
     fn get_global_value(&self) -> u64;
@@ -411,10 +411,10 @@ impl ScheduledInvocationClient for ScheduledInvocationClientImpl {
         self.scheduled = Some(invocation.id().clone());
     }
 
-    fn read_effects(&self, target_name: String) -> (u64, u64) {
+    async fn read_effects(&self, target_name: String) -> (u64, u64) {
         (
-            read_effect(&format!("constructed:{target_name}")),
-            read_effect(&format!("inc:{target_name}")),
+            read_effect(&format!("constructed:{target_name}")).await,
+            read_effect(&format!("inc:{target_name}")).await,
         )
     }
 
@@ -429,9 +429,10 @@ impl ScheduledInvocationClient for ScheduledInvocationClientImpl {
 
 const SCHEDULED_EPHEMERAL_EFFECTS: &str = "scheduled-ephemeral-effects";
 
-fn read_effect(key: &str) -> u64 {
+async fn read_effect(key: &str) -> u64 {
     let bucket = Bucket::open_bucket(SCHEDULED_EPHEMERAL_EFFECTS).unwrap();
-    get(&bucket, key)
+    get(&bucket, key.to_string())
+        .await
         .unwrap()
         .map(|value| {
             String::from_utf8(value.incoming_value_consume_sync().unwrap())
@@ -442,14 +443,14 @@ fn read_effect(key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn record_effect(key: &str) {
-    let next = read_effect(key) + 1;
+async fn record_effect(key: &str) {
+    let next = read_effect(key).await + 1;
     let bucket = Bucket::open_bucket(SCHEDULED_EPHEMERAL_EFFECTS).unwrap();
     let value = OutgoingValue::new_outgoing_value();
     value
         .outgoing_value_write_body_sync(next.to_string().as_bytes())
         .unwrap();
-    set(&bucket, key, &value).unwrap();
+    set(&bucket, key.to_string(), &value).await.unwrap();
 }
 
 /// Counts its constructor and `inc` runs in key-value storage, which survives the agent.
@@ -466,13 +467,13 @@ struct ScheduledEphemeralTargetImpl {
 
 #[agent_implementation]
 impl ScheduledEphemeralTarget for ScheduledEphemeralTargetImpl {
-    fn new(name: String) -> Self {
-        record_effect(&format!("constructed:{name}"));
+    async fn new(name: String) -> Self {
+        record_effect(&format!("constructed:{name}")).await;
         Self { name }
     }
 
     async fn inc(&self, hold_ms: u64) {
-        record_effect(&format!("inc:{}", self.name));
+        record_effect(&format!("inc:{}", self.name)).await;
         golem_rust::wasip3::clocks::monotonic_clock::wait_for(hold_ms * 1_000_000).await;
     }
 }
@@ -2573,7 +2574,9 @@ impl CancelTester for CancelTesterImpl {
 
         match operation.as_str() {
             "kv-get" => {
-                let _ = get(bucket.as_ref().unwrap(), "missing").unwrap();
+                let _ = get(bucket.as_ref().unwrap(), "missing".to_string())
+                    .await
+                    .unwrap();
             }
             "config-get" => {
                 let _ = wasi_config::get("missing").unwrap();

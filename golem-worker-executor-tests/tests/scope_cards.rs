@@ -52,11 +52,12 @@ use golem_common::model::oplog::payload::types::{PublicSecretDisguised, SecretEg
 use golem_common::model::oplog::types::{SerializableP3SocketErrorCode, SerializableRpcError};
 use golem_common::model::oplog::{
     HostRequest, HostRequestBlobStoreWriteData, HostRequestGolemRpcCreate, HostResponse,
-    HostResponseFileSystemStat, HostResponseGolemRpcCreate, HostResponseKVUnit,
-    HostResponseP3FileSystemStat, HostResponseP3FileSystemWriteAdmission,
-    HostResponseP3SocketsTcpConnect, HostResponsePermissionCheck, HostResponseSecretRevealed,
-    OplogEntry, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
-    PublicOplogEntryWithIndex, PublicQueuedCardEvent,
+    HostResponseFileSystemStat, HostResponseGolemRpcCreate, HostResponseKVDelete,
+    HostResponseKVGet, HostResponseKVUnit, HostResponseP3FileSystemStat,
+    HostResponseP3FileSystemWriteAdmission, HostResponseP3SocketsTcpConnect,
+    HostResponsePermissionCheck, HostResponseSecretRevealed, OplogEntry, OplogIndex,
+    PublicAgentInvocationResult, PublicOplogEntry, PublicOplogEntryWithIndex,
+    PublicQueuedCardEvent,
 };
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
@@ -88,6 +89,9 @@ use golem_worker_executor::services::card::{
 };
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::oplog::OplogOps;
+use golem_worker_executor::storage::keyvalue::fault_injecting::{
+    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
 use golem_worker_executor::workerctx::WorkerCtx;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
@@ -5686,6 +5690,405 @@ async fn every_protected_websocket_import_enforces_permissions(
         |error| normalized_error_contains(error, "denied"),
         "WebSocket connect must return a typed denial",
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn keyvalue_eventual_denial_preserves_its_trace_through_repair_and_replay(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for operation in [
+        "exists",
+        "get",
+        "set",
+        "delete",
+        "get_many",
+        "get_keys",
+        "set_many",
+        "delete_many",
+        "cache_get",
+        "cache_exists",
+        "cache_set",
+        "cache_get_or_set",
+        "cache_delete",
+    ] {
+        let cache_operation = operation.strip_prefix("cache_");
+        let method = if cache_operation.is_some() {
+            operation.to_string()
+        } else {
+            format!("kv_{operation}")
+        };
+        let provider_operation = if operation == "cache_get_or_set" {
+            "get"
+        } else {
+            cache_operation.unwrap_or(operation)
+        };
+        let host_function = if let Some(operation) = cache_operation {
+            format!("keyvalue::cache::{}", operation.replace('_', "-"))
+        } else if matches!(
+            operation,
+            "get_many" | "get_keys" | "set_many" | "delete_many"
+        ) {
+            format!("keyvalue::eventual_batch::{operation}")
+        } else {
+            format!("keyvalue::eventual::{operation}")
+        };
+        for repair in [false, true] {
+            let faults = KeyValueStorageFaults::default();
+            let wrapped = faults.clone();
+            let context = TestContext::new(last_unique_id);
+            let ScopeCardTest {
+                context,
+                authority,
+                executor,
+            } = ScopeCardTest::start_with(deps, context, |overrides| TestExecutorOverrides {
+                wrap_key_value_storage: Some(Arc::new(move |inner| {
+                    Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
+                })),
+                ..overrides
+            })
+            .await?;
+            let component = executor
+                .component_dep(&context.default_environment_id, guest)
+                .without_default_host_permissions("SharedTally")
+                .grant(
+                    "SharedTally",
+                    vec![kv_permission(
+                        if (operation == "cache_get_or_set" && repair)
+                            || matches!(operation, "set_many" | "cache_set")
+                        {
+                            "write"
+                        } else if operation == "delete_many" {
+                            "delete"
+                        } else {
+                            "read"
+                        },
+                        if cache_operation.is_some() {
+                            "__golem_wasi_keyvalue_cache"
+                        } else {
+                            "denied-store"
+                        },
+                        if matches!(operation, "cache_get_or_set" | "cache_delete") {
+                            "denied-key"
+                        } else {
+                            "allowed-key"
+                        },
+                    )],
+                )
+                .store()
+                .await?;
+            let agent = agent_key!("SharedTally", context.redis_prefix());
+            let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+            let key = IdempotencyKey::fresh();
+            let args = if operation == "cache_set" {
+                data_value!("denied-key".to_string(), vec![0u8, 255, 17], Some(73001u32))
+            } else if cache_operation.is_some() {
+                data_value!("denied-key".to_string())
+            } else if operation == "get_keys" {
+                data_value!("denied-store".to_string())
+            } else if operation == "set_many" {
+                data_value!(
+                    "denied-store".to_string(),
+                    vec![
+                        ("allowed-key".to_string(), vec![0u8, 255, 17]),
+                        ("denied-key".to_string(), vec![]),
+                        ("allowed-key".to_string(), vec![3u8, 128]),
+                    ]
+                )
+            } else if operation == "set" {
+                data_value!(
+                    "denied-store".to_string(),
+                    "denied-key".to_string(),
+                    vec![0u8, 255, 17]
+                )
+            } else if matches!(operation, "get_many" | "delete_many") {
+                data_value!(
+                    "denied-store".to_string(),
+                    vec![
+                        "allowed-key".to_string(),
+                        "denied-key".to_string(),
+                        "allowed-key".to_string()
+                    ]
+                )
+            } else {
+                data_value!("denied-store".to_string(), "denied-key".to_string())
+            };
+            let denied = if matches!(operation, "exists" | "cache_exists") {
+                let result: Result<bool, String> = executor
+                    .invoke_and_await_typed_with_key(
+                        &component,
+                        &agent,
+                        &key,
+                        &method,
+                        args.clone(),
+                    )
+                    .await?;
+                result.expect_err("exists must refuse")
+            } else if matches!(operation, "get" | "cache_get" | "cache_get_or_set") {
+                let result: Result<Option<Vec<u8>>, String> = executor
+                    .invoke_and_await_typed_with_key(
+                        &component,
+                        &agent,
+                        &key,
+                        &method,
+                        args.clone(),
+                    )
+                    .await?;
+                result.expect_err("get must refuse")
+            } else if operation == "get_many" {
+                let result: Result<Vec<Option<Vec<u8>>>, String> = executor
+                    .invoke_and_await_typed_with_key(
+                        &component,
+                        &agent,
+                        &key,
+                        &method,
+                        args.clone(),
+                    )
+                    .await?;
+                result.expect_err("mixed authorized and denied batch must refuse")
+            } else if operation == "get_keys" {
+                let result: Result<Vec<String>, String> = executor
+                    .invoke_and_await_typed_with_key(
+                        &component,
+                        &agent,
+                        &key,
+                        &method,
+                        args.clone(),
+                    )
+                    .await?;
+                result.expect_err("Read permission must not authorize List")
+            } else {
+                let result: Result<(), String> = executor
+                    .invoke_and_await_typed_with_key(
+                        &component,
+                        &agent,
+                        &key,
+                        &method,
+                        args.clone(),
+                    )
+                    .await?;
+                result.expect_err("set must refuse")
+            };
+            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            let prefix_end = entries
+                .last()
+                .expect("completed denial history")
+                .oplog_index;
+            let starts = entries.starts_of(&host_function);
+            assert_eq!(starts.len(), 1);
+            let start = starts[0].oplog_index;
+            let PublicOplogEntry::Start(params) = &starts[0].entry else {
+                unreachable!()
+            };
+            if operation == "cache_set" {
+                let request =
+                    golem_common::model::oplog::HostRequestKVCacheKeyValueAndTtl::from_value(
+                        params
+                            .request
+                            .as_ref()
+                            .expect("denied cache set request")
+                            .value(),
+                    )?;
+                assert_eq!(request.key, "denied-key");
+                assert_eq!(request.length, 3);
+                assert_eq!(request.ttl_ms, Some(73001));
+            } else if cache_operation.is_some() {
+                let request = golem_common::model::oplog::HostRequestKVCacheKey::from_value(
+                    params
+                        .request
+                        .as_ref()
+                        .expect("denied cache request")
+                        .value(),
+                )?;
+                assert_eq!(request.key, "denied-key");
+            } else if operation == "set_many" {
+                let request =
+                    golem_common::model::oplog::HostRequestKVBucketAndKeySizePairs::from_value(
+                        params
+                            .request
+                            .as_ref()
+                            .expect("denied batch write request")
+                            .value(),
+                    )?;
+                assert_eq!(request.bucket, "denied-store");
+                assert_eq!(
+                    request.keys,
+                    vec![
+                        ("allowed-key".to_string(), 3),
+                        ("denied-key".to_string(), 0),
+                        ("allowed-key".to_string(), 2)
+                    ]
+                );
+            } else if operation == "set" {
+                let request =
+                    golem_common::model::oplog::HostRequestKVBucketKeyAndSize::from_value(
+                        params.request.as_ref().expect("denied set request").value(),
+                    )?;
+                assert_eq!(request.bucket, "denied-store");
+                assert_eq!(request.key, "denied-key");
+                assert_eq!(request.length, 3);
+            } else if operation == "delete" {
+                let request = golem_common::model::oplog::HostRequestKVBucketAndKey::from_value(
+                    params
+                        .request
+                        .as_ref()
+                        .expect("denied delete request")
+                        .value(),
+                )?;
+                assert_eq!(request.bucket, "denied-store");
+                assert_eq!(request.key, "denied-key");
+            } else if matches!(operation, "get_many" | "delete_many") {
+                let request = golem_common::model::oplog::HostRequestKVBucketAndKeys::from_value(
+                    params
+                        .request
+                        .as_ref()
+                        .expect("denied batch request")
+                        .value(),
+                )?;
+                assert_eq!(request.bucket, "denied-store");
+                assert_eq!(request.keys, ["allowed-key", "denied-key", "allowed-key"]);
+            } else if operation == "get_keys" {
+                let request = golem_common::model::oplog::HostRequestKVBucket::from_value(
+                    params
+                        .request
+                        .as_ref()
+                        .expect("denied keys request")
+                        .value(),
+                )?;
+                assert_eq!(request.bucket, "denied-store");
+            }
+            let message = params.denial.as_ref().expect("recorded denial");
+            let trace = if cache_operation.is_some() {
+                message.to_string()
+            } else {
+                format!("key-value permission denied: {message}")
+            };
+            assert_eq!(
+                denied,
+                if operation == "exists" {
+                    format!("{trace:?}")
+                } else {
+                    trace.clone()
+                }
+            );
+            assert_eq!(
+                if matches!(
+                    provider_operation,
+                    "exists" | "delete" | "get_keys" | "delete_many"
+                ) {
+                    faults.calls(provider_operation)
+                } else {
+                    faults.entity_calls(provider_operation, "custom")
+                },
+                0
+            );
+            if repair {
+                executor
+                    .revert(
+                        &worker,
+                        RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                            last_oplog_index: start,
+                        }),
+                    )
+                    .await?;
+            }
+            authority.revoke();
+            authority.reset_check_cards_count();
+            let executor = executor.restart(Teardown::Drop).await?;
+            assert_eq!(
+                executor
+                    .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
+                    .await?,
+                0
+            );
+            executor
+                .wait_for_status(&worker, AgentStatus::Idle, SUSPEND_TIMEOUT)
+                .await?;
+            assert_eq!(
+                authority.check_cards_count(),
+                1,
+                "only the replay-to-live transition may check wallet liveness"
+            );
+            assert_eq!(
+                if matches!(
+                    provider_operation,
+                    "exists" | "delete" | "get_keys" | "delete_many"
+                ) {
+                    faults.calls(provider_operation)
+                } else {
+                    faults.entity_calls(provider_operation, "custom")
+                },
+                0,
+                "refusal recovery must not enter storage"
+            );
+            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            assert_eq!(entries.starts_of(&host_function).len(), 1);
+            let ends = entries
+                .call(start)
+                .ends
+                .into_iter()
+                .filter(|entry| !repair || entry.oplog_index > prefix_end)
+                .collect::<Vec<_>>();
+            assert_eq!(ends.len(), 1);
+            let PublicOplogEntry::End(end) = &ends[0].entry else {
+                unreachable!()
+            };
+            let value = end.response.as_ref().expect("denied read response").value();
+            let recorded_error = if matches!(operation, "exists" | "cache_exists") {
+                HostResponseKVDelete::from_value(value)?
+                    .result
+                    .expect_err("recorded exists denial")
+            } else if matches!(operation, "get" | "cache_get") {
+                HostResponseKVGet::from_value(value)?
+                    .result
+                    .expect_err("recorded get denial")
+            } else if operation == "get_many" {
+                golem_common::model::oplog::HostResponseKVGetMany::from_value(value)?
+                    .result
+                    .expect_err("recorded get-many denial")
+            } else if operation == "get_keys" {
+                golem_common::model::oplog::HostResponseKVKeys::from_value(value)?
+                    .result
+                    .expect_err("recorded keys denial")
+            } else {
+                HostResponseKVUnit::from_value(value)?
+                    .result
+                    .expect_err("recorded set denial")
+            };
+            assert_eq!(recorded_error, trace);
+            if matches!(operation, "exists" | "cache_exists") {
+                let result: Result<bool, String> = executor
+                    .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+                    .await?;
+                assert_eq!(result, Err(denied));
+            } else if matches!(operation, "get" | "cache_get") {
+                let result: Result<Option<Vec<u8>>, String> = executor
+                    .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+                    .await?;
+                assert_eq!(result, Err(denied));
+            } else if operation == "get_many" {
+                let result: Result<Vec<Option<Vec<u8>>>, String> = executor
+                    .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+                    .await?;
+                assert_eq!(result, Err(denied));
+            } else if operation == "get_keys" {
+                let result: Result<Vec<String>, String> = executor
+                    .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+                    .await?;
+                assert_eq!(result, Err(denied));
+            } else {
+                let result: Result<(), String> = executor
+                    .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+                    .await?;
+                assert_eq!(result, Err(denied));
+            }
+        }
+    }
     Ok(())
 }
 

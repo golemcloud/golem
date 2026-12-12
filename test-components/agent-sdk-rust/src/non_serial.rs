@@ -21,7 +21,266 @@ pub trait SharedTally {
     fn new(name: String) -> Self;
 
     /// Creates a promise that the other methods can wait for.
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
+
+    async fn create_promise_with_progress(&self, cancel: Option<PromiseId>) -> Option<PromiseId>;
+
+    async fn discover_agent_types_with_progress(
+        &self,
+        cancel: Option<PromiseId>,
+        lookup: String,
+        agent_id: golem_rust::AgentId,
+    ) -> Option<Vec<String>>;
+
+    async fn create_webhook_with_progress(
+        &self,
+        promise: PromiseId,
+        cancel: Option<PromiseId>,
+    ) -> Option<String>;
+
+    async fn complete_promise_payload(&self, promise: PromiseId, data: Vec<u8>) -> bool;
+
+    async fn promise_payload(&self, promise: PromiseId) -> Vec<u8>;
+
+    async fn drop_pending_promise_completion(
+        &self,
+        promise: PromiseId,
+        data: Vec<u8>,
+        cancel: PromiseId,
+    ) -> bool;
+
+    async fn kv_prepare(&self, bucket: String, key: String, value: Vec<u8>);
+
+    async fn kv_set(&self, bucket: String, key: String, value: Vec<u8>) -> Result<(), String>;
+
+    async fn kv_set_many(
+        &self,
+        bucket: String,
+        values: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), String>;
+
+    async fn kv_delete(&self, bucket: String, key: String) -> Result<(), String>;
+
+    async fn kv_delete_many(&self, bucket: String, keys: Vec<String>) -> Result<(), String>;
+
+    async fn drop_pending_kv_delete(&self, during_start: bool, cancel: PromiseId) -> bool;
+
+    async fn drop_pending_kv_delete_many(&self, during_start: bool, cancel: PromiseId) -> bool;
+
+    async fn drop_pending_kv_set(&self, during_start: bool, cancel: PromiseId) -> bool;
+
+    async fn drop_pending_kv_set_many(&self, during_start: bool, cancel: PromiseId) -> bool;
+
+    async fn kv_exists(&self, bucket: String, key: String) -> Result<bool, String>;
+
+    async fn drop_pending_kv_exists(&self, bucket: String, key: String, cancel: PromiseId) -> bool;
+
+    async fn kv_get(&self, bucket: String, key: String) -> Result<Option<Vec<u8>>, String>;
+
+    async fn cache_get(&self, key: String) -> Result<Option<Vec<u8>>, String>;
+
+    async fn cache_exists(&self, key: String) -> Result<bool, String>;
+
+    async fn cache_delete(&self, key: String) -> Result<(), String>;
+
+    async fn drop_cache_delete(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool;
+
+    async fn cache_get_or_set(&self, key: String) -> Result<Option<Vec<u8>>, String>;
+
+    async fn cache_fill_after_release(
+        &self,
+        key: String,
+        bytes: Vec<u8>,
+        release: PromiseId,
+    ) -> Result<(), String>;
+
+    async fn cache_fill_held(
+        &self,
+        key: String,
+        bytes: Vec<u8>,
+        release: PromiseId,
+    ) -> Result<(), String>;
+
+    async fn drop_cache_vacancy_fill(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+        repeat: Option<PromiseId>,
+    ) -> bool;
+
+    async fn drop_cache_get_or_set(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool;
+
+    async fn cache_set(
+        &self,
+        key: String,
+        bytes: Vec<u8>,
+        ttl_ms: Option<u32>,
+    ) -> Result<(), String>;
+
+    async fn cache_set_snapshot(
+        &self,
+        key: String,
+        mutate: PromiseId,
+        start: PromiseId,
+    ) -> Result<(), String>;
+
+    async fn drop_cache_set(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool;
+
+    async fn cache_sibling(&self, release: PromiseId) -> u64;
+
+    async fn websocket_connect_after_release(
+        &self,
+        url: String,
+        release: PromiseId,
+    ) -> Result<(), String>;
+
+    async fn drop_pending_websocket_connect(
+        &self,
+        url: String,
+        during_start: bool,
+        cancel: PromiseId,
+    ) -> bool;
+
+    async fn reveal_secret_after_release(
+        &self,
+        secret: golem_rust::secrets::GuestSecretHandle,
+        release: PromiseId,
+    ) -> Result<String, String>;
+
+    async fn drop_pending_secret_reveal(
+        &self,
+        secret: golem_rust::secrets::GuestSecretHandle,
+        during_start: bool,
+        cancel: PromiseId,
+    ) -> bool;
+
+    async fn reveal_nested_secret(
+        &self,
+        secret: golem_rust::secrets::GuestSecretHandle,
+    ) -> Result<bool, String>;
+
+    async fn drop_cache_get(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool;
+
+    async fn drop_cache_exists(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool;
+
+    async fn kv_get_keys(&self, bucket: String) -> Result<Vec<String>, String>;
+
+    async fn drop_pending_kv_get_keys(&self, bucket: String, cancel: PromiseId) -> bool;
+
+    async fn kv_get_many(
+        &self,
+        bucket: String,
+        keys: Vec<String>,
+    ) -> Result<Vec<Option<Vec<u8>>>, String>;
+
+    async fn drop_pending_kv_get(&self, bucket: String, key: String, cancel: PromiseId) -> bool;
+
+    async fn drop_pending_kv_get_many(
+        &self,
+        bucket: String,
+        keys: Vec<String>,
+        cancel: PromiseId,
+    ) -> bool;
+
+    async fn blob_container_exists(&self, name: String) -> bool;
+
+    async fn blob_create_container(&self, name: String) -> bool;
+
+    async fn blob_delete_container(&self, name: String) -> bool;
+
+    async fn blob_copy_object(&self, name: String) -> bool;
+
+    async fn blob_move_object(&self, name: String) -> bool;
+
+    async fn blob_prepare_container(&self, name: String);
+
+    async fn blob_get_container(&self, name: String) -> bool;
+
+    async fn blob_has_object(&self, name: String, object: String) -> bool;
+
+    async fn blob_object_info(&self, name: String, object: String) -> bool;
+
+    async fn blob_get_data(&self, name: String, object: String) -> bool;
+
+    async fn blob_check_object(&self, name: String, object: String) -> bool;
+
+    async fn blob_clear(&self, name: String) -> bool;
+
+    async fn blob_delete_object(&self, name: String) -> bool;
+
+    async fn blob_delete_objects(&self, name: String) -> bool;
+
+    async fn blob_write_data(&self, name: String) -> bool;
+
+    async fn blob_is_empty(&self, name: String) -> bool;
+
+    async fn blob_list_objects(&self, name: String) -> bool;
+
+    async fn blob_list_snapshot_checks(&self, name: String) -> bool;
+
+    async fn drop_pending_blob_call(
+        &self,
+        operation: String,
+        name: String,
+        cancel: PromiseId,
+    ) -> bool;
+
+    /// Holds one quota unit until a sibling invocation completes the promise.
+    async fn hold_quota(&self, resource: String, release: PromiseId, share_token: bool);
+
+    /// Reserves and consumes one unit, using the holder's token when no resource is supplied.
+    async fn take_quota(&self, resource: Option<String>);
+
+    /// Drops a pending reserve when the promise completes; returns whether reserve won.
+    async fn drop_pending_quota(&self, resource: String, cancel: PromiseId) -> bool;
+
+    /// Reserves two units and drops a pending commit of one when the promise completes.
+    async fn drop_pending_quota_commit(&self, resource: String, cancel: PromiseId) -> bool;
+
+    async fn commit_quota(&self, resource: String, reserved: u64, used: u64);
+
+    async fn commit_shared_quota(&self, resource: String);
+
+    fn split_shared_quota(&self) -> bool;
+
+    async fn release_quota_holder(&self, release: PromiseId) -> bool;
+
+    fn split_and_merge_quota(&self) -> (QuotaToken, QuotaToken, QuotaToken);
+
+    /// Moves equal-valued tokens through local host streams, optionally observing one RPC twice.
+    async fn local_quota_transfers(&self, source: Option<String>) -> Vec<QuotaToken>;
 
     /// Waits for `release` when it is given, then adds `amount` and returns the new total.
     async fn add_when_released(&self, release: Option<PromiseId>, amount: u64) -> u64;

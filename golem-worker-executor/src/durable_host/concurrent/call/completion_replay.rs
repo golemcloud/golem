@@ -672,6 +672,41 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
     }
 
+    /// Resolves an owned guest admission even after its observer disappears. A recorded
+    /// cancellation retains its parked scope until abandonment; an End keeps its delivery token.
+    pub(crate) async fn replay_access_deferred_owned<T, D, Ctx>(
+        self,
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        abandoned: impl Future<Output = ()>,
+    ) -> Result<Option<DeferredCallReplayOutcome<Pair, P>>, WorkerExecutorError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
+        match self
+            .resolve_deferred_to(
+                &mut AccessorContext::new(store, get_ctx),
+                AccessResultDestination::Guest,
+            )
+            .await?
+        {
+            DeferredReplayResolution::Resolved(outcome) => match *outcome {
+                DeferredCallReplayOutcome::Incomplete(mut call) => {
+                    call.wait_recorded_retry_backoff(store, get_ctx).await?;
+                    Ok(Some(DeferredCallReplayOutcome::Incomplete(call)))
+                }
+                outcome => Ok(Some(outcome)),
+            },
+            DeferredReplayResolution::Cancelled(parked) => {
+                let _parked_call = parked;
+                abandoned.await;
+                Ok(None)
+            }
+        }
+    }
+
     async fn resolve_deferred_to<Ctx: WorkerCtx>(
         mut self,
         access: &mut impl DurableContext<Ctx>,
