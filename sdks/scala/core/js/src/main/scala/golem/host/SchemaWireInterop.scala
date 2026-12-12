@@ -714,6 +714,8 @@ object SchemaWireInterop {
         hasResources = true
         // Peek the underlying owned resource without consuming it so two distinct
         // holders wrapping the same raw handle are also rejected.
+        if (!h.canTransfer)
+          throw SchemaEncodeError("quota-token handle is borrowed or already transferred")
         val raw = h
           .withHandle(identity)
           .getOrElse(

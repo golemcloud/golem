@@ -415,7 +415,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             accessor,
             ToolCallTarget::Underlying(underlying.clone()),
             input,
-        )?;
+        )
+        .await?;
         let mut command_path = command_path;
         let mut response_edge = None;
         if let Ok(input) = &attempt.input {
@@ -549,29 +550,30 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingInvokeResultWithStore<U>
             };
             Ok::<_, anyhow::Error>((plan, entry.response_edge.clone()))
         })?;
-        let response = observe_tool_invoke_plans(&accessor, vec![plan], async |mut responses| {
-            let response = responses
-                .pop()
-                .expect("a scalar underlying result await must return one response");
-            let response = if let Some(edge) = response_edge {
-                let mut streams =
-                    crate::durable_host::schema_value_stream::ExecutorProjectionStreams::new(
-                        &accessor,
-                    )?;
-                boundary::project_underlying_tool_response(response, &edge, &mut streams)
-            } else {
-                response
-            };
-            let response = admit_tool_response_secret_holds(
-                &accessor,
-                response,
-                crate::durable_host::concurrent::InvocationIdSource::GuestImport,
-                None,
-            )
+        let response =
+            observe_tool_invoke_plans(&accessor, vec![plan], async |mut responses, start| {
+                let response = responses
+                    .pop()
+                    .expect("a scalar underlying result await must return one response");
+                let response = if let Some(edge) = response_edge {
+                    let mut streams =
+                        crate::durable_host::schema_value_stream::ExecutorProjectionStreams::new(
+                            &accessor,
+                        )?;
+                    boundary::project_underlying_tool_response(response, &edge, &mut streams)
+                } else {
+                    response
+                };
+                let response = admit_tool_response_secret_holds(
+                    &accessor,
+                    response,
+                    crate::durable_host::concurrent::InvocationIdSource::GuestImport,
+                    None,
+                )
+                .await?;
+                Ok(project_tool_response(&accessor, response, start, 0))
+            })
             .await?;
-            Ok(project_tool_response(&accessor, response))
-        })
-        .await?;
         match response {
             Ok(result) => Ok(Ok(result.result)),
             Err(ToolRpcError::RemoteToolError(error)) => Ok(Err(UnderlyingError::ToolError(error))),
@@ -656,9 +658,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<Dura
                 .observe_function_call("golem::tool::host::tool-rpc", "invoke-and-await");
         });
         let rpc = tool_rpc_resource(accessor, &self_)?;
-        let response =
+        let (response, start) =
             invoke_tool_terminal(accessor, rpc, command_path, input, stdin, stdout, stderr).await?;
-        Ok(project_tool_response(accessor, response))
+        Ok(project_tool_response(accessor, response, start, 0))
     }
 
     async fn async_invoke_and_await(

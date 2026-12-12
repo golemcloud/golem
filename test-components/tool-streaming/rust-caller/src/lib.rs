@@ -5955,11 +5955,13 @@ impl RustResourceToolStreamingCaller for RustResourceToolStreamingCallerImpl {
             .await
             .expect("matrix quota exchange succeeds");
         let quota_original_consumed = encode_schema_value(&quota_original.to_value()).is_err();
-        let quota_returned_usable = quota_exchange
-            .token
-            .reserve(0)
-            .map(|reservation| reservation.commit(0))
-            .is_ok();
+        let quota_returned_usable = match quota_exchange.token.reserve(0).await {
+            Ok(reservation) => {
+                reservation.commit(0).await;
+                true
+            }
+            Err(_) => false,
+        };
 
         MatrixResourceObservation {
             quota_provider: quota_exchange.provider,

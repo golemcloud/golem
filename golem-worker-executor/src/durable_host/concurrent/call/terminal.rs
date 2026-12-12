@@ -535,6 +535,101 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
     }
 
+    /// Run lock-owning preparation through publication independently of Store polling. A
+    /// synchronous import may keep the Store while awaiting one of those locks. Guest drop
+    /// cancels preparation; an accepted terminal remains owned by its existing coordinator.
+    pub(crate) async fn complete_owned_effect<Ctx, R, X, W, F, E, EF>(
+        mut self,
+        access: &mut impl DurableContext<Ctx>,
+        prepared: PreparedEffectCompletion<Ctx>,
+        prepare: W,
+        publish: F,
+        failed: E,
+    ) -> anyhow::Result<(Pair::Resp, CompletionDelivery, X)>
+    where
+        Ctx: WorkerCtx,
+        R: Send + 'static,
+        X: Send + 'static,
+        W: Future<Output = anyhow::Result<(Pair::Resp, R, X)>> + Send + 'static,
+        F: FnOnce(R, OplogIndex) + Send + 'static,
+        E: FnOnce(WorkerExecutorError) -> EF + Send + 'static,
+        EF: Future<Output = ()> + Send + 'static,
+    {
+        let context = self.trap_context();
+        let Some(recording) = prepared.worker.runtime_append_tasks().register() else {
+            return Err(self.trap(WorkerExecutorError::Interrupted {
+                kind: InterruptKind::Restart,
+            }));
+        };
+        let tasks = prepared.worker.tasks.clone();
+        let (start, started) = oneshot::channel::<Self>();
+        let (send, receive) = oneshot::channel();
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_drop = cancelled.clone().drop_guard();
+        let acceptance_cancelled = cancelled.clone();
+        drop(
+            tasks
+                .spawn_metadata(async move {
+                    let _recording = recording;
+                    let Ok(mut call) = started.await else {
+                        return;
+                    };
+                    let work = async move {
+                        let (response, reservation, extra) =
+                            prepare.await.map_err(|err| call.trap(err))?;
+                        let result = call
+                            .persist_prepared_effect(
+                                prepared,
+                                response,
+                                move |_, enqueue| {
+                                    // This check selects acceptance. Cancellation after it cannot
+                                    // revoke the synchronous enqueue or its owned publication.
+                                    if !acceptance_cancelled.is_cancelled() {
+                                        enqueue(reservation);
+                                    }
+                                },
+                                publish,
+                                failed,
+                            )
+                            .await?;
+                        match result {
+                            Ok(completed) => Ok::<_, anyhow::Error>((completed, extra)),
+                            Err((call, _)) => {
+                                drop(call);
+                                Err(TerminalCallError::new(
+                                    WorkerExecutorError::Interrupted {
+                                        kind: InterruptKind::Jump,
+                                    },
+                                    context,
+                                )
+                                .into())
+                            }
+                        }
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => return,
+                        result = work => result,
+                    };
+                    let _ = send.send(result);
+                })
+                .map_err(|err| self.trap(WorkerExecutorError::runtime(err)))?,
+        );
+        assert!(start.send(self).is_ok());
+        let ((mut call, response, mut guard), extra) = receive.await.map_err(|_| {
+            TerminalCallError::new(
+                WorkerExecutorError::Interrupted {
+                    kind: InterruptKind::Jump,
+                },
+                context,
+            )
+        })??;
+        call.finish_terminal_scope(access, &mut guard)
+            .await
+            .map_err(|err| TerminalCallError::new(err, context))?;
+        Ok((response, guard.take_completion_delivery(), extra))
+    }
+
     async fn persist_prepared_effect<Ctx, R, A, F, E, EF>(
         mut self,
         prepared: PreparedEffectCompletion<Ctx>,

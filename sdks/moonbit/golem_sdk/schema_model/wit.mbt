@@ -950,6 +950,11 @@ fn preflight_walk(
       // Peek (without consuming) the underlying owned resource so two distinct
       // holders wrapping the same raw `quota-token` are also rejected, not only
       // the same holder used twice.
+      guard handle.can_transfer() else {
+        raise EncodeError(
+          "quota-token handle is borrowed or already transferred",
+        )
+      }
       let raw = match handle.with_handle(r => r) {
         Some(raw) => raw
         None =>

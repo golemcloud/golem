@@ -73,7 +73,7 @@ use golem_rust::quota::with_reservation;
 let result = with_reservation(&token, 1, |_reservation| {
     let response = call_simple_api();
     (1, response)
-});
+}).await;
 ```
 
 The closure returns `(actual_used, value)`. Underuse can refund capacity only when the reservation
@@ -87,18 +87,20 @@ Reserve the maximum expected cost, then commit actual usage:
 let result = with_reservation(&token, 4000, |_reservation| {
     let response = call_llm(prompt, 4000);
     (response.tokens_used as u64, response)
-});
+}).await;
 ```
 
 ## 5. Manual Reserve / Commit
 
 For finer control, use `reserve` and `commit` directly:
 
+Call `reserve`, `commit`, and `with_reservation` from an async function. Await both reservation and commit so other guest tasks can run while they wait. Token creation, split, and merge remain synchronous.
+
 ```rust
-match token.reserve(100) {
+match token.reserve(100).await {
     Ok(reservation) => {
         let result = do_work();
-        reservation.commit(result.actual_usage);
+        reservation.commit(result.actual_usage).await;
     }
     Err(e) => {
         log::warn!("Quota unavailable: {e}");
@@ -106,7 +108,7 @@ match token.reserve(100) {
 }
 ```
 
-Dropping a `Reservation` without calling `commit` commits the full reserved amount.
+Dropping a `Reservation` without calling `commit` leaves the full reserved amount charged.
 
 ## 6. Splitting Tokens for Agent-to-Agent RPC
 

@@ -64,6 +64,8 @@ pub enum EncodeError {
     /// already been transferred out by an earlier encode. An owned
     /// `quota-token` can only be lowered once.
     QuotaTokenAlreadyConsumed,
+    /// (Guest) A quota-token was sent while an asynchronous borrow was active.
+    QuotaTokenBorrowed,
     /// (Guest) A secret value was encoded after its owned handle had already
     /// been transferred out by an earlier encode.
     SecretAlreadyConsumed,
@@ -123,6 +125,7 @@ impl Display for EncodeError {
                 f,
                 "quota-token handle was already transferred; an owned quota-token can only be sent once"
             ),
+            EncodeError::QuotaTokenBorrowed => write!(f, "quota-token handle is still borrowed"),
             EncodeError::SecretAlreadyConsumed => write!(
                 f,
                 "secret handle was already transferred; an owned secret can only be sent once"
@@ -319,6 +322,9 @@ fn preflight_guest_handles(value: &SchemaValue) -> Result<(), EncodeError> {
     ) -> Result<(), EncodeError> {
         match value {
             SchemaValue::QuotaToken(handle) => {
+                if handle.is_borrowed() {
+                    return Err(EncodeError::QuotaTokenBorrowed);
+                }
                 if !handle.is_present() {
                     return Err(EncodeError::QuotaTokenAlreadyConsumed);
                 }
