@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::{
-    Accessor, BTreeSet, CallReplayOutcome, CardId, CardState, DurabilityHost, DurableCallSession,
-    DurableFunctionType, DurableWorkerCtx, GolemPermissionsCardLiveness, HostFailureKind,
-    HostPermissionCard, HostPermissionCardWithStore, HostRequestPermissionCardLiveness,
+    Accessor, BTreeSet, CardId, CardState, DurabilityHost, DurableCallSession, DurableFunctionType,
+    DurableWorkerCtx, GolemPermissionsCardLiveness, HostFailureKind, HostPermissionCard,
+    HostPermissionCardWithStore, HostRequestPermissionCardLiveness,
     HostResponsePermissionCardLiveness, InternalRetryResult, NotCancellable, PermissionCardEntry,
     PermissionCardHandleRep, PermissionCardResolver, PermissionCardValuePayload,
     ResolvedPermissionCard, Resource, ScopeCard, SerializablePermissionCardLiveness, StoredCard,
@@ -72,13 +72,6 @@ impl PermissionCardEntry {
         match self {
             Self::Persistent { snapshot, .. } => Ok(snapshot),
             Self::Scope { .. } => Err(scope_card_snapshot_error()),
-        }
-    }
-
-    pub(super) fn cached_card(&self) -> Option<StoredCard> {
-        match self {
-            Self::Persistent { card, .. } => card.clone(),
-            Self::Scope { .. } => None,
         }
     }
 
@@ -148,16 +141,6 @@ impl ResolvedPermissionCard {
         match self {
             Self::Persistent(card) => card.expires_at(),
             Self::Scope(card) => card.expires_at,
-        }
-    }
-
-    pub(super) fn into_persistent(
-        self,
-        operation: &'static str,
-    ) -> Result<StoredCard, permissions_types::PermissionError> {
-        match self {
-            Self::Persistent(card) => Ok(card),
-            Self::Scope(_) => Err(scope_card_operation_error(operation)),
         }
     }
 }
@@ -234,24 +217,6 @@ pub(super) fn permission_card_snapshot_from_rep(
             "permission-card resource had unexpected payload type",
         ))
     }
-}
-
-pub(super) fn permission_card_snapshot<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    handle: &Resource<PermissionCardHandleRep>,
-) -> Result<PermissionCardValuePayload, WorkerExecutorError> {
-    let rep = ctx.table().get(handle).map_err(invalid_handle_error)?;
-    permission_card_snapshot_from_rep(rep)
-}
-
-pub(super) fn permission_card_cached_card<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    handle: &Resource<PermissionCardHandleRep>,
-) -> Result<Option<StoredCard>, WorkerExecutorError> {
-    let rep = ctx.table().get(handle).map_err(invalid_handle_error)?;
-    Ok(rep
-        .downcast_ref::<PermissionCardEntry>()
-        .and_then(PermissionCardEntry::cached_card))
 }
 
 pub(super) fn permission_card_scope_card<Ctx: WorkerCtx>(
@@ -335,49 +300,38 @@ pub(super) fn resolve_owned_scope_card(
     }
 }
 
-/// The card behind a persistent handle, as the handle's cached copy or the caller's wallet holds
-/// it, without asking the registry whether it is still live.
-pub(super) fn local_permission_card<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    handle: &Resource<PermissionCardHandleRep>,
-    card_id: CardId,
-) -> Result<Option<StoredCard>, WorkerExecutorError> {
-    if let Some(card) = permission_card_cached_card(ctx, handle)? {
-        return Ok(Some(card));
-    }
-    Ok(ctx
-        .agent_wallet_cards_snapshot()
-        .into_iter()
-        .find(|card| card.card_id() == card_id))
-}
-
 /// Resolves a persistent handle inside a durable call that records its own outcome, so the
 /// registry lookup of a card that is neither cached nor in the wallet needs no recording here.
-pub(super) async fn resolve_permission_card_within_recorded_call<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    handle: &Resource<PermissionCardHandleRep>,
-) -> Result<StoredCard, permissions_types::PermissionError> {
-    let snapshot = permission_card_snapshot(ctx, handle).map_err(|error| {
-        permissions_types::PermissionError::NotPermitted(format!(
-            "invalid permission-card handle: {error}"
-        ))
-    })?;
-
+/// `cached` is the card that the handle held when the import was called.
+pub(super) async fn resolve_permission_card_within_recorded_call<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    snapshot: &PermissionCardValuePayload,
+    cached: Option<StoredCard>,
+) -> Result<StoredCard, permissions_types::PermissionError>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
     let card_id = CardId(snapshot.card_id);
-    if let Some(card) = local_permission_card(ctx, handle, card_id).map_err(|error| {
-        permissions_types::PermissionError::NotPermitted(format!(
-            "invalid permission-card handle: {error}"
-        ))
-    })? {
-        if snapshot_matches_card(&snapshot, &card) {
+    let (local, card_service) = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        (
+            cached.or_else(|| {
+                ctx.agent_wallet_cards_snapshot()
+                    .into_iter()
+                    .find(|card| card.card_id() == card_id)
+            }),
+            ctx.state.card_service.clone(),
+        )
+    });
+    if let Some(card) = local {
+        if snapshot_matches_card(snapshot, &card) {
             return Ok(card);
         }
-        return Err(snapshot_mismatch_error("local", &snapshot, &card));
+        return Err(snapshot_mismatch_error("local", snapshot, &card));
     }
 
-    let card_state = ctx
-        .state
-        .card_service
+    let card_state = card_service
         .check_cards(vec![card_id])
         .await
         .map_err(worker_error_to_permission_error)?
@@ -386,10 +340,10 @@ pub(super) async fn resolve_permission_card_within_recorded_call<Ctx: WorkerCtx>
     match card_state {
         Some(CardState::Live(card)) => {
             let card = *card;
-            if snapshot_matches_card(&snapshot, &card) {
+            if snapshot_matches_card(snapshot, &card) {
                 Ok(card)
             } else {
-                Err(snapshot_mismatch_error("registry", &snapshot, &card))
+                Err(snapshot_mismatch_error("registry", snapshot, &card))
             }
         }
         Some(CardState::Revoked) | Some(CardState::Unknown) | None => {
@@ -505,90 +459,12 @@ fn resolved_card_from_liveness(
     }
 }
 
-/// Asks the card service whether the card behind a persistent handle is still live.
-pub(super) async fn observe_permission_card_liveness<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    handle: &Resource<PermissionCardHandleRep>,
-    snapshot: &PermissionCardValuePayload,
-) -> Result<SerializablePermissionCardLiveness, WorkerExecutorError> {
-    let card_id = CardId(snapshot.card_id);
-    let state = registered_card_state(&ctx.state.card_service, card_id).await?;
-    let expired = card_is_expired_at(snapshot, jiff::Timestamp::now());
-    card_liveness(card_id, state, expired, || {
-        local_permission_card(ctx, handle, card_id)
-    })
-}
-
 /// Resolves a persistent handle for one guest-visible operation. The card may be revoked or
-/// expire at any time after the handle was created, so every operation asks the card service and
-/// records the answer; replay returns the recorded answer instead of asking again. A failed
-/// lookup traps and leaves the `Start` incomplete, so recovery asks again.
-pub(super) async fn resolve_permission_card<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    handle: &Resource<PermissionCardHandleRep>,
-) -> anyhow::Result<Result<StoredCard, permissions_types::PermissionError>> {
-    let snapshot = match permission_card_snapshot(ctx, handle) {
-        Ok(snapshot) => snapshot,
-        Err(error) => return Ok(Err(invalid_handle_permission_error(error))),
-    };
-    let card_id = CardId(snapshot.card_id);
-
-    let mut call = DurableCallSession::<GolemPermissionsCardLiveness, NotCancellable>::start(
-        ctx,
-        HostRequestPermissionCardLiveness {
-            card_id: snapshot.card_id,
-        },
-        DurableFunctionType::ReadRemote,
-    )
-    .await?;
-    let start_index = call.start_index();
-    let response = 'result: {
-        if !call.is_live() {
-            let recorded = match call.recorded_request(ctx).await {
-                Ok(recorded) => recorded,
-                Err(error) => return Err(call.trap(error)),
-            };
-            if recorded.card_id != snapshot.card_id {
-                return Err(call.trap(liveness_request_mismatch(
-                    call.start_index(),
-                    recorded.card_id,
-                    card_id,
-                )));
-            }
-            match call.replay(ctx).await? {
-                CallReplayOutcome::Replayed(response) => break 'result response,
-                CallReplayOutcome::Incomplete(live) => call = live,
-            }
-        }
-        let liveness = loop {
-            let result = observe_permission_card_liveness(ctx, handle, &snapshot).await;
-            match call
-                .try_trigger_retry_or_loop(ctx, &result, |_| HostFailureKind::Transient)
-                .await?
-            {
-                InternalRetryResult::Persist => break result,
-                InternalRetryResult::RetryInternally => continue,
-            }
-        };
-        let liveness = match liveness {
-            Ok(liveness) => liveness,
-            Err(error) => return Err(call.trap(error)),
-        };
-        call.complete(ctx, HostResponsePermissionCardLiveness { liveness })
-            .await?
-    };
-
-    resolved_card_from_liveness(
-        &ctx.state.owned_agent_id.agent_id,
-        start_index,
-        &snapshot,
-        response.liveness,
-    )
-}
-
-/// [`resolve_permission_card`] for a guest import that runs in a Store task: the `card-liveness`
-/// call uses short Store windows, and the call's guest completion is returned for the caller to
-/// deliver or settle. `cached` is the card that the handle held when the import was called.
+/// expire at any time after the handle was created, so every operation asks the card service in
+/// a recorded `card-liveness` call; replay returns the recorded answer instead of asking again. A
+/// failed lookup traps and leaves the `Start` incomplete, so recovery asks again. The call uses
+/// short Store windows, and its guest completion is returned for the caller to deliver or
+/// settle. `cached` is the card that the handle held when the import was called.
 pub(super) async fn resolve_permission_card_access<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     invocation_id: InvocationIdSource,
@@ -696,22 +572,6 @@ where
     }
 }
 
-pub(super) async fn resolve_permission_card_handle<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    handle: &Resource<PermissionCardHandleRep>,
-) -> anyhow::Result<Result<ResolvedPermissionCard, permissions_types::PermissionError>> {
-    let scope_card = match permission_card_scope_card(ctx, handle) {
-        Ok(scope_card) => scope_card,
-        Err(error) => return Ok(Err(invalid_handle_permission_error(error))),
-    };
-    match scope_card {
-        Some((card, _)) => Ok(Ok(ResolvedPermissionCard::Scope(card))),
-        None => Ok(resolve_permission_card(ctx, handle)
-            .await?
-            .map(ResolvedPermissionCard::Persistent)),
-    }
-}
-
 /// What a guest import reads from a permission-card handle when it is called.
 pub(super) enum HandleCard {
     Scope(ScopeCard),
@@ -719,6 +579,16 @@ pub(super) enum HandleCard {
         snapshot: PermissionCardValuePayload,
         cached: Option<StoredCard>,
     },
+}
+
+impl HandleCard {
+    /// The id of the card behind the handle.
+    pub(super) fn card_id(&self) -> Uuid {
+        match self {
+            Self::Scope(card) => card.scope_card_id.0,
+            Self::Persistent { snapshot, .. } => snapshot.card_id,
+        }
+    }
 }
 
 pub(super) fn handle_card<Ctx: WorkerCtx>(
@@ -784,19 +654,6 @@ where
             Box::new(|_| {}),
         )
         .await
-}
-
-/// The id of the card behind a handle, or `None` for an invalid handle.
-pub(super) fn handle_card_id<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    handle: &Resource<PermissionCardHandleRep>,
-) -> Option<Uuid> {
-    match permission_card_scope_card(ctx, handle).ok()? {
-        Some((card, _)) => Some(card.scope_card_id.0),
-        None => permission_card_snapshot(ctx, handle)
-            .ok()
-            .map(|snapshot| snapshot.card_id),
-    }
 }
 
 impl<Ctx: WorkerCtx> HostPermissionCard for DurableWorkerCtx<Ctx> {}

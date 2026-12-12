@@ -61,7 +61,7 @@ const layers = (calls: Array<string>) => {
   const metadata: AgentHost.InvocationMetadata = hostInvocationMetadata("reader")
   let serial = 0
   const permissions: Partial<PermissionsClientShape> = {
-    deriveFromWallet: () => ({
+    deriveFromWallet: async () => ({
       tag: "concrete",
       val: { serial: ++serial } as unknown as CoreTypes.PermissionCard,
     }),

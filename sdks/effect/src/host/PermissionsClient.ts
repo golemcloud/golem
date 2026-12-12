@@ -21,25 +21,25 @@ export interface PermissionsClientShape {
     upperPositiveToRetain: Grants,
     upperNegativeToAdd: Grants,
     lifespan: TypesHost.Duration | undefined,
-  ) => TypesHost.PersistentCard
+  ) => Promise<TypesHost.PersistentCard>
   readonly deriveFromWallet: (
     lowerPositive: Grants,
     lowerNegative: Grants,
     upperPositive: Grants,
     upperNegative: Grants,
     lifespan: TypesHost.Duration | undefined,
-  ) => TypesHost.PersistentCard
+  ) => Promise<TypesHost.PersistentCard>
   readonly deriveScope: (
     parents: PermissionCard[],
     lowerPositive: Grants,
     lowerNegative: Grants,
     upperPositive: Grants,
     upperNegative: Grants,
-  ) => PermissionCard
-  readonly revoke: (card: PermissionCard) => number
+  ) => Promise<PermissionCard>
+  readonly revoke: (card: PermissionCard) => Promise<number>
   readonly wallet: () => Promise<TypesHost.WalletCard[]>
   readonly walletVersion: () => Promise<TypesHost.WalletVersionToken>
-  readonly install: (card: PermissionCard, target: TypesHost.Holder) => void
+  readonly install: (card: PermissionCard, target: TypesHost.Holder) => Promise<void>
   readonly listModules: () => KernelHost.KernelModule[]
   readonly validateGrant: (grant: TypesHost.PatternGrant) => void
   readonly drop: (card: PermissionCard) => void

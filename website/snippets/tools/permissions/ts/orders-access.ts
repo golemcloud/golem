@@ -4,18 +4,22 @@ const ordersApi: permissions.PatternGrant = {
   verb: 'connect', resourceId: 'orders.example.com:443', //@
 }
 
-export function shareOrders(target: AgentId) {
+export async function shareOrders(target: AgentId) {
   const bounds = { lowerPositive: [ordersApi] }
-  const parent = permissions.deriveFromWallet(bounds).unwrap()
+  const parent = (await permissions.deriveFromWallet(bounds))
+    .unwrap()
   // install a one-hour child; keep its parent for revocation:
-  const child = parent.derive(
+  const child = (await parent.derive(
     bounds, permissions.Lifespan.iso8601('PT1H'), //@
-  ).unwrap()
-  child.install(permissions.Holder.agent(target)).unwrap() //@
+  )).unwrap()
+  const holder = permissions.Holder.agent(target)
+  const installed = await child.install(holder) //@
+  installed.unwrap()
   return parent
 }
 
-export function revokeOrders(parent: Card) {
+export async function revokeOrders(parent: Card) {
   // revoking it revokes the child and every card derived from it:
-  parent.revoke().unwrap() //@
+  const revoked = await parent.revoke() //@
+  revoked.unwrap()
 }

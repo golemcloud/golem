@@ -469,9 +469,9 @@ where
     }
 }
 
-/// [`DurableWorkerCtx::with_agent_authority_at_boundary`] in short Store windows: runs `capture`
-/// on authority synchronized at the card-event boundary, then invalidates the authority. A live
-/// Store captures only a stable synchronized snapshot, and synchronizes again otherwise.
+/// Runs `capture` in short Store windows on authority synchronized at the card-event boundary,
+/// then invalidates the authority. A live Store captures only a stable synchronized snapshot,
+/// and synchronizes again otherwise.
 pub(crate) async fn with_agent_authority_at_boundary_initiation<Ctx, R, C>(
     access: &mut (impl InitiationAccess<Ctx> + ?Sized),
     mut capture: C,
@@ -605,14 +605,11 @@ pub(crate) async fn active_agent_wallet_cards_snapshot_initiation<Ctx: WorkerCtx
     access
         .window(move |ctx| {
             if let Some(card_states) = &interested_card_states {
-                // The roots were checked for the scope card admitted when the check started. A
-                // different admission since then keeps its roots until its own boundary checks
-                // them.
-                if admitted_scope_card_id(ctx) == checked_scope_card_id {
-                    let live_roots = live_scope_root_cards_from_states(
-                        ctx.state.authority().admitted_scope_card(),
-                        card_states,
-                    )?;
+                if let Some(live_roots) = checked_scope_root_cards(
+                    checked_scope_card_id,
+                    ctx.state.authority().admitted_scope_card(),
+                    card_states,
+                )? {
                     ctx.state
                         .authority_mut()
                         .replace_scope_root_cards(live_roots);
@@ -646,10 +643,25 @@ fn admitted_scope_card_id<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Option
         .map(|card| card.scope_card_id)
 }
 
+/// The live roots that a wallet read applies to the admitted scope card `admitted`, from the
+/// `card_states` it checked for the scope card `checked_scope_card_id`, admitted when the check
+/// started. `None` when the admission changed since then: the new admission keeps its roots until
+/// its own boundary checks them.
+fn checked_scope_root_cards(
+    checked_scope_card_id: Option<CardId>,
+    admitted: Option<&ScopeCard>,
+    card_states: &HashMap<CardId, CardState>,
+) -> Result<Option<BTreeMap<CardId, StoredCard>>, WorkerExecutorError> {
+    if admitted.map(|card| card.scope_card_id) != checked_scope_card_id {
+        return Ok(None);
+    }
+    live_scope_root_cards_from_states(admitted, card_states).map(Some)
+}
+
 /// Runs `work` in a task of `worker` and returns its result. The task does not belong to the
 /// caller's future, so dropping the caller does not stop `work` while it holds the owner's
 /// card-event boundary.
-async fn run_in_worker_task<Ctx: WorkerCtx, R: Send + 'static>(
+pub(crate) async fn run_in_worker_task<Ctx: WorkerCtx, R: Send + 'static>(
     worker: &Arc<Worker<Ctx>>,
     work: impl Future<Output = Result<R, WorkerExecutorError>> + Send + 'static,
 ) -> Result<R, WorkerExecutorError> {
@@ -662,6 +674,100 @@ async fn run_in_worker_task<Ctx: WorkerCtx, R: Send + 'static>(
         .map_err(|_| WorkerExecutorError::Interrupted {
             kind: InterruptKind::Jump,
         })?
+}
+
+/// [`DurableWorkerCtx::commit_wallet_entry`] in short Store windows. The commit runs in a worker
+/// task that holds the owner's card-event boundary and opens no Store window; the Store then
+/// adopts the committed wallet.
+pub(crate) async fn commit_wallet_entry_initiation<Ctx: WorkerCtx>(
+    access: &mut (impl InitiationAccess<Ctx> + ?Sized),
+    entry: OplogEntry,
+) -> Result<(), WorkerExecutorError> {
+    let (owner, worker) = access
+        .window(|ctx| (ctx.state.owner_wallet.clone(), ctx.public_state.worker()))
+        .await?;
+    let task_worker = worker.clone();
+    let task_owner = owner.clone();
+    run_in_worker_task(&task_worker, async move {
+        let boundary = task_owner.lock_boundary().await?;
+        task_owner.commit(&worker, boundary, entry).await
+    })
+    .await?;
+    access
+        .window(move |ctx| {
+            ctx.state.invalidate_authority();
+            ctx.state.authority_wallet = owner.snapshot();
+            ctx.rederive_agent_effective_surface_from_wallet();
+        })
+        .await
+}
+
+/// [`DurableWorkerCtx::apply_card_revoked_cascade`] in short Store windows.
+pub(crate) async fn apply_card_revoked_cascade_initiation<Ctx: WorkerCtx>(
+    access: &mut (impl InitiationAccess<Ctx> + ?Sized),
+    entity_parent_start_index: Option<OplogIndex>,
+    card_ids: &[CardId],
+) -> Result<(), WorkerExecutorError> {
+    let mut card_ids = card_ids.to_vec();
+    card_ids.sort_unstable();
+    card_ids.dedup();
+    if card_ids.is_empty() {
+        return Ok(());
+    }
+
+    if access.window(|ctx| ctx.state.is_live()).await? {
+        commit_wallet_entry_initiation(
+            access,
+            OplogEntry::CardRevokedCascade {
+                timestamp: Timestamp::now_utc(),
+                entity_parent_start_index,
+                revoked_card_ids: card_ids.clone(),
+                affected_wallets: Vec::new(),
+                local_wallet_generation: 0,
+            },
+        )
+        .await?;
+        return access
+            .window(move |ctx| {
+                ctx.clear_invocation_scope_if_roots_include(&card_ids);
+                ctx.rederive_agent_effective_surface_from_wallet();
+            })
+            .await;
+    }
+
+    let (worker, entry) = access
+        .window(move |ctx| {
+            let wallet_changed = remove_wallet_cards(
+                &mut ctx.state.agent_wallet_cards,
+                &mut ctx.state.wallet_generation,
+                &card_ids,
+            )?;
+            let scope_changed = ctx.clear_invocation_scope_if_roots_include(&card_ids);
+            if wallet_changed || scope_changed {
+                ctx.rederive_agent_effective_surface_from_wallet();
+            }
+            let affected_wallets = if wallet_changed {
+                vec![CardHolder::Agent(AgentCardHolder {
+                    environment_id: ctx.owned_agent_id.environment_id,
+                    agent_id: ctx.owned_agent_id.agent_id,
+                })]
+            } else {
+                Vec::new()
+            };
+            Ok::<_, WorkerExecutorError>((
+                ctx.public_state.worker(),
+                OplogEntry::CardRevokedCascade {
+                    timestamp: Timestamp::now_utc(),
+                    entity_parent_start_index,
+                    revoked_card_ids: card_ids,
+                    affected_wallets,
+                    local_wallet_generation: ctx.state.wallet_generation,
+                },
+            ))
+        })
+        .await??;
+    worker.add_and_commit_oplog(entry).await?;
+    Ok(())
 }
 
 pub(super) async fn lock_synchronized_card_event_boundary_access<T, D, Ctx>(
@@ -798,9 +904,82 @@ pub(crate) async fn process_pending_replay_events_initiation<Ctx: WorkerCtx>(
 
 #[cfg(test)]
 mod tests {
-    use super::{DurableCallAdmission, DurableFunctionType, OwnerRuntime, WalletAdmission};
+    use super::{
+        CardId, CardState, DurableCallAdmission, DurableFunctionType, OwnerRuntime, ScopeCard,
+        WalletAdmission, checked_scope_root_cards,
+    };
+    use golem_common::model::card::{Card, StoredCard};
     use golem_common::model::entity::{AgentEntity, ToolMiddlewareName};
+    use std::collections::HashMap;
     use test_r::test;
+
+    fn root(card_id: CardId) -> StoredCard {
+        StoredCard::Concrete(Card {
+            card_id,
+            parent_ids: Vec::new(),
+            lower_positive: Vec::new(),
+            lower_negative: Vec::new(),
+            upper_positive: Vec::new(),
+            upper_negative: Vec::new(),
+            created_at: jiff::Timestamp::UNIX_EPOCH,
+            expires_at: None,
+            system_card: false,
+            managed_by: None,
+        })
+    }
+
+    fn scope(scope_card_id: CardId, root_card_ids: Vec<CardId>) -> ScopeCard {
+        ScopeCard {
+            scope_card_id,
+            root_card_ids,
+            lower_positive: Vec::new(),
+            lower_negative: Vec::new(),
+            upper_positive: Vec::new(),
+            upper_negative: Vec::new(),
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn scope_roots_apply_only_to_the_checked_admission() {
+        let live_root = CardId(uuid::Uuid::from_u128(1));
+        let revoked_root = CardId(uuid::Uuid::from_u128(2));
+        let checked = scope(
+            CardId(uuid::Uuid::from_u128(10)),
+            vec![live_root, revoked_root],
+        );
+        let other = scope(CardId(uuid::Uuid::from_u128(11)), vec![live_root]);
+        let states = HashMap::from([
+            (live_root, CardState::Live(Box::new(root(live_root)))),
+            (revoked_root, CardState::Revoked),
+        ]);
+
+        let applied =
+            checked_scope_root_cards(Some(checked.scope_card_id), Some(&checked), &states)
+                .unwrap()
+                .expect("the checked admission gets its live roots");
+        assert_eq!(applied.keys().copied().collect::<Vec<_>>(), vec![live_root]);
+
+        assert_eq!(
+            checked_scope_root_cards(Some(checked.scope_card_id), Some(&other), &states).unwrap(),
+            None,
+            "an admission that replaced the checked one keeps its roots"
+        );
+        assert_eq!(
+            checked_scope_root_cards(Some(checked.scope_card_id), None, &states).unwrap(),
+            None,
+            "a scope that ended during the read gets no roots"
+        );
+        assert_eq!(
+            checked_scope_root_cards(None, Some(&other), &states).unwrap(),
+            None,
+            "a scope admitted during the read keeps its roots"
+        );
+        assert_eq!(
+            checked_scope_root_cards(None, None, &states).unwrap(),
+            Some(Default::default())
+        );
+    }
 
     #[test]
     fn wallet_independent_reads_still_fence_updates_and_replay() {

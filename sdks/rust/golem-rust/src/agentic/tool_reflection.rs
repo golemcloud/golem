@@ -712,11 +712,15 @@ impl ToolCommand {
                 Ok::<Option<ReflectedToolCustomError>, String>(None)
             }))
         })?;
-        rpc.invoke(self.path.clone(), encoded, stdin.map(tool_client::pump_tool_stdin))
-            .await
-            .map_err(|error| {
-                ToolReflectionError::Tool(tool_client::map_rpc_error(error, &self.error_decoder()))
-            })
+        rpc.invoke(
+            self.path.clone(),
+            encoded,
+            stdin.map(tool_client::pump_tool_stdin),
+        )
+        .await
+        .map_err(|error| {
+            ToolReflectionError::Tool(tool_client::map_rpc_error(error, &self.error_decoder()))
+        })
     }
     fn decode_result(
         &self,
@@ -1203,13 +1207,17 @@ impl DynamicToolClient {
                 Ok::<Option<ReflectedToolCustomError>, String>(None)
             })
         })?;
-        rpc.invoke(path.to_vec(), encoded, stdin.map(tool_client::pump_tool_stdin))
-            .await
-            .map_err(|error| {
-                tool_client::map_rpc_error(error, &|name, payload| {
-                    Ok(Some(ReflectedToolCustomError { name, payload }))
-                })
+        rpc.invoke(
+            path.to_vec(),
+            encoded,
+            stdin.map(tool_client::pump_tool_stdin),
+        )
+        .await
+        .map_err(|error| {
+            tool_client::map_rpc_error(error, &|name, payload| {
+                Ok(Some(ReflectedToolCustomError { name, payload }))
             })
+        })
     }
 }
 

@@ -92,26 +92,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
     }
 
-    pub(crate) async fn start_with_agent_authority_capture<Ctx: WorkerCtx, T>(
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        request: Pair::Req,
-        function_type: DurableFunctionType,
-        mut capture: impl FnMut(&mut DurableWorkerCtx<Ctx>) -> T,
-    ) -> wasmtime::Result<(Self, Option<T>)> {
-        let (begun, mut captured) =
-            Self::begin_with_agent_authority_capture(ctx, function_type, &mut capture).await?;
-        let handle = match begun.resolve(ctx).await? {
-            ResolvedCall::Live(begun) => {
-                if captured.is_none() {
-                    captured = Some(ctx.with_agent_authority_at_boundary(capture).await?);
-                }
-                begun.start_live(ctx, request).await?
-            }
-            ResolvedCall::Replay(handle) => handle,
-        };
-        Ok((handle, captured))
-    }
-
     pub(crate) async fn start_prepared_context<T, D, Ctx, F>(
         store: &(impl DurableAccess<T, D> + ?Sized),
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
@@ -937,14 +917,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         self.is_live
     }
 
-    /// The inputs of this call's idempotency key.
-    pub(crate) fn idempotency_key_position(
-        &self,
-        ctx: &DurableWorkerCtx<Ctx>,
-    ) -> IdempotencyKeyPosition {
-        ctx.idempotency_key_position(self.execution_scope.logical_key_position)
-    }
-
     /// Second phase on the live path: upload the request and append the eager host-call `Start`
     /// (or, while snapshotting, persist nothing).
     pub(crate) async fn start_live(
@@ -955,23 +927,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         let request: HostRequest = request.into();
         self.start_live_with_host_request_index(ctx, None, move |_| Ok((request, None)))
             .await
-    }
-
-    /// Second phase on the live path for a request whose durable identity, such as a derived
-    /// idempotency key, depends on the call's own `Start` index. `build` runs in the oplog's
-    /// serialized writer step after the index is assigned.
-    pub(crate) async fn start_live_at_index(
-        self,
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        build: impl FnOnce(OplogIndex) -> Result<Pair::Req, WorkerExecutorError> + Send + 'static,
-    ) -> Result<DurableCallSession<Pair, P>, WorkerExecutorError>
-    where
-        Pair::Req: Send + 'static,
-    {
-        self.start_live_with_host_request_index(ctx, None, move |start_index| {
-            build(start_index).map(|request| (request.into(), None))
-        })
-        .await
     }
 
     /// Records a call that the host denied before it ran: a `Start` that holds the denial and an

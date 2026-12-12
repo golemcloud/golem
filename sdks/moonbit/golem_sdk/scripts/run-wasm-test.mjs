@@ -266,31 +266,50 @@ const permissionHostImports = {
     },
   },
   "golem:permissions/derive@0.1.0": {
-    derive(parent, lp, lpn, ln, lnn, up, upn, un, unn, hasLifespan, lifespanPtr, lifespanLen, retPtr) {
+    // The async lowering passes more than four flat parameters as a pointer to
+    // the parameter record.
+    "[async-lower]derive"(paramsPtr, retPtr) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      const parent = memory.getInt32(paramsPtr, true)
+      const hasLifespan = memory.getUint8(paramsPtr + 36)
       permissionHost.lastDeriveParent = parent
       permissionHost.lastLifespan = hasLifespan
-        ? permissionHostReadString(lifespanPtr, lifespanLen)
+        ? permissionHostReadString(
+            memory.getUint32(paramsPtr + 40, true),
+            memory.getUint32(paramsPtr + 44, true),
+          )
         : null
       permissionHostOkPersistentCard(retPtr, permissionHostNewCard(
           [parent],
           hasLifespan !== 0 ? PERMISSION_HOST_DERIVED_EXPIRY : undefined,
         ))
+      return 2
     },
-    "derive-from-wallet"(lp, lpn, ln, lnn, up, upn, un, unn, hasLifespan, lifespanPtr, lifespanLen, retPtr) {
+    "[async-lower]derive-from-wallet"(paramsPtr, retPtr) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      const hasLifespan = memory.getUint8(paramsPtr + 32)
       permissionHost.lastLifespan = hasLifespan
-        ? permissionHostReadString(lifespanPtr, lifespanLen)
+        ? permissionHostReadString(
+            memory.getUint32(paramsPtr + 36, true),
+            memory.getUint32(paramsPtr + 40, true),
+          )
         : null
+      const lp = memory.getUint32(paramsPtr, true)
+      const lpn = memory.getUint32(paramsPtr + 4, true)
       if (permissionHostReadGrantVerb(lp, lpn) === "forbidden") {
         permissionHostErr(retPtr, "not-permitted", "card:derive is not permitted")
-        return
+        return 2
       }
       permissionHostOkPersistentCard(retPtr, permissionHostNewCard(
           [11],
           hasLifespan !== 0 ? PERMISSION_HOST_DERIVED_EXPIRY : undefined,
         ))
+      return 2
     },
-    "derive-scope"(parentsPtr, parentsLen, lp, lpn, ln, lnn, up, upn, un, unn, retPtr) {
+    "[async-lower]derive-scope"(paramsPtr, retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
+      const parentsPtr = memory.getUint32(paramsPtr, true)
+      const parentsLen = memory.getUint32(paramsPtr + 4, true)
       const parents = []
       for (let index = 0; index < parentsLen; index++) {
         parents.push(memory.getInt32(parentsPtr + index * 4, true))
@@ -313,10 +332,11 @@ const permissionHostImports = {
       )
       permissionHost.scopeRoots.set(handle, roots)
       permissionHostOkCard(retPtr, handle)
+      return 2
     },
   },
   "golem:permissions/revoke@0.1.0": {
-    "revoke-card"(handle, retPtr) {
+    "[async-lower]revoke-card"(handle, retPtr) {
       permissionHost.revokeCalls++
       permissionHost.lastRevoked = handle
       const memory = new DataView(instance.exports.memory.buffer)
@@ -326,6 +346,7 @@ const permissionHostImports = {
       } else {
         permissionHostErr(retPtr, "card-revoked", "permission card is unknown or revoked")
       }
+      return 2
     },
   },
   "golem:permissions/wallet@0.1.0": {
@@ -348,10 +369,11 @@ const permissionHostImports = {
       memory.setBigUint64(retPtr + 8, 9n, true)
       return 2
     },
-    "install-card"(handle, holderTag, high, low, retPtr) {
+    "[async-lower]install-card"(handle, holderTag, high, low, retPtr) {
       permissionHost.installCalls++
       permissionHost.lastInstalled = handle
       permissionHostErr(retPtr, "install-recipient-mismatch", "card does not cover the recipient")
+      return 2
     },
   },
   "golem:permissions/kernel-introspection@0.1.0": {

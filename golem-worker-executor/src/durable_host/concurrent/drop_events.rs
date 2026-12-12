@@ -555,6 +555,34 @@ pub(crate) async fn cancel_dropped_durable_input_initiation<Ctx: WorkerCtx>(
         .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
 }
 
+/// [`DurableWorkerCtx::continue_live_at_replay_tail`] for host code that reaches the Store
+/// through short access windows. Returns `false` when replay resumed instead.
+pub(crate) async fn continue_live_at_replay_tail_access<T, D, Ctx>(
+    store: &(impl DurableAccess<T, D> + ?Sized),
+    get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    replay_ended: bool,
+    expected: String,
+) -> Result<bool, WorkerExecutorError>
+where
+    T: 'static,
+    D: HasData + ?Sized,
+    Ctx: WorkerCtx,
+{
+    let transition = store.with(|mut access| {
+        get_ctx(access.data_mut()).prepare_live_continuation_at_replay_tail(replay_ended, expected)
+    });
+    match transition.await? {
+        BeginReplayToLive::ReplayResumed => Ok(false),
+        BeginReplayToLive::Pending(pending) => {
+            let primary = pending.role() == ReplayToLiveRole::PrimaryAgent;
+            finish_prepared_access_to_live_at(pending, primary, store, get_ctx, None)
+                .await?
+                .require_live()?;
+            Ok(true)
+        }
+    }
+}
+
 /// Waits for the natural end of replay and for an invocation that the recorded history did not
 /// close ([`ReplayState::await_unclosed_invocation`]), and switches the Store to live there, so a
 /// guest drop whose cancellation the recorded run never persisted can record it live.

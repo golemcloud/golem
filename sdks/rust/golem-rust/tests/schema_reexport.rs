@@ -22,28 +22,31 @@ fn every_permission_operation_is_exposed_through_the_typed_api() {
         let _: Option<Timestamp> = card.expires_at().await;
         let _: Result<CardView, PermissionError> = card.inspect().await;
     };
-    let _: fn(
-        &PermissionCard,
-        &Bounds,
-        Option<&Lifespan>,
-    ) -> Result<PersistentCard, PermissionError> = PermissionCard::derive;
-    let _: fn(PermissionCard) -> Result<u32, PermissionError> = PermissionCard::revoke;
-    let _: fn(PermissionCard, &Holder) -> Result<(), PermissionError> = PermissionCard::install;
+    let _ = async |card: &PermissionCard, bounds: &Bounds, lifespan: Option<&Lifespan>| {
+        let _: Result<PersistentCard, PermissionError> = card.derive(bounds, lifespan).await;
+    };
+    let _ = async |card: PermissionCard| {
+        let _: Result<u32, PermissionError> = card.revoke().await;
+    };
+    let _ = async |card: PermissionCard, target: &Holder| {
+        let _: Result<(), PermissionError> = card.install(target).await;
+    };
     let _ = async |card: &PolymorphicPermissionCard| {
         let _: CardId = card.id().await;
         let _: Vec<CardId> = card.parents().await;
         let _: Option<Timestamp> = card.expires_at().await;
         let _: Result<CardView, PermissionError> = card.inspect().await;
     };
-    let _: fn(
-        &PolymorphicPermissionCard,
-        &Bounds,
-        Option<&Lifespan>,
-    ) -> Result<PersistentCard, PermissionError> = PolymorphicPermissionCard::derive;
-    let _: fn(PolymorphicPermissionCard) -> Result<u32, PermissionError> =
-        PolymorphicPermissionCard::revoke;
-    let _: fn(PolymorphicPermissionCard, &Holder) -> Result<(), PermissionError> =
-        PolymorphicPermissionCard::install;
+    let _ =
+        async |card: &PolymorphicPermissionCard, bounds: &Bounds, lifespan: Option<&Lifespan>| {
+            let _: Result<PersistentCard, PermissionError> = card.derive(bounds, lifespan).await;
+        };
+    let _ = async |card: PolymorphicPermissionCard| {
+        let _: Result<u32, PermissionError> = card.revoke().await;
+    };
+    let _ = async |card: PolymorphicPermissionCard, target: &Holder| {
+        let _: Result<(), PermissionError> = card.install(target).await;
+    };
     let _ = async || {
         let _: Vec<WalletCard> = permissions::wallet().await;
         let _: WalletVersionToken = permissions::wallet_version().await;
@@ -62,21 +65,25 @@ fn every_permission_operation_is_exposed_through_the_typed_api() {
     let _ = |card: &WalletCard| {
         let _: ScopeParent<'_> = card.into();
     };
-    let _: fn(&Bounds, Option<&Lifespan>) -> Result<PersistentCard, PermissionError> =
-        permissions::derive_from_wallet;
+    let _ = async |bounds: &Bounds, lifespan: Option<&Lifespan>| {
+        let _: Result<PersistentCard, PermissionError> =
+            permissions::derive_from_wallet(bounds, lifespan).await;
+    };
     let _ = async |card: &PersistentCard| {
         let _: CardId = card.id().await;
         let _: Vec<CardId> = card.parents().await;
         let _: Option<Timestamp> = card.expires_at().await;
         let _: Result<CardView, PermissionError> = card.inspect().await;
     };
-    let _: fn(
-        &PersistentCard,
-        &Bounds,
-        Option<&Lifespan>,
-    ) -> Result<PersistentCard, PermissionError> = PersistentCard::derive;
-    let _: fn(PersistentCard) -> Result<u32, PermissionError> = PersistentCard::revoke;
-    let _: fn(PersistentCard, &Holder) -> Result<(), PermissionError> = PersistentCard::install;
+    let _ = async |card: &PersistentCard, bounds: &Bounds, lifespan: Option<&Lifespan>| {
+        let _: Result<PersistentCard, PermissionError> = card.derive(bounds, lifespan).await;
+    };
+    let _ = async |card: PersistentCard| {
+        let _: Result<u32, PermissionError> = card.revoke().await;
+    };
+    let _ = async |card: PersistentCard, target: &Holder| {
+        let _: Result<(), PermissionError> = card.install(target).await;
+    };
     let _ = |card: &PersistentCard| {
         let _: ScopeParent<'_> = card.into();
         match card {
@@ -88,8 +95,10 @@ fn every_permission_operation_is_exposed_through_the_typed_api() {
             }
         }
     };
-    let _: fn(&[ScopeParent<'_>], &Bounds) -> Result<ScopeCard, PermissionError> =
-        permissions::derive_scope;
+    let _ = async |parents: &[ScopeParent<'_>], bounds: &Bounds| {
+        let _: Result<ScopeCard, PermissionError> =
+            permissions::derive_scope(parents, bounds).await;
+    };
     let _ = async |card: &ScopeCard| {
         let _: CardId = card.id().await;
         let _: Vec<CardId> = card.parents().await;

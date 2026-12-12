@@ -543,6 +543,39 @@ impl CursorTx<'_> {
             .is_some_and(|owner| Some(owner) != reader && self.st.owners.can_still_consume(owner))
     }
 
+    /// Whether the runtime-card audit wait of the persist `Start` at `start` leaves the entry at
+    /// the head for its consumer and waits. A retained task commits the audit after the persist
+    /// `End`, so an invocation record (`AgentInvocationStarted`, `Returned`, `Finished`,
+    /// `Settled` or `Failed`), which the replay driver consumes, or a record of another open
+    /// invocation that can still consume it, may come between them.
+    pub(in crate::durable_host::replay_state) fn audit_wait_leaves_head(
+        &self,
+        start: OplogIndex,
+    ) -> bool {
+        let Some((_, head)) = self.st.replay_buffer.front() else {
+            return false;
+        };
+        if matches!(
+            head,
+            OplogEntry::AgentInvocationStarted { .. }
+                | OplogEntry::AgentInvocationReturned { .. }
+                | OplogEntry::AgentInvocationFinished { .. }
+                | OplogEntry::AgentInvocationSettled { .. }
+                | OplogEntry::AgentInvocationFailed { .. }
+        ) {
+            return true;
+        }
+        let reader = self
+            .st
+            .owners
+            .owner(start)
+            .and_then(|owner| match owner.invocation {
+                InvocationOwner::Anchor(anchor) => Some(anchor),
+                InvocationOwner::AgentLevel => None,
+            });
+        self.head_waits_for_another_invocation(reader)
+    }
+
     /// The agent invocation that consumes `head`, recorded at `index`, as far as its recorded
     /// fields tell: the owner of the `Start` that a terminal, a delivery marker or a stream frame
     /// belongs to, the invocation of a terminal, the invocation a retry-policy change records,

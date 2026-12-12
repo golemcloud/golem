@@ -19,11 +19,20 @@
 //! across a restart, a lost `End` and a dropped guest future.
 
 use super::*;
+use golem_worker_executor_test_utils::{EmulatedWorkerService, WorkerServiceOptions};
 use test_r::{test, timeout};
 
 const SELF_WALLET: &str = "golem::permissions::wallet::self-wallet";
 const SELF_VERSION: &str = "golem::permissions::wallet::self-version";
 const INSPECT_DECISION: &str = "golem::permissions::inspect::inspect-card-decision";
+const DERIVE_DECISION: &str = "golem::permissions::derive::derive-decision";
+const DERIVE_FROM_WALLET_DECISION: &str = "golem::permissions::derive::derive-from-wallet-decision";
+const DERIVE_SCOPE_DECISION: &str = "golem::permissions::derive::derive-scope-decision";
+const DERIVE_PERSIST: &str = "golem::permissions::derive::persist-derived-card";
+const REVOKE_PERSIST: &str = "golem::permissions::revoke::persist-revoked-cards";
+const INSTALL_DECISION: &str = "golem::permissions::wallet::install-card-decision";
+const INSTALL_TRANSFER: &str = "golem::permissions::wallet::install-card-transfer";
+const WALL_CLOCK_NOW: &str = "wall_clock::now";
 const METHOD: &str = "permission_import_with_progress";
 
 macro_rules! permission_import_test {
@@ -121,6 +130,91 @@ permission_import_test!(
 permission_import_test!(self_version_import_dropped, "dropped", "self-version");
 permission_import_test!(self_version_import_lost_end, "lost-end", "self-version");
 
+permission_import_test!(derive_import_live, "live", "derive");
+permission_import_test!(derive_import_pending_restart, "pending-restart", "derive");
+permission_import_test!(
+    derive_import_completed_restart,
+    "completed-restart",
+    "derive"
+);
+permission_import_test!(derive_import_dropped, "dropped", "derive");
+permission_import_test!(derive_import_lost_end, "lost-end", "derive");
+permission_import_test!(
+    derive_decision_pending_restart,
+    "pending-restart",
+    "derive-decision"
+);
+permission_import_test!(derive_decision_lost_end, "lost-end", "derive-decision");
+
+permission_import_test!(derive_from_wallet_import_live, "live", "derive-from-wallet");
+permission_import_test!(
+    derive_from_wallet_import_pending_restart,
+    "pending-restart",
+    "derive-from-wallet"
+);
+permission_import_test!(
+    derive_from_wallet_import_completed_restart,
+    "completed-restart",
+    "derive-from-wallet"
+);
+permission_import_test!(
+    derive_from_wallet_import_dropped,
+    "dropped",
+    "derive-from-wallet"
+);
+permission_import_test!(
+    derive_from_wallet_import_lost_end,
+    "lost-end",
+    "derive-from-wallet"
+);
+
+permission_import_test!(derive_scope_import_live, "live", "derive-scope");
+permission_import_test!(
+    derive_scope_import_pending_restart,
+    "pending-restart",
+    "derive-scope"
+);
+permission_import_test!(
+    derive_scope_import_completed_restart,
+    "completed-restart",
+    "derive-scope"
+);
+permission_import_test!(derive_scope_import_dropped, "dropped", "derive-scope");
+permission_import_test!(derive_scope_import_lost_end, "lost-end", "derive-scope");
+
+permission_import_test!(revoke_import_live, "live", "revoke");
+permission_import_test!(revoke_import_pending_restart, "pending-restart", "revoke");
+permission_import_test!(
+    revoke_import_completed_restart,
+    "completed-restart",
+    "revoke"
+);
+permission_import_test!(revoke_import_dropped, "dropped", "revoke");
+permission_import_test!(revoke_import_lost_end, "lost-end", "revoke");
+
+permission_import_test!(install_import_live, "live", "install");
+permission_import_test!(install_import_pending_restart, "pending-restart", "install");
+permission_import_test!(
+    install_import_completed_restart,
+    "completed-restart",
+    "install"
+);
+permission_import_test!(install_import_dropped, "dropped", "install");
+permission_import_test!(install_import_lost_end, "lost-end", "install");
+permission_import_test!(
+    install_decision_pending_restart,
+    "pending-restart",
+    "install-decision"
+);
+permission_import_test!(install_decision_lost_end, "lost-end", "install-decision");
+
+permission_import_test!(install_wallet_card_import_live, "live", "install-wallet");
+permission_import_test!(
+    install_wallet_card_import_lost_end,
+    "lost-end",
+    "install-wallet"
+);
+
 /// Asserts the `Start`, `End` and completion markers of the calls of `function`: exactly
 /// `starts` calls, each with one `End` and no cancellation. The last call gets the guest
 /// completion when `terminal` is true; every other call settles without a marker.
@@ -170,23 +264,46 @@ async fn permission_import_scenario(
     deps: &WorkerExecutorTestDependencies,
     guest: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    // An install delivers the card to its target through the worker service. The executor keeps
+    // the service alive across restarts: it holds the overrides it started with.
+    let worker_service = if matches!(import, "install" | "install-decision" | "install-wallet") {
+        Some(EmulatedWorkerService::start(WorkerServiceOptions::default()).await?)
+    } else {
+        None
+    };
     let ScopeCardTest {
         context,
         authority,
         executor,
-    } = ScopeCardTest::start(deps, last_unique_id).await?;
-    let inspect_granted = matches!(import, "inspect-allowed" | "inspect-allowed-decision");
+    } = ScopeCardTest::start_with(deps, TestContext::new(last_unique_id), |overrides| {
+        let overrides = overrides.with_agent_sockets();
+        match &worker_service {
+            Some(worker_service) => overrides.with_worker_service(worker_service),
+            None => overrides,
+        }
+    })
+    .await?;
+    let card_verbs: &[&str] = match import {
+        "inspect-allowed" | "inspect-allowed-decision" => &["inspect"],
+        "derive" | "derive-decision" | "derive-from-wallet" | "derive-scope" => &["derive"],
+        "revoke" => &["derive", "revoke"],
+        "install" | "install-decision" => &["derive", "install"],
+        "install-wallet" => &["install"],
+        _ => &[],
+    };
     let component = executor
         .component_dep(&context.default_environment_id, guest)
         .unique();
-    let component = if inspect_granted {
+    let component = if card_verbs.is_empty() {
+        component
+    } else {
         component.grant(
             "SharedTally",
-            [parse_polymorphic_permission("card(*) @ * : inspect : *")
-                .expect("valid card-inspect grant")],
+            card_verbs.iter().map(|verb| {
+                parse_polymorphic_permission(&format!("card(*) @ * : {verb} : *"))
+                    .expect("valid card grant")
+            }),
         )
-    } else {
-        component
     }
     .store()
     .await?;
@@ -200,6 +317,27 @@ async fn permission_import_scenario(
         .len();
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    if import == "install-wallet" {
+        // A concrete card in the wallet, which the install transfers to the agent itself: the
+        // transfer start checks that the card the decision saw in the wallet is still there.
+        let card = StoredCard::Concrete(Card {
+            card_id: CardId::new(),
+            parent_ids: Vec::new(),
+            lower_positive: vec![
+                parse_permission_fields("config", "*/*/*/*/*", "*", "read", "*")
+                    .expect("valid card grant"),
+            ],
+            lower_negative: Vec::new(),
+            upper_positive: Vec::new(),
+            upper_negative: Vec::new(),
+            created_at: jiff::Timestamp::now(),
+            expires_at: None,
+            system_card: false,
+            managed_by: None,
+        });
+        authority.add_card(card.clone());
+        executor.queue_card_install(&worker.agent_id, card).await?;
+    }
 
     let dropping = scenario == "dropped";
     let losing_end = scenario == "lost-end";
@@ -243,6 +381,8 @@ async fn permission_import_scenario(
     };
     let guest_import = match import {
         "inspect-allowed" | "inspect-allowed-decision" | "inspect-denied" => "inspect",
+        "derive-decision" => "derive",
+        "install-decision" => "install",
         import => import,
     };
     let (held, held_function) = match import {
@@ -256,6 +396,30 @@ async fn permission_import_scenario(
         ),
         "self-wallet" => (HostFunctionName::GolemPermissionsSelfWallet, SELF_WALLET),
         "self-version" => (HostFunctionName::GolemPermissionsSelfVersion, SELF_VERSION),
+        "derive" | "derive-from-wallet" => (
+            HostFunctionName::GolemPermissionsDerivePersist,
+            DERIVE_PERSIST,
+        ),
+        "derive-decision" => (
+            HostFunctionName::GolemPermissionsDeriveDecision,
+            DERIVE_DECISION,
+        ),
+        "derive-scope" => (
+            HostFunctionName::GolemPermissionsCardLiveness,
+            CARD_LIVENESS_FUNCTION,
+        ),
+        "revoke" => (
+            HostFunctionName::GolemPermissionsRevokePersist,
+            REVOKE_PERSIST,
+        ),
+        "install" | "install-wallet" => (
+            HostFunctionName::GolemPermissionsInstallTransfer,
+            INSTALL_TRANSFER,
+        ),
+        "install-decision" => (
+            HostFunctionName::GolemPermissionsInstallDecision,
+            INSTALL_DECISION,
+        ),
         _ => unreachable!(),
     };
     let expected = match import {
@@ -264,8 +428,15 @@ async fn permission_import_scenario(
         "inspect-denied" => "not-permitted".to_string(),
         "self-wallet" => "template".to_string(),
         "self-version" => String::new(),
+        "derive" | "derive-decision" | "derive-from-wallet" => "derived concrete".to_string(),
+        "derive-scope" => "scope".to_string(),
+        "revoke" => "revoked 1".to_string(),
+        "install" | "install-decision" | "install-wallet" => "installed".to_string(),
         _ => unreachable!(),
     };
+    let cards_created_before = authority.create_card_count();
+    let cards_stored_before = authority.stored_card_count();
+    let cards_revoked_before = authority.revoke_card_count();
 
     let (entered, release) =
         executor.gate_next_oplog_function_end(&worker.agent_id, held, losing_end);
@@ -314,6 +485,31 @@ async fn permission_import_scenario(
     }
     if import == "inspect-allowed" {
         assert_calls(&admitted, INSPECT_DECISION, 1, None);
+    }
+    if matches!(import, "derive" | "derive-decision" | "derive-scope") {
+        assert_calls(&admitted, SELF_WALLET, 1, Some(false));
+    }
+    if import == "derive" {
+        assert_calls(&admitted, DERIVE_DECISION, 1, None);
+        assert_calls(&admitted, CARD_LIVENESS_FUNCTION, 1, None);
+    }
+    if import == "derive-scope" {
+        assert_calls(&admitted, DERIVE_SCOPE_DECISION, 1, None);
+    }
+    if matches!(import, "revoke" | "install" | "install-decision") {
+        assert_calls(&admitted, DERIVE_FROM_WALLET_DECISION, 1, None);
+        assert_calls(&admitted, DERIVE_PERSIST, 1, Some(false));
+    }
+    if matches!(import, "install" | "install-decision") {
+        assert_calls(&admitted, CARD_LIVENESS_FUNCTION, 1, None);
+    }
+    if import == "install" {
+        assert_calls(&admitted, INSTALL_DECISION, 1, None);
+    }
+    if import == "install-wallet" {
+        assert_calls(&admitted, SELF_WALLET, 1, Some(false));
+        assert_calls(&admitted, CARD_LIVENESS_FUNCTION, 1, None);
+        assert_calls(&admitted, INSTALL_DECISION, 1, None);
     }
 
     assert_eq!(
@@ -386,6 +582,10 @@ async fn permission_import_scenario(
             assert_eq!(hash_len, "32");
             generation.parse::<u64>()?;
         }
+        (Some(result), "revoke") if losing_end => {
+            // The repair of a revoke whose End was lost finds the card already revoked.
+            assert!(result.starts_with("CardRevoked("), "{result}");
+        }
         (Some(result), _) => {
             assert!(!dropping);
             assert_eq!(result, &expected);
@@ -400,6 +600,16 @@ async fn permission_import_scenario(
             checks_at_end,
             "the call checked its cards before its End; releasing the End checks nothing"
         );
+    }
+    if matches!(import, "install" | "install-decision" | "install-wallet") {
+        // The transfer delivers the card to this agent as a queued card event. The next card
+        // event boundary of the agent, at the start of an invocation, records its arrival.
+        executor
+            .invoke_and_await_agent_by_id(&component, &worker, None, "read_total", data_value!())
+            .await?;
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
     }
 
     let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
@@ -438,11 +648,176 @@ async fn permission_import_scenario(
             recorded.extend(assert_calls(&history, SELF_VERSION, 1, terminal));
             assert_calls(&history, SELF_WALLET, 0, None);
         }
+        "derive" | "derive-decision" => {
+            recorded.extend(assert_calls(&history, SELF_WALLET, 1, Some(false)));
+            recorded.extend(assert_calls(&history, DERIVE_DECISION, 1, None));
+            recorded.extend(assert_calls(&history, CARD_LIVENESS_FUNCTION, 1, None));
+            recorded.extend(assert_calls(&history, DERIVE_PERSIST, 1, terminal));
+            assert_in_order(
+                &history,
+                &[DERIVE_DECISION, CARD_LIVENESS_FUNCTION, DERIVE_PERSIST],
+            );
+        }
+        "derive-from-wallet" => {
+            recorded.extend(assert_calls(&history, DERIVE_FROM_WALLET_DECISION, 1, None));
+            recorded.extend(assert_calls(&history, DERIVE_PERSIST, 1, terminal));
+            assert_in_order(&history, &[DERIVE_FROM_WALLET_DECISION, DERIVE_PERSIST]);
+        }
+        "derive-scope" => {
+            recorded.extend(assert_calls(&history, SELF_WALLET, 1, Some(false)));
+            recorded.extend(assert_calls(&history, DERIVE_SCOPE_DECISION, 1, None));
+            recorded.extend(assert_calls(&history, CARD_LIVENESS_FUNCTION, 1, terminal));
+            assert_calls(&history, DERIVE_PERSIST, 0, None);
+            assert_in_order(&history, &[DERIVE_SCOPE_DECISION, CARD_LIVENESS_FUNCTION]);
+        }
+        "revoke" => {
+            recorded.extend(assert_calls(&history, DERIVE_FROM_WALLET_DECISION, 1, None));
+            recorded.extend(assert_calls(&history, DERIVE_PERSIST, 1, Some(false)));
+            recorded.extend(assert_calls(&history, REVOKE_PERSIST, 1, terminal));
+            assert_in_order(&history, &[DERIVE_PERSIST, REVOKE_PERSIST]);
+            assert_eq!(
+                count_entries(&history, |entry| matches!(
+                    entry,
+                    PublicOplogEntry::CardRevokedCascade(params)
+                        if !params.revoked_card_ids.is_empty()
+                )),
+                // The repair of a revoke whose `End` was lost finds the card already revoked
+                // at the card service and applies its local revocation again.
+                1 + usize::from(losing_end),
+                "the revoke applies its cascade once per attempt:\n{}",
+                history.describe()
+            );
+        }
+        "install" | "install-decision" => {
+            recorded.extend(assert_calls(&history, DERIVE_FROM_WALLET_DECISION, 1, None));
+            recorded.extend(assert_calls(&history, DERIVE_PERSIST, 1, Some(false)));
+            recorded.extend(assert_calls(&history, CARD_LIVENESS_FUNCTION, 1, None));
+            recorded.extend(assert_calls(&history, INSTALL_DECISION, 1, None));
+            recorded.extend(assert_calls(&history, INSTALL_TRANSFER, 1, terminal));
+            assert_in_order(
+                &history,
+                &[
+                    DERIVE_PERSIST,
+                    CARD_LIVENESS_FUNCTION,
+                    INSTALL_DECISION,
+                    INSTALL_TRANSFER,
+                ],
+            );
+            assert_eq!(
+                (
+                    count_entries(&history, |entry| matches!(
+                        entry,
+                        PublicOplogEntry::CardTransferStarted(_)
+                    )),
+                    count_entries(&history, |entry| matches!(
+                        entry,
+                        PublicOplogEntry::CardTransferred(_)
+                    )),
+                ),
+                (1, 1),
+                "the install transfers the card once:\n{}",
+                history.describe()
+            );
+        }
+        "install-wallet" => {
+            recorded.extend(assert_calls(&history, SELF_WALLET, 1, Some(false)));
+            recorded.extend(assert_calls(&history, CARD_LIVENESS_FUNCTION, 1, None));
+            recorded.extend(assert_calls(&history, INSTALL_DECISION, 1, None));
+            recorded.extend(assert_calls(&history, INSTALL_TRANSFER, 1, terminal));
+            assert_calls(&history, DERIVE_PERSIST, 0, None);
+            assert_in_order(
+                &history,
+                &[
+                    SELF_WALLET,
+                    CARD_LIVENESS_FUNCTION,
+                    INSTALL_DECISION,
+                    INSTALL_TRANSFER,
+                ],
+            );
+            assert_eq!(
+                (
+                    count_entries(&history, |entry| matches!(
+                        entry,
+                        PublicOplogEntry::CardTransferStarted(_)
+                    )),
+                    count_entries(&history, |entry| matches!(
+                        entry,
+                        PublicOplogEntry::CardTransferred(_)
+                    )),
+                ),
+                (1, 1),
+                "the install transfers the wallet card once:\n{}",
+                history.describe()
+            );
+        }
         _ => unreachable!(),
+    }
+    let (derivations, revocations) = match import {
+        "derive" | "derive-decision" | "derive-from-wallet" | "install" | "install-decision" => {
+            (1, 0)
+        }
+        "revoke" => (1, 1),
+        _ => (0, 0),
+    };
+    assert_eq!(
+        authority.stored_card_count() - cards_stored_before,
+        derivations,
+        "every derivation persists exactly one card, also when its End is lost"
+    );
+    // A derivation reads the wall clock once in a recorded call of the import's invocation, and
+    // records its card's `CardDerived` audit once, also when the repair of a lost `End` derives.
+    let clock_reads = history
+        .starts_of(WALL_CLOCK_NOW)
+        .into_iter()
+        .filter(|start| {
+            matches!(&start.entry, PublicOplogEntry::Start(params)
+                if params.invocation_id.map(|id| id.anchor) == Some(method_start))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        clock_reads.len(),
+        derivations,
+        "{WALL_CLOCK_NOW} calls of the import:\n{}",
+        history.describe()
+    );
+    for read in &clock_reads {
+        let call = history.call(read.oplog_index);
+        assert_eq!(
+            (call.ends.len(), call.deliveries.len(), call.discards.len()),
+            (1, 0, 0),
+            "{WALL_CLOCK_NOW} settles without a marker:\n{}",
+            history.describe()
+        );
+    }
+    recorded.extend(clock_reads);
+    assert_eq!(
+        count_entries(&history, |entry| matches!(
+            entry,
+            PublicOplogEntry::CardDerived(_)
+        )),
+        derivations,
+        "every derivation records exactly one CardDerived audit:\n{}",
+        history.describe()
+    );
+    if !losing_end {
+        assert_eq!(
+            (
+                authority.create_card_count() - cards_created_before,
+                authority.revoke_card_count() - cards_revoked_before,
+            ),
+            (derivations, revocations),
+            "the card service sees each write once"
+        );
     }
 
     if replaying {
         let checks_before_restart = authority.check_cards_count();
+        let writes_before_restart = (
+            authority.create_card_count(),
+            authority.revoke_card_count(),
+            authority.stored_card_count(),
+        );
         let executor = executor.restart(Teardown::Drop).await?;
         assert_eq!(
             executor
@@ -491,6 +866,212 @@ async fn permission_import_scenario(
             checks_before_restart + recovery_checks,
             "replay of a completed import must not check cards beyond the recovery boundary"
         );
+        assert_eq!(
+            (
+                authority.create_card_count(),
+                authority.revoke_card_count(),
+                authority.stored_card_count(),
+            ),
+            writes_before_restart,
+            "replay of a completed import must not write to the card service"
+        );
     }
     Ok(())
+}
+
+/// A sibling invocation's card-event boundary revokes the root of a `derive-scope` call while the
+/// `End` of the call's liveness check is held. The scope card was derived for a scope that lost
+/// its root before the delivery, so its handle reaches the guest retired: it is refused as a
+/// `derive-scope` parent and for RPC lending, live and when replay reproduces the call after a
+/// restart.
+#[test]
+#[timeout("180s")]
+async fn derive_scope_root_revoked_before_delivery(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .unique()
+        .grant(
+            "SharedTally",
+            [parse_polymorphic_permission("card(*) @ * : derive : *").expect("valid card grant")],
+        )
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let card = StoredCard::Concrete(Card {
+        card_id: CardId::new(),
+        parent_ids: Vec::new(),
+        lower_positive: vec![
+            parse_permission_fields("config", "*/*/*/*/*", "*", "read", "*")
+                .expect("valid card grant"),
+        ],
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        created_at: jiff::Timestamp::now(),
+        expires_at: None,
+        system_card: false,
+        managed_by: None,
+    });
+    let root = card.card_id();
+    authority.add_card(card.clone());
+    executor.queue_card_install(&worker.agent_id, card).await?;
+
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &worker.agent_id,
+        HostFunctionName::GolemPermissionsCardLiveness,
+        false,
+    );
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    let key = IdempotencyKey::fresh();
+    let args = data_value!(
+        Option::<PromiseId>::None,
+        "derive-scope-revoked".to_string()
+    );
+    let invocation = executor
+        .invocation(&component, METHOD)
+        .on_agent(&worker)
+        .with_component_id()
+        .input(args.clone())?
+        .idempotency_key(&key)
+        .with_request_key()
+        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
+        .build()?;
+    executor.invoke_agent_session(invocation).await?;
+    within(
+        GATE_TIMEOUT,
+        "the derive-scope liveness check reaches its End",
+        entered,
+    )
+    .await??;
+    output
+        .wait_for_stdout("permission import sibling task progressed\n", GATE_TIMEOUT)
+        .await?;
+
+    // The revocation is applied at the card-event boundary of a sibling invocation, before the
+    // derive-scope result is delivered.
+    executor
+        .queue_card_revocation(&worker.agent_id, root)
+        .await?;
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "a sibling invocation applies the revocation while the End is held",
+            executor.invoke_and_await_agent_by_id(
+                &component,
+                &worker,
+                None,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 17u64),
+            ),
+        )
+        .await??
+        .into_typed::<u64>()?,
+        17u64
+    );
+    executor.commit_oplog(&worker.agent_id).await?;
+    let revoked = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(
+        revoked.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::CardRevokedCascade(params)
+                if params.revoked_card_ids.contains(&root))),
+        "the sibling boundary must apply the revocation:\n{}",
+        revoked.describe()
+    );
+    let liveness = revoked.starts_of(CARD_LIVENESS_FUNCTION);
+    assert_eq!(liveness.len(), 1, "{}", revoked.describe());
+    assert!(
+        revoked.call(liveness[0].oplog_index).deliveries.is_empty(),
+        "the derive-scope result is not delivered yet:\n{}",
+        revoked.describe()
+    );
+
+    let _ = release.send(());
+    let result: Option<String> = within(
+        GATE_TIMEOUT,
+        "the derive-scope result",
+        executor.invoke_and_await_agent_by_id(
+            &component,
+            &worker,
+            Some(&key),
+            METHOD,
+            args.clone(),
+        ),
+    )
+    .await??
+    .into_typed()?;
+    assert_eq!(
+        result.as_deref(),
+        Some("not-permitted denied"),
+        "the retired scope handle must be refused as a parent and for lending"
+    );
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&history).assert_settled();
+    let decisions = history.starts_of(DERIVE_SCOPE_DECISION);
+    assert_eq!(decisions.len(), 2, "{}", history.describe());
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent_by_id(&component, &worker, None, "read_total", data_value!())
+            .await?
+            .into_typed::<u64>()?,
+        17,
+        "replay of the derive-scope call and of its refused uses must not diverge"
+    );
+    let replayed: Option<String> = executor
+        .invoke_and_await_agent_by_id(&component, &worker, Some(&key), METHOD, args)
+        .await?
+        .into_typed()?;
+    assert_eq!(replayed, result);
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let replayed_history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&replayed_history).assert_settled();
+    assert_eq!(
+        replayed_history.starts_of(DERIVE_SCOPE_DECISION),
+        decisions,
+        "replay must not decide again"
+    );
+    Ok(())
+}
+
+fn count_entries(
+    history: &[PublicOplogEntryWithIndex],
+    predicate: impl Fn(&PublicOplogEntry) -> bool,
+) -> usize {
+    history
+        .iter()
+        .filter(|entry| predicate(&entry.entry))
+        .count()
+}
+
+/// Asserts that the single call of each function ends before the call of the next one starts.
+#[track_caller]
+fn assert_in_order(history: &[PublicOplogEntryWithIndex], functions: &[&str]) {
+    for pair in functions.windows(2) {
+        let earlier = history.starts_of(pair[0])[0].oplog_index;
+        let later = history.starts_of(pair[1])[0].oplog_index;
+        assert!(
+            history.call(earlier).ends[0].oplog_index < later,
+            "{} ends before {} starts:\n{}",
+            pair[0],
+            pair[1],
+            history.describe()
+        );
+    }
 }

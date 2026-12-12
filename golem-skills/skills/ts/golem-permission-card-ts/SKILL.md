@@ -80,25 +80,27 @@ traps stay traps.
 | --- | --- |
 | `await permissions.wallet()` | Returns the owned cards in this agent's wallet as `WalletCard` entries. `release()` the ones you do not keep. |
 | `await permissions.walletVersion()` | Wallet version; changes whenever the set of installed cards changes. |
-| `permissions.deriveFromWallet(bounds, lifespan?)` | New card from a single wallet card. |
-| `permissions.deriveScope(parents, bounds)` | New invocation-local `ScopeCard`. Borrows the parents (persistent or scope cards). |
+| `await permissions.deriveFromWallet(bounds, lifespan?)` | New card from a single wallet card. |
+| `await permissions.deriveScope(parents, bounds)` | New invocation-local `ScopeCard`. Borrows the parents (persistent or scope cards). |
 | `await card.id()`, `await card.parents()`, `await card.expiresAt()` | Borrow. Trap when the host no longer knows the card, or when its card is revoked or expired. A scope card's `expiresAt()` is the earliest expiry of its root cards. |
 | `await card.inspect()` | Borrow. Returns the `CardView` (four grant lists). Needs `card:inspect`. |
-| `card.derive(bounds, lifespan?)` | Borrow. New narrower child card. Needs `card:derive`. |
-| `card.revoke()` | **Moves** the card. Revokes it and every card derived from it; returns the revoked count. |
-| `card.install(holder)` | **Moves** the card into another agent's wallet. |
+| `await card.derive(bounds, lifespan?)` | Borrow. New narrower child card. Needs `card:derive`. |
+| `await card.revoke()` | **Moves** the card. Revokes it and every card derived from it; returns the revoked count. |
+| `await card.install(holder)` | **Moves** the card into another agent's wallet. |
 | `card.release()` | **Moves** the card. Drops this agent's handle without revoking it. |
 | `permissions.listModules()`, `permissions.validateGrant(grant)` | Kernel classes, verbs and grant validation. |
 
 `inspect`, `derive`, `deriveScope` and `install` on a card that is revoked or expired return a
 `card-revoked` or `card-expired` `PermissionError`, so `inspect` detects revocation.
 
-`revoke` and `install` move the card before the host call, because the host drops the handle even
-when the call fails. Any later use of a moved card throws; check with `card.isMoved()`.
+`revoke` and `install` move the card when they are called, before the host call, because the host
+drops the handle even when the call fails. Any later use of a moved card throws; check with
+`card.isMoved()`.
 
-`wallet`, `walletVersion`, `id`, `parents`, `expiresAt` and `inspect` are asynchronous host calls
-and return a `Promise`. While one of them is pending it borrows the card: `release`, `revoke`,
-`install` and sending the card throw until the promise settles.
+Every operation except `release`, `listModules` and `validateGrant` is an asynchronous host call
+and returns a `Promise`. While `id`, `parents`, `expiresAt`, `inspect`, `derive` or `deriveScope`
+is pending it borrows its cards: `release`, `revoke`, `install` and sending the card throw until
+the promise settles.
 
 ## The wallet
 
@@ -120,13 +122,13 @@ The `scope` entry is listed only during an invocation that received a scope card
 this agent holds `card:inspect`. It is valid only during the current invocation.
 
 ```typescript
-const parent = permissions.deriveFromWallet({ lowerPositive: [readSecretEnv] }).unwrap();
-const child = parent
-  .derive({ lowerPositive: [readSecretEnv] }, permissions.Lifespan.of(Duration.hours(1)))
-  .unwrap();
+const parent = (await permissions.deriveFromWallet({ lowerPositive: [readSecretEnv] })).unwrap();
+const child = (
+  await parent.derive({ lowerPositive: [readSecretEnv] }, permissions.Lifespan.of(Duration.hours(1)))
+).unwrap();
 console.log((await child.parents())[0] === (await parent.id())); // true
 
-const revoked = parent.revoke(); // Result<number, PermissionError>; parent and child are revoked
+const revoked = await parent.revoke(); // Result<number, PermissionError>; parent and child are revoked
 child.release(); // the local handle stays open until released, even after the cascade
 ```
 
@@ -143,7 +145,7 @@ and use them as `Map` / `Set` keys.
 ```typescript
 const worker = await Worker.client.upsert({ name: 'w1' });
 const target = permissions.Holder.agent(await worker.agentId());
-const installed = card.install(target); // card is moved, even on error
+const installed = await card.install(target); // card is moved, even on error
 if (installed.isErr() && installed.unwrapErr().kind === 'install-recipient-mismatch') {
   // the card's recipient patterns do not cover the target agent
 }
@@ -181,7 +183,7 @@ for (const entry of await permissions.wallet()) {
 }
 if (template === undefined) throw new Error('no template wallet card grants API_TOKEN');
 
-const scope = permissions.deriveScope([template], { lowerPositive: [readSecretEnv] }).unwrap();
+const scope = (await permissions.deriveScope([template], { lowerPositive: [readSecretEnv] })).unwrap();
 
 // Per call:
 const worker = await Worker.client.upsert({ name: 'w1' });
@@ -205,7 +207,7 @@ default on a client bound to an existing agent; `create(id, { scopeCard })` take
 Narrow a persistent derivation result before sending it through a concrete card schema:
 
 ```typescript
-const derived = permissions.deriveFromWallet({ lowerPositive: [readSecretEnv] }).unwrap();
+const derived = (await permissions.deriveFromWallet({ lowerPositive: [readSecretEnv] })).unwrap();
 if (!(derived instanceof permissions.PermissionCard)) {
   derived.release();
   throw new Error('expected a concrete card');

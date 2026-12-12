@@ -644,6 +644,80 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ok(handle)
     }
 
+    /// Starts an accessor call whose request derives from the call's own `Start` index, without
+    /// capturing the agent's authority. `build` runs inside the serialized oplog step that
+    /// appends the immutable `Start`. A replaying call claims its recorded `Start` by its
+    /// execution identity and never runs `build`.
+    pub(crate) async fn start_access_with_options_and_indexed_request<T, D, Ctx, B>(
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        claim_options: AccessClaimOptions,
+        build: B,
+    ) -> wasmtime::Result<Self>
+    where
+        T: 'static,
+        D: HasData + ?Sized + 'static,
+        Ctx: WorkerCtx,
+        B: FnOnce(OplogIndex) -> Result<Pair::Req, WorkerExecutorError> + Send + 'static,
+    {
+        let mut handle = Self::start_access_request(
+            store,
+            get_ctx,
+            function_type,
+            claim_options,
+            AccessRequest::<_, T, D, Ctx, wasmtime::Error>::Indexed(Box::new(
+                move |start_index, _| build(start_index).map(|request| (request, None)),
+            )),
+            None,
+            None,
+            false,
+        )
+        .await?;
+        handle
+            .supersede_prior_completion_delivery(store, get_ctx)
+            .await?;
+        Ok(handle)
+    }
+
+    /// Starts an accessor call that captures an admitted view of the agent's authority for its
+    /// request, as [`Self::start_context_with_agent_authority_capture`] does, with explicit
+    /// [`AccessClaimOptions`]. `build_request` receives the capture of a live call; a replaying
+    /// call claims its recorded `Start` and receives none.
+    pub(crate) async fn start_access_with_options_and_agent_authority_capture<T, D, Ctx, R, C, F>(
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        claim_options: AccessClaimOptions,
+        capture: C,
+        build_request: F,
+    ) -> anyhow::Result<Self>
+    where
+        T: 'static,
+        D: HasData + ?Sized + 'static,
+        Ctx: WorkerCtx,
+        C: FnMut(&mut DurableWorkerCtx<Ctx>) -> R + Send + 'static,
+        R: Send + 'static,
+        F: AsyncFnOnce(AccessStartContext, Option<R>) -> Result<Pair::Req, WorkerExecutorError>,
+    {
+        let mut handle = Self::start_context_with_capture_and_span_builder(
+            store,
+            get_ctx,
+            function_type,
+            claim_options,
+            async move |context, captured| Ok(build_request(context, captured).await?),
+            None,
+            None,
+            false,
+            Some(capture),
+        )
+        .await?;
+        handle
+            .supersede_prior_completion_delivery(store, get_ctx)
+            .await?;
+        Ok(handle)
+    }
+
     /// Starts an accessor call with metadata prepared before its immutable `Start` is appended.
     pub(crate) async fn start_access_with_options_and_span<T, D, Ctx>(
         store: &Accessor<T, D>,

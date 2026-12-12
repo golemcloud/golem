@@ -69,8 +69,9 @@ async fn reveal_secret(secret: &GuestSecretHandle) -> Result<String, String> {
     String::from_value(&value).map_err(|error| error.to_string())
 }
 
-fn permission_card() -> Result<PermissionCard, String> {
+async fn permission_card() -> Result<PermissionCard, String> {
     match permissions::derive_from_wallet(&Bounds::default(), None)
+        .await
         .map_err(|error| error.to_string())?
     {
         permissions::PersistentCard::Concrete(card) => Ok(card),
@@ -197,9 +198,10 @@ impl CapabilityRpcSender for CapabilityRpcSenderImpl {
 
     async fn round_trip(&self, receiver_name: String) -> Result<RoundTrip, String> {
         let expected_secret_id = secret_id(&self.secret)?;
-        let card = permission_card()?;
+        let card = permission_card().await?;
         let child = card
             .derive(&Bounds::default(), None)
+            .await
             .map_err(|error| error.to_string())?;
         let permissions::PersistentCard::Concrete(child) = child else {
             return Err("expected a concrete child card".to_string());
@@ -275,7 +277,7 @@ impl CapabilityRpcSender for CapabilityRpcSenderImpl {
             .expect_err("consumed quota token must be rejected")
             .to_string();
 
-        let card = permission_card()?;
+        let card = permission_card().await?;
         let card_alias = SchemaValue::Record {
             fields: vec![card.to_value(), card.to_value()],
         };

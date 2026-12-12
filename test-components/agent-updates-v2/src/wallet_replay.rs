@@ -167,9 +167,12 @@ impl WalletSnapshotProbe for WalletSnapshotProbeImpl {
                 .expect("the save-hook card must be installed");
             if let Some(target) = target {
                 wallet::install_card(card, types::Holder::Agent((&target).into()))
+                    .await
                     .map_err(|error| format!("{error:?}"))?;
             } else {
-                let count = revoke::revoke_card(card).map_err(|error| format!("{error:?}"))?;
+                let count = revoke::revoke_card(card)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
                 assert_eq!(count, 1);
             }
         }
