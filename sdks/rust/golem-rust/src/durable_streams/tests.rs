@@ -27,10 +27,13 @@ pub(super) mod resources {
     pub struct DurableStreamReader(usize);
 
     impl DurableStreamReader {
-        pub fn new(options: &wire::DurableStreamReaderOptions, _auth: Option<&Secret>) -> Self {
+        pub async fn open(
+            options: wire::DurableStreamReaderOptions,
+            _auth: Option<&Secret>,
+        ) -> Self {
             Self(READERS.with_borrow_mut(|readers| {
                 let id = readers.len();
-                readers.push(options.clone());
+                readers.push(options);
                 id
             }))
         }
@@ -56,10 +59,13 @@ pub(super) mod resources {
     pub struct DurableStreamWriter(usize);
 
     impl DurableStreamWriter {
-        pub fn new(options: &wire::DurableStreamWriterOptions, _auth: Option<&Secret>) -> Self {
+        pub async fn open(
+            options: wire::DurableStreamWriterOptions,
+            _auth: Option<&Secret>,
+        ) -> Self {
             Self(WRITERS.with_borrow_mut(|writers| {
                 let id = writers.len();
-                writers.push(options.clone());
+                writers.push(options);
                 id
             }))
         }
@@ -127,7 +133,7 @@ fn receipt(sequence: u64, closed: bool) -> AppendReceipt {
 }
 
 fn writer() -> DurableStreamWriter {
-    DurableStreamWriter::new(
+    ready(DurableStreamWriter::new(
         "https://example.test/stream",
         "application/json",
         WriteOptions {
@@ -135,7 +141,7 @@ fn writer() -> DurableStreamWriter {
             epoch: 7,
             ..WriteOptions::default()
         },
-    )
+    ))
     .unwrap()
 }
 
@@ -159,8 +165,10 @@ fn drains_exact_json_before_checkpoint_and_final_eof() {
             true,
         ))))
     });
-    let mut stream =
-        ExternalDurableStream::<Vec<u64>>::json("https://example.test", ReadOptions::default());
+    let mut stream = ready(ExternalDurableStream::<Vec<u64>>::json(
+        "https://example.test",
+        ReadOptions::default(),
+    ));
     assert_eq!(
         ready(stream.next()).unwrap(),
         Some(vec![9_007_199_254_740_993, u64::MAX])
@@ -193,7 +201,10 @@ fn now_is_resolved_once_and_sse_pins_content_type_and_cursor() {
         transport: Transport::Sse,
         ..ReadOptions::default()
     };
-    let mut stream = ExternalDurableStream::<u64>::json("https://example.test", options);
+    let mut stream = ready(ExternalDurableStream::<u64>::json(
+        "https://example.test",
+        options,
+    ));
     assert_eq!(ready(stream.next()).unwrap(), Some(23));
     assert_eq!(ready(stream.next()).unwrap(), None);
     READS.with_borrow(|r| {
@@ -224,7 +235,10 @@ fn equivalent_mime_spellings_keep_the_original_pin() {
     READ_RESULTS.with_borrow_mut(|r| {
         r.extend([Some(Ok(first)), Some(Ok(second)), Some(Ok(last))]);
     });
-    let stream = ExternalDurableStream::<u64>::json("https://example.test", ReadOptions::default());
+    let stream = ready(ExternalDurableStream::<u64>::json(
+        "https://example.test",
+        ReadOptions::default(),
+    ));
     assert_eq!(ready(stream.collect()).unwrap(), [3, 17, 29]);
     READS.with_borrow(|r| {
         assert_eq!(r.len(), 3);
@@ -245,7 +259,11 @@ fn bytes_cross_batches_without_exposing_chunk_boundaries() {
     READ_RESULTS.with_borrow_mut(|r| r.extend([Some(Ok(first)), Some(Ok(final_batch))]));
     assert_eq!(
         ready(
-            ExternalDurableStream::bytes("https://example.test", ReadOptions::default()).collect()
+            ready(ExternalDurableStream::bytes(
+                "https://example.test",
+                ReadOptions::default()
+            ))
+            .collect()
         )
         .unwrap(),
         [3, 255, 0, 19, 4]
@@ -260,8 +278,10 @@ fn bytes_cross_batches_without_exposing_chunk_boundaries() {
 fn malformed_item_stays_at_same_index_and_is_not_eof() {
     reset();
     READ_RESULTS.with_borrow_mut(|r| r.push_back(Some(Ok(batch(br#"[7,"bad",9]"#, "end", true)))));
-    let mut stream =
-        ExternalDurableStream::<u64>::json("https://example.test", ReadOptions::default());
+    let mut stream = ready(ExternalDurableStream::<u64>::json(
+        "https://example.test",
+        ReadOptions::default(),
+    ));
     assert_eq!(ready(stream.next()).unwrap(), Some(7));
     for _ in 0..2 {
         assert!(matches!(
@@ -291,8 +311,10 @@ fn read_retry_budget_and_retry_after_do_not_change_request() {
             Some(Err(failure(ErrorKind::Unavailable))),
         ])
     });
-    let mut stream =
-        ExternalDurableStream::<u64>::json("https://example.test", ReadOptions::default());
+    let mut stream = ready(ExternalDurableStream::<u64>::json(
+        "https://example.test",
+        ReadOptions::default(),
+    ));
     assert!(matches!(
         ready(stream.next()).unwrap_err().kind,
         ErrorKind::Unavailable
@@ -478,9 +500,15 @@ fn independent_readers_capture_descriptors_once_and_release_on_drop() {
         timeout_ms: 17_123,
         ..ReadOptions::default()
     };
-    let mut json = ExternalDurableStream::<u64>::json("https://example.test/json", options.clone());
+    let mut json = ready(ExternalDurableStream::<u64>::json(
+        "https://example.test/json",
+        options.clone(),
+    ));
     options.timeout_ms = 29_321;
-    let bytes = ExternalDurableStream::bytes("https://example.test/bytes", options);
+    let bytes = ready(ExternalDurableStream::bytes(
+        "https://example.test/bytes",
+        options,
+    ));
     READS.with_borrow(|r| assert!(r.is_empty()));
     READERS.with_borrow(|r| {
         assert_eq!(r.len(), 2);
@@ -514,7 +542,7 @@ fn independent_readers_capture_descriptors_once_and_release_on_drop() {
 fn independent_writers_keep_descriptors_and_drop_uncertain_operations() {
     reset();
     let mut first = writer();
-    let mut second = DurableStreamWriter::new(
+    let mut second = ready(DurableStreamWriter::new(
         "https://example.test/bytes",
         "application/octet-stream",
         WriteOptions {
@@ -523,7 +551,7 @@ fn independent_writers_keep_descriptors_and_drop_uncertain_operations() {
             timeout_ms: 12_345,
             ..WriteOptions::default()
         },
-    )
+    ))
     .unwrap();
     WRITES.with_borrow(|r| assert!(r.is_empty()));
     let mut second_ack = receipt(0, false);
@@ -564,8 +592,10 @@ fn independent_writers_keep_descriptors_and_drop_uncertain_operations() {
 fn native_source_is_lazy_cancel_safe_and_keeps_errors() {
     reset();
     READ_RESULTS.with_borrow_mut(|r| r.extend([None, Some(Err(failure(ErrorKind::Gone)))]));
-    let external =
-        ExternalDurableStream::<u64>::json("https://example.test", ReadOptions::default());
+    let external = ready(ExternalDurableStream::<u64>::json(
+        "https://example.test",
+        ReadOptions::default(),
+    ));
     let mut stream = external.into_agent_stream();
     READS.with_borrow(|r| assert!(r.is_empty()));
     {
@@ -593,8 +623,11 @@ fn native_source_is_lazy_cancel_safe_and_keeps_errors() {
     drop(stream);
     DROPPED_READERS.with_borrow(|r| assert_eq!(r, &[0]));
 
-    let unread = ExternalDurableStream::bytes("https://example.test", ReadOptions::default())
-        .into_agent_stream();
+    let unread = ready(ExternalDurableStream::bytes(
+        "https://example.test",
+        ReadOptions::default(),
+    ))
+    .into_agent_stream();
     drop(unread);
     READ_HANDLES.with_borrow(|r| assert_eq!(r, &[0, 0]));
     DROPPED_READERS.with_borrow(|r| assert_eq!(r, &[0, 1]));

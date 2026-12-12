@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::context::OperatorBypass;
 use crate::durable_host::authorization::targets::http_target;
-use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
+use crate::durable_host::concurrent::initiation::InitiationAccess;
 use crate::durable_host::concurrent::{
-    CallReplayOutcome, Cancellable, DurableCallSession, NotCancellable, ResolvedCall,
+    AccessClaimOptions, CallReplayOutcome, Cancellable, DeferredCallReplayOutcome,
+    DurableCallSession, NotCancellable, access_invocation_id,
     authorize_live_permissions_at_serialized_access_with,
 };
+use crate::durable_host::golem::v1x::retained_access;
 use crate::durable_host::secrets::types::SecretEntry;
 use crate::durable_host::secrets::{
     canonical_config_key, resolver, secret_entry, validate_secret_value,
@@ -36,13 +39,13 @@ use golem_common::model::agent_secret::{
 };
 use golem_common::model::card::SecretVerb;
 use golem_common::model::oplog::host_functions::{
-    GolemAgentDurableStreamReaderNew, GolemAgentDurableStreamReaderRead,
-    GolemAgentDurableStreamWriterAppend, GolemAgentDurableStreamWriterNew,
+    GolemAgentDurableStreamReaderOpen, GolemAgentDurableStreamReaderRead,
+    GolemAgentDurableStreamWriterAppend, GolemAgentDurableStreamWriterOpen,
 };
 use golem_common::model::oplog::payload::external_durable_stream::*;
 use golem_common::model::oplog::payload::{
-    HostRequestDurableStreamAppend, HostRequestDurableStreamRead,
-    HostRequestDurableStreamReaderNew, HostRequestDurableStreamWriterNew,
+    HostPayloadPair, HostRequestDurableStreamAppend, HostRequestDurableStreamRead,
+    HostRequestDurableStreamReaderOpen, HostRequestDurableStreamWriterOpen,
     HostResponseDurableStreamAppend, HostResponseDurableStreamRead,
     HostResponseDurableStreamResource,
 };
@@ -122,17 +125,6 @@ pub struct DurableStreamReaderEntry {
 }
 
 impl DurableStreamReaderEntry {
-    fn from_request(request: HostRequestDurableStreamReaderNew) -> anyhow::Result<Self> {
-        Ok(Self {
-            resource_id: request
-                .options
-                .resource_id(request.auth.as_ref())
-                .map_err(anyhow::Error::msg)?,
-            options: request.options,
-            auth: request.auth.map(Into::into),
-        })
-    }
-
     fn read_request(&self, request: &HostRequestDurableStreamRead) -> DurableStreamReadRequest {
         DurableStreamReadRequest {
             url: self.options.url.clone(),
@@ -153,17 +145,6 @@ pub struct DurableStreamWriterEntry {
 }
 
 impl DurableStreamWriterEntry {
-    fn from_request(request: HostRequestDurableStreamWriterNew) -> anyhow::Result<Self> {
-        Ok(Self {
-            resource_id: request
-                .options
-                .resource_id(request.auth.as_ref())
-                .map_err(anyhow::Error::msg)?,
-            options: request.options,
-            auth: request.auth.map(Into::into),
-        })
-    }
-
     fn append_request(
         &self,
         request: &HostRequestDurableStreamAppend,
@@ -213,16 +194,6 @@ fn same_auth_identity(
                 && expected.category == recorded.category
         }
         _ => false,
-    }
-}
-
-impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
-    async fn select_stream_auth(
-        &mut self,
-        url: &str,
-        auth: Option<SecretValuePayload>,
-    ) -> anyhow::Result<Option<DurableStreamAuth>> {
-        Ok(select_stream_auth(&mut InlineInitiationAccess::new(self), url, auth).await?)
     }
 }
 
@@ -304,77 +275,6 @@ async fn select_stream_auth<Ctx: WorkerCtx>(
 impl<Ctx: WorkerCtx> wit::Host for DurableWorkerCtx<Ctx> {}
 
 impl<Ctx: WorkerCtx> wit::HostDurableStreamReader for DurableWorkerCtx<Ctx> {
-    async fn new(
-        &mut self,
-        options: wit::DurableStreamReaderOptions,
-        auth: Option<Resource<SecretHandleRep>>,
-    ) -> anyhow::Result<Resource<DurableStreamReaderEntry>> {
-        let options: DurableStreamReaderOptions = options.into();
-        let auth = auth
-            .as_ref()
-            .map(|auth| secret_entry(self, auth).map(SecretEntry::to_snapshot))
-            .transpose()?;
-        if self.state.is_recovery_snapshot_load() {
-            return Ok(self.table().push(DurableStreamReaderEntry {
-                resource_id: options.resource_id(None).map_err(anyhow::Error::msg)?,
-                options,
-                auth: auth.map(StreamAuth::deferred),
-            })?);
-        }
-        let begun = DurableCallSession::<GolemAgentDurableStreamReaderNew, NotCancellable>::begin(
-            self,
-            DurableFunctionType::ReadLocal,
-        )
-        .await?;
-        let (mut call, entry) = match begun.resolve(self).await? {
-            ResolvedCall::Live(begun) => {
-                let auth = self.select_stream_auth(&options.url, auth).await?;
-                let request = HostRequestDurableStreamReaderNew { options, auth };
-                let entry = DurableStreamReaderEntry::from_request(request.clone())?;
-                (begun.start_live(self, request).await?, entry)
-            }
-            ResolvedCall::Replay(mut call) => {
-                let recorded = call
-                    .recorded_request(self)
-                    .await
-                    .map_err(|error| call.trap(error))?;
-                if options != recorded.options
-                    || !same_auth_identity(
-                        auth.as_ref(),
-                        recorded.auth.as_ref().map(|auth| &auth.secret),
-                    )
-                {
-                    return Err(call.trap(WorkerExecutorError::unexpected_oplog_entry(
-                        call.start_index(),
-                        "matching stream reader inputs",
-                        "different stream reader inputs",
-                    )));
-                }
-                let entry = DurableStreamReaderEntry::from_request(recorded)
-                    .map_err(|error| call.trap(error))?;
-                (call, entry)
-            }
-        };
-        if !call.is_live() {
-            let start_index = call.start_index();
-            match call.replay(self).await? {
-                CallReplayOutcome::Replayed(response) => {
-                    validate_resource_id(start_index, &entry.resource_id, &response.resource_id)?;
-                    return Ok(self.table().push(entry)?);
-                }
-                CallReplayOutcome::Incomplete(live) => call = live,
-            }
-        }
-        call.complete(
-            self,
-            HostResponseDurableStreamResource {
-                resource_id: entry.resource_id.clone(),
-            },
-        )
-        .await?;
-        Ok(self.table().push(entry)?)
-    }
-
     async fn drop(&mut self, resource: Resource<DurableStreamReaderEntry>) -> anyhow::Result<()> {
         self.table().delete(resource)?;
         Ok(())
@@ -382,86 +282,257 @@ impl<Ctx: WorkerCtx> wit::HostDurableStreamReader for DurableWorkerCtx<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> wit::HostDurableStreamWriter for DurableWorkerCtx<Ctx> {
-    async fn new(
-        &mut self,
-        options: wit::DurableStreamWriterOptions,
-        auth: Option<Resource<SecretHandleRep>>,
-    ) -> anyhow::Result<Resource<DurableStreamWriterEntry>> {
-        let options: DurableStreamWriterOptions = options.into();
-        let auth = auth
-            .as_ref()
-            .map(|auth| secret_entry(self, auth).map(SecretEntry::to_snapshot))
-            .transpose()?;
-        if self.state.is_recovery_snapshot_load() {
-            return Ok(self.table().push(DurableStreamWriterEntry {
-                resource_id: options.resource_id(None).map_err(anyhow::Error::msg)?,
-                options,
-                auth: auth.map(StreamAuth::deferred),
-            })?);
-        }
-        let begun = DurableCallSession::<GolemAgentDurableStreamWriterNew, NotCancellable>::begin(
-            self,
-            DurableFunctionType::ReadLocal,
-        )
-        .await?;
-        let (mut call, entry) = match begun.resolve(self).await? {
-            ResolvedCall::Live(begun) => {
-                let auth = self.select_stream_auth(&options.url, auth).await?;
-                let request = HostRequestDurableStreamWriterNew { options, auth };
-                let entry = DurableStreamWriterEntry::from_request(request.clone())?;
-                (begun.start_live(self, request).await?, entry)
-            }
-            ResolvedCall::Replay(mut call) => {
-                let recorded = call
-                    .recorded_request(self)
-                    .await
-                    .map_err(|error| call.trap(error))?;
-                if options != recorded.options
-                    || !same_auth_identity(
-                        auth.as_ref(),
-                        recorded.auth.as_ref().map(|auth| &auth.secret),
-                    )
-                {
-                    return Err(call.trap(WorkerExecutorError::unexpected_oplog_entry(
-                        call.start_index(),
-                        "matching stream writer inputs",
-                        "different stream writer inputs",
-                    )));
-                }
-                let entry = DurableStreamWriterEntry::from_request(recorded)
-                    .map_err(|error| call.trap(error))?;
-                (call, entry)
-            }
-        };
-        if !call.is_live() {
-            let start_index = call.start_index();
-            match call.replay(self).await? {
-                CallReplayOutcome::Replayed(response) => {
-                    validate_resource_id(start_index, &entry.resource_id, &response.resource_id)?;
-                    return Ok(self.table().push(entry)?);
-                }
-                CallReplayOutcome::Incomplete(live) => call = live,
-            }
-        }
-        call.complete(
-            self,
-            HostResponseDurableStreamResource {
-                resource_id: entry.resource_id.clone(),
-            },
-        )
-        .await?;
-        Ok(self.table().push(entry)?)
-    }
-
     async fn drop(&mut self, resource: Resource<DurableStreamWriterEntry>) -> anyhow::Result<()> {
         self.table().delete(resource)?;
         Ok(())
     }
 }
 
+/// The request that opening `Entry` records.
+type OpenRequest<Entry> = <<Entry as StreamDescriptor>::Pair as HostPayloadPair>::Req;
+
+/// The descriptor that opening a reader or a writer records and creates.
+trait StreamDescriptor: Sized + Send + 'static {
+    type Options: PartialEq + Clone + Send + Sync + 'static;
+    type Pair: HostPayloadPair<Resp = HostResponseDurableStreamResource> + Sync;
+    /// What a replayed `open` reports when its inputs differ from the recorded ones.
+    const INPUTS: (&'static str, &'static str);
+
+    fn url(options: &Self::Options) -> &str;
+    fn request(options: Self::Options, auth: Option<DurableStreamAuth>) -> OpenRequest<Self>;
+    fn inputs(request: &OpenRequest<Self>) -> (&Self::Options, Option<&DurableStreamAuth>);
+    fn from_request(request: OpenRequest<Self>) -> anyhow::Result<Self>;
+    /// The descriptor of a recovery snapshot load, which records nothing and selects its
+    /// authentication at its first use.
+    fn deferred(options: Self::Options, auth: Option<SecretValuePayload>) -> anyhow::Result<Self>;
+    fn resource_id(&self) -> &str;
+}
+
+impl StreamDescriptor for DurableStreamReaderEntry {
+    type Options = DurableStreamReaderOptions;
+    type Pair = GolemAgentDurableStreamReaderOpen;
+    const INPUTS: (&'static str, &'static str) = (
+        "matching stream reader inputs",
+        "different stream reader inputs",
+    );
+
+    fn url(options: &Self::Options) -> &str {
+        &options.url
+    }
+
+    fn request(options: Self::Options, auth: Option<DurableStreamAuth>) -> OpenRequest<Self> {
+        HostRequestDurableStreamReaderOpen { options, auth }
+    }
+
+    fn inputs(request: &OpenRequest<Self>) -> (&Self::Options, Option<&DurableStreamAuth>) {
+        (&request.options, request.auth.as_ref())
+    }
+
+    fn from_request(request: OpenRequest<Self>) -> anyhow::Result<Self> {
+        Ok(Self {
+            resource_id: request
+                .options
+                .resource_id(request.auth.as_ref())
+                .map_err(anyhow::Error::msg)?,
+            options: request.options,
+            auth: request.auth.map(Into::into),
+        })
+    }
+
+    fn deferred(options: Self::Options, auth: Option<SecretValuePayload>) -> anyhow::Result<Self> {
+        Ok(Self {
+            resource_id: options.resource_id(None).map_err(anyhow::Error::msg)?,
+            options,
+            auth: auth.map(StreamAuth::deferred),
+        })
+    }
+
+    fn resource_id(&self) -> &str {
+        &self.resource_id
+    }
+}
+
+impl StreamDescriptor for DurableStreamWriterEntry {
+    type Options = DurableStreamWriterOptions;
+    type Pair = GolemAgentDurableStreamWriterOpen;
+    const INPUTS: (&'static str, &'static str) = (
+        "matching stream writer inputs",
+        "different stream writer inputs",
+    );
+
+    fn url(options: &Self::Options) -> &str {
+        &options.url
+    }
+
+    fn request(options: Self::Options, auth: Option<DurableStreamAuth>) -> OpenRequest<Self> {
+        HostRequestDurableStreamWriterOpen { options, auth }
+    }
+
+    fn inputs(request: &OpenRequest<Self>) -> (&Self::Options, Option<&DurableStreamAuth>) {
+        (&request.options, request.auth.as_ref())
+    }
+
+    fn from_request(request: OpenRequest<Self>) -> anyhow::Result<Self> {
+        Ok(Self {
+            resource_id: request
+                .options
+                .resource_id(request.auth.as_ref())
+                .map_err(anyhow::Error::msg)?,
+            options: request.options,
+            auth: request.auth.map(Into::into),
+        })
+    }
+
+    fn deferred(options: Self::Options, auth: Option<SecretValuePayload>) -> anyhow::Result<Self> {
+        Ok(Self {
+            resource_id: options.resource_id(None).map_err(anyhow::Error::msg)?,
+            options,
+            auth: auth.map(StreamAuth::deferred),
+        })
+    }
+
+    fn resource_id(&self) -> &str {
+        &self.resource_id
+    }
+}
+
+/// Opens a reader or a writer. The selection of the authentication revision, the `Start` and
+/// the `End` run in a Store task with the import's attribution, so sibling guest tasks progress
+/// while the environment service answers, and a guest that drops the import leaves the task
+/// running to its terminal. The resource is created when the result is delivered.
+async fn open_stream<U: Send + 'static, Ctx: WorkerCtx, Entry: StreamDescriptor>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    options: Entry::Options,
+    auth: Option<Resource<SecretHandleRep>>,
+) -> anyhow::Result<Resource<Entry>>
+where
+    OpenRequest<Entry>: Clone,
+{
+    let (auth, recovery_load) = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        let auth = auth
+            .as_ref()
+            .map(|auth| secret_entry(ctx, auth).map(SecretEntry::to_snapshot))
+            .transpose()?;
+        Ok::<_, anyhow::Error>((auth, ctx.state.is_recovery_snapshot_load()))
+    })?;
+    if recovery_load {
+        let entry = Entry::deferred(options, auth)?;
+        return with_import_access(accessor, |mut access| {
+            Ok(access.get().table().push(entry)?)
+        });
+    }
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    let (entry, delivery) = retained_access(accessor, "durable stream open", move |accessor| {
+        Box::pin(async move {
+            let built = Arc::new(Mutex::new(None));
+            let built_for_start = built.clone();
+            let start_options = options.clone();
+            let start_auth = auth.clone();
+            let mut handle =
+                DurableCallSession::<Entry::Pair, NotCancellable>::start_access_with_options_and_builder(
+                    accessor,
+                    accessor.getter(),
+                    DurableFunctionType::ReadLocal,
+                    AccessClaimOptions {
+                        invocation_id,
+                        ..Default::default()
+                    },
+                    move |start, mut access| {
+                        Box::pin(async move {
+                            // Replay discards the built request, so it selects nothing.
+                            let auth = if start.is_live {
+                                select_stream_auth(&mut access, Entry::url(&start_options), start_auth)
+                                    .await?
+                            } else {
+                                None
+                            };
+                            let request = Entry::request(start_options, auth);
+                            if start.is_live {
+                                // A descriptor that has no identity fails before its `Start`.
+                                Entry::from_request(request.clone())
+                                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                            }
+                            *built_for_start.lock().unwrap() = Some(request.clone());
+                            Ok(request)
+                        })
+                    },
+                )
+                .await?;
+            let request = if handle.is_live() {
+                built
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("a live open builds its request")
+            } else {
+                let recorded = handle
+                    .recorded_request_access(accessor, accessor.getter())
+                    .await
+                    .map_err(|error| handle.trap(error))?;
+                let (recorded_options, recorded_auth) = Entry::inputs(&recorded);
+                if *recorded_options != options
+                    || !same_auth_identity(auth.as_ref(), recorded_auth.map(|auth| &auth.secret))
+                {
+                    return Err(handle.trap(WorkerExecutorError::unexpected_oplog_entry(
+                        handle.start_index(),
+                        Entry::INPUTS.0,
+                        Entry::INPUTS.1,
+                    )));
+                }
+                recorded
+            };
+            let entry = Entry::from_request(request).map_err(|error| handle.trap(error))?;
+            if !handle.is_live() {
+                let start_index = handle.start_index();
+                match handle
+                    .replay_access_deferred(accessor, accessor.getter())
+                    .await?
+                {
+                    DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                        validate_resource_id(start_index, entry.resource_id(), &response.resource_id)?;
+                        return Ok((entry, delivery));
+                    }
+                    DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                }
+            }
+            let (_, delivery) = handle
+                .complete_access_deferred(
+                    accessor,
+                    accessor.getter(),
+                    HostResponseDurableStreamResource {
+                        resource_id: entry.resource_id().to_string(),
+                    },
+                )
+                .await?;
+            Ok((entry, delivery))
+        })
+    })
+    .await?;
+    delivery
+        .deliver_at_accessor_terminal_with_result(
+            accessor,
+            || {
+                with_import_access(accessor, |mut access| {
+                    Ok(access.get().table().push(entry)?)
+                })
+            },
+            Box::new(|_| {}),
+        )
+        .await
+}
+
 impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
     for HasSelf<DurableWorkerCtx<Ctx>>
 {
+    async fn open(
+        accessor: &Accessor<U, Self>,
+        options: wit::DurableStreamReaderOptions,
+        auth: Option<Resource<SecretHandleRep>>,
+    ) -> anyhow::Result<Resource<DurableStreamReaderEntry>> {
+        open_stream(accessor, options.into(), auth).await
+    }
+
     async fn read(
         accessor: &Accessor<U, Self>,
         resource: Resource<DurableStreamReaderEntry>,
@@ -590,6 +661,14 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
 impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
     for HasSelf<DurableWorkerCtx<Ctx>>
 {
+    async fn open(
+        accessor: &Accessor<U, Self>,
+        options: wit::DurableStreamWriterOptions,
+        auth: Option<Resource<SecretHandleRep>>,
+    ) -> anyhow::Result<Resource<DurableStreamWriterEntry>> {
+        open_stream(accessor, options.into(), auth).await
+    }
+
     async fn append(
         accessor: &Accessor<U, Self>,
         resource: Resource<DurableStreamWriterEntry>,

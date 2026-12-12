@@ -233,11 +233,11 @@ oplog_payload! {
             path: Vec<String>,
             expected_type: SchemaGraph
         },
-        DurableStreamReaderNew {
+        DurableStreamReaderOpen {
             options: DurableStreamReaderOptions,
             auth: Option<DurableStreamAuth>,
         },
-        DurableStreamWriterNew {
+        DurableStreamWriterOpen {
             options: DurableStreamWriterOptions,
             auth: Option<DurableStreamAuth>,
         },
@@ -1177,8 +1177,8 @@ pub mod host_functions {
         (GolemAgentGetAgentType => "golem::agent", "get_agent_type", GolemAgentGetAgentType, GolemAgentAgentType),
         (GolemAgentCreateWebhook => "golem::agent", "create_webhook", GolemApiPromiseId, GolemAgentWebhookUrl, denied = denied::golem_api::webhook_url),
         (GolemAgentGetConfigValue => "golem::agent", "get_config_value", GolemAgentGetConfigValue, GolemAgentGetConfigValue),
-        (GolemAgentDurableStreamReaderNew => "golem::agent::durable-streams::durable-stream-reader", "new", DurableStreamReaderNew, DurableStreamResource),
-        (GolemAgentDurableStreamWriterNew => "golem::agent::durable-streams::durable-stream-writer", "new", DurableStreamWriterNew, DurableStreamResource),
+        (GolemAgentDurableStreamReaderOpen => "golem::agent::durable-streams::durable-stream-reader", "open", DurableStreamReaderOpen, DurableStreamResource),
+        (GolemAgentDurableStreamWriterOpen => "golem::agent::durable-streams::durable-stream-writer", "open", DurableStreamWriterOpen, DurableStreamResource),
         (GolemAgentDurableStreamReaderRead => "golem::agent::durable-streams::durable-stream-reader", "read", DurableStreamRead, DurableStreamRead),
         (GolemAgentDurableStreamWriterAppend => "golem::agent::durable-streams::durable-stream-writer", "append", DurableStreamAppend, DurableStreamAppend),
         (GolemApiCreatePromise => "golem::api", "create_promise", NoInput, GolemApiPromiseId),

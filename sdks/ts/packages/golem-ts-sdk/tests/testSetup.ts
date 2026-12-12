@@ -38,8 +38,8 @@ const MockWasmRpc = Object.assign(vi.fn(), {
 });
 
 vi.mock('golem:agent/durable-streams@2.0.0', () => ({
-  DurableStreamReader: vi.fn(),
-  DurableStreamWriter: vi.fn(),
+  DurableStreamReader: { open: vi.fn() },
+  DurableStreamWriter: { open: vi.fn() },
 }));
 
 vi.mock('golem:agent/host@2.0.0', () => ({

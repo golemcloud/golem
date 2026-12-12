@@ -31,11 +31,11 @@ import { v, type StandardSchemaV1 } from '../dist/schema.mjs';
 import * as durableStreams from 'golem:agent/durable-streams@2.0.0';
 import * as agentHost from 'golem:agent/host@2.0.0';
 
-const reader = new durableStreams.DurableStreamReader(
+const reader = await durableStreams.DurableStreamReader.open(
   { url: 'https://streams.example', mode: 'json', timeoutMs: 30000n },
   undefined,
 );
-const writer = new durableStreams.DurableStreamWriter(
+const writer = await durableStreams.DurableStreamWriter.open(
   {
     url: 'https://streams.example',
     contentType: 'application/json',

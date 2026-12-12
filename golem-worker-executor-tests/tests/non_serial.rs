@@ -338,6 +338,46 @@ agent_type_discovery_test!(
     "api-enrich-oplog"
 );
 agent_type_discovery_test!(api_enrich_oplog_dropped, "dropped", "api-enrich-oplog");
+agent_type_discovery_test!(
+    durable_stream_reader_open_live,
+    "live",
+    "stream-reader-open"
+);
+agent_type_discovery_test!(
+    durable_stream_reader_open_pending_restart,
+    "pending-restart",
+    "stream-reader-open"
+);
+agent_type_discovery_test!(
+    durable_stream_reader_open_completed_restart,
+    "completed-restart",
+    "stream-reader-open"
+);
+agent_type_discovery_test!(
+    durable_stream_reader_open_dropped,
+    "dropped",
+    "stream-reader-open"
+);
+agent_type_discovery_test!(
+    durable_stream_writer_open_live,
+    "live",
+    "stream-writer-open"
+);
+agent_type_discovery_test!(
+    durable_stream_writer_open_pending_restart,
+    "pending-restart",
+    "stream-writer-open"
+);
+agent_type_discovery_test!(
+    durable_stream_writer_open_completed_restart,
+    "completed-restart",
+    "stream-writer-open"
+);
+agent_type_discovery_test!(
+    durable_stream_writer_open_dropped,
+    "dropped",
+    "stream-writer-open"
+);
 
 #[derive(Default)]
 struct UpsertDemands {
@@ -641,6 +681,8 @@ async fn agent_type_discovery_scenario(
         "api-get-oplog-next" => Some(HostFunctionName::GolemApiGetOplogNext),
         "api-search-oplog-next" => Some(HostFunctionName::GolemApiSearchOplogNext),
         "api-enrich-oplog" => Some(HostFunctionName::GolemApiEnrichOplogEntries),
+        "stream-reader-open" => Some(HostFunctionName::GolemAgentDurableStreamReaderOpen),
+        "stream-writer-open" => Some(HostFunctionName::GolemAgentDurableStreamWriterOpen),
         _ => None,
     };
     let upsert_prelude = lookup == "rpc-upsert-prelude";
@@ -697,6 +739,8 @@ async fn agent_type_discovery_scenario(
         "api-get-oplog-next" => "golem::api::get-oplog::get-next",
         "api-search-oplog-next" => "golem::api::search-oplog::get-next",
         "api-enrich-oplog" => "golem::api::oplog::enrich-oplog-entries",
+        "stream-reader-open" => "golem::agent::durable-streams::durable-stream-reader::open",
+        "stream-writer-open" => "golem::agent::durable-streams::durable-stream-writer::open",
         _ => unreachable!(),
     };
     let mut output = executor.make_worker_log_event_stream(&worker).await?;
@@ -798,7 +842,7 @@ async fn agent_type_discovery_scenario(
     if let Some(types) = &result {
         if lookup == "all" {
             assert!(types.iter().any(|name| name == "SharedTally"));
-        } else if lookup == "keyed" || lookup.starts_with("rpc-") {
+        } else if lookup == "keyed" || lookup.starts_with("rpc-") || lookup.starts_with("stream-") {
             assert_eq!(types, &[worker.agent_id.as_uuid().to_string()]);
         } else if lookup == "api-resolve-component" {
             assert_eq!(types, &[component.id.0.to_string()]);
@@ -853,7 +897,11 @@ async fn agent_type_discovery_scenario(
         before
             + usize::from(!matches!(
                 lookup,
-                "rpc-get-by-id" | "rpc-bind-self" | "api-resolve-component"
+                "rpc-get-by-id"
+                    | "rpc-bind-self"
+                    | "api-resolve-component"
+                    | "stream-reader-open"
+                    | "stream-writer-open"
             ))
             + usize::from(scenario == "pending-restart" && !hold_lookup_end)
     };

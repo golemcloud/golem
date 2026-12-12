@@ -550,7 +550,7 @@ async fn live_denial(decision: PermissionDecision) -> Result<Option<String>, Wor
 /// Runs `task` in a Store task with the import's attribution and tail-work activity, and returns
 /// its result. The task does not belong to the import's future: a guest that drops the import
 /// leaves the task running to its terminal.
-async fn retained_access<U, Ctx, R>(
+pub(crate) async fn retained_access<U, Ctx, R>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     what: &'static str,
     task: impl for<'a> FnOnce(

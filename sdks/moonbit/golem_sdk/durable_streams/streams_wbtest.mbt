@@ -426,41 +426,43 @@ test "writer retry loop keeps exact request and only ack advances sequence" {
 
 ///|
 test "writer mismatch and sequence exhaustion never clear uncertain state" {
-  for ack in [receipt(1), receipt(0, epoch=5), receipt(0, closed=false)] {
+  run_async(async fn() {
+    for ack in [receipt(1), receipt(0, epoch=5), receipt(0, closed=false)] {
+      let writer = byte_writer(
+        "https://example.test/bytes",
+        producer_id="p",
+        epoch=4,
+      )
+      writer.prepare([1], true)
+      let pending = writer.pending
+      try writer.acknowledge(ack) catch {
+        DurableStreamError::Remote(_) => ()
+        e => raise e
+      } noraise {
+        _ => fail("invalid receipt accepted")
+      }
+      assert_eq(writer.pending, pending)
+      assert_eq(writer.sequence, 0)
+    }
     let writer = byte_writer(
       "https://example.test/bytes",
       producer_id="p",
       epoch=4,
     )
-    writer.prepare([1], true)
-    let pending = writer.pending
-    try writer.acknowledge(ack) catch {
-      DurableStreamError::Remote(_) => ()
+    try writer.prepare([], false) catch {
+      DurableStreamError::InvalidState(_) => ()
       e => raise e
     } noraise {
-      _ => fail("invalid receipt accepted")
+      _ => fail("empty append accepted")
     }
-    assert_eq(writer.pending, pending)
-    assert_eq(writer.sequence, 0)
-  }
-  let writer = byte_writer(
-    "https://example.test/bytes",
-    producer_id="p",
-    epoch=4,
-  )
-  try writer.prepare([], false) catch {
-    DurableStreamError::InvalidState(_) => ()
-    e => raise e
-  } noraise {
-    _ => fail("empty append accepted")
-  }
-  writer.sequence = 9007199254740991
-  writer.prepare([1], false)
-  writer.acknowledge(receipt(9007199254740991))
-  try writer.prepare([2], false) catch {
-    DurableStreamError::InvalidState(_) => ()
-    e => raise e
-  } noraise {
-    _ => fail("unsafe producer sequence accepted")
-  }
+    writer.sequence = 9007199254740991
+    writer.prepare([1], false)
+    writer.acknowledge(receipt(9007199254740991))
+    try writer.prepare([2], false) catch {
+      DurableStreamError::InvalidState(_) => ()
+      e => raise e
+    } noraise {
+      _ => fail("unsafe producer sequence accepted")
+    }
+  })
 }

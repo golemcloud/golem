@@ -59,8 +59,8 @@ object DurableStreamsSpec extends ZIOSpecDefault {
             ): js.Function2[js.Dynamic, js.Any, js.Promise[js.Dynamic]]
           )
         )
-        val stream = DurableStreams.json[Vector[Long]](url)
         for {
+          stream <- DurableStreams.json[Vector[Long]](url)
           first  <- stream.pull()
           second <- stream.pull()
           error  <- stream.pull().failed
@@ -97,8 +97,10 @@ object DurableStreamsSpec extends ZIOSpecDefault {
             ): js.Function2[js.Dynamic, js.Any, js.Promise[js.Dynamic]]
           )
         )
-        val writer = DurableStreams.jsonWriter[Vector[Long]](url, DurableStreamProducer("p", 5, 2))
-        writer.append(Vector(Vector(9007199254740993L, 7L), Vector(-23L)), close = true).map { receipt =>
+        for {
+          writer  <- DurableStreams.jsonWriter[Vector[Long]](url, DurableStreamProducer("p", 5, 2))
+          receipt <- writer.append(Vector(Vector(9007199254740993L, 7L), Vector(-23L)), close = true)
+        } yield {
           assertTrue(
             payload == Vector("[9007199254740993,7]", "[-23]"),
             sequence == "2",
@@ -149,9 +151,9 @@ object DurableStreamsSpec extends ZIOSpecDefault {
             ): js.Function2[js.Dynamic, js.Dynamic, js.Promise[js.Dynamic]]
           )
         )
-        val stream = DurableStreams.bytes(url)
-        val writer = DurableStreams.byteWriter(url)
         for {
+          stream   <- DurableStreams.bytes(url)
+          writer   <- DurableStreams.byteWriter(url)
           a        <- stream.pull(); b <- stream.pull(); c <- stream.pull(); d <- stream.pull(); eof <- stream.pull()
           appended <- writer.append(Vector(a.get, b.get, c.get, d.get))
           closed   <- writer.close()
@@ -193,16 +195,16 @@ object DurableStreamsSpec extends ZIOSpecDefault {
             }): js.Function1[js.BigInt, js.Promise[Unit]]
           )
         )
-        val stream = DurableStreams.json[Int](
-          url,
-          DurableStreamReadOptions(
-            checkpoint = DurableStreamCheckpoint("now"),
-            liveTransport = DurableStreamTransport.Sse,
-            timeoutMs = 12345
-          )
-        )
-        val constructedBeforeRead = resources("readers").length == 1 && reads == 0
         for {
+          stream <- DurableStreams.json[Int](
+                      url,
+                      DurableStreamReadOptions(
+                        checkpoint = DurableStreamCheckpoint("now"),
+                        liveTransport = DurableStreamTransport.Sse,
+                        timeoutMs = 12345
+                      )
+                    )
+          constructedBeforeRead = resources("readers").length == 1 && reads == 0
           first  <- stream.pull()
           second <- stream.pull()
           eof    <- stream.pull()
@@ -256,8 +258,10 @@ object DurableStreamsSpec extends ZIOSpecDefault {
           () => throw new AssertionError("must not reveal"),
           () => throw new AssertionError("must not load through Secret.handle")
         )
-        val stream = DurableStreams.json[Int](url, auth = Some(secret))
-        for { first <- stream.pull(); second <- stream.pull(); _ <- stream.close() } yield assertTrue(
+        for {
+          stream <- DurableStreams.json[Int](url, auth = Some(secret))
+          first  <- stream.pull(); second <- stream.pull(); _ <- stream.close()
+        } yield assertTrue(
           first.contains(1),
           second.contains(2),
           gets == 1,
@@ -266,7 +270,7 @@ object DurableStreamsSpec extends ZIOSpecDefault {
         )
       }
     },
-    test("constructor failure propagates synchronously and releases the borrowed secret handle") {
+    test("open failure fails the writer and releases the borrowed secret handle") {
       var drops = 0
       val raw   = js.Dynamic.literal()
       js.Dynamic.global.Reflect
@@ -287,14 +291,17 @@ object DurableStreamsSpec extends ZIOSpecDefault {
         () => throw new AssertionError("must not reveal"),
         () => throw new AssertionError("must not load through Secret.handle")
       )
-      val attempted =
-        scala.util.Try(DurableStreams.byteWriter(url, producer = DurableStreamProducer("p"), auth = Some(secret)))
-      assertTrue(
-        attempted.failed.get.toString.contains("construction failed"),
-        drops == 1,
-        resources("writers").length == 1,
-        resources("writers")(0).requests.asInstanceOf[js.Array[js.Dynamic]].isEmpty
-      )
+      ZIO.fromFuture { _ =>
+        DurableStreams.byteWriter(url, producer = DurableStreamProducer("p"), auth = Some(secret)).failed.map {
+          failure =>
+            assertTrue(
+              failure.toString.contains("construction failed"),
+              drops == 1,
+              resources("writers").length == 1,
+              resources("writers")(0).requests.asInstanceOf[js.Array[js.Dynamic]].isEmpty
+            )
+        }
+      }
     },
     test("nested schema/RPC forwarding exposes native producer errors in the completion outcome") {
       ZIO.fromFuture { _ =>
@@ -307,10 +314,10 @@ object DurableStreamsSpec extends ZIOSpecDefault {
             ]
           )
         )
-        val stream = DurableStreams.json[Int](url)
-        val outer  = AgentStream.fromPull(() => Future.successful(Some(stream)))
-        val value  = implicitly[IntoSchema[AgentStream[AgentStream[Int]]]].toValue(outer)
         for {
+          stream       <- DurableStreams.json[Int](url)
+          outer         = AgentStream.fromPull(() => Future.successful(Some(stream)))
+          value         = implicitly[IntoSchema[AgentStream[AgentStream[Int]]]].toValue(outer)
           encoded      <- SchemaWireInterop.valueTreeToJsAsync(SchemaWire.schemaValueToWit(value))
           outerRaw      = encoded.valueNodes(0).asInstanceOf[js.Dynamic].selectDynamic("val")
           outerIterator = iterator(outerRaw)
@@ -334,17 +341,17 @@ object DurableStreamsSpec extends ZIOSpecDefault {
       }
     },
     test(
-      "construction is synchronous without HTTP, distinct instances own distinct handles and disposal is idempotent"
+      "opening makes no HTTP request, distinct instances own distinct handles and disposal is idempotent"
     ) {
       ZIO.fromFuture { _ =>
         install(js.Dynamic.literal())
-        val a       = DurableStreams.bytes(url)
-        val b       = DurableStreams.bytes(url + "/other")
-        val x       = DurableStreams.byteWriter(url, producer = DurableStreamProducer("a", 4, 9), timeoutMs = 4321)
-        val y       = DurableStreams.jsonWriter[Int](url + "/other", DurableStreamProducer("b", 6, 7))
-        val readers = resources("readers").toVector
-        val writers = resources("writers").toVector
         for {
+          a      <- DurableStreams.bytes(url)
+          b      <- DurableStreams.bytes(url + "/other")
+          x      <- DurableStreams.byteWriter(url, producer = DurableStreamProducer("a", 4, 9), timeoutMs = 4321)
+          y      <- DurableStreams.jsonWriter[Int](url + "/other", DurableStreamProducer("b", 6, 7))
+          readers = resources("readers").toVector
+          writers = resources("writers").toVector
           _     <- a.close(); _   <- a.close(); _   <- b.close()
           _     <- x.dispose(); _ <- x.dispose(); _ <- y.dispose()
           error <- x.append(Vector(1.toByte)).failed
@@ -382,15 +389,15 @@ object DurableStreamsSpec extends ZIOSpecDefault {
             ): js.Function2[js.Dynamic, js.Dynamic, js.Promise[js.Dynamic]]
           )
         )
-        val writer = DurableStreams.jsonWriter[Long](
-          url,
-          DurableStreamProducer("fixed", 8, 13),
-          timeoutMs = 2468,
-          retry = DurableStreamRetry(maxRetries = 0)
-        )
-        val constructedBeforeAppend = resources("writers").length == 1 && calls == 0
-        val values                  = scala.collection.mutable.ArrayBuffer(9007199254740993L, 17L)
+        val values = scala.collection.mutable.ArrayBuffer(9007199254740993L, 17L)
         for {
+          writer <- DurableStreams.jsonWriter[Long](
+                      url,
+                      DurableStreamProducer("fixed", 8, 13),
+                      timeoutMs = 2468,
+                      retry = DurableStreamRetry(maxRetries = 0)
+                    )
+          constructedBeforeAppend = resources("writers").length == 1 && calls == 0
           _        <- writer.append(values).failed
           _         = values(0) = 3L
           rejected <- writer.append(Vector(99L)).failed
@@ -438,36 +445,40 @@ object DurableStreamsSpec extends ZIOSpecDefault {
           val write: js.Function2[js.Any, js.Any, js.Promise[js.Dynamic]] =
             (request, resource) => FutureInterop.toPromise(writing.future)
           install(js.Dynamic.literal(readStream = read, appendStream = write))
-          val reader   = DurableStreams.json[Int](url)
-          val writer   = DurableStreams.jsonWriter[Int](url, DurableStreamProducer("a"))
-          val pull     = reader.pull()
-          val append   = writer.append(Vector(5))
-          val close    = reader.close()
-          val dispose  = writer.dispose()
-          val deferred =
-            !close.isCompleted && !dispose.isCompleted && resources("readers")(0).drops.asInstanceOf[Int] == 0 &&
-              resources("writers")(0).drops.asInstanceOf[Int] == 0
-          if (fail) {
-            reading.failure(new RuntimeException("read failed after close"))
-            writing.failure(new RuntimeException("append failed after disposal"))
-          } else {
-            reading.success(batch("[99]"))
-            writing.success(js.Dynamic.literal(epoch = js.BigInt("0"), sequence = js.BigInt("0"), closed = true))
-          }
           for {
-            readError <- pull.failed; writeError <- append.failed
-            _         <- close; _                <- dispose
-            retry     <- writer.retryPending().failed
-          } yield assertTrue(
-            deferred,
-            readError.getMessage.contains("closed"),
-            writeError.getMessage.contains("cancelled"),
-            retry.getMessage.contains("disposed"),
-            writer.hasPending,
-            !writer.isClosed,
-            resources("readers")(0).drops.asInstanceOf[Int] == 1,
-            resources("writers")(0).drops.asInstanceOf[Int] == 1
-          )
+            reader <- DurableStreams.json[Int](url)
+            writer <- DurableStreams.jsonWriter[Int](url, DurableStreamProducer("a"))
+            result <- {
+              val pull     = reader.pull()
+              val append   = writer.append(Vector(5))
+              val close    = reader.close()
+              val dispose  = writer.dispose()
+              val deferred =
+                !close.isCompleted && !dispose.isCompleted && resources("readers")(0).drops.asInstanceOf[Int] == 0 &&
+                  resources("writers")(0).drops.asInstanceOf[Int] == 0
+              if (fail) {
+                reading.failure(new RuntimeException("read failed after close"))
+                writing.failure(new RuntimeException("append failed after disposal"))
+              } else {
+                reading.success(batch("[99]"))
+                writing.success(js.Dynamic.literal(epoch = js.BigInt("0"), sequence = js.BigInt("0"), closed = true))
+              }
+              for {
+                readError <- pull.failed; writeError <- append.failed
+                _         <- close; _                <- dispose
+                retry     <- writer.retryPending().failed
+              } yield assertTrue(
+                deferred,
+                readError.getMessage.contains("closed"),
+                writeError.getMessage.contains("cancelled"),
+                retry.getMessage.contains("disposed"),
+                writer.hasPending,
+                !writer.isClosed,
+                resources("readers")(0).drops.asInstanceOf[Int] == 1,
+                resources("writers")(0).drops.asInstanceOf[Int] == 1
+              )
+            }
+          } yield result
         }
         for { success <- run(false); failure <- run(true) } yield success && failure
       }

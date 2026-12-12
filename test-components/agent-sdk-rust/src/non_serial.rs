@@ -620,6 +620,38 @@ impl SharedTally for SharedTallyImpl {
                         .map(|_| agent_id.uuid.to_string())
                         .collect())
                     }
+                    "stream-reader-open" => {
+                        use golem_rust::bindings::golem::agent::durable_streams as wire;
+                        drop(
+                            wire::DurableStreamReader::open(
+                                wire::DurableStreamReaderOptions {
+                                    url: "https://streams.example/discovery".into(),
+                                    mode: wire::DurableStreamMode::Json,
+                                    timeout_ms: 30_000,
+                                },
+                                None,
+                            )
+                            .await,
+                        );
+                        Ok(vec![agent_id.uuid.to_string()])
+                    }
+                    "stream-writer-open" => {
+                        use golem_rust::bindings::golem::agent::durable_streams as wire;
+                        drop(
+                            wire::DurableStreamWriter::open(
+                                wire::DurableStreamWriterOptions {
+                                    url: "https://streams.example/discovery".into(),
+                                    content_type: "application/json".into(),
+                                    producer_id: "discovery".into(),
+                                    producer_epoch: 0,
+                                    timeout_ms: 30_000,
+                                },
+                                None,
+                            )
+                            .await,
+                        );
+                        Ok(vec![agent_id.uuid.to_string()])
+                    }
                     lookup if lookup.starts_with("api-resolve-component:") => {
                         let name = &lookup["api-resolve-component:".len()..];
                         Ok(golem_rust::resolve_component_id(name)

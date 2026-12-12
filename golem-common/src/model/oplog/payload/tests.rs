@@ -2411,7 +2411,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
     use super::external_durable_stream::*;
     use super::{
         HostRequestDurableStreamAppend, HostRequestDurableStreamRead,
-        HostRequestDurableStreamReaderNew, HostRequestDurableStreamWriterNew,
+        HostRequestDurableStreamReaderOpen, HostRequestDurableStreamWriterOpen,
         HostResponseDurableStreamAppend, HostResponseDurableStreamRead,
         HostResponseDurableStreamResource,
     };
@@ -2428,7 +2428,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         },
         revision: Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL),
     });
-    let reader = HostRequestDurableStreamReaderNew {
+    let reader = HostRequestDurableStreamReaderOpen {
         options: DurableStreamReaderOptions {
             url: "https://streams.example/data".to_string(),
             mode: DurableStreamMode::Bytes,
@@ -2437,7 +2437,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         auth: auth.clone(),
     };
     let reader_id = reader.options.resource_id(reader.auth.as_ref()).unwrap();
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderNew>(
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderOpen>(
         reader.clone(),
         HostResponseDurableStreamResource {
             resource_id: reader_id.clone(),
@@ -2458,7 +2458,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         .resource_id(refused_reader.auth.as_ref())
         .unwrap();
     assert_ne!(refused_id, reader_id);
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderNew>(
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderOpen>(
         refused_reader,
         HostResponseDurableStreamResource {
             resource_id: refused_id,
@@ -2496,7 +2496,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         read, response,
     );
 
-    let writer = HostRequestDurableStreamWriterNew {
+    let writer = HostRequestDurableStreamWriterOpen {
         options: DurableStreamWriterOptions {
             url: "https://streams.example/data".to_string(),
             content_type: "application/json".to_string(),
@@ -2507,7 +2507,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         auth,
     };
     let writer_id = writer.options.resource_id(writer.auth.as_ref()).unwrap();
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamWriterNew>(
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamWriterOpen>(
         writer.clone(),
         HostResponseDurableStreamResource {
             resource_id: writer_id.clone(),

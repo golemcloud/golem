@@ -765,14 +765,17 @@ for (const imported of WebAssembly.Module.imports(module)) {
       )
       const writer = imported.name.includes("durable-stream-writer")
       const kind = writer ? "writer" : "reader"
-      if (imported.name === `[constructor]durable-stream-${kind}`) {
+      if (imported.name === `[async-lower][static]durable-stream-${kind}.open`) {
+        const [options, result] = args
+        const text = at => string(memory.getInt32(at, true), memory.getInt32(at + 4, true))
+        const auth = at => memory.getUint8(at) ? memory.getInt32(at + 4, true) : null
         const descriptor = writer ? {
-          url: string(args[0], args[1]), contentType: string(args[2], args[3]),
-          producerId: string(args[4], args[5]), epoch: args[6], timeout: args[7],
-          auth: args[8] ? args[9] : null,
+          url: text(options), contentType: text(options + 8),
+          producerId: text(options + 16), epoch: memory.getBigUint64(options + 24, true),
+          timeout: memory.getBigUint64(options + 32, true), auth: auth(options + 40),
         } : {
-          url: string(args[0], args[1]), mode: args[2], timeout: args[3],
-          auth: args[4] ? args[5] : null,
+          url: text(options), mode: memory.getUint8(options + 8),
+          timeout: memory.getBigUint64(options + 16, true), auth: auth(options + 24),
         }
         if (durableStreamHostMode !== 0 &&
             (descriptor.url !== "https://example.test/stream" ||
@@ -786,7 +789,8 @@ for (const imported of WebAssembly.Module.imports(module)) {
           kind, descriptor: Object.freeze(descriptor), calls: 0, dropped: false,
           requests: new Map(),
         })
-        return handle
+        memory.setInt32(result, handle, true)
+        return 2
       }
       const dropping = imported.name === `[resource-drop]durable-stream-${kind}`
       const handle = dropping ? args[0] : memory.getInt32(args[0], true)
