@@ -2376,6 +2376,7 @@ async fn an_ephemeral_create_over_the_debris_of_a_stopped_delete_removes_it_firs
     let debris_entry = |message: &str| {
         OplogEntry::log(
             None,
+            None,
             LogLevel::Debug,
             "debris".to_string(),
             message.to_string(),

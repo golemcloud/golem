@@ -6844,6 +6844,9 @@ mod tests {
                         declares_stderr: false,
                     },
                 )),
+                env_overlay: Some(
+                    [("SECRET_TOOL_TOKEN".to_string(), "secret-value".to_string())].into(),
+                ),
             },
             ancestors: Vec::new(),
         })

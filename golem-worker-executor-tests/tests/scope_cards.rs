@@ -6917,6 +6917,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_referred_result_outside_it(
             _ => OplogEntry::Log {
                 timestamp,
                 parent_start_index: None,
+                invocation: None,
                 level: LogLevel::Stderr,
                 context: String::new(),
                 message: "filler".to_string(),
@@ -7732,6 +7733,7 @@ impl ForgedRpcEnd {
                 OplogEntry::Log {
                     timestamp,
                     parent_start_index: None,
+                    invocation: None,
                     level: LogLevel::Stderr,
                     context: String::new(),
                     message: "filler".to_string(),
