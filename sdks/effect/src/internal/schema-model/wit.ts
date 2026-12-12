@@ -52,7 +52,7 @@ import {
   GuestSecretHandle,
   isGuestSecretHandle,
   liftGuestSecretHandleFromWire,
-  peekGuestSecretHandle,
+  peekGuestSecretHandleForTransfer,
   restoreGuestSecretHandleFromWire,
   takeGuestSecretHandleToWire,
 } from "./secretHandle.js"
@@ -659,7 +659,7 @@ export function assertSchemaValueRepresentable(
           throw new SchemaEncodeError("secret value contains an invalid secret handle")
         }
         assertCapabilityReady(v.handle)
-        const raw = peekGuestSecretHandle(SECRET_INTERNAL, v.handle)
+        const raw = peekGuestSecretHandleForTransfer(SECRET_INTERNAL, v.handle)
         if (raw === undefined) {
           throw new SchemaEncodeError(
             "secret handle was already transferred; an owned secret can only be sent once",

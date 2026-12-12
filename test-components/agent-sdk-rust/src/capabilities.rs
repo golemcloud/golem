@@ -55,13 +55,15 @@ fn secret_id(secret: &GuestSecretHandle) -> Result<String, String> {
         .ok_or_else(|| "secret handle has already been transferred".to_string())
 }
 
-fn reveal_secret(secret: &GuestSecretHandle) -> Result<String, String> {
+async fn reveal_secret(secret: &GuestSecretHandle) -> Result<String, String> {
     let graph =
         golem_rust::schema::try_into_schema_graph::<String>().map_err(|error| error.to_string())?;
     let expected_type = encode_schema_graph(&graph).map_err(|error| error.to_string())?;
-    let value = secret
-        .with_handle(|handle| reveal::reveal(handle, &expected_type))
-        .ok_or_else(|| "secret handle has already been transferred".to_string())?
+    let borrowed = secret
+        .borrow_handle()
+        .ok_or_else(|| "secret handle has already been transferred".to_string())?;
+    let value = reveal::reveal(&borrowed, expected_type)
+        .await
         .map_err(|error| format!("{error:?}"))?;
     let value = decode_schema_value(value).map_err(|error| error.to_string())?;
     String::from_value(&value).map_err(|error| error.to_string())
@@ -135,6 +137,7 @@ impl CapabilityRpcReceiver for CapabilityRpcReceiverImpl {
         let received_sent_card = child.parents() == vec![card.id()];
         quota
             .reserve(0)
+            .await
             .expect("received quota token is usable")
             .commit(0)
             .await;
@@ -208,6 +211,7 @@ impl CapabilityRpcSender for CapabilityRpcSenderImpl {
             .await
             .map_err(|error| format!("{error:?}"))?;
         let acceptor = CapabilityCardAcceptorClient::get_by_id(&receiver_agent_id)
+            .await
             .map_err(|error| format!("{error:?}"))?;
         let (receiver_secret_id, receiver_got_sent_card, secret, quota, card) = client
             .return_capabilities(self.secret.clone(), quota, card, child)
@@ -215,9 +219,11 @@ impl CapabilityRpcSender for CapabilityRpcSenderImpl {
 
         quota
             .reserve(0)
+            .await
             .map_err(|error| format!("{error:?}"))?
-            .commit(0);
-        let revealed = reveal_secret(&secret)?;
+            .commit(0)
+            .await;
+        let revealed = reveal_secret(&secret).await?;
         let returned_secret_id = secret_id(&secret)?;
 
         let template = template_card()?;

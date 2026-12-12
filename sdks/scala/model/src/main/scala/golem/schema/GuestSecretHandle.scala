@@ -27,18 +27,24 @@ import golem.schema.wire.{
 }
 
 import scala.collection.immutable.ListMap
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NonFatal
 
 /**
  * Opaque, affine (take-once) holder for an owned `golem:core/types@2.0.0`
  * `secret` resource handle as it travels inside a [[SchemaValue]].
  */
 final class GuestSecretHandle private (private var cell: Option[Any]) {
+  private var borrows = 0
 
   /** True while the handle has not yet been transferred. */
-  def isPresent: Boolean = cell.isDefined
+  def isPresent: Boolean = synchronized(cell.isDefined)
+
+  private[golem] def canTransfer: Boolean = synchronized(cell.isDefined && borrows == 0)
 
   /** Move the raw handle out, leaving this holder empty. */
-  private[golem] def take(): Option[Any] = {
+  private[golem] def take(): Option[Any] = synchronized {
+    if (borrows != 0) throw new IllegalStateException("secret has a pending reveal")
     val current = cell
     cell = None
     current
@@ -46,6 +52,23 @@ final class GuestSecretHandle private (private var cell: Option[Any]) {
 
   /** Borrow the raw handle without consuming it. */
   private[golem] def withHandle[T](f: Any => T): Option[T] = cell.map(f)
+
+  private[golem] def withHandleAsync[T](f: Any => Future[T])(implicit ec: ExecutionContext): Option[Future[T]] =
+    synchronized {
+      cell.map { raw =>
+        borrows += 1
+        try
+          f(raw).transform { result =>
+            synchronized(borrows -= 1)
+            result
+          }
+        catch {
+          case NonFatal(error) =>
+            borrows -= 1
+            throw error
+        }
+      }
+    }
 
   /**
    * Return a raw handle that was taken for a call the host never received.

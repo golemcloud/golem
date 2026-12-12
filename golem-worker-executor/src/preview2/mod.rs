@@ -67,6 +67,7 @@ wasmtime::component::bindgen!({
         "golem:websocket/client.[method]websocket-connection.receive-with-timeout": store | async | trappable,
         "golem:network/dns.resolve": concurrent | trappable,
         "golem:secrets/disguise.disguise": concurrent | trappable,
+        "golem:secrets/reveal.reveal": concurrent | trappable,
         "golem:file-lock/locks.acquire": concurrent | trappable,
         "golem:quota/types.reserve": concurrent | trappable,
         "golem:quota/types.[static]reservation.commit": concurrent | trappable,

@@ -117,13 +117,15 @@ const authentication = z.object({
 });
 const authenticationCodec = compileSchema(authentication);
 
-function credentials(handle: Secret | undefined): Credentials | undefined {
+async function credentials(
+  handle: Secret | undefined,
+): Promise<Credentials | undefined> {
   if (handle === undefined) return undefined;
   try {
     return authentication.parse(
       authenticationCodec.fromValue(
         schemaValueFromWit(
-          reveal(handle, schemaGraphToWit(authenticationCodec.graph)),
+          await reveal(handle, schemaGraphToWit(authenticationCodec.graph)),
         ),
       ),
     );
@@ -1265,7 +1267,7 @@ const definition = toolDefinition("git", { requiresFilesystem: true })
     }) => {
       let auth: Credentials | undefined;
       try {
-        auth = credentials(handle);
+        auth = await credentials(handle);
       } catch {
         return err(
           "git-error",
@@ -1469,7 +1471,7 @@ async function withAuthentication<T>(
 ) {
   let auth: Credentials | undefined;
   try {
-    auth = credentials(handle);
+    auth = await credentials(handle);
   } catch {
     return err(
       "git-error",

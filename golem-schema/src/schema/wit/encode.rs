@@ -69,6 +69,8 @@ pub enum EncodeError {
     /// (Guest) A secret value was encoded after its owned handle had already
     /// been transferred out by an earlier encode.
     SecretAlreadyConsumed,
+    /// (Guest) A secret was sent while an asynchronous borrow was active.
+    SecretBorrowed,
     /// (Guest) A permission-card value was encoded after its owned handle had
     /// already been transferred out by an earlier encode.
     PermissionCardAlreadyConsumed,
@@ -130,6 +132,7 @@ impl Display for EncodeError {
                 f,
                 "secret handle was already transferred; an owned secret can only be sent once"
             ),
+            EncodeError::SecretBorrowed => write!(f, "secret handle is still borrowed"),
             EncodeError::PermissionCardAlreadyConsumed => write!(
                 f,
                 "permission-card handle was already transferred; an owned permission-card can only be sent once"
@@ -334,6 +337,9 @@ fn preflight_guest_handles(value: &SchemaValue) -> Result<(), EncodeError> {
                 Ok(())
             }
             SchemaValue::Secret(handle) => {
+                if handle.is_borrowed() {
+                    return Err(EncodeError::SecretBorrowed);
+                }
                 if !handle.is_present() {
                     return Err(EncodeError::SecretAlreadyConsumed);
                 }

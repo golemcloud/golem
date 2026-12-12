@@ -132,6 +132,9 @@ type Secret[T any] struct {
 // ErrSecretMoved reports a received secret used after it was handed on.
 var ErrSecretMoved = errors.New("golem: the secret was moved to another agent")
 
+// ErrSecretBorrowed reports a transfer while a host call borrows the secret.
+var ErrSecretBorrowed = errors.New("golem: the secret has a pending host call")
+
 // Get reads the secret's current plaintext from the host and returns it.
 // Because it re-reads on every call, a rotated secret is observed rather than a
 // stale snapshot. A secret that is unavailable, whose version is gone, or that
