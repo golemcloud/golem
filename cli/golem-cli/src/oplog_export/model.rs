@@ -404,6 +404,8 @@ pub enum OmittedReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaLessRpcValueRef {
+    /// The agent whose entry the item names.
+    pub agent_id: AgentId,
     pub index: u64,
     pub path: String,
 }
@@ -422,6 +424,8 @@ pub enum HostPayloadDirection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostTypeMismatchRef {
+    /// The agent whose entry the item names.
+    pub agent_id: AgentId,
     pub index: u64,
     pub direction: HostPayloadDirection,
 }
@@ -502,6 +506,8 @@ impl<T> CoverageList<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OmittedEntryRef {
+    /// The agent whose entry the item names.
+    pub agent_id: AgentId,
     pub index: u64,
     pub kind: String,
     pub size: u64,
@@ -512,6 +518,8 @@ pub struct OmittedEntryRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartUnknownRef {
+    /// The agent whose entry the item names.
+    pub agent_id: AgentId,
     pub index: u64,
     pub start_index: u64,
 }

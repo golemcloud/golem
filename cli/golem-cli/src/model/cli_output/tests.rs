@@ -5047,40 +5047,53 @@ fn arb_agent_oplog_export_coverage() -> OutputDocumentStrategy {
         (
             arb_coverage_list(
                 (
+                    arb_agent_id(),
                     arb_small_u64(),
                     "[A-Za-z]{1,24}",
                     arb_small_u64(),
                     any::<bool>(),
                 )
-                    .prop_map(|(index, kind, size, too_large)| OmittedEntryRef {
-                        index,
-                        kind,
-                        size,
-                        reason: if too_large {
-                            OmittedReason::TooLarge
-                        } else {
-                            OmittedReason::HydrationFailed
-                        },
+                    .prop_map(|(agent_id, index, kind, size, too_large)| {
+                        OmittedEntryRef {
+                            agent_id,
+                            index,
+                            kind,
+                            size,
+                            reason: if too_large {
+                                OmittedReason::TooLarge
+                            } else {
+                                OmittedReason::HydrationFailed
+                            },
+                        }
                     }),
             ),
+            arb_coverage_list((arb_agent_id(), arb_small_u64(), arb_small_u64()).prop_map(
+                |(agent_id, index, start_index)| StartUnknownRef {
+                    agent_id,
+                    index,
+                    start_index,
+                },
+            )),
             arb_coverage_list(
-                (arb_small_u64(), arb_small_u64())
-                    .prop_map(|(index, start_index)| StartUnknownRef { index, start_index }),
+                (arb_agent_id(), arb_small_u64(), "[a-zA-Z.]{1,24}").prop_map(
+                    |(agent_id, index, path)| SchemaLessRpcValueRef {
+                        agent_id,
+                        index,
+                        path,
+                    },
+                ),
             ),
-            arb_coverage_list(
-                (arb_small_u64(), "[a-zA-Z.]{1,24}")
-                    .prop_map(|(index, path)| SchemaLessRpcValueRef { index, path }),
-            ),
-            arb_coverage_list(
-                (arb_small_u64(), any::<bool>()).prop_map(|(index, request)| HostTypeMismatchRef {
+            arb_coverage_list((arb_agent_id(), arb_small_u64(), any::<bool>()).prop_map(
+                |(agent_id, index, request)| HostTypeMismatchRef {
+                    agent_id,
                     index,
                     direction: if request {
                         HostPayloadDirection::Request
                     } else {
                         HostPayloadDirection::Response
                     },
-                }),
-            ),
+                },
+            )),
             any::<bool>(),
         )
             .prop_map(

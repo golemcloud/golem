@@ -217,6 +217,7 @@ pub fn export_failure(error: &anyhow::Error) -> Option<(&'static str, String, Ma
         }
         OplogExportError::StaleCursor => ("stale-cursor", Map::new()),
         OplogExportError::RootChanged
+        | OplogExportError::RootUnavailable
         | OplogExportError::CreateTooLarge { .. }
         | OplogExportError::CreateMissing
         | OplogExportError::ReadFailed { .. }

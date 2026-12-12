@@ -14,9 +14,11 @@
 
 //! The export: drives the obfuscator over the oplog reads of one agent.
 //!
-//! The export pins the root agent by the `instance_id` of its `Create` entry, renders the oplog
-//! page by page and checks the root again at the end, so a report never mixes two incarnations of
-//! an agent. Each page is written to the sink before the next read.
+//! The export pins the root agent by the `instance_id` of its `Create` entry and sends it as the
+//! expected fingerprint on every later read, so a report never mixes two incarnations of an
+//! agent. The server answers a read of another incarnation as a missing agent; one read of the
+//! `Create` entry without a fingerprint then tells a replaced agent apart from one that the reader
+//! can no longer read. Each page is written to the sink before the next read.
 //!
 //! A bounded report, [`export_oplog_range`], reads one closed range of the oplog within one scan
 //! allowance of the server, and builds the whole report in memory: it fails instead of returning
@@ -61,7 +63,8 @@ pub struct OplogRangePage {
     pub scan: OplogScan,
 }
 
-/// The two oplog reads of the export.
+/// The oplog reads of the export. With `expected_fingerprint`, the server answers a read of
+/// another incarnation of the agent as a missing agent.
 #[async_trait]
 pub trait OplogReads: Send + Sync {
     /// Reads one page. A read with a query never sends `from`.
@@ -71,6 +74,7 @@ pub trait OplogReads: Send + Sync {
         count: u64,
         cursor: Option<&OplogCursor>,
         query: Option<&str>,
+        expected_fingerprint: Option<Uuid>,
     ) -> anyhow::Result<OplogPage>;
 
     /// Reads one page of the range from `from` to `to`, inclusive, within `allowance`, or
@@ -83,6 +87,7 @@ pub trait OplogReads: Send + Sync {
         count: u64,
         cursor: Option<&OplogCursor>,
         allowance: Option<OplogScanAllowance>,
+        expected_fingerprint: Option<Uuid>,
     ) -> anyhow::Result<OplogRangePage>;
 
     /// Reads the full form of one entry that a page omitted.
@@ -90,7 +95,20 @@ pub trait OplogReads: Send + Sync {
         &self,
         oplog_index: u64,
         component_revision: ComponentRevision,
+        expected_fingerprint: Option<Uuid>,
     ) -> anyhow::Result<PublicOplogEntryWithIndex>;
+}
+
+/// `true` when the server refused a read or did not find the agent. The export never tells the
+/// two apart: a denied agent answers like an unknown agent, and a read of another incarnation
+/// than the expected one answers as not found.
+pub fn is_unavailable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<OplogExportError>(),
+            Some(OplogExportError::ReadFailed { status: 403 | 404 })
+        )
+    })
 }
 
 /// The default largest omitted entry, in bytes, that an export reads in full.
@@ -120,6 +138,10 @@ pub trait OplogExportSink {
 pub enum OplogExportError {
     #[error("The agent was deleted and created again during the export")]
     RootChanged,
+    /// A read of the pinned agent found no agent, and a read without the fingerprint did not
+    /// find another incarnation: the agent was deleted, or the reader may no longer read it.
+    #[error("The agent can no longer be read during the export")]
+    RootUnavailable,
     #[error(
         "The Create entry of the agent has {size} bytes, more than --max-entry-bytes ({max_entry_bytes})"
     )]
@@ -184,12 +206,30 @@ pub struct OplogExportSession<R: OplogReads> {
 impl<R: OplogReads> OplogExportSession<R> {
     /// Reads the `Create` entry of the agent and pins the root to its `instance_id`. The root
     /// reference holds the agent ID and the agent type name of the `Create` entry.
+    ///
+    /// With `expected_fingerprint`, the read of the `Create` entry sends it. When that read finds
+    /// no agent, `pin` fails with [`OplogExportError::RootChanged`] when another incarnation
+    /// exists, and with [`OplogExportError::RootUnavailable`] otherwise.
     pub async fn pin(
         reads: R,
         key: &'static TokenKey,
         options: OplogExportOptions,
+        expected_fingerprint: Option<Uuid>,
     ) -> anyhow::Result<Self> {
-        let (create, last_index) = read_create(&reads, options.max_entry_bytes).await?;
+        let (create, last_index) =
+            match read_create(&reads, options.max_entry_bytes, expected_fingerprint).await {
+                Ok(create) => create,
+                Err(error) => {
+                    return Err(match expected_fingerprint {
+                        Some(expected) if is_unavailable(&error) => {
+                            confirm(&reads, expected, options.max_entry_bytes)
+                                .await
+                                .into()
+                        }
+                        _ => error,
+                    });
+                }
+            };
         let own_agent = OwnAgent {
             agent_id: create.agent_id,
             agent_type: create.agent_type_name,
@@ -231,12 +271,16 @@ impl<R: OplogReads> OplogExportSession<R> {
         OplogExportCoverage::new(notes)
     }
 
-    /// Fails with [`OplogExportError::RootChanged`] when the `Create` entry has another
-    /// `instance_id` than at the pin. A failed read fails too.
-    pub async fn check_root(&self) -> anyhow::Result<()> {
-        let (create, _) = read_create(&self.reads, self.options.max_entry_bytes).await?;
-        self.check_fingerprint(create.instance_id)?;
-        Ok(())
+    /// The error of a failed page read: the result of the confirmation read when the read found
+    /// no agent, else `error`.
+    async fn page_failed(&self, error: anyhow::Error) -> anyhow::Error {
+        if is_unavailable(&error) {
+            confirm(&self.reads, self.fingerprint, self.options.max_entry_bytes)
+                .await
+                .into()
+        } else {
+            error
+        }
     }
 
     /// Fails with [`OplogExportError::RootChanged`] when `fingerprint`, such as the one of the
@@ -248,7 +292,8 @@ impl<R: OplogReads> OplogExportSession<R> {
         Ok(())
     }
 
-    /// Reads and renders one page.
+    /// Reads and renders one page of the pinned incarnation. When the read finds no agent, it
+    /// fails with [`OplogExportError::RootChanged`] or [`OplogExportError::RootUnavailable`].
     pub async fn render_page(
         &mut self,
         from: Option<u64>,
@@ -256,7 +301,14 @@ impl<R: OplogReads> OplogExportSession<R> {
         count: u64,
         query: Option<&str>,
     ) -> anyhow::Result<RenderedPage> {
-        let page = self.reads.read_page(from, count, cursor, query).await?;
+        let page = match self
+            .reads
+            .read_page(from, count, cursor, query, Some(self.fingerprint))
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => return Err(self.page_failed(error).await),
+        };
         let mut coverage = self.empty_coverage();
         let mut entries = Vec::with_capacity(page.entries.len());
         for page_entry in page.entries {
@@ -293,7 +345,7 @@ impl<R: OplogReads> OplogExportSession<R> {
         let reason = if omitted.size <= self.options.max_entry_bytes {
             match self
                 .reads
-                .read_entry(index, omitted.component_revision)
+                .read_entry(index, omitted.component_revision, Some(self.fingerprint))
                 .await
             {
                 Ok(entry) => return self.render_full(&entry, coverage).await,
@@ -313,6 +365,7 @@ impl<R: OplogReads> OplogExportSession<R> {
             self.start_functions.insert(index, None);
         }
         coverage.hydration_failures.push(OmittedEntryRef {
+            agent_id: self.ctx.own_agent().agent_id,
             index,
             kind: omitted.entry_type.clone(),
             size: omitted.size,
@@ -345,9 +398,11 @@ impl<R: OplogReads> OplogExportSession<R> {
         if rendered.provenance_unknown
             && let Some(start_index) = start_index
         {
-            coverage
-                .start_unknown
-                .push(StartUnknownRef { index, start_index });
+            coverage.start_unknown.push(StartUnknownRef {
+                agent_id: self.ctx.own_agent().agent_id,
+                index,
+                start_index,
+            });
         }
         for value in rendered.schema_less_rpc_values {
             coverage.schema_less_rpc_values.push(value);
@@ -369,7 +424,11 @@ impl<R: OplogReads> OplogExportSession<R> {
     }
 
     async fn read_start_function(&self, start_index: u64) -> Option<String> {
-        let page = match self.reads.read_page(Some(start_index), 1, None, None).await {
+        let page = match self
+            .reads
+            .read_page(Some(start_index), 1, None, None, Some(self.fingerprint))
+            .await
+        {
             Ok(page) => page,
             Err(error) => {
                 tracing::debug!(
@@ -388,7 +447,11 @@ impl<R: OplogReads> OplogExportSession<R> {
                     && omitted.size <= self.options.max_entry_bytes =>
             {
                 self.reads
-                    .read_entry(start_index, omitted.component_revision)
+                    .read_entry(
+                        start_index,
+                        omitted.component_revision,
+                        Some(self.fingerprint),
+                    )
                     .await
                     .ok()?
             }
@@ -403,13 +466,31 @@ impl<R: OplogReads> OplogExportSession<R> {
     }
 }
 
+/// The answer of the confirmation read after a read with `expected` found no agent: one read of
+/// the `Create` entry without a fingerprint. The agent was replaced exactly when that read
+/// succeeds with another `instance_id`; every other result means that the agent is unavailable,
+/// so a reader that may not read the agent never learns more than a plain read tells.
+pub async fn confirm<R: OplogReads>(
+    reads: &R,
+    expected: Uuid,
+    max_entry_bytes: u64,
+) -> OplogExportError {
+    match read_create(reads, max_entry_bytes, None).await {
+        Ok((create, _)) if create.instance_id != expected => OplogExportError::RootChanged,
+        _ => OplogExportError::RootUnavailable,
+    }
+}
+
 /// Reads the `Create` entry at index 1 and returns its `instance_id`, the agent ID and the last
 /// index of the oplog.
 async fn read_create<R: OplogReads>(
     reads: &R,
     max_entry_bytes: u64,
+    expected_fingerprint: Option<Uuid>,
 ) -> anyhow::Result<(Box<CreateParams>, u64)> {
-    let page = reads.read_page(Some(1), 1, None, None).await?;
+    let page = reads
+        .read_page(Some(1), 1, None, None, expected_fingerprint)
+        .await?;
     let last_index = page.last_index;
     let entry = match page.entries.into_iter().next() {
         Some(PublicOplogPageEntry::Included(entry)) => entry,
@@ -423,7 +504,9 @@ async fn read_create<R: OplogReads>(
                 }
                 .into());
             }
-            reads.read_entry(1, omitted.component_revision).await?
+            reads
+                .read_entry(1, omitted.component_revision, expected_fingerprint)
+                .await?
         }
         _ => return Err(OplogExportError::CreateMissing.into()),
     };
@@ -436,7 +519,7 @@ async fn read_create<R: OplogReads>(
 }
 
 /// Exports the oplog of one agent into the sink: the header, every entry from `options.from`
-/// or of `options.query` in index order, then, after a final root check, the coverage.
+/// or of `options.query` in index order, then the coverage.
 pub async fn export_oplog<R: OplogReads>(
     reads: R,
     key: &'static TokenKey,
@@ -446,7 +529,7 @@ pub async fn export_oplog<R: OplogReads>(
     let from = options.from;
     let query = options.query.clone();
     let page_size = options.page_size;
-    let mut session = OplogExportSession::pin(reads, key, options).await?;
+    let mut session = OplogExportSession::pin(reads, key, options, None).await?;
     sink.header(&session.header())?;
 
     let mut coverage = session.empty_coverage();
@@ -465,7 +548,6 @@ pub async fn export_oplog<R: OplogReads>(
         }
     }
 
-    session.check_root().await?;
     sink.coverage(&coverage)
 }
 
@@ -486,7 +568,7 @@ pub struct OplogRange {
 /// `document_bytes` is the size of the document of a report, with its newline. When the report
 /// cannot fit in `limit_bytes`, the export fails with [`OplogExportError::OutputTooLarge`] and
 /// does no more reads: after each entry it compares a lower bound of the size with the limit,
-/// and after the last read the exact size. The root is checked again after the size.
+/// and after the last read the exact size.
 pub async fn export_oplog_range<R: OplogReads>(
     reads: R,
     key: &'static TokenKey,
@@ -500,7 +582,7 @@ pub async fn export_oplog_range<R: OplogReads>(
         return Err(OplogExportError::RangeInvalid { from, to }.into());
     }
     let page_size = options.page_size;
-    let mut session = OplogExportSession::pin(reads, key, options).await?;
+    let mut session = OplogExportSession::pin(reads, key, options, None).await?;
     if to > session.last_index {
         return Err(OplogExportError::RangePastEnd {
             to,
@@ -528,10 +610,21 @@ pub async fn export_oplog_range<R: OplogReads>(
     // The first index that the next page may hold.
     let mut position = from;
     loop {
-        let page = session
+        let page = match session
             .reads
-            .read_range_page(from, to, page_size, cursor.as_ref(), allowance)
-            .await?;
+            .read_range_page(
+                from,
+                to,
+                page_size,
+                cursor.as_ref(),
+                allowance,
+                Some(session.fingerprint),
+            )
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => return Err(session.page_failed(error).await),
+        };
         let granted = match allowance {
             Some(allowance) => OplogScanAllowance {
                 entries: allowance.entries.min(page.scan.limit.entries),
@@ -597,7 +690,6 @@ pub async fn export_oplog_range<R: OplogReads>(
         }
         .into());
     }
-    session.check_root().await?;
     Ok(report)
 }
 

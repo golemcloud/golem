@@ -3160,12 +3160,18 @@
     "OplogExportOmittedEntryRef": {
       "type": "object",
       "required": [
+        "agentId",
         "index",
         "kind",
         "size",
         "reason"
       ],
       "properties": {
+        "agentId": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The agent whose entry the item names, in clear and without its agent type."
+        },
         "index": {
           "type": "integer",
           "minimum": 0
@@ -3186,10 +3192,16 @@
     "OplogExportStartUnknownRef": {
       "type": "object",
       "required": [
+        "agentId",
         "index",
         "startIndex"
       ],
       "properties": {
+        "agentId": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The agent whose entry the item names, in clear and without its agent type."
+        },
         "index": {
           "type": "integer",
           "minimum": 0
@@ -3204,10 +3216,16 @@
     "OplogExportSchemaLessRpcValueRef": {
       "type": "object",
       "required": [
+        "agentId",
         "index",
         "path"
       ],
       "properties": {
+        "agentId": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The agent whose entry the item names, in clear and without its agent type."
+        },
         "index": {
           "type": "integer",
           "minimum": 0
@@ -3222,10 +3240,16 @@
       "type": "object",
       "description": "A payload of a known host function whose type differs from the type that the CLI expects. The whole payload is tokens.",
       "required": [
+        "agentId",
         "index",
         "direction"
       ],
       "properties": {
+        "agentId": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The agent whose entry the item names, in clear and without its agent type."
+        },
         "index": {
           "type": "integer",
           "minimum": 0

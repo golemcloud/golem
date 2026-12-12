@@ -54,7 +54,7 @@ Rules:
 - Agent references are in clear in an `agent` node `{ agentId, agentType? }`, shown as `Type[<uuid>]` or as the UUID alone. Only the own references of the exported agent (the header `root` and its own `Create.agentId`) carry the agent type, from its `Create` entry. Every other reference holds the agent ID only. A UUID without the layout of a Golem agent ID stays a `str` token.
 - The report holds only the named agent.
 - Tokens are equal only inside one export or one `--serve` session. Do not compare two reports by their tokens.
-- The `--keep-*` flags and `--max-entry-bytes` need `--obfuscate`. `--omit-payloads` and `--page` cannot be used with it, so there is no paged obfuscated export. `--serve --obfuscate` works; a served page that answers HTTP 409 means that the agent was created again, so start the viewer again.
+- The `--keep-*` flags and `--max-entry-bytes` need `--obfuscate`. `--omit-payloads` and `--page` cannot be used with it, so there is no paged obfuscated export. `--serve --obfuscate` works; a served page that answers HTTP 409 means that the agent was created again, so start the viewer again; HTTP 404 means that the agent was deleted or that you may no longer read it.
 - The user who exports reads the raw oplog with the `oplog : read` permission. Obfuscation protects the shared report, not the read.
 
 ### Output

@@ -213,7 +213,8 @@ fn coverage_lines(coverage: &OplogExportCoverage) -> Vec<String> {
     let mut lines = vec![format_message_highlight("COVERAGE")];
     push_list(&mut lines, "omitted entries", hydration_failures, |item| {
         format!(
-            "#{:0>5} {} ({} bytes, {})",
+            "{} #{:0>5} {} ({} bytes, {})",
+            item.agent_id,
             item.index,
             item.kind,
             item.size,
@@ -221,19 +222,29 @@ fn coverage_lines(coverage: &OplogExportCoverage) -> Vec<String> {
         )
     });
     push_list(&mut lines, "unknown Start", start_unknown, |item| {
-        format!("#{:0>5} (Start #{:0>5})", item.index, item.start_index)
+        format!(
+            "{} #{:0>5} (Start #{:0>5})",
+            item.agent_id, item.index, item.start_index
+        )
     });
     push_list(
         &mut lines,
         "schema-less RPC values",
         schema_less_rpc_values,
-        |item| format!("#{:0>5} {}", item.index, item.path),
+        |item| format!("{} #{:0>5} {}", item.agent_id, item.index, item.path),
     );
     push_list(
         &mut lines,
         "host payloads with another type",
         host_type_mismatches,
-        |item| format!("#{:0>5} {}", item.index, serde_text(&item.direction)),
+        |item| {
+            format!(
+                "{} #{:0>5} {}",
+                item.agent_id,
+                item.index,
+                serde_text(&item.direction)
+            )
+        },
     );
     for note in notes {
         lines.push(format!("{PAD}note: {note}"));
@@ -726,11 +737,16 @@ mod tests {
         }
     }
 
+    fn coverage_agent() -> golem_common::model::AgentId {
+        golem_common::model::AgentId(uuid::Uuid::from_u128(0xa9e17))
+    }
+
     #[test]
     fn coverage_renders_every_list_with_discovered_and_notes() {
         let mut coverage = OplogExportCoverage::new(vec!["NOTE-TEXT".into()]);
         coverage.hydration_failures = CoverageList {
             shown: vec![OmittedEntryRef {
+                agent_id: coverage_agent(),
                 index: 11,
                 kind: "Start".into(),
                 size: 99,
@@ -740,6 +756,7 @@ mod tests {
         };
         coverage.start_unknown = CoverageList {
             shown: vec![StartUnknownRef {
+                agent_id: coverage_agent(),
                 index: 12,
                 start_index: 3,
             }],
@@ -747,6 +764,7 @@ mod tests {
         };
         coverage.schema_less_rpc_values = CoverageList {
             shown: vec![SchemaLessRpcValueRef {
+                agent_id: coverage_agent(),
                 index: 13,
                 path: "request.input".into(),
             }],
@@ -754,6 +772,7 @@ mod tests {
         };
         coverage.host_type_mismatches = CoverageList {
             shown: vec![HostTypeMismatchRef {
+                agent_id: coverage_agent(),
                 index: 14,
                 direction: HostPayloadDirection::Response,
             }],

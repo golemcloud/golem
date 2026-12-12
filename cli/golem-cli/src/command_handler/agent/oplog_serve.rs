@@ -145,6 +145,8 @@ const EXPORT_FAILED_TEXT: &str = "The export of the agent failed.";
 const ROOT_CHANGED_TEXT: &str =
     "The agent was deleted and created again. Restart the viewer to read the new agent.";
 
+const ROOT_UNAVAILABLE_TEXT: &str = "The agent can no longer be read.";
+
 #[handler]
 async fn viewer_page(server: Data<&Arc<OplogViewerServer>>) -> Html<String> {
     Html(server.page.clone())
@@ -171,12 +173,10 @@ async fn oplog_page(
 
     if let Some(export) = &server.export {
         let mut session = export.lock().await;
-        session.check_root().await.map_err(export_error)?;
         let page = session
             .render_page(params.from, cursor.as_ref(), count, query.as_deref())
             .await
             .map_err(export_error)?;
-        session.check_root().await.map_err(export_error)?;
         return Ok(Json(OplogPage::Export(OplogExportPageResponse {
             entries: page.entries,
             next: page.next,
@@ -298,6 +298,9 @@ fn export_error(error: anyhow::Error) -> poem::Error {
         Some(OplogExportError::RootChanged) => {
             poem::Error::from_string(ROOT_CHANGED_TEXT, StatusCode::CONFLICT)
         }
+        Some(OplogExportError::RootUnavailable) => {
+            poem::Error::from_string(ROOT_UNAVAILABLE_TEXT, StatusCode::NOT_FOUND)
+        }
         Some(error) => poem::Error::from_string(error.to_string(), StatusCode::BAD_GATEWAY),
         None => poem::Error::from_string(EXPORT_FAILED_TEXT, StatusCode::BAD_GATEWAY),
     }
@@ -321,7 +324,7 @@ pub async fn serve_oplog_export_viewer(
         environment_id,
         agent_id,
     };
-    let session = OplogExportSession::pin(reads, TokenKey::process(), options).await?;
+    let session = OplogExportSession::pin(reads, TokenKey::process(), options, None).await?;
     let page = render_oplog_live_export_viewer_html(&OplogLiveExportViewerDocument {
         mode: OplogViewerMode::LiveExport,
         header: session.header(),

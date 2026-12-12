@@ -1009,8 +1009,8 @@ async fn oplog_export_hides_customer_data() {
     assert!(html_path.is_file());
 
     // A root that is deleted and created again during a one-shot export fails the export, and
-    // the existing page stays unchanged. The proxy holds the second read of the `Create` entry,
-    // the final root check, until the agent is recreated.
+    // the existing page stays unchanged. The proxy holds the second page read, which sends the
+    // fingerprint of the pinned root, until the agent is recreated.
     let outputs = ctx
         .cli_with_env(
             [
@@ -1039,16 +1039,16 @@ async fn oplog_export_hides_customer_data() {
     };
     let files_before = report_files();
     ctx.add_env_var("GOLEM_HTTP_BATCH_SIZE", "2");
-    let is_create_read = |request: &str| {
+    let is_pinned_next_page = |request: &str| {
         request
             .split_whitespace()
             .nth(1)
             .and_then(|uri| uri.split('?').next())
             .is_some_and(|path| path.ends_with("/oplog"))
-            && query_param(request, "from") == Some("1")
-            && query_param(request, "count") == Some("1")
+            && query_param(request, "cursor").is_some()
+            && query_param(request, "expectedFingerprint").is_some()
     };
-    let (held, release) = proxy.hold(is_create_read, 1);
+    let (held, release) = proxy.hold(is_pinned_next_page, 0);
     let failed_export = ctx.cli([
         cmd::AGENT,
         "oplog",
@@ -1062,7 +1062,7 @@ async fn oplog_export_hides_customer_data() {
     let recreate = async {
         tokio::time::timeout(std::time::Duration::from_secs(300), held)
             .await
-            .expect("the export never read the Create entry a second time")
+            .expect("the export never read a second page")
             .unwrap();
         let outputs = ctx
             .cli([flag::YES, cmd::AGENT, "delete", RECREATED_PROBE])
@@ -1250,12 +1250,16 @@ async fn oplog_export_serves_obfuscated_pages() {
     let response = get(&format!("{url}api/agent")).await;
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
 
-    // A failed read answers a fixed text: the read of a deleted agent quotes its ID upstream.
+    // A failed read answers a fixed text: the read of a deleted agent quotes its ID upstream. A
+    // page read of the deleted agent finds no agent, and the status read fails upstream.
     let outputs = ctx.cli([flag::YES, cmd::AGENT, "delete", PROBE]).await;
     assert!(outputs.success_or_dump());
-    for endpoint in ["api/oplog?count=2", "api/agent"] {
+    for (endpoint, status) in [
+        ("api/oplog?count=2", reqwest::StatusCode::NOT_FOUND),
+        ("api/agent", reqwest::StatusCode::BAD_GATEWAY),
+    ] {
         let response = get(&format!("{url}{endpoint}")).await;
-        assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(response.status(), status, "{endpoint}");
         assert_no_leak(&response.text().await.unwrap(), &forbidden, endpoint);
     }
     let outputs = ctx

@@ -1747,6 +1747,7 @@ fn rpc_generic_values_reported() {
     assert_eq!(
         out.schema_less_rpc_values,
         vec![crate::oplog_export::model::SchemaLessRpcValueRef {
+            agent_id: own_agent().agent_id,
             index: 5,
             path: "request.input".into()
         }]
@@ -3909,6 +3910,7 @@ fn host_type_mismatch_is_listed() {
     assert_eq!(
         mismatched.host_type_mismatches,
         vec![HostTypeMismatchRef {
+            agent_id: own_agent().agent_id,
             index: 8,
             direction: HostPayloadDirection::Response,
         }]

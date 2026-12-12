@@ -44,6 +44,7 @@ use golem_common::model::oplog::{OplogCursor, OplogScanAllowance, PublicOplogEnt
 use jiff::Timestamp;
 use std::path::PathBuf;
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// The oplog reads of one agent through the worker service.
 pub struct RestOplogReads {
@@ -60,6 +61,7 @@ impl OplogReads for RestOplogReads {
         count: u64,
         cursor: Option<&OplogCursor>,
         query: Option<&str>,
+        expected_fingerprint: Option<Uuid>,
     ) -> anyhow::Result<OplogPage> {
         let clients = self.ctx.golem_clients().await.map_err(read_failed)?;
         let response = clients
@@ -73,7 +75,7 @@ impl OplogReads for RestOplogReads {
                 query,
                 // An export never asks for claims.
                 None,
-                None,
+                expected_fingerprint.as_ref(),
                 None,
                 None,
                 None,
@@ -95,6 +97,7 @@ impl OplogReads for RestOplogReads {
         count: u64,
         cursor: Option<&OplogCursor>,
         allowance: Option<OplogScanAllowance>,
+        expected_fingerprint: Option<Uuid>,
     ) -> anyhow::Result<OplogRangePage> {
         let clients = self.ctx.golem_clients().await.map_err(read_failed)?;
         let response = clients
@@ -108,7 +111,7 @@ impl OplogReads for RestOplogReads {
                 None,
                 // An export never asks for claims.
                 None,
-                None,
+                expected_fingerprint.as_ref(),
                 Some(to),
                 allowance.map(|allowance| allowance.entries),
                 allowance.map(|allowance| allowance.millis),
@@ -128,6 +131,7 @@ impl OplogReads for RestOplogReads {
         &self,
         oplog_index: u64,
         component_revision: ComponentRevision,
+        expected_fingerprint: Option<Uuid>,
     ) -> anyhow::Result<PublicOplogEntryWithIndex> {
         let clients = self.ctx.golem_clients().await.map_err(read_failed)?;
         Ok(clients
@@ -139,7 +143,7 @@ impl OplogReads for RestOplogReads {
                 Some(component_revision.into()),
                 // An export never asks for claims.
                 None,
-                None,
+                expected_fingerprint.as_ref(),
             )
             .await
             .map_service_error()

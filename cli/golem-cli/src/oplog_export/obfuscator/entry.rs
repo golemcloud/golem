@@ -94,6 +94,7 @@ pub fn render_entry(
             .rpc_values
             .into_iter()
             .map(|path| SchemaLessRpcValueRef {
+                agent_id: ctx.own_agent().agent_id,
                 index,
                 path: path.to_string(),
             })
@@ -101,7 +102,11 @@ pub fn render_entry(
         host_type_mismatches: walker
             .host_type_mismatches
             .into_iter()
-            .map(|direction| HostTypeMismatchRef { index, direction })
+            .map(|direction| HostTypeMismatchRef {
+                agent_id: ctx.own_agent().agent_id,
+                index,
+                direction,
+            })
             .collect(),
     }
 }
