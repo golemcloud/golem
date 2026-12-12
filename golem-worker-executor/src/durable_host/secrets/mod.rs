@@ -16,10 +16,13 @@ pub(crate) mod disguise;
 pub(crate) mod resolver;
 pub mod types;
 
+use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::context::OperatorBypass;
 use crate::durable_host::authorization::targets::secret_target;
+use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
 use crate::durable_host::concurrent::{
-    CallReplayOutcome, DurableCallSession, NotCancellable, ResolvedCall,
+    AccessClaimOptions, AccessorContext, DeferredCallReplayOutcome, DurableCallSession,
+    NotCancellable, access_invocation_id,
 };
 use crate::durable_host::durability::HostFailureKind;
 use crate::durable_host::secrets::types::SecretEntry;
@@ -29,6 +32,7 @@ use crate::preview2::golem::secrets::types as secret_types;
 use crate::preview2::golem::secrets::types::{SecretError, SecretId, SecretMetadata};
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
+use golem_common::model::RetryProperties;
 use golem_common::model::agent_secret::{
     AgentSecretReadMode, AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
@@ -51,7 +55,7 @@ use golem_schema::schema::wit::wire::{HostSecretWithStore, SchemaValueTree};
 use golem_schema::schema::wit::{SecretHandleRep, SecretResolver, decode_graph, encode_value_with};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
-use wasmtime::component::{Accessor, Resource};
+use wasmtime::component::{Accessor, HasSelf, Resource};
 
 use crate::durable_host::schema_value_stream::CoreTypesHost;
 
@@ -272,45 +276,53 @@ pub(crate) async fn secret_hold_targets_for_value(
     .await
 }
 
-impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
-    async fn secret_reveal_denial(
-        &mut self,
-        entry: &SecretEntry,
-    ) -> Result<Option<SecretRevealError>, WorkerExecutorError> {
-        let config_key = match canonical_config_key(entry) {
-            Ok(config_key) => config_key,
-            Err(error) => return Ok(Some(error)),
-        };
-        if self.entity_invocation_scope().is_some_and(|scope| {
-            !scope
-                .activation()
-                .policy()
-                .secret_keys_revealable()
-                .contains(&config_key)
-        }) {
-            return Ok(Some(SecretRevealError::Unavailable(format!(
-                "Entity invocation is not allowed to reveal secret config key {config_key}"
-            ))));
-        }
-
-        let denied = match resolver::permission_target(
-            self.state.environment_state_service.as_ref(),
-            self.owner_component_metadata().environment_id,
-            entry,
-            SecretVerb::Reveal,
-        )
-        .await?
-        {
-            Ok((target, bypass)) => self
-                .authorize_live_permissions_with(&[target], bypass)
-                .await?
-                .err()
-                .map(|_| permission_denied()),
-            Err(error) => Some(error),
-        };
-        Ok(denied)
+async fn secret_reveal_denial<Ctx: WorkerCtx>(
+    access: &mut impl InitiationAccess<Ctx>,
+    entry: &SecretEntry,
+) -> Result<Option<SecretRevealError>, WorkerExecutorError> {
+    let config_key = match canonical_config_key(entry) {
+        Ok(config_key) => config_key,
+        Err(error) => return Ok(Some(error)),
+    };
+    let scope_key = config_key.clone();
+    let (scope_denied, service, environment, suppressed) = access
+        .window(move |ctx| {
+            (
+                ctx.entity_invocation_scope().is_some_and(|scope| {
+                    !scope
+                        .activation()
+                        .policy()
+                        .secret_keys_revealable()
+                        .contains(&scope_key)
+                }),
+                ctx.state.environment_state_service.clone(),
+                ctx.owner_component_metadata().environment_id,
+                ctx.state.durability_is_suppressed() && !ctx.state.is_live(),
+            )
+        })
+        .await?;
+    if scope_denied {
+        return Ok(Some(SecretRevealError::Unavailable(format!(
+            "Entity invocation is not allowed to reveal secret config key {config_key}"
+        ))));
     }
+    Ok(match resolver::permission_target(service.as_ref(), environment, entry, SecretVerb::Reveal)
+        .await?
+    {
+        Ok(_) if suppressed => None,
+        Ok((target, bypass)) => {
+            crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation_with(
+                access, &[target], bypass,
+            )
+            .await?
+            .err()
+            .map(|_| permission_denied())
+        }
+        Err(error) => Some(error),
+    })
+}
 
+impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) async fn secret_holds_allowed_for_value(
         &mut self,
         value: &SchemaValue,
@@ -435,13 +447,19 @@ impl<Ctx: WorkerCtx> secret_types::Host for DurableWorkerCtx<Ctx> {
     }
 }
 
-impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
+impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> reveal::HostWithStore<U>
+    for HasSelf<DurableWorkerCtx<Ctx>>
+{
     async fn reveal(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         s: Resource<SecretHandleRep>,
         expected: golem_schema::schema::wit::wire::SchemaGraph,
     ) -> anyhow::Result<Result<SchemaValueTree, SecretError>> {
-        let entry = secret_entry(self, &s)?.clone();
+        let entry = with_import_access(accessor, |mut access| {
+            Ok::<_, anyhow::Error>(secret_entry(access.get(), &s)?.clone())
+        })?;
         let expected_graph = match decode_graph(&expected) {
             Ok(graph) => graph,
             Err(error) => {
@@ -454,211 +472,309 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
             identity: entry.identity(),
             expected_type: expected_graph.clone(),
         };
-        let begun = DurableCallSession::<GolemSecretsReveal, NotCancellable>::begin(
-            self,
-            DurableFunctionType::ReadRemote,
-        )
-        .await?;
-
-        let (mut handle, mut denied) = match begun.resolve(self).await? {
-            ResolvedCall::Live(begun) => {
-                let denied = self.secret_reveal_denial(&entry).await?;
-                let handle = begun.start_live(self, request.clone()).await?;
-                (handle, denied)
-            }
-            ResolvedCall::Replay(mut handle) => {
-                let recorded = handle.recorded_request(self).await?;
-                if recorded != request {
-                    return Err(handle.trap(WorkerExecutorError::unexpected_oplog_entry(
-                        handle.start_index(),
-                        "matching secret identity and expected type",
-                        "different secret reveal request",
-                    )));
-                }
-                (handle, None)
-            }
-        };
-
-        let mut live_secret = None;
-        let response = 'reveal: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'reveal replayed,
-                    CallReplayOutcome::Incomplete(live) => {
-                        handle = live;
-                        denied = self
-                            .secret_reveal_denial(&entry)
-                            .await
-                            .map_err(|error| handle.trap(error))?;
-                    }
-                }
-            }
-
-            if let Some(error) = denied {
-                break 'reveal handle
-                    .complete(
-                        self,
-                        HostResponseSecretRevealed {
-                            secret_id: entry.secret_id.0,
-                            resolved_at: entry.resolved_at.into(),
-                            result: Err(error),
-                            audit: SecretRevealAudit {
-                                calling_agent: self.owned_agent_id.agent_id,
-                                config_key: None,
-                                timestamp: jiff::Timestamp::now().into(),
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (service, environment, calling_agent, captured, activity) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                (
+                    ctx.state.environment_state_service.clone(),
+                    ctx.owner_component_metadata().environment_id,
+                    ctx.owned_agent_id.agent_id,
+                    ctx.attribution.capture(),
+                    ctx.tail_work_tracker().activity(),
+                )
+            });
+        let (send, receive) = tokio::sync::oneshot::channel();
+        accessor.spawn(async move |accessor| {
+            let future = async move {
+                let _activity = activity;
+                let result = async {
+                    let (decide, decision) = tokio::sync::oneshot::channel();
+                    let initial_entry = entry.clone();
+                    let initial_request = request.clone();
+                    let mut handle: DurableCallSession<GolemSecretsReveal, NotCancellable> =
+                        DurableCallSession::start_access_with_options_and_builder(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::ReadRemote,
+                            AccessClaimOptions {
+                                invocation_id,
+                                ..Default::default()
                             },
-                        },
-                    )
-                    .await?;
-            }
-
-            let config_key = match canonical_config_key(&entry) {
-                Ok(path) => path,
-                Err(error) => {
-                    break 'reveal handle
-                        .complete(
-                            self,
-                            HostResponseSecretRevealed {
-                                secret_id: entry.secret_id.0,
-                                resolved_at: entry.resolved_at.into(),
-                                result: Err(error),
-                                audit: SecretRevealAudit {
-                                    calling_agent: self.owned_agent_id.agent_id,
-                                    config_key: entry.config_key.clone(),
-                                    timestamp: jiff::Timestamp::now().into(),
-                                },
+                            move |context, mut access| {
+                                Box::pin(async move {
+                                    let denied = if context.is_live {
+                                        secret_reveal_denial(&mut access, &initial_entry).await?
+                                    } else {
+                                        None
+                                    };
+                                    let _ = decide.send(denied);
+                                    Ok(initial_request)
+                                })
                             },
                         )
                         .await?;
-                }
-            };
-
-            let secret = loop {
-                let result = self
-                    .state
-                    .environment_state_service
-                    .get_agent_secret_revision(
-                        entry.environment_id,
-                        entry.owner.clone(),
-                        entry.secret_id,
-                        config_key.clone(),
-                        AgentSecretRevisionSelector::Current,
-                        AgentSecretReadMode::Live,
-                    )
-                    .await;
-                match handle
-                    .try_trigger_retry_or_loop(self, &result, classify_secret_revision_error)
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-
-            let result = match secret {
-                Ok(Some(secret)) => {
-                    let revision = secret.revision;
-                    let mut result =
-                        validate_expected_type(&secret, &expected_graph).and_then(|()| {
-                            let value = secret.secret_value.as_ref().ok_or_else(|| {
-                                SecretRevealError::Unavailable(
-                                    "secret value is missing".to_string(),
-                                )
-                            })?;
-                            validate_secret_value(&secret, value)
-                        });
-                    if result.is_ok()
-                        && let Some(value) = &secret.secret_value
-                        && !self.secret_holds_allowed_for_value(value).await?
-                    {
-                        result = Err(permission_denied());
-                    } else if result.is_ok() {
-                        live_secret = Some(secret);
+                    let mut denied = decision.await.map_err(|_| {
+                        handle.trap(WorkerExecutorError::runtime(
+                            "secret reveal lost its authorization decision",
+                        ))
+                    })?;
+                    if !handle.is_live() {
+                        let recorded = handle
+                            .recorded_request_access(accessor, accessor.getter())
+                            .await?;
+                        if recorded != request {
+                            return Err(handle.trap(WorkerExecutorError::unexpected_oplog_entry(
+                                handle.start_index(),
+                                "matching secret identity and expected type",
+                                "different secret reveal request",
+                            )));
+                        }
                     }
-                    result.map(|()| revision)
+
+                    let mut live_secret = None;
+                    let (response, delivery) = 'reveal: {
+                        if !handle.is_live() {
+                            match handle
+                                .replay_access_deferred(accessor, accessor.getter())
+                                .await?
+                            {
+                                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                    break 'reveal (response, delivery);
+                                }
+                                DeferredCallReplayOutcome::Incomplete(live) => {
+                                    handle = live;
+                                    denied = secret_reveal_denial(
+                                        &mut InlineInitiationAccess::new(&mut AccessorContext::new(
+                                            accessor,
+                                            accessor.getter(),
+                                        )),
+                                        &entry,
+                                    )
+                                    .await
+                                    .map_err(|error| handle.trap(error))?;
+                                }
+                            }
+                        }
+
+                        if let Some(error) = denied {
+                            break 'reveal handle
+                                .complete_access_deferred(
+                                    accessor,
+                                    accessor.getter(),
+                                    HostResponseSecretRevealed {
+                                        secret_id: entry.secret_id.0,
+                                        resolved_at: entry.resolved_at.into(),
+                                        result: Err(error),
+                                        audit: SecretRevealAudit {
+                                            calling_agent,
+                                            config_key: None,
+                                            timestamp: jiff::Timestamp::now().into(),
+                                        },
+                                    },
+                                )
+                                .await?;
+                        }
+
+                        let config_key = match canonical_config_key(&entry) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                break 'reveal handle
+                                    .complete_access_deferred(
+                                        accessor,
+                                        accessor.getter(),
+                                        HostResponseSecretRevealed {
+                                            secret_id: entry.secret_id.0,
+                                            resolved_at: entry.resolved_at.into(),
+                                            result: Err(error),
+                                            audit: SecretRevealAudit {
+                                                calling_agent,
+                                                config_key: entry.config_key.clone(),
+                                                timestamp: jiff::Timestamp::now().into(),
+                                            },
+                                        },
+                                    )
+                                    .await?;
+                            }
+                        };
+
+                        let secret = loop {
+                            let result = service
+                                .get_agent_secret_revision(
+                                    entry.environment_id,
+                                    entry.owner.clone(),
+                                    entry.secret_id,
+                                    config_key.clone(),
+                                    AgentSecretRevisionSelector::Current,
+                                    AgentSecretReadMode::Live,
+                                )
+                                .await;
+                            match handle
+                                .try_trigger_retry_or_loop_context(
+                                    accessor,
+                                    accessor.getter(),
+                                    &result,
+                                    classify_secret_revision_error,
+                                    RetryProperties::new(),
+                                )
+                                .await?
+                            {
+                                InternalRetryResult::Persist => break result,
+                                InternalRetryResult::RetryInternally => continue,
+                            }
+                        };
+
+                        let result = match secret {
+                            Ok(Some(secret)) => {
+                                let revision = secret.revision;
+                                let mut result = validate_expected_type(&secret, &expected_graph)
+                                    .and_then(|()| {
+                                        let value = secret.secret_value.as_ref().ok_or_else(|| {
+                                            SecretRevealError::Unavailable(
+                                                "secret value is missing".to_string(),
+                                            )
+                                        })?;
+                                        validate_secret_value(&secret, value)
+                                    });
+                                if result.is_ok() && let Some(value) = &secret.secret_value {
+                                    let is_live = with_import_access(accessor, |mut access| {
+                                        access.get().state.is_live()
+                                    });
+                                    if is_live {
+                                        let allowed = match secret_hold_targets_for_value(
+                                            service.as_ref(), environment, value,
+                                        ).await {
+                                            Ok((targets, _)) if targets.is_empty() => true,
+                                            Ok((targets, bypass)) => {
+                                                crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_access_with(
+                                                    accessor, accessor.getter(), &targets, bypass,
+                                                )
+                                                .await
+                                                .map_err(|error| handle.trap(error))?
+                                                .is_ok()
+                                            }
+                                            Err(WorkerExecutorError::PermissionDenied { .. }) => false,
+                                            Err(error) => return Err(handle.trap(error)),
+                                        };
+                                        if !allowed {
+                                            result = Err(permission_denied());
+                                        }
+                                    }
+                                }
+                                if result.is_ok() {
+                                    live_secret = Some(secret);
+                                }
+                                result.map(|()| revision)
+                            }
+                            Ok(None) => Err(SecretRevealError::Unavailable(
+                                "secret is unavailable".to_string(),
+                            )),
+                            Err(error) => Err(SecretRevealError::Internal(error.to_string())),
+                        };
+
+                        handle
+                            .complete_access_deferred(
+                                accessor,
+                                accessor.getter(),
+                                HostResponseSecretRevealed {
+                                    secret_id: entry.secret_id.0,
+                                    resolved_at: entry.resolved_at.into(),
+                                    result,
+                                    audit: SecretRevealAudit {
+                                        calling_agent,
+                                        config_key: entry.config_key.clone(),
+                                        timestamp: jiff::Timestamp::now().into(),
+                                    },
+                                },
+                            )
+                            .await?
+                    };
+
+                    let value = async {
+                        if response.secret_id != entry.secret_id.0 {
+                            return Ok(Err(SecretError::Internal(
+                                "persisted secret reveal response does not match the requested secret".to_string(),
+                            )));
+                        }
+
+                        let revision = match response.result {
+                            Ok(revision) => revision,
+                            Err(error) => return Ok(Err(reveal_error_to_wit(error))),
+                        };
+
+                        let secret = match live_secret {
+                            Some(secret) => secret,
+                            None => match service
+                                .get_agent_secret_revision(
+                                    entry.environment_id,
+                                    entry.owner.clone(),
+                                    entry.secret_id,
+                                    match canonical_config_key(&entry) {
+                                        Ok(path) => path,
+                                        Err(error) => return Ok(Err(reveal_error_to_wit(error))),
+                                    },
+                                    AgentSecretRevisionSelector::Fixed(revision),
+                                    AgentSecretReadMode::Historical,
+                                )
+                                .await
+                            {
+                                Ok(Some(secret)) => secret,
+                                Ok(None) => {
+                                    return Err(anyhow!(
+                                        "pinned secret revision {} is no longer available after a successful reveal was persisted",
+                                        revision.get()
+                                    ));
+                                }
+                                Err(error) => {
+                                    return Err(anyhow!(
+                                        "failed to re-materialize pinned secret revision after a successful reveal was persisted: {error}"
+                                    ));
+                                }
+                            },
+                        };
+
+                        validate_expected_type(&secret, &expected_graph).map_err(|error| {
+                            anyhow!("pinned secret revision no longer matches persisted reveal success: {error:?}")
+                        })?;
+
+                        let secret_value = secret.secret_value.as_ref().ok_or_else(|| {
+                            anyhow!("pinned secret revision has no value after a successful reveal was persisted")
+                        })?;
+
+                        validate_secret_value(&secret, secret_value).map_err(|error| {
+                            anyhow!("pinned secret value no longer matches persisted reveal success: {error:?}")
+                        })?;
+
+                        Ok(Ok(secret_value.clone()))
+                    }.await?;
+                    Ok((value, delivery))
+                }.await;
+                match send.send(result) {
+                    Ok(()) | Err(Ok(_)) => Ok(()),
+                    Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
                 }
-                Ok(None) => Err(SecretRevealError::Unavailable(
-                    "secret is unavailable".to_string(),
-                )),
-                Err(error) => Err(SecretRevealError::Internal(error.to_string())),
             };
-
-            handle
-                .complete(
-                    self,
-                    HostResponseSecretRevealed {
-                        secret_id: entry.secret_id.0,
-                        resolved_at: entry.resolved_at.into(),
-                        result,
-                        audit: SecretRevealAudit {
-                            calling_agent: self.owned_agent_id.agent_id,
-                            config_key: entry.config_key.clone(),
-                            timestamp: jiff::Timestamp::now().into(),
-                        },
-                    },
-                )
-                .await?
-        };
-
-        if response.secret_id != entry.secret_id.0 {
-            return Ok(Err(SecretError::Internal(
-                "persisted secret reveal response does not match the requested secret".to_string(),
-            )));
-        }
-
-        let revision = match response.result {
-            Ok(revision) => revision,
-            Err(error) => return Ok(Err(reveal_error_to_wit(error))),
-        };
-
-        let secret = match live_secret {
-            Some(secret) => secret,
-            None => match self
-                .state
-                .environment_state_service
-                .get_agent_secret_revision(
-                    entry.environment_id,
-                    entry.owner.clone(),
-                    entry.secret_id,
-                    match canonical_config_key(&entry) {
-                        Ok(path) => path,
-                        Err(error) => return Ok(Err(reveal_error_to_wit(error))),
-                    },
-                    AgentSecretRevisionSelector::Fixed(revision),
-                    AgentSecretReadMode::Historical,
-                )
-                .await
-            {
-                Ok(Some(secret)) => secret,
-                Ok(None) => {
-                    return Err(anyhow!(
-                        "pinned secret revision {} is no longer available after a successful reveal was persisted",
-                        revision.get()
-                    ));
-                }
-                Err(error) => {
-                    return Err(anyhow!(
-                        "failed to re-materialize pinned secret revision after a successful reveal was persisted: {error}"
-                    ));
-                }
-            },
-        };
-
-        validate_expected_type(&secret, &expected_graph).map_err(|error| {
-            anyhow!("pinned secret revision no longer matches persisted reveal success: {error:?}")
+            captured.run(future).await
         })?;
-
-        let secret_value = secret.secret_value.as_ref().ok_or_else(|| {
-            anyhow!("pinned secret revision has no value after a successful reveal was persisted")
-        })?;
-
-        validate_secret_value(&secret, secret_value).map_err(|error| {
-            anyhow!("pinned secret value no longer matches persisted reveal success: {error:?}")
-        })?;
-
-        encode_value_with(secret_value, self)
-            .map(Ok)
-            .map_err(|e| anyhow!("Failed to encode revealed secret value: {e}"))
+        let (value, delivery) = receive.await.map_err(|_| {
+            WorkerExecutorError::runtime("secret reveal continuation ended without a result")
+        })??;
+        delivery
+            .deliver_at_accessor_terminal_with_result(
+                accessor,
+                || match value {
+                    Err(error) => Ok(Err(error)),
+                    Ok(value) => with_import_access(accessor, |mut access| {
+                        encode_value_with(&value, access.get())
+                            .map(Ok)
+                            .map_err(|error| {
+                                anyhow!("Failed to encode revealed secret value: {error}")
+                            })
+                    }),
+                },
+                Box::new(|_| {}),
+            )
+            .await
     }
 }
 

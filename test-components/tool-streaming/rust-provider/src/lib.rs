@@ -1068,15 +1068,15 @@ pub trait SecretPolicyProbe {
     async fn inspect(&self, value: GuestSecretHandle) -> SecretPolicyEvidence;
 }
 
-fn reveal_string(value: &GuestSecretHandle) -> Result<String, String> {
+async fn reveal_string(value: &GuestSecretHandle) -> Result<String, String> {
     let graph =
         golem_rust::schema::try_into_schema_graph::<String>().map_err(|error| error.to_string())?;
     let expected = encode_schema_graph(&graph).map_err(|error| error.to_string())?;
-    let value = value
-        .with_handle(|handle| {
-            golem_rust::bindings::golem::secrets::reveal::reveal(handle, &expected)
-        })
-        .ok_or_else(|| "secret handle was transferred".to_string())?
+    let borrowed = value
+        .borrow_handle()
+        .ok_or_else(|| "secret handle was transferred".to_string())?;
+    let value = golem_rust::bindings::golem::secrets::reveal::reveal(&borrowed, expected)
+        .await
         .map_err(|error| format!("{error:?}"))?;
     let value = decode_schema_value(value).map_err(|error| error.to_string())?;
     String::from_value(&value).map_err(|error| error.to_string())
@@ -1089,7 +1089,7 @@ impl SecretPolicyProbe for SecretPolicyProbeImpl {
     async fn inspect(&self, value: GuestSecretHandle) -> SecretPolicyEvidence {
         SecretPolicyEvidence {
             middleware: Vec::new(),
-            leaf_revealed: reveal_string(&value).is_ok(),
+            leaf_revealed: reveal_string(&value).await.is_ok(),
         }
     }
 }

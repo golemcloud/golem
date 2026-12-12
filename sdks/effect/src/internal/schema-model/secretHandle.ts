@@ -20,6 +20,7 @@ interface SecretHandleState {
   raw: RawSecret | undefined
   readonly onTake?: () => void
   readonly tracked: boolean
+  borrows: number
   /** Set by release, including while the resource is on the wire, so a restore cannot revive it. */
   released?: boolean
 }
@@ -48,7 +49,7 @@ export class GuestSecretHandle {
     if (key !== SECRET_INTERNAL) {
       throw new Error("GuestSecretHandle construction is an internal SDK operation")
     }
-    states.set(this, { raw, onTake, tracked })
+    states.set(this, { raw, onTake, tracked, borrows: 0 })
   }
 
   toJSON(): never {
@@ -116,6 +117,34 @@ export function peekGuestSecretHandle(
   return stateOf(handle).raw
 }
 
+export function peekGuestSecretHandleForTransfer(
+  key: SecretInternal,
+  handle: GuestSecretHandle,
+): RawSecret | undefined {
+  requireSecretInternal(key)
+  const state = stateOf(handle)
+  if (state.borrows !== 0) throw new Error("secret handle has a pending reveal")
+  return state.raw
+}
+
+export async function borrowGuestSecretHandle<T>(
+  key: SecretInternal,
+  handle: GuestSecretHandle,
+  run: (raw: RawSecret) => Promise<T>,
+): Promise<T> {
+  requireSecretInternal(key)
+  assertCapabilityReady(handle)
+  const state = stateOf(handle)
+  const raw = state.raw
+  if (raw === undefined) throw new Error("secret has already been transferred")
+  state.borrows += 1
+  try {
+    return await run(raw)
+  } finally {
+    state.borrows -= 1
+  }
+}
+
 export function takeGuestSecretHandle(
   key: SecretInternal,
   handle: GuestSecretHandle,
@@ -123,7 +152,7 @@ export function takeGuestSecretHandle(
   requireSecretInternal(key)
   assertCapabilityReady(handle)
   const state = stateOf(handle)
-  const raw = state.raw
+  const raw = peekGuestSecretHandleForTransfer(key, handle)
   if (raw !== undefined && state.tracked && owners.get(raw) !== handle) {
     throw new Error("secret handle ownership is invalid")
   }
@@ -143,7 +172,7 @@ export function takeGuestSecretHandleToWire(
   requireSecretInternal(key)
   assertCapabilityReady(handle)
   const state = stateOf(handle)
-  const raw = state.raw
+  const raw = peekGuestSecretHandleForTransfer(key, handle)
   if (raw !== undefined && state.tracked && owners.get(raw) !== handle) {
     throw new Error("secret handle ownership is invalid")
   }
@@ -211,7 +240,7 @@ export function releaseGuestSecretHandle(
 ): RawSecret | undefined {
   requireSecretInternal(key)
   const state = stateOf(handle)
-  const raw = state.raw
+  const raw = peekGuestSecretHandleForTransfer(key, handle)
   if (raw !== undefined && state.tracked && owners.get(raw) !== handle) {
     throw new Error("secret handle ownership is invalid")
   }

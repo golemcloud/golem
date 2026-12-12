@@ -28,7 +28,7 @@ const secretHost = vi.hoisted(() => ({
 }))
 
 vi.mock("golem:secrets/reveal@0.1.0", () => ({
-  reveal: (secret: unknown, expected: unknown) => secretHost.reveal(secret, expected),
+  reveal: async (secret: unknown, expected: unknown) => secretHost.reveal(secret, expected),
   id: () => ({}),
   metadata: () => ({}),
 }))

@@ -298,7 +298,8 @@ pub struct ConfigAgentConfig {
 pub trait ConfigAgent {
     fn new(name: String, #[agent_config] config: Config<ConfigAgentConfig>) -> Self;
 
-    fn echo_local_config(&self) -> String;
+    async fn echo_local_config(&self) -> String;
+    async fn probe_secret_reveal(&self, secret: GuestSecretHandle) -> Result<(), String>;
 }
 
 struct ConfigAgentImpl {
@@ -311,14 +312,24 @@ impl ConfigAgent for ConfigAgentImpl {
         Self { config }
     }
 
-    fn echo_local_config(&self) -> String {
+    async fn probe_secret_reveal(&self, secret: GuestSecretHandle) -> Result<(), String> {
+        let graph = golem_rust::schema::try_into_schema_graph::<String>().unwrap();
+        let expected = encode_schema_graph(&graph).unwrap();
+        let borrowed = secret.borrow_handle().expect("secret handle must be owned");
+        reveal::reveal(&borrowed, expected)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    async fn echo_local_config(&self) -> String {
         let config = self.config.get().expect("config access should be allowed");
         let result_json = json!({
             "foo": config.foo,
             "bar": config.bar,
-            "secret": config.secret.get().expect("secret reveal should be allowed"),
+            "secret": config.secret.get().await.expect("secret reveal should be allowed"),
             "nested": {
-              "nestedSecret": config.nested.nested_secret.get().expect("secret reveal should be allowed"),
+              "nestedSecret": config.nested.nested_secret.get().await.expect("secret reveal should be allowed"),
               "a": config.nested.a,
               "b": config.nested.b,
             },
@@ -393,13 +404,13 @@ pub struct SharedConfigAgentConfig {
 pub trait SharedConfigAgent {
     fn new(name: String, #[agent_config] config: Config<SharedConfigAgentConfig>) -> Self;
 
-    fn echo_local_config(&self) -> String;
+    async fn echo_local_config(&self) -> String;
 
     fn create_replay_gate(&self) -> PromiseId;
 
-    fn reveal_secret_then_await_replay_gate(&self, promise_id: PromiseId) -> String;
+    async fn reveal_secret_then_await_replay_gate(&self, promise_id: PromiseId) -> String;
 
-    fn reveal_held_secret_across_replay_gates(
+    async fn reveal_held_secret_across_replay_gates(
         &self,
         before_delete: PromiseId,
         after_delete: PromiseId,
@@ -416,11 +427,11 @@ impl SharedConfigAgent for SharedConfigAgentImpl {
         Self { config }
     }
 
-    fn echo_local_config(&self) -> String {
+    async fn echo_local_config(&self) -> String {
         let config = self.config.get().expect("config access should be allowed");
         let result_json = json!({
-            "secret": config.secret.get().expect("secret reveal should be allowed"),
-            "complexSecret": config.complex_secret.get().expect("secret reveal should be allowed"),
+            "secret": config.secret.get().await.expect("secret reveal should be allowed"),
+            "complexSecret": config.complex_secret.get().await.expect("secret reveal should be allowed"),
         });
 
         serde_json::to_string(&result_json).unwrap()
@@ -430,17 +441,18 @@ impl SharedConfigAgent for SharedConfigAgentImpl {
         create_promise()
     }
 
-    fn reveal_secret_then_await_replay_gate(&self, promise_id: PromiseId) -> String {
+    async fn reveal_secret_then_await_replay_gate(&self, promise_id: PromiseId) -> String {
         let config = self.config.get().expect("config access should be allowed");
         let secret = config
             .secret
             .get()
+            .await
             .expect("secret reveal should be allowed");
         blocking_await_promise(&promise_id);
         secret
     }
 
-    fn reveal_held_secret_across_replay_gates(
+    async fn reveal_held_secret_across_replay_gates(
         &self,
         before_delete: PromiseId,
         after_delete: PromiseId,
@@ -452,15 +464,14 @@ impl SharedConfigAgent for SharedConfigAgentImpl {
             .expect("secret handle access should be allowed");
         let graph = golem_rust::schema::try_into_schema_graph::<String>().unwrap();
         let expected = encode_schema_graph(&graph).unwrap();
-        let before = secret
-            .with_handle(|handle| reveal::reveal(handle, &expected))
-            .unwrap()
+        let borrowed = secret.borrow_handle().unwrap();
+        let before = reveal::reveal(&borrowed, expected.clone())
+            .await
             .expect("first reveal should succeed");
         let before = String::from_value(&decode_schema_value(before).unwrap()).unwrap();
         blocking_await_promise(&before_delete);
-        let error = secret
-            .with_handle(|handle| reveal::reveal(handle, &expected))
-            .unwrap()
+        let error = reveal::reveal(&borrowed, expected)
+            .await
             .expect_err("held handle must fail after deletion");
         assert!(matches!(error, types::SecretError::Unavailable(_)));
         blocking_await_promise(&after_delete);
@@ -481,7 +492,7 @@ pub trait LocalCasingSharedConfigAgent {
         #[agent_config] config: Config<LocalCasingSharedConfigAgentConfig>,
     ) -> Self;
 
-    fn echo_local_config(&self) -> String;
+    async fn echo_local_config(&self) -> String;
 }
 
 struct LocalCasingSharedConfigAgentImpl {
@@ -497,10 +508,10 @@ impl LocalCasingSharedConfigAgent for LocalCasingSharedConfigAgentImpl {
         Self { config }
     }
 
-    fn echo_local_config(&self) -> String {
+    async fn echo_local_config(&self) -> String {
         let config = self.config.get().expect("config access should be allowed");
         let result_json = json!({
-            "secretPath": config.secret_path.get().expect("secret reveal should be allowed"),
+            "secretPath": config.secret_path.get().await.expect("secret reveal should be allowed"),
         });
 
         serde_json::to_string(&result_json).unwrap()
@@ -521,11 +532,13 @@ pub trait SecretHandleAgent {
 
     fn secret_metadata_result(&self) -> Result<String, String>;
 
-    fn reveal_secret_result(&self) -> Result<String, String>;
+    async fn reveal_secret_result(&self) -> Result<String, String>;
 
-    fn reveal_secret_digest(&self) -> Result<String, String>;
+    async fn reveal_secret_digest(&self) -> Result<String, String>;
 
-    fn reveal_across_rotation(&self, release: PromiseId) -> Vec<Result<String, String>>;
+    async fn reveal_secret_digests_concurrently(&self) -> Vec<Result<String, String>>;
+
+    async fn reveal_across_rotation(&self, release: PromiseId) -> Vec<Result<String, String>>;
 
     async fn disguise_secret_results(&mut self, count: u32) -> Vec<Result<String, String>>;
 
@@ -544,6 +557,8 @@ pub trait SecretHandleAgent {
 
     fn check_disguise_during_snapshots(&mut self);
 
+    fn check_reveal_during_snapshots(&mut self);
+
     fn set_secret(&mut self, secret: GuestSecretHandle);
 
     fn secret_handles(&self, additional: Vec<GuestSecretHandle>) -> Vec<GuestSecretHandle>;
@@ -553,6 +568,7 @@ struct SecretHandleAgentImpl {
     secret: GuestSecretHandle,
     stand_in: Option<String>,
     snapshot_disguise: bool,
+    snapshot_reveal: bool,
 }
 
 #[agent_implementation]
@@ -567,6 +583,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 .expect("secret handle access should be allowed"),
             stand_in: None,
             snapshot_disguise: false,
+            snapshot_reveal: false,
         }
     }
 
@@ -584,28 +601,37 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
             .ok_or_else(|| "secret handle has already been transferred".to_string())
     }
 
-    fn reveal_secret_result(&self) -> Result<String, String> {
+    async fn reveal_secret_result(&self) -> Result<String, String> {
         let inner_graph = golem_rust::schema::try_into_schema_graph::<String>()
             .map_err(|error| error.to_string())?;
         let expected_type = encode_schema_graph(&inner_graph).map_err(|error| error.to_string())?;
-        let value = self
+        let borrowed = self
             .secret
-            .with_handle(|handle| reveal::reveal(handle, &expected_type))
-            .ok_or_else(|| "secret handle has already been transferred".to_string())?
+            .borrow_handle()
+            .ok_or_else(|| "secret handle has already been transferred".to_string())?;
+        let value = reveal::reveal(&borrowed, expected_type)
+            .await
             .map_err(|error| format!("{error:?}"))?;
         let value = decode_schema_value(value).map_err(|error| error.to_string())?;
         String::from_value(&value).map_err(|error| error.to_string())
     }
 
-    fn reveal_secret_digest(&self) -> Result<String, String> {
+    async fn reveal_secret_digest(&self) -> Result<String, String> {
         self.reveal_secret_result()
+            .await
             .map(|value| blake3::hash(value.as_bytes()).to_hex().to_string())
     }
 
-    fn reveal_across_rotation(&self, release: PromiseId) -> Vec<Result<String, String>> {
-        let first = self.reveal_secret_result();
+    async fn reveal_secret_digests_concurrently(&self) -> Vec<Result<String, String>> {
+        let (first, second) =
+            futures::join!(self.reveal_secret_digest(), self.reveal_secret_digest(),);
+        vec![first, second]
+    }
+
+    async fn reveal_across_rotation(&self, release: PromiseId) -> Vec<Result<String, String>> {
+        let first = self.reveal_secret_result().await;
         blocking_await_promise(&release);
-        vec![first, self.reveal_secret_result()]
+        vec![first, self.reveal_secret_result().await]
     }
 
     async fn disguise_secret_results(&mut self, count: u32) -> Vec<Result<String, String>> {
@@ -679,6 +705,10 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
         self.snapshot_disguise = true;
     }
 
+    fn check_reveal_during_snapshots(&mut self) {
+        self.snapshot_reveal = true;
+    }
+
     fn set_secret(&mut self, secret: GuestSecretHandle) {
         self.secret = secret;
     }
@@ -690,6 +720,10 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
     }
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        if self.snapshot_reveal {
+            self.reveal_secret_result().await?;
+            println!("snapshot save reveal completed");
+        }
         if self.snapshot_disguise {
             let config = Config::<SecretHandleAgentConfig>::new();
             let secret = config
@@ -712,7 +746,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 }
             }
         }
-        serde_json::to_vec(&(&self.stand_in, self.snapshot_disguise))
+        serde_json::to_vec(&(&self.stand_in, self.snapshot_disguise, self.snapshot_reveal))
             .map_err(|error| error.to_string())
     }
 
@@ -721,7 +755,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
         let config = Config::<SecretHandleAgentConfig>::new();
-        let (stand_in, snapshot_disguise): (Option<String>, bool) =
+        let (stand_in, snapshot_disguise, snapshot_reveal): (Option<String>, bool, bool) =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         if snapshot_disguise {
             let secret = config
@@ -744,7 +778,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 }
             }
         }
-        Ok(Self {
+        let restored = Self {
             secret: config
                 .get()
                 .expect("config access should be allowed")
@@ -753,7 +787,13 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 .expect("secret handle access should be allowed"),
             stand_in,
             snapshot_disguise,
-        })
+            snapshot_reveal,
+        };
+        if restored.snapshot_reveal {
+            restored.reveal_secret_result().await?;
+            println!("snapshot load reveal completed");
+        }
+        Ok(restored)
     }
 }
 

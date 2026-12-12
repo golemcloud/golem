@@ -38,7 +38,7 @@ void typedDef.implement({
     // InitContext.config is typed the same way.
     const g: string = ctx.config.greeting;
     const k: Secret<string> = ctx.config.apiKey;
-    const kv: string = ctx.config.apiKey.get();
+    const kv: Promise<string> = ctx.config.apiKey.get();
     void g;
     void k;
     void kv;
@@ -50,7 +50,7 @@ void typedDef.implement({
       const g: string = this.config.greeting;
       // Secret field is a lazy Secret<string> handle; `.get()` yields the value.
       const k: Secret<string> = this.config.apiKey;
-      const kv: string = this.config.apiKey.get();
+      const kv: Promise<string> = this.config.apiKey.get();
       // @ts-expect-error 'typo' is not a declared config field
       void this.config.typo;
       void g;
@@ -106,7 +106,7 @@ void nestedDef.implement({
       const b: number = this.config.nested.b;
       // Nested secret → Secret<inner>; `.get()` yields the inner object.
       const c: Secret<{ d: string; e: number }> = this.config.nested.c;
-      const cv: { d: string; e: number } = this.config.nested.c.get();
+      const cv: Promise<{ d: string; e: number }> = this.config.nested.c.get();
       // Top-level primitive + array read whole.
       const top: string = this.config.top;
       const tags: string[] = this.config.tags;
@@ -239,7 +239,7 @@ void defineAgent({
 }).implement({
   init: ({ config }) => {
     const timeout: number | undefined = config.optionalService?.timeout;
-    const key: string | undefined = config.optionalService?.apiKey.get();
+    const key: Promise<string> | undefined = config.optionalService?.apiKey.get();
     // @ts-expect-error an optional managed group may be absent
     const required: number = config.optionalService.timeout;
     void timeout;

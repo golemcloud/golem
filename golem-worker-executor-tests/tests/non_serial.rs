@@ -2114,6 +2114,552 @@ async fn a_pending_cache_vacancy_fill_admission_yields_and_replays_exact_bytes(
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
+async fn a_pending_secret_reveal_yields_and_replays_the_selected_revision(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::agent_secret::{
+        AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+        AgentSecretRevisionSelector, CanonicalAgentSecretPath,
+    };
+    use golem_common::schema::schema_type::SchemaType;
+    use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
+    use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph, build_input_record};
+    use golem_service_base::model::agent_secret::AgentSecret;
+    use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+
+    let context = TestContext::new(last_unique_id);
+    let secrets = Arc::new(TestEnvironmentStateService::default());
+    let plaintext = "snapshot-secret-value";
+    let digest = "c9eed3660ac3700afe55aea22b486bf7e3cad726b90778ce4428f9bb472b8490";
+    let mut secret = AgentSecret {
+        id: AgentSecretId::new(),
+        owner: AgentSecretOwner::Environment,
+        destinations: vec![],
+        environment_id: context.default_environment_id,
+        path: CanonicalAgentSecretPath(vec!["revealPath".to_string()]),
+        revision: AgentSecretRevision::INITIAL,
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
+        secret_value: Some(SchemaValue::String(plaintext.to_string())),
+    };
+    secrets.set_agent_secret(secret.clone());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::default().with_environment_state(&secrets),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let reveal_release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let sibling_release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    let resolved_at = jiff::Timestamp::now();
+    let args = build_input_record(vec![
+        TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::secret(Default::default())),
+            SchemaValue::Secret(SecretValuePayload {
+                secret_id: secret.id.0,
+                environment_id: context.default_environment_id.0.into(),
+                owner: SecretOwner::Environment,
+                config_key: Some(secret.path.0.clone()),
+                resolved_at,
+                category: None,
+            }),
+        ),
+        reveal_release.into_typed_schema_value()?,
+    ])?;
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "reveal_secret_after_release",
+            args.clone(),
+        )
+        .await?;
+    output
+        .wait_for_stdout("secret handle ready before reveal\n", GATE_TIMEOUT)
+        .await?;
+    let sibling_key = IdempotencyKey::fresh();
+    let sibling_args = data_value!(sibling_release.clone());
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &sibling_key,
+            "cache_sibling",
+            sibling_args.clone(),
+        )
+        .await?;
+    let sibling_start = poll_until(
+        GATE_TIMEOUT,
+        Duration::from_millis(10),
+        "secret sibling promise Start",
+        || async {
+            executor.commit_oplog(&worker.agent_id).await?;
+            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            let Some(method) = history.method_starts("cache_sibling").first().copied() else {
+                return Ok(Err("secret sibling has not started".to_string()));
+            };
+            Ok(history
+                .starts_of("golem::api::get_promise_result")
+                .into_iter()
+                .find(|entry| match &entry.entry {
+                    PublicOplogEntry::Start(start) => start
+                        .invocation_id
+                        .is_some_and(|id| id.anchor == method.oplog_index),
+                    _ => false,
+                })
+                .map(|entry| entry.oplog_index)
+                .ok_or_else(|| "secret sibling promise has not started".to_string()))
+        },
+    )
+    .await?;
+    let (sibling_entered, sibling_receipt) = executor.gate_oplog_function_end_at(
+        &worker.agent_id,
+        golem_common::model::oplog::host_functions::HostFunctionName::GolemApiGetPromiseResult,
+        sibling_start,
+        false,
+    );
+    executor
+        .complete_promise(&component.environment_id, &sibling_release, vec![])
+        .await?;
+    within(GATE_TIMEOUT, "secret sibling End receipt", sibling_entered).await??;
+    let mut gate = executor
+        .gate_after_next_append(&worker.agent_id, |entry| {
+            matches!(entry, OplogEntry::Start { function_name:
+                golem_common::model::oplog::host_functions::HostFunctionName::GolemSecretsReveal, .. })
+        })
+        .await;
+    executor
+        .complete_promise(&component.environment_id, &reveal_release, vec![])
+        .await?;
+    within(GATE_TIMEOUT, "secret reveal Start", gate.entered()).await?;
+    assert_eq!(secrets.agent_secret_revision_calls(), 0);
+    let _ = sibling_receipt.send(());
+    let progress = output
+        .wait_for_stdout("cache sibling added seven\n", GATE_TIMEOUT)
+        .await;
+    assert_eq!(secrets.agent_secret_revision_calls(), 0);
+    drop(gate);
+    progress?;
+    let result: Result<String, String> = executor
+        .invoke_and_await_typed_with_key(
+            &component,
+            &agent,
+            &key,
+            "reveal_secret_after_release",
+            args.clone(),
+        )
+        .await?;
+    assert_eq!(result, Ok(digest.to_string()));
+    assert_eq!(
+        executor
+            .invoke_and_await_typed_with_key::<u64>(
+                &component,
+                &agent,
+                &sibling_key,
+                "cache_sibling",
+                sibling_args,
+            )
+            .await?,
+        7
+    );
+    assert_eq!(
+        secrets.agent_secret_revision_lookups(),
+        vec![(
+            AgentSecretRevisionSelector::Current,
+            AgentSecretReadMode::Live
+        )]
+    );
+    secret.revision = secret.revision.next()?;
+    secret.secret_value = Some(SchemaValue::String("rotated-different-value".to_string()));
+    secrets.set_agent_secret(secret.clone());
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "completed secret replay and sibling state",
+            executor.invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!()),
+        )
+        .await??,
+        7
+    );
+    let replayed: Result<String, String> = executor
+        .invoke_and_await_typed_with_key(
+            &component,
+            &agent,
+            &key,
+            "reveal_secret_after_release",
+            args,
+        )
+        .await?;
+    assert_eq!(replayed, Ok(digest.to_string()));
+    assert_eq!(
+        secrets.agent_secret_revision_lookups(),
+        vec![
+            (
+                AgentSecretRevisionSelector::Current,
+                AgentSecretReadMode::Live
+            ),
+            (
+                AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+                AgentSecretReadMode::Historical,
+            ),
+        ]
+    );
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let starts = history.starts_of("golem::secrets::reveal::reveal");
+    assert_eq!(starts.len(), 1);
+    let PublicOplogEntry::Start(start) = &starts[0].entry else {
+        unreachable!()
+    };
+    let request = golem_common::model::oplog::HostRequestSecretReveal::from_value(
+        start
+            .request
+            .as_ref()
+            .expect("secret reveal request")
+            .value(),
+    )?;
+    assert_eq!(request.identity.secret_id, secret.id.0);
+    assert_eq!(request.identity.environment_id, secret.environment_id);
+    assert_eq!(request.identity.owner, SecretOwner::Environment);
+    assert_eq!(
+        request.expected_type,
+        SchemaGraph::anonymous(SchemaType::string())
+    );
+    assert_eq!(
+        start
+            .invocation_id
+            .expect("secret reveal attribution")
+            .anchor,
+        history.method_starts("reveal_secret_after_release")[0].oplog_index
+    );
+    let call = history.call(starts[0].oplog_index);
+    assert_eq!(call.ends.len(), 1);
+    assert_eq!(call.deliveries.len(), 1);
+    assert!(call.cancellations.is_empty());
+    let PublicOplogEntry::End(end) = &call.ends[0].entry else {
+        unreachable!()
+    };
+    let response = golem_common::model::oplog::HostResponseSecretRevealed::from_value(
+        end.response
+            .as_ref()
+            .expect("secret reveal response")
+            .value(),
+    )?;
+    assert_eq!(response.secret_id, secret.id.0);
+    assert_eq!(response.resolved_at, resolved_at.into());
+    assert_eq!(response.result, Ok(AgentSecretRevision::INITIAL));
+    assert_eq!(response.audit.calling_agent, worker.agent_id);
+    assert_eq!(response.audit.config_key, Some(secret.path.0));
+    assert!(!serde_json::to_string(&history)?.contains(plaintext));
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_persisted_secret_reveal_selects_only_an_unfinished_revision(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::agent_secret::{
+        AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+        AgentSecretRevisionSelector, CanonicalAgentSecretPath,
+    };
+    use golem_common::schema::schema_type::SchemaType;
+    use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
+    use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph, build_input_record};
+    use golem_service_base::model::agent_secret::AgentSecret;
+    use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+
+    for prefix in [
+        "start-restart",
+        "end-live",
+        "end-restart",
+        "drop-start",
+        "drop-end",
+    ] {
+        let dropping = prefix.starts_with("drop-");
+        let context = TestContext::new(last_unique_id);
+        let secrets = Arc::new(TestEnvironmentStateService::default());
+        let mut secret = AgentSecret {
+            id: AgentSecretId::new(),
+            owner: AgentSecretOwner::Environment,
+            destinations: vec![],
+            environment_id: context.default_environment_id,
+            path: CanonicalAgentSecretPath(vec!["revealPath".to_string()]),
+            revision: AgentSecretRevision::INITIAL,
+            secret_type: SchemaGraph::anonymous(SchemaType::string()),
+            secret_value: Some(SchemaValue::String("snapshot-secret-value".to_string())),
+        };
+        secrets.set_agent_secret(secret.clone());
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides::default().with_environment_state(&secrets),
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, guest)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let release: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        if !dropping {
+            executor
+                .complete_promise(&component.environment_id, &release, vec![])
+                .await?;
+        }
+        let secret_argument = TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::secret(Default::default())),
+            SchemaValue::Secret(SecretValuePayload {
+                secret_id: secret.id.0,
+                environment_id: context.default_environment_id.0.into(),
+                owner: SecretOwner::Environment,
+                config_key: Some(secret.path.0.clone()),
+                resolved_at: jiff::Timestamp::now(),
+                category: None,
+            }),
+        );
+        let args = if dropping {
+            build_input_record(vec![
+                secret_argument,
+                (prefix == "drop-start").into_typed_schema_value()?,
+                release.clone().into_typed_schema_value()?,
+            ])?
+        } else {
+            build_input_record(vec![
+                secret_argument,
+                release.clone().into_typed_schema_value()?,
+            ])?
+        };
+        let method = if dropping {
+            "drop_pending_secret_reveal"
+        } else {
+            "reveal_secret_after_release"
+        };
+        let mut output = executor.make_worker_log_event_stream(&worker).await?;
+        let mut gate = executor.gate_after_next_append(&worker.agent_id, |entry| {
+            matches!(entry, OplogEntry::Start { function_name:
+                golem_common::model::oplog::host_functions::HostFunctionName::GolemSecretsReveal, .. })
+        }).await;
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(&component, &agent, &key, method, args.clone())
+            .await?;
+        within(GATE_TIMEOUT, "persisted reveal Start", gate.entered()).await?;
+        assert_eq!(secrets.agent_secret_revision_calls(), 0);
+        let has_end = matches!(prefix, "end-live" | "end-restart" | "drop-end");
+        if has_end {
+            let end_gate = executor.gate_next_call_end(&worker.agent_id, true).await;
+            drop(gate);
+            gate = end_gate;
+            within(GATE_TIMEOUT, "persisted reveal End", gate.entered()).await?;
+        }
+        executor.commit_oplog(&worker.agent_id).await?;
+        let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let starts = before.starts_of("golem::secrets::reveal::reveal");
+        assert_eq!(starts.len(), 1);
+        let start = starts[0].oplog_index;
+        if has_end {
+            assert_eq!(gate.start_index(), start);
+        }
+        let call = before.call(start);
+        assert_eq!(call.ends.len(), usize::from(has_end));
+        assert!(call.deliveries.is_empty());
+        assert!(call.discards.is_empty());
+        assert!(call.cancellations.is_empty());
+        assert_eq!(secrets.agent_secret_revision_calls(), usize::from(has_end));
+        if dropping {
+            if prefix == "drop-end" {
+                executor
+                    .complete_promise(&component.environment_id, &release, vec![])
+                    .await?;
+            }
+            let dropped = output
+                .wait_for_stdout("secret reveal future dropped\n", GATE_TIMEOUT)
+                .await;
+            drop(gate);
+            dropped?;
+            within(
+                GATE_TIMEOUT,
+                "discarded reveal settles without another invocation",
+                executor.wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT),
+            )
+            .await??;
+            assert!(
+                !within(
+                    GATE_TIMEOUT,
+                    "discarded reveal result",
+                    executor.invoke_and_await_typed_with_key::<bool>(
+                        &component,
+                        &agent,
+                        &key,
+                        method,
+                        args.clone()
+                    )
+                )
+                .await??
+            );
+            assert_eq!(
+                secrets.agent_secret_revision_lookups(),
+                vec![(
+                    AgentSecretRevisionSelector::Current,
+                    AgentSecretReadMode::Live
+                )]
+            );
+            secret.revision = secret.revision.next()?;
+            secret.secret_value = Some(SchemaValue::String("abc".to_string()));
+            secrets.set_agent_secret(secret);
+            let executor = executor.restart(Teardown::Drop).await?;
+            assert_eq!(
+                within(
+                    GATE_TIMEOUT,
+                    "discarded reveal replay",
+                    executor.invoke_and_await_typed::<u64>(
+                        &component,
+                        &agent,
+                        "total",
+                        data_value!()
+                    )
+                )
+                .await??,
+                0
+            );
+            assert!(
+                !within(
+                    GATE_TIMEOUT,
+                    "discarded reveal replay result",
+                    executor.invoke_and_await_typed_with_key::<bool>(
+                        &component, &agent, &key, method, args
+                    )
+                )
+                .await??
+            );
+            let lookups = secrets.agent_secret_revision_lookups();
+            assert!(lookups.starts_with(&[(
+                AgentSecretRevisionSelector::Current,
+                AgentSecretReadMode::Live,
+            )]));
+            for lookup in &lookups[1..] {
+                assert_eq!(
+                    *lookup,
+                    (
+                        AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+                        AgentSecretReadMode::Historical,
+                    )
+                );
+            }
+            executor
+                .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+                .await?;
+            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            assert_eq!(history.starts_of("golem::secrets::reveal::reveal").len(), 1);
+            let call = history.call(start);
+            assert_eq!(call.ends.len(), 1);
+            assert_eq!(call.discards.len(), 1);
+            assert!(call.deliveries.is_empty());
+            assert!(call.cancellations.is_empty());
+            assert!(!serde_json::to_string(&history)?.contains("snapshot-secret-value"));
+            OplogShape::of(&history).assert_settled();
+            continue;
+        }
+        secret.revision = secret.revision.next()?;
+        secret.secret_value = Some(SchemaValue::String("abc".to_string()));
+        secrets.set_agent_secret(secret.clone());
+        let executor = if prefix == "end-live" {
+            drop(gate);
+            executor
+        } else {
+            executor.crash_at_gate(gate).await?
+        };
+        let result: Result<String, String> = within(
+            GATE_TIMEOUT,
+            "reveal result after revision rotation",
+            executor.invoke_and_await_typed_with_key(
+                &component,
+                &agent,
+                &key,
+                "reveal_secret_after_release",
+                args,
+            ),
+        )
+        .await??;
+        let digest = if has_end {
+            "c9eed3660ac3700afe55aea22b486bf7e3cad726b90778ce4428f9bb472b8490"
+        } else {
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        };
+        assert_eq!(result, Ok(digest.to_string()), "{prefix}");
+        let mut lookups = vec![(
+            AgentSecretRevisionSelector::Current,
+            AgentSecretReadMode::Live,
+        )];
+        if prefix == "end-restart" {
+            lookups.push((
+                AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+                AgentSecretReadMode::Historical,
+            ));
+        }
+        assert_eq!(secrets.agent_secret_revision_lookups(), lookups, "{prefix}");
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let starts = history.starts_of("golem::secrets::reveal::reveal");
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].oplog_index, start);
+        let call = history.call(start);
+        assert_eq!(call.ends.len(), 1);
+        assert_eq!(call.deliveries.len(), 1);
+        assert!(call.discards.is_empty());
+        assert!(call.cancellations.is_empty());
+        let PublicOplogEntry::End(end) = &call.ends[0].entry else {
+            unreachable!()
+        };
+        let response = golem_common::model::oplog::HostResponseSecretRevealed::from_value(
+            end.response.as_ref().expect("reveal response").value(),
+        )?;
+        assert_eq!(
+            response.result,
+            Ok(if has_end {
+                AgentSecretRevision::INITIAL
+            } else {
+                secret.revision
+            })
+        );
+        assert!(!serde_json::to_string(&history)?.contains("snapshot-secret-value"));
+        OplogShape::of(&history).assert_settled();
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
 async fn a_pending_cache_set_admission_yields_and_replays_exact_bytes(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,

@@ -457,17 +457,18 @@ impl<T> Secret<T> {
         }
     }
 
-    pub fn get(&self) -> Result<T, SecretAccessError>
+    pub async fn get(&self) -> Result<T, SecretAccessError>
     where
         T: FromWire + WireSchema,
     {
         let handle = self.handle().map_err(SecretAccessError::Config)?;
-        let value = handle
-            .with_handle(|handle| {
-                crate::bindings::golem::secrets::reveal::reveal(handle, &config_schema::<T>())
-            })
-            .expect("secret handle has already been transferred")
-            .map_err(SecretAccessError::Reveal)?;
+        let borrowed = handle
+            .borrow_handle()
+            .expect("secret handle has already been transferred");
+        let value =
+            crate::bindings::golem::secrets::reveal::reveal(&borrowed, config_schema::<T>())
+                .await
+                .map_err(SecretAccessError::Reveal)?;
         Ok(direct::decode(value).expect("failed deserializing secret value"))
     }
 

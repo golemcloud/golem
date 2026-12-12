@@ -28,8 +28,9 @@ async fn probe_secrets(config: &[(String, String)]) -> Result<Vec<String>, Strin
         .flat_map(|(_, providers)| providers.split(','))
     {
         let id = Uuid::parse_str(provider).map_err(|error| error.to_string())?;
-        let client =
-            SecretHandleAgentClient::get_by_id(&id.into()).map_err(|error| error.to_string())?;
+        let client = SecretHandleAgentClient::get_by_id(&id.into())
+            .await
+            .map_err(|error| error.to_string())?;
         handles = client
             .secret_handles(handles)
             .await
@@ -41,19 +42,19 @@ async fn probe_secrets(config: &[(String, String)]) -> Result<Vec<String>, Strin
             .map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    handles
-        .into_iter()
-        .map(|handle| {
-            let value = handle
-                .with_handle(|handle| {
-                    golem_rust::bindings::golem::secrets::reveal::reveal(handle, &expected)
-                })
-                .ok_or_else(|| "secret handle was transferred".to_string())?
+    let mut values = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let borrowed = handle
+            .borrow_handle()
+            .ok_or_else(|| "secret handle was transferred".to_string())?;
+        let value =
+            golem_rust::bindings::golem::secrets::reveal::reveal(&borrowed, expected.clone())
+                .await
                 .map_err(|error| format!("{error:?}"))?;
-            let value = decode_schema_value(value).map_err(|error| error.to_string())?;
-            String::from_value(&value).map_err(|error| error.to_string())
-        })
-        .collect()
+        let value = decode_schema_value(value).map_err(|error| error.to_string())?;
+        values.push(String::from_value(&value).map_err(|error| error.to_string())?);
+    }
+    Ok(values)
 }
 
 /// Per-batch delivery record posted to the callback URL.

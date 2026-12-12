@@ -19,9 +19,11 @@ use crate::instance_layer::{
     ToolActivation, initialize_entity, invoke_entity_method, middleware_activation,
     owner_component_metadata, run_synchronous_entity_invocation,
 };
-use crate::rdbms_guest::{Statement, StatementAction};
 use crate::tool_discovery::deployment_state;
 use async_trait::async_trait;
+use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
+
+use crate::rdbms_guest::{Statement, StatementAction};
 use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, assign_shards_response,
@@ -57,7 +59,7 @@ use golem_common::model::oplog::{
     HostResponseP3FileSystemWriteAdmission, HostResponseP3SocketsTcpConnect,
     HostResponsePermissionCheck, HostResponseSecretRevealed, OplogEntry, OplogIndex,
     PublicAgentInvocationResult, PublicOplogEntry, PublicOplogEntryWithIndex,
-    PublicQueuedCardEvent,
+    PublicQueuedCardEvent, PublicSnapshotData,
 };
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
@@ -79,7 +81,7 @@ use golem_test_framework::dsl::{
     CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, UpdateCounts, WorkerLogEventStream,
     assert_pending_for, poll_until, within,
 };
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor::durable_host::{
     DurableWorkerCtxView, SecretEgressOperation, SecretEgressResolution, SecretEgressSource,
     resolve_secret,
@@ -94,7 +96,6 @@ use golem_worker_executor::storage::keyvalue::fault_injecting::{
 };
 use golem_worker_executor::workerctx::WorkerCtx;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
-use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
 use golem_worker_executor_test_utils::{
     AgentInitializationEnqueueGateHandle, BlobStorageDecorator, BlobStorageInner, LastUniqueId,
     PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides, TestWorkerExecutor,
@@ -9552,6 +9553,223 @@ async fn denied_tool_invocation_does_not_start_the_tool_component(
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
+async fn nested_secret_reveal_checks_hold_before_recording_success(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::schema::build_input_record;
+    use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
+
+    for mode in ["authority-failure", "denied", "allowed"] {
+        let context = TestContext::new(last_unique_id);
+        let secrets = Arc::new(TestEnvironmentStateService::default());
+        let mut inner = string_secret(context.default_environment_id, "nested-plaintext");
+        inner.path = CanonicalAgentSecretPath(vec!["innerPath".to_string()]);
+        let snapshot = |secret: &AgentSecret| SecretValuePayload {
+            secret_id: secret.id.0,
+            environment_id: secret.environment_id.0.into(),
+            owner: SecretOwner::Environment,
+            config_key: Some(secret.path.0.clone()),
+            resolved_at: jiff::Timestamp::now(),
+            category: None,
+        };
+        let mut outer = string_secret(context.default_environment_id, "unused");
+        outer.secret_type =
+            SchemaGraph::anonymous(SchemaType::option(SchemaType::secret(Default::default())));
+        outer.secret_value = Some(SchemaValue::Option {
+            inner: Some(Box::new(SchemaValue::Secret(snapshot(&inner)))),
+        });
+        secrets.set_agent_secret(inner);
+        secrets.set_agent_secret(outer.clone());
+        let ScopeCardTest {
+            context,
+            authority,
+            executor,
+        } = ScopeCardTest::start_with(deps, context, |overrides| {
+            overrides.with_environment_state(&secrets)
+        })
+        .await?;
+        let mut grants = vec![
+            secret_permission("hold", "secretPath"),
+            secret_permission("reveal", "secretPath"),
+        ];
+        if mode != "denied" {
+            grants.push(secret_permission("hold", "innerPath"));
+        }
+        let component = executor
+            .component_dep(&context.default_environment_id, guest)
+            .unique()
+            .without_default_host_permissions("SharedTally")
+            .grant("SharedTally", grants)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", mode);
+        let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+        let args = build_input_record(vec![TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::secret(Default::default())),
+            SchemaValue::Secret(snapshot(&outer)),
+        )])?;
+        let key = IdempotencyKey::fresh();
+        let mut start_gate = executor
+            .gate_after_next_append(&worker.agent_id, |entry| {
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::GolemSecretsReveal,
+                        ..
+                    }
+                )
+            })
+            .await;
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent,
+                &key,
+                "reveal_nested_secret",
+                args.clone(),
+            )
+            .await?;
+        within(GATE_TIMEOUT, "nested reveal Start", start_gate.entered()).await?;
+        assert_eq!(secrets.agent_secret_revision_calls(), 0);
+        executor.commit_oplog(&worker.agent_id).await?;
+        let prefix = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let starts = prefix.starts_of("golem::secrets::reveal::reveal");
+        assert_eq!(starts.len(), 1);
+        let start = starts[0].oplog_index;
+        assert_eq!(prefix.call(start).terminal_count(), 0);
+        if mode == "authority-failure" {
+            let extra = registry_test_card();
+            let extra_id = extra.card_id();
+            authority.add_card(extra.clone());
+            executor.queue_card_install(&worker.agent_id, extra).await?;
+            let mut check = authority.gate_check_cards(vec![extra_id]);
+            drop(start_gate);
+            within(
+                GATE_TIMEOUT,
+                "nested Hold authority synchronization",
+                check.entered(),
+            )
+            .await??;
+            assert_eq!(secrets.agent_secret_revision_calls(), 1);
+            executor.commit_oplog(&worker.agent_id).await?;
+            let failed_prefix = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            let call = failed_prefix.call(start);
+            assert_eq!(call.terminal_count(), 0);
+            assert!(call.deliveries.is_empty());
+            assert!(call.discards.is_empty());
+            authority.fail_gated_check_cards();
+            check.release();
+        } else {
+            drop(start_gate);
+        }
+        let result: Result<bool, String> = within(
+            CALL_TIMEOUT,
+            "nested reveal result or repaired authority failure",
+            executor.invoke_and_await_typed_with_key(
+                &component,
+                &agent,
+                &key,
+                "reveal_nested_secret",
+                args.clone(),
+            ),
+        )
+        .await??;
+        if mode == "denied" {
+            assert_eq!(
+                result,
+                Err("SecretError::Unavailable(\"secret permission denied\")".to_string())
+            );
+        } else {
+            assert_eq!(result, Ok(true));
+        }
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let starts = history.starts_of("golem::secrets::reveal::reveal");
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].oplog_index, start);
+        let call = history.call(start);
+        assert_eq!(call.ends.len(), 1);
+        assert_eq!(call.deliveries.len(), 1);
+        assert!(call.cancellations.is_empty());
+        assert!(call.discards.is_empty());
+        if mode == "authority-failure" {
+            let errors: Vec<_> = history
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::Error(error) if entry.oplog_index > start => {
+                        Some((entry.oplog_index, error))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let (failure_index, failure) = errors
+                .iter()
+                .find(|(_, error)| error.error.contains("injected card service failure"))
+                .expect("the nested Hold failure must preserve the service error");
+            assert_eq!(failure.retry_from, start);
+            assert!(*failure_index < call.ends[0].oplog_index);
+            assert!(errors.iter().all(|(_, error)| {
+                !error.error.contains("non-cancellable durable call")
+                    && !error.error.contains("dropped without finish/cancel")
+            }));
+        }
+        let PublicOplogEntry::End(end) = &call.ends[0].entry else {
+            unreachable!()
+        };
+        let response = HostResponseSecretRevealed::from_value(
+            end.response
+                .as_ref()
+                .expect("nested reveal response")
+                .value(),
+        )?;
+        assert_eq!(response.result.is_ok(), mode != "denied");
+        assert!(!serde_json::to_string(&history)?.contains("nested-plaintext"));
+        authority.revoke();
+        let before_replay = secrets.agent_secret_revision_lookups();
+        let executor = executor.restart(Teardown::Drop).await?;
+        within(
+            CALL_TIMEOUT,
+            "nested reveal reconstruction",
+            executor.invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!()),
+        )
+        .await??;
+        let replayed: Result<bool, String> = executor
+            .invoke_and_await_typed_with_key(&component, &agent, &key, "reveal_nested_secret", args)
+            .await?;
+        assert_eq!(replayed, result);
+        let lookups = secrets.agent_secret_revision_lookups();
+        assert!(lookups.starts_with(&before_replay));
+        for lookup in &lookups[before_replay.len()..] {
+            assert_eq!(
+                *lookup,
+                (
+                    AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+                    AgentSecretReadMode::Historical
+                )
+            );
+        }
+        let replayed_history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        OplogShape::of(&replayed_history).assert_settled();
+        let replayed_starts = replayed_history.starts_of("golem::secrets::reveal::reveal");
+        assert_eq!(replayed_starts.len(), 1);
+        assert_eq!(replayed_starts[0].oplog_index, start);
+        let replayed_call = replayed_history.call(start);
+        assert_eq!(replayed_call.ends.len(), 1);
+        assert_eq!(replayed_call.deliveries.len(), 1);
+        assert!(replayed_call.cancellations.is_empty());
+        assert!(replayed_call.discards.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
 async fn secret_reveal_authorizes_before_secret_revision_lookup(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -9876,6 +10094,167 @@ async fn capabilities_codec_rejects_reuse(
 }
 
 #[test]
+#[timeout("2m")]
+async fn concurrent_reveals_borrow_one_secret_without_serializing_the_guest(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let secrets = Arc::new(TestEnvironmentStateService::default());
+    secrets.set_agent_secret(string_secret(
+        context.default_environment_id,
+        "snapshot-secret-value",
+    ));
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::default().with_environment_state(&secrets),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SecretHandleAgent", "concurrent-borrows");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let key = IdempotencyKey::fresh();
+    let mut gate = executor
+        .gate_after_next_append(&worker.agent_id, |entry| {
+            matches!(
+                entry,
+                OplogEntry::Start {
+                    function_name: HostFunctionName::GolemSecretsReveal,
+                    ..
+                }
+            )
+        })
+        .await;
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "reveal_secret_digests_concurrently",
+            data_value!(),
+        )
+        .await?;
+    within(GATE_TIMEOUT, "first borrowed reveal Start", gate.entered()).await?;
+    executor.commit_oplog(&worker.agent_id).await?;
+    let prefix = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let first = prefix.starts_of("golem::secrets::reveal::reveal")[0].oplog_index;
+    let (entered, receipt) = executor.gate_oplog_function_end_at(
+        &worker.agent_id,
+        HostFunctionName::GolemSecretsReveal,
+        first,
+        false,
+    );
+    drop(gate);
+    within(GATE_TIMEOUT, "first borrowed reveal End receipt", entered).await??;
+    let overlap = poll_until(
+        GATE_TIMEOUT,
+        STATE_POLL_INTERVAL,
+        "second borrowed reveal Start",
+        || async {
+            executor.commit_oplog(&worker.agent_id).await?;
+            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            Ok(
+                if history.starts_of("golem::secrets::reveal::reveal").len() == 2 {
+                    Ok(())
+                } else {
+                    Err(
+                        "second reveal has not started while the first borrow is pending"
+                            .to_string(),
+                    )
+                },
+            )
+        },
+    )
+    .await;
+    let _ = receipt.send(());
+    overlap?;
+    let result: Vec<Result<String, String>> = executor
+        .invoke_and_await_typed_with_key(
+            &component,
+            &agent,
+            &key,
+            "reveal_secret_digests_concurrently",
+            data_value!(),
+        )
+        .await?;
+    let expected =
+        vec![Ok("c9eed3660ac3700afe55aea22b486bf7e3cad726b90778ce4428f9bb472b8490".to_string()); 2];
+    assert_eq!(result, expected);
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let starts = history.starts_of("golem::secrets::reveal::reveal");
+    assert_eq!(starts.len(), 2);
+    let PublicOplogEntry::Start(left) = &starts[0].entry else {
+        unreachable!()
+    };
+    let PublicOplogEntry::Start(right) = &starts[1].entry else {
+        unreachable!()
+    };
+    assert_eq!(left.request, right.request);
+    assert_eq!(
+        left.invocation_id.unwrap().anchor,
+        right.invocation_id.unwrap().anchor
+    );
+    let methods = history.method_starts("reveal_secret_digests_concurrently");
+    assert_eq!(methods.len(), 1);
+    assert_eq!(left.invocation_id.unwrap().anchor, methods[0].oplog_index);
+    assert_ne!(
+        left.invocation_id.unwrap().ordinal,
+        right.invocation_id.unwrap().ordinal
+    );
+    for start in starts {
+        let call = history.call(start.oplog_index);
+        assert_eq!(call.ends.len(), 1);
+        assert_eq!(call.deliveries.len(), 1);
+        assert!(call.discards.is_empty());
+        assert!(call.cancellations.is_empty());
+    }
+    OplogShape::of(&history).assert_settled();
+    assert_eq!(secrets.agent_secret_revision_calls(), 2);
+    let executor = executor.restart(Teardown::Drop).await?;
+    let _: Result<String, String> = executor
+        .invoke_and_await_typed(&component, &agent, "secret_id_result", data_value!())
+        .await?;
+    let replayed: Vec<Result<String, String>> = executor
+        .invoke_and_await_typed_with_key(
+            &component,
+            &agent,
+            &key,
+            "reveal_secret_digests_concurrently",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(replayed, expected);
+    let lookups = secrets.agent_secret_revision_lookups();
+    assert_eq!(
+        &lookups[..2],
+        &[(
+            AgentSecretRevisionSelector::Current,
+            AgentSecretReadMode::Live
+        ); 2]
+    );
+    assert_eq!(
+        &lookups[2..],
+        &[(
+            AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+            AgentSecretReadMode::Historical
+        ); 2]
+    );
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(history.starts_of("golem::secrets::reveal::reveal").len(), 2);
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+#[test]
 #[timeout("3m")]
 #[tracing::instrument]
 async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
@@ -10011,6 +10390,148 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
     );
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert!(!serde_json::to_string(&oplog)?.contains(secret_value));
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn snapshot_callback_reveals_are_unrecorded_and_recovery_does_not_reauthorize(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let secrets = Arc::new(TestEnvironmentStateService::default());
+    let plaintext = "snapshot-secret-value";
+    secrets.set_agent_secret(string_secret(context.default_environment_id, plaintext));
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, context, |overrides| {
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
+            })),
+            ..overrides
+        }
+        .with_environment_state(&secrets)
+    })
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .unique()
+        .without_default_host_permissions("SecretHandleAgent")
+        .grant(
+            "SecretHandleAgent",
+            [
+                config_permission("*"),
+                secret_permission("hold", "*"),
+                secret_permission("reveal", "secretPath"),
+            ],
+        )
+        .store()
+        .await?;
+    let agent = agent_key!("SecretHandleAgent", "snapshot-callback-reveal");
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let initial = executor
+        .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+        .await?;
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "check_reveal_during_snapshots",
+            data_value!(),
+        )
+        .await?;
+    output
+        .wait_for_stdout("snapshot save reveal completed\n", SETTLE_TIMEOUT)
+        .await?;
+    let saved = executor
+        .wait_for_snapshot_after(&worker, initial, SETTLE_TIMEOUT)
+        .await?;
+    let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(
+        before
+            .starts_of("golem::secrets::reveal::reveal")
+            .is_empty()
+    );
+    OplogShape::of(&before).assert_settled();
+    let snapshot = before
+        .iter()
+        .find(|entry| entry.oplog_index == saved)
+        .expect("saved snapshot");
+    let PublicOplogEntry::Snapshot(snapshot) = &snapshot.entry else {
+        unreachable!()
+    };
+    let PublicSnapshotData::Raw(snapshot) = &snapshot.data else {
+        panic!("expected raw Rust snapshot")
+    };
+    assert!(
+        !snapshot
+            .data
+            .windows(plaintext.len())
+            .any(|bytes| bytes == plaintext.as_bytes())
+    );
+    let digest = b"c9eed3660ac3700afe55aea22b486bf7e3cad726b90778ce4428f9bb472b8490";
+    assert!(
+        !snapshot
+            .data
+            .windows(digest.len())
+            .any(|bytes| bytes == digest)
+    );
+    assert_eq!(secrets.agent_secret_revision_calls(), 1);
+    authority.revoke();
+    let executor = executor
+        .restart_with(
+            Teardown::Drop,
+            TestExecutorOverrides {
+                configure: Some(Arc::new(|config| {
+                    config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+                })),
+                ..scope_card_overrides(&authority)
+            }
+            .with_environment_state(&secrets),
+        )
+        .await?;
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    let mut events = executor.capture_output(&worker).await?;
+    executor.resume(&worker, true).await?;
+    output
+        .wait_for_stdout("snapshot load reveal completed\n", SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(
+        history
+            .starts_of("golem::secrets::reveal::reveal")
+            .is_empty()
+    );
+    OplogShape::of(&history).assert_settled();
+    assert_eq!(
+        secrets.agent_secret_revision_calls(),
+        2,
+        "recovery reveals without a new Hold/Reveal decision"
+    );
+    let denied: Result<String, String> = executor
+        .invoke_and_await_typed(&component, &agent, "reveal_secret_result", data_value!())
+        .await?;
+    assert_eq!(
+        denied,
+        Err("SecretError::Unavailable(\"secret permission denied\")".to_string())
+    );
+    assert_snapshot_recovery_loaded(&mut events).await;
+    assert_eq!(secrets.agent_secret_revision_calls(), 2);
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        history.starts_of("golem::secrets::reveal::reveal").len(),
+        1,
+        "only the new live denial is durable"
+    );
+    OplogShape::of(&history).assert_settled();
+    assert!(!serde_json::to_string(&history)?.contains(plaintext));
     Ok(())
 }
 

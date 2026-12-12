@@ -376,7 +376,11 @@ object SchemaDerivationSpec extends ZIOSpecDefault {
         val graphAttempt = Try(IntoSchema[Secret[String]].graph)
         val valueAttempt = Try(
           IntoSchema[Secret[String]].toValue(
-            new Secret[String](Nil, () => "s", () => throw new IllegalStateException("not configured"))
+            new Secret[String](
+              Nil,
+              () => scala.concurrent.Future.successful("s"),
+              () => throw new IllegalStateException("not configured")
+            )
           )
         )
         assertTrue(

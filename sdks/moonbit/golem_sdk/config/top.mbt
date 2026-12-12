@@ -124,15 +124,15 @@ fn[R] with_owned_handle(
 
 ///|
 /// Read the secret value, building its schema graph from `T`.
-pub fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(
+pub async fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(
   self : Secret[T],
-) -> T raise @common.AgentError {
+) -> T {
   let inner_wire_graph = @schema.wire_schema(
     (@schema.TypeTag::{ } : @schema.TypeTag[T]),
   )
   let raw_handle = self.load_handle()
+  defer raw_handle.drop()
   let reveal_result = @reveal.reveal(raw_handle, inner_wire_graph)
-  raw_handle.drop()
   let revealed_wire_value = match reveal_result {
     Ok(v) => v
     Err(e) => {

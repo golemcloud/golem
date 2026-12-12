@@ -77,14 +77,13 @@ use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::schema_value::SchemaValue;
 use golem_common::schema::tool::{CommandTree, Tool};
 use golem_common::schema::{
-    IntoSchema, IntoTypedSchemaValue, SchemaGraph, SecretValuePayload, TypedSchemaValue,
-    try_into_schema_graph,
+    FromSchema, IntoSchema, IntoTypedSchemaValue, SchemaGraph, SecretValuePayload,
+    TypedSchemaValue, try_into_schema_graph,
 };
 use golem_common::serialization::serialize;
 use golem_common::{agent_key, data_value, widen_infallible};
 use golem_schema::schema::wit::{
-    PermissionCardHandleRep, PermissionCardResolver, SecretResolver, decode_value,
-    decode_value_with, encode_graph,
+    PermissionCardHandleRep, PermissionCardResolver, decode_value, decode_value_with, encode_graph,
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
@@ -97,7 +96,6 @@ use golem_worker_executor::durable_host::{
 use golem_worker_executor::preview2::golem::agent::host::{ConfigValueError, Host as AgentHost};
 use golem_worker_executor::preview2::golem::permissions::types::WalletCard;
 use golem_worker_executor::preview2::golem::permissions::{derive, types, wallet};
-use golem_worker_executor::preview2::golem::secrets::reveal::Host as SecretRevealHost;
 use golem_worker_executor::preview2::golem_api_1_x::host::Host as GolemApiHost;
 use golem_worker_executor::preview2::golem_api_1_x::retry::Host as RetryHost;
 use golem_worker_executor::services::HasComponentService;
@@ -1486,6 +1484,58 @@ pub(crate) async fn invoke_entity_method(
     }
 }
 
+async fn initialize_scoped_entity(
+    instance: &Instance,
+    store: &mut Store<TestWorkerCtx>,
+) -> Result<(), WorkerExecutorError> {
+    let agent = store.data().parsed_agent_id().unwrap();
+    let caller = Caller::entry(
+        store
+            .data()
+            .durable_ctx()
+            .entity_invocation_scope()
+            .unwrap()
+            .calling_principal()
+            .clone(),
+    );
+    initialize_entity(instance, store, &agent, caller).await
+}
+
+async fn reveal_entity_secret(
+    instance: &Instance,
+    store: &mut Store<TestWorkerCtx>,
+    snapshot: SecretValuePayload,
+) -> Result<Result<(), String>, WorkerExecutorError> {
+    let agent = store.data().parsed_agent_id().unwrap();
+    let caller = Caller::entry(
+        store
+            .data()
+            .durable_ctx()
+            .entity_invocation_scope()
+            .unwrap()
+            .calling_principal()
+            .clone(),
+    );
+    let result = invoke_entity_method(
+        instance,
+        store,
+        &agent,
+        caller,
+        "probe_secret_reveal",
+        SchemaValue::Record {
+            fields: vec![SchemaValue::Secret(snapshot)],
+        },
+    )
+    .await?;
+    let AgentInvocationResult::AgentMethod { output } = result else {
+        return Err(WorkerExecutorError::runtime(
+            "reveal probe did not return a method result",
+        ));
+    };
+    Result::<(), String>::from_value(&output)
+        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))
+}
+
 /// Builds the activation of a tool bound to an agent type at deployment revision 1. Unless set,
 /// the tool is filesystem-incapable, has the default provision config, and may read every config
 /// key and read and reveal every secret key.
@@ -2385,7 +2435,6 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
     ));
     let expected_graph = try_into_schema_graph::<Option<i32>>()?;
     let expected = encode_graph(&expected_graph)?;
-    let expected_plaintext = encode_graph(&SchemaGraph::anonymous(SchemaType::string()))?;
     let secret_snapshot = SecretValuePayload {
         secret_id: secret_id.0,
         environment_id: context.default_environment_id.0.into(),
@@ -2416,9 +2465,8 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
         EntityCallMode::Synchronous,
         {
             let expected = expected.clone();
-            let expected_plaintext = expected_plaintext.clone();
             let secret_snapshot = secret_snapshot.clone();
-            move |_instance, store| {
+            move |instance, store| {
                 Box::pin(async move {
                     let ctx = store.data_mut().durable_ctx_mut();
                     let result =
@@ -2427,13 +2475,15 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
                         matches!(result, Err(ConfigValueError::PermissionDenied)),
                         "the wallet-negative config read must be durably denied"
                     );
-                    let handle = ctx.secret_handle_from_snapshot(&secret_snapshot)?;
-                    let reveal = SecretRevealHost::reveal(ctx, handle, expected_plaintext).await?;
-                    assert!(
-                        reveal.is_err(),
+                    initialize_scoped_entity(instance, store).await?;
+                    let reveal = reveal_entity_secret(instance, store, secret_snapshot).await?;
+                    assert_eq!(
+                        reveal,
+                        Err("SecretError::Unavailable(\"secret permission denied\")".to_string()),
                         "the wallet-negative secret reveal must be durably denied"
                     );
-                    GolemApiHost::generate_idempotency_key(ctx).await?;
+                    GolemApiHost::generate_idempotency_key(store.data_mut().durable_ctx_mut())
+                        .await?;
                     Ok(())
                 })
             }
@@ -2583,7 +2633,6 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
         ExecutableTarget::new(component.id, component.revision),
         middleware_name,
     ));
-    let expected = encode_graph(&SchemaGraph::anonymous(SchemaType::string()))?;
     let snapshot = SecretValuePayload {
         secret_id: secret_id.0,
         environment_id: context.default_environment_id.0.into(),
@@ -2613,15 +2662,18 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
         {
-            let expected = expected.clone();
             let snapshot = snapshot.clone();
-            move |_instance, store| {
+            move |instance, store| {
                 Box::pin(async move {
-                    let ctx = store.data_mut().durable_ctx_mut();
-                    let handle = ctx.secret_handle_from_snapshot(&snapshot)?;
-                    let denied = SecretRevealHost::reveal(ctx, handle, expected).await?;
-                    assert!(denied.is_err(), "wallet-negative reveal must be denied");
-                    GolemApiHost::generate_idempotency_key(ctx).await?;
+                    initialize_scoped_entity(instance, store).await?;
+                    let denied = reveal_entity_secret(instance, store, snapshot).await?;
+                    assert_eq!(
+                        denied,
+                        Err("SecretError::Unavailable(\"secret permission denied\")".to_string()),
+                        "wallet-negative reveal must be denied"
+                    );
+                    GolemApiHost::generate_idempotency_key(store.data_mut().durable_ctx_mut())
+                        .await?;
                     Ok(())
                 })
             }
@@ -2642,13 +2694,10 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
     let reveal_end = end_of(&entries, reveal_start).expect("live reveal denial must have an End");
 
     install_replay(&owner, parent_start, Some(reveal_end..=live_tip)).await?;
-    if fail_authority_check {
-        executor
-            .queue_card_install(&owner.id.agent_id, registry_test_card())
-            .await?;
-    }
     let replay_claim = claim_replay(&owner, parent_start, entity_start).await?;
     let replay_parent_id = parent_id.clone();
+    let replay_executor = executor.clone();
+    let replay_agent = owner.id.agent_id;
     let replay = active_agent.start_entity_invocation(
         parent_id.clone(),
         owner.scope(
@@ -2663,17 +2712,24 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
         EntityCallMode::Synchronous,
         {
             let fail_checks = fail_checks.clone();
-            move |_instance, store| {
+            move |instance, store| {
                 Box::pin(async move {
                     let ctx = store.data_mut().durable_ctx_mut();
                     ctx.test_install_entity_tool_operation(
                         replay_parent_id,
                         EntityCallMode::Synchronous,
                     )?;
-                    let handle = ctx.secret_handle_from_snapshot(&snapshot)?;
+                    initialize_scoped_entity(instance, store).await?;
+                    if fail_authority_check {
+                        replay_executor
+                            .queue_card_install(&replay_agent, registry_test_card())
+                            .await
+                            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                    }
                     fail_checks.store(fail_authority_check, Ordering::SeqCst);
-                    let repaired = SecretRevealHost::reveal(ctx, handle, expected).await?;
-                    GolemApiHost::generate_idempotency_key(ctx).await?;
+                    let repaired = reveal_entity_secret(instance, store, snapshot).await?;
+                    GolemApiHost::generate_idempotency_key(store.data_mut().durable_ctx_mut())
+                        .await?;
                     Ok(repaired)
                 })
             }
@@ -2696,8 +2752,9 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
         );
     } else {
         let repaired = replay_result?;
-        assert!(
-            repaired.is_err(),
+        assert_eq!(
+            repaired,
+            Err("SecretError::Unavailable(\"secret permission denied\")".to_string()),
             "a Start-only reveal repair must rerun current wallet authorization"
         );
     }
@@ -4690,11 +4747,8 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
     let expected_secret = encode_graph(&SchemaGraph::anonymous(SchemaType::secret(
         Default::default(),
     )))?;
-    let expected_plaintext = encode_graph(&SchemaGraph::anonymous(SchemaType::string()))?;
     let replay_expected_secret = expected_secret.clone();
-    let replay_expected_plaintext = expected_plaintext.clone();
     let completed_replay_expected_secret = expected_secret.clone();
-    let completed_replay_expected_plaintext = expected_plaintext.clone();
     let before_reveal_denial = active_agent.execution().oplog().current_oplog_index().await;
     let reveal_result = run_synchronous_entity_invocation(
         active_agent,
@@ -4702,7 +4756,7 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
         &owner.id,
         &entity,
         reveal_activation.clone(),
-        move |_instance, store, _principal| {
+        move |instance, store, _principal| {
             Box::pin(async move {
                 let ctx = store.data_mut().durable_ctx_mut();
                 let encoded =
@@ -4716,11 +4770,15 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
                         "secret config did not produce an opaque handle",
                     ));
                 };
-                let handle = ctx.secret_handle_from_snapshot(&snapshot)?;
                 config_loaded_in_call.store(true, Ordering::SeqCst);
-                let denied = SecretRevealHost::reveal(ctx, handle, expected_plaintext).await?;
-                assert!(denied.is_err(), "empty reveal scope must deny plaintext");
-                GolemApiHost::generate_idempotency_key(ctx).await?;
+                initialize_scoped_entity(instance, store).await?;
+                let denied = reveal_entity_secret(instance, store, snapshot).await?;
+                assert_eq!(
+                    denied,
+                    Err("SecretError::Unavailable(\"Entity invocation is not allowed to reveal secret config key secret\")".to_string()),
+                    "empty reveal scope must deny plaintext"
+                );
+                GolemApiHost::generate_idempotency_key(store.data_mut().durable_ctx_mut()).await?;
                 Ok(())
             })
         },
@@ -4779,7 +4837,7 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
         ),
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
-        move |_instance, store| {
+        move |instance, store| {
             Box::pin(async move {
                 let ctx = store.data_mut().durable_ctx_mut();
                 let encoded = AgentHost::get_config_value(
@@ -4796,11 +4854,9 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
                         "replayed secret config did not produce an opaque handle",
                     ));
                 };
-                let handle = ctx.secret_handle_from_snapshot(&snapshot)?;
-                let recorded =
-                    SecretRevealHost::reveal(ctx, handle, completed_replay_expected_plaintext)
-                        .await?;
-                GolemApiHost::generate_idempotency_key(ctx).await?;
+                initialize_scoped_entity(instance, store).await?;
+                let recorded = reveal_entity_secret(instance, store, snapshot).await?;
+                GolemApiHost::generate_idempotency_key(store.data_mut().durable_ctx_mut()).await?;
                 Ok(recorded)
             })
         },
@@ -4808,8 +4864,12 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
     )?;
     let recorded = replay.await_result(&parent_id).await?;
     replay_claim.settle().await?;
-    assert!(
-        recorded.is_err(),
+    assert_eq!(
+        recorded,
+        Err(
+            "SecretError::Unavailable(\"Entity invocation is not allowed to reveal secret config key secret\")"
+                .to_string()
+        ),
         "completed reveal denial must replay without consulting a newly permissive policy"
     );
     install_replay(
@@ -4844,7 +4904,7 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
         replay_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
-        move |_instance, store| {
+        move |instance, store| {
             Box::pin(async move {
                 let ctx = store.data_mut().durable_ctx_mut();
                 ctx.test_install_entity_tool_operation(
@@ -4865,17 +4925,20 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
                         "replayed secret config did not produce an opaque handle",
                     ));
                 };
-                let handle = ctx.secret_handle_from_snapshot(&snapshot)?;
-                let repaired =
-                    SecretRevealHost::reveal(ctx, handle, replay_expected_plaintext).await?;
-                GolemApiHost::generate_idempotency_key(ctx).await?;
-                Ok(repaired.is_err())
+                initialize_scoped_entity(instance, store).await?;
+                let repaired = reveal_entity_secret(instance, store, snapshot).await?;
+                GolemApiHost::generate_idempotency_key(store.data_mut().durable_ctx_mut()).await?;
+                Ok(repaired)
             })
         },
         std::future::ready,
     )?;
-    assert!(
+    assert_eq!(
         replay.await_result(&parent_id).await?,
+        Err(
+            "SecretError::Unavailable(\"Entity invocation is not allowed to reveal secret config key secret\")"
+                .to_string()
+        ),
         "a Start-only reveal repair must rerun occurrence and wallet authorization"
     );
     replay_claim.settle().await?;

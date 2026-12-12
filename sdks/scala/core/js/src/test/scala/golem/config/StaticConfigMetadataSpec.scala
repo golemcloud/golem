@@ -21,6 +21,7 @@ import golem.runtime.macros.{AgentDefinitionMacro, AgentImplementationMacro}
 import golem.schema.*
 import golem.schema.wire.*
 import zio.blocks.schema.{Modifier, Schema}
+import zio.ZIO
 import zio.test.*
 import scala.concurrent.Future
 
@@ -261,35 +262,45 @@ object StaticConfigMetadataSpec extends ZIOSpecDefault {
           reads += path
           new Secret[A](
             path,
-            () => { reveals += 1; codec.decode(ConcreteCodec.string.encodeValue(s"secret:$reveals")) },
+            () => {
+              reveals += 1; Future.successful(codec.decode(ConcreteCodec.string.encodeValue(s"secret:$reveals")))
+            },
             () => throw new AssertionError("No handle requested")
           )
         }
       }
-      val implementation = AgentImplementationMacro.wireImplementationTypeFromClass[GroupAgent, GroupImpl]
-      val built          = implementation.configBuilder.get.asInstanceOf[ConfigBuilder[GroupValues]].build(Nil, loader)
-      assertTrue(
-        direct.map(d => (d.source, d.path, d.defaultValue)) == native.map(d => (d.source, d.path, d.defaultValue)),
-        direct.zip(native).forall { (d, n) =>
-          SchemaFingerprintV1.compute(d.valueType, Some(d.valueType.root)) ==
-            SchemaFingerprintV1.compute(n.valueType, Some(n.valueType.root))
-        },
-        direct.map(_.path) == List(
-          List("group", "key"),
-          List("group", "label"),
-          List("scalar"),
-          List("many"),
-          List("plain")
-        ),
-        reads.toList == direct.map(_.path),
-        built.group.value.label == Checked("valid:loaded-group"),
-        built.scalar == Checked("valid:loaded-scalar"),
-        built.many == List(Checked("valid:loaded-list")),
-        built.plain == Plain("record"),
-        reveals == 0,
-        built.group.value.key.get == "secret:1",
-        built.group.value.key.get == "secret:2"
-      )
+      val implementation  = AgentImplementationMacro.wireImplementationTypeFromClass[GroupAgent, GroupImpl]
+      val built           = implementation.configBuilder.get.asInstanceOf[ConfigBuilder[GroupValues]].build(Nil, loader)
+      val revealedOnBuild = reveals
+      ZIO.fromFuture { implicit ec =>
+        for {
+          first  <- built.group.value.key.get
+          second <- built.group.value.key.get
+        } yield (first, second)
+      }.map { case (first, second) =>
+        assertTrue(
+          direct.map(d => (d.source, d.path, d.defaultValue)) == native.map(d => (d.source, d.path, d.defaultValue)),
+          direct.zip(native).forall { (d, n) =>
+            SchemaFingerprintV1.compute(d.valueType, Some(d.valueType.root)) ==
+              SchemaFingerprintV1.compute(n.valueType, Some(n.valueType.root))
+          },
+          direct.map(_.path) == List(
+            List("group", "key"),
+            List("group", "label"),
+            List("scalar"),
+            List("many"),
+            List("plain")
+          ),
+          reads.toList == direct.map(_.path),
+          built.group.value.label == Checked("valid:loaded-group"),
+          built.scalar == Checked("valid:loaded-scalar"),
+          built.many == List(Checked("valid:loaded-list")),
+          built.plain == Plain("record"),
+          revealedOnBuild == 0,
+          first == "secret:1",
+          second == "secret:2"
+        )
+      }
     },
     test("native and compiled defaults both run nested wrapper validation") {
       val native = scala.util.Try(AgentDefinitionMacro.generate[InvalidWrapperAgent])

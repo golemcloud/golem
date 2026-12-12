@@ -703,6 +703,8 @@ object SchemaWireInterop {
           )
       case SecretValue(h) =>
         hasResources = true
+        if (!h.canTransfer)
+          throw SchemaEncodeError("secret handle is borrowed or already transferred")
         val raw = h
           .withHandle(identity)
           .getOrElse(

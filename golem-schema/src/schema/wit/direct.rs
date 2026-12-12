@@ -1755,7 +1755,13 @@ macro_rules! resource {
     };
 }
 
-resource!(GuestSecretHandle, secret, SecretValue, "secret");
+resource!(
+    GuestSecretHandle,
+    secret,
+    SecretValue,
+    "secret",
+    is_borrowed
+);
 resource!(
     GuestQuotaTokenHandle,
     quota_token,
