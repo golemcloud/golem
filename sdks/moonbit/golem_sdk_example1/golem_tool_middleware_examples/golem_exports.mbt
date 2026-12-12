@@ -2,19 +2,14 @@
 
 ///|
 fn init {
-  @toolGuest.handlers.val = Some(
-    {
-      discover_tools: @toolExports.discover_tools,
-      get_tool: @toolExports.get_tool,
-      invoke: @toolExports.invoke,
-    },
-  )
-  @middlewareGuest.handlers.val = Some(
-    {
-      discover_tool_middlewares: @middlewareExports.discover_tool_middlewares,
-      get_tool_middleware: @middlewareExports.get_tool_middleware,
-      invoke_tool_middleware: @middlewareExports.invoke_tool_middleware,
-    },
-  )
+  @toolGuest.handlers.val = Some({
+    discover_tools: @toolExports.discover_tools,
+    get_tool: @toolExports.get_tool,
+    invoke: @toolExports.invoke,
+  })
+  @middlewareGuest.handlers.val = Some({
+    discover_tool_middlewares: @middlewareExports.discover_tool_middlewares,
+    get_tool_middleware: @middlewareExports.get_tool_middleware,
+    invoke_tool_middleware: @middlewareExports.invoke_tool_middleware,
+  })
 }
-

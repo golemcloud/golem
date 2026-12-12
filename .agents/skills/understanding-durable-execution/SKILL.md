@@ -128,6 +128,9 @@ wake is persisted as a scheduler action before automatic suspension (`worker/sus
 `WakeupScheduler::sleep_until`), and the shard-keyed `RunningWorkers` index is updated
 synchronously so a crash/reshard can enumerate workers with pending work
 (`worker/status_flusher.rs`). The status blob cache is an asynchronously flushed baseline only.
+
+Mid-invocation clean checkpoints capture a non-detached status at the committed boundary, then run the existing checkpointer through `WorkerTasks::spawn_metadata` (`worker/persistence.rs::checkpoint_status_mid_invocation`). The caller awaits the task, but storage keeps progressing if the Store stops being polled or the waiter is dropped. Otherwise a suspended Store can retain a database writer that the status actor needs while the invocation loop waits for that actor. Metadata admission refusal skips this best-effort checkpoint without an inline fallback; awaited task panics propagate. Retirement drains admitted metadata before stopping the actors. Checkpoint eligibility, throttling, serialization, deletion and shard-loss guards remain in `StatusCheckpointer`.
+
 Status, clean-checkpoint, invocation-result-index, and durable-stream-index cache namespaces include
 the current `Create.instance_id` (`AgentFingerprint`). Readers select them only after resolving the
 authoritative `Create` entry, while resident workers carry that fingerprint directly. A delayed
@@ -3356,7 +3359,8 @@ divergence: an `AgentInvocationStarted` waits for the replay driver; a terminal,
 `Cancelled`, delivery marker or host stream frame waits for the invocation that owns its `Start`;
 an `AgentInvocationFinished` or `AgentInvocationFailed` waits for its own open invocation. An
 invocation's terminal read and its settlement walk pass another invocation's
-`AgentInvocationSettled`, which only that invocation's close consumes. "Can still consume" ends
+`AgentInvocationSettled`, which only that invocation's close consumes. A passed sibling settlement
+does not stop the walk: the walking invocation's retained End and discard can follow that settlement. "Can still consume" ends
 when the other invocation's close begins (`OpenInvocation::begin_close`): an entry it left
 behind is then a divergence. Two recorded fields name the invocation of entries that are not `Start`s: the
 retry-policy entries (`SetRetryPolicy`, `RemoveRetryPolicy`) record the `DurableInvocationId` of

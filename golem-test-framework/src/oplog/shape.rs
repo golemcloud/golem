@@ -21,10 +21,11 @@
 //!    (`AgentInvocationFinished` or `AgentInvocationFailed`), and no terminal or
 //!    `AgentInvocationSettled` names an invocation that never started.
 //! 2. Every `Start` has exactly one terminal (`End` or `Cancelled`).
-//! 3. Within the segment of each invocation (from its `AgentInvocationStarted` to the next one),
-//!    no `Start`, `End` or `Cancelled` comes after its `AgentInvocationSettled`, or after its terminal when
-//!    the invocation has no `AgentInvocationSettled`. Entries between the terminal and the
-//!    `AgentInvocationSettled` are background work and are allowed.
+//! 3. No attributed `Start`, `End` or `Cancelled` comes after its own invocation's
+//!    `AgentInvocationSettled`, or after its terminal when the invocation has no
+//!    `AgentInvocationSettled`. Unattributed calls use the segment between invocation starts.
+//!    Entries between the terminal and the `AgentInvocationSettled` are background work and
+//!    are allowed. Invocations with IDs can overlap.
 //!
 //! Each documented exception must be named with the `Start` or invocation it applies to. A named
 //! exception that does not occur fails the check too, so a stale exception cannot hide a
@@ -150,9 +151,10 @@ impl<'a> OplogShape<'a> {
         if segments.is_empty() {
             violations.push("the oplog has no AgentInvocationStarted".to_string());
         }
+        let roots = self.call_roots(&segments);
         self.check_invocations(&segments, &mut violations);
-        self.check_calls(&segments, &mut violations);
-        self.check_positions(&segments, &mut violations);
+        self.check_calls(&segments, &roots, &mut violations);
+        self.check_positions(&segments, &roots, &mut violations);
         for (what, predicate) in &self.forbidden {
             for entry in self.oplog {
                 if predicate(&entry.entry) {
@@ -186,8 +188,14 @@ impl<'a> OplogShape<'a> {
                 };
                 let invocation_id = started_invocation_id(&params.invocation).cloned();
                 let names = |id: &InvocationId| invocation_id.as_ref().is_none_or(|own| own == id);
+                let terminal_end = if invocation_id.is_some() {
+                    self.oplog.len()
+                } else {
+                    end
+                };
                 let find = |is_match: &dyn Fn(&PublicOplogEntry) -> bool| {
-                    (started + 1..end).find(|&position| is_match(&self.oplog[position].entry))
+                    (started + 1..terminal_end)
+                        .find(|&position| is_match(&self.oplog[position].entry))
                 };
                 let terminal = find(&|entry| match entry {
                     PublicOplogEntry::AgentInvocationFinished(params) => {
@@ -284,7 +292,12 @@ impl<'a> OplogShape<'a> {
         }
     }
 
-    fn check_calls(&self, segments: &[Segment], violations: &mut Vec<String>) {
+    fn check_calls(
+        &self,
+        segments: &[Segment],
+        roots: &HashMap<OplogIndex, OplogIndex>,
+        violations: &mut Vec<String>,
+    ) {
         let named_incomplete = |start: OplogIndex| {
             self.crashed_during.contains(&start) || self.left_incomplete_on_drop.contains(&start)
         };
@@ -293,7 +306,16 @@ impl<'a> OplogShape<'a> {
                 continue;
             };
             let start = entry.oplog_index;
-            let terminals = self.oplog.call(start).terminal_count();
+            let call = self.oplog.call(start);
+            for terminal in call.ends.iter().chain(call.cancellations.iter()) {
+                if terminal.oplog_index <= start {
+                    violations.push(format!(
+                        "the terminal at {} comes before its Start at {start}",
+                        terminal.oplog_index
+                    ));
+                }
+            }
+            let terminals = call.terminal_count();
             match terminals {
                 1 if named_incomplete(start) => violations.push(format!(
                     "the Start at {start} ({}) is named incomplete, but it has a terminal",
@@ -337,13 +359,21 @@ impl<'a> OplogShape<'a> {
             };
             let own = self.segment_at(segments, self.position(start_entry));
             let terminal_position = self.position(terminal);
-            let later = match own {
-                None => self.segment_at(segments, terminal_position).is_some(),
-                Some(own) => {
-                    terminal_position >= segments[own].end
-                        || self
-                            .boundary(&segments[own])
-                            .is_some_and(|boundary| terminal_position > boundary)
+            let later = if let Some(root) = roots.get(&start) {
+                segments
+                    .iter()
+                    .find(|segment| self.oplog[segment.started].oplog_index == *root)
+                    .and_then(|segment| self.boundary(segment))
+                    .is_some_and(|boundary| terminal_position > boundary)
+            } else {
+                match own {
+                    None => self.segment_at(segments, terminal_position).is_some(),
+                    Some(own) => {
+                        terminal_position >= segments[own].end
+                            || self
+                                .boundary(&segments[own])
+                                .is_some_and(|boundary| terminal_position > boundary)
+                    }
                 }
             };
             if !later {
@@ -356,8 +386,13 @@ impl<'a> OplogShape<'a> {
         }
     }
 
-    fn check_positions(&self, segments: &[Segment], violations: &mut Vec<String>) {
-        self.check_attributed_positions(segments, violations);
+    fn check_positions(
+        &self,
+        segments: &[Segment],
+        roots: &HashMap<OplogIndex, OplogIndex>,
+        violations: &mut Vec<String>,
+    ) {
+        self.check_attributed_positions(segments, roots, violations);
         for segment in segments {
             let in_flight = segment
                 .invocation_id
@@ -373,22 +408,32 @@ impl<'a> OplogShape<'a> {
             let Some(boundary) = self.boundary(segment) else {
                 continue;
             };
+            if boundary >= segment.end {
+                continue;
+            }
             for entry in &self.oplog[boundary + 1..segment.end] {
                 let kind = match &entry.entry {
-                    PublicOplogEntry::Start(params) => format!("Start({})", params.function_name),
+                    PublicOplogEntry::Start(params) => {
+                        if roots.contains_key(&entry.oplog_index) {
+                            continue;
+                        }
+                        format!("Start({})", params.function_name)
+                    }
                     PublicOplogEntry::End(params) => {
-                        if self
-                            .settled_by_later_invocation
-                            .contains(&params.start_index)
+                        if roots.contains_key(&params.start_index)
+                            || self
+                                .settled_by_later_invocation
+                                .contains(&params.start_index)
                         {
                             continue;
                         }
                         format!("End(@{})", params.start_index)
                     }
                     PublicOplogEntry::Cancelled(params) => {
-                        if self
-                            .settled_by_later_invocation
-                            .contains(&params.start_index)
+                        if roots.contains_key(&params.start_index)
+                            || self
+                                .settled_by_later_invocation
+                                .contains(&params.start_index)
                         {
                             continue;
                         }
@@ -410,27 +455,19 @@ impl<'a> OplogShape<'a> {
         }
     }
 
-    /// Applies the positional rule to each `Start` by the invocation that it belongs to, not only
-    /// by the segment that it lies in: a `Start` names its invocation through its numbered
-    /// `invocation_id`, or its `parent_start_index`. A call of an earlier invocation that
-    /// starts or ends after that invocation's boundary breaks the rule even when a later
-    /// `AgentInvocationStarted` comes first.
-    fn check_attributed_positions(&self, segments: &[Segment], violations: &mut Vec<String>) {
-        let mut roots: HashMap<OplogIndex, OplogIndex> = HashMap::new();
-        let mut boundaries: HashMap<OplogIndex, usize> = HashMap::new();
-        for segment in segments {
-            let root = self.oplog[segment.started].oplog_index;
-            roots.insert(root, root);
-            if let Some(boundary) = self.boundary(segment) {
-                boundaries.insert(root, boundary);
-            }
-        }
-        for (position, entry) in self.oplog.iter().enumerate() {
+    fn call_roots(&self, segments: &[Segment]) -> HashMap<OplogIndex, OplogIndex> {
+        let mut roots: HashMap<_, _> = segments
+            .iter()
+            .map(|segment| {
+                let root = self.oplog[segment.started].oplog_index;
+                (root, root)
+            })
+            .collect();
+        for entry in self.oplog {
             let PublicOplogEntry::Start(params) = &entry.entry else {
                 continue;
             };
-            let start = entry.oplog_index;
-            let Some(root) = params
+            if let Some(root) = params
                 .invocation_id
                 .and_then(|id| roots.get(&id.anchor).copied())
                 .or_else(|| {
@@ -438,19 +475,42 @@ impl<'a> OplogShape<'a> {
                         .parent_start_index
                         .and_then(|parent| roots.get(&parent).copied())
                 })
-            else {
+            {
+                roots.insert(entry.oplog_index, root);
+            }
+        }
+        roots
+    }
+
+    /// Checks a call against its own invocation, even when sibling invocations overlap it.
+    fn check_attributed_positions(
+        &self,
+        segments: &[Segment],
+        roots: &HashMap<OplogIndex, OplogIndex>,
+        violations: &mut Vec<String>,
+    ) {
+        for (position, entry) in self.oplog.iter().enumerate() {
+            let PublicOplogEntry::Start(params) = &entry.entry else {
                 continue;
             };
-            roots.insert(start, root);
-            let Some(&boundary) = boundaries.get(&root) else {
+            let start = entry.oplog_index;
+            let Some(root) = roots.get(&start) else {
                 continue;
             };
-            // The segment check already reports an entry that lies after the boundary inside the
-            // invocation's own segment.
-            let root_segment = self.segment_at(segments, self.position_of_index(root));
-            let outside_root_segment =
-                |position: usize| self.segment_at(segments, position) != root_segment;
-            if position > boundary && outside_root_segment(position) {
+            let own = segments
+                .iter()
+                .find(|segment| self.oplog[segment.started].oplog_index == *root)
+                .expect("a resolved root belongs to an invocation");
+            if position < own.started {
+                violations.push(format!(
+                    "Start({}) at {start} comes before its invocation at {root}",
+                    params.function_name
+                ));
+            }
+            let Some(boundary) = self.boundary(own) else {
+                continue;
+            };
+            if position > boundary {
                 violations.push(format!(
                     "Start({}) at {start} of the invocation at {root} comes after its {} at {}",
                     params.function_name,
@@ -464,7 +524,7 @@ impl<'a> OplogShape<'a> {
             let call = self.oplog.call(start);
             for terminal in call.ends.iter().chain(call.cancellations.iter()) {
                 let terminal_position = self.position(terminal);
-                if terminal_position > boundary && outside_root_segment(terminal_position) {
+                if terminal_position > boundary {
                     violations.push(format!(
                         "the terminal at {} of Start({}) at {start} of the invocation at {root} \
                          comes after its {} at {}",
@@ -476,13 +536,6 @@ impl<'a> OplogShape<'a> {
                 }
             }
         }
-    }
-
-    fn position_of_index(&self, index: OplogIndex) -> usize {
-        self.oplog
-            .iter()
-            .position(|entry| entry.oplog_index == index)
-            .expect("the index belongs to the oplog")
     }
 
     /// The position after which no `Start` or `End` of the segment may come, or `None` when the
@@ -520,15 +573,17 @@ mod tests {
     use super::OplogShape;
     use golem_common::model::caller::{Caller, ClaimVisibility, PublicCaller};
     use golem_common::model::card::{PublicInvocationWalletPin, WalletVersionToken};
+    use golem_common::model::invocation_context::TraceId;
     use golem_common::model::oplog::public_oplog_entry::{
         AgentInvocationFailedParams, AgentInvocationSettledParams, AgentInvocationStartedParams,
         EndParams, SaveSnapshotParameters, StartParams,
     };
     use golem_common::model::oplog::{
-        DurableFunctionType, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
-        PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
+        AgentMethodInvocationParameters, DurableFunctionType, OplogIndex, PublicAgentInvocation,
+        PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
     };
     use golem_common::model::{InvocationId, Timestamp};
+    use golem_common::schema::IntoTypedSchemaValue;
     use test_r::test;
 
     fn snapshot_started() -> PublicOplogEntry {
@@ -559,6 +614,23 @@ mod tests {
             span_started: None,
             denial: None,
         })
+    }
+
+    fn method_started(invocation_id: InvocationId) -> PublicOplogEntry {
+        let PublicOplogEntry::AgentInvocationStarted(mut params) = snapshot_started() else {
+            unreachable!()
+        };
+        params.invocation =
+            PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
+                invocation_id,
+                method_name: "read".into(),
+                function_input: ().into_typed_schema_value().unwrap(),
+                trace_id: TraceId::generate(),
+                trace_states: Vec::new(),
+                invocation_context: Vec::new(),
+                caller: PublicCaller::new(&Caller::anonymous(), ClaimVisibility::Hidden),
+            });
+        PublicOplogEntry::AgentInvocationStarted(params)
     }
 
     fn failed(invocation_id: InvocationId, start: u64) -> PublicOplogEntry {
@@ -613,7 +685,9 @@ mod tests {
         ]);
         let error = OplogShape::of(&oplog).ensure_settled().unwrap_err();
         assert!(
-            error.to_string().contains("End(@2) at 5 comes after"),
+            error
+                .to_string()
+                .contains("the terminal at 5 of Start(scope) at 2"),
             "{error}"
         );
     }
@@ -637,6 +711,90 @@ mod tests {
             error
                 .to_string()
                 .contains("the terminal at 6 of Start(scope) at 2 of the invocation at 1"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn overlapping_invocations_check_a_calls_own_settlement() {
+        let first = InvocationId::new();
+        let second = InvocationId::new();
+        let mut entries = vec![
+            method_started(first),
+            scope_start(1),
+            method_started(second),
+            failed(second, 3),
+            settled(second),
+            end(2),
+            failed(first, 1),
+            settled(first),
+        ];
+        OplogShape::of(&indexed(entries.clone())).assert_settled();
+        let error = OplogShape::of(&indexed(entries.clone()))
+            .settled_by_later_invocation(OplogIndex::from_u64(2))
+            .ensure_settled()
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("inside its own invocation"),
+            "{error}"
+        );
+
+        // A sibling's settlement does not end the read, but the read's own settlement does.
+        let terminal = entries.remove(5);
+        entries.push(terminal);
+        let error = OplogShape::of(&indexed(entries))
+            .ensure_settled()
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the terminal at 8 of Start(scope) at 2"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_call_cannot_name_an_invocation_that_has_not_started() {
+        let first = InvocationId::new();
+        let second = InvocationId::new();
+        let oplog = indexed(vec![
+            method_started(first),
+            failed(first, 1),
+            settled(first),
+            scope_start(6),
+            end(4),
+            method_started(second),
+            failed(second, 6),
+            settled(second),
+        ]);
+        let error = OplogShape::of(&oplog).ensure_settled().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("comes before its invocation at 6"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_terminal_cannot_precede_its_start_in_a_later_invocation() {
+        let first = InvocationId::new();
+        let second = InvocationId::new();
+        let oplog = indexed(vec![
+            method_started(first),
+            failed(first, 1),
+            settled(first),
+            end(6),
+            method_started(second),
+            scope_start(5),
+            failed(second, 5),
+            settled(second),
+        ]);
+        let error = OplogShape::of(&oplog).ensure_settled().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the terminal at 4 comes before its Start at 6"),
             "{error}"
         );
     }

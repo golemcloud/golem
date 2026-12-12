@@ -14,6 +14,12 @@
 
 use super::*;
 use golem_common::model::entity::OwnerRuntime;
+
+enum DeferredReplayResolution<Pair: HostPayloadPair, P: DropPolicy> {
+    Resolved(Box<DeferredCallReplayOutcome<Pair, P>>),
+    Cancelled(state::ParkedReplay<P>),
+}
+
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// Replays a call: drive the cursor until the call resolves, decode its response, then close the
     /// durable scope / commit via `end_durable_function`.
@@ -315,6 +321,14 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                     let _parked_call = pending_call.park_undelivered();
                     return park_undelivered_forever().await;
                 }
+                // A replayed resource can outlive the Store's transition to live. Its
+                // incomplete drop must not wait for another invocation after publication.
+                let drop_activity = if store.with(|mut access| get_ctx(access.data_mut()).is_live())
+                {
+                    None
+                } else {
+                    drop_activity
+                };
                 if let Some(activity) = drop_activity {
                     let (rejected, primary) = store.with(|mut access| {
                         let ctx = get_ctx(access.data_mut());
@@ -645,10 +659,24 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     }
 
     async fn replay_deferred_to<Ctx: WorkerCtx>(
-        mut self,
+        self,
         access: &mut impl DurableContext<Ctx>,
         destination: AccessResultDestination,
     ) -> Result<DeferredCallReplayOutcome<Pair, P>, WorkerExecutorError> {
+        match self.resolve_deferred_to(access, destination).await? {
+            DeferredReplayResolution::Resolved(outcome) => Ok(*outcome),
+            DeferredReplayResolution::Cancelled(parked) => {
+                let _parked_call = parked;
+                park_undelivered_forever().await
+            }
+        }
+    }
+
+    async fn resolve_deferred_to<Ctx: WorkerCtx>(
+        mut self,
+        access: &mut impl DurableContext<Ctx>,
+        destination: AccessResultDestination,
+    ) -> Result<DeferredReplayResolution<Pair, P>, WorkerExecutorError> {
         self.ensure_accessor_terminal_supported("replay_access_deferred")?;
         self.reproduce_refusal_for_claimed_start(access).await?;
         let function_type = self.retry.function_type().clone();
@@ -677,17 +705,19 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 // The delivery token is constructed only after the fallible decode / scope close
                 // succeeded: a token dropped on the error path would log a spurious
                 // unconsumed-token warning.
-                Ok(DeferredCallReplayOutcome::Replayed(
-                    response,
-                    CompletionDelivery::replay_delivered(
-                        disposition,
-                        self.start_idx,
-                        completion_marker_recorder,
-                        self.trap_context(),
-                        self.cleanup_sink.clone(),
-                        self.teardown_probe(),
+                Ok(DeferredReplayResolution::Resolved(Box::new(
+                    DeferredCallReplayOutcome::Replayed(
+                        response,
+                        CompletionDelivery::replay_delivered(
+                            disposition,
+                            self.start_idx,
+                            completion_marker_recorder,
+                            self.trap_context(),
+                            self.cleanup_sink.clone(),
+                            self.teardown_probe(),
+                        ),
                     ),
-                ))
+                )))
             }
             ReplayedResolution::Undelivered(UndeliveredTerminal::CompletionDiscarded {
                 end_idx,
@@ -714,10 +744,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 .await?;
                 access.finish_scope(function_type).await?;
                 // As above, the token is constructed only after the fallible operations.
-                Ok(DeferredCallReplayOutcome::Replayed(
-                    response,
-                    CompletionDelivery::replay_discarded(),
-                ))
+                Ok(DeferredReplayResolution::Resolved(Box::new(
+                    DeferredCallReplayOutcome::Replayed(
+                        response,
+                        CompletionDelivery::replay_discarded(),
+                    ),
+                )))
             }
             ReplayedResolution::Undelivered(
                 terminal @ UndeliveredTerminal::CancelledWithoutPartial { .. },
@@ -728,8 +760,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 // deferred to this handle's `Drop`. See [`Self::replay_access`] for why the
                 // scope close must not happen before the park.
                 terminal.log_parking();
-                let _parked_call = pending_call.park_undelivered();
-                park_undelivered_forever().await
+                Ok(DeferredReplayResolution::Cancelled(
+                    pending_call.park_undelivered(),
+                ))
             }
             ReplayedResolution::Incomplete => {
                 if destination == AccessResultDestination::Guest
@@ -773,9 +806,13 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                         .complete_deferred_drained(access, response, span_finished)
                         .await
                         .map_err(|error| error.source)?;
-                    return Ok(DeferredCallReplayOutcome::Replayed(response, delivery));
+                    return Ok(DeferredReplayResolution::Resolved(Box::new(
+                        DeferredCallReplayOutcome::Replayed(response, delivery),
+                    )));
                 }
-                Ok(DeferredCallReplayOutcome::Incomplete(self))
+                Ok(DeferredReplayResolution::Resolved(Box::new(
+                    DeferredCallReplayOutcome::Incomplete(self),
+                )))
             }
         }
     }

@@ -12108,6 +12108,9 @@ async fn an_ephemeral_archive_write_that_fails_stops_only_its_agent(_tracing: &T
         Err(error),
         "the failure stays latched"
     );
+    failing.settle_pending_writes().await.unwrap();
+    failing.retire();
+    failing.settle_pending_writes().await.unwrap();
 
     let index = healthy
         .add(OplogEntry::recovery_succeeded().rounded())
@@ -15622,6 +15625,9 @@ async fn an_oplog_opened_at_a_stale_epoch_refuses_every_write(_tracing: &Tracing
         1,
         "the losing executor must not have appended to the owner's oplog"
     );
+    loser.settle_pending_writes().await.unwrap();
+    loser.retire();
+    loser.settle_pending_writes().await.unwrap();
 }
 
 #[test]

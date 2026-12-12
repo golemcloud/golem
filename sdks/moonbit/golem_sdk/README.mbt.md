@@ -189,12 +189,13 @@ Annotate structs and enums with `#derive.golem_schema` to make them usable as me
 
 ```moonbit nocheck
 ///|
+#derive(Eq)
 #derive.golem_schema
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq)
+}
 
 ///|
 #derive.golem_schema

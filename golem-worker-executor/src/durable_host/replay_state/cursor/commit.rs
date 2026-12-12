@@ -130,6 +130,16 @@ impl CursorTx<'_> {
         // validated first, so a divergent `Start` changes nothing.
         let owner = self.validate_start_owner(read_idx, entry).await?;
         self.apply_commit_effects(read_idx, entry).await?;
+        if let Some(start) = terminal_start_index(entry)
+            && self.retaining_for == Some((start, read_idx))
+        {
+            *self
+                .st
+                .starts
+                .get_retained_terminal_mut(&start)
+                .expect("retained commit targets a retained Start") =
+                Some((read_idx, entry.clone()));
+        }
         if let Some(owner) = owner {
             self.st.owners.record_start(read_idx, entry, owner);
         } else if let Some(start) = terminal_start_index(entry) {

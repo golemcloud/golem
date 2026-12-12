@@ -363,7 +363,7 @@ async fn completion_delivery_continuation_error_records_no_discard() {
     let oplog = Arc::new(InMemoryOplog::new());
     let counter = Arc::new(AtomicUsize::new(0));
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let delivery = live_delivery_token(oplog.clone(), counter.clone(), tx).await;
+    let delivery = live_delivery_token(oplog.clone(), counter.clone(), tx.clone()).await;
     let result = delivery
         .continue_with(async {
             Err::<(), _>("injected post-acquire failure")?;
@@ -371,6 +371,46 @@ async fn completion_delivery_continuation_error_records_no_discard() {
         })
         .await;
     assert!(matches!(result, Err("injected post-acquire failure")));
+    if let Ok(DropEvent::AwaitCompletionMarker { receipt, .. }) = rx.try_recv() {
+        await_marker_receipt(&mut receipt.unwrap()).await.unwrap();
+    }
+    assert!(oplog.entries.lock().await.is_empty());
+    assert_eq!(counter.load(Ordering::Acquire), 0);
+
+    let mut config = wasmtime::Config::new();
+    config.concurrency_support(true);
+    let engine = wasmtime::Engine::new(&config).unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let delivery = live_delivery_token(oplog.clone(), counter.clone(), tx).await;
+    let (guard, mut guard_dropped) = oneshot::channel::<()>();
+    store
+        .run_concurrent(async |accessor| -> wasmtime::Result<()> {
+            let result = delivery
+                .deliver_at_accessor_terminal_with_owned_result(
+                    accessor,
+                    || Err::<(), _>(WorkerExecutorError::runtime("result construction failed")),
+                    Box::new(|_| panic!("a failed construction must not deliver")),
+                    Some(Box::new(move || {
+                        drop(guard);
+                        panic!("a failed construction must not transfer ownership");
+                    })),
+                )
+                .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("result construction failed")
+            );
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        guard_dropped.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
     if let Ok(DropEvent::AwaitCompletionMarker { receipt, .. }) = rx.try_recv() {
         await_marker_receipt(&mut receipt.unwrap()).await.unwrap();
     }
@@ -391,7 +431,14 @@ async fn replay_discarded_accessor_delivery_waits_for_cancellation_after_restora
             // The caller restores its taken resource before reaching the delivery boundary.
             let token = CompletionDelivery::replay_discarded();
             accessor.with(|mut store| *store.data_mut() = Some(42));
-            let mut delivery = Box::pin(token.deliver_at_accessor_terminal(accessor));
+            let mut delivery = Box::pin(token.deliver_at_accessor_terminal_with_result(
+                accessor,
+                || {
+                    accessor.with(|mut store| *store.data_mut() = Some(99));
+                    Ok::<_, WorkerExecutorError>(17)
+                },
+                Box::new(|_| {}),
+            ));
             assert!(
                 futures::poll!(&mut delivery).is_pending(),
                 "a discarded completion must not return its result to the guest"
@@ -837,6 +884,7 @@ async fn the_delivered_hook_runs_only_when_the_guest_receives_the_terminal() {
             on_delivered: Some(Box::new(move |delivery| {
                 *hook_ran.lock().unwrap() = Some(delivery)
             })),
+            on_consumed: None,
         };
         guard.consume(consumption);
         assert_eq!(*ran.lock().unwrap(), expected_hook, "{expected_marker}");
@@ -856,6 +904,29 @@ async fn the_delivered_hook_runs_only_when_the_guest_receives_the_terminal() {
             other => panic!("expected one completion marker, got {other:?}"),
         };
         assert_eq!(marker, expected_marker);
+    }
+}
+
+#[test]
+fn an_unconsumed_terminal_releases_its_ownership_hook_without_transferring() {
+    for superseded in [false, true] {
+        let (transferred, mut receiver) = oneshot::channel::<()>();
+        let guard = AccessorDeliveryGuard {
+            delivery: Some(CompletionDelivery::unarmed()),
+            on_delivered: None,
+            on_consumed: Some(Box::new(move || {
+                transferred.send(()).unwrap();
+            })),
+        };
+        if superseded {
+            guard.consume(TerminalConsumption::Superseded);
+        } else {
+            drop(guard);
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 }
 
@@ -898,6 +969,7 @@ async fn the_delivered_hook_runs_at_the_recorded_marker_on_replay() {
             on_delivered: Some(Box::new(move |delivery| {
                 *hook_ran.lock().unwrap() = Some(delivery)
             })),
+            on_consumed: None,
         }
         .consume(consumption);
         assert_eq!(*ran.lock().unwrap(), expected_hook, "{consumption:?}");
@@ -940,13 +1012,15 @@ async fn the_delivered_hook_runs_without_an_observer_only_for_a_settled_delivery
             ] {
                 let ran = Arc::new(std::sync::Mutex::new(None::<Delivery>));
                 let hook_ran = ran.clone();
-                token
-                    .deliver_at_accessor_terminal_with_delivered(
+                let result = token
+                    .deliver_at_accessor_terminal_with_result(
                         accessor,
+                        || Ok::<_, WorkerExecutorError>(17),
                         Box::new(move |delivery| *hook_ran.lock().unwrap() = Some(delivery)),
                     )
                     .await
                     .unwrap();
+                assert_eq!(result, 17, "{name}");
                 assert_eq!(*ran.lock().unwrap(), expected_hook, "{name}");
             }
 

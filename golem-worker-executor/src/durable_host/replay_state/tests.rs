@@ -16946,6 +16946,82 @@ async fn overlapping_invocations_read_their_own_terminals_and_settlements() {
 
 #[test]
 #[test_r::timeout("30s")]
+async fn a_settlement_walk_drains_retained_calls_after_another_invocation_settles() {
+    for prefetched in [false, true] {
+        let rs = overlapping_replay_state_over(vec![
+            OplogEntry::recovery_succeeded(),
+            unpinned_invocation_started(),
+            anchored_start(2, 0),
+            invocation_finished(),
+            invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+            invocation_finished_for(other_invocation_id()),
+            invocation_settled_for(other_invocation_id()),
+            end_for(3, 41),
+            discarded_for(3),
+            invocation_settled_for(replayed_invocation_id()),
+        ])
+        .await;
+        let anchor_a = start_open_invocation(&rs).await;
+        if prefetched {
+            let call = claim_anchored(&rs, 2, 0).await;
+            assert!(matches!(
+                rs.await_resolution(call).await.unwrap(),
+                Resolution::CompletedButDiscarded { end_idx, marker_idx, .. }
+                    if end_idx == OplogIndex::from_u64(8)
+                        && marker_idx == OplogIndex::from_u64(9)
+            ));
+            assert_eq!(rs.last_replayed_index(), OplogIndex::from_u64(3));
+        }
+        read_open_anchor_terminal(&rs, replayed_invocation_id())
+            .await
+            .unwrap()
+            .unwrap();
+        let anchor_b = start_open_invocation(&rs).await;
+        read_open_anchor_terminal(&rs, other_invocation_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+                .await
+                .unwrap(),
+            SettledAt::Recorded(OplogIndex::from_u64(7))
+        );
+        assert_eq!(
+            rs.close_invocation_anchor(anchor_a, &replayed_invocation_id())
+                .await
+                .unwrap(),
+            SettledAt::Recorded(OplogIndex::from_u64(10))
+        );
+        assert!(!rs.has_unclaimed_retained_starts());
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_serial_settlement_walk_rejects_a_passed_foreign_settlement() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_finished(),
+        invocation_settled_for(other_invocation_id()),
+        invocation_settled_for(replayed_invocation_id()),
+    ])
+    .await;
+    let anchor = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id()).await,
+        Err(WorkerExecutorError::UnexpectedOplogEntry { divergence })
+            if divergence.oplog_index == OplogIndex::from_u64(4)
+    ));
+}
+
+#[test]
+#[test_r::timeout("30s")]
 async fn a_serial_agent_reading_another_invocations_terminal_is_a_divergence() {
     // The same history replayed for a serial agent: the second invocation cannot have started
     // while the first ran.

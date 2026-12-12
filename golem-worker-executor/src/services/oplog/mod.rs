@@ -867,6 +867,20 @@ pub trait Oplog: Any + Debug + Send + Sync {
         level: CommitLevel,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogError>;
 
+    /// Settles writes admitted before this barrier, even after fencing or retirement. Success
+    /// proves that this writer can no longer persist those writes, not that they were stored.
+    /// Inspect persisted history through the outer service to resolve an uncertain receipt.
+    async fn settle_pending_writes(&self) -> Result<(), String> {
+        if let Some(inner) = self.inner() {
+            inner.settle_pending_writes().await
+        } else {
+            self.commit(CommitLevel::Always)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+    }
+
     /// Registers the callback that the leaf oplog calls after it committed entries by itself.
     /// The owner then collects the entries with [`CommitLevel::ReportOnly`]. A new registration
     /// replaces the earlier one.

@@ -210,11 +210,19 @@ impl CursorTx<'_> {
             if let BoundaryRead::ToleratingAbandoned {
                 settlement_after: Some(anchor),
             } = boundary
-                && self.cursor.settled_after(anchor, None).is_some()
             {
-                // The walk ends at a settlement; the entries after it belong to the next
-                // invocation.
-                return Ok(None);
+                let invocation_id = self.overlapping_invocations().then(|| {
+                    self.st
+                        .owners
+                        .open_invocation_at(anchor)
+                        .expect("settlement walks require an open invocation anchor")
+                        .id()
+                });
+                // A sibling's settlement does not end this invocation's retained work.
+                // Serial history still stops at any settlement for foreign-owner validation.
+                if self.cursor.settled_after(anchor, invocation_id).is_some() {
+                    return Ok(None);
+                }
             }
 
             if self.cursor.at_replay_tail() {
@@ -395,7 +403,7 @@ impl CursorTx<'_> {
                 continue;
             }
 
-            if self.attach_retained_terminal(read_idx, &entry)? {
+            if self.is_new_retained_terminal(read_idx, &entry)? {
                 // The `End`/`Cancelled` of a retained, still-unclaimed `Start`: keep it with the
                 // `Start` for the owner's later claim and keep draining. Like an awaited terminal
                 // it is never handed to a positional reader; like the retained `Start` it does
