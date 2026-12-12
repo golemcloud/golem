@@ -961,6 +961,62 @@ async fn a_listing_gives_the_saved_capture_and_each_listed_file_reads() {
 }
 
 #[test]
+async fn a_listing_gives_each_name_in_its_escaped_form() {
+    let scratch = scratch_directory().await;
+    let restore = CaptureRestore::new(
+        &[
+            ("logs/two\nlines.log", b"a"),
+            ("logs/back\\slash.log", b"b"),
+            ("logs/a*b.log", b"c"),
+            ("logs/*", b"d"),
+        ],
+        &record(
+            &[],
+            serde_json::json!([]),
+            serde_json::json!([{
+                "first": "logs/two\nlines.log",
+                "others": ["logs/tab\there.log", "new\u{85}dir/x.log"]
+            }]),
+        ),
+        1,
+    );
+    #[cfg(unix)]
+    for name in [&b"bad\xff.log"[..], b"bad\xfe.log"] {
+        use std::os::unix::ffi::OsStrExt;
+        let path = restore.capture.path().join("tree/logs");
+        std::fs::write(path.join(std::ffi::OsStr::from_bytes(name)), b"e").unwrap();
+    }
+    let mut names = Vec::new();
+    for path in ["/", "/logs", "/logs/*"] {
+        names.push(match list(&scratch, &restore, path).await.unwrap() {
+            GetFileSystemNodeResult::Ok(nodes) => nodes.into_iter().map(|node| node.name).collect(),
+            GetFileSystemNodeResult::File(node) => vec![node.name],
+            GetFileSystemNodeResult::NotFound => Vec::new(),
+        });
+    }
+
+    let mut logs = vec![
+        "\\*",
+        "a\\*b.log",
+        "back\\\\slash.log",
+        "tab\\there.log",
+        "two\\nlines.log",
+    ];
+    if cfg!(unix) {
+        // Two names that are not UTF-8 stay apart.
+        logs.splice(3..3, ["bad\\xfe.log", "bad\\xff.log"]);
+    }
+    assert_eq!(
+        names,
+        vec![
+            vec!["logs".to_string(), "new\\xc2\\x85dir".to_string()],
+            logs.into_iter().map(String::from).collect(),
+            vec!["\\*".to_string()],
+        ]
+    );
+}
+
+#[test]
 async fn a_listing_of_a_path_that_a_read_refuses_is_an_invalid_target() {
     let scratch = scratch_directory().await;
     let restore = CaptureRestore::new(
