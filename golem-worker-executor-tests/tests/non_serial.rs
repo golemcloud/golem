@@ -27,6 +27,7 @@ use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
 use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::{HostRequestBlobStoreWriteData, OplogEntry};
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
@@ -36,6 +37,7 @@ use golem_common::model::quota::{
 };
 use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
 use golem_common::model::{Pod, RoutingTable, ShardEpoch, ShardId};
+use golem_common::schema::FromSchema;
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_service_base::clients::shard_manager::{
@@ -43,6 +45,9 @@ use golem_service_base::clients::shard_manager::{
     ShardManagerError, ShardRegistration,
 };
 use golem_service_base::model::quota_lease::{PendingReservation, QuotaLease};
+use golem_service_base::storage::blob::{
+    BlobMetadata, BlobStorageNamespace, ExistsResult, NormalizedBlobPath,
+};
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{GATE_TIMEOUT, WorkerLogEventStream, poll_until, within};
@@ -52,6 +57,9 @@ use golem_worker_executor::services::quota::{GrpcQuotaService, QuotaService};
 use golem_worker_executor::services::quota::{LeaseInterest, QuotaAllocation, QuotaSettlement};
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::{
+    BlobStorageDecorator, BlobStorageInner, WrappedBlobStorage,
+};
+use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, callers, start, start_with_overrides,
 };
@@ -59,14 +67,16 @@ use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 use std::time::Instant;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -93,6 +103,1399 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
+
+#[derive(Debug)]
+struct GatedBlobProvider {
+    entered: Notify,
+    release: Semaphore,
+    calls: AtomicUsize,
+    provider_dropped: CancellationToken,
+    fail_first: bool,
+    operation: &'static str,
+    enabled: AtomicBool,
+}
+
+#[async_trait]
+impl BlobStorageDecorator for GatedBlobProvider {
+    async fn create_dir_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<()> {
+        if op_label == self.operation
+            && op_label != "clear"
+            && self.enabled.load(Ordering::SeqCst)
+            && matches!(&namespace, BlobStorageNamespace::CustomStorage { .. })
+        {
+            let _provider_lifetime = self.provider_dropped.clone().drop_guard();
+            let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.acquire().await?.forget();
+            if self.fail_first && attempt == 0 {
+                anyhow::bail!("transient blobstore create failure");
+            }
+        }
+        inner
+            .create_dir_at(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn get_raw_slice_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        start: u64,
+        end: u64,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        if op_label == self.operation
+            && self.enabled.load(Ordering::SeqCst)
+            && matches!(&namespace, BlobStorageNamespace::CustomStorage { .. })
+        {
+            let _provider_lifetime = self.provider_dropped.clone().drop_guard();
+            let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.acquire().await?.forget();
+            if self.fail_first && attempt == 0 {
+                anyhow::bail!("transient blobstore read failure");
+            }
+        }
+        inner
+            .get_raw_slice_at(target_label, op_label, namespace, path, start, end)
+            .await
+    }
+
+    async fn list_dir_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        if op_label == self.operation
+            && op_label != "clear"
+            && self.enabled.load(Ordering::SeqCst)
+            && matches!(&namespace, BlobStorageNamespace::CustomStorage { .. })
+        {
+            let _provider_lifetime = self.provider_dropped.clone().drop_guard();
+            let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.acquire().await?.forget();
+            if self.fail_first && attempt == 0 {
+                anyhow::bail!("transient blobstore read failure");
+            }
+        }
+        inner
+            .list_dir_at(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn exists_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<ExistsResult> {
+        if op_label == self.operation
+            && self.enabled.load(Ordering::SeqCst)
+            && matches!(&namespace, BlobStorageNamespace::CustomStorage { .. })
+        {
+            let _provider_lifetime = self.provider_dropped.clone().drop_guard();
+            let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.acquire().await?.forget();
+            if self.fail_first && attempt == 0 {
+                anyhow::bail!("transient blobstore read failure");
+            }
+        }
+        inner
+            .exists_at(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn get_metadata_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<Option<BlobMetadata>> {
+        if self.operation == "move_object_after_effect"
+            && op_label == "move_object"
+            && self.enabled.load(Ordering::SeqCst)
+            && matches!(&namespace, BlobStorageNamespace::CustomStorage { .. })
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+        if op_label == self.operation
+            && op_label != "clear"
+            && self.enabled.load(Ordering::SeqCst)
+            && matches!(&namespace, BlobStorageNamespace::CustomStorage { .. })
+            && !(op_label == "copy_object" && path.ends_with("second-object"))
+            && !(op_label == "delete_objects" && !path.ends_with("present-object"))
+            && !(op_label == "write_data" && !path.ends_with("written-object"))
+        {
+            let _provider_lifetime = self.provider_dropped.clone().drop_guard();
+            let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.acquire().await?.forget();
+            if self.fail_first && attempt == 0 {
+                anyhow::bail!("transient blobstore read failure");
+            }
+        }
+        inner
+            .get_metadata_at(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn delete_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<()> {
+        let result = inner
+            .delete_at(target_label, op_label, namespace.clone(), path)
+            .await;
+        if self.operation == "move_object_after_effect"
+            && op_label == "move_object"
+            && self.enabled.load(Ordering::SeqCst)
+            && matches!(&namespace, BlobStorageNamespace::CustomStorage { .. })
+            && result.is_ok()
+        {
+            self.entered.notify_one();
+            self.release.acquire().await?.forget();
+        }
+        result
+    }
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (operation, fail_first, missing) in [
+        ("create_container", false, false),
+        ("create_container", true, false),
+        ("delete_container", false, false),
+        ("delete_container", true, false),
+        ("delete_container", false, true),
+        ("copy_object", false, false),
+        ("copy_object", true, false),
+        ("move_object", false, false),
+        ("move_object", true, false),
+        ("clear", false, false),
+        ("clear", true, false),
+        ("delete_object", false, false),
+        ("delete_object", true, false),
+        ("delete_objects", false, false),
+        ("delete_objects", true, false),
+        ("write_data", false, false),
+        ("write_data", true, false),
+        ("container_exists", false, false),
+        ("container_exists", true, false),
+        ("get_container", false, false),
+        ("get_container", true, false),
+        ("has_object", false, false),
+        ("has_object", true, false),
+        ("has_object", false, true),
+        ("object_info", false, false),
+        ("object_info", true, false),
+        ("object_info", false, true),
+        ("get_data", false, false),
+        ("get_data", true, false),
+        ("get_data", false, true),
+        ("list_objects", false, false),
+        ("list_objects", true, false),
+    ] {
+        let method = format!("blob_{operation}");
+        let gate = Arc::new(GatedBlobProvider {
+            entered: Notify::new(),
+            release: Semaphore::new(0),
+            calls: AtomicUsize::new(0),
+            provider_dropped: CancellationToken::new(),
+            fail_first,
+            operation,
+            enabled: AtomicBool::new(matches!(operation, "container_exists" | "create_container")),
+        });
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_blob_storage: Some(gate.clone().wrap_blob_storage()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_sdk_rust)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let read = IdempotencyKey::fresh();
+        let container = if !matches!(operation, "container_exists" | "create_container")
+            && !(operation == "delete_container" && missing)
+        {
+            executor
+                .invoke_and_await_typed::<()>(
+                    &component,
+                    &agent,
+                    "blob_prepare_container",
+                    data_value!("present-container".to_string()),
+                )
+                .await?;
+            if matches!(operation, "copy_object" | "move_object") {
+                executor
+                    .invoke_and_await_typed::<()>(
+                        &component,
+                        &agent,
+                        "blob_prepare_container",
+                        data_value!("present-container-target".to_string()),
+                    )
+                    .await?;
+            }
+            gate.enabled.store(true, Ordering::SeqCst);
+            "present-container"
+        } else {
+            "missing-container"
+        };
+        gate.enabled.store(true, Ordering::SeqCst);
+        let args = if matches!(operation, "has_object" | "object_info" | "get_data") {
+            data_value!(
+                container.to_string(),
+                if missing {
+                    "missing-object"
+                } else {
+                    "present-object"
+                }
+                .to_string()
+            )
+        } else {
+            data_value!(container.to_string())
+        };
+        executor
+            .invoke_agent_with_key(&component, &agent, &read, &method, args.clone())
+            .await?;
+        within(
+            GATE_TIMEOUT,
+            "blobstore provider entry",
+            gate.entered.notified(),
+        )
+        .await?;
+
+        let sibling = within(
+            GATE_TIMEOUT,
+            "the sibling to finish while the blobstore provider is held",
+            executor.invoke_and_await_typed::<u64>(
+                &component,
+                &agent,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 7u64),
+            ),
+        )
+        .await;
+        // Release even when the sibling stalls, so the failed baseline can shut down normally.
+        gate.release.add_permits(if fail_first { 2 } else { 1 });
+        assert_eq!(sibling??, 7);
+        let exists: bool = within(
+            GATE_TIMEOUT,
+            "the original blobstore read",
+            executor.invoke_and_await_typed_with_key(&component, &agent, &read, &method, args),
+        )
+        .await??;
+        assert_eq!(
+            exists,
+            operation != "container_exists" && (!missing || operation == "delete_container")
+        );
+        let attempts = if fail_first { 2 } else { 1 };
+        assert_eq!(gate.calls.load(Ordering::SeqCst), attempts);
+        if operation == "write_data" {
+            assert!(
+                executor
+                    .invoke_and_await_typed::<bool>(
+                        &component,
+                        &agent,
+                        "blob_check_object",
+                        data_value!(container.to_string(), "written-object".to_string()),
+                    )
+                    .await?
+            );
+        }
+        if operation == "delete_object" {
+            for (object, expected) in [("present-object", false), ("second-object", true)] {
+                let exists: bool = executor
+                    .invoke_and_await_typed(
+                        &component,
+                        &agent,
+                        "blob_has_object",
+                        data_value!(container.to_string(), object.to_string()),
+                    )
+                    .await?;
+                assert_eq!(exists, expected);
+            }
+        }
+        if matches!(operation, "clear" | "delete_objects") {
+            assert!(
+                executor
+                    .invoke_and_await_typed::<bool>(
+                        &component,
+                        &agent,
+                        "blob_is_empty",
+                        data_value!(container.to_string())
+                    )
+                    .await?
+            );
+        }
+        if operation == "delete_container" {
+            let remains: bool = executor
+                .invoke_and_await_typed(
+                    &component,
+                    &agent,
+                    "blob_container_exists",
+                    data_value!(container.to_string()),
+                )
+                .await?;
+            assert!(!remains, "deletion must remove the populated container");
+        }
+        if matches!(operation, "copy_object" | "move_object") {
+            assert!(
+                executor
+                    .invoke_and_await_typed::<bool>(
+                        &component,
+                        &agent,
+                        "blob_check_object",
+                        data_value!(format!("{container}-target"), "second-object".to_string()),
+                    )
+                    .await?
+            );
+            let remains: bool = executor
+                .invoke_and_await_typed(
+                    &component,
+                    &agent,
+                    "blob_has_object",
+                    data_value!(container.to_string(), "present-object".to_string()),
+                )
+                .await?;
+            assert_eq!(remains, operation == "copy_object");
+        }
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+
+        let executor = executor.restart(Teardown::Drop).await?;
+        let total: u64 = executor
+            .invoke_and_await_typed(&component, &agent, "total", data_value!())
+            .await?;
+        assert_eq!(total, 7);
+        assert_eq!(
+            gate.calls.load(Ordering::SeqCst),
+            attempts,
+            "completed replay must not read storage"
+        );
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let interface = if matches!(
+            operation,
+            "has_object"
+                | "object_info"
+                | "get_data"
+                | "list_objects"
+                | "clear"
+                | "delete_object"
+                | "delete_objects"
+                | "write_data"
+        ) {
+            "container"
+        } else {
+            "blobstore"
+        };
+        let function = if operation == "list_objects" {
+            "list_object"
+        } else {
+            operation
+        };
+        let invocations = history.method_starts(&method);
+        assert_eq!(invocations.len(), 1);
+        let reads = history
+            .starts_of(&format!("blobstore::{interface}::{function}"))
+            .into_iter()
+            .filter(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.invocation_id.is_some_and(|id| id.anchor == invocations[0].oplog_index))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reads.len(), 1);
+        let PublicOplogEntry::Start(read_start) = &reads[0].entry else {
+            unreachable!()
+        };
+        assert_eq!(
+            read_start.invocation_id.expect("read attribution").anchor,
+            invocations[0].oplog_index
+        );
+        let call = history.call(reads[0].oplog_index);
+        assert_eq!(call.ends.len(), 1);
+        assert_eq!(call.deliveries.len(), 1);
+        assert!(call.cancellations.is_empty());
+        OplogShape::of(&history).assert_settled();
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_refused_blob_delete_end_returns_a_guest_error(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_typed::<()>(
+            &component,
+            &agent,
+            "blob_prepare_container",
+            data_value!("refused-delete".to_string()),
+        )
+        .await?;
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &worker.agent_id,
+        golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreContainerDeleteObject,
+        true,
+    );
+    let invocation = executor.spawn_invoke_and_await(
+        &component,
+        &agent,
+        "blob_delete_object",
+        data_value!("refused-delete".to_string()),
+    );
+    within(GATE_TIMEOUT, "the refused delete-object End", entered).await??;
+    release.send(()).unwrap();
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the guest-visible delete failure",
+        invocation,
+    )
+    .await???;
+    assert!(!bool::from_value(result.value().expect("boolean result"))?);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn blobstore_listing_snapshots_close_when_empty_or_partly_dropped(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let gate = Arc::new(GatedBlobProvider {
+        entered: Notify::new(),
+        release: Semaphore::new(3),
+        calls: AtomicUsize::new(0),
+        provider_dropped: CancellationToken::new(),
+        fail_first: false,
+        operation: "list_objects",
+        enabled: AtomicBool::new(false),
+    });
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_blob_storage: Some(gate.clone().wrap_blob_storage()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_typed::<()>(
+            &component,
+            &agent,
+            "blob_prepare_container",
+            data_value!("listing".to_string()),
+        )
+        .await?;
+    gate.enabled.store(true, Ordering::SeqCst);
+    assert!(
+        within(
+            GATE_TIMEOUT,
+            "partial and empty listing completion",
+            executor.invoke_and_await_typed::<bool>(
+                &component,
+                &agent,
+                "blob_list_snapshot_checks",
+                data_value!("listing".to_string())
+            )
+        )
+        .await??
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 3);
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    assert_eq!(total, 0);
+    assert_eq!(
+        gate.calls.load(Ordering::SeqCst),
+        3,
+        "listing replay must use the recorded snapshots"
+    );
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    for start in history.starts_of("blobstore::container::list_object") {
+        let call = history.call(start.oplog_index);
+        assert_eq!(call.ends.len(), 1);
+        assert_eq!(call.deliveries.len(), 1);
+    }
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_cancelled_blobstore_read_settles_and_replays_without_storage(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for operation in ["container_exists", "get_data", "list_objects"] {
+        let gate = Arc::new(GatedBlobProvider {
+            entered: Notify::new(),
+            release: Semaphore::new(0),
+            calls: AtomicUsize::new(0),
+            provider_dropped: CancellationToken::new(),
+            fail_first: false,
+            operation,
+            enabled: AtomicBool::new(operation == "container_exists"),
+        });
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_blob_storage: Some(gate.clone().wrap_blob_storage()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_sdk_rust)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        if operation != "container_exists" {
+            executor
+                .invoke_and_await_typed::<()>(
+                    &component,
+                    &agent,
+                    "blob_prepare_container",
+                    data_value!("cancelled-container".to_string()),
+                )
+                .await?;
+            gate.enabled.store(true, Ordering::SeqCst);
+        }
+        let cancel: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        let key = IdempotencyKey::fresh();
+        let args = data_value!(
+            operation.to_string(),
+            "cancelled-container".to_string(),
+            cancel.clone()
+        );
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent,
+                &key,
+                "drop_pending_blob_call",
+                args.clone(),
+            )
+            .await?;
+        within(
+            GATE_TIMEOUT,
+            "the cancellable blobstore provider entry",
+            gate.entered.notified(),
+        )
+        .await?;
+        assert!(!gate.provider_dropped.is_cancelled());
+        executor
+            .complete_promise(&component.environment_id, &cancel, vec![])
+            .await?;
+        let completed: bool = within(
+            GATE_TIMEOUT,
+            "guest cancellation without releasing storage",
+            executor.invoke_and_await_typed_with_key(
+                &component,
+                &agent,
+                &key,
+                "drop_pending_blob_call",
+                args,
+            ),
+        )
+        .await??;
+        assert!(!completed);
+        within(
+            GATE_TIMEOUT,
+            "the cancelled storage provider to be disposed",
+            gate.provider_dropped.cancelled(),
+        )
+        .await?;
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let function = match operation {
+            "container_exists" => "blobstore::blobstore::container_exists",
+            "get_data" => "blobstore::container::get_data",
+            "list_objects" => "blobstore::container::list_object",
+            _ => unreachable!(),
+        };
+        let starts = entries.starts_of(function);
+        assert_eq!(starts.len(), 1);
+        let start = starts[0].oplog_index;
+        let call = entries.call(start);
+        assert_eq!(call.cancellations.len(), 1);
+        assert!(call.ends.is_empty());
+        assert!(call.deliveries.is_empty());
+        assert!(call.discards.is_empty());
+        OplogShape::of(&entries).assert_settled();
+
+        let executor = executor.restart(Teardown::Drop).await?;
+        let total: u64 = executor
+            .invoke_and_await_typed(&component, &agent, "total", data_value!())
+            .await?;
+        assert_eq!(total, 0);
+        assert_eq!(
+            gate.calls.load(Ordering::SeqCst),
+            1,
+            "cancelled replay must not call storage"
+        );
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        OplogShape::of(&entries).assert_settled();
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_cancelled_blobstore_mutation_retains_initiation_retries_and_completion(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (operation, during_start, fail_first) in [
+        ("create_container", true, false),
+        ("create_container", false, false),
+        ("create_container", false, true),
+        ("delete_container", true, false),
+        ("delete_container", false, false),
+        ("delete_container", false, true),
+        ("copy_object", true, false),
+        ("copy_object", false, false),
+        ("copy_object", false, true),
+        ("move_object", true, false),
+        ("move_object", false, false),
+        ("move_object", false, true),
+        ("clear", true, false),
+        ("clear", false, false),
+        ("clear", false, true),
+        ("delete_object", true, false),
+        ("delete_object", false, false),
+        ("delete_object", false, true),
+        ("delete_objects", true, false),
+        ("delete_objects", false, false),
+        ("delete_objects", false, true),
+        ("write_data", true, false),
+        ("write_data", false, false),
+        ("write_data", false, true),
+    ] {
+        let gate = Arc::new(GatedBlobProvider {
+            entered: Notify::new(),
+            release: Semaphore::new(0),
+            calls: AtomicUsize::new(0),
+            provider_dropped: CancellationToken::new(),
+            fail_first,
+            operation,
+            enabled: AtomicBool::new(operation == "create_container"),
+        });
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_blob_storage: Some(gate.clone().wrap_blob_storage()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_sdk_rust)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        if operation != "create_container" {
+            executor
+                .invoke_and_await_typed::<()>(
+                    &component,
+                    &agent,
+                    "blob_prepare_container",
+                    data_value!("retained-container".to_string()),
+                )
+                .await?;
+            if matches!(operation, "copy_object" | "move_object") {
+                executor
+                    .invoke_and_await_typed::<()>(
+                        &component,
+                        &agent,
+                        "blob_prepare_container",
+                        data_value!("retained-container-target".to_string()),
+                    )
+                    .await?;
+            }
+            gate.enabled.store(true, Ordering::SeqCst);
+        }
+        let cancel: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        let mut output = executor.make_worker_log_event_stream(&worker).await?;
+        let mut initiation = if during_start {
+            Some(
+                executor
+                    .gate_after_next_append(&worker.agent_id, |entry| {
+                        matches!(entry, OplogEntry::Start { function_name, .. }
+                            if matches!(function_name,
+                                golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreBlobstoreCreateContainer
+                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreBlobstoreDeleteContainer
+                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreBlobstoreCopyObject
+                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreBlobstoreMoveObject))
+                            || matches!(entry, OplogEntry::Start { function_name:
+                                golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreContainerClear
+                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreContainerDeleteObject
+                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreContainerDeleteObjects
+                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreContainerWriteData, .. })
+                    })
+                    .await,
+            )
+        } else {
+            None
+        };
+        let key = IdempotencyKey::fresh();
+        let args = data_value!(
+            if during_start {
+                match operation {
+                    "create_container" => "drop_initiating_create",
+                    "delete_container" => "drop_initiating_delete",
+                    "copy_object" => "drop_initiating_copy",
+                    "move_object" => "drop_initiating_move",
+                    "clear" => "drop_initiating_clear",
+                    "delete_object" => "drop_initiating_delete_object",
+                    "delete_objects" => "drop_initiating_delete_objects",
+                    "write_data" => "drop_initiating_write_data",
+                    _ => unreachable!(),
+                }
+            } else {
+                operation
+            }
+            .to_string(),
+            "retained-container".to_string(),
+            cancel.clone()
+        );
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent,
+                &key,
+                "drop_pending_blob_call",
+                args.clone(),
+            )
+            .await?;
+        if let Some(mut initiation) = initiation.take() {
+            within(
+                GATE_TIMEOUT,
+                "the create Start admission receipt",
+                initiation.entered(),
+            )
+            .await?;
+            assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
+            // Start admission holds the wallet boundary. The guest drops locally after its
+            // first pending poll; release admission before observing its durable stdout.
+            drop(initiation);
+            within(
+                GATE_TIMEOUT,
+                "provider entry after cancelled initiation",
+                gate.entered.notified(),
+            )
+            .await?;
+        } else {
+            within(
+                GATE_TIMEOUT,
+                "the retained create provider entry",
+                gate.entered.notified(),
+            )
+            .await?;
+            executor
+                .complete_promise(&component.environment_id, &cancel, vec![])
+                .await?;
+        }
+        output
+            .wait_for_stdout("blobstore future dropped\n", GATE_TIMEOUT)
+            .await?;
+        assert!(!gate.provider_dropped.is_cancelled());
+        let sibling: u64 = within(
+            GATE_TIMEOUT,
+            "a sibling while the cancelled mutation remains held",
+            executor.invoke_and_await_typed(
+                &component,
+                &agent,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 7u64),
+            ),
+        )
+        .await??;
+        assert_eq!(sibling, 7);
+        gate.release.add_permits(if fail_first { 2 } else { 1 });
+        let completed: bool = executor
+            .invoke_and_await_typed_with_key(
+                &component,
+                &agent,
+                &key,
+                "drop_pending_blob_call",
+                args,
+            )
+            .await?;
+        assert!(
+            !completed,
+            "the guest did not observe the retained mutation result"
+        );
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let attempts = if fail_first { 2 } else { 1 };
+        assert_eq!(gate.calls.load(Ordering::SeqCst), attempts);
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let interface = if matches!(
+            operation,
+            "clear" | "delete_object" | "delete_objects" | "write_data"
+        ) {
+            "container"
+        } else {
+            "blobstore"
+        };
+        let invocations = entries.method_starts("drop_pending_blob_call");
+        assert_eq!(invocations.len(), 1);
+        let starts = entries
+            .starts_of(&format!("blobstore::{interface}::{operation}"))
+            .into_iter()
+            .filter(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.invocation_id.is_some_and(|id| id.anchor == invocations[0].oplog_index))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            starts.len(),
+            if operation == "write_data" && during_start {
+                2
+            } else {
+                1
+            }
+        );
+        let original = if operation == "write_data" {
+            let mut snapshots = starts
+                .iter()
+                .map(|entry| {
+                    let PublicOplogEntry::Start(start) = &entry.entry else {
+                        unreachable!()
+                    };
+                    HostRequestBlobStoreWriteData::from_value(
+                        start.request.as_ref().expect("write request").value(),
+                    )
+                    .expect("valid write request")
+                })
+                .map(|request| (request.object, request.length))
+                .collect::<Vec<_>>();
+            snapshots.sort();
+            let expected = if during_start {
+                vec![
+                    ("suffix-object".to_string(), 9),
+                    ("written-object".to_string(), 7),
+                ]
+            } else {
+                vec![("written-object".to_string(), 7)]
+            };
+            assert_eq!(snapshots, expected);
+            starts
+                .iter()
+                .find(|entry| {
+                    let PublicOplogEntry::Start(start) = &entry.entry else {
+                        unreachable!()
+                    };
+                    HostRequestBlobStoreWriteData::from_value(
+                        start.request.as_ref().expect("write request").value(),
+                    )
+                    .expect("valid write request")
+                    .object
+                        == "written-object"
+                })
+                .expect("original snapshot write")
+        } else {
+            &starts[0]
+        };
+        let call = entries.call(original.oplog_index);
+        assert_eq!(call.ends.len(), 1);
+        assert_eq!(call.discards.len(), 1);
+        assert!(call.cancellations.is_empty());
+        assert!(call.deliveries.is_empty());
+        assert!(call.ends[0].oplog_index < call.discards[0].oplog_index);
+        OplogShape::of(&entries).assert_settled();
+
+        let executor = executor.restart(Teardown::Drop).await?;
+        let total: u64 = executor
+            .invoke_and_await_typed(&component, &agent, "total", data_value!())
+            .await?;
+        assert_eq!(total, 7);
+        assert_eq!(
+            gate.calls.load(Ordering::SeqCst),
+            attempts,
+            "discarded completed replay does not create again"
+        );
+        let exists: bool = executor
+            .invoke_and_await_typed(
+                &component,
+                &agent,
+                "blob_container_exists",
+                data_value!("retained-container".to_string()),
+            )
+            .await?;
+        assert_eq!(
+            exists,
+            operation != "delete_container",
+            "guest cancellation must not abandon the retained storage effect"
+        );
+        if operation == "write_data" {
+            assert!(
+                executor
+                    .invoke_and_await_typed::<bool>(
+                        &component,
+                        &agent,
+                        "blob_check_object",
+                        data_value!(
+                            "retained-container".to_string(),
+                            "written-object".to_string()
+                        ),
+                    )
+                    .await?
+            );
+        }
+        if matches!(operation, "clear" | "delete_objects") {
+            assert!(
+                executor
+                    .invoke_and_await_typed::<bool>(
+                        &component,
+                        &agent,
+                        "blob_is_empty",
+                        data_value!("retained-container".to_string())
+                    )
+                    .await?
+            );
+        }
+        if operation == "delete_object" {
+            for (object, expected) in [("present-object", false), ("second-object", true)] {
+                let exists: bool = executor
+                    .invoke_and_await_typed(
+                        &component,
+                        &agent,
+                        "blob_has_object",
+                        data_value!("retained-container".to_string(), object.to_string()),
+                    )
+                    .await?;
+                assert_eq!(exists, expected);
+            }
+        }
+        if matches!(operation, "copy_object" | "move_object") {
+            assert!(
+                executor
+                    .invoke_and_await_typed::<bool>(
+                        &component,
+                        &agent,
+                        "blob_check_object",
+                        data_value!(
+                            "retained-container-target".to_string(),
+                            "second-object".to_string()
+                        ),
+                    )
+                    .await?
+            );
+            let remains: bool = executor
+                .invoke_and_await_typed(
+                    &component,
+                    &agent,
+                    "blob_has_object",
+                    data_value!(
+                        "retained-container".to_string(),
+                        "present-object".to_string()
+                    ),
+                )
+                .await?;
+            assert_eq!(remains, operation == "copy_object");
+        }
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let replayed_starts = entries
+            .starts_of(&format!("blobstore::{interface}::{operation}"))
+            .into_iter()
+            .filter(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.invocation_id.is_some_and(|id| id.anchor == invocations[0].oplog_index))
+            })
+            .map(|entry| entry.oplog_index)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            replayed_starts,
+            starts
+                .iter()
+                .map(|entry| entry.oplog_index)
+                .collect::<Vec<_>>()
+        );
+        OplogShape::of(&entries).assert_settled();
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_incomplete_blobstore_call_repairs_its_original_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for operation in [
+        "create_container",
+        "delete_container",
+        "copy_object",
+        "move_object",
+        "move_object_after_effect",
+        "clear",
+        "delete_object",
+        "delete_objects",
+        "write_data",
+        "container_exists",
+        "get_data",
+        "list_objects",
+    ] {
+        let method = format!(
+            "blob_{}",
+            if operation == "move_object_after_effect" {
+                "move_object"
+            } else {
+                operation
+            }
+        );
+        let function = match operation {
+            "create_container" => "blobstore::blobstore::create_container",
+            "delete_container" => "blobstore::blobstore::delete_container",
+            "copy_object" => "blobstore::blobstore::copy_object",
+            "move_object" | "move_object_after_effect" => "blobstore::blobstore::move_object",
+            "clear" => "blobstore::container::clear",
+            "delete_object" => "blobstore::container::delete_object",
+            "delete_objects" => "blobstore::container::delete_objects",
+            "write_data" => "blobstore::container::write_data",
+            "container_exists" => "blobstore::blobstore::container_exists",
+            "get_data" => "blobstore::container::get_data",
+            "list_objects" => "blobstore::container::list_object",
+            _ => unreachable!(),
+        };
+        let gate = Arc::new(GatedBlobProvider {
+            entered: Notify::new(),
+            release: Semaphore::new(0),
+            calls: AtomicUsize::new(0),
+            provider_dropped: CancellationToken::new(),
+            fail_first: false,
+            operation,
+            enabled: AtomicBool::new(matches!(operation, "container_exists" | "create_container")),
+        });
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_blob_storage: Some(gate.clone().wrap_blob_storage()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_sdk_rust)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let key = IdempotencyKey::fresh();
+        if !matches!(operation, "container_exists" | "create_container") {
+            executor
+                .invoke_and_await_typed::<()>(
+                    &component,
+                    &agent,
+                    "blob_prepare_container",
+                    data_value!("incomplete-container".to_string()),
+                )
+                .await?;
+            if matches!(
+                operation,
+                "copy_object" | "move_object" | "move_object_after_effect"
+            ) {
+                executor
+                    .invoke_and_await_typed::<()>(
+                        &component,
+                        &agent,
+                        "blob_prepare_container",
+                        data_value!("incomplete-container-target".to_string()),
+                    )
+                    .await?;
+            }
+            gate.enabled.store(true, Ordering::SeqCst);
+        }
+        let args = if operation == "get_data" {
+            data_value!(
+                "incomplete-container".to_string(),
+                "present-object".to_string()
+            )
+        } else {
+            data_value!("incomplete-container".to_string())
+        };
+        executor
+            .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
+            .await?;
+        within(
+            GATE_TIMEOUT,
+            "the first blobstore provider entry",
+            gate.entered.notified(),
+        )
+        .await?;
+        if operation == "move_object_after_effect" {
+            let remains: bool = within(
+                GATE_TIMEOUT,
+                "the source to be absent before move repair",
+                executor.invoke_and_await_typed(
+                    &component,
+                    &agent,
+                    "blob_has_object",
+                    data_value!(
+                        "incomplete-container".to_string(),
+                        "present-object".to_string()
+                    ),
+                ),
+            )
+            .await??;
+            assert!(!remains);
+        }
+        executor.commit_oplog(&worker.agent_id).await?;
+        let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let invocations = before.method_starts(&method);
+        assert_eq!(invocations.len(), 1);
+        let invocation = invocations[0].oplog_index;
+        let starts = before
+            .starts_of(function)
+            .into_iter()
+            .filter(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.invocation_id.is_some_and(|id| id.anchor == invocation))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(starts.len(), 1);
+        let start = starts[0].oplog_index;
+        assert_eq!(before.call(start).terminal_count(), 0);
+
+        let executor = executor.restart(Teardown::Drop).await?;
+        // An entered mutation outlives the old Store too; release its original provider and
+        // the repaired attempt. Reads dispose of the original provider at Store teardown.
+        gate.release.add_permits(
+            if matches!(
+                operation,
+                "create_container"
+                    | "delete_container"
+                    | "copy_object"
+                    | "move_object"
+                    | "move_object_after_effect"
+                    | "clear"
+                    | "delete_object"
+                    | "delete_objects"
+                    | "write_data"
+            ) {
+                2
+            } else {
+                1
+            },
+        );
+        let exists: bool = within(
+            GATE_TIMEOUT,
+            "the repaired blobstore read",
+            executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
+        )
+        .await??;
+        if operation != "move_object" {
+            assert_eq!(
+                exists,
+                !matches!(operation, "container_exists" | "move_object_after_effect")
+            );
+        }
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+        if operation == "write_data" {
+            assert!(
+                executor
+                    .invoke_and_await_typed::<bool>(
+                        &component,
+                        &agent,
+                        "blob_check_object",
+                        data_value!(
+                            "incomplete-container".to_string(),
+                            "written-object".to_string()
+                        ),
+                    )
+                    .await?
+            );
+        }
+        if matches!(operation, "clear" | "delete_objects") {
+            assert!(
+                executor
+                    .invoke_and_await_typed::<bool>(
+                        &component,
+                        &agent,
+                        "blob_is_empty",
+                        data_value!("incomplete-container".to_string())
+                    )
+                    .await?
+            );
+        }
+        if operation == "delete_object" {
+            for (object, expected) in [("present-object", false), ("second-object", true)] {
+                let exists: bool = executor
+                    .invoke_and_await_typed(
+                        &component,
+                        &agent,
+                        "blob_has_object",
+                        data_value!("incomplete-container".to_string(), object.to_string()),
+                    )
+                    .await?;
+                assert_eq!(exists, expected);
+            }
+        }
+        if matches!(
+            operation,
+            "copy_object" | "move_object" | "move_object_after_effect"
+        ) {
+            assert!(
+                executor
+                    .invoke_and_await_typed::<bool>(
+                        &component,
+                        &agent,
+                        "blob_check_object",
+                        data_value!(
+                            "incomplete-container-target".to_string(),
+                            "second-object".to_string()
+                        ),
+                    )
+                    .await?
+            );
+            let remains: bool = executor
+                .invoke_and_await_typed(
+                    &component,
+                    &agent,
+                    "blob_has_object",
+                    data_value!(
+                        "incomplete-container".to_string(),
+                        "present-object".to_string()
+                    ),
+                )
+                .await?;
+            assert_eq!(remains, operation == "copy_object");
+        }
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let starts = entries
+            .starts_of(function)
+            .into_iter()
+            .filter(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.invocation_id.is_some_and(|id| id.anchor == invocation))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].oplog_index, start);
+        let call = entries.call(start);
+        assert_eq!(call.ends.len(), 1);
+        assert_eq!(call.deliveries.len(), 1);
+        assert!(call.cancellations.is_empty());
+        OplogShape::of(&entries).assert_settled();
+        let executor = executor.restart(Teardown::Drop).await?;
+        let total: u64 = executor
+            .invoke_and_await_typed(&component, &agent, "total", data_value!())
+            .await?;
+        assert_eq!(total, 0);
+        assert_eq!(
+            gate.calls.load(Ordering::SeqCst),
+            2,
+            "completed repaired calls must not attempt storage again"
+        );
+    }
+    Ok(())
+}
 
 struct FixedQuotaPeer {
     initial: Mutex<Option<QuotaLease>>,

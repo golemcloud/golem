@@ -19,11 +19,9 @@ use crate::instance_layer::{
     ToolActivation, initialize_entity, invoke_entity_method, middleware_activation,
     owner_component_metadata, run_synchronous_entity_invocation,
 };
+use crate::rdbms_guest::{Statement, StatementAction};
 use crate::tool_discovery::deployment_state;
 use async_trait::async_trait;
-use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
-
-use crate::rdbms_guest::{Statement, StatementAction};
 use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, assign_shards_response,
@@ -53,12 +51,12 @@ use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::types::{PublicSecretDisguised, SecretEgressError};
 use golem_common::model::oplog::types::{SerializableP3SocketErrorCode, SerializableRpcError};
 use golem_common::model::oplog::{
-    HostRequest, HostRequestGolemRpcCreate, HostResponse, HostResponseFileSystemStat,
-    HostResponseGolemRpcCreate, HostResponseKVUnit, HostResponseP3FileSystemStat,
-    HostResponseP3FileSystemWriteAdmission, HostResponseP3SocketsTcpConnect,
-    HostResponsePermissionCheck, HostResponseSecretRevealed, OplogEntry, OplogIndex,
-    PublicAgentInvocationResult, PublicOplogEntry, PublicOplogEntryWithIndex,
-    PublicQueuedCardEvent,
+    HostRequest, HostRequestBlobStoreWriteData, HostRequestGolemRpcCreate, HostResponse,
+    HostResponseFileSystemStat, HostResponseGolemRpcCreate, HostResponseKVUnit,
+    HostResponseP3FileSystemStat, HostResponseP3FileSystemWriteAdmission,
+    HostResponseP3SocketsTcpConnect, HostResponsePermissionCheck, HostResponseSecretRevealed,
+    OplogEntry, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
+    PublicOplogEntryWithIndex, PublicQueuedCardEvent,
 };
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
@@ -72,6 +70,7 @@ use golem_common::{agent_key, data_value};
 use golem_schema::model::CardId as SchemaCardId;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
+use golem_service_base::storage::blob::{BlobStorageNamespace, ExistsResult, NormalizedBlobPath};
 use golem_test_framework::components::rdb::docker_ignite::DockerIgniteRdb;
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
@@ -91,11 +90,12 @@ use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor::workerctx::WorkerCtx;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
 use golem_worker_executor_test_utils::{
-    AgentInitializationEnqueueGateHandle, LastUniqueId, PrecompiledComponent, Teardown,
-    TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    assert_worker_error, initial_card, registry_test_card, start_with_overrides,
-    take_agent_oplog_over_at_epoch,
+    AgentInitializationEnqueueGateHandle, BlobStorageDecorator, BlobStorageInner, LastUniqueId,
+    PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, WrappedBlobStorage, assert_worker_error, initial_card,
+    registry_test_card, start_with_overrides, take_agent_oplog_over_at_epoch,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5705,12 +5705,14 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         context.default_environment_id,
         "must-not-leak",
     ));
+    let blob_reads = Arc::new(BlobContainerAttempts::default());
     let ScopeCardTest {
         context,
         authority,
         executor,
-    } = ScopeCardTest::start_with(deps, context, |overrides| {
-        overrides.with_environment_state(&environment_state_service)
+    } = ScopeCardTest::start_with(deps, context, |overrides| TestExecutorOverrides {
+        wrap_blob_storage: Some(blob_reads.clone().wrap_blob_storage()),
+        ..overrides.with_environment_state(&environment_state_service)
     })
     .await?;
     let component = executor
@@ -5729,9 +5731,59 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         .await?;
     assert_protected_blobstore_imports(&executor, &authority, &context, &component, host_api_tests)
         .await?;
+    assert_eq!(
+        blob_reads.0.load(Ordering::SeqCst),
+        0,
+        "denied blobstore imports must not reach storage"
+    );
     assert_protected_config_imports(&executor, &authority, &component).await?;
     assert_protected_secret_imports(&executor, &authority, &context, agent_sdk_rust).await?;
     Ok(())
+}
+
+#[derive(Debug, Default)]
+struct BlobContainerAttempts(AtomicUsize);
+
+#[async_trait]
+impl BlobStorageDecorator for BlobContainerAttempts {
+    async fn get_metadata_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<Option<golem_service_base::storage::blob::BlobMetadata>> {
+        if (matches!(
+            op_label,
+            "copy_object" | "move_object" | "delete_object" | "delete_objects"
+        ) || (op_label == "write_data" && path.starts_with("mutation-container")))
+            && matches!(&namespace, BlobStorageNamespace::CustomStorage { .. })
+        {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        inner
+            .get_metadata_at(target_label, op_label, namespace, path)
+            .await
+    }
+
+    async fn exists_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<ExistsResult> {
+        if matches!(op_label, "container_exists" | "delete_container" | "clear")
+            && matches!(&namespace, BlobStorageNamespace::CustomStorage { .. })
+        {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        inner
+            .exists_at(target_label, op_label, namespace, path)
+            .await
+    }
 }
 
 /// Every eventual, batch and cache KV import is denied, and a denied key rejects a whole batch.
@@ -5916,7 +5968,8 @@ async fn assert_protected_blobstore_imports(
         .store()
         .await?;
     let read_agent = agent_key!("BlobStore", "blob-container-write-delete-denied");
-    start_card_agent(executor, authority, &read_component, &read_agent).await?;
+    let (_, read_worker) =
+        start_card_agent(executor, authority, &read_component, &read_agent).await?;
     for operation in ["write-data", "delete-object", "delete-objects", "clear"] {
         let denied = executor
             .invoke_and_await_typed::<Result<(), String>>(
@@ -5928,12 +5981,31 @@ async fn assert_protected_blobstore_imports(
                     "mutation-container",
                     "probe-object",
                     vec!["probe-object".to_string()],
-                    vec![1u8]
+                    vec![2u8, 5, 9, 17, 23]
                 ),
             )
             .await?;
         assert!(denied.is_err(), "blob container {operation} must be denied");
     }
+    let denied_history = executor
+        .get_oplog(&read_worker, OplogIndex::INITIAL)
+        .await?;
+    let writes = denied_history.starts_of("blobstore::container::write_data");
+    assert_eq!(writes.len(), 1);
+    let PublicOplogEntry::Start(write) = &writes[0].entry else {
+        unreachable!("starts_of returns Start entries")
+    };
+    assert!(write.denial.is_some());
+    let request = HostRequestBlobStoreWriteData::from_value(
+        write
+            .request
+            .as_ref()
+            .expect("denied writes retain their request")
+            .value(),
+    )?;
+    assert_eq!(request.length, 5);
+    assert_eq!(request.container, "mutation-container");
+    assert_eq!(request.object, "probe-object");
 
     let seeded_blob_component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
@@ -5974,6 +6046,61 @@ async fn assert_protected_blobstore_imports(
                 .await?,
             Ok(())
         );
+    }
+
+    for (operation, missing) in [
+        ("copy-object", "read"),
+        ("copy-object", "write"),
+        ("move-object", "read"),
+        ("move-object", "delete"),
+        ("move-object", "write"),
+    ] {
+        let grants = [
+            ("read", "atomic-container.allowed-object"),
+            ("delete", "atomic-container.allowed-object"),
+            ("write", "atomic-container.denied-object"),
+        ]
+        .into_iter()
+        .filter(|(verb, _)| *verb != missing)
+        .map(|(verb, path)| blob_permission(verb, path));
+        let denied_component = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .unique()
+            .without_default_host_permissions("BlobStore")
+            .grant("BlobStore", grants)
+            .store()
+            .await?;
+        let denied_agent = agent_key!("BlobStore", format!("{operation}-without-{missing}"));
+        start_card_agent(executor, authority, &denied_component, &denied_agent).await?;
+        let denied = executor
+            .invoke_and_await_typed::<Result<(), String>>(
+                &denied_component,
+                &denied_agent,
+                "blobstore_probe",
+                data_value!(
+                    operation,
+                    "atomic-container",
+                    "allowed-object",
+                    "atomic-container",
+                    "denied-object"
+                ),
+            )
+            .await?;
+        assert!(denied.is_err(), "{operation} requires {missing}");
+        for (object, contents) in [("allowed-object", vec![1u8]), ("denied-object", vec![2u8])] {
+            assert_eq!(
+                executor
+                    .invoke_and_await_typed::<Result<Vec<u8>, String>>(
+                        &seeded_blob_component,
+                        &seeded_blob,
+                        "get_data_result",
+                        data_value!("atomic-container", object),
+                    )
+                    .await?,
+                Ok(contents),
+                "a refused {operation} must change neither object"
+            );
+        }
     }
 
     let partial_blob_component = executor

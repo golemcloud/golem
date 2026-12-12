@@ -64,47 +64,40 @@ final class StorageDemoImpl(@unused private val name: String) extends StorageDem
     val sb = new StringBuilder
     sb.append("=== Blobstore Demo ===\n")
 
-    val container: Blobstore.Container = Blobstore.createContainer("demo-container")
-    sb.append(s"Created container: ${container.name()}\n")
-
-    val info: Blobstore.ContainerMetadata = container.info()
-    sb.append(s"Container info: name=${info.name} createdAt=${info.createdAt}\n")
-
     val testData = "Hello, Blobstore!".getBytes("UTF-8")
-    container.writeData("test-object.txt", testData)
-    sb.append(s"writeData('test-object.txt', ${testData.length} bytes) done\n")
 
-    val hasObj: Boolean = container.hasObject("test-object.txt")
-    sb.append(s"hasObject('test-object.txt') = $hasObj\n")
-
-    val objInfo: Blobstore.ObjectMetadata = container.objectInfo("test-object.txt")
-    sb.append(s"objectInfo: name=${objInfo.name} container=${objInfo.container} size=${objInfo.size}\n")
-
-    val data: Array[Byte] = container.getData("test-object.txt", 0L, testData.length.toLong - 1L)
-    sb.append(s"getData: '${new String(data, "UTF-8")}'\n")
-
-    container.listObjects().map { objects =>
-      sb.append(s"listObjects: ${objects.mkString(", ")}\n")
-
-      container.deleteObject("test-object.txt")
-      sb.append(s"deleteObject done, hasObject now = ${container.hasObject("test-object.txt")}\n")
-
-      container.writeData("obj1.txt", "a".getBytes)
-      container.writeData("obj2.txt", "b".getBytes)
-      container.deleteObjects(List("obj1.txt", "obj2.txt"))
-      sb.append("Bulk delete done.\n")
-
-      container.clear()
-      sb.append("Container cleared.\n")
-
-      val existsAfter: Boolean = Blobstore.containerExists("demo-container")
+    for {
+      container      <- Blobstore.createContainer("demo-container")
+      _               = sb.append(s"Created container: ${container.name()}\n")
+      info            = container.info()
+      _               = sb.append(s"Container info: name=${info.name} createdAt=${info.createdAt}\n")
+      _              <- container.writeData("test-object.txt", testData)
+      _               = sb.append(s"writeData('test-object.txt', ${testData.length} bytes) done\n")
+      hasObj         <- container.hasObject("test-object.txt")
+      _               = sb.append(s"hasObject('test-object.txt') = $hasObj\n")
+      objInfo        <- container.objectInfo("test-object.txt")
+      _               = sb.append(s"objectInfo: name=${objInfo.name} container=${objInfo.container} size=${objInfo.size}\n")
+      data           <- container.getData("test-object.txt", 0L, testData.length.toLong - 1L)
+      _               = sb.append(s"getData: '${new String(data, "UTF-8")}'\n")
+      objects        <- container.listObjects()
+      _               = sb.append(s"listObjects: ${objects.mkString(", ")}\n")
+      _              <- container.deleteObject("test-object.txt")
+      hasAfterDelete <- container.hasObject("test-object.txt")
+      _               = sb.append(s"deleteObject done, hasObject now = $hasAfterDelete\n")
+      _              <- container.writeData("obj1.txt", "a".getBytes)
+      _              <- container.writeData("obj2.txt", "b".getBytes)
+      _              <- container.deleteObjects(List("obj1.txt", "obj2.txt"))
+      _               = sb.append("Bulk delete done.\n")
+      _              <- container.clear()
+      _               = sb.append("Container cleared.\n")
+      existsAfter    <- Blobstore.containerExists("demo-container")
+      _              <- Blobstore.deleteContainer("demo-container")
+    } yield {
       sb.append(s"containerExists('demo-container') = $existsAfter\n")
 
       val src  = Blobstore.ObjectId("demo-container", "src-obj")
       val dest = Blobstore.ObjectId("demo-container", "dest-obj")
       sb.append(s"ObjectId types: src=$src dest=$dest\n")
-
-      Blobstore.deleteContainer("demo-container")
       sb.append("Container deleted.\n")
 
       sb.toString()

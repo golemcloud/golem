@@ -609,14 +609,113 @@ async fn blobstore_delete_increments_storage_objects_deleted_metric(
         )
         .await?;
 
-    drop(executor);
-
     assert!(
         STORAGE_OBJECTS_DELETED_TOTAL
             .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
             .get()
             >= objects_deleted_before + 1.0,
         "objects_deleted should increase by at least 1 after delete_object"
+    );
+
+    for object in ["first", "second"] {
+        executor
+            .invoke_and_await_agent(
+                &component,
+                &agent_id,
+                "write_object",
+                data_value!(container_name.clone(), object, data.clone()),
+            )
+            .await?;
+    }
+    let before_clear = STORAGE_OBJECTS_DELETED_TOTAL
+        .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+        .get();
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "container_probe",
+            data_value!(
+                "clear",
+                container_name.clone(),
+                "",
+                Vec::<String>::new(),
+                Vec::<u8>::new()
+            ),
+        )
+        .await?;
+    assert!(
+        STORAGE_OBJECTS_DELETED_TOTAL
+            .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+            .get()
+            >= before_clear + 2.0,
+        "clear must count its two deleted objects"
+    );
+    for object in ["first", "second"] {
+        executor
+            .invoke_and_await_agent(
+                &component,
+                &agent_id,
+                "write_object",
+                data_value!(container_name.clone(), object, data.clone()),
+            )
+            .await?;
+    }
+    let before_batch_delete = STORAGE_OBJECTS_DELETED_TOTAL
+        .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+        .get();
+    for names in [vec!["missing", "second", "first", "second"], vec![]] {
+        executor
+            .invoke_and_await_agent(
+                &component,
+                &agent_id,
+                "container_probe",
+                data_value!(
+                    "delete-objects",
+                    container_name.clone(),
+                    "",
+                    names,
+                    Vec::<u8>::new()
+                ),
+            )
+            .await?
+            .into_typed::<Result<(), String>>()?
+            .map_err(anyhow::Error::msg)?;
+    }
+    assert!(
+        STORAGE_OBJECTS_DELETED_TOTAL
+            .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+            .get()
+            >= before_batch_delete + 2.0,
+        "delete_objects must count its two distinct existing objects"
+    );
+    for object in ["first", "second"] {
+        executor
+            .invoke_and_await_agent(
+                &component,
+                &agent_id,
+                "write_object",
+                data_value!(container_name.clone(), object, data.clone()),
+            )
+            .await?;
+    }
+    let before_container_delete = STORAGE_OBJECTS_DELETED_TOTAL
+        .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+        .get();
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "delete_container",
+            data_value!(container_name),
+        )
+        .await?;
+    assert!(
+        STORAGE_OBJECTS_DELETED_TOTAL
+            .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+            .get()
+            >= before_container_delete + 2.0,
+        "delete_container must count its two deleted objects"
     );
 
     Ok(())

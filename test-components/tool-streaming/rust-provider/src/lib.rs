@@ -524,7 +524,9 @@ impl ClockRace for ClockRaceImpl {
         let failed = |error| ClockRaceError::Failed {
             message: format!("{error:?}"),
         };
-        let target = blobstore::get_container(&container).map_err(failed)?;
+        let target = blobstore::get_container(container.clone())
+            .await
+            .map_err(failed)?;
         let value = OutgoingValue::new_outgoing_value();
         let (mut writer, reader) = golem_rust::wit_stream::new::<u8>();
         value
@@ -539,7 +541,10 @@ impl ClockRace for ClockRaceImpl {
             });
         }
         drop(writer);
-        target.write_data(&object, &value).map_err(failed)?;
+        target
+            .write_data(object.clone(), &value)
+            .await
+            .map_err(failed)?;
         Ok(format!("blob:{container}/{object}:{contents}"))
     }
 }

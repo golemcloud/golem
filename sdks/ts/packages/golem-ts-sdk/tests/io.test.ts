@@ -27,7 +27,11 @@ import { z } from 'zod';
 
 // Register the Zod Standard Schema walker (compileSchema dispatches on vendor).
 import '../src/schema/zod';
-import { __blobTestState } from './mocks/blobstore';
+import {
+  __blobTestState,
+  Container as HostContainer,
+  OutgoingValue as HostOutgoingValue,
+} from './mocks/blobstore';
 
 // ---------------------------------------------------------------------------
 // In-memory host fakes (hoisted so the vi.mock factories can reference them)
@@ -304,6 +308,46 @@ describe('blobstore', () => {
     expect((await c.getData('o')).length).toBe(0);
   });
 
+  it('waits for a pending mutation and wraps its asynchronous rejection', async () => {
+    const c = await blobstore.createContainer('pending');
+    let reject!: (cause: Error) => void;
+    const pending = new Promise<void>((_, fail) => {
+      reject = fail;
+    });
+    const write = vi.spyOn(HostContainer.prototype, 'writeData').mockReturnValueOnce(pending);
+    try {
+      let settled = false;
+      const result = c.writeData('o', new Uint8Array([1]));
+      const rejection = expect(result).rejects.toMatchObject({
+        operation: 'container.writeData',
+        cause: new Error('backend unavailable'),
+      });
+      void result.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      reject(new Error('backend unavailable'));
+      await rejection;
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('wraps asynchronous read failures as BlobstoreError', async () => {
+    const c = await blobstore.createContainer('missing-object');
+    await expect(c.getData('absent', 0n, 1n)).rejects.toBeInstanceOf(blobstore.BlobstoreError);
+    await expect(c.objectInfo('absent')).rejects.toMatchObject({
+      operation: 'container.objectInfo',
+    });
+  });
+
   it('chunks writes larger than 4096 bytes and reads them back intact', async () => {
     const c = await blobstore.createContainer('big');
     const big = new Uint8Array(10000).map((_, i) => i % 256);
@@ -336,11 +380,26 @@ describe('blobstore', () => {
 
   it('streams outgoing data through its async iterator', async () => {
     const container = await blobstore.createContainer('async-outgoing');
-    await container.writeData('object', new Uint8Array([1, 2, 3]));
-
-    const streamed: number[] = [];
-    for await (const byte of __blobTestState.lastOutgoingBody!) streamed.push(byte);
-    expect(streamed).toEqual([1, 2, 3]);
+    let consume!: () => Promise<void>;
+    const body = vi
+      .spyOn(HostOutgoingValue.prototype, 'outgoingValueWriteBody')
+      .mockImplementation(function (data) {
+        consume = async () => {
+          const streamed: number[] = [];
+          for await (const byte of data) streamed.push(byte);
+          this.bytes = Uint8Array.from(streamed);
+        };
+      });
+    try {
+      const result = container.writeData('object', new Uint8Array([1, 3, 7]));
+      await Promise.resolve();
+      expect(await container.has('object')).toBe(false);
+      await consume();
+      await result;
+      expect(await container.getData('object')).toEqual(new Uint8Array([1, 3, 7]));
+    } finally {
+      body.mockRestore();
+    }
   });
 
   it('forSchema validates + JSON round-trips object bodies', async () => {

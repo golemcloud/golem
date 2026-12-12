@@ -838,12 +838,16 @@ fn assert_terminals(
             .map(|entry| entry.oplog_index)
             .collect::<Vec<_>>();
         ensure!(
-            delivered.is_empty(),
-            "host-internal tool root and serialized blob write have no delivery marker for {start}: {delivered:?}"
+            delivered.len() == usize::from(completed && start == window.blob),
+            "only the completed guest-facing blob write has a delivery marker for {start}: {delivered:?}"
         );
         ensure!(call.discards.is_empty());
     }
     if completed {
+        let blob = entries.call(window.blob);
+        let root = entries.call(window.root);
+        ensure!(blob.ends[0].oplog_index < blob.deliveries[0].oplog_index);
+        ensure!(blob.deliveries[0].oplog_index < root.ends[0].oplog_index);
         let finished = entries
             .iter()
             .find(|entry| {
