@@ -175,8 +175,9 @@ impl Oplog {
     }
 
     fn started(&mut self, invocation_id: Uuid, method_name: &str) -> u64 {
-        self.started_invocation(PublicAgentInvocation::AgentMethodInvocation(
-            AgentMethodInvocationParameters {
+        self.started_invocation(
+            invocation_id,
+            PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
                 invocation_id: InvocationId(invocation_id),
                 method_name: method_name.to_string(),
                 function_input: empty_input(),
@@ -184,14 +185,15 @@ impl Oplog {
                 trace_states: vec![],
                 invocation_context: vec![],
                 caller: anonymous(),
-            },
-        ))
+            }),
+        )
     }
 
     /// The start of an invocation of the tool `tool_name` that a client made on the agent.
     fn started_external_tool(&mut self, invocation_id: Uuid, tool_name: &str) -> u64 {
-        self.started_invocation(PublicAgentInvocation::ExternalTool(
-            ExternalToolInvocationParameters {
+        self.started_invocation(
+            invocation_id,
+            PublicAgentInvocation::ExternalTool(ExternalToolInvocationParameters {
                 invocation_id: InvocationId(invocation_id),
                 tool_name: tool_name.to_string(),
                 command_path: vec![],
@@ -200,14 +202,19 @@ impl Oplog {
                 trace_states: vec![],
                 invocation_context: vec![],
                 caller: anonymous(),
-            },
-        ))
+            }),
+        )
     }
 
-    fn started_invocation(&mut self, invocation: PublicAgentInvocation) -> u64 {
+    fn started_invocation(
+        &mut self,
+        invocation_id: Uuid,
+        invocation: PublicAgentInvocation,
+    ) -> u64 {
         self.push(PublicOplogEntry::AgentInvocationStarted(
             AgentInvocationStartedParams {
                 timestamp: Timestamp::from(0),
+                invocation_id: InvocationId(invocation_id),
                 invocation,
                 wallet_pin: PublicInvocationWalletPin {
                     wallet_token: WalletVersionToken {

@@ -931,6 +931,7 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type AgentInvocationStartedParameters = {
     timestamp: Datetime;
+    invocationId: Uuid;
     invocation: AgentInvocation;
     walletPin: PublicInvocationWalletPin;
   };

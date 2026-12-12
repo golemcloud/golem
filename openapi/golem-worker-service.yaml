@@ -13086,12 +13086,16 @@ components:
       title: r#AgentInvocationStartedParams
       required:
       - timestamp
+      - invocationId
       - invocation
       - walletPin
       properties:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          type: string
+          format: uuid
         invocation:
           $ref: '#/components/schemas/PublicAgentInvocation'
         walletPin:

@@ -18,11 +18,27 @@ use anyhow::{Context, anyhow};
 use serde::Serialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 /// The self-contained viewer page. It carries no external assets, so the generated file works
 /// from a `file://` URL. The data document is embedded as JSON in a `<script type="application/json">`
 /// element that the viewer reads on load.
-const VIEWER_TEMPLATE: &str = include_str!("oplog_viewer.html");
+static VIEWER_TEMPLATE: LazyLock<String> = LazyLock::new(|| {
+    include_str!("oplog_viewer/index.html")
+        .replace("__OPLOG_STYLE__", include_str!("oplog_viewer/style.css"))
+        .replace("__OPLOG_SCRIPT__", &VIEWER_SCRIPTS.join("\n"))
+});
+
+// These sources share the template's private scope. Keep startup in the template so model
+// tests can evaluate the same sources without starting the UI or adding production test hooks.
+const VIEWER_SCRIPTS: &[&str] = &[
+    include_str!("oplog_viewer/values.js"),
+    include_str!("oplog_viewer/entries.js"),
+    include_str!("oplog_viewer/relationships.js"),
+    include_str!("oplog_viewer/trace-view.js"),
+    include_str!("oplog_viewer/oplog-view.js"),
+    include_str!("oplog_viewer/app.js"),
+];
 const DATA_PLACEHOLDER: &str = "__OPLOG_DATA__";
 const TITLE_PLACEHOLDER: &str = "__OPLOG_TITLE__";
 

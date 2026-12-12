@@ -3482,6 +3482,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(5)),
             invocation: method_invocation(),
             wallet_pin: PublicInvocationWalletPin {
                 wallet_token: WalletVersionToken {

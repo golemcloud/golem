@@ -466,6 +466,7 @@ sealed trait JsPublicInvocationWalletPin extends js.Object {
 @js.native
 sealed trait JsAgentInvocationStartedParameters extends js.Object {
   def timestamp: JsDatetime                  = js.native
+  def invocationId: JsUuid                   = js.native
   def invocation: JsAgentInvocation          = js.native
   def walletPin: JsPublicInvocationWalletPin = js.native
 }

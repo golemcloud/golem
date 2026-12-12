@@ -136,6 +136,7 @@ fn oracle_fixture() -> OplogSnapshot {
     let entries = vec![
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp,
+            invocation_id: key,
             invocation: PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
                 invocation_id: key,
                 constructor_parameters: input,

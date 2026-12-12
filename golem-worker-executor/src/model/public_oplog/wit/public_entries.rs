@@ -132,6 +132,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     } }
     AgentInvocationStarted { record AgentInvocationStartedParams => AgentInvocationStartedParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
         invocation: invocation.try_into()?,
         wallet_pin: public_invocation_wallet_pin_to_wit(wallet_pin),
     } }

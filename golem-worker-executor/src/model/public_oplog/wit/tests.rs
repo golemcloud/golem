@@ -597,6 +597,7 @@ fn wit_projection_preserves_invocation_wallet_pins() {
 
     let public_entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
         timestamp: Timestamp::now_utc().rounded(),
+        invocation_id: uuid::Uuid::from_u128(2).into(),
         invocation: PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
             invocation_id: uuid::Uuid::from_u128(2).into(),
             method_name: "test".to_string(),
@@ -685,6 +686,41 @@ fn wit_projection_preserves_invocation_wallet_pins() {
         }
         other => panic!("expected public invocation-started entry, got {other:?}"),
     }
+}
+
+#[test]
+fn wit_snapshot_start_preserves_the_recorded_invocation_id() {
+    let invocation_id = Uuid::from_u64_pair(0x1234, 0x5678);
+    let public = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+        timestamp: Timestamp::now_utc().rounded(),
+        invocation_id: invocation_id.into(),
+        invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
+            caller: PublicCaller::new(&Caller::anonymous(), ClaimVisibility::Hidden),
+        }),
+        wallet_pin: PublicInvocationWalletPin {
+            wallet_token: WalletVersionToken {
+                wallet_id_hash: [0x42; 32],
+                generation: 73,
+            },
+            scope_card_id: None,
+        },
+    });
+    let oplog::PublicOplogEntry::AgentInvocationStarted(params) =
+        oplog::PublicOplogEntry::try_from(public).unwrap()
+    else {
+        panic!("expected snapshot invocation start");
+    };
+    assert!(matches!(
+        params.invocation,
+        oplog::AgentInvocation::SaveSnapshot(_)
+    ));
+    assert_eq!(
+        Uuid::from_u64_pair(
+            params.invocation_id.high_bits,
+            params.invocation_id.low_bits
+        ),
+        invocation_id
+    );
 }
 
 #[test]

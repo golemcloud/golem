@@ -2475,6 +2475,7 @@ fn rpc_typed_and_generic_give_same_tokens() {
         3,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(0),
+            invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: PublicAgentInvocation::AgentMethodInvocation(
                 AgentMethodInvocationParameters {
                     invocation_id: InvocationId(Uuid::from_u128(1)),
@@ -3741,6 +3742,7 @@ fn report_entry_json_shape() {
         4,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(0),
+            invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(
                 golem_common::model::oplog::AgentMethodInvocationParameters {
                     invocation_id: InvocationId(Uuid::from_u128(1)),
@@ -4572,6 +4574,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         entries.push(PublicOplogEntry::AgentInvocationStarted(
             AgentInvocationStartedParams {
                 timestamp: ts(),
+                invocation_id: invocation_id(),
                 invocation: invocation.clone(),
                 wallet_pin: golem_common::model::card::PublicInvocationWalletPin {
                     wallet_token: golem_common::model::card::WalletVersionToken {
@@ -4915,6 +4918,7 @@ fn public_json_method_input_case(raw: &[u8], typed: bool) {
         3,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(0),
+            invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: PublicAgentInvocation::AgentMethodInvocation(
                 AgentMethodInvocationParameters {
                     invocation_id: InvocationId(Uuid::from_u128(1)),
@@ -5091,6 +5095,7 @@ fn caller_keeps_kinds_and_turns_pairs_into_tokens() {
             2,
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
                 timestamp: Timestamp::from(TS),
+                invocation_id: InvocationId(Uuid::from_u128(1)),
                 invocation: golem_common::model::oplog::PublicAgentInvocation::SaveSnapshot(
                     golem_common::model::oplog::SaveSnapshotParameters { caller },
                 ),

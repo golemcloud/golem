@@ -1297,9 +1297,11 @@ impl Walker<'_, '_> {
             }
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
                 timestamp: _,
+                invocation_id,
                 invocation,
                 wallet_pin,
             }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
                 .add("invocation", self.invocation(invocation))
                 .add("walletPin", self.tok(wallet_pin))
                 .build(),

@@ -8153,10 +8153,11 @@
     },
     "PublicOplogEntryAgentInvocationStarted": {
       "type": "object",
-      "required": ["type", "timestamp", "invocation", "walletPin"],
+      "required": ["type", "timestamp", "invocationId", "invocation", "walletPin"],
       "properties": {
         "type": { "const": "AgentInvocationStarted" },
         "timestamp": { "type": "string" },
+        "invocationId": { "type": "string" },
         "invocation": { "$ref": "#/definitions/PublicAgentInvocation" },
         "walletPin": { "$ref": "#/definitions/PublicInvocationWalletPin" }
       },

@@ -1061,8 +1061,9 @@ object OplogApi {
   private def parseAgentInvocationStartedParameters(
     raw: JsAgentInvocationStartedParameters
   ): AgentInvocationStartedParameters = {
-    val inv       = raw.invocation
-    val walletPin = parseWalletPin(raw.walletPin)
+    val inv          = raw.invocation
+    val walletPin    = parseWalletPin(raw.walletPin)
+    val invocationId = Some(JsUuid.toUuid(raw.invocationId))
     inv.tag match {
       case "agent-method-invocation" | "exported-function" =>
         val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsAgentMethodInvocationParameters]
@@ -1074,7 +1075,7 @@ object OplogApi {
             if (js.isUndefined(fi) || fi == null) Nil
             else List(typedFromJs(fi.asInstanceOf[JsTypedSchemaValue]))
           },
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
@@ -1087,7 +1088,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<agent-initialization>",
           request = Nil,
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
@@ -1100,7 +1101,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = p.toolName,
           request = List(typedFromJs(p.input)),
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
@@ -1113,7 +1114,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<save-snapshot>",
           request = Nil,
-          invocationId = None,
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
@@ -1126,7 +1127,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<load-snapshot>",
           request = Nil,
-          invocationId = None,
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
@@ -1139,7 +1140,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<process-oplog-entries>",
           request = Nil,
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
@@ -1151,7 +1152,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = s"<$other>",
           request = Nil,
-          invocationId = None,
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
