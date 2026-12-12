@@ -19,6 +19,8 @@ Lists the files and directories in the given agent's virtual filesystem. If `[PA
 
 A loaded agent lists its live directory. An unloaded or failed agent lists the directory of its newest filesystem snapshot, without a start of the agent, and `agent file-contents` reads each listed file from the same snapshot. A snapshot listing leaves out symbolic links, and a read-only initial file that the snapshot leaves out has the modification time 0. An unloaded agent without a snapshot is loaded and lists its live directory. A failed agent without a snapshot gives the error `AGENT_FILES_NOT_RECONSTRUCTIBLE`. A never-live agent, such as a sandbox fork, lists like a failed agent, without a start.
 
+Each listed name is in its escaped form, and `agent files` and `agent file-contents` take a path in the same form: `\\` is a backslash, `\*` is an asterisk, `\n` is a newline, `\t` is a tab, and `\xNN` is one byte of another control character or of a name that is not UTF-8. For example, the file `a*b.log` lists as `a\*b.log`, and a name with a backslash, such as `a\b`, lists as `a\\b`. A path in another form, such as one with an unescaped `*`, gives a validation error. A name that is not UTF-8 lists, but no read can name it. A filesystem permission names the escaped path: a grant on `/logs/a\*b.log` allows the read of that one file, and `*` and `**` stay wildcards.
+
 ### Arguments
 
 | Argument | Description |

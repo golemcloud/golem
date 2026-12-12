@@ -564,6 +564,12 @@ impl WorkerApi {
     /// loaded and lists its live directory. The `source` field is `live`, or `snapshot` with the
     /// oplog index of the snapshot. A never-live agent, such as a sandbox fork, cannot run, so it
     /// lists like a failed agent in both modes, without a start.
+    ///
+    /// The file path and each listed name are in their escaped form: `\\` for a backslash, `\*`
+    /// for an asterisk, `\n` and `\t`, and `\xNN` for each byte of another control character or
+    /// of a name that is not UTF-8. A filesystem permission and the audit record name the escaped
+    /// path. A path that no name escapes to, such as one with an unescaped `*`, and a path whose
+    /// name is not UTF-8 give `VALIDATION_ERROR`.
     #[oai(
         path = "/:environment_id/agents/:agent_id/files/:file_name",
         method = "get",
@@ -652,6 +658,12 @@ impl WorkerApi {
     /// failed agent in both modes, without a start. The `Golem-File-Source` header is `live` or
     /// `snapshot`; for `snapshot`, the `Golem-File-Snapshot-Index` header is the oplog index of
     /// the snapshot.
+    ///
+    /// The file path is in the escaped form of a listing: `\\` for a backslash, `\*` for an
+    /// asterisk, `\n` and `\t`, and `\xNN` for each byte of another control character or of a
+    /// name that is not UTF-8. A filesystem permission and the audit record name the escaped
+    /// path. A path that no name escapes to, such as one with an unescaped `*`, and a path whose
+    /// name is not UTF-8 give `VALIDATION_ERROR`.
     #[oai(
         path = "/:environment_id/agents/:agent_id/file-contents/:file_name",
         method = "get",

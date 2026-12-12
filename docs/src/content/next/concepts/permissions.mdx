@@ -40,7 +40,7 @@ A grant has four parts: `resource-type(owner) @ recipient : operation : target`.
 | Resource type and owner | `filesystem(?agent)` | The filesystem that belongs to the agent |
 | Recipient | `@ ?agent` | Who may use the grant: the agent holding the card |
 | Operation | `read` | What may be done |
-| Target | `/data/**` | Where: anything under `/data` (`*` matches one path segment, `**` any depth) |
+| Target | `/data/**` | Where: anything under `/data` (`*` matches one path segment, `**` any depth). A file name in a path is in the escaped form of a file listing, so `/logs/a\*b.log` names the file `a*b.log` |
 
 The second grant lets the agent open connections to `api.openai.com` on port 443. `?agent` stands for whichever agent holds the card, so the same grant works for every agent of a type. Similar placeholders exist for the agent's component (`?component`) and environment (`?env`).
 
