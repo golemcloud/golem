@@ -2317,6 +2317,69 @@ mod tests {
         assert_eq!(agent2.name, "test-agent");
     }
 
+    #[agent_definition(snapshotting = "enabled")]
+    trait CreatorAgent {
+        fn new(name: String) -> Self;
+        fn creator(&self) -> golem_rust::caller::PrincipalRef;
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct CreatorAgentImpl {
+        creator: golem_rust::caller::PrincipalRef,
+        approvers: Vec<golem_rust::caller::PrincipalRef>,
+    }
+
+    #[agent_implementation]
+    impl CreatorAgent for CreatorAgentImpl {
+        fn new(name: String) -> Self {
+            Self {
+                creator: golem_rust::caller::PrincipalRef::new("https://login.example/", name),
+                approvers: vec![],
+            }
+        }
+        fn creator(&self) -> golem_rust::caller::PrincipalRef {
+            self.creator.clone()
+        }
+    }
+
+    #[test]
+    fn default_snapshot_saves_and_restores_a_principal_ref() {
+        use golem_rust::agentic::snapshot_auto::SaveHelper;
+        use golem_rust::caller::PrincipalRef;
+
+        let creator = PrincipalRef::new("https://login.example/", "Subject-1");
+        let approver = PrincipalRef::new("https://other.example/", "Subject-2");
+        let agent = CreatorAgentImpl {
+            creator: creator.clone(),
+            approvers: vec![approver.clone()],
+        };
+        let SnapshotData::Json(snapshot) = SaveHelper(&agent).snapshot_save().unwrap() else {
+            panic!("expected JSON");
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&snapshot).unwrap(),
+            serde_json::json!({
+                "creator": { "issuer": "https://login.example/", "subject": "Subject-1" },
+                "approvers": [{ "issuer": "https://other.example/", "subject": "Subject-2" }],
+            })
+        );
+
+        let restored =
+            <CreatorAgentImpl as CreatorAgent>::__golem_auto_load_snapshot(&snapshot).unwrap();
+        assert!(restored.creator.equals(&creator));
+        assert!(
+            !restored
+                .creator
+                .equals(&PrincipalRef::new("https://login.example", "Subject-1"))
+        );
+        assert!(
+            !restored
+                .creator
+                .equals(&PrincipalRef::new("https://login.example/", "subject-1"))
+        );
+        assert_eq!(restored.approvers, vec![approver]);
+    }
+
     #[test]
     async fn test_auto_restore_factory_does_not_call_constructor_and_can_save() {
         use golem_rust::agentic::{SnapshotRestoreContext, with_agent_initiator};

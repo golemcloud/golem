@@ -16,6 +16,8 @@ import vectors from '../../../../../test-data/caller-identity/text-form-v1.json'
 import { PrincipalRef } from '../src/caller';
 import { compileSchema } from '../src/schema/adapter';
 import { s } from '../src/schema/markers';
+import { z } from 'zod';
+import * as vb from 'valibot';
 import type { SchemaValue } from '../src/internal/schema-model';
 
 describe('PrincipalRef text form', () => {
@@ -68,6 +70,33 @@ describe('s.principalRef()', () => {
     const decoded = codec.fromValue(wire) as PrincipalRef;
     expect(decoded).toBeInstanceOf(PrincipalRef);
     expect(decoded.equals(original)).toBe(true);
+  });
+
+  it('keeps the literal tag of a tagged union whose members hold a PrincipalRef', () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    const asValibot = s.principalRef() as unknown as vb.GenericSchema<PrincipalRef>;
+    for (const schema of [
+      z.union([
+        z.object({ kind: z.literal('a'), creator: s.principalRef() }),
+        z.object({ kind: z.literal('b'), creator: s.principalRef() }),
+      ]),
+      vb.union([
+        vb.object({ kind: vb.literal('a'), creator: asValibot }),
+        vb.object({ kind: vb.literal('b'), creator: asValibot }),
+      ]),
+    ]) {
+      const codec = compileSchema(schema);
+      for (const [kind, caseIndex] of [
+        ['a', 0],
+        ['b', 1],
+      ] as const) {
+        const wire = codec.toValue({ kind, creator }) as Extract<SchemaValue, { tag: 'variant' }>;
+        expect(wire.caseIndex).toBe(caseIndex);
+        const decoded = codec.fromValue(wire) as { kind: string; creator: PrincipalRef };
+        expect(decoded.kind).toBe(kind);
+        expect(decoded.creator.equals(creator)).toBe(true);
+      }
+    }
   });
 
   it('is accepted in an agent definition as a parameter, a result and a nested field', async () => {
