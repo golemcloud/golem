@@ -62,7 +62,6 @@ async fn export_processed_batch(
         Err(format!("OTLP export failed: {}", failures.join("; ")))
     }
 }
-
 struct OtlpExporterComponent;
 
 impl OplogProcessorGuest for OtlpExporterComponent {
@@ -124,7 +123,7 @@ impl OplogProcessorGuest for OtlpExporterComponent {
 
         let scope = InstrumentationScope {
             name: "golem-otlp-exporter".to_string(),
-            version: "1.5.8".to_string(),
+            version: "1.6.0".to_string(),
         };
 
         let traces = if has_traces {

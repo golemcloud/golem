@@ -101,6 +101,7 @@ impl GolemCliCommand {
                     vec!["profile"],
                     vec!["repl"],
                     vec!["server"],
+                    vec!["tui"],
                     vec!["ssh"],
                 ],
                 arg_id_exclude: vec![
@@ -796,6 +797,10 @@ pub enum GolemCliSubcommand {
         #[clap(long)]
         disable_auto_imports: bool,
     },
+    /// Open the terminal UI for monitoring and managing Golem environments.
+    #[command(after_help = crate::command_examples::TUI)]
+    Tui,
+
     /// Open a command prompt on an existing agent through its bound bash tool. This is an
     /// interactive command; the global `--format` flag is ignored.
     ///
@@ -1964,7 +1969,7 @@ pub mod worker {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// Index of the first oplog entry to get. If missing, the oplog is returned from its retained start, the first entry that the oplog keeps. An index below the retained start is expired. Mutually exclusive with --query and --cursor.
-            #[arg(long, conflicts_with_all = ["query", "cursor"])]
+            #[arg(long, conflicts_with_all = ["query", "cursor", "from_time", "to_time"])]
             from: Option<u64>,
             #[arg(
                 long,
@@ -1974,6 +1979,12 @@ pub mod worker {
                 verbatim_doc_comment,
             )]
             query: Option<String>,
+            /// Include entries at or after this time (ISO 8601 / RFC 3339).
+            #[arg(long, conflicts_with_all = ["from", "obfuscate"])]
+            from_time: Option<Timestamp>,
+            /// Include entries at or before this time (ISO 8601 / RFC 3339).
+            #[arg(long, conflicts_with_all = ["from", "obfuscate"])]
+            to_time: Option<Timestamp>,
             /// Show the entries that oplog pages omit only by their type, timestamp and size.
             /// Oplog pages omit an entry whose encoded form is larger than a server limit (1 MiB by
             /// default), for example an entry with a large snapshot, invocation input or host call
@@ -3559,6 +3570,11 @@ pub mod server {
         #[clap(long, verbatim_doc_comment)]
         pub data_dir: Option<PathBuf>,
 
+        /// Enable or disable local metrics collection. Overrides
+        /// localServer.observability from the application manifest.
+        #[clap(long)]
+        pub observability: Option<bool>,
+
         /// Clean the data directory immediately before starting the server,
         /// then start it. This is equivalent to running `golem-cli server clean`
         /// followed by `golem-cli server run`, but in a single step. Unlike
@@ -3582,6 +3598,18 @@ pub mod server {
         pub agent_filesystem_root: Option<PathBuf>,
     }
 
+    #[derive(Debug, Args, Default)]
+    pub struct CleanArgs {
+        /// The `server run --config` file of the server. Its `data_dir`, overridden by the
+        /// `GOLEM__DATA_DIR` environment variable, selects the directory to delete.
+        #[clap(long, value_name = "FILE")]
+        pub config: Option<PathBuf>,
+
+        /// Delete only the local observability database, preserving components,
+        /// agents, oplogs, and every other local-server data file.
+        #[clap(long)]
+        pub observability_only: bool,
+    }
     #[derive(Debug, Subcommand)]
     pub enum ServerSubcommand {
         /// Run golem server. Without `--config` it uses the local development configuration. This is a long-running process and emits human-readable log output; the global `--format` flag is ignored. Use `--ports-file` to capture the bound ports as machine-readable JSON.
@@ -3593,10 +3621,8 @@ pub mod server {
         /// DESTRUCTIVE: Permanently deletes the local server data directory, including all components, agents and oplogs created via the local server. Uses the data directory that `server run` with the same `--config` file, `GOLEM__` environment variables and manifest would use: `data_dir`, then localServer.dataDir from the discovered manifest, then the platform default. Refuses when a store of the configuration, such as a Postgres database or S3 blob storage, keeps state outside the data directory. The resolved directory is shown for confirmation; use -Y/--yes to skip the prompt. Pass -X to ignore manifest configuration. Filesystem roots are always rejected. This action is irreversible.
         #[command(after_help = crate::command_examples::SERVER_CLEAN)]
         Clean {
-            /// The `server run --config` file of the server. Its `data_dir`, overridden by the
-            /// `GOLEM__DATA_DIR` environment variable, selects the directory to delete.
-            #[clap(long, value_name = "FILE")]
-            config: Option<PathBuf>,
+            #[clap(flatten)]
+            args: CleanArgs,
         },
     }
 }

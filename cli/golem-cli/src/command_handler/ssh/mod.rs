@@ -33,6 +33,7 @@ mod look;
 mod progress;
 mod syntax;
 
+pub(crate) use self::completion::{Candidate as SshCompletionCandidate, Kind as SshCompletionKind};
 use self::completion::{Completions, Fetch};
 pub(crate) use self::contract::NOT_RUN_EXIT;
 use self::contract::{
@@ -44,6 +45,7 @@ use self::contract::{
     time_limit, tools_listing,
 };
 use self::editor::{PLAIN_CONTINUATION, SshPrompt};
+pub(crate) use self::highlight::Paint as SshPaint;
 use self::history::{SessionHistory, history_file};
 use self::live::CallKey;
 use self::look::{Loader, Palette, Readiness, shown, shown_message};
@@ -69,11 +71,13 @@ use golem_common::schema::tool::Tool;
 use golem_schema::tool::argv::{self, ParsedToolArguments};
 use reedline::{Color, Reedline, Signal};
 use std::io::{IsTerminal, Write};
-use std::sync::Arc;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
+use tokio::sync::oneshot;
 use tracing::debug;
 use uuid::Uuid;
 
@@ -82,7 +86,7 @@ pub struct SshCommandHandler {
 }
 
 /// A connected session: the owner, the validated tool and the one piece of remembered state.
-struct Session {
+pub(crate) struct SshSession {
     owner: ToolOwner,
     /// The agent as the user named it.
     agent: String,
@@ -103,6 +107,108 @@ struct Session {
     /// Set while the agent is known to be busy, when a helper script would only wait behind
     /// what it is doing and be given up on.
     busy: Arc<AtomicBool>,
+}
+
+/// Frontend-neutral editing services for one connected SSH session.
+///
+/// The standalone prompt and the TUI keep ownership of their own editor state. This object owns
+/// only the shared shell knowledge: persistent history, syntax classification and cached remote
+/// completion data.
+#[derive(Clone)]
+pub(crate) struct SshEditorServices {
+    completions: Completions,
+    history: Arc<Mutex<SessionHistory>>,
+}
+
+impl SshEditorServices {
+    fn new(completions: Completions, history: SessionHistory) -> Self {
+        Self {
+            completions,
+            history: Arc::new(Mutex::new(history)),
+        }
+    }
+
+    pub(crate) fn complete(&self, line: &str, cursor: usize) -> Vec<SshCompletionCandidate> {
+        self.completions.complete(line, cursor)
+    }
+
+    pub(crate) fn paints(&self, line: &str) -> Vec<(SshPaint, Range<usize>)> {
+        let commands = self.completions.commands();
+        highlight::paints(line, commands.as_deref())
+    }
+
+    pub(crate) fn is_complete(&self, line: &str) -> bool {
+        syntax::is_complete(line)
+    }
+
+    pub(crate) fn history(&self) -> Vec<String> {
+        self.history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries()
+    }
+
+    pub(crate) fn record_history(&self, line: &str) {
+        self.history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(line);
+    }
+
+    pub(crate) fn command_finished(&self, cwd: &str) {
+        self.completions.command_finished(cwd);
+    }
+
+    #[cfg(feature = "tui-preview")]
+    pub(crate) fn offline() -> Self {
+        struct OfflineFetcher;
+        impl Fetch for OfflineFetcher {
+            fn run(&self, _cwd: &str, _script: &str) -> Option<String> {
+                None
+            }
+        }
+        Self::new(
+            Completions::new(Arc::new(OfflineFetcher), ""),
+            SessionHistory::in_memory(),
+        )
+    }
+}
+
+impl SshSession {
+    pub(crate) fn agent(&self) -> &str {
+        &self.agent
+    }
+
+    pub(crate) fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub(crate) fn tool(&self) -> &str {
+        &self.tool
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum EmbeddedSshResult {
+    Completed {
+        stdout: String,
+        stderr: String,
+        exit_code: u8,
+        elapsed: Duration,
+        agent_replaced: bool,
+    },
+    Failed {
+        message: String,
+        invocation_id: Option<golem_common::model::InvocationId>,
+        elapsed: Duration,
+        fatal: bool,
+    },
+    Interrupted {
+        message: String,
+        invocation_id: Option<golem_common::model::InvocationId>,
+        elapsed: Duration,
+        command_running: bool,
+    },
 }
 
 /// How an interactive session reads and draws, read off the terminal before it connects.
@@ -260,6 +366,141 @@ impl SshCommandHandler {
         Self { ctx }
     }
 
+    /// Connects a session without taking ownership of the process terminal. Interactive frontends
+    /// use this entry point and provide their own input, history, rendering, and cancellation UI.
+    pub(crate) async fn connect_embedded(
+        &self,
+        agent: RawAgentId,
+        tool: ToolName,
+        cwd: Option<String>,
+        timeout: Option<u32>,
+    ) -> anyhow::Result<SshSession> {
+        self.ctx.silence_app_context_init().await;
+        self.connect_session(agent, tool, cwd, timeout).await
+    }
+
+    pub(crate) async fn editor_services(&self, session: &SshSession) -> SshEditorServices {
+        let completions = Completions::new(Arc::new(self.fetcher(session)), &session.cwd);
+        if let Ok(tools) = self
+            .ctx
+            .tool_handler()
+            .registered_tools(&session.owner)
+            .await
+        {
+            completions.set_tools(
+                tools
+                    .iter()
+                    .filter_map(|tool| tool.commands.nodes.first().map(|root| root.name.clone())),
+            );
+        }
+        SshEditorServices::new(completions, self.history(session))
+    }
+
+    async fn connect_session(
+        &self,
+        agent: RawAgentId,
+        tool: ToolName,
+        cwd: Option<String>,
+        timeout: Option<u32>,
+    ) -> anyhow::Result<SshSession> {
+        let (owner, definition) = self.connect(&agent, tool.as_str(), timeout).await?;
+        let cwd = cwd.unwrap_or_default();
+        Ok(SshSession {
+            helper_timeout: check_run_contract(&definition, true).is_ok(),
+            stoppable: run_can_be_stopped(&definition),
+            owner,
+            agent: agent.0,
+            tool: tool.as_str().to_string(),
+            definition,
+            timeout,
+            start_cwd: cwd.clone(),
+            cwd,
+            fingerprint: None,
+            busy: Arc::default(),
+        })
+    }
+
+    /// Runs one command for an embedded frontend. Unlike the standalone terminal adapter this
+    /// does not listen to the process-wide Ctrl+C signal; the owning UI remains responsive while
+    /// the task is in flight and controls its own cancellation policy.
+    pub(crate) async fn run_embedded(
+        &self,
+        session: &mut SshSession,
+        script: String,
+        cancel: oneshot::Receiver<()>,
+    ) -> EmbeddedSshResult {
+        let key = CallKey::fresh();
+        let started = Instant::now();
+        let (mut submission, fingerprint) = tokio::select! {
+            submission = self.submit_call(
+                session,
+                &script,
+                &key,
+                LiveFingerprint::Unread,
+                None,
+            ) => submission,
+            _ = cancel => (Submission::Interrupted(self.cancel(session, &key).await), None),
+        };
+        if matches!(submission, Submission::Interrupted(CancelOutcome::Finished))
+            && let Some(result) = self.finished_result(session, &key).await
+        {
+            submission = Submission::Completed(result);
+        }
+        let agent_replaced = session
+            .fingerprint
+            .zip(fingerprint)
+            .is_some_and(|(known, current)| known != current);
+        if let Some(fingerprint) = fingerprint {
+            session.fingerprint = Some(fingerprint);
+        }
+        let elapsed = started.elapsed();
+        match submission {
+            Submission::Completed(result) | Submission::Stopped(result) => {
+                session.busy.store(false, Ordering::Relaxed);
+                session.cwd = result.cwd.clone();
+                EmbeddedSshResult::Completed {
+                    stdout: result.stdout,
+                    stderr: result.stderr,
+                    exit_code: result.exit_code,
+                    elapsed,
+                    agent_replaced,
+                }
+            }
+            Submission::Failed(failure) => {
+                let fatal = matches!(
+                    failure,
+                    CallFailure::Undecodable(_) | CallFailure::Unknown(_)
+                );
+                let message = embedded_failure_message(&session.tool, &failure);
+                if matches!(&failure, CallFailure::Named { name, .. } if name == "invalid-cwd") {
+                    session.cwd = if session.cwd == session.start_cwd {
+                        String::new()
+                    } else {
+                        session.start_cwd.clone()
+                    };
+                }
+                EmbeddedSshResult::Failed {
+                    message,
+                    invocation_id: key.accepted(),
+                    elapsed,
+                    fatal,
+                }
+            }
+            Submission::Interrupted(outcome) => {
+                let command_running = matches!(outcome, CancelOutcome::Running { .. });
+                if command_running {
+                    session.busy.store(true, Ordering::Relaxed);
+                }
+                EmbeddedSshResult::Interrupted {
+                    message: interrupted_message(&outcome, &session.agent, session.timeout),
+                    invocation_id: key.accepted(),
+                    elapsed,
+                    command_running,
+                }
+            }
+        }
+    }
+
     pub async fn cmd_ssh(
         &self,
         agent: RawAgentId,
@@ -278,24 +519,12 @@ impl SshCommandHandler {
         self.ctx.silence_app_context_init().await;
 
         let connected = tokio::select! {
-            connected = self.connect(&agent, tool.as_str(), timeout) => connected,
+            connected = self.connect_session(agent, tool, cwd, timeout) => connected,
             // From here on Ctrl+C is the session's to answer. While it connects, it ends it.
             _ = tokio::signal::ctrl_c() => return Err(anyhow!(PipedExitCode(INTERRUPTED_EXIT))),
         };
         let mut session = match connected {
-            Ok((owner, definition)) => Session {
-                helper_timeout: check_run_contract(&definition, true).is_ok(),
-                stoppable: run_can_be_stopped(&definition),
-                owner,
-                agent: agent.0,
-                tool: tool.as_str().to_string(),
-                definition,
-                timeout,
-                start_cwd: cwd.clone().unwrap_or_default(),
-                cwd: cwd.unwrap_or_default(),
-                fingerprint: None,
-                busy: Arc::default(),
-            },
+            Ok(session) => session,
             Err(error) => return Err(self.connect_failure(error)),
         };
         // A sandbox runs no commands, so the session ends before anything is submitted.
@@ -375,7 +604,7 @@ impl SshCommandHandler {
         }
     }
 
-    fn fetcher(&self, session: &Session) -> AgentFetcher {
+    fn fetcher(&self, session: &SshSession) -> AgentFetcher {
         AgentFetcher {
             ctx: self.ctx.clone(),
             owner: session.owner.clone(),
@@ -388,7 +617,7 @@ impl SshCommandHandler {
     }
 
     /// The agent's history file, or history for this session only when the file cannot be used.
-    fn history(&self, session: &Session) -> SessionHistory {
+    fn history(&self, session: &SshSession) -> SessionHistory {
         let Some(agent) = &session.owner.agent_id else {
             return SessionHistory::in_memory();
         };
@@ -410,7 +639,7 @@ impl SshCommandHandler {
     }
 
     /// `-c`: one submission. On success the process output is exactly the script's.
-    async fn run_once(&self, session: &Session, script: &str) -> u8 {
+    async fn run_once(&self, session: &SshSession, script: &str) -> u8 {
         let key = CallKey::fresh();
         // One command: no earlier agent is there to compare its agent with.
         let fingerprint = LiveFingerprint::Known(None);
@@ -440,7 +669,7 @@ impl SshCommandHandler {
         }
     }
 
-    async fn run_interactive(&self, session: &mut Session, terminal: Terminal) -> u8 {
+    async fn run_interactive(&self, session: &mut SshSession, terminal: Terminal) -> u8 {
         let Terminal {
             mode,
             colorize,
@@ -726,7 +955,7 @@ impl SshCommandHandler {
 
     /// What Golem says the agent is doing, how many commands wait on it, and its fingerprint.
     /// A read of the agent's metadata, not a call on the agent.
-    async fn agent_state(&self, session: &Session) -> (Readiness, u64, Option<Uuid>) {
+    async fn agent_state(&self, session: &SshSession) -> (Readiness, u64, Option<Uuid>) {
         let Some(agent) = &session.owner.agent_id else {
             return (Readiness::Unknown, 0, None);
         };
@@ -754,7 +983,26 @@ impl SshCommandHandler {
     /// gets it. `ticker` is the running line, which is told when Ctrl+C has asked for the stop.
     async fn submit(
         &self,
-        session: &Session,
+        session: &SshSession,
+        script: &str,
+        key: &CallKey,
+        fingerprint: LiveFingerprint,
+        ticker: Option<&Ticker>,
+    ) -> (Submission, Option<Uuid>) {
+        let call = self.submit_call(session, script, key, fingerprint, ticker);
+        tokio::select! {
+            response = call => response,
+            // Live commands handle Ctrl+C themselves so the tool can return its stopped result.
+            _ = tokio::signal::ctrl_c(), if !session.stoppable => (
+                Submission::Interrupted(self.cancel(session, key).await),
+                None,
+            ),
+        }
+    }
+
+    async fn submit_call(
+        &self,
+        session: &SshSession,
         script: &str,
         key: &CallKey,
         fingerprint: LiveFingerprint,
@@ -804,7 +1052,7 @@ impl SshCommandHandler {
     /// needs the accepted key, so it waits for the acceptance first.
     async fn submit_unstoppable(
         &self,
-        session: &Session,
+        session: &SshSession,
         command_path: Vec<String>,
         input: ExternalTypedSchemaValue,
         key: &CallKey,
@@ -852,7 +1100,7 @@ impl SshCommandHandler {
     /// does for a scalar call.
     async fn submit_live(
         &self,
-        session: &Session,
+        session: &SshSession,
         command_path: Vec<String>,
         input: ExternalTypedSchemaValue,
         key: &CallKey,
@@ -940,7 +1188,7 @@ impl SshCommandHandler {
 
     /// The result of a call that has finished, looked up under its accepted key. `None` when it
     /// cannot be had in time, which leaves the lookup command to the user.
-    async fn finished_result(&self, session: &Session, key: &CallKey) -> Option<BashResult> {
+    async fn finished_result(&self, session: &SshSession, key: &CallKey) -> Option<BashResult> {
         let accepted = key.accepted()?;
         let clients = self.ctx.golem_clients().await.ok()?;
         let id = golem_common::model::OwnedInvocationId::new(session.owner.agent_id?, accepted)
@@ -959,7 +1207,7 @@ impl SshCommandHandler {
 
     /// Says so when another agent answers than the one the session started on: it was deleted
     /// and made again under the same name, and nothing of the old one is left.
-    fn note_agent(&self, session: &mut Session, fingerprint: Option<Uuid>) {
+    fn note_agent(&self, session: &mut SshSession, fingerprint: Option<Uuid>) {
         let Some(fingerprint) = fingerprint else {
             return;
         };
@@ -979,7 +1227,7 @@ impl SshCommandHandler {
 
     /// After an outcome nobody saw: when the agent has failed or is a sandbox, that is why and
     /// there is nothing to look up; otherwise how to look the result up later.
-    async fn report_unknown(&self, session: &Session, key: &CallKey) {
+    async fn report_unknown(&self, session: &SshSession, key: &CallKey) {
         match self.agent_state(session).await.0 {
             Readiness::Failed => log_error(failed_agent_notice(&session.agent)),
             Readiness::Sandboxed => log_error(sandboxed_agent_notice(&session.agent)),
@@ -988,7 +1236,7 @@ impl SshCommandHandler {
     }
 
     /// Asks Golem to cancel the call Ctrl+C stopped waiting for, and reads the answer.
-    async fn cancel(&self, session: &Session, key: &CallKey) -> CancelOutcome {
+    async fn cancel(&self, session: &SshSession, key: &CallKey) -> CancelOutcome {
         let request = cancel_call(&self.ctx, &session.owner, key);
         classify_cancel(match tokio::time::timeout(CANCEL_WAIT, request).await {
             Ok(Ok(cancelled)) => Ok(cancelled),
@@ -1009,7 +1257,7 @@ impl SshCommandHandler {
 
     /// Bash refused the remembered directory before running anything: go back to where the
     /// session started, or to the agent's starting directory if that is the one refused.
-    fn reset_cwd(&self, session: &mut Session) {
+    fn reset_cwd(&self, session: &mut SshSession) {
         session.cwd = if session.cwd == session.start_cwd {
             String::new()
         } else {
@@ -1023,7 +1271,7 @@ impl SshCommandHandler {
         logln(format!("Continuing from {place}; the command was not run."));
     }
 
-    fn report_failure(&self, session: &Session, failure: &CallFailure, key: &CallKey) {
+    fn report_failure(&self, session: &SshSession, failure: &CallFailure, key: &CallKey) {
         set_log_output(Output::Stderr);
         // These messages are the tool's and the server's words: the session writes them, so
         // nothing in them may act on the terminal.
@@ -1069,7 +1317,7 @@ impl SshCommandHandler {
 
     fn report_interrupted(
         &self,
-        session: &Session,
+        session: &SshSession,
         key: &CallKey,
         outcome: &CancelOutcome,
         styled: Option<Palette>,
@@ -1104,7 +1352,7 @@ impl SshCommandHandler {
 
     /// Tells the user how to fetch the result of a command whose outcome this session did not
     /// see, without running it again.
-    fn report_lookup(&self, session: &Session, key: &CallKey) {
+    fn report_lookup(&self, session: &SshSession, key: &CallKey) {
         let Some(accepted) = key.accepted() else {
             logln(
                 "The server did not say that it accepted the command, so its result cannot be \
@@ -1128,7 +1376,7 @@ impl SshCommandHandler {
     }
 
     /// `tools`: the tools bound to the session's agent.
-    async fn print_tools(&self, session: &Session) {
+    async fn print_tools(&self, session: &SshSession) {
         let listed = tokio::select! {
             listed = tokio::time::timeout(TOOLS_WAIT, self.bound_tools(session)) => listed,
             _ = tokio::signal::ctrl_c() => {
@@ -1151,7 +1399,7 @@ impl SshCommandHandler {
 
     /// The name and summary of every tool registered in the agent's environment that Golem
     /// resolves for this agent, by name.
-    async fn bound_tools(&self, session: &Session) -> anyhow::Result<Vec<(String, String)>> {
+    async fn bound_tools(&self, session: &SshSession) -> anyhow::Result<Vec<(String, String)>> {
         let tool_handler = self.ctx.tool_handler();
         let mut names: Vec<String> = tool_handler
             .registered_tools(&session.owner)
@@ -1233,6 +1481,20 @@ fn live_submission(decoded: Result<BashResult, CallFailure>, stopped: bool) -> S
         Ok(result) if stopped => Submission::Stopped(result),
         Ok(result) => Submission::Completed(result),
         Err(failure) => Submission::Failed(failure),
+    }
+}
+
+fn embedded_failure_message(tool: &str, failure: &CallFailure) -> String {
+    match failure {
+        CallFailure::Named { name, detail } => {
+            format!("`{tool}` refused the command with `{name}`: {detail}")
+        }
+        CallFailure::Denied(message) => format!("the command was denied: {message}"),
+        CallFailure::Rpc(message) => format!("the tool call failed: {message}"),
+        CallFailure::Unknown(message) => format!("the tool call's outcome is unknown: {message}"),
+        CallFailure::Undecodable(message) => {
+            format!("unexpected result from `{tool}`: {message}")
+        }
     }
 }
 

@@ -99,6 +99,14 @@ pub const REPL: &str = "Examples:
   # Always start from a clean state (delete agents and environment)
   golem-cli repl --reset";
 
+pub const TUI: &str = "Examples:
+  # Open the Golem terminal UI
+  golem-cli tui
+
+  # Open the TUI for a specific environment
+  golem-cli tui -E staging
+  golem-cli tui --cloud";
+
 pub const SSH: &str = "Examples:
   # Open a command prompt on an existing agent through its bash tool
   golem-cli ssh 'MyAgent(\"m1\")'
@@ -714,6 +722,9 @@ pub const SERVER_RUN: &str = "Examples:
   # Run with a configuration file, e.g. Postgres storage and a secret admin token
   golem-cli server run --config ./golem-server.toml
 
+  # Explicitly enable local metrics collection
+  golem-cli server run --observability true
+
   # Print the default configuration as a starting point for a configuration file
   golem --dump-config-default-toml";
 
@@ -727,6 +738,9 @@ pub const SERVER_CLEAN: &str = "Examples:
 
   # Ignore any discovered manifest and wipe the platform default data directory
   golem-cli server clean -X
+
+  # Delete only collected local metrics
+  golem-cli server clean --observability-only
 
   # Wipe the data directory of a server that runs with a configuration file
   golem-cli server clean --config ./golem-server.toml";

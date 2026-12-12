@@ -404,18 +404,34 @@ impl WorkerApi {
                 ));
             }
             (None, Some(query)) => {
-                self.worker_service
+                let result = self
+                    .worker_service
                     .search_oplog(
                         &agent_id,
-                        cursor,
-                        count,
-                        query,
+                        SearchOplogRequest {
+                            text: Some(query),
+                            from: None,
+                            to: None,
+                            count,
+                            cursor,
+                        },
                         expected_fingerprint,
                         claims,
                         auth,
                         Surface::Rest,
                     )
-                    .await?
+                    .await?;
+                GetOplogResponse {
+                    first_index_in_chunk: result
+                        .entries
+                        .first()
+                        .map(|entry| entry.oplog_index().as_u64())
+                        .unwrap_or(OplogIndex::INITIAL.as_u64()),
+                    entries: result.entries,
+                    next: result.next,
+                    last_index: result.last_index,
+                    scan: None,
+                }
             }
             (from, None) => {
                 self.worker_service
@@ -441,6 +457,63 @@ impl WorkerApi {
         }
 
         Ok(SerdeJson(response))
+    }
+
+    /// Search the oplog of an agent by text and inclusive timestamp bounds.
+    #[oai(
+        path = "/:environment_id/agents/:agent_id/oplog/search",
+        method = "post",
+        operation_id = "search_oplog"
+    )]
+    async fn search_oplog(
+        &self,
+        environment_id: Path<EnvironmentId>,
+        agent_id: Path<AgentId>,
+        request: Json<SearchOplogRequest>,
+        include: Query<Option<OplogInclude>>,
+        #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
+        token: GolemSecurityScheme,
+    ) -> Result<SerdeJson<SearchOplogResponse>> {
+        let auth = self.auth_service.authenticate_token(token.secret()).await?;
+        let agent_id = OwnedAgentId::new(environment_id.0, &agent_id.0);
+        let request = request.0;
+        if request.count == 0
+            || request
+                .from
+                .zip(request.to)
+                .is_some_and(|(from, to)| from > to)
+        {
+            return Err(ApiEndpointError::bad_request(
+                api::error_code::INVALID_OPLOG_QUERY_PARAMS,
+                golem_common::safe(
+                    "Oplog search requires a positive count and 'from' no later than 'to'"
+                        .to_string(),
+                ),
+            ));
+        }
+        let record = recorded_http_api_request!("search_oplog", agent_id = agent_id.to_string());
+        let response = async {
+            let mut response = self
+                .worker_service
+                .search_oplog(
+                    &agent_id,
+                    request,
+                    expected_fingerprint.0,
+                    ClaimVisibility::from_include(include.0),
+                    auth,
+                    Surface::Rest,
+                )
+                .await?;
+            for entry in &mut response.entries {
+                if let PublicOplogPageEntry::Included(entry) = entry {
+                    entry.entry.redact_host_managed_values_for_external();
+                }
+            }
+            Ok(SerdeJson(response))
+        }
+        .instrument(record.span.clone())
+        .await;
+        record.result(response)
     }
 
     /// Get one oplog entry of an agent

@@ -205,12 +205,32 @@ impl FromStr for AgentUpdateMode {
 /// short-lived ephemeral agents from previous runs do not clutter the default
 /// output. Use `Ephemeral` to list only ephemeral agents, or `All` to list
 /// agents in both modes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, ValueEnum)]
 #[clap(rename_all = "kebab-case")]
 pub enum AgentListMode {
+    #[default]
     Durable,
     Ephemeral,
     All,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AgentListRequest {
+    pub environment_reference: Option<EnvironmentReference>,
+    pub agent_type_name: Option<AgentTypeName>,
+    pub component_name: Option<ComponentName>,
+    pub filters: Vec<String>,
+    pub mode: AgentListMode,
+    pub page_cursor: Option<AgentListCursor>,
+    pub max_count: Option<u64>,
+    pub precise: bool,
+    pub stable_sort: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentListPage {
+    pub response: AgentsMetadataResponseView,
+    pub cursor: Option<AgentListCursor>,
 }
 
 impl Display for AgentListMode {

@@ -206,12 +206,29 @@ async fn start_components(
     )
     .await?;
 
+    #[cfg(feature = "local-observability")]
+    let observability = if config.local_observability.enabled {
+        Some(
+            crate::observability::LocalObservability::start(
+                true,
+                &config.data_dir,
+                prometheus::default_registry().clone(),
+                join_set,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+
     Ok(StartedComponents {
         registry_service,
         shard_manager,
         worker_executor,
         worker_service,
         prometheus_registry: prometheus::default_registry().clone(),
+        #[cfg(feature = "local-observability")]
+        observability,
     })
 }
 

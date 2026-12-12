@@ -21,7 +21,10 @@ use super::{
     get_public_oplog_range_page, golem, min, oplog_page_cursor, oplog_page_start,
     oplog_range_allowance, search_public_oplog_page,
 };
+use crate::model::public_oplog::PublicOplogSearchQuery;
 use golem_common::base_model::caller::ClaimVisibility;
+use golem_common::model::Timestamp;
+use golem_common::model::lucene::Query;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
@@ -217,7 +220,31 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         let cursor = request.cursor.map(Into::into);
-        check_oplog_cursor_query(&owned_agent_id, cursor.as_ref(), Some(&request.query))?;
+        let query_key = serde_json::to_string(&(
+            &request.query,
+            request.from_timestamp_millis,
+            request.to_timestamp_millis,
+        ))
+        .expect("oplog search parameters serialize");
+        check_oplog_cursor_query(&owned_agent_id, cursor.as_ref(), Some(&query_key))?;
+        if request
+            .from_timestamp_millis
+            .zip(request.to_timestamp_millis)
+            .is_some_and(|(from, to)| from > to)
+        {
+            return Err(WorkerExecutorError::invalid_request(
+                "oplog search 'from' must not be later than 'to'",
+            ));
+        }
+        let text = (!request.query.trim().is_empty())
+            .then(|| Query::parse(&request.query))
+            .transpose()
+            .map_err(WorkerExecutorError::unknown)?;
+        let query = PublicOplogSearchQuery {
+            text: text.as_ref(),
+            from: request.from_timestamp_millis.map(Timestamp::from),
+            to: request.to_timestamp_millis.map(Timestamp::from),
+        };
 
         let component_service = self.component_service();
         let identity = self
@@ -254,7 +281,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             start_component_revision,
             start,
             limits,
-            &request.query,
+            query,
             self.services.config().limits.scan_budget,
             ClaimVisibility::from_protobuf(request.claims)
                 .map_err(WorkerExecutorError::invalid_request)?,
@@ -265,7 +292,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             chunk.next_oplog_index,
             chunk.current_component_revision,
             chunk.last_index,
-            Some(&request.query),
+            Some(&query_key),
         )
         .map(Into::into);
 
@@ -275,6 +302,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     golem::workerexecutor::v1::SearchOplogSuccessResponse {
                         entries: chunk.entries,
                         next,
+                        scanned_through_index: chunk.scanned_through_index.map(Into::into),
+                        scan_limit_reached: chunk.scan_limit_reached,
                         last_index: chunk.last_index.into(),
                     },
                 ),

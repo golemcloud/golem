@@ -118,7 +118,10 @@ use golem_service_base::model::auth::{
     AuthCtx, AuthorizationError, Authorizer, CompatibilityAuthorizer, decide_with_todays_checks,
 };
 use golem_service_base::model::component::Component;
-use golem_service_base::model::{ComponentFileSystemNode, FileReadResponse, GetOplogResponse};
+use golem_service_base::model::{
+    ComponentFileSystemNode, FileReadResponse, GetOplogResponse, SearchOplogRequest,
+    SearchOplogResponse,
+};
 use std::pin::Pin;
 use std::{collections::HashMap, sync::Arc};
 
@@ -2464,14 +2467,12 @@ impl WorkerService {
     pub async fn search_oplog(
         &self,
         agent_id: &OwnedAgentId,
-        cursor: Option<OplogCursor>,
-        count: u64,
-        query: String,
+        request: SearchOplogRequest,
         expected_fingerprint: Option<AgentFingerprint>,
         claims: ClaimVisibility,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> Result<GetOplogResponse, WorkerServiceError> {
+    ) -> Result<SearchOplogResponse, WorkerServiceError> {
         self.managed_agent(
             agent_id,
             expected_fingerprint,
@@ -2488,9 +2489,7 @@ impl WorkerService {
         self.worker_client
             .search_oplog(
                 &agent_id.agent_id,
-                cursor,
-                count,
-                query,
+                request,
                 claims,
                 agent_id.environment_id,
                 auth_ctx,
@@ -6129,7 +6128,9 @@ mod tests {
     use golem_service_base::error::worker_executor::WorkerExecutorError;
     use golem_service_base::model::auth::AuthCtx;
     use golem_service_base::model::component::Component;
-    use golem_service_base::model::{ComponentFileSystemNode, GetOplogResponse};
+    use golem_service_base::model::{
+        ComponentFileSystemNode, GetOplogResponse, SearchOplogRequest, SearchOplogResponse,
+    };
     use jiff::Timestamp as JiffTimestamp;
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::pin::Pin;
@@ -7200,24 +7201,22 @@ mod tests {
         async fn search_oplog(
             &self,
             _: &AgentId,
-            _: Option<OplogCursor>,
-            _: u64,
-            _: String,
+            _: SearchOplogRequest,
             claims: ClaimVisibility,
             _: EnvironmentId,
             _: AuthCtx,
-        ) -> Result<GetOplogResponse, super::WorkerServiceError> {
+        ) -> Result<SearchOplogResponse, super::WorkerServiceError> {
             self.effects.lock().unwrap().push(if claims.is_shown() {
                 "search-oplog-with-claims"
             } else {
                 "search-oplog"
             });
-            Ok(GetOplogResponse {
+            Ok(SearchOplogResponse {
                 entries: Vec::new(),
                 next: None,
-                first_index_in_chunk: 0,
+                scanned_through_index: None,
                 last_index: 0,
-                scan: None,
+                scan_limit_reached: false,
             })
         }
 
@@ -9101,9 +9100,13 @@ mod tests {
                 .worker_service
                 .search_oplog(
                     &owned,
-                    None,
-                    10,
-                    "bob".to_string(),
+                    SearchOplogRequest {
+                        text: Some("bob".to_string()),
+                        from: None,
+                        to: None,
+                        count: 10,
+                        cursor: None,
+                    },
                     None,
                     claims,
                     allowed.clone(),
@@ -9135,9 +9138,13 @@ mod tests {
                     .worker_service
                     .search_oplog(
                         &owned,
-                        None,
-                        10,
-                        "bob".to_string(),
+                        SearchOplogRequest {
+                            text: Some("bob".to_string()),
+                            from: None,
+                            to: None,
+                            count: 10,
+                            cursor: None,
+                        },
                         None,
                         claims,
                         denied.clone(),

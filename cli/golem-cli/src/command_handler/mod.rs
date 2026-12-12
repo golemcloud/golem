@@ -16,7 +16,10 @@ use self::invocation::InvocationCommandHandler;
 use self::resource_definition::ResourceDefinitionCommandHandler;
 use self::retry_policy::RetryPolicyCommandHandler;
 use self::secret::SecretCommandHandler;
-use self::ssh::SshCommandHandler;
+pub(crate) use self::ssh::{
+    EmbeddedSshResult, SshCommandHandler, SshCompletionCandidate, SshCompletionKind,
+    SshEditorServices, SshPaint, SshSession,
+};
 use self::tool::ToolCommandHandler;
 use self::volume::VolumeCommandHandler;
 use crate::command::agent_type::AgentTypeSubcommand;
@@ -32,6 +35,7 @@ use crate::command_handler::account::limits::AccountLimitsCommandHandler;
 use crate::command_handler::account::permission_share::AccountPermissionShareCommandHandler;
 use crate::command_handler::account::usage::AccountUsageCommandHandler;
 use crate::command_handler::agent::AgentCommandHandler;
+pub(crate) use crate::command_handler::agent::{AgentStreamConsumer, AgentStreamItem};
 use crate::command_handler::api::ApiCommandHandler;
 use crate::command_handler::api::deployment::ApiDeploymentCommandHandler;
 use crate::command_handler::api::domain::ApiDomainCommandHandler;
@@ -52,12 +56,12 @@ use crate::command_handler::profile::ProfileCommandHandler;
 use crate::command_handler::profile::config::ProfileConfigCommandHandler;
 use crate::command_handler::repl::ReplHandler;
 use crate::command_handler::ssh::NOT_RUN_EXIT;
+use crate::command_handler::tui::TuiCommandHandler;
 use crate::context::Context;
 use crate::error::{ContextInitHintError, HintError, NonSuccessfulExit, PipedExitCode};
 use crate::log::{
-    Output, RawOutputReservation, TracingSuppression, end_on_closed_pipe,
-    keep_running_on_closed_output, log_anyhow_error, logln, print_bytes, print_line,
-    set_log_output, watch_for_closed_stdout,
+    Output, OutputLifecycle, RawOutput, log_anyhow_error, logln, print_bytes, print_line,
+    set_log_output,
 };
 use crate::model::format::Format;
 use crate::{command_name, init_tracing};
@@ -97,6 +101,7 @@ mod secret;
 mod ssh;
 pub(crate) mod template;
 mod tool;
+mod tui;
 mod volume;
 
 // NOTE: We are explicitly not using #[async_trait] here to be able to NOT have a Send bound
@@ -192,16 +197,12 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                     refuse_prompts();
                 }
                 if is_server || is_mcp_server {
-                    keep_running_on_closed_output();
+                    OutputLifecycle::keep_running();
                 }
 
                 let raw_outputs = raw_tool_outputs(&command.subcommand);
-                let _raw_output_guard = raw_outputs.map(|(raw_stdout, raw_stderr)| {
-                    RawOutputReservation::new(raw_stdout, raw_stderr)
-                });
-                let _tracing_suppression = raw_outputs
-                    .is_some_and(|(_, raw_stderr)| raw_stderr)
-                    .then(TracingSuppression::new);
+                let _raw_output_guard = raw_outputs
+                    .map(|(raw_stdout, raw_stderr)| RawOutput::reserve(raw_stdout, raw_stderr));
                 #[cfg(feature = "server-commands")]
                 let verbosity = if matches!(command.subcommand, GolemCliSubcommand::Server { .. }) {
                     Hooks::override_verbosity(command.global_flags.verbosity())
@@ -225,7 +226,7 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 }
 
                 if !is_server && !is_mcp_server {
-                    watch_for_closed_stdout();
+                    OutputLifecycle::watch_stdout();
                 }
 
                 // `golem ssh` follows ssh: 255 says that the command did not run, whatever
@@ -277,7 +278,7 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 .await;
 
                 logln("");
-                end_on_closed_pipe(error.print());
+                OutputLifecycle::handle_print(error.print());
 
                 match ctx {
                     Ok(ctx) => {
@@ -296,7 +297,7 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
             } => {
                 initialize(fallback_command.global_flags.verbosity(), false);
                 debug_log_parse_error(&error);
-                end_on_closed_pipe(error.print());
+                OutputLifecycle::handle_print(error.print());
 
                 Ok(clamp_exit_code(error.exit_code()))
             }
@@ -408,6 +409,11 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                             !disable_stream,
                             disable_auto_imports,
                         )
+                        .await
+                }
+                GolemCliSubcommand::Tui => {
+                    TuiCommandHandler::new(ctx.get_or_init().await?, ctx.global_flags.clone())
+                        .cmd_tui()
                         .await
                 }
                 GolemCliSubcommand::Ssh {

@@ -1998,7 +1998,11 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             max_bytes: 1_000_000,
             max_entry_bytes: 1_000_000,
         },
-        "last-entity-attribution-needle",
+        PublicOplogSearchQuery {
+            text: Some(&Query::parse("last-entity-attribution-needle").unwrap()),
+            from: None,
+            to: None,
+        },
         ScanBudget::default(),
         ClaimVisibility::Hidden,
     )
@@ -4101,6 +4105,7 @@ async fn oplog_search_pages_share_the_byte_budget_across_chunks_and_count_only_m
     }
     oplog.commit(CommitLevel::Always).await.unwrap();
 
+    let query = Query::parse("needle").unwrap();
     let search = |from: OplogIndex| {
         search_public_oplog_page(
             Arc::new(PanicComponentService),
@@ -4118,7 +4123,11 @@ async fn oplog_search_pages_share_the_byte_budget_across_chunks_and_count_only_m
                 max_bytes: 2500,
                 max_entry_bytes: 1_000_000,
             },
-            "needle",
+            PublicOplogSearchQuery {
+                text: Some(&query),
+                from: None,
+                to: None,
+            },
             ScanBudget::default(),
             ClaimVisibility::Hidden,
         )
@@ -4135,6 +4144,81 @@ async fn oplog_search_pages_share_the_byte_budget_across_chunks_and_count_only_m
 
     let second = search(first.next_oplog_index).await.unwrap();
     assert_eq!(page_indices(&second.entries), vec![(matching[2], true)]);
+}
+
+#[test]
+async fn oplog_search_combines_text_and_inclusive_times_without_assuming_time_order() {
+    let (oplog_service, owned_agent_id, oplog) = open_test_oplog("search-times").await;
+    let mut indices = Vec::new();
+    for (millis, message) in [
+        (99, "needle"),
+        (100, "needle"),
+        (150, "other"),
+        (200, "needle"),
+        (201, "needle"),
+        (175, "needle"),
+    ] {
+        indices.push(
+            oplog
+                .add(OplogEntry::Log {
+                    timestamp: Timestamp::from(millis as u64),
+                    parent_start_index: None,
+                    level: LogLevel::Info,
+                    context: String::new(),
+                    message: message.to_string(),
+                    trace_context: None,
+                })
+                .await
+                .unwrap(),
+        );
+    }
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let text = Query::parse("needle").unwrap();
+    for (text, expected) in [
+        (Some(&text), vec![indices[1], indices[3], indices[5]]),
+        (None, vec![indices[1], indices[2], indices[3], indices[5]]),
+    ] {
+        let mut from = OplogIndex::INITIAL;
+        let mut found = Vec::new();
+        loop {
+            let page = search_public_oplog_page(
+                Arc::new(PanicComponentService),
+                oplog_service.clone(),
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogRetention::FULL,
+                test_component_id(),
+                OwnerKind::ComponentAgent,
+                None,
+                ComponentRevision::INITIAL,
+                from,
+                PublicOplogPageLimits {
+                    count: 2,
+                    ..page_limits(1_000_000, 1_000_000)
+                },
+                PublicOplogSearchQuery {
+                    text,
+                    from: Some(Timestamp::from(100u64)),
+                    to: Some(Timestamp::from(200u64)),
+                },
+                ScanBudget::default(),
+                ClaimVisibility::Hidden,
+            )
+            .await
+            .unwrap();
+            found.extend(
+                page_indices(&page.entries)
+                    .into_iter()
+                    .map(|(index, _)| index),
+            );
+            assert!(page.next_oplog_index > from);
+            from = page.next_oplog_index;
+            if from > page.last_index {
+                break;
+            }
+        }
+        assert_eq!(found, expected);
+    }
 }
 
 #[test]
@@ -4158,6 +4242,7 @@ async fn an_oplog_search_returns_at_most_count_matches_and_resumes_after_the_las
 
     // A first chunk of two entries finds one match. The search then reads only the one entry
     // that it still needs, not a full chunk, which would find two more matches.
+    let query = Query::parse("needle").unwrap();
     let page = |from: OplogIndex| {
         search_public_oplog_page(
             Arc::new(PanicComponentService),
@@ -4175,7 +4260,11 @@ async fn an_oplog_search_returns_at_most_count_matches_and_resumes_after_the_las
                 max_bytes: 1_000_000,
                 max_entry_bytes: 1_000_000,
             },
-            "needle",
+            PublicOplogSearchQuery {
+                text: Some(&query),
+                from: None,
+                to: None,
+            },
             ScanBudget::default(),
             ClaimVisibility::Hidden,
         )
@@ -4317,6 +4406,7 @@ async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_
         entries: std::num::NonZeroU64::new(5).unwrap(),
         time: std::time::Duration::from_secs(600),
     };
+    let query = Query::parse("needle").unwrap();
     let search = |start: OplogIndex, revision: ComponentRevision| {
         search_public_oplog_page(
             Arc::new(PanicComponentService),
@@ -4334,7 +4424,11 @@ async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_
                 max_bytes: 1_000_000,
                 max_entry_bytes: 1_000_000,
             },
-            "needle",
+            PublicOplogSearchQuery {
+                text: Some(&query),
+                from: None,
+                to: None,
+            },
             budget,
             ClaimVisibility::Hidden,
         )
@@ -6042,7 +6136,11 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
             max_bytes: 1_000_000,
             max_entry_bytes: 1_000_000,
         },
-        "anything",
+        PublicOplogSearchQuery {
+            text: Some(&Query::parse("anything").unwrap()),
+            from: None,
+            to: None,
+        },
         ScanBudget::default(),
         ClaimVisibility::Hidden,
     )

@@ -556,6 +556,8 @@ async fn search_oplog(
             cursor,
             count,
             query: query.to_string(),
+            from_timestamp_millis: None,
+            to_timestamp_millis: None,
             auth_ctx: Some(executor.auth_ctx().into()),
             claims: ClaimVisibility::Hidden.to_protobuf(),
         })

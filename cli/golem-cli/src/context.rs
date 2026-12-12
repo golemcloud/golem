@@ -86,6 +86,7 @@ pub struct Context {
     manifest_environment_deployment_options: Option<DeploymentOptions>,
     manifest_version_source: Option<AppVersionSource>,
     manifest_local_server: Option<ResolvedLocalServer>,
+    manifest_local_server_source: Option<PathBuf>,
     app_context_config: Option<ApplicationContextConfig>,
     /// How the global flags select the manifests: the root manifest, the search for it, or none.
     manifest_discovery: ApplicationSourceMode,
@@ -225,6 +226,11 @@ impl Context {
         }
 
         let app_source_mode = preloaded_app.source_mode;
+        let manifest_local_server_source = preloaded_app
+            .application_preload
+            .as_ref()
+            .and_then(|app| app.local_server.as_ref())
+            .map(|local_server| local_server.source.clone());
         let manifest_search_dir = match &app_source_mode {
             ApplicationSourceMode::Preloaded(loaded) => Some(loaded.calling_working_dir.clone()),
             _ => None,
@@ -428,6 +434,7 @@ impl Context {
             manifest_environment_deployment_options,
             manifest_version_source,
             manifest_local_server,
+            manifest_local_server_source,
             yes,
             dev_mode: global_flags.dev_mode,
             show_secrets: global_flags.show_secrets,
@@ -501,6 +508,7 @@ impl Context {
                 .clone(),
             manifest_version_source: self.manifest_version_source.clone(),
             manifest_local_server: self.manifest_local_server.clone(),
+            manifest_local_server_source: self.manifest_local_server_source.clone(),
             app_context_config: self.app_context_config.clone(),
             manifest_discovery: self.manifest_discovery.clone(),
             manifest_search_dir: self.manifest_search_dir.clone(),
@@ -594,6 +602,10 @@ impl Context {
         self.environment_reference.as_ref()
     }
 
+    pub fn selected_environment_reference(&self) -> Option<&EnvironmentReference> {
+        self.environment_reference.as_ref()
+    }
+
     pub(crate) fn global_environment_selector(&self) -> Option<&GlobalEnvironmentSelector> {
         self.global_environment_selector.as_ref()
     }
@@ -613,6 +625,10 @@ impl Context {
         self.manifest_environment.as_ref()
     }
 
+    pub fn selected_manifest_environment(&self) -> Option<&SelectedManifestEnvironment> {
+        self.manifest_environment.as_ref()
+    }
+
     pub fn manifest_environment_deployment_options(&self) -> Option<&DeploymentOptions> {
         self.log_context_selection_once();
         self.manifest_environment_deployment_options.as_ref()
@@ -625,6 +641,24 @@ impl Context {
 
     pub fn manifest_local_server(&self) -> Option<&ResolvedLocalServer> {
         self.manifest_local_server.as_ref()
+    }
+
+    pub fn manifest_local_server_source(&self) -> Option<&Path> {
+        self.manifest_local_server_source.as_deref()
+    }
+
+    pub fn uses_local_server(&self) -> bool {
+        self.manifest_environment
+            .as_ref()
+            .map(|environment| {
+                environment
+                    .environment
+                    .server
+                    .as_ref()
+                    .map(|server| matches!(server, Server::Builtin(BuiltinServer::Local)))
+                    .unwrap_or(true)
+            })
+            .unwrap_or_else(|| self.profile.name.is_builtin_local())
     }
 
     /// Whether the loaded application manifest has an environment on the built-in local server

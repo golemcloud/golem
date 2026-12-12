@@ -1175,7 +1175,7 @@ function renderSidebar() {
   // About
   const ab = $('#pane-about'); ab.replaceChildren();
   const m = state.meta;
-  ab.append(h('h3', null, 'source'), EXPORT ? tbl([['mode', LIVE ? 'live export (obfuscated pages served by golem-cli)' : 'export (obfuscated report)'], ['agent', m.agentId || ''], ['generated', m.generatedAt ? fmtDate(Date.parse(m.generatedAt)) : ''], ['cli version', m.cliVersion || '']]) : tbl([['mode', LIVE ? 'live (served by golem-cli, loads pages through the API)' : 'static (entries embedded in the page)'], ['agent', m.agentId || ''], ['component', m.componentName || ''], ['component id', m.componentId || ''], ['generated', m.generatedAt ? fmtDate(Date.parse(m.generatedAt)) : ''], ['cli version', m.cliVersion || ''], ['--from', m.from != null ? m.from : '–'], ['--query', m.query || '–']]),
+  ab.append(h('h3', null, 'source'), EXPORT ? tbl([['mode', LIVE ? 'live export (obfuscated pages served by golem-cli)' : 'export (obfuscated report)'], ['agent', m.agentId || ''], ['generated', m.generatedAt ? fmtDate(Date.parse(m.generatedAt)) : ''], ['cli version', m.cliVersion || '']]) : tbl([['mode', LIVE ? 'live (served by golem-cli, loads pages through the API)' : 'static (entries embedded in the page)'], ['agent', m.agentId || ''], ['component', m.componentName || ''], ['component id', m.componentId || ''], ['generated', m.generatedAt ? fmtDate(Date.parse(m.generatedAt)) : ''], ['cli version', m.cliVersion || ''], ['--from', m.from != null ? m.from : '–'], ['--query', m.query || '–'], ['--from-time', m.fromTime || '–'], ['--to-time', m.toTime || '–']]),
     h('h3', null, 'legend'), h('div', null, CATEGORIES.map(c => h('div', { style: 'margin:2px 0' }, h('span', { class: 'badge', style: `--c:${catColor(c)}` }, c), ' ', h('span', { class: 'muted' }, LEGEND[c])))),
     h('h3', null, 'notes'), h('div', { class: 'muted' }, 'Hint entries are not consumed during replay. Entries struck through lie in a dropped or skipped region. A START row is merged with its END / CANCELLED entry; expand it to see stream frames, the end entry and completion markers. Entries executed by a tool entity are nested under the tool invocation.'));
 }
@@ -1242,7 +1242,7 @@ function initExport(doc) {
   setEntries(normalize({ entries: exportEntries(doc.entries) }, { exportMode: true }));
   renderExportBanner(state.exportHeader, doc.coverage || null);
 }
-function docMeta(doc) { return { agentId: doc.agentId, componentName: doc.componentName, componentId: doc.componentId, generatedAt: doc.generatedAt, cliVersion: doc.cliVersion, from: doc.from, query: doc.query }; }
+function docMeta(doc) { return { agentId: doc.agentId, componentName: doc.componentName, componentId: doc.componentId, generatedAt: doc.generatedAt, cliVersion: doc.cliVersion, from: doc.from, query: doc.query, fromTime: doc.fromTime, toTime: doc.toTime }; }
 function load(doc) {
   state.meta = doc.entries ? docMeta(doc) : (state.meta.agentId ? state.meta : {});
   state.openKeys.clear();
@@ -1289,7 +1289,7 @@ async function api(path, params) {
 }
 function fetchPage(params) {
   const cursor = params.cursor;
-  return api('api/oplog', { from: params.from, cursorIndex: cursor ? idxOf(cursor.nextOplogIndex) : null, cursorRevision: cursor ? cursor.currentComponentRevision : null, cursorQueryHash: cursor ? cursor.queryHash : null, count: state.live.pageSize, query: params.query });
+  return api('api/oplog', { from: params.from, cursorIndex: cursor ? idxOf(cursor.nextOplogIndex) : null, cursorRevision: cursor ? cursor.currentComponentRevision : null, cursorQueryHash: cursor ? cursor.queryHash : null, count: state.live.pageSize, query: params.query, fromTime: state.live.fromTime, toTime: state.live.toTime });
 }
 // A page has a cursor while the oplog has entries after it. A search page can be empty and still
 // have a cursor, when the server spent its scan budget before a match, so this follows the cursor
@@ -1413,7 +1413,7 @@ function initLive(doc) {
   LIVE = true;
   if (EXPORT) { state.exportHeader = doc.header || {}; state.meta = exportMeta(state.exportHeader); renderExportBanner(state.exportHeader, null); }
   else state.meta = docMeta(doc);
-  state.live = { pageSize: Math.max(1, Number(doc.pageSize) || 100), lo: 0, hi: 0, from: doc.from || null, next: null, hasMore: false, serverQuery: doc.query || null, loading: false, follow: false, meta: null, coverage: null };
+  state.live = { pageSize: Math.max(1, Number(doc.pageSize) || 100), lo: 0, hi: 0, from: doc.from || null, next: null, hasMore: false, serverQuery: doc.query || null, fromTime: doc.fromTime || null, toTime: doc.toTime || null, loading: false, follow: false, meta: null, coverage: null };
   $('#livebar').classList.remove('hidden'); $('#sq-wrap').classList.remove('hidden'); $('#btn-load').classList.add('hidden');
   $('#squery').value = state.live.serverQuery || '';
   $('#squery').addEventListener('keydown', ev => { if (ev.key === 'Enter') loadWindow({ from: null, query: ev.target.value.trim() }); });

@@ -48,6 +48,164 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace};
 use url::Url;
 
+#[derive(Clone, Debug)]
+pub(crate) enum AgentStreamItem {
+    Stdout {
+        timestamp: Timestamp,
+        message: String,
+    },
+    Stderr {
+        timestamp: Timestamp,
+        message: String,
+    },
+    Log {
+        timestamp: Timestamp,
+        level: LogLevel,
+        context: String,
+        message: String,
+    },
+    InvocationStarted {
+        timestamp: Timestamp,
+        function: String,
+        invocation_id: InvocationId,
+    },
+    InvocationFinished {
+        timestamp: Timestamp,
+        function: String,
+        invocation_id: InvocationId,
+    },
+    PluginError {
+        timestamp: Timestamp,
+        plugin_name: String,
+        message: String,
+    },
+    SnapshotRecoverySucceeded {
+        timestamp: Timestamp,
+        snapshot_index: u64,
+    },
+    SnapshotRecoveryFailed {
+        timestamp: Timestamp,
+        snapshot_index: u64,
+        error: String,
+    },
+    ServerLagged {
+        timestamp: Timestamp,
+        missed: u64,
+    },
+    StreamClosed {
+        timestamp: Timestamp,
+    },
+    StreamError {
+        timestamp: Timestamp,
+        error: String,
+    },
+}
+
+impl AgentStreamItem {
+    pub(crate) fn timestamp(&self) -> Timestamp {
+        match self {
+            Self::Stdout { timestamp, .. }
+            | Self::Stderr { timestamp, .. }
+            | Self::Log { timestamp, .. }
+            | Self::InvocationStarted { timestamp, .. }
+            | Self::InvocationFinished { timestamp, .. }
+            | Self::PluginError { timestamp, .. }
+            | Self::SnapshotRecoverySucceeded { timestamp, .. }
+            | Self::SnapshotRecoveryFailed { timestamp, .. }
+            | Self::ServerLagged { timestamp, .. }
+            | Self::StreamClosed { timestamp }
+            | Self::StreamError { timestamp, .. } => *timestamp,
+        }
+    }
+}
+
+impl From<AgentEvent> for AgentStreamItem {
+    fn from(event: AgentEvent) -> Self {
+        match event {
+            AgentEvent::StdOut {
+                timestamp, bytes, ..
+            } => Self::Stdout {
+                timestamp,
+                message: String::from_utf8_lossy(&bytes).into_owned(),
+            },
+            AgentEvent::StdErr {
+                timestamp, bytes, ..
+            } => Self::Stderr {
+                timestamp,
+                message: String::from_utf8_lossy(&bytes).into_owned(),
+            },
+            AgentEvent::Log {
+                timestamp,
+                level,
+                context,
+                message,
+                ..
+            } => Self::Log {
+                timestamp,
+                level,
+                context,
+                message,
+            },
+            AgentEvent::InvocationStart {
+                timestamp,
+                function,
+                invocation_id,
+            } => Self::InvocationStarted {
+                timestamp,
+                function,
+                invocation_id,
+            },
+            AgentEvent::InvocationFinished {
+                timestamp,
+                function,
+                invocation_id,
+            } => Self::InvocationFinished {
+                timestamp,
+                function,
+                invocation_id,
+            },
+            AgentEvent::PluginError {
+                timestamp,
+                plugin_name,
+                message,
+            } => Self::PluginError {
+                timestamp,
+                plugin_name,
+                message,
+            },
+            AgentEvent::SnapshotRecoverySucceeded {
+                timestamp,
+                snapshot_index,
+            } => Self::SnapshotRecoverySucceeded {
+                timestamp,
+                snapshot_index: snapshot_index.as_u64(),
+            },
+            AgentEvent::SnapshotRecoveryFailed {
+                timestamp,
+                snapshot_index,
+                error,
+            } => Self::SnapshotRecoveryFailed {
+                timestamp,
+                snapshot_index: snapshot_index.as_u64(),
+                error,
+            },
+            AgentEvent::ClientLagged {
+                number_of_missed_messages,
+            } => Self::ServerLagged {
+                timestamp: Timestamp::now_utc(),
+                missed: number_of_missed_messages,
+            },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+pub(crate) trait AgentStreamConsumer: Send + Sync {
+    async fn connected(&self) {}
+    async fn consume(&self, item: AgentStreamItem);
+    async fn flush(&self) {}
+}
+
 #[derive(Debug)]
 struct InsecureServerCertVerifier {
     signature_algorithms: WebPkiSupportedAlgorithms,
@@ -345,6 +503,7 @@ pub struct AgentConnection {
     connector: Option<Connector>,
     http_client: reqwest::Client,
     output: AgentStreamOutput,
+    consumer: Option<Arc<dyn AgentStreamConsumer>>,
     agent_name: String,
     goal: Option<InvocationGoal>,
     ping_interval: Duration,
@@ -385,11 +544,21 @@ impl AgentConnection {
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
             output,
+            consumer: None,
             agent_name,
             goal: wait_for_invocation.then(InvocationGoal::new),
             ping_interval,
             stop: CancellationToken::new(),
         })
+    }
+
+    pub(crate) fn with_consumer(mut self, consumer: Arc<dyn AgentStreamConsumer>) -> Self {
+        self.consumer = Some(consumer);
+        self
+    }
+
+    pub(crate) async fn run_once(&self) -> anyhow::Result<()> {
+        self.run().await
     }
 
     /// The goal of a connection created with `wait_for_invocation`.
@@ -462,13 +631,20 @@ impl AgentConnection {
         };
 
         let (mut write, mut read) = ws_stream.split();
+        if let Some(consumer) = &self.consumer {
+            consumer.connected().await;
+        }
         // Poll both halves in this task, so neither can outlive the connection or keep sending
         // pings after the invocation finishes.
         let result = tokio::select! {
             () = self.stop.cancelled() => Ok(()),
             error = Self::ping_loop(&mut write, self.ping_interval) => Err(error),
             () = Self::read_loop(
-                &mut read, self.output.clone(), self.agent_name.clone(), self.goal.clone(),
+                &mut read,
+                self.output.clone(),
+                self.consumer.clone(),
+                self.agent_name.clone(),
+                self.goal.clone(),
             ) => Ok(()),
         };
         // A missing peer close must not delay a completed invocation indefinitely.
@@ -677,6 +853,7 @@ impl AgentConnection {
     async fn read_loop(
         read: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
         output: AgentStreamOutput,
+        consumer: Option<Arc<dyn AgentStreamConsumer>>,
         agent_name: String,
         goal: Option<InvocationGoal>,
     ) {
@@ -730,7 +907,11 @@ impl AgentConnection {
                         .await;
                 }
                 target_finished |= is_target_finish;
-                Self::emit(&output, &agent_name, event).await;
+                if let Some(consumer) = &consumer {
+                    consumer.consume(event.into()).await;
+                } else {
+                    Self::emit(&output, &agent_name, event).await;
+                }
             }
             if target_finished && let Some(goal) = &goal {
                 goal.reached.store(true, Ordering::Release);
@@ -741,11 +922,31 @@ impl AgentConnection {
         match result {
             Ok(()) | Err(tungstenite::error::Error::ConnectionClosed) => {
                 // successful exit
-                output.emit_stream_closed(Timestamp::now_utc()).await;
+                if let Some(consumer) = &consumer {
+                    consumer
+                        .consume(AgentStreamItem::StreamClosed {
+                            timestamp: Timestamp::now_utc(),
+                        })
+                        .await;
+                } else {
+                    output.emit_stream_closed(Timestamp::now_utc()).await;
+                }
             }
             Err(error) => {
-                output.emit_stream_error(Timestamp::now_utc(), error).await;
+                if let Some(consumer) = &consumer {
+                    consumer
+                        .consume(AgentStreamItem::StreamError {
+                            timestamp: Timestamp::now_utc(),
+                            error: error.to_string(),
+                        })
+                        .await;
+                } else {
+                    output.emit_stream_error(Timestamp::now_utc(), error).await;
+                }
             }
+        }
+        if let Some(consumer) = &consumer {
+            consumer.flush().await;
         }
     }
 

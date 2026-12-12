@@ -33,6 +33,7 @@ use golem_client::api::WorkerClient;
 use golem_common::model::AgentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{OplogCursor, OplogInclude, PublicOplogPageEntry};
+use jiff::Timestamp;
 use poem::http::StatusCode;
 use poem::listener::{Acceptor, Listener, TcpListener};
 use poem::web::{Data, Html, Json, Query};
@@ -115,6 +116,8 @@ struct OplogPageQuery {
     cursor_query_hash: Option<String>,
     count: Option<u64>,
     query: Option<String>,
+    from_time: Option<Timestamp>,
+    to_time: Option<Timestamp>,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,6 +125,9 @@ struct OplogPageQuery {
 struct OplogPageResponse {
     entries: Vec<AgentOplogEntryView>,
     next: Option<OplogCursor>,
+    scanned_through_index: Option<u64>,
+    last_index: u64,
+    scan_limit_reached: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -185,27 +191,57 @@ async fn oplog_page(
     }
 
     let clients = server.ctx.golem_clients().await.map_err(upstream_error)?;
-    let result = clients
-        .worker
-        .get_oplog(
-            &server.environment_id.0,
-            &server.agent_id.0,
-            params.from,
-            count,
-            cursor.as_ref(),
-            query.as_deref(),
-            oplog_include(server.show_claims).as_ref(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .map_service_error()
-        .map_err(upstream_error)?;
+    let (page_entries, next, scanned_through_index, last_index, scan_limit_reached) =
+        if query.is_some() || params.from_time.is_some() || params.to_time.is_some() {
+            let result = clients
+                .worker
+                .search_oplog(
+                    &server.environment_id.0,
+                    &server.agent_id.0,
+                    oplog_include(server.show_claims).as_ref(),
+                    None,
+                    &golem_client::model::SearchOplogRequest {
+                        text: query,
+                        from: params.from_time,
+                        to: params.to_time,
+                        count,
+                        cursor,
+                    },
+                )
+                .await
+                .map_service_error()
+                .map_err(upstream_error)?;
+            (
+                result.entries,
+                result.next,
+                result.scanned_through_index,
+                result.last_index,
+                result.scan_limit_reached,
+            )
+        } else {
+            let result = clients
+                .worker
+                .get_oplog(
+                    &server.environment_id.0,
+                    &server.agent_id.0,
+                    params.from,
+                    count,
+                    cursor.as_ref(),
+                    None,
+                    oplog_include(server.show_claims).as_ref(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .map_service_error()
+                .map_err(upstream_error)?;
+            (result.entries, result.next, None, result.last_index, false)
+        };
 
-    let mut entries = Vec::with_capacity(result.entries.len());
-    for page_entry in result.entries {
+    let mut entries = Vec::with_capacity(page_entries.len());
+    for page_entry in page_entries {
         entries.push(
             oplog_page_entry_view(
                 &server.ctx,
@@ -222,7 +258,10 @@ async fn oplog_page(
 
     Ok(Json(OplogPage::Plain(OplogPageResponse {
         entries,
-        next: result.next,
+        next,
+        scanned_through_index,
+        last_index,
+        scan_limit_reached,
     })))
 }
 
@@ -421,6 +460,9 @@ mod tests {
             let body = serde_json::to_string(&OplogPage::Plain(OplogPageResponse {
                 entries: vec![entry_of_a_signed_in_user(with_claims)],
                 next: None,
+                scanned_through_index: Some(2),
+                last_index: 2,
+                scan_limit_reached: false,
             }))
             .unwrap();
             serde_json::from_str::<serde_json::Value>(&body).unwrap()

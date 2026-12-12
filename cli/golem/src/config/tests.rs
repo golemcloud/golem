@@ -1933,6 +1933,107 @@ fn supported_data_dir_precedence_keeps_storage_roots_together() {
     });
 }
 
+#[cfg(feature = "local-observability")]
+#[test]
+fn local_observability_is_opt_in_and_follows_layer_precedence() {
+    Jail::expect_with(|jail| {
+        assert!(
+            !load(None, &RunArgs::default())
+                .unwrap()
+                .local_observability
+                .enabled
+        );
+        let manifest = local_server(LocalServer {
+            observability: Some(true),
+            ..LocalServer::default()
+        });
+        assert!(
+            load(Some(&manifest), &RunArgs::default())
+                .unwrap()
+                .local_observability
+                .enabled
+        );
+        jail.create_file(
+            "golem.toml",
+            "[advanced.server.local_observability]\nenabled = false\n",
+        )?;
+        let file_args = RunArgs {
+            config: Some(PathBuf::from("golem.toml")),
+            ..RunArgs::default()
+        };
+        assert!(
+            !load(Some(&manifest), &file_args)
+                .unwrap()
+                .local_observability
+                .enabled
+        );
+        jail.set_env(
+            "GOLEM_ADVANCED__SERVER__LOCAL_OBSERVABILITY__ENABLED",
+            "true",
+        );
+        assert!(
+            load(Some(&manifest), &file_args)
+                .unwrap()
+                .local_observability
+                .enabled
+        );
+        let cli_args = RunArgs {
+            config: Some(PathBuf::from("golem.toml")),
+            observability: Some(false),
+            ..RunArgs::default()
+        };
+        assert!(
+            !load(Some(&manifest), &cli_args)
+                .unwrap()
+                .local_observability
+                .enabled
+        );
+        Ok(())
+    });
+}
+
+#[cfg(feature = "local-observability")]
+#[test]
+fn local_observability_rejects_non_local_router_and_token_settings() {
+    Jail::expect_with(|jail| {
+        let manifest = local_server(LocalServer {
+            observability: Some(true),
+            ..LocalServer::default()
+        });
+        jail.create_file(
+            "management-host.toml",
+            "[advanced.server.router]\nmanagement_host = \"api.example.com\"\n",
+        )?;
+        let management_host_error = jail_error(load(
+            Some(&manifest),
+            &RunArgs {
+                config: Some(PathBuf::from("management-host.toml")),
+                ..RunArgs::default()
+            },
+        ));
+        assert!(
+            management_host_error.contains("conventional local management router"),
+            "{management_host_error}"
+        );
+        jail.create_file(
+            "other-token.toml",
+            "[advanced.registry_service.initial_accounts.root]\ntoken = \"00000000-0000-0000-0000-000000000001\"\n",
+        )?;
+        let token_error = jail_error(load(
+            Some(&manifest),
+            &RunArgs {
+                config: Some(PathBuf::from("other-token.toml")),
+                ..RunArgs::default()
+            },
+        ));
+        assert!(
+            token_error.contains("well-known local admin token"),
+            "{token_error}"
+        );
+        Ok(())
+    });
+}
+
 #[test]
 fn filesystem_settings_follow_the_platform_and_the_layers() {
     for platform in [LocalPlatform::MacOs, LocalPlatform::Other] {
@@ -2388,6 +2489,7 @@ fn manifest_local_server_values_are_used_when_cli_args_are_absent() {
             mcp_port: Some(9009),
             ports_file: Some(PathBuf::from("/tmp/test-app/.golem/ports.json")),
             data_dir: Some(PathBuf::from("/tmp/test-app/.golem/data")),
+            observability: None,
             agent_filesystem_root: Some(PathBuf::from("/tmp/test-app/.golem/agents")),
         });
 
@@ -2432,6 +2534,7 @@ fn cli_args_override_manifest_local_server_values() {
             mcp_port: Some(9009),
             ports_file: Some(PathBuf::from("/tmp/test-app/.golem/ports.json")),
             data_dir: Some(PathBuf::from("/tmp/test-app/.golem/data")),
+            observability: None,
             agent_filesystem_root: Some(PathBuf::from("/tmp/test-app/.golem/agents")),
         });
         let run_args = RunArgs {
@@ -2444,6 +2547,7 @@ fn cli_args_override_manifest_local_server_values() {
             ports_file: Some(PathBuf::from("cli-ports.json")),
             data_dir: Some(PathBuf::from("cli-data")),
             clean: false,
+            observability: None,
             agent_filesystem_root: Some(PathBuf::from("cli-agents")),
         };
 

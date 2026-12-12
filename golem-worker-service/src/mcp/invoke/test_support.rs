@@ -718,13 +718,14 @@ impl WorkerClient for RecordingWorkerClient {
     async fn search_oplog(
         &self,
         _: &AgentId,
-        _: Option<OplogCursor>,
-        _: u64,
-        _: String,
+        _: golem_service_base::model::SearchOplogRequest,
         _: golem_common::model::caller::ClaimVisibility,
         _: EnvironmentId,
         _: AuthCtx,
-    ) -> Result<GetOplogResponse, crate::service::worker::WorkerServiceError> {
+    ) -> Result<
+        golem_service_base::model::SearchOplogResponse,
+        crate::service::worker::WorkerServiceError,
+    > {
         unimplemented!()
     }
 

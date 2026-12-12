@@ -902,6 +902,129 @@ paths:
       security:
       - Cookie: []
       - Token: []
+  /v1/runtime/envs/{environment_id}/agents/{agent_id}/oplog/search:
+    post:
+      tags:
+      - Worker
+      summary: Search the oplog of an agent by text and inclusive timestamp bounds.
+      operationId: search_oplog
+      parameters:
+      - in: path
+        name: environment_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      - in: path
+        name: agent_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      - in: query
+        name: include
+        deprecated: false
+        schema:
+          $ref: '#/components/schemas/OplogInclude'
+        explode: true
+        style: form
+      - in: query
+        name: expectedFingerprint
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: form
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/SearchOplogRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/SearchOplogResponse'
+        '400':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '413':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '415':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+      security:
+      - Cookie: []
+      - Token: []
   /v1/runtime/envs/{environment_id}/agents/{agent_id}/oplog/{oplog_index}:
     get:
       tags:
@@ -27033,6 +27156,47 @@ components:
         required:
         - kind
         - value
+    SearchOplogRequest:
+      title: SearchOplogRequest
+      type: object
+      properties:
+        text:
+          type: string
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        count:
+          type: integer
+          format: uint64
+        cursor:
+          $ref: '#/components/schemas/OplogCursor'
+      required:
+      - count
+    SearchOplogResponse:
+      title: SearchOplogResponse
+      type: object
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicOplogPageEntry'
+        next:
+          $ref: '#/components/schemas/OplogCursor'
+        scannedThroughIndex:
+          type: integer
+          format: uint64
+        lastIndex:
+          type: integer
+          format: uint64
+        scanLimitReached:
+          type: boolean
+      required:
+      - entries
+      - lastIndex
+      - scanLimitReached
     SecretOwner:
       type: object
       oneOf:

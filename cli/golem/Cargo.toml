@@ -9,6 +9,8 @@ readme = "README.md"
 description = "Single Golem executable for testing"
 
 [features]
+default = ["local-observability"]
+local-observability = []
 embed-builtin-artifacts = ["golem-registry-service/embed-builtin-artifacts"]
 
 [lints]

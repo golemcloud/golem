@@ -25,7 +25,6 @@ pub(crate) struct ProcessingOutput {
     pub(crate) log_records: Vec<OtlpLogRecord>,
     pub(crate) metrics: Vec<OtlpMetric>,
 }
-
 #[cfg(test)]
 pub(crate) fn process_entries(
     state: &mut WorkerState,
@@ -45,6 +44,7 @@ pub(crate) fn process_entries_from(
 
     for (offset, entry) in entries.into_iter().enumerate() {
         let entry_index = first_entry_index.saturating_add(offset as u64);
+        let first_new_metric = metrics.len();
         match entry {
             OplogEntry::Create(params) => {
                 handle_create(state, params, &mut metrics);
@@ -253,12 +253,36 @@ pub(crate) fn process_entries_from(
             }
             _ => {} // ignore all other entry types
         }
+        for metric in &mut metrics[first_new_metric..] {
+            add_source_oplog_index(metric, entry_index);
+        }
     }
 
     ProcessingOutput {
         spans: completed_spans,
         log_records,
         metrics,
+    }
+}
+
+fn add_source_oplog_index(metric: &mut OtlpMetric, index: u64) {
+    let add = |data_point: &mut OtlpNumberDataPoint| {
+        data_point.attributes.push(KeyValue {
+            key: "golem.oplog.index".to_string(),
+            value: OtlpValue {
+                string_value: index.to_string(),
+            },
+        });
+    };
+    if let Some(sum) = &mut metric.sum {
+        for data_point in &mut sum.data_points {
+            add(data_point);
+        }
+    }
+    if let Some(gauge) = &mut metric.gauge {
+        for data_point in &mut gauge.data_points {
+            add(data_point);
+        }
     }
 }
 
@@ -1142,6 +1166,18 @@ mod tests {
     use golem_rust::schema::wit::wire::{AccountId, AgentId, Uuid};
     use golem_rust::wasip3::clocks::system_clock::Instant;
 
+    #[test]
+    fn source_oplog_index_is_attached_to_every_metric_point() {
+        let mut metric = counter_metric("count", "1", "count", "10", Vec::new());
+
+        add_source_oplog_index(&mut metric, 42);
+
+        let data_point = &metric.sum.unwrap().data_points[0];
+        assert!(data_point.attributes.iter().any(|attribute| {
+            attribute.key == "golem.oplog.index" && attribute.value.string_value == "42"
+        }));
+    }
+
     fn instant(seconds: i64, nanoseconds: u32) -> Instant {
         Instant {
             seconds,
@@ -1250,7 +1286,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_summaries_emit_only_bounded_event_and_outcome_labels() {
+    fn stream_summaries_emit_bounded_labels_and_source_index() {
         let mut state = state();
         let output = process_entries(
             &mut state,
@@ -1270,12 +1306,15 @@ mod tests {
             .find(|metric| metric.name == "golem.durable_stream.event_count")
             .unwrap();
         let attributes = &metric.sum.as_ref().unwrap().data_points[0].attributes;
-        assert_eq!(attributes.len(), 2);
+        assert_eq!(attributes.len(), 3);
         assert!(attributes.iter().any(|attribute| {
             attribute.key == "event" && attribute.value.string_value == "session-finished"
         }));
         assert!(attributes.iter().any(|attribute| {
             attribute.key == "outcome" && attribute.value.string_value == "error"
+        }));
+        assert!(attributes.iter().any(|attribute| {
+            attribute.key == "golem.oplog.index" && attribute.value.string_value == "0"
         }));
 
         for (outcome, expected_outcome) in [
@@ -1312,11 +1351,12 @@ mod tests {
                     .unwrap();
                 let point = &metric.sum.as_ref().unwrap().data_points[0];
                 assert_eq!(point.as_int.as_deref(), Some("1"));
-                assert_eq!(point.attributes.len(), 3);
+                assert_eq!(point.attributes.len(), 4);
                 for (key, expected) in [
                     ("event", "terminal"),
                     ("outcome", expected_outcome),
                     ("origin", expected_origin),
+                    ("golem.oplog.index", "0"),
                 ] {
                     assert!(point.attributes.iter().any(|attribute| {
                         attribute.key == key && attribute.value.string_value == expected

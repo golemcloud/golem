@@ -964,6 +964,8 @@ impl TestDsl for TestWorkerExecutor {
                     cursor,
                     count: 100,
                     query: query.to_string(),
+                    from_timestamp_millis: None,
+                    to_timestamp_millis: None,
                     auth_ctx: Some(self.auth_ctx().into()),
                     claims: ClaimVisibility::Hidden.to_protobuf(),
                 })

@@ -91,6 +91,19 @@ When `--ports-file` is specified, the server writes a JSON file with the actual 
 
 The application manifest can configure the built-in local preset in its `localServer` section. `routerAddr` and `routerPort` define the main API endpoint used both by `golem server run` and by other `golem` commands that target the built-in local preset. `customRequestPort` and `mcpPort` control how deployment `subdomain` values expand: HTTP API domains resolve to `<label>.localhost:<customRequestPort>` and MCP domains resolve to `<label>.localhost:<mcpPort>`. Requests are routed by matching their `Host` header against that expansion, so the server has to bind the same ports: `golem server run` warns when its `--custom-request-port` or `--mcp-port` (including `0`) differs from what the manifest expands to, and those deployments are not reachable until the values match. Use nonzero ports for deployments that register persistent subdomains. Load [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) or [`golem-configure-mcp-server`](/v1.6/how-to-guides/common/golem-configure-mcp-server) for the full `subdomain` versus `domain` rules.
 
+Local observability is disabled by default. Enable the bounded local metrics collector explicitly in the manifest, server configuration, environment, or command line:
+
+```yaml
+localServer:
+  observability: true
+```
+
+```shell
+golem server run --observability true
+```
+
+The equivalent TOML setting is `[local_observability] enabled = true`, and the environment override is `GOLEM__LOCAL_OBSERVABILITY__ENABLED=true`. The feature is intended for the conventional loopback-only local server with its well-known local admin token. Disable it before using a custom management host or authentication setup. Existing deployments receive the local exporter only on their next normal deployment; server startup never revises or redeploys them automatically.
+
 #### Memory Budget
 
 Override detected system memory to leave room for other applications and control how much memory a local server uses for agent admission and eviction. This is useful for everyday development, smaller machines, and running multiple servers. Without an override, Golem detects host or cgroup memory; on macOS, a local server sees the full host RAM.

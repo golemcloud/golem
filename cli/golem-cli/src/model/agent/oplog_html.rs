@@ -43,8 +43,7 @@ pub enum OplogViewerMode {
 
 /// The document embedded into the HTML oplog viewer. `entries` has the same shape as the
 /// `agent.oplog` structured output documents, so the viewer can also load a `--format json` dump.
-/// In live mode `entries` is empty and `from` and `query` are the initial position and server
-/// query of the viewer.
+/// In live mode `entries` is empty and the filter fields describe the initial server-side search.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OplogViewerDocument {
@@ -56,6 +55,8 @@ pub struct OplogViewerDocument {
     pub cli_version: String,
     pub from: Option<u64>,
     pub query: Option<String>,
+    pub from_time: Option<jiff::Timestamp>,
+    pub to_time: Option<jiff::Timestamp>,
     /// Number of entries one page of the live API returns.
     pub page_size: u64,
     pub entries: Vec<AgentOplogEntryView>,
@@ -250,6 +251,8 @@ mod tests {
             cli_version: "test".to_string(),
             from: None,
             query: None,
+            from_time: None,
+            to_time: None,
             page_size: 100,
             entries,
         }

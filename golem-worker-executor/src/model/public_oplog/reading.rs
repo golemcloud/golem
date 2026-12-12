@@ -398,7 +398,7 @@ async fn read_public_oplog_chunk<B: ChunkBuilder>(
     initial_component_revision: ComponentRevision,
     initial_oplog_index: OplogIndex,
     count: usize,
-    filter: Option<&Query>,
+    filter: Option<PublicOplogSearchQuery<'_>>,
     claims: ClaimVisibility,
     builder: &mut B,
     pinned_plugins: &mut Option<Vec<InstalledPlugin>>,
@@ -452,7 +452,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
     initial_oplog_index: OplogIndex,
     last_index: OplogIndex,
     range: Option<OplogReadBatch>,
-    filter: Option<&Query>,
+    filter: Option<PublicOplogSearchQuery<'_>>,
     claims: ClaimVisibility,
     builder: &mut B,
     pinned_plugins: &mut Option<Vec<InstalledPlugin>>,
@@ -529,6 +529,16 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
             .specifies_component_revision()
             .unwrap_or(current_component_revision);
 
+        if filter.is_some_and(|filter| {
+            filter.from.is_some_and(|from| raw_entry.timestamp() < from)
+                || filter.to.is_some_and(|to| raw_entry.timestamp() > to)
+        }) {
+            first_index_in_chunk.get_or_insert(index);
+            current_component_revision = entry_component_revision;
+            next_oplog_index = index.next();
+            continue;
+        }
+
         let attribution = attribution_resolver
             .attribution_for_entry(index, &raw_entry, builder)
             .await?;
@@ -548,7 +558,10 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
             expected_request_window.as_ref(),
         )
         .await?;
-        if filter.is_none_or(|query| entry.matches(query)) {
+        if filter
+            .and_then(|filter| filter.text)
+            .is_none_or(|query| entry.matches(query))
+        {
             let entry = PublicOplogEntryWithIndex {
                 oplog_index: index,
                 attribution,
@@ -624,7 +637,10 @@ pub(crate) async fn search_public_oplog(
         initial_oplog_index,
         last_oplog_index,
         count,
-        query,
+        PublicOplogSearchQuery {
+            text: Some(query),
+            ..Default::default()
+        },
         budget,
         claims,
         GuestChunk::new(window_start, count, access),
@@ -647,14 +663,13 @@ pub async fn search_public_oplog_page(
     initial_component_revision: ComponentRevision,
     initial_oplog_index: OplogIndex,
     limits: PublicOplogPageLimits,
-    query: &str,
+    query: PublicOplogSearchQuery<'_>,
     budget: ScanBudget,
     claims: ClaimVisibility,
 ) -> Result<
     PublicOplogSearchResult<golem_api_grpc::proto::golem::worker::OplogPageEntry>,
     WorkerExecutorError,
 > {
-    let query = Query::parse(query).map_err(WorkerExecutorError::unknown)?;
     search_public_oplog_with(
         component_service,
         oplog_service,
@@ -668,7 +683,7 @@ pub async fn search_public_oplog_page(
         initial_oplog_index,
         None,
         limits.count,
-        &query,
+        query,
         budget,
         claims,
         RemotePage::new(limits),
@@ -696,7 +711,7 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
     initial_oplog_index: OplogIndex,
     last_oplog_index: Option<OplogIndex>,
     count: usize,
-    query: &Query,
+    query: PublicOplogSearchQuery<'_>,
     budget: ScanBudget,
     claims: ClaimVisibility,
     mut builder: B,
@@ -709,6 +724,7 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
     let mut current_component_revision = initial_component_revision;
 
     let mut pinned_plugins = None;
+    let scan_limit_reached;
 
     loop {
         let to_last = last_oplog_index.map_or(u64::MAX, |last| {
@@ -748,6 +764,9 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
             || results.len() >= count
             || budget.is_spent(scanned, started.elapsed())
         {
+            scan_limit_reached = !page_full
+                && current_index <= last_index
+                && budget.is_spent(scanned, started.elapsed());
             break;
         }
     }
@@ -757,6 +776,9 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
         next_oplog_index: current_index,
         current_component_revision,
         last_index,
+        scanned_through_index: (current_index > initial_oplog_index)
+            .then(|| current_index.previous()),
+        scan_limit_reached,
     })
 }
 
@@ -1246,6 +1268,8 @@ pub(crate) async fn search_guest_oplog<R: Future<Output = Result<ComponentRevisi
                 next_oplog_index: start,
                 current_component_revision: revision,
                 last_index,
+                scanned_through_index: None,
+                scan_limit_reached: false,
             })
         }
         GuestSearchBatch::Read { start, budget } => search_public_oplog(
@@ -1509,6 +1533,7 @@ mod read_error_tests {
     #[test]
     async fn an_undecodable_payload_names_its_entry_and_version_in_a_search_page() {
         let (service, owned_agent_id) = oplog_with_undecodable_end().await;
+        let query = Query::parse("end").unwrap();
 
         let error = search_public_oplog_page(
             Arc::new(UnusedComponentService),
@@ -1526,7 +1551,10 @@ mod read_error_tests {
                 max_bytes: 1 << 20,
                 max_entry_bytes: 1 << 20,
             },
-            "end",
+            PublicOplogSearchQuery {
+                text: Some(&query),
+                ..Default::default()
+            },
             ScanBudget::default(),
             ClaimVisibility::Hidden,
         )

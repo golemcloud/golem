@@ -34,6 +34,7 @@ pub mod input;
 pub mod invocation;
 pub mod invoke_result_view;
 pub mod language;
+pub mod local_observability;
 pub mod masking;
 pub mod mcp;
 pub mod plugin;

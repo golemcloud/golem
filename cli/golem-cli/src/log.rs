@@ -19,18 +19,19 @@ use camino::{Utf8Path, Utf8PathBuf};
 use colored::{ColoredString, Colorize};
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::future::Future;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use terminal_size::terminal_size;
 use textwrap::WordSplitter;
-use tracing::debug;
+use tracing::{Instrument, Span, debug};
 
-static LOG_STATE: LazyLock<RwLock<LogState>> = LazyLock::new(RwLock::default);
-static LOG_STATE_BUFFER: LazyLock<RwLock<Vec<String>>> = LazyLock::new(RwLock::default);
+static GLOBAL_LOG_CONTEXT: LazyLock<LogContext> = LazyLock::new(|| LogContext::new(Output::Stdout));
 static TRACING_SUPPRESSIONS: AtomicUsize = AtomicUsize::new(0);
 static STDOUT_RESERVATIONS: AtomicUsize = AtomicUsize::new(0);
 static STDERR_RESERVATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -43,6 +44,9 @@ pub static WRAP_PADDING: usize = 2;
 /// it to reproduce the same geometry (see `text::fmt::field_value_width`).
 pub const INDENT: &str = "  ";
 
+tokio::task_local! {
+    static CURRENT_LOG_CONTEXT: LogContext;
+}
 /// Returns the terminal width as `Some(width)` or `None` if not detectable.
 /// Cached via `OnceLock` — read once at startup for use in `LogState` text-wrapping.
 fn terminal_width_opt() -> Option<usize> {
@@ -62,6 +66,218 @@ pub enum Output {
     None,
     TracingDebug,
     BufferedUntilErr,
+    Captured,
+}
+
+/// Shared logging state for one logical output stream.
+///
+/// Cloning a `LogContext`, or spawning multiple tasks with the same context, shares
+/// the indent stack, output mode, and captured/buffered lines. Use a separate
+/// context for each independently captured concurrent stream. Captured and
+/// buffered contexts do not flush automatically; consumers must drain them with
+/// `take_buffered_lines`.
+#[derive(Clone)]
+pub struct LogContext {
+    inner: Arc<RwLock<LogContextState>>,
+}
+
+struct LogContextState {
+    log_state: LogState,
+    buffer: Vec<String>,
+}
+
+impl LogContext {
+    pub(crate) fn new(output: Output) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(LogContextState {
+                log_state: LogState::new(output),
+                buffer: Vec::new(),
+            })),
+        }
+    }
+
+    pub fn captured() -> Self {
+        Self::new(Output::Captured)
+    }
+
+    /// Runs `future` with this context as the active logging stream.
+    ///
+    /// The context remains shared with other scopes using the same handle.
+    pub async fn scope<F>(&self, future: F) -> F::Output
+    where
+        F: Future,
+    {
+        CURRENT_LOG_CONTEXT.scope(self.clone(), future).await
+    }
+
+    /// Spawns `future` with this context and the current tracing span.
+    ///
+    /// The spawned task shares this context's indent stack and buffer. Create a
+    /// new `LogContext` for each isolated concurrent stream.
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let context = self.clone();
+        let span = Span::current();
+        tokio::spawn(async move {
+            CURRENT_LOG_CONTEXT
+                .scope(context, future.instrument(span))
+                .await
+        })
+    }
+
+    pub fn buffered_lines(&self) -> Vec<String> {
+        self.inner.read().unwrap().buffer.clone()
+    }
+
+    pub fn take_buffered_lines(&self) -> Vec<String> {
+        let mut inner = self.inner.write().unwrap();
+        std::mem::take(&mut inner.buffer)
+    }
+
+    fn inc_indent(&self, custom_prefix: Option<&str>) {
+        self.inner
+            .write()
+            .unwrap()
+            .log_state
+            .inc_indent(custom_prefix);
+    }
+
+    fn dec_indent(&self) {
+        self.inner.write().unwrap().log_state.dec_indent();
+    }
+
+    fn stash_indent(&self) {
+        self.inner.write().unwrap().log_state.stash_indent();
+    }
+
+    fn pop_indent(&self) {
+        self.inner.write().unwrap().log_state.pop_indent();
+    }
+
+    fn output(&self) -> Output {
+        self.inner.read().unwrap().log_state.output
+    }
+
+    fn set_output(&self, output: Output) {
+        let mut inner = self.inner.write().unwrap();
+        let switching_from_buffered_to_err =
+            inner.log_state.output == Output::BufferedUntilErr && output == Output::Stderr;
+
+        inner.log_state.output = output;
+
+        if switching_from_buffered_to_err {
+            for line in inner.buffer.drain(..) {
+                match reservation_aware_output(Output::Stderr) {
+                    Output::Stdout => print_line(line),
+                    Output::Stderr => eprint_line(line),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn current_indent_width(&self) -> usize {
+        let inner = self.inner.read().unwrap();
+        strip_ansi_escapes::strip_str(&inner.log_state.calculated_indent)
+            .chars()
+            .count()
+    }
+
+    fn log_preformatted(&self, text: &str) {
+        let mut inner = self.inner.write().unwrap();
+        let indent = inner.log_state.calculated_indent.clone();
+        let output = inner.log_state.output;
+        for line in text.lines() {
+            Self::write_line(&mut inner, output, format!("{indent}{line}"));
+        }
+    }
+
+    fn logln(&self, message: &str) {
+        let mut inner = self.inner.write().unwrap();
+
+        let lines = match inner.log_state.max_width {
+            Some(width) if width <= message.len() && !message.contains("\n") => {
+                textwrap::wrap(
+                    message,
+                    textwrap::Options::new(width)
+                        // deliberately 5 spaces, to make this indent different from normal ones
+                        .subsequent_indent("     ")
+                        .word_splitter(WordSplitter::NoHyphenation),
+                )
+            }
+            _ => {
+                vec![Cow::from(message)]
+            }
+        };
+
+        let indent = inner.log_state.calculated_indent.clone();
+        let output = inner.log_state.output;
+        for line in lines {
+            Self::write_line(&mut inner, output, format!("{indent}{line}"));
+        }
+    }
+
+    fn write_line(inner: &mut LogContextState, output: Output, line: String) {
+        match reservation_aware_output(output) {
+            Output::Stdout => print_line(line),
+            Output::Stderr => eprint_line(line),
+            Output::None => {}
+            Output::TracingDebug => debug!("{line}"),
+            Output::BufferedUntilErr | Output::Captured => {
+                inner.buffer.push(line);
+            }
+        }
+    }
+}
+/// An isolated formatted-log stream used by embedded frontends such as the TUI.
+pub struct LogCapture {
+    context: LogContext,
+}
+
+impl LogCapture {
+    pub fn new() -> Self {
+        Self {
+            context: LogContext::captured(),
+        }
+    }
+
+    pub async fn scope<F>(&self, future: F) -> F::Output
+    where
+        F: Future,
+    {
+        self.context.scope(future).await
+    }
+
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.context.spawn(future)
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.context.buffered_lines()
+    }
+
+    pub fn take_lines(&self) -> Vec<String> {
+        self.context.take_buffered_lines()
+    }
+}
+
+impl Default for LogCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn active_log_context() -> LogContext {
+    CURRENT_LOG_CONTEXT
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| GLOBAL_LOG_CONTEXT.clone())
 }
 
 struct LogState {
@@ -73,13 +289,13 @@ struct LogState {
 }
 
 impl LogState {
-    pub fn new() -> Self {
+    pub fn new(output: Output) -> Self {
         Self {
             indents: Vec::new(),
             stashed_indents: Vec::new(),
             calculated_indent: String::new(),
-            max_width: terminal_width_opt().map(|w| w - WRAP_PADDING),
-            output: Output::Stdout,
+            max_width: terminal_width_opt().map(|w| w.saturating_sub(WRAP_PADDING)),
+            output,
         }
     }
 
@@ -111,54 +327,50 @@ impl LogState {
             self.calculated_indent
                 .push_str(indent.as_ref().map(|s| s.as_str()).unwrap_or(INDENT))
         }
-        self.max_width =
-            terminal_width_opt().map(|w| w - WRAP_PADDING - self.calculated_indent.len());
-    }
-
-    fn set_output(&mut self, output: Output) {
-        let switching_from_buffered_to_err =
-            self.output == Output::BufferedUntilErr && output == Output::Stderr;
-
-        self.output = output;
-
-        if switching_from_buffered_to_err {
-            let mut buffer = LOG_STATE_BUFFER.write().unwrap();
-            for line in buffer.iter() {
-                match reservation_aware_output(Output::Stderr) {
-                    Output::Stdout => print_line(line),
-                    Output::Stderr => eprint_line(line),
-                    _ => {}
-                }
-            }
-            buffer.clear();
-        }
+        self.max_width = terminal_width_opt().map(|w| {
+            w.saturating_sub(WRAP_PADDING)
+                .saturating_sub(self.calculated_indent.len())
+        });
     }
 }
 
 impl Default for LogState {
     fn default() -> Self {
-        Self::new()
+        Self::new(Output::Stdout)
     }
 }
 
 pub struct LogIndent {
+    context: LogContext,
     stash: bool,
 }
 
 impl LogIndent {
     pub fn new() -> Self {
-        LOG_STATE.write().unwrap().inc_indent(None);
-        Self { stash: false }
+        let context = active_log_context();
+        context.inc_indent(None);
+        Self {
+            context,
+            stash: false,
+        }
     }
 
     pub fn prefix<S: AsRef<str>>(prefix: S) -> Self {
-        LOG_STATE.write().unwrap().inc_indent(Some(prefix.as_ref()));
-        Self { stash: false }
+        let context = active_log_context();
+        context.inc_indent(Some(prefix.as_ref()));
+        Self {
+            context,
+            stash: false,
+        }
     }
 
     pub fn stash() -> Self {
-        LOG_STATE.write().unwrap().stash_indent();
-        Self { stash: true }
+        let context = active_log_context();
+        context.stash_indent();
+        Self {
+            context,
+            stash: true,
+        }
     }
 }
 
@@ -170,34 +382,38 @@ impl Default for LogIndent {
 
 impl Drop for LogIndent {
     fn drop(&mut self) {
-        let mut state = LOG_STATE.write().unwrap();
         if self.stash {
-            state.pop_indent();
+            self.context.pop_indent();
         } else {
-            state.dec_indent();
+            self.context.dec_indent();
         }
     }
 }
 
 pub struct LogOutput {
+    context: LogContext,
     prev_output: Output,
 }
 
 impl LogOutput {
     pub fn new(output: Output) -> Self {
-        let prev_output = LOG_STATE.read().unwrap().output;
-        LOG_STATE.write().unwrap().set_output(output);
-        Self { prev_output }
+        let context = active_log_context();
+        let prev_output = context.output();
+        context.set_output(output);
+        Self {
+            context,
+            prev_output,
+        }
     }
 }
 
 impl Drop for LogOutput {
     fn drop(&mut self) {
-        LOG_STATE.write().unwrap().set_output(self.prev_output);
+        self.context.set_output(self.prev_output);
     }
 }
 
-pub struct RawOutputReservation {
+pub(crate) struct RawOutputReservation {
     stdout: bool,
     stderr: bool,
 }
@@ -237,7 +453,7 @@ pub(crate) fn reservation_aware_output(output: Output) -> Output {
     }
 }
 
-pub struct TracingSuppression;
+pub(crate) struct TracingSuppression;
 
 impl TracingSuppression {
     pub fn new() -> Self {
@@ -255,6 +471,38 @@ impl Default for TracingSuppression {
 impl Drop for TracingSuppression {
     fn drop(&mut self) {
         TRACING_SUPPRESSIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Exclusive access to physical standard streams for a command that emits protocol or tool bytes.
+pub(crate) struct RawOutput {
+    _reservation: RawOutputReservation,
+    _tracing_suppression: Option<TracingSuppression>,
+}
+
+impl RawOutput {
+    pub(crate) fn reserve(stdout: bool, stderr: bool) -> Self {
+        Self {
+            _reservation: RawOutputReservation::new(stdout, stderr),
+            _tracing_suppression: stderr.then(TracingSuppression::new),
+        }
+    }
+}
+
+/// Process-level behavior when stdout or stderr is no longer readable.
+pub(crate) struct OutputLifecycle;
+
+impl OutputLifecycle {
+    pub(crate) fn keep_running() {
+        keep_running_on_closed_output();
+    }
+
+    pub(crate) fn watch_stdout() {
+        watch_for_closed_stdout();
+    }
+
+    pub(crate) fn handle_print(result: std::io::Result<()>) {
+        end_on_closed_pipe(result);
     }
 }
 
@@ -717,23 +965,24 @@ pub fn tracing_writer() -> TracingWriter {
 
 pub fn set_log_output(output: Output) {
     debug!(output=?output, "set log output");
-    LOG_STATE.write().unwrap().set_output(output);
+    active_log_context().set_output(output);
 }
 
 /// Shows the messages held back by [`Output::BufferedUntilErr`] now, and stops holding later
 /// ones. For when the user has to see and act on a message, such as a link to log in with.
 pub fn release_held_log() {
-    let mut state = LOG_STATE.write().unwrap();
-    if state.output == Output::BufferedUntilErr {
-        state.set_output(Output::Stderr);
+    let context = active_log_context();
+    if context.output() == Output::BufferedUntilErr {
+        context.set_output(Output::Stderr);
     }
 }
 
 /// Drops the messages held back by [`Output::BufferedUntilErr`], for a command that ended
 /// without an error of the CLI's own.
 pub fn discard_held_log() {
-    if LOG_STATE.read().unwrap().output == Output::BufferedUntilErr {
-        LOG_STATE_BUFFER.write().unwrap().clear();
+    let context = active_log_context();
+    if context.output() == Output::BufferedUntilErr {
+        context.take_buffered_lines();
     }
 }
 
@@ -855,10 +1104,7 @@ pub fn logln(message: impl AsRef<str>) {
 }
 
 pub fn current_indent_width() -> usize {
-    let state = LOG_STATE.read().unwrap();
-    strip_ansi_escapes::strip_str(&state.calculated_indent)
-        .chars()
-        .count()
+    active_log_context().current_indent_width()
 }
 
 /// Prints pre-formatted multi-line text inside the current log indent context.
@@ -872,22 +1118,7 @@ pub fn log_preformatted(text: impl AsRef<str>) {
 }
 
 fn log_preformatted_internal(text: &str) {
-    let state = LOG_STATE.read().unwrap();
-    let indent = &state.calculated_indent;
-    for line in text.lines() {
-        match reservation_aware_output(state.output) {
-            Output::Stdout => print_line(format_args!("{indent}{line}")),
-            Output::Stderr => eprint_line(format_args!("{indent}{line}")),
-            Output::None => {}
-            Output::TracingDebug => debug!("{indent}{line}"),
-            Output::BufferedUntilErr => {
-                LOG_STATE_BUFFER
-                    .write()
-                    .unwrap()
-                    .push(format!("{indent}{line}"));
-            }
-        }
-    }
+    active_log_context().log_preformatted(text);
 }
 
 /// Prints a comfy-table correctly inside the current log indent context.
@@ -898,37 +1129,7 @@ pub fn log_table(table: impl std::fmt::Display) {
 }
 
 pub fn logln_internal(message: &str) {
-    let state = LOG_STATE.read().unwrap();
-
-    let lines = match state.max_width {
-        Some(width) if width <= message.len() && !message.contains("\n") => {
-            textwrap::wrap(
-                message,
-                textwrap::Options::new(width)
-                    // deliberately 5 spaces, to make this indent different from normal ones
-                    .subsequent_indent("     ")
-                    .word_splitter(WordSplitter::NoHyphenation),
-            )
-        }
-        _ => {
-            vec![Cow::from(message)]
-        }
-    };
-
-    for line in lines {
-        match reservation_aware_output(state.output) {
-            Output::Stdout => print_line(format_args!("{}{}", state.calculated_indent, line)),
-            Output::Stderr => eprint_line(format_args!("{}{}", state.calculated_indent, line)),
-            Output::None => {}
-            Output::TracingDebug => {
-                debug!("{}{}", state.calculated_indent, line);
-            }
-            Output::BufferedUntilErr => {
-                let mut buffer = LOG_STATE_BUFFER.write().unwrap();
-                buffer.push(format!("{}{}", state.calculated_indent, line));
-            }
-        }
-    }
+    active_log_context().logln(message);
 }
 
 pub fn log_skipping_up_to_date(subject: impl AsRef<str>) {
@@ -1013,122 +1214,219 @@ impl LogColorize for Utf8PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        EndAction, Written, decide_end, error_message_for_output, line_bytes, message_for_output,
-        outcome_of, release_ends_process, write_and_flush,
+        LogContext, LogIndent, LogOutput, Output, Written, active_log_context,
+        current_indent_width, error_message_for_output, log_action, log_preformatted, log_table,
+        logln, message_for_output, outcome_of, release_ends_process,
     };
     use anyhow::anyhow;
-    use std::io::{Error, ErrorKind, Write};
+    use std::io::{Error, ErrorKind};
+    use std::sync::{LazyLock, Mutex};
     use test_r::test;
 
-    #[derive(Default)]
-    struct FakeWriter {
-        fail_with: Option<ErrorKind>,
-        fail_on_flush: bool,
-        written: Vec<u8>,
+    static GLOBAL_LOG_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    fn plain(lines: Vec<String>) -> Vec<String> {
+        lines
+            .into_iter()
+            .map(strip_ansi_escapes::strip_str)
+            .collect()
     }
 
-    impl Write for FakeWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            match self.fail_with {
-                Some(kind) if !self.fail_on_flush => Err(Error::from(kind)),
-                _ => {
-                    self.written.extend_from_slice(buf);
-                    Ok(buf.len())
-                }
-            }
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            match self.fail_with {
-                Some(kind) if self.fail_on_flush => Err(Error::from(kind)),
-                _ => Ok(()),
-            }
-        }
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Runtime::new().expect("create tokio runtime")
     }
 
     #[test]
-    fn a_write_to_a_pipe_whose_reader_has_gone_reports_the_gone_reader() {
-        for fail_on_flush in [false, true] {
-            let mut out = FakeWriter {
-                fail_with: Some(ErrorKind::BrokenPipe),
-                fail_on_flush,
-                ..Default::default()
-            };
+    fn captured_contexts_do_not_mix_concurrent_output() {
+        runtime().block_on(async {
+            let left = LogContext::captured();
+            let right = LogContext::captured();
+
+            let left_handle = left.spawn(async {
+                logln("left one");
+                tokio::task::yield_now().await;
+                logln("left two");
+            });
+            let right_handle = right.spawn(async {
+                logln("right one");
+                tokio::task::yield_now().await;
+                logln("right two");
+            });
+
+            left_handle.await.expect("left task");
+            right_handle.await.expect("right task");
+
+            assert_eq!(plain(left.buffered_lines()), ["left one", "left two"]);
+            assert_eq!(plain(right.buffered_lines()), ["right one", "right two"]);
+        });
+    }
+
+    #[test]
+    fn indentation_is_preserved_across_await() {
+        runtime().block_on(async {
+            let context = LogContext::captured();
+
+            context
+                .scope(async {
+                    let _indent = LogIndent::prefix("> ");
+                    logln("before");
+                    tokio::task::yield_now().await;
+                    logln("after");
+                })
+                .await;
+
+            assert_eq!(plain(context.buffered_lines()), ["> before", "> after"]);
+        });
+    }
+
+    #[test]
+    fn log_indent_drops_against_creation_context() {
+        runtime().block_on(async {
+            let first = LogContext::captured();
+            let second = LogContext::captured();
+
+            let indent = first.scope(async { LogIndent::prefix("first: ") }).await;
+
+            second
+                .scope(async {
+                    logln("second before");
+                    drop(indent);
+                    logln("second after");
+                })
+                .await;
+
+            first.scope(async { logln("first after") }).await;
+
+            assert_eq!(plain(first.buffered_lines()), ["first after"]);
             assert_eq!(
-                write_and_flush(&mut out, b"line\n").unwrap(),
-                Written::ReaderGone
+                plain(second.buffered_lines()),
+                ["second before", "second after"]
             );
-        }
+        });
     }
 
     #[test]
-    fn any_other_write_error_is_returned() {
-        for fail_on_flush in [false, true] {
-            let mut out = FakeWriter {
-                fail_with: Some(ErrorKind::PermissionDenied),
-                fail_on_flush,
-                ..Default::default()
-            };
-            let error = write_and_flush(&mut out, b"line\n").unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        }
+    fn log_output_drops_against_creation_context() {
+        runtime().block_on(async {
+            let first = LogContext::captured();
+            let second = LogContext::captured();
+
+            let output = first.scope(async { LogOutput::new(Output::None) }).await;
+
+            second
+                .scope(async {
+                    logln("second before");
+                    drop(output);
+                    logln("second after");
+                })
+                .await;
+
+            first
+                .scope(async {
+                    logln("first captured");
+                })
+                .await;
+
+            assert_eq!(plain(first.buffered_lines()), ["first captured"]);
+            assert_eq!(
+                plain(second.buffered_lines()),
+                ["second before", "second after"]
+            );
+        });
     }
 
     #[test]
-    fn a_normal_write_produces_the_exact_line() {
-        let mut out = FakeWriter::default();
-        assert_eq!(
-            write_and_flush(&mut out, &line_bytes("  indented line")).unwrap(),
-            Written::Done
-        );
-        assert_eq!(out.written, b"  indented line\n");
+    fn captured_output_collects_log_variants() {
+        runtime().block_on(async {
+            let context = LogContext::captured();
+
+            context
+                .scope(async {
+                    logln("plain");
+                    log_action("Doing", "work");
+                    log_preformatted("alpha\nbeta");
+                    log_table("table");
+                })
+                .await;
+
+            assert_eq!(
+                plain(context.buffered_lines()),
+                ["plain", "Doing work", "alpha", "beta", "table"]
+            );
+        });
     }
 
     #[test]
-    fn a_closed_output_ends_the_process_when_no_command_holds_work_back() {
-        assert_eq!(decide_end(false, 0, false), EndAction::EndNow);
+    fn take_buffered_lines_drains_context_buffer() {
+        runtime().block_on(async {
+            let context = LogContext::captured();
+
+            context
+                .scope(async {
+                    logln("one");
+                    logln("two");
+                })
+                .await;
+
+            assert_eq!(plain(context.take_buffered_lines()), ["one", "two"]);
+            assert!(context.buffered_lines().is_empty());
+        });
     }
 
     #[test]
-    fn a_closed_output_keeps_a_server_running() {
-        assert_eq!(decide_end(true, 0, false), EndAction::KeepRunning);
-        assert_eq!(decide_end(true, 2, false), EndAction::KeepRunning);
+    fn buffered_until_err_is_context_local() {
+        runtime().block_on(async {
+            let first = LogContext::new(Output::BufferedUntilErr);
+            let second = LogContext::new(Output::BufferedUntilErr);
+
+            first.scope(async { logln("first") }).await;
+            second.scope(async { logln("second") }).await;
+
+            assert_eq!(plain(first.buffered_lines()), ["first"]);
+            assert_eq!(plain(second.buffered_lines()), ["second"]);
+        });
     }
 
     #[test]
-    fn a_closed_output_defers_the_end_while_a_command_holds_work_back() {
-        assert_eq!(
-            decide_end(false, 1, false),
-            EndAction::Defer {
-                start_backstop: true
-            }
-        );
+    fn no_scoped_context_uses_global_fallback() {
+        let _guard = GLOBAL_LOG_TEST_LOCK.lock().unwrap();
+        let global = active_log_context();
+        let _output = LogOutput::new(Output::Captured);
+
+        logln("global fallback");
+        assert_eq!(plain(global.take_buffered_lines()), ["global fallback"]);
     }
 
     #[test]
-    fn the_backstop_starts_once() {
-        assert_eq!(
-            decide_end(false, 1, true),
-            EndAction::Defer {
-                start_backstop: false
-            }
-        );
-        assert_eq!(
-            decide_end(false, 3, true),
-            EndAction::Defer {
-                start_backstop: false
-            }
-        );
+    fn current_indent_width_uses_active_context() {
+        runtime().block_on(async {
+            let context = LogContext::captured();
+
+            context
+                .scope(async {
+                    let _indent = LogIndent::prefix("abc");
+                    assert_eq!(current_indent_width(), 3);
+                })
+                .await;
+        });
     }
 
     #[test]
-    fn a_closed_output_ends_the_process_once_the_last_hold_is_released() {
-        assert_eq!(decide_end(false, 0, true), EndAction::EndNow);
-    }
+    fn deeply_indented_logging_does_not_underflow_width() {
+        runtime().block_on(async {
+            let context = LogContext::captured();
 
-    #[test]
-    fn the_release_of_the_last_hold_ends_the_process_once_the_reader_has_gone() {
-        assert!(release_ends_process(0, true));
+            context
+                .scope(async {
+                    let _indent = LogIndent::prefix("x".repeat(10_000));
+                    logln("still logged");
+                })
+                .await;
+
+            let lines = plain(context.buffered_lines());
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].ends_with("still logged"));
+        });
     }
 
     #[test]

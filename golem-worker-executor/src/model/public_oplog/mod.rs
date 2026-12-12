@@ -136,6 +136,15 @@ pub struct PublicOplogSearchResult<E = PublicOplogEntryWithIndex> {
     pub next_oplog_index: OplogIndex,
     pub current_component_revision: ComponentRevision,
     pub last_index: OplogIndex,
+    pub scanned_through_index: Option<OplogIndex>,
+    pub scan_limit_reached: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PublicOplogSearchQuery<'a> {
+    pub text: Option<&'a Query>,
+    pub from: Option<golem_common::model::Timestamp>,
+    pub to: Option<golem_common::model::Timestamp>,
 }
 
 /// The public form of the raw oplog entries. `claims` says whether the callers of the public

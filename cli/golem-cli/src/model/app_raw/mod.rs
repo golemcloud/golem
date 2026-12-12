@@ -1426,6 +1426,8 @@ pub struct LocalServer {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub data_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub observability: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub agent_filesystem_root: Option<PathBuf>,
 }
 

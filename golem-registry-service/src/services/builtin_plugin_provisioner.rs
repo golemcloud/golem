@@ -45,6 +45,7 @@ use uuid::Uuid;
 
 const SYSTEM_APP_NAME: &str = "golem-system";
 const SYSTEM_ENV_NAME: &str = "builtin-plugins";
+pub const BUILTIN_OTLP_EXPORTER_VERSION: &str = "1.5.8";
 
 struct BuiltinPluginDescriptor {
     component_name: &'static str,
@@ -67,7 +68,7 @@ static BUILTIN_PLUGINS: &[BuiltinPluginDescriptor] = &[BuiltinPluginDescriptor {
     component_name: "otlp:exporter",
     artifact_id: "otlp_exporter",
     plugin_name: "golem-otlp-exporter",
-    version: "1.5.8",
+    version: BUILTIN_OTLP_EXPORTER_VERSION,
     description: "Built-in OTLP exporter oplog processor plugin",
 }];
 
