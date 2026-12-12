@@ -5,6 +5,7 @@ use golem_rust::bindings::golem::api::context::{AttributeValue, current_context,
 use golem_rust::bindings::wasi::config::store as wasi_config;
 use golem_rust::bindings::wasi::keyvalue::eventual::{Bucket, OutgoingValue, get, set};
 use golem_rust::retry::{NamedPolicy, Policy, set_named_policy};
+use golem_rust::secrets::GuestSecretHandle;
 use golem_rust::{
     ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, PromiseId, SchemaValue, Uuid,
     WireSchema, agent_definition, agent_implementation, encode_schema_value, oplog_commit,
@@ -1856,6 +1857,7 @@ pub trait RpcCounter {
     fn get_value(&self) -> u64;
     fn get_args(&self) -> Vec<String>;
     fn get_env(&self) -> Vec<(String, String)>;
+    async fn probe_secret_reveal(&self, secret: GuestSecretHandle) -> Result<(), String>;
 }
 
 struct RpcCounterImpl {
@@ -1891,6 +1893,16 @@ impl RpcCounter for RpcCounterImpl {
 
     fn get_env(&self) -> Vec<(String, String)> {
         std::env::vars().collect()
+    }
+
+    async fn probe_secret_reveal(&self, secret: GuestSecretHandle) -> Result<(), String> {
+        let graph = golem_rust::schema::try_into_schema_graph::<String>().unwrap();
+        let expected = golem_rust::encode_schema_graph(&graph).unwrap();
+        let borrowed = secret.borrow_handle().expect("secret handle must be owned");
+        golem_rust::bindings::golem::secrets::reveal::reveal(&borrowed, expected)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
     }
 }
 
