@@ -96,18 +96,18 @@ trait RegionWorker extends BaseAgent {
 class CoordinatorImpl() extends Coordinator {
   override def dispatchAndCollect(regions: List[String]): Future[List[String]] = {
     // Create one promise per child
-    val promiseIds = regions.map(_ => HostApi.createPromise())
+    Future.traverse(regions)(_ => HostApi.createPromise()).flatMap { promiseIds =>
+      // Fire-and-forget: trigger each child with its promise ID
+      val accepted = regions.zip(promiseIds).map { case (region, pid) =>
+        val child = RegionWorkerClient.upsert(region)
+        child.runReport.trigger(PromiseRef.fromHost(pid))
+      }
 
-    // Fire-and-forget: trigger each child with its promise ID
-    val accepted = regions.zip(promiseIds).map { case (region, pid) =>
-      val child = RegionWorkerClient.upsert(region)
-      child.runReport.trigger(PromiseRef.fromHost(pid))
-    }
-
-    // Observe dispatch failures before waiting on promises that may never complete.
-    Future.sequence(accepted).flatMap { _ =>
-      Future.traverse(promiseIds) { pid =>
-        HostApi.awaitPromiseJson[WorkResult](pid).map(_.value)
+      // Observe dispatch failures before waiting on promises that may never complete.
+      Future.sequence(accepted).flatMap { _ =>
+        Future.traverse(promiseIds) { pid =>
+          HostApi.awaitPromiseJson[WorkResult](pid).map(_.value)
+        }
       }
     }
   }
@@ -117,8 +117,7 @@ class CoordinatorImpl() extends Coordinator {
 class RegionWorkerImpl(private val region: String) extends RegionWorker {
   override def runReport(promise: PromiseRef): Future[Unit] = {
     val result = WorkResult(s"Report for $region: OK")
-    HostApi.completePromiseJson(promise.toHost, result)
-    Future.successful(())
+    HostApi.completePromiseJson(promise.toHost, result).map(_ => ())
   }
 }
 ```
@@ -178,8 +177,7 @@ override def fanOutWithErrors(items: List[String]): Future[(List[String], List[S
 import golem.HostApi
 import golem.HostApi.{ForkResult, PromiseId}
 
-override def parallelCompute(): Future[String] = {
-  val promiseId = HostApi.createPromise()
+override def parallelCompute(): Future[String] = HostApi.createPromise().flatMap { promiseId =>
 
   HostApi.fork() match {
     case ForkResult.Original(_) =>
@@ -192,8 +190,7 @@ override def parallelCompute(): Future[String] = {
     case ForkResult.Forked(_) =>
       // Do work in the forked copy
       val result = "forked-result"
-      HostApi.completePromise(promiseId, result.getBytes("UTF-8"))
-      Future.successful("forked done") // Only seen by the forked agent
+      HostApi.completePromise(promiseId, result.getBytes("UTF-8")).map(_ => "forked done") // Only seen by the forked agent
   }
 }
 ```
@@ -204,26 +201,21 @@ Fork multiple times for N-way parallelism:
 
 ```scala
 override def multiFork(n: Int): Future[List[String]] = {
-  val promiseIds = (0 until n).map(_ => HostApi.createPromise()).toList
-
-  for (i <- 0 until n) {
-    HostApi.fork() match {
-      case ForkResult.Original(_) =>
-        // Continue to next fork
-
-      case ForkResult.Forked(_) =>
-        // Each forked agent does its slice of work
-        val output = s"result-from-fork-$i"
-        HostApi.completePromise(promiseIds(i), output.getBytes("UTF-8"))
-        return Future.successful(Nil) // Forked agent exits here
+  Future.traverse((0 until n).toList)(_ => HostApi.createPromise()).flatMap { promiseIds =>
+    def runFork(i: Int): Future[List[String]] = {
+      if (i == n) {
+        Future.traverse(promiseIds) { pid =>
+          HostApi.awaitPromise(pid).map(bytes => new String(bytes, "UTF-8"))
+        }
+      } else HostApi.fork() match {
+        case ForkResult.Original(_) => runFork(i + 1)
+        case ForkResult.Forked(_) =>
+          val output = s"result-from-fork-$i"
+          HostApi.completePromise(promiseIds(i), output.getBytes("UTF-8")).map(_ => Nil)
+      }
     }
+    runFork(0)
   }
-
-  // Original agent collects all results
-  val futures = promiseIds.map { pid =>
-    HostApi.awaitPromise(pid).map(bytes => new String(bytes, "UTF-8"))
-  }
-  Future.sequence(futures)
 }
 ```
 

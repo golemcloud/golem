@@ -122,8 +122,8 @@ export const TsOverlapImpl = TsOverlap.implement({
     log: [] as string[],
   }),
   methods: {
-    createRelease() {
-      const release = createPromise();
+    async createRelease() {
+      const release = await createPromise();
       return {
         ...release,
         agentId: { ...release.agentId, uuid: Uuid.from(release.agentId.uuid) },

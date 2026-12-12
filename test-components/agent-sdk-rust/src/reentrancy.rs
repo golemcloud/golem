@@ -31,7 +31,7 @@ pub struct Hop {
 pub trait SerialHop {
     fn new(name: String) -> Self;
 
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// Waits for `before`, forwards the call to `path[0]` (or, with an empty path, adds `amount`),
     /// waits for `after`, and returns the outcome: `ok:<total>` from the hop that added, or
@@ -91,7 +91,7 @@ pub trait SerialHopPeeker {
 pub trait SharedHop {
     fn new(name: String) -> Self;
 
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// See `SerialHop::route`.
     async fn route(
@@ -332,8 +332,8 @@ impl SerialHop for SerialHopImpl {
         Self(HopState::new(name, false))
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn route(
@@ -399,8 +399,8 @@ impl SharedHop for SharedHopImpl {
         Self(HopState::new(name, true))
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn route(

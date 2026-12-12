@@ -13,8 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use golem_common::model::oplog::ReplayStep;
-use golem_common::model::oplog::payload::public_egress::host_request_to_public_value;
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// Begins a durable call.
     ///
@@ -94,14 +92,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
     }
 
-    pub(crate) async fn start_with_agent_authority<Ctx: WorkerCtx>(
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        request: Pair::Req,
-        function_type: DurableFunctionType,
-    ) -> wasmtime::Result<Self> {
-        Self::start_inner(ctx, request, function_type, true).await
-    }
-
     pub(crate) async fn start_with_agent_authority_capture<Ctx: WorkerCtx, T>(
         ctx: &mut DurableWorkerCtx<Ctx>,
         request: Pair::Req,
@@ -120,23 +110,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             ResolvedCall::Replay(handle) => handle,
         };
         Ok((handle, captured))
-    }
-
-    async fn start_inner<Ctx: WorkerCtx>(
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        request: Pair::Req,
-        function_type: DurableFunctionType,
-        requires_agent_authority: bool,
-    ) -> wasmtime::Result<Self> {
-        let begun = Self::begin_inner(ctx, function_type, requires_agent_authority).await?;
-        let resolved = match begun.resolve(ctx).await {
-            Ok(resolved) => resolved,
-            Err(error) => return Err(with_actual_request(error, request.into()).into()),
-        };
-        match resolved {
-            ResolvedCall::Live(begun) => Ok(begun.start_live(ctx, request).await?),
-            ResolvedCall::Replay(handle) => Ok(handle),
-        }
     }
 
     pub(crate) async fn start_prepared_context<T, D, Ctx, F>(
@@ -1291,86 +1264,4 @@ fn start_write_error(err: crate::services::oplog::OplogError) -> WorkerExecutorE
             "failed to serialize and store durable call request: {err}"
         )),
     }
-}
-
-/// `error` with `request` as the request of the call that the replay made, when `error` is a
-/// replay divergence whose actual step is a host call without a request. The direct path builds
-/// its request before it claims the recorded `Start`.
-fn with_actual_request(error: WorkerExecutorError, request: HostRequest) -> WorkerExecutorError {
-    match error {
-        WorkerExecutorError::UnexpectedOplogEntry { mut divergence } => {
-            if let ReplayStep::HostCall(call) = &mut divergence.actual
-                && call.request.is_none()
-                && call.carries_request
-            {
-                call.request = host_request_to_public_value(request).ok().map(Box::new);
-            }
-            WorkerExecutorError::UnexpectedOplogEntry { divergence }
-        }
-        error => error,
-    }
-}
-
-#[cfg(test)]
-#[test_r::test]
-fn actual_replay_request_redacts_substitution_metadata() {
-    use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::oplog::payload::types::{
-        SecretSubstitution, SecretSubstitutionLocation, SerializableWebsocketReconstructionPolicy,
-    };
-    use golem_common::model::oplog::{
-        HostRequestWebsocketConnect, ReplayDivergence, ReplayHostCall,
-    };
-    use golem_common::schema::SchemaValue;
-    use golem_common::schema::schema_value::SecretOwner;
-
-    let request = HostRequestWebsocketConnect {
-        url: "wss://example.com/socket".into(),
-        headers: None,
-        reconstruction_policy: SerializableWebsocketReconstructionPolicy::ReportConnectionLoss,
-        substitutions: vec![SecretSubstitution {
-            environment_id: EnvironmentId::new(),
-            owner: SecretOwner::Tool {
-                tool_name: "not-public".into(),
-            },
-            secret_id: uuid::Uuid::from_u128(90),
-            path: vec!["github".into(), "u1".into()],
-            revision: 7_u64.try_into().unwrap(),
-            location: SecretSubstitutionLocation::Header("authorization".into()),
-            auth: None,
-            deployment_revision: Some(12_u64.try_into().unwrap()),
-        }],
-    };
-    let error = WorkerExecutorError::UnexpectedOplogEntry {
-        divergence: Box::new(ReplayDivergence {
-            oplog_index: OplogIndex::INITIAL,
-            expected: ReplayStep::described("other call"),
-            actual: ReplayStep::HostCall(ReplayHostCall {
-                function_name: HostFunctionName::WebsocketClientConnect.to_string(),
-                durable_function_type: DurableFunctionType::WriteRemote.into(),
-                parent_start_index: None,
-                invocation_id: None,
-                observational_owner: None,
-                carries_request: true,
-                request: None,
-            }),
-            mismatched: Vec::new(),
-            replay_start: None,
-        }),
-    };
-    let WorkerExecutorError::UnexpectedOplogEntry { divergence } =
-        with_actual_request(error, request.into())
-    else {
-        panic!("expected a replay divergence")
-    };
-    let ReplayStep::HostCall(call) = divergence.actual else {
-        panic!("expected actual host call")
-    };
-    let actual = call.request.unwrap();
-    assert!(
-        matches!(actual.value(), SchemaValue::Record { fields } if fields.len() == 4
-        && fields[0] == SchemaValue::String("wss://example.com/socket".into())
-        && fields[3] == SchemaValue::List { elements: vec![SchemaValue::String("‹secret github.u1 r7›".into())] })
-    );
-    assert!(!format!("{:?}", actual.graph()).contains("SecretSubstitution"));
 }

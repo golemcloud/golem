@@ -60,6 +60,7 @@ wasmtime::component::bindgen!({
         "golem:agent/durable-streams.[method]durable-stream-reader.read": store | async | trappable,
         "golem:agent/durable-streams.[method]durable-stream-writer.append": store | async | trappable,
         "golem:api/host.create-promise": concurrent | trappable,
+        "golem:api/host.complete-promise": concurrent | trappable,
         "golem:websocket/client.[static]websocket-connection.connect": concurrent | trappable,
         "golem:websocket/client.[method]websocket-connection.send": concurrent | trappable,
         "golem:websocket/client.[method]websocket-connection.close": concurrent | trappable,

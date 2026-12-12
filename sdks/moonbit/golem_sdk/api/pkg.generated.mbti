@@ -12,9 +12,9 @@ import {
 // Values
 pub async fn await_promise(@types.PromiseId) -> Bytes
 
-pub fn complete_promise(@types.PromiseId, Bytes) -> Bool
+pub async fn complete_promise(@types.PromiseId, Bytes) -> Bool
 
-pub fn create_promise() -> @types.PromiseId
+pub async fn create_promise() -> @types.PromiseId
 
 pub fn[Request : @schema.IntoSchema, Response : @schema.IntoSchema + @schema.FromSchema] durable(String, String, DurableFunctionType, Request, forced_commit? : Bool, () -> Response) -> Response raise
 

@@ -287,18 +287,18 @@ object HostApi {
 
   type PromiseId = AgentHostApi.PromiseIdLiteral
 
-  def createPromise(): PromiseId =
-    AgentHostApi.createPromise()
+  def createPromise(): Future[PromiseId] =
+    golem.FutureInterop.fromPromise(AgentHostApi.createPromise())
 
   /** Completes a promise with a binary payload. */
-  def completePromise(promiseId: PromiseId, data: Array[Byte]): Boolean =
-    AgentHostApi.completePromise(promiseId, toUint8Array(data))
+  def completePromise(promiseId: PromiseId, data: Array[Byte]): Future[Boolean] =
+    golem.FutureInterop.fromPromise(AgentHostApi.completePromise(promiseId, toUint8Array(data)))
 
   /**
    * Low-level completion using `Uint8Array` (internal; prefer `Array[Byte]`).
    */
-  private[golem] def completePromiseRaw(promiseId: PromiseId, data: Uint8Array): Boolean =
-    AgentHostApi.completePromise(promiseId, data)
+  private[golem] def completePromiseRaw(promiseId: PromiseId, data: Uint8Array): Future[Boolean] =
+    golem.FutureInterop.fromPromise(AgentHostApi.completePromise(promiseId, data))
 
   /**
    * Awaits a promise completion and returns the payload bytes.
@@ -337,7 +337,7 @@ object HostApi {
   def completePromiseJson[A](
     promiseId: PromiseId,
     value: A
-  )(implicit schema: Schema[A]): Boolean = {
+  )(implicit schema: Schema[A]): Future[Boolean] = {
     val codec = jsonCodec[A](rejectExtraFields = false)
     completePromise(promiseId, codec.encode(value))
   }
@@ -354,16 +354,21 @@ object HostApi {
    *
    * Usage:
    * {{{
-   *   val webhook = HostApi.createWebhook()
-   *   // Send webhook.url to an external service
-   *   val data = webhook.await().map(_.json[MyType]())
+   *   val data = HostApi.createWebhook().flatMap { webhook =>
+   *     // Send webhook.url to an external service
+   *     webhook.await().map(_.json[MyType]())
+   *   }
    * }}}
    */
-  def createWebhook(): WebhookHandler = {
-    val promiseId  = AgentHostApi.createPromise()
-    val webhookUrl = AgentHostApi.createWebhook(promiseId)
-    new WebhookHandler(webhookUrl, promiseId)
-  }
+  def createWebhook(): Future[WebhookHandler] =
+    createPromise().flatMap { promiseId =>
+      AgentHostApi
+        .createWebhook(promiseId)
+        .toFuture
+        .map { webhookUrl =>
+          new WebhookHandler(webhookUrl, promiseId)
+        }(golem.concurrent.GolemExecutionContext.global)
+    }(golem.concurrent.GolemExecutionContext.global)
 
   /**
    * A handle to a pending webhook. Provides the webhook URL and methods to

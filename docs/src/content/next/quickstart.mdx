@@ -349,7 +349,7 @@ empty, repeat the list command. Restart only after the list contains the workflo
 ```typescript
 // src/workflow-agent.ts (excerpt)
 async start({ approver }) {
-  const approvalPromiseId = createPromise();
+  const approvalPromiseId = await createPromise();
 
   await HumanAgent.client.upsert({ username: approver }).requestApproval({
     workflowId: this.workflowId,
@@ -438,7 +438,7 @@ The original invocation returns `"Workflow report-q3 was approved"`.
 ```rust
 // src/workflow_agent.rs (excerpt)
 async fn start(&mut self, approver: String) -> String {
-    let approval_promise_id = create_promise();
+    let approval_promise_id = create_promise().await;
 
     let mut approver = HumanAgentClient::upsert(approver);
     approver

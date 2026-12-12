@@ -292,7 +292,7 @@ impl ClockRace for ClockRaceImpl {
     }
 
     async fn race_promise_and_p3_sleep(&self, secs: u64) -> Result<String, ClockRaceError> {
-        let promise_id = golem_rust::create_promise();
+        let promise_id = golem_rust::create_promise().await;
         let promise = async {
             golem_rust::await_promise(&promise_id).await;
             "promise".to_string()
@@ -1895,7 +1895,7 @@ async fn wait_at_promise_checkpoint(name: &str) {
     use golem_rust::wasip3::http::{client, types};
     use golem_rust::wasip3::{wit_future, wit_stream};
 
-    let promise = golem_rust::create_promise();
+    let promise = golem_rust::create_promise().await;
     let port = std::env::var("PROVIDER_PROMISE_CHECKPOINT_PORT")
         .expect("provider promise checkpoint port is configured");
     let headers = types::Fields::from_list(&[]).expect("valid checkpoint fields");

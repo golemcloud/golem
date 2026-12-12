@@ -15,9 +15,9 @@ All functions are on the `golem.HostApi` object:
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `createPromise` | `(): PromiseId` | Creates a new promise and returns its ID |
+| `createPromise` | `(): Future[PromiseId]` | Creates a new promise and returns its ID |
 | `awaitPromise` | `(id: PromiseId): Future[Array[Byte]]` | Awaits promise completion (async Future) |
-| `completePromise` | `(id: PromiseId, data: Array[Byte]): Boolean` | Completes a promise with raw bytes |
+| `completePromise` | `(id: PromiseId, data: Array[Byte]): Future[Boolean]` | Completes a promise with raw bytes |
 
 ### JSON Helpers (Schema-based)
 
@@ -26,7 +26,7 @@ For structured data, use the JSON variants which require an implicit `zio.blocks
 | Method | Signature |
 |--------|-----------|
 | `awaitPromiseJson[A]` | `(id: PromiseId, rejectExtraFields: Boolean = false)(implicit Schema[A]): Future[A]` |
-| `completePromiseJson[A]` | `(id: PromiseId, value: A)(implicit Schema[A]): Boolean` |
+| `completePromiseJson[A]` | `(id: PromiseId, value: A)(implicit Schema[A]): Future[Boolean]` |
 
 ## Imports
 
@@ -43,11 +43,10 @@ import zio.blocks.schema.Schema
 ### 1. Create a Promise and Await Its Future
 
 ```scala
-val promiseId = HostApi.createPromise()
-// Pass promiseId to an external system...
-
-// Awaiting can suspend the durable agent after the suspension policy delay
-val data: Future[Array[Byte]] = HostApi.awaitPromise(promiseId)
+val data: Future[Array[Byte]] = HostApi.createPromise().flatMap { promiseId =>
+  // Pass promiseId to an external system before awaiting its completion.
+  HostApi.awaitPromise(promiseId)
+}
 ```
 
 ### 2. Create a Promise and Wait with JSON Decoding
@@ -55,16 +54,17 @@ val data: Future[Array[Byte]] = HostApi.awaitPromise(promiseId)
 ```scala
 case class Decision(status: String) derives Schema
 
-val promiseId = HostApi.createPromise()
-val decision: Future[Decision] = HostApi.awaitPromiseJson[Decision](promiseId)
+val decision: Future[Decision] = HostApi.createPromise().flatMap { promiseId =>
+  HostApi.awaitPromiseJson[Decision](promiseId)
+}
 ```
 
 ### 3. Complete a Promise from Another Agent
 
 ```scala
-HostApi.completePromise(promiseId, "approved".getBytes)
+val completed: Future[Boolean] = HostApi.completePromise(promiseId, "approved".getBytes)
 // Or with JSON:
-HostApi.completePromiseJson(promiseId, Decision("approved"))
+val completedJson: Future[Boolean] = HostApi.completePromiseJson(promiseId, Decision("approved"))
 ```
 
 ## PromiseId Structure
@@ -103,22 +103,22 @@ trait WorkflowAgent extends BaseAgent {
 class WorkflowAgentImpl(private val name: String) extends WorkflowAgent {
   override def startApproval(): Future[String] = {
     // 1. Create a promise
-    val promiseId = HostApi.createPromise()
+    HostApi.createPromise().flatMap { promiseId =>
+      // Publish the identity before waiting (replace with your notification integration).
+      val agentId     = JsAgentId.toAgentId(promiseId.agentId)
+      val fingerprint = JsUuid.toUuid(promiseId.fingerprint)
+      println(
+        s"Approval for $name: agent $agentId, " +
+          s"fingerprint $fingerprint, oplog index ${promiseId.oplogIdx}"
+      )
 
-    // Publish the identity before waiting (replace with your notification integration).
-    val agentId     = JsAgentId.toAgentId(promiseId.agentId)
-    val fingerprint = JsUuid.toUuid(promiseId.fingerprint)
-    println(
-      s"Approval for $name: agent $agentId, " +
-        s"fingerprint $fingerprint, oplog index ${promiseId.oplogIdx}"
-    )
-
-    // 3. Wait for external completion
-    HostApi.awaitPromiseJson[Decision](promiseId).map { decision =>
-      if (decision.status == "approved")
-        s"Workflow $name approved ✅"
-      else
-        s"Workflow $name rejected ❌"
+      // 3. Wait for external completion
+      HostApi.awaitPromiseJson[Decision](promiseId).map { decision =>
+        if (decision.status == "approved")
+          s"Workflow $name approved ✅"
+        else
+          s"Workflow $name rejected ❌"
+      }
     }
   }
 }

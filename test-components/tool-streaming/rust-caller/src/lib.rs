@@ -614,6 +614,7 @@ async fn cancel_run_then_receive(mode: String, websocket_url: String) -> String 
     let result = raw_result(&invocation).await;
     let connection =
         golem_rust::websocket::WebsocketConnection::connect(&websocket_url, None, None)
+            .await
             .expect("connect the WebSocket after the cancelled result");
     let received = connection
         .receive_with_timeout(0)
@@ -886,7 +887,7 @@ pub trait ToolStreamingCaller {
     async fn produce_typed_input(&self, decorated: bool) -> Vec<TypedInputEvidence>;
     async fn cancel_typed_input(&self) -> bool;
     async fn native_modes_stream_cancel_overlap(&self) -> Vec<String>;
-    fn native_veto_gate(&self) -> golem_rust::PromiseId;
+    async fn native_veto_gate(&self) -> golem_rust::PromiseId;
     async fn native_veto_with_long_clock(&self, gate: golem_rust::PromiseId) -> Vec<String>;
     async fn sqlite_scenario(&self, scenario: String) -> Vec<String>;
     async fn native_effect_count(&self) -> String;
@@ -1543,7 +1544,7 @@ async fn wait_at_promise_checkpoint(name: &str) {
     use golem_rust::wasip3::http::{client, types};
     use golem_rust::wasip3::{wit_future, wit_stream};
 
-    let promise = golem_rust::create_promise();
+    let promise = golem_rust::create_promise().await;
     let port = std::env::var("CALLER_PROMISE_CHECKPOINT_PORT")
         .expect("caller promise checkpoint port is configured");
     let headers = types::Fields::from_list(&[]).expect("valid checkpoint fields");
@@ -3782,8 +3783,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         matches!(raw_result(&result).await, Err(ToolRpcError::Cancelled))
     }
 
-    fn native_veto_gate(&self) -> golem_rust::PromiseId {
-        golem_rust::create_promise()
+    async fn native_veto_gate(&self) -> golem_rust::PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn sqlite_scenario(&self, scenario: String) -> Vec<String> {

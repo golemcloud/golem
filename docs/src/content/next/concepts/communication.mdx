@@ -147,7 +147,7 @@ A **promise** is a durable slot that an agent creates (`createPromise`) and wait
 ```typescript
 // Excerpt: ReportAgent waits for a manager's approval
 const webhook = createWebhook();
-await sendApprovalEmail(webhook.getUrl()); // your own function
+await sendApprovalEmail(await webhook.getUrl()); // your own function
 const payload = await webhook; // the agent is suspended here
 const decision = payload.json();
 ```
@@ -164,7 +164,7 @@ const decision = payload.json();
   <Tabs.Tab>
 ```rust
 // Excerpt: ReportAgent waits for a manager's approval
-let webhook = create_webhook().unwrap();
+let webhook = create_webhook().await.unwrap();
 send_approval_email(webhook.url()).await; // your own function
 let payload = webhook.await; // the agent is suspended here
 let decision: serde_json::Value = payload.json().unwrap();
@@ -175,8 +175,8 @@ let decision: serde_json::Value = payload.json().unwrap();
 // Excerpt: ReportAgent waits for a manager's approval
 final case class Approval(approved: Boolean, comment: String) derives Schema
 
-val webhook = HostApi.createWebhook()
 for {
+  webhook  <- HostApi.createWebhook()
   _        <- sendApprovalEmail(webhook.url) // your own function
   payload  <- webhook.await() // the agent is suspended here
   decision  = payload.json[Approval]()
