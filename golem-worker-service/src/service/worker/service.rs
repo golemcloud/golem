@@ -15487,13 +15487,14 @@ mod tests {
                 )
             };
 
-            // A bare asterisk, an escape that escape_file_path does not give, and a name that is
-            // not UTF-8.
+            // A bare asterisk, an escape that escape_file_path does not give, a name that is not
+            // UTF-8, and a raw path that a read refuses.
             for escaped in [
                 "/logs/a*b.log",
                 "/logs/*",
                 "/logs/\\x41",
                 "/logs/bad\\xff.log",
+                "/logs/bad\\x00.log",
             ] {
                 let path = CanonicalFilePath::from_abs_str(escaped).unwrap();
                 let listed = harness
