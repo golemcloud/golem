@@ -138,9 +138,12 @@ impl FaultMatrixFixture for FaultMatrixFixtureImpl {
                     return;
                 }
             }
-            let error = golem_rust::schema::try_into_typed_schema_value(&"the producer failed".to_string())
-                .expect("a string has a schema");
-            let _ = writer.finish(Err(StreamError::Failed(Box::new(error)))).await;
+            let error =
+                golem_rust::schema::try_into_typed_schema_value(&"the producer failed".to_string())
+                    .expect("a string has a schema");
+            let _ = writer
+                .finish(Err(StreamError::Failed(Box::new(error))))
+                .await;
         });
         output
     }
@@ -171,7 +174,7 @@ impl FaultMatrixFixture for FaultMatrixFixtureImpl {
             }
             let _ = writer.close().await;
         });
-        let target = FaultMatrixFixtureClient::upsert(target);
+        let target = FaultMatrixFixtureClient::upsert(target).await;
         if keep >= count {
             target.consume(input).await
         } else {
@@ -188,6 +191,7 @@ impl FaultMatrixFixture for FaultMatrixFixtureImpl {
         gate: PromiseId,
     ) -> Vec<u32> {
         FaultMatrixFixtureClient::upsert(target)
+            .await
             .produce(run, count, pause_after, gate)
             .await
             .collect()

@@ -1004,6 +1004,195 @@ async fn scope_cards_are_delivered_by_awaited_rpc_and_removed_at_end(
     Ok(())
 }
 
+#[test]
+#[timeout("3m")]
+async fn rpc_upsert_keeps_its_lent_scope_when_the_prelude_outlives_export_return(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_worker_executor_test_utils::ComponentServiceOutage;
+    let outage = Arc::new(ComponentServiceOutage::default());
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, TestContext::new(last_unique_id), |overrides| {
+        overrides.with_component_service_outage(&outage)
+    })
+    .await?;
+    // Only the lent scope lets the borrower create agents: its own initial card has no `agent`
+    // grant, and the lender's initial card can derive the scope card.
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .update_agent_provision_config("ScopeCardAgent", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .retain(|grant| !matches!(grant, PolymorphicPermissionPattern::Agent(_)));
+        })
+        .grant("GolemHostApi", scope_card_initial_permissions())
+        .store()
+        .await?;
+    authority.add_card(initial_card(&component, "ScopeCardAgent")?);
+    let lender = agent_key!("GolemHostApi", "upsert-scope-lender");
+    let (_, lender_worker) = start_card_agent(&executor, &authority, &component, &lender).await?;
+    let borrower_name = "upsert-scope-borrower";
+    let borrower = agent_key!("ScopeCardAgent", borrower_name);
+    let borrower_worker = executor
+        .start_agent(&component.id, borrower.clone())
+        .await?;
+    let mut promises = Vec::new();
+    for _ in 0..4 {
+        promises.push(
+            executor
+                .invoke_and_await_typed::<PromiseId>(
+                    &component,
+                    &borrower,
+                    "create_release_promise",
+                    data_value!(),
+                )
+                .await?,
+        );
+    }
+    let [begin, discard, ready, never]: [PromiseId; 4] = promises.try_into().unwrap();
+    let witness_name = "upsert-scope-witness";
+    let witness = executor.keyed_agent_id(
+        component.environment_id,
+        &agent_key!("GolemHostApi", witness_name),
+    )?;
+
+    let mut output = executor
+        .make_worker_log_event_stream(&borrower_worker)
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let params = data_value!(
+        borrower_name,
+        witness_name,
+        begin.clone(),
+        discard.clone(),
+        format!("{TEST_ENVIRONMENT_OWNER}/*/*")
+    );
+    let request = executor
+        .invocation(&component, "lend_rpc_scope_for_upsert")
+        .on_agent(&lender_worker)
+        .with_component_id()
+        .input(params.clone())?
+        .idempotency_key(&key)
+        .with_request_key()
+        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
+        .build()?;
+    executor.invoke_agent_session(request).await?;
+    output
+        .wait_for_stdout("waiting to begin scoped upsert\n", GATE_TIMEOUT)
+        .await?;
+    let gate = outage.gate_cached_metadata();
+    executor
+        .complete_promise(&component.environment_id, &begin, vec![])
+        .await?;
+    within(GATE_TIMEOUT, "scoped upsert prelude", gate.entered).await??;
+    executor.commit_oplog(&borrower_worker.agent_id).await?;
+    let prefix = executor
+        .get_oplog(&borrower_worker, OplogIndex::INITIAL)
+        .await?;
+    assert!(
+        prefix.starts_of(RPC_UPSERT).is_empty(),
+        "the held prelude precedes connection admission"
+    );
+    let prelude = prefix
+        .starts_of("golem::rpc::wasm-rpc::resolve-agent-type")
+        .last()
+        .unwrap()
+        .oplog_index;
+    let original_invocation = prefix
+        .method_starts("upsert_before_return")
+        .last()
+        .unwrap()
+        .oplog_index;
+    executor
+        .complete_promise(&component.environment_id, &discard, vec![])
+        .await?;
+    let result = within(
+        GATE_TIMEOUT,
+        "scoped export returns before preparation completes",
+        executor.invoke_and_await_agent_by_id(
+            &component,
+            &lender_worker,
+            Some(&key),
+            "lend_rpc_scope_for_upsert",
+            params,
+        ),
+    )
+    .await??
+    .into_typed::<Option<Result<(), String>>>()?;
+    assert_eq!(result, None);
+    executor.commit_oplog(&borrower_worker.agent_id).await?;
+    let returned = executor
+        .get_oplog(&borrower_worker, OplogIndex::INITIAL)
+        .await?;
+    assert!(returned.call(prelude).ends.is_empty());
+    assert!(returned.starts_of(RPC_UPSERT).is_empty());
+    let _ = gate.release.send(());
+    executor
+        .wait_for_status(&borrower_worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    assert!(
+        executor.get_worker_metadata_opt(&witness).await?.is_some(),
+        "the retained pre-return upsert must create its target under the lent scope"
+    );
+    let history = executor
+        .get_oplog(&borrower_worker, OplogIndex::INITIAL)
+        .await?;
+    let starts = history.starts_of(RPC_UPSERT);
+    assert_eq!(starts.len(), 1);
+    let start = starts[0];
+    let PublicOplogEntry::Start(entry) = &start.entry else {
+        unreachable!()
+    };
+    assert_eq!(
+        entry.invocation_id.as_ref().map(|id| id.anchor),
+        Some(original_invocation)
+    );
+    let call = history.call(start.oplog_index);
+    assert!(
+        call.end_response::<HostResponseGolemRpcCreate>()?
+            .result
+            .is_ok()
+    );
+    assert_eq!(call.ends.len(), 1);
+    assert_eq!(call.discards.len(), 1);
+    assert!(call.deliveries.is_empty());
+    assert!(call.cancellations.is_empty());
+
+    // Without the lent scope the borrower may not create agents.
+    executor
+        .complete_promise(&component.environment_id, &ready, vec![])
+        .await?;
+    let control_name = "upsert-scope-control-witness";
+    let control = executor.keyed_agent_id(
+        component.environment_id,
+        &agent_key!("GolemHostApi", control_name),
+    )?;
+    let denial = executor
+        .invoke_and_await_typed::<Option<Result<(), String>>>(
+            &component,
+            &borrower,
+            "upsert_before_return",
+            data_value!(control_name, ready, never),
+        )
+        .await?
+        .expect("the control has no completed discard signal");
+    assert_guest_error(
+        &denial,
+        denied,
+        "without the lent scope upsert must be denied",
+    );
+    assert!(executor.get_worker_metadata_opt(&control).await?.is_none());
+    Ok(())
+}
+
 /// The export's return cuts off the lent scope card: a call the callee makes before it returns
 /// lists the card, and background work that runs right after `task.return` no longer does. The
 /// recorded history replays after a real executor restart, and a new invocation on the
@@ -3097,6 +3286,135 @@ async fn outbound_rpc_denial_replays_without_activating_the_target(
         1,
         "replay must consume the recorded denial without appending another creation decision"
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn rpc_upsert_observes_revocation_during_its_type_prelude(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_worker_executor_test_utils::ComponentServiceOutage;
+    let outage = Arc::new(ComponentServiceOutage::default());
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, TestContext::new(last_unique_id), |overrides| {
+        overrides.with_component_service_outage(&outage)
+    })
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let caller = agent_key!("GolemHostApi", "upsert-revoked-during-prelude");
+    let (root, worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
+    let target = executor.keyed_agent_id(
+        component.environment_id,
+        &agent_key!("GolemHostApi", "upsert-revoked-target"),
+    )?;
+    let gate = outage.gate_cached_metadata();
+    let key = IdempotencyKey::fresh();
+    let params = data_value!("GolemHostApi", "upsert-revoked-target", "get_self_uri");
+    let request = executor
+        .invocation(&component, "outbound_agent_rpc_invoke_and_await_result")
+        .on_agent(&worker)
+        .with_component_id()
+        .input(params.clone())?
+        .idempotency_key(&key)
+        .with_request_key()
+        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
+        .build()?;
+    executor.invoke_agent_session(request).await?;
+    within(GATE_TIMEOUT, "upsert type prelude", gate.entered).await??;
+    executor.commit_oplog(&worker.agent_id).await?;
+    let prefix = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        prefix
+            .starts_of("golem::rpc::wasm-rpc::resolve-agent-type")
+            .len(),
+        1
+    );
+    assert!(prefix.starts_of(RPC_UPSERT).is_empty());
+    revoke_and_queue(&executor, &authority, &worker, root).await?;
+    let _ = gate.release.send(());
+    let result = executor
+        .invoke_and_await_agent_by_id(
+            &component,
+            &worker,
+            Some(&key),
+            "outbound_agent_rpc_invoke_and_await_result",
+            params,
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?;
+    assert_guest_error(
+        &result,
+        denied,
+        "revocation during preparation must deny upsert",
+    );
+    assert!(executor.get_worker_metadata_opt(&target).await?.is_none());
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let starts = history.starts_of(RPC_UPSERT);
+    assert_eq!(starts.len(), 1);
+    let response = history
+        .call(starts[0].oplog_index)
+        .end_response::<HostResponseGolemRpcCreate>()?;
+    assert!(matches!(
+        response.result,
+        Err(SerializableRpcError::Denied { .. })
+    ));
+    assert!(history.starts_of(RPC_INVOKE_AND_AWAIT).is_empty());
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn rpc_upsert_rejects_invalid_preludes_without_connection(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let caller = agent_key!("GolemHostApi", "upsert-invalid-preludes");
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
+    for (name, expected) in [
+        ("UnknownUpsertType", "InvalidType"),
+        ("TcpGc", "InvalidInput"),
+    ] {
+        let result = executor
+            .invoke_and_await_typed::<Result<(), String>>(
+                &component,
+                &caller,
+                "outbound_agent_rpc_invoke_and_await_result",
+                data_value!(name, "missing-early-argument", "get_self_uri"),
+            )
+            .await?;
+        assert_guest_error(&result, |error| error.contains(expected), expected);
+    }
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(history.starts_of(RPC_UPSERT).is_empty());
+    let preludes = history.starts_of("golem::rpc::wasm-rpc::resolve-agent-type");
+    assert_eq!(preludes.len(), 2);
+    for prelude in preludes {
+        let call = history.call(prelude.oplog_index);
+        assert_eq!(call.ends.len(), 1);
+        assert_eq!(call.deliveries.len(), 1);
+        assert!(call.discards.is_empty());
+    }
     Ok(())
 }
 

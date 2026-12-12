@@ -50,8 +50,8 @@ use crate::durable_host::durability::{
     ClassifiedHostError, CustomBeginLifecycle, CustomInvocationScope, DurabilityHost,
     DurableCallTrapContext, DurableCallTrapError, DurableExecutionState, GuestTaskContext,
     HostFailureKind, InFunctionRetryController, InFunctionRetryHost, InternalRetryResult,
-    SemanticTrapRetryOverride, TaskRetryContext, TerminalCallError, mark_durable_call_trap_context,
-    semantic_trap_retry_override_error, try_trigger_host_trap_retry,
+    TaskRetryContext, TerminalCallError, mark_durable_call_trap_context,
+    try_trigger_host_trap_retry,
 };
 use crate::durable_host::durable_session::DroppedDurableInput;
 use crate::durable_host::replay_state::{ReplayState, ReplayToLiveRole};

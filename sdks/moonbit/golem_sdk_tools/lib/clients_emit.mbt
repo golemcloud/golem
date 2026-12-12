@@ -316,7 +316,7 @@ fn emit_client(
     )
   }
   buf.write_string(
-    "pub fn \{client}::upsert(\{ctor_sig}) -> \{client} raise {\n",
+    "pub async fn \{client}::upsert(\{ctor_sig}) -> \{client} {\n",
   )
   buf.write_string("  let constructor_input = \{ctor_input}\n")
   buf.write_string(

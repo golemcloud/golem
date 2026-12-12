@@ -17,26 +17,20 @@ use super::{
     RpcTargetActivation, WasmRpcEntry, WasmRpcEntryPayload, WasmRpcTargetActivation,
     classified_host_error, classify_rpc_error, install_embedded_span, restore_embedded_span,
 };
-use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::IdempotencyKeyPosition;
-use crate::durable_host::authorization::targets::{agent_method_target, agent_target};
+use crate::durable_host::authorization::targets::agent_method_target;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::NotCancellable;
 use crate::durable_host::concurrent::ResolvedCall;
 use crate::durable_host::concurrent::finish_span_in_memory;
 use crate::durable_host::with_import_access;
-use crate::preview2::golem::agent::host::RpcError;
 use crate::services::rpc::ReplayedDemand;
 use crate::services::rpc::Rpc;
 use crate::services::rpc::RpcDemand;
-use crate::services::rpc::RpcError as InternalRpcError;
 use crate::worker::target::{ResolvedTarget, unkeyed_target};
-use crate::workerctx::InvocationContextManagement;
 use crate::workerctx::WorkerCtx;
 use anyhow::Error;
-use futures::FutureExt;
-use futures::future::Either;
 use golem_common::base_model::agent::AgentMode;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::AgentId;
@@ -48,9 +42,9 @@ use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::InvocationFreshnessDisposition;
 use golem_common::model::caller::Caller;
+use golem_common::model::card::AgentVerb;
 use golem_common::model::card::owner::AgentOwnerLeafPattern;
 use golem_common::model::card::owner::AgentOwnerPattern;
-use golem_common::model::card::{AgentResourcePattern, AgentVerb};
 use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::AttributeValue;
@@ -59,44 +53,14 @@ use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::AttributeMap;
 use golem_common::model::oplog::DurableFunctionType;
-use golem_common::model::oplog::HostResponseGolemRpcCreate;
 use golem_common::model::oplog::SpanKind;
 use golem_common::model::oplog::SpanStarted;
-use golem_common::model::oplog::payload::HostRequestGolemRpcCreate;
 use golem_common::schema::agent::AgentTypeSchema;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use wasmtime::component::{Accessor, HasSelf, Resource};
-
-pub fn construct_ephemeral_wasm_rpc_resource<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    remote_agent_id: OwnedAgentId,
-    ephemeral: EphemeralRpcTarget,
-    env: Vec<(String, String)>,
-    config: Vec<AgentConfigEntryDto>,
-    span: Arc<InvocationContextSpan>,
-    remote_agent_type: Arc<AgentTypeSchema>,
-    remote_method_streams: Arc<BTreeMap<String, bool>>,
-    remote_owner: AgentOwnerPattern,
-    creation_index: Option<OplogIndex>,
-) -> anyhow::Result<Resource<WasmRpcEntry>> {
-    let remote_component_id = ephemeral.component_id;
-    Ok(ctx.table().push(WasmRpcEntry {
-        payload: Box::new(WasmRpcEntryPayload {
-            remote_agent_id,
-            ephemeral: Some(ephemeral),
-            span_id: span.span_id().clone(),
-            target_activation: WasmRpcTargetActivation::DeferredEphemeral { env, config },
-            remote_agent_type,
-            remote_component_id,
-            remote_method_streams,
-            remote_owner,
-            creation_index,
-        }),
-    })?)
-}
 
 /// The agent that one invocation of a client dispatches to: the client's agent, or for a client
 /// of an ephemeral agent type, the one-shot instance of the invocation.
@@ -178,134 +142,6 @@ impl RpcCallTarget {
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
         Ok((idempotency_key, remote_agent_id))
     }
-}
-
-pub async fn construct_wasm_rpc_resource<Ctx: WorkerCtx, F>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    mut handle: DurableCallSession<F, NotCancellable>,
-    binding: Box<ResolvedTarget>,
-    env: &[(String, String)],
-    config: Vec<AgentConfigEntryDto>,
-    span: Arc<InvocationContextSpan>,
-    remote_agent_type: Arc<AgentTypeSchema>,
-    remote_component_id: ComponentId,
-    remote_method_streams: Arc<BTreeMap<String, bool>>,
-    remote_owner: AgentOwnerPattern,
-    creation_index: Option<OplogIndex>,
-) -> anyhow::Result<Result<Resource<WasmRpcEntry>, RpcError>>
-where
-    F: golem_common::model::oplog::payload::HostPayloadPair<Resp = HostResponseGolemRpcCreate>,
-{
-    let target_environment_id = ctx.owned_agent_id.environment_id;
-    let remote_agent_id = binding.owned_agent_id.clone();
-    let rpc = ctx.rpc();
-    let created_by = ctx.created_by();
-    let agent_id = *ctx.agent_id();
-    let caller = ctx.outgoing_caller();
-    let stack = ctx.clone_as_inherited_stack(span.span_id());
-    let key = handle
-        .idempotency_key_position(ctx)
-        .derive(handle.start_index());
-    let auth_ctx = handle.agent_auth_ctx().clone();
-    let result = {
-        let creation = async {
-            let mut owner = remote_owner.clone();
-            let AgentOwnerPattern::Agent { agent, .. } = &mut owner else {
-                return Err(WorkerExecutorError::runtime(
-                    "invalid RPC resource owner pattern",
-                ));
-            };
-            *agent = AgentOwnerLeafPattern::agent(
-                remote_agent_id.agent_id,
-                Some(remote_agent_type.type_name.clone()),
-            );
-            auth_ctx
-                .authorize_permission(&agent_target(
-                    owner,
-                    AgentVerb::Invoke,
-                    AgentResourcePattern::Any,
-                ))
-                .map_err(|error| WorkerExecutorError::permission_denied(error.to_string()))?;
-            rpc.create_and_initialize(
-                *binding,
-                false,
-                created_by,
-                &agent_id,
-                env,
-                stack,
-                &caller,
-                config.clone(),
-                &auth_ctx,
-                key,
-            )
-            .await
-        };
-        let interrupt = ctx.create_interrupt_signal().map(Error::from);
-        tokio::pin!(creation);
-        match futures::future::select(creation, interrupt).await {
-            Either::Left((result, _)) => result,
-            Either::Right((error, _)) => return Err(handle.trap(error)),
-        }
-    };
-    let demand = match result {
-        Ok(demand) => demand,
-        Err(
-            error @ (WorkerExecutorError::AgentCreationFailed { .. }
-            | WorkerExecutorError::PermissionDenied { .. }
-            | WorkerExecutorError::AgentNotFound { .. }
-            | WorkerExecutorError::AgentKeyCollision { .. }
-            | WorkerExecutorError::InvalidRequest { .. }),
-        ) => {
-            let error = InternalRpcError::from(error);
-            let finished = super::rpc_span_finished::<()>(span.span_id(), &Err(error.clone()));
-            handle
-                .complete_with_span(
-                    ctx,
-                    HostResponseGolemRpcCreate {
-                        result: Err(error.clone().into()),
-                        target_environment_id,
-                    },
-                    finished,
-                )
-                .await?;
-            finish_span_in_memory(ctx, span.span_id())?;
-            return Ok(Err(error.into()));
-        }
-        Err(error) => return Err(handle.trap(error)),
-    };
-    let target_activation = WasmRpcTargetActivation::Activated {
-        target_fingerprint: demand.fingerprint(),
-        demand,
-        env: env.to_vec(),
-        config,
-    };
-    let fingerprint = target_activation
-        .target_fingerprint()
-        .unwrap_or(AgentFingerprint(uuid::Uuid::nil()));
-    handle
-        .complete(
-            ctx,
-            HostResponseGolemRpcCreate {
-                result: Ok(fingerprint),
-                target_environment_id,
-            },
-        )
-        .await?;
-
-    let entry = ctx.table().push(WasmRpcEntry {
-        payload: Box::new(WasmRpcEntryPayload {
-            remote_agent_id,
-            ephemeral: None,
-            span_id: span.span_id().clone(),
-            target_activation,
-            remote_agent_type,
-            remote_component_id,
-            remote_method_streams,
-            remote_owner,
-            creation_index,
-        }),
-    })?;
-    Ok(Ok(entry))
 }
 
 pub async fn reconstruct_wasm_rpc_resource<Ctx: WorkerCtx>(
@@ -436,30 +272,6 @@ pub fn rpc_connection_function_type(with_agent_authority: bool) -> DurableFuncti
     } else {
         DurableFunctionType::WriteLocal
     }
-}
-
-pub async fn start_rpc_connection_call<Ctx: WorkerCtx, F>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    request: HostRequestGolemRpcCreate,
-    with_agent_authority: bool,
-) -> anyhow::Result<(
-    DurableCallSession<F, NotCancellable>,
-    Arc<InvocationContextSpan>,
-)>
-where
-    F: golem_common::model::oplog::payload::HostPayloadPair<Req = HostRequestGolemRpcCreate>,
-{
-    let expected = request.remote_agent_id;
-    let (mut handle, span, recorded) =
-        start_rpc_binding_call::<_, F>(ctx, request, &expected, with_agent_authority).await?;
-    if recorded.remote_agent_id != expected {
-        return Err(handle.trap(WorkerExecutorError::unexpected_oplog_entry(
-            handle.start_index(),
-            format!("RPC connection to {}", recorded.remote_agent_id),
-            format!("RPC connection to {expected}"),
-        )));
-    }
-    Ok((handle, span))
 }
 
 pub async fn start_rpc_binding_call<Ctx, F>(

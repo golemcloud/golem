@@ -16,10 +16,10 @@ pub(all) struct MethodOnlyAgentClient {
 ///|
 /// Connects to the keyed agent of the constructor input, which the host
 /// creates when it is missing.
-pub fn[C : @schema.IntoSchema] FullAgentClient::upsert(
+pub async fn[C : @schema.IntoSchema] FullAgentClient::upsert(
   type_name : String,
   constructor_input : C,
-) -> FullAgentClient raise ReflectError {
+) -> FullAgentClient {
   {
     transport: Transport::upsert(
       type_name,
@@ -75,10 +75,10 @@ pub async fn[C : @schema.IntoSchema] FullAgentClient::create(
 ///|
 /// Addresses an ephemeral agent type: every invocation runs on a new one-shot
 /// instance, whose ID the invocation metadata returns.
-pub fn[C : @schema.IntoSchema] FullAgentClient::ephemeral(
+pub async fn[C : @schema.IntoSchema] FullAgentClient::ephemeral(
   type_name : String,
   constructor_input : C,
-) -> FullAgentClient raise ReflectError {
+) -> FullAgentClient {
   FullAgentClient::upsert(type_name, constructor_input)
 }
 

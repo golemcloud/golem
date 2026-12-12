@@ -661,23 +661,24 @@ pub struct ReflectedAgentClientFactory {
 impl ReflectedAgentClientFactory {
     /// Connects to the keyed agent of the constructor value, and creates it when it is missing.
     /// For an ephemeral type, each invocation runs on a new one-shot instance.
-    pub fn upsert_value(
+    pub async fn upsert_value(
         &self,
         constructor: SchemaValue,
     ) -> Result<ReflectedAgentClient, GolemReflectError> {
         self.agent_type
             .constructor_input
             .validate_value(&constructor)?;
-        let transport = RpcTransport::upsert(self.agent_type.name(), &constructor)?;
+        let transport = RpcTransport::upsert(self.agent_type.name(), &constructor).await?;
         Ok(self.client(transport))
     }
 
     #[cfg(feature = "json")]
-    pub fn upsert_json(
+    pub async fn upsert_json(
         &self,
         constructor: &serde_json::Value,
     ) -> Result<ReflectedAgentClient, GolemReflectError> {
         self.upsert_value(self.agent_type.constructor_input.pack_json(constructor)?)
+            .await
     }
 
     /// Creates a durable agent of the constructor value. With `keyed`, it creates the keyed
@@ -1413,8 +1414,8 @@ struct RpcTransport {
 }
 
 impl RpcTransport {
-    fn upsert(type_name: &str, constructor: &SchemaValue) -> Result<Self, GolemReflectError> {
-        let raw = super::identity::upsert(type_name, constructor)?;
+    async fn upsert(type_name: &str, constructor: &SchemaValue) -> Result<Self, GolemReflectError> {
+        let raw = super::identity::upsert(type_name, constructor).await?;
         Ok(Self { raw })
     }
 
@@ -2707,9 +2708,9 @@ where
 
     /// Connects to the keyed agent of the constructor parameters, and creates it when it is
     /// missing. For an ephemeral type, each invocation runs on a new one-shot instance.
-    pub fn upsert(&self, constructor: &Id) -> Result<TypedAgentClient, GolemReflectError> {
+    pub async fn upsert(&self, constructor: &Id) -> Result<TypedAgentClient, GolemReflectError> {
         let constructor = self.constructor_value(constructor)?;
-        Ok(self.client(RpcTransport::upsert(self.type_name(), &constructor)?))
+        Ok(self.client(RpcTransport::upsert(self.type_name(), &constructor).await?))
     }
 }
 

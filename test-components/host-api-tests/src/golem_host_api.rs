@@ -187,6 +187,14 @@ pub trait GolemHostApi {
         constructor: String,
         method: String,
     ) -> Result<(), String>;
+    async fn lend_rpc_scope_for_upsert(
+        &self,
+        target: String,
+        witness: String,
+        begin: PromiseId,
+        discard: PromiseId,
+        agent_owner: String,
+    ) -> Option<Result<(), String>>;
     async fn outbound_agent_rpc_create_unkeyed_result(
         &self,
         agent_type: String,
@@ -742,9 +750,10 @@ impl GolemHostApi for GolemHostApiImpl {
         method: String,
     ) -> Result<(), String> {
         let rpc = WasmRpc::upsert(
-            &agent_type,
+            agent_type,
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
+        .await
         .map_err(|error| format!("{error:?}"))?;
         rpc.trigger(method, encode_parameters(Vec::new())?)
             .await
@@ -759,14 +768,57 @@ impl GolemHostApi for GolemHostApiImpl {
         method: String,
     ) -> Result<(), String> {
         let rpc = WasmRpc::upsert(
-            &agent_type,
+            agent_type,
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
+        .await
         .map_err(|error| format!("{error:?}"))?;
         rpc.invoke_and_await(method, encode_parameters(Vec::new())?, None)
             .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
+    }
+
+    async fn lend_rpc_scope_for_upsert(
+        &self,
+        target: String,
+        witness: String,
+        begin: PromiseId,
+        discard: PromiseId,
+        agent_owner: String,
+    ) -> Option<Result<(), String>> {
+        use crate::snapshot_card_recovery::ScopeCardAgentClient;
+        use golem_rust::permissions::{self, Bounds, PatternGrant, WalletCard};
+        let parent = permissions::wallet()
+            .into_iter()
+            .find_map(|card| match card {
+                WalletCard::Template(card) => Some(card),
+                _ => None,
+            })
+            .expect("scope lender has its initial template");
+        let agent_grant = parent
+            .inspect()
+            .expect("inspect the scope lender's template")
+            .lower_positive
+            .into_iter()
+            .find(|grant| grant.class == "agent")
+            .expect("the scope lender's template grants agent access");
+        let scope = permissions::derive_scope(
+            &[(&parent).into()],
+            &Bounds {
+                lower_positive: vec![PatternGrant {
+                    owner: agent_owner,
+                    ..agent_grant
+                }],
+                ..Bounds::default()
+            },
+        )
+        .expect("derive RPC scope");
+        ScopeCardAgentClient::upsert(target)
+            .await
+            .with_scope_card(&scope)
+            .upsert_before_return(witness, begin, discard)
+            .await
     }
 
     async fn outbound_agent_rpc_create_unkeyed_result(
@@ -809,9 +861,10 @@ impl GolemHostApi for GolemHostApiImpl {
         method: String,
     ) -> Result<String, String> {
         let rpc = WasmRpc::upsert(
-            &agent_type,
+            agent_type,
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
+        .await
         .map_err(|error| format!("{error:?}"))?;
         let invocation = rpc
             .schedule(
@@ -842,9 +895,10 @@ impl GolemHostApi for GolemHostApiImpl {
         method: String,
     ) -> Result<(), String> {
         let rpc = WasmRpc::upsert(
-            &agent_type,
+            agent_type,
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
+        .await
         .map_err(|error| format!("{error:?}"))?;
         rpc.invoke_and_await(method, encode_parameters(Vec::new())?, None)
             .await

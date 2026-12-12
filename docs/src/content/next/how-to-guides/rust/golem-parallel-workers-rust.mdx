@@ -45,7 +45,7 @@ impl Coordinator for CoordinatorImpl {
         let futures: Vec<_> = items.iter().enumerate().map(|(i, item)| {
             let child = WorkerClient::upsert(i as u64);
             let item = item.clone();
-            async move { child.process(item).await }
+            async move { child.await.process(item).await }
         }).collect();
 
         // Await all concurrently using futures_concurrency::Join
@@ -88,7 +88,7 @@ impl Coordinator for CoordinatorImpl {
 
         // Fire-and-forget: trigger each child with its promise ID
         for (region, pid) in regions.iter().zip(&promise_ids) {
-            let child = RegionWorkerClient::upsert(region.clone());
+            let child = RegionWorkerClient::upsert(region.clone()).await;
             // Waits until the child accepted the invocation, not until it finished.
             child.trigger_run_report(pid.clone()).await
                 .expect("failed to trigger the report");
@@ -158,7 +158,7 @@ async fn fan_out_strict(&mut self, items: Vec<String>) -> Result<Vec<String>, St
         let child = FallibleWorkerClient::upsert(i as u64);
         let item = item.clone();
         async move {
-            child.process(item).await
+            child.await.process(item).await
                 .map_err(|e| format!("Worker {i} failed: {e}"))
         }
     }).collect();
@@ -185,7 +185,7 @@ async fn fan_out_with_errors(&mut self, items: Vec<String>) -> (Vec<String>, Vec
         let item = item.clone();
         async move {
             // Collect domain errors without cancelling siblings.
-            match child.process(item.clone()).await {
+            match child.await.process(item.clone()).await {
                 Ok(v) => WorkResult::Success(v),
                 Err(e) => WorkResult::Failure(format!("Item {item} failed: {e}")),
             }

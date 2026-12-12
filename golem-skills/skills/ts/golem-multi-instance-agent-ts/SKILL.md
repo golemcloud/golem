@@ -22,14 +22,14 @@ a09f61a8-677a-80ea-9ebe-437a0df51749                         // ID
 You address another agent through the typed `client` namespace attached to its `defineAgent` definition:
 
 ```typescript
-Def.client.upsert(id)                               // the keyed agent; created when missing
+await Def.client.upsert(id)                         // the keyed agent; created when missing
 await Def.client.create(id, { keyed?, config?, env? })  // a new agent
 Def.client.getById(agentId)                         // an existing agent
 ```
 
 | Call | Description |
 |--------|-------------|
-| `Def.client.upsert(id)` | Address the **keyed** agent of the id record, and create it when it is missing. Takes no config or env |
+| `await Def.client.upsert(id)` | Address the **keyed** agent of the id record, and create it when it is missing. Takes no config or env |
 | `await Def.client.create(id)` | Create a **new agent without a key**, with a new agent ID, after its initialization |
 | `await Def.client.create(id, { keyed: true })` | Create the keyed agent; rejects with a `conflict` `RemoteCallError` when it exists |
 | `await Def.client.create(id, { config: { foo }, env: { K: 'v' } })` | Set the new agent's non-secret config values and add environment variables (secrets stay host-provisioned) |
@@ -61,7 +61,7 @@ Counter.implement({
 });
 
 // Keyed: always the same agent for the same name
-const shared = Counter.client.upsert({ name: 'shared' });
+const shared = await Counter.client.upsert({ name: 'shared' });
 await shared.increment();
 
 // Without a key: every create makes a new agent with a new ID.
@@ -84,7 +84,7 @@ An `AgentId` is a branded string, so persist the agent ID yourself as text (repa
 A generated durable guest client has static `upsert`, `create`, and `getById` methods, with flattened id parameters rather than the definition-client id record. `create` takes the options `{ keyed?, config?, env? }` after the id parameters. For example:
 
 ```typescript
-const shared = CounterAgent.upsert('shared');
+const shared = await CounterAgent.upsert('shared');
 const fresh = await CounterAgent.create('shared');
 const existing = CounterAgent.getById(await fresh.agentId());
 ```

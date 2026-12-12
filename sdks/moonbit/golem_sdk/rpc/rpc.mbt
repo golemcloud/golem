@@ -84,10 +84,10 @@ pub async fn AgentClient::bind_self(agent_type_name : String) -> AgentClient {
 /// key. For a durable type the host creates the agent when it is missing and
 /// reuses it otherwise; for an ephemeral type every invocation runs on a new
 /// one-shot instance.
-pub fn AgentClient::upsert(
+pub async fn AgentClient::upsert(
   agent_type_name : String,
   constructor_input : @types.SchemaValueTree,
-) -> AgentClient raise @agentHost.RpcError {
+) -> AgentClient {
   match @agentHost.WasmRpc::upsert(agent_type_name, constructor_input) {
     Ok(rpc) => make_client(agent_type_name, rpc)
     Err(error) => raise error

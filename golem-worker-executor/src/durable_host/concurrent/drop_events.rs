@@ -158,10 +158,6 @@ impl DroppedCall {
         &self.function_type
     }
 
-    pub fn request_upload(&self) -> &PendingUpload {
-        &self.request_upload
-    }
-
     pub fn trap_context(&self) -> DurableCallTrapContext {
         self.trap_context
     }
@@ -287,10 +283,6 @@ pub enum DropEvent {
         /// Retained after the join so a torn removal window can requeue the cleanup.
         cancelled_start: Option<OplogIndex>,
     },
-    /// An invocation-context span whose owning resource was dropped from a synchronous host
-    /// context (e.g. a p3 HTTP response dropped before its body was consumed). Finish it from the
-    /// next drain point.
-    FinishSpan { span_id: SpanId },
     /// Releases a binding whose host result the guest did not consume. Cleanup names its
     /// original invocation and span, so a later invocation or a reused rep cannot inherit it.
     DiscardRpcBinding {
@@ -477,10 +469,6 @@ async fn record_dropped_call_event<Ctx: WorkerCtx>(
                 ctx.state.active_custom_invocations.remove(&start_index);
             }
             lifecycle.release_initiation();
-        }
-        DropEvent::FinishSpan { span_id } => {
-            finish_span_in_memory(ctx, &span_id)
-                .map_err(|err| TerminalCallError::new(err, ambient_trap_context(ctx)))?;
         }
         DropEvent::DiscardRpcBinding { cleanup } => {
             cleanup
@@ -815,20 +803,6 @@ pub(in crate::durable_host) async fn drain_dropped_call_events_initiation<Ctx: W
                         *cancelled_start = None;
                     }
                     lifecycle.release_initiation();
-                }
-            }
-            DropEvent::FinishSpan { span_id } => {
-                let span_id = span_id.clone();
-                let finish_result = access
-                    .window(move |ctx| finish_span_in_memory(ctx, &span_id))
-                    .await
-                    .and_then(|result| result);
-                if let Err(err) = finish_result {
-                    if first_error.is_none() {
-                        first_error = Some(TerminalCallError::new(err, context));
-                    }
-                } else {
-                    recorded += 1;
                 }
             }
             DropEvent::DiscardRpcBinding { cleanup } => {

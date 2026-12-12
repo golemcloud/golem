@@ -15,7 +15,7 @@ impl CheckoutAgent for CheckoutAgentImpl {
     create_payment_link(&self.order_id, amount, paid.url()).await?;
     // schedule a call on another agent for tomorrow:
     let reminder = MailerAgentClient::upsert(self.order_id.clone()) //@
-      .schedule_remind(in_days(1)).await?; //@
+      .await.schedule_remind(in_days(1)).await?; //@
     // it waits here for days if needed, using no CPU or memory:
     let event: PaymentEvent = paid.await.json()?; //@
     let _ = reminder.cancel().await;

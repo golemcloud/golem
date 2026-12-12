@@ -903,14 +903,6 @@ impl UpdateManagement for Context {
 }
 
 impl HostWasmRpc for Context {
-    async fn upsert(
-        &mut self,
-        agent_type_name: String,
-        constructor: golem_schema::schema::wit::wire::SchemaValueTree,
-    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx.upsert(agent_type_name, constructor).await
-    }
-
     async fn get_by_id(
         &mut self,
         agent_type_name: String,

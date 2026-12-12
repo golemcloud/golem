@@ -30,7 +30,7 @@ fn MatrixSecret::load(key : Array[String]) -> MatrixSecret {
 }
 
 ///|
-fn MatrixSecret::reveals_expected(self : MatrixSecret) -> Bool {
+async fn MatrixSecret::reveals_expected(self : MatrixSecret) -> Bool {
   let raw = match self.handle.with_handle(raw => raw) {
     Some(raw) => raw
     None => abort("matrix secret was already transferred")
@@ -313,7 +313,7 @@ fn matrix_resource_principal(context : @tool.InvocationContext) -> String {
 }
 
 ///|
-pub fn MatrixResourceSecret::exchange(
+pub async fn MatrixResourceSecret::exchange(
   secret : MatrixSecret,
   context : @tool.InvocationContext,
 ) -> SecretExchange {

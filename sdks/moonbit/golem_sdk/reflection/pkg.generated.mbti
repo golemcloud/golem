@@ -90,8 +90,8 @@ pub fn AgentType::constructor_input(Self) -> SchemaRef
 pub async fn AgentType::create_json(Self, @json.Json, keyed? : Bool, config? : Array[ReflectedConfigJsonValue], env? : Array[(String, String)]) -> ReflectedAgentClient
 pub async fn AgentType::create_value(Self, @schema_model.SchemaValue, keyed? : Bool, config? : Array[ReflectedConfigValue], env? : Array[(String, String)]) -> ReflectedAgentClient
 pub fn AgentType::description(Self) -> String
-pub fn AgentType::ephemeral_json(Self, @json.Json) -> ReflectedAgentClient raise ReflectError
-pub fn AgentType::ephemeral_value(Self, @schema_model.SchemaValue) -> ReflectedAgentClient raise ReflectError
+pub async fn AgentType::ephemeral_json(Self, @json.Json) -> ReflectedAgentClient
+pub async fn AgentType::ephemeral_value(Self, @schema_model.SchemaValue) -> ReflectedAgentClient
 pub fn AgentType::find_method(Self, String) -> AgentMethod?
 pub fn AgentType::get_by_id(Self, @schema.AgentId) -> ReflectedAgentClient raise ReflectError
 pub fn AgentType::methods(Self) -> Array[AgentMethod]
@@ -100,8 +100,8 @@ pub fn AgentType::name(Self) -> String
 pub fn AgentType::pack_config_json(Self, Array[ReflectedConfigJsonValue]) -> Array[@golemcloud/golem_sdk/interface/golem/agent/common.TypedAgentConfigValue] raise ReflectError
 pub fn AgentType::serial(Self) -> Bool
 pub fn AgentType::source_language(Self) -> String
-pub fn AgentType::upsert_json(Self, @json.Json) -> ReflectedAgentClient raise ReflectError
-pub fn AgentType::upsert_value(Self, @schema_model.SchemaValue) -> ReflectedAgentClient raise ReflectError
+pub async fn AgentType::upsert_json(Self, @json.Json) -> ReflectedAgentClient
+pub async fn AgentType::upsert_value(Self, @schema_model.SchemaValue) -> ReflectedAgentClient
 pub fn AgentType::validate_config_values(Self, Array[ReflectedConfigValue]) -> Array[@golemcloud/golem_sdk/interface/golem/agent/common.TypedAgentConfigValue] raise ReflectError
 
 pub(all) struct DynamicAgentClient {
@@ -115,7 +115,7 @@ pub async fn DynamicAgentClient::invoke_value(Self, String, @schema_model.Schema
 pub async fn DynamicAgentClient::schedule_value(Self, @system-clock.Instant, String, @schema_model.SchemaValue) -> @rpc.Invocation[@schema_model.SchemaValue?]
 pub fn DynamicAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub async fn DynamicAgentClient::trigger_value(Self, String, @schema_model.SchemaValue) -> @rpc.Invocation[@schema_model.SchemaValue?]
-pub fn DynamicAgentClient::upsert(String, @schema_model.SchemaValue) -> Self raise ReflectError
+pub async fn DynamicAgentClient::upsert(String, @schema_model.SchemaValue) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) struct DynamicToolClient {
@@ -132,14 +132,14 @@ pub(all) struct FullAgentClient {
 pub async fn FullAgentClient::agent_id(Self) -> @schema.AgentId
 pub async fn[C : @schema.IntoSchema] FullAgentClient::create(String, C, keyed? : Bool, config? : &@rpc.AgentConfigOverrides, env? : Array[(String, String)]) -> Self
 pub fn FullAgentClient::drop(Self) -> Unit
-pub fn[C : @schema.IntoSchema] FullAgentClient::ephemeral(String, C) -> Self raise ReflectError
+pub async fn[C : @schema.IntoSchema] FullAgentClient::ephemeral(String, C) -> Self
 pub fn FullAgentClient::get_by_id(String, @schema.AgentId) -> Self raise ReflectError
 pub async fn[I : @schema.IntoSchema, O : @schema.FromSchema] FullAgentClient::invoke(Self, String, I, scope_card? : @permissions.ScopeCard) -> InvocationOutput[O]
 pub async fn[I : @schema.IntoSchema] FullAgentClient::invoke_unit(Self, String, I, scope_card? : @permissions.ScopeCard) -> InvocationOutput[Unit]
 pub async fn[I : @schema.IntoSchema, O : @schema.IntoSchema + @schema.FromSchema] FullAgentClient::schedule(Self, @system-clock.Instant, String, I, @schema.TypeTag[O]) -> @rpc.Invocation[O]
 pub fn FullAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub async fn[I : @schema.IntoSchema, O : @schema.IntoSchema + @schema.FromSchema] FullAgentClient::trigger(Self, String, I, @schema.TypeTag[O]) -> @rpc.Invocation[O]
-pub fn[C : @schema.IntoSchema] FullAgentClient::upsert(String, C) -> Self raise ReflectError
+pub async fn[C : @schema.IntoSchema] FullAgentClient::upsert(String, C) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) struct InvocationMetadata {

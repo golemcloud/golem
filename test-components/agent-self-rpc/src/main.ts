@@ -17,7 +17,7 @@ export const SelfRpcAgentImpl = SelfRpcAgent.implement({
             return;
         },
         async selfRpc() {
-            return SelfRpcAgent.client.upsert({ name: this.name }).doWork();
+            return (await SelfRpcAgent.client.upsert({ name: this.name })).doWork();
         },
     },
 });

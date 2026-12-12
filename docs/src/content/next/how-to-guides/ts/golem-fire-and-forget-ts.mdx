@@ -16,13 +16,13 @@ the same input record as the awaited call and returns
 ```typescript
 import { CounterAgent } from './counter-agent.js';
 
-const counter = CounterAgent.client.upsert({ name: 'my-counter' });
+const counter = await CounterAgent.client.upsert({ name: 'my-counter' });
 
 // Resolves once the target accepted the invocation, not when it finished
 await counter.increment.trigger();          // input: {}
 
 // With arguments
-const processor = DataProcessor.client.upsert({ name: 'pipeline-1' });
+const processor = await DataProcessor.client.upsert({ name: 'pipeline-1' });
 await processor.processBatch.trigger({ batch: batchData });
 ```
 
@@ -35,7 +35,8 @@ For an agent in another component, the generated guest client exposes the same
 ```typescript
 import { CounterAgent } from 'counter-agent-guest-client';
 
-await CounterAgent.upsert('my-counter').increment.trigger();
+const counter = await CounterAgent.upsert('my-counter');
+await counter.increment.trigger();
 ```
 
 See the [`golem-call-another-agent-ts`](/next/how-to-guides/ts/golem-call-another-agent-ts) skill for the required `golem.yaml` and
@@ -77,11 +78,11 @@ import { AgentA } from './agent-a.js';
 import { AgentB } from './agent-b.js';
 
 // In AgentA — calls AgentB and waits
-const b = AgentB.client.upsert({ name: 'b1' });
+const b = await AgentB.client.upsert({ name: 'b1' });
 const result = await b.doWork({ data }); // OK: awaited call
 
 // In AgentB — notifies AgentA without waiting for its result (would deadlock if awaited)
-const a = AgentA.client.upsert({ name: 'a1' });
+const a = await AgentA.client.upsert({ name: 'a1' });
 await a.onWorkDone.trigger({ result }); // OK: waits only for acceptance
 ```
 

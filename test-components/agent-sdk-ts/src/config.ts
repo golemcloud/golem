@@ -472,7 +472,7 @@ export const RpcLocalConfigAgentImpl = RpcLocalConfigAgent.implement({
         if (!isRemoteCallError(error) || error.cause.tag !== 'conflict') {
           throw error;
         }
-        client = LocalConfigAgent.client.upsert({ _name: this.name });
+        client = await LocalConfigAgent.client.upsert({ _name: this.name });
       }
       return await client.echoLocalConfig();
     },

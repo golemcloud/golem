@@ -480,8 +480,8 @@ fn guest_generation_uses_logical_ephemeral_proxies_and_invocation_metadata() {
     let lib_rs = std::fs::read_to_string(target_path.join("src/lib.rs")).unwrap();
     for ephemeral_shape in [
         "golem_rust::InvocationOutput<",
-        "pub fn upsert(",
-        "golem_rust::agentic::__upsert_agent(\n                \"AlphaAgent\",\n                constructor_value,\n            )",
+        "pub async fn upsert(",
+        "golem_rust::agentic::__upsert_agent(\n                \"AlphaAgent\",\n                constructor_value,\n            ).await",
         "golem_rust::permissions::__invoke_and_await(",
         ".trigger(\"run\"",
         ".schedule(__golem_bridge_scheduled_time",

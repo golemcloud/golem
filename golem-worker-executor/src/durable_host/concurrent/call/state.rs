@@ -351,6 +351,7 @@ impl<P: DropPolicy> SessionState<P> {
         )
     }
 
+    #[cfg(test)]
     pub fn is_released(&self) -> bool {
         matches!(self.0, Phase::Released(_))
     }

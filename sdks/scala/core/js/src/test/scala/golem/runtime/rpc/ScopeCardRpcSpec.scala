@@ -24,6 +24,8 @@ import zio.ZIO
 import zio.test._
 
 import scala.scalajs.js
+import scala.concurrent.Future
+import golem.concurrent.Implicits.global
 
 object ScopeCardRpcSpec extends ZIOSpecDefault {
 
@@ -82,13 +84,15 @@ object ScopeCardRpcSpec extends ZIOSpecDefault {
     }
   }
 
-  private def invoker(): RemoteAgentClient.WasmRpcInvoker =
-    new RemoteAgentClient.WasmRpcInvoker(
-      WasmRpcApi
-        .upsert("Target", js.Dynamic.literal().asInstanceOf[JsSchemaValueTree])
-        .fold(error => throw new IllegalStateException(error.toString), identity),
-      None
-    )
+  private def invoker(): Future[RemoteAgentClient.WasmRpcInvoker] =
+    WasmRpcApi
+      .upsert("Target", js.Dynamic.literal().asInstanceOf[JsSchemaValueTree])
+      .map(
+        _.fold(
+          error => throw new IllegalStateException(error.toString),
+          rpc => new RemoteAgentClient.WasmRpcInvoker(rpc, None)
+        )
+      )
 
   private val input = js.Dynamic.literal().asInstanceOf[JsSchemaValueTree]
 
@@ -101,9 +105,9 @@ object ScopeCardRpcSpec extends ZIOSpecDefault {
       recorder.install()
       val raw   = js.Dynamic.literal(name = "scope")
       val scope = card(raw)
-      val rpc   = invoker()
       ZIO.fromFuture { implicit ec =>
         for {
+          rpc   <- invoker()
           first <- rpc.invokeAndAwait("m", input, Some(scope))
           _     <- rpc.invokeAndAwait("m", input, Some(scope))
           _     <- rpc.invokeAndAwait("m", input, None)
@@ -121,17 +125,16 @@ object ScopeCardRpcSpec extends ZIOSpecDefault {
       recorder.install()
       val scope = card(js.Dynamic.literal(name = "moved"))
       scope.release()
-      val rpc = invoker()
-      ZIO.fromFuture(_ => rpc.invokeAndAwait("m", input, Some(scope))).flip.map { error =>
+      ZIO.fromFuture(_ => invoker().flatMap(_.invokeAndAwait("m", input, Some(scope)))).flip.map { error =>
         assertTrue(error.isInstanceOf[IllegalStateException], recorder.scopeCards.isEmpty)
       }
     },
     test("trigger and schedule pass no scope card and return the host's handle") {
       val recorder = new Recorder
       recorder.install()
-      val rpc = invoker()
       ZIO.fromFuture { implicit ec =>
         for {
+          rpc       <- invoker()
           triggered <- rpc.trigger("m", input)
           scheduled <- rpc.schedule(golem.Datetime.fromEpochMillis(1.0), "m", input)
           status    <- triggered.status()
@@ -152,13 +155,14 @@ object ScopeCardRpcSpec extends ZIOSpecDefault {
       val moved  = card(js.Dynamic.literal(name = "reflected-moved"))
       val client = golem.reflection.DynamicAgentClient
         .upsert("Target", golem.schema.SchemaValue.StringValue("t"))
-        .fold(error => throw new IllegalStateException(error.toString), identity)
+        .map(_.fold(error => throw new IllegalStateException(error.toString), identity))
       moved.release()
-      val method = client.method("m")
       ZIO.fromFuture { implicit ec =>
         for {
-          attached <- method.invokeValue(golem.schema.SchemaValue.StringValue("x"), Some(scope))
-          rejected <- method.invokeValue(golem.schema.SchemaValue.StringValue("x"), Some(moved))
+          connected <- client
+          method     = connected.method("m")
+          attached  <- method.invokeValue(golem.schema.SchemaValue.StringValue("x"), Some(scope))
+          rejected  <- method.invokeValue(golem.schema.SchemaValue.StringValue("x"), Some(moved))
         } yield assertTrue(
           attached.isRight,
           recorder.scopeCards.size == 1,
@@ -193,9 +197,9 @@ object ScopeCardRpcSpec extends ZIOSpecDefault {
       recorder.install()
       val client = golem.reflection.DynamicAgentClient
         .upsert("Target", golem.schema.SchemaValue.StringValue("t"))
-        .fold(error => throw new IllegalStateException(error.toString), identity)
+        .map(_.fold(error => throw new IllegalStateException(error.toString), identity))
       ZIO.fromFuture { implicit ec =>
-        client.method("m").triggerValue(golem.schema.SchemaValue.StringValue("x")).flatMap {
+        client.flatMap(_.method("m").triggerValue(golem.schema.SchemaValue.StringValue("x"))).flatMap {
           case Left(error)       => scala.concurrent.Future.failed(new IllegalStateException(error.message))
           case Right(invocation) =>
             invocation.awaitResult().map { result =>

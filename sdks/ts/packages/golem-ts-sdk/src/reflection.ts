@@ -234,15 +234,15 @@ export class ReflectedAgentClientFactory {
    * Address the keyed agent of the constructor parameters, and create a durable one when it is
    * missing. For an ephemeral type, each invocation runs on a new one-shot instance.
    */
-  upsert(input: JsonValue, options?: RemoteClientOptions): ReflectedAgentClient {
+  async upsert(input: JsonValue, options?: RemoteClientOptions): Promise<ReflectedAgentClient> {
     return this.upsertValue(this.agentType.constructorInput.packJson(input), options);
   }
 
-  upsertValue(input: SchemaValue, options?: RemoteClientOptions): ReflectedAgentClient {
+  async upsertValue(input: SchemaValue, options?: RemoteClientOptions): Promise<ReflectedAgentClient> {
     this.validateConstructorValue(input);
     return new ReflectedAgentClient(
       this.agentType,
-      upsertRemoteAgent(this.agentType.name, input),
+      await upsertRemoteAgent(this.agentType.name, input),
       options?.scopeCard,
     );
   }

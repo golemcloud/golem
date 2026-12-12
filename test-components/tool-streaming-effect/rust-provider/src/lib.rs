@@ -2045,11 +2045,15 @@ impl Streaming for StreamingImpl {
             .await;
         }
         if let Some(name) = mode.strip_prefix("call-agent:") {
-            let report = CallerReportClient::upsert(name.to_string()).report().await;
+            let report = CallerReportClient::upsert(name.to_string())
+                .await
+                .report()
+                .await;
             return write_text(stdout, report).await;
         }
         if let Some(name) = mode.strip_prefix("schedule-bump:") {
             CallerReportClient::upsert(name.to_string())
+                .await
                 .schedule_bump(two_seconds_from_now())
                 .await
                 .expect("schedule bump");
@@ -2057,6 +2061,7 @@ impl Streaming for StreamingImpl {
         }
         if let Some(name) = mode.strip_prefix("schedule-and-cancel-bump:") {
             let invocation = CallerReportClient::upsert(name.to_string())
+                .await
                 .schedule_bump(two_seconds_from_now())
                 .await
                 .expect("schedule bump");

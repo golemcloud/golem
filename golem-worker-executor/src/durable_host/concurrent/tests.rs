@@ -47,7 +47,6 @@ fn completed(end_idx: u64) -> Resolution {
         end_idx: idx(end_idx),
         response: None,
         delivery_marker: None,
-        forced_commit: false,
     }
 }
 
@@ -2658,7 +2657,6 @@ fn classify_completed_is_delivered() {
         end_idx: idx(3),
         response: Some(payload(vec![1, 2, 3])),
         delivery_marker: None,
-        forced_commit: false,
     });
     match classify_replay_resolution(outcome) {
         ReplayedResolution::Delivered(
@@ -2679,7 +2677,6 @@ fn classify_completed_without_response_payload_is_delivered() {
         end_idx: idx(3),
         response: None,
         delivery_marker: None,
-        forced_commit: false,
     });
     match classify_replay_resolution(outcome) {
         ReplayedResolution::Delivered(

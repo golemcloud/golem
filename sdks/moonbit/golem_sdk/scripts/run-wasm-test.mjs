@@ -525,11 +525,14 @@ const importObject = {
     "get-config-value"() {
       throw new Error("unexpected config read in SDK unit-test host")
     },
-    "[static]wasm-rpc.upsert"(namePtr, nameLen, _nodesPtr, nodesLen, root, retPtr) {
+    "[async-lower][static]wasm-rpc.upsert"(lowerPtr, retPtr) {
+      const memory = new DataView(instance.exports.memory.buffer)
       rpcHost.calls.push(
-        `upsert ${permissionHostReadString(namePtr, nameLen)} nodes=${nodesLen} root=${root}`,
+        `upsert ${permissionHostReadString(memory.getInt32(lowerPtr, true), memory.getInt32(lowerPtr + 4, true))} ` +
+          `nodes=${memory.getInt32(lowerPtr + 12, true)} root=${memory.getInt32(lowerPtr + 16, true)}`,
       )
       rpcHostWriteClientResult(retPtr, 4)
+      return 2
     },
     "[static]wasm-rpc.get-by-id"(namePtr, nameLen, high, low, retPtr) {
       rpcHost.calls.push(
@@ -568,13 +571,14 @@ const importObject = {
       if (!rpcHostWriteError(resultPtr, 8)) rpcHostWriteAgentId(resultPtr + 8)
       return 2
     },
-    "[static]wasm-rpc.bind-self"(retPtr) {
+    "[async-lower][static]wasm-rpc.bind-self"(retPtr) {
       rpcHost.calls.push("bind-self")
       new Uint8Array(instance.exports.memory.buffer, retPtr, 48).fill(0)
       if (!rpcHostWriteError(retPtr, 8)) {
         rpcHostWriteAgentId(retPtr + 8)
         new DataView(instance.exports.memory.buffer).setInt32(retPtr + 24, RPC_HOST_HANDLE, true)
       }
+      return 2
     },
     "[async-lower]get-agent-type-by-agent-id"(high, low, retPtr) {
       rpcHost.calls.push(`get-agent-type-by-agent-id ${rpcHostUuid(high, low)}`)

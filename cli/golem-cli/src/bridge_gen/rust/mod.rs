@@ -1253,9 +1253,10 @@ impl RustBridgeGenerator {
 
             impl #client_struct_name {
                 #[doc = #upsert_doc]
-                pub fn #upsert_method_name(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
+                pub async fn #upsert_method_name(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
                     let constructor_value = #constructor_params_value;
                     let wasm_rpc = golem_rust::agentic::__upsert_agent(#agent_type_name, constructor_value)
+                        .await
                         .map_err(crate::__golem_bridge_runtime::ClientError::from)?;
                     Ok(#new_client)
                 }

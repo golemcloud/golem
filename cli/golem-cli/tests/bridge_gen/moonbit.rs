@@ -1409,7 +1409,7 @@ fn guest_mode_consumers_cannot_forge_or_serialize_permission_cards() {
     );
     assert_rejected(
         "  \"golemcloud/golem_sdk/permissions\",\n  \"card-holder-guest-client/client\" @client,",
-        r#"pub fn attach(card : @permissions.PermissionCard) -> Unit {
+        r#"pub async fn attach(card : @permissions.PermissionCard) -> Unit {
   @client.CardHolderClient::upsert().set_default_scope_card(Some(card))
 }
 "#,
@@ -1570,7 +1570,9 @@ fn ephemeral_guest_client_offers_only_upsert() {
     let source = std::fs::read_to_string(guest.path().join("client/client.mbt")).unwrap();
 
     assert!(
-        source.contains("pub fn EphemeralAgentClient::upsert() -> EphemeralAgentClient raise {")
+        source.contains(
+            "pub async fn EphemeralAgentClient::upsert() -> EphemeralAgentClient raise {"
+        )
     );
     assert!(source.contains("@rpc.AgentClient::upsert(\"EphemeralAgent\", constructor_input)"));
     assert!(!source.contains("EphemeralAgentClient::create("));

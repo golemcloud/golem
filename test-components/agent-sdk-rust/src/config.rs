@@ -844,7 +844,7 @@ impl RpcLocalConfigAgent for RpcLocalConfigAgentImpl {
         let client = match created {
             Ok(client) => client,
             Err(golem_rust::GolemReflectError::Conflict(_)) => {
-                LocalConfigAgentClient::upsert(self.name.clone())
+                LocalConfigAgentClient::upsert(self.name.clone()).await
             }
             Err(error) => panic!("failed to create the LocalConfigAgent: {error}"),
         };

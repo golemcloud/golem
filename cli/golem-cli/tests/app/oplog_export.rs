@@ -97,7 +97,10 @@ const PROBE_SOURCE: &str = indoc! { r#"
         }
 
         async fn call_helper(&self, text: String) -> u64 {
-            ExportHelperClient::upsert("helper".to_string()).measure(text).await
+            ExportHelperClient::upsert("helper".to_string())
+                .await
+                .measure(text)
+                .await
         }
 
         fn read_env(&self) -> u64 {

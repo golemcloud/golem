@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Wasm-RPC clients attached to agent definitions. `def.client.upsert(id)` returns a
+// Wasm-RPC clients attached to agent definitions. `def.client.upsert(id)` resolves to a
 // typed proxy that calls a remote agent declared with the same definition. The wire encoding
 // is built from the LOCAL def's `SchemaCodec`s — the same codecs the exported
 // component uses to decode (see runtime.ts `invoke`) — so the two sides are
@@ -231,7 +231,7 @@ export interface RemoteClientFactory<
    * Address the keyed agent of these constructor parameters, and create it when it is missing.
    * Host failures throw a {@link RemoteCallError}.
    */
-  upsert(id: InferRecord<Id>, options?: RemoteClientOptions): RemoteClient<Methods>;
+  upsert(id: InferRecord<Id>, options?: RemoteClientOptions): Promise<RemoteClient<Methods>>;
   /**
    * Create an agent, and resolve after its initialization. With `keyed`, it is the keyed agent of
    * these constructor parameters, and an existing one rejects with a `conflict`
@@ -254,7 +254,7 @@ export interface EphemeralRemoteClientFactory<Id extends IdRecord, Methods exten
    * Create a logical client; each invocation runs on a new one-shot instance whose identity the
    * invocation returns. Host failures throw a {@link RemoteCallError}.
    */
-  upsert(id: InferRecord<Id>, options?: RemoteClientOptions): RemoteClient<Methods, 'ephemeral'>;
+  upsert(id: InferRecord<Id>, options?: RemoteClientOptions): Promise<RemoteClient<Methods, 'ephemeral'>>;
 }
 
 export type FullAgentClientFactory<
@@ -603,11 +603,11 @@ export function buildAgentClientSurface<
 
   const encodeId = (id: InferRecord<Id>) => encodeRecord(idCodecs, id as Record<string, unknown>);
 
-  const upsert = (id: InferRecord<Id>, options?: RemoteClientOptions) =>
+  const upsert = async (id: InferRecord<Id>, options?: RemoteClientOptions) =>
     createRemoteClient<Methods, Mode>(
       methodCodecs,
       def.mode,
-      upsertRemoteAgent(def.name, encodeId(id)),
+      await upsertRemoteAgent(def.name, encodeId(id)),
       options,
     );
 
@@ -619,7 +619,7 @@ export function buildAgentClientSurface<
       createRemoteClient<Methods, 'durable'>(methodCodecs, 'durable', remote, options);
     client = {
       bindSelf: async (options) => durableClient(await bindSelfRemoteAgent(def.name), options),
-      upsert: (id, options) => upsert(id, options) as RemoteClient<Methods>,
+      upsert: (id, options) => upsert(id, options) as Promise<RemoteClient<Methods>>,
       create: async (id, options = {}) => {
         const config = options.config
           ? encodeConfigOverrides(configTree, options.config as Record<string, unknown>)

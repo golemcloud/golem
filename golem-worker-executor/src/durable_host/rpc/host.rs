@@ -14,13 +14,11 @@
 
 use super::EphemeralRpcTarget;
 use super::{
-    WasmRpcEntry, WasmRpcEntryPayload, WasmRpcTargetActivation,
-    construct_ephemeral_wasm_rpc_resource, construct_wasm_rpc_resource, discard_owned_rpc_input,
-    reconstruct_wasm_rpc_resource, start_rpc_binding_call, start_rpc_connection_call,
+    WasmRpcEntry, WasmRpcEntryPayload, WasmRpcTargetActivation, discard_owned_rpc_input,
+    reconstruct_wasm_rpc_resource, start_rpc_binding_call,
 };
 use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
-use crate::durable_host::InternalRetryResult;
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::targets::agent_worker_target;
 use crate::durable_host::call_coordinator::capture_live_agent_authority_access;
@@ -32,7 +30,6 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessorContext, CallReplayOutcome, CompletionDelivery,
     DeferredCallReplayOutcome, access_invocation_id,
 };
-use crate::durable_host::durability::HostFailureKind;
 use crate::durable_host::golem::agent::{
     lookup_agent_type_access, schema_value_tree_to_typed_constructor_parameters,
 };
@@ -42,8 +39,8 @@ use crate::preview2::golem::agent::host::HostWasmRpc;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::services::HasWorker;
 use crate::services::rpc::RpcError as InternalRpcError;
-use crate::worker::target::{ResolvedTarget, keyed_target};
-use crate::workerctx::WorkerCtx;
+use crate::worker::target::keyed_target;
+use crate::workerctx::{InvocationContextManagement, WorkerCtx};
 use anyhow::Error;
 use futures::FutureExt;
 use futures::future::Either;
@@ -55,9 +52,8 @@ use golem_common::model::agent::{AgentTypeName, ParsedAgentKey, RegisteredAgentT
 use golem_common::model::card::owner::AgentOwnerLeafPattern;
 use golem_common::model::card::owner::AgentOwnerPattern;
 use golem_common::model::card::{AgentResourcePattern, AgentVerb};
-use golem_common::model::component::ComponentId;
 use golem_common::model::component::ComponentName;
-use golem_common::model::invocation_context::{InvocationContextSpan, SpanId};
+use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::HostResponseGolemRpcCreate;
 use golem_common::model::oplog::host_functions::GolemRpcResolveAgentType;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcBindSelf;
@@ -287,73 +283,379 @@ pub(super) async fn bind_self_access<U: Send + 'static, Ctx: WorkerCtx>(
     Ok(Ok((id.into(), binding.deliver(accessor, delivery).await?)))
 }
 
-impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
-    /// Looks up the deployed agent type of the name, durably. `Ok(Err(_))` is an RPC error for
-    /// the guest; the caller still owns the guest's other inputs.
-    async fn remote_agent_type(
-        &mut self,
-        agent_type_name: &str,
-    ) -> anyhow::Result<Result<RemoteAgentType, RpcError>> {
-        let name = AgentTypeName(agent_type_name.to_string());
-        let mut handle = DurableCallSession::<GolemRpcResolveAgentType, NotCancellable>::start(
-            self,
-            HostRequestGolemAgentGetAgentType {
-                agent_type_name: name.clone(),
-            },
-            DurableFunctionType::ReadRemote,
-        )
-        .await?;
-        let response = 'result: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(response) => break 'result response,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
+pub(super) async fn upsert_access<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    agent_type_name: String,
+    constructor: core_wire::SchemaValueTree,
+) -> anyhow::Result<Result<Resource<WasmRpcEntry>, RpcError>> {
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    let (types, components, environment, owner_component, captured, activity, constructor) =
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            if let Err(error) = ctx.check_rpc_admission("golem::rpc::wasm-rpc::upsert") {
+                discard_owned_rpc_input(constructor, ctx);
+                return Err(error);
             }
-            let owner = self.owner_component_metadata();
-            let (component_id, revision) = (owner.id, owner.revision);
-            let result = loop {
-                let result = self
-                    .agent_types_service()
-                    .get(
-                        self.owned_agent_id.environment_id,
-                        component_id,
-                        revision,
-                        &name,
-                    )
-                    .await
-                    .map(|registered| registered.as_ref().map(RpcAgentTypeReference::from))
-                    .map_err(|error| error.to_string());
-                match handle
-                    .try_trigger_retry_or_loop(self, &result, |_| HostFailureKind::Transient)
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
+            Ok((
+                ctx.agent_types_service().clone(),
+                ctx.component_service().clone(),
+                ctx.owned_agent_id.environment_id,
+                ctx.owner_component_metadata().clone(),
+                ctx.attribution.capture(),
+                ctx.tail_work_tracker().activity(),
+                constructor,
+            ))
+        })?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    accessor.spawn(async move |accessor| {
+        let task = async move {
+            let _activity = activity;
+            let result = async {
+                let name = AgentTypeName(agent_type_name.clone());
+                let component_id = owner_component.id;
+                let revision = owner_component.revision;
+                let mut constructor = Some(constructor);
+                let prepared = async {
+                    let (response, delivery) =
+                        lookup_agent_type_access::<_, _, GolemRpcResolveAgentType, _, _>(
+                            accessor,
+                            invocation_id,
+                            HostRequestGolemAgentGetAgentType {
+                                agent_type_name: name.clone(),
+                            },
+                            move || {
+                                let types = types.clone();
+                                let name = name.clone();
+                                async move {
+                                    types
+                                        .get(environment, component_id, revision, &name)
+                                        .await
+                                        .map_err(|error| error.to_string())
+                                }
+                            },
+                            rpc_agent_type_response,
+                        )
+                        .await?;
+                    delivery
+                        .continue_with(async {
+                            let Some(reference) = response.result.map_err(anyhow::Error::msg)?
+                            else {
+                                return Ok(Err(RpcError::RemoteAgentError(
+                                    WitAgentError::InvalidType(agent_type_name.clone()),
+                                )));
+                            };
+                            let component = components
+                                .get_metadata(
+                                    reference.implemented_by.component_id,
+                                    Some(reference.implemented_by.component_revision),
+                                )
+                                .await?;
+                            let remote = RemoteAgentType::from_reference(
+                                reference,
+                                &component,
+                                &owner_component,
+                            )?;
+                            let parameters = with_import_access(accessor, |mut access| {
+                                schema_value_tree_to_typed_constructor_parameters(
+                                    constructor.take().expect("constructor is consumed once"),
+                                    &remote.agent_type,
+                                    access.get(),
+                                )
+                            });
+                            let parameters = match parameters {
+                                Ok(parameters) => parameters,
+                                Err(error) => {
+                                    return Ok(Err(RpcError::RemoteAgentError(
+                                        WitAgentError::InvalidInput(format!(
+                                            "Invalid constructor input: {error}"
+                                        )),
+                                    )));
+                                }
+                            };
+                            let key = match ParsedAgentKey::try_new(
+                                AgentTypeName(agent_type_name),
+                                parameters,
+                            ) {
+                                Ok(key) => key,
+                                Err(error) => {
+                                    return Ok(Err(RpcError::RemoteAgentError(
+                                        WitAgentError::InvalidInput(error),
+                                    )));
+                                }
+                            };
+                            Ok::<_, anyhow::Error>(Ok((remote, key)))
+                        })
+                        .await
                 }
-            };
-            handle
-                .complete(self, HostResponseGolemRpcResolvedAgentType { result })
-                .await?
+                .await;
+                if let Some(constructor) = constructor {
+                    with_import_access(accessor, |mut access| {
+                        discard_owned_rpc_input(constructor, access.get())
+                    });
+                }
+                let (prepared, prelude_delivery) = prepared?;
+                let (remote, constructor) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(error) => return Ok((Err(error), prelude_delivery)),
+                };
+                let component_id = remote.registered.implemented_by.component_id;
+                let type_id = remote.registered.type_id;
+                let (remote_agent_id, target) = if remote.registered.agent_type.mode
+                    == AgentMode::Ephemeral
+                {
+                    let id = match AgentId::ephemeral_proxy(environment, type_id, &constructor) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            prelude_delivery.suppress();
+                            return Err(anyhow::Error::msg(error));
+                        }
+                    };
+                    (
+                        id,
+                        Either::Left(EphemeralRpcTarget {
+                            type_id,
+                            component_id,
+                            constructor,
+                        }),
+                    )
+                } else {
+                    let target = match keyed_target(environment, type_id, component_id, constructor)
+                    {
+                        Ok(target) => target,
+                        Err(error) => {
+                            return Ok((
+                                Err(RpcError::RemoteAgentError(WitAgentError::InvalidInput(
+                                    error.to_string(),
+                                ))),
+                                prelude_delivery,
+                            ));
+                        }
+                    };
+                    (target.owned_agent_id.agent_id, Either::Right(target))
+                };
+                prelude_delivery.settle_host_internal()?;
+                let (mut handle, span, recorded, ownership) =
+                    super::start_rpc_binding_access::<_, _, GolemRpcWasmRpcUpsert>(
+                        accessor,
+                        invocation_id,
+                        HostRequestGolemRpcCreate { remote_agent_id },
+                        &remote_agent_id,
+                        matches!(target, Either::Right(_)),
+                    )
+                    .await?;
+                if recorded.remote_agent_id != remote_agent_id {
+                    return Err(handle.trap(WorkerExecutorError::unexpected_oplog_entry(
+                        handle.start_index(),
+                        format!("RPC connection to {}", recorded.remote_agent_id),
+                        format!("RPC connection to {remote_agent_id}"),
+                    )));
+                }
+                let creation_index = with_import_access(accessor, |mut access| {
+                    (!access.get().state.snapshotting_mode).then(|| handle.start_index())
+                });
+                let (live, replayed) = if handle.is_live() {
+                    (Some(handle), None)
+                } else {
+                    match handle
+                        .replay_access_deferred(accessor, accessor.getter())
+                        .await?
+                    {
+                        DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                            (None, Some((response, delivery)))
+                        }
+                        DeferredCallReplayOutcome::Incomplete(live) => (Some(live), None),
+                    }
+                };
+                let (ephemeral, response, delivery, activation) = match target {
+                    Either::Left(ephemeral) => {
+                        let (response, delivery) = match replayed {
+                            Some(recorded) => recorded,
+                            None => {
+                                live.expect("live binding")
+                                    .complete_access_deferred(
+                                        accessor,
+                                        accessor.getter(),
+                                        HostResponseGolemRpcCreate {
+                                            result: Ok(AgentFingerprint(uuid::Uuid::nil())),
+                                            target_environment_id: environment,
+                                        },
+                                    )
+                                    .await?
+                            }
+                        };
+                        (
+                            Some(ephemeral),
+                            response,
+                            delivery,
+                            WasmRpcTargetActivation::DeferredEphemeral {
+                                env: vec![],
+                                config: vec![],
+                            },
+                        )
+                    }
+                    Either::Right(target) => {
+                        if let Some((response, delivery)) = replayed {
+                            let fingerprint = match response.result {
+                                Ok(fingerprint) => fingerprint,
+                                Err(error) => {
+                                    return Ok((
+                                        Err(InternalRpcError::from(error).into()),
+                                        delivery,
+                                    ));
+                                }
+                            };
+                            (
+                                None,
+                                response,
+                                delivery,
+                                WasmRpcTargetActivation::ReplayPending {
+                                    target_fingerprint: fingerprint,
+                                    env: vec![],
+                                    config: vec![],
+                                },
+                            )
+                        } else {
+                            let mut handle = live.expect("live binding");
+                            let (rpc, created_by, caller_id, caller, stack, key, interrupt) =
+                                with_import_access(accessor, |mut access| {
+                                    let ctx = access.get();
+                                    (
+                                        ctx.rpc(),
+                                        ctx.created_by(),
+                                        *ctx.agent_id(),
+                                        ctx.outgoing_caller(),
+                                        ctx.clone_as_inherited_stack(span.span_id()),
+                                        handle
+                                            .idempotency_key_position(ctx)
+                                            .derive(handle.start_index()),
+                                        ctx.create_interrupt_signal(),
+                                    )
+                                });
+                            let auth_ctx = handle.agent_auth_ctx().clone();
+                            let mut owner = remote.owner.clone();
+                            let AgentOwnerPattern::Agent { agent, .. } = &mut owner else {
+                                return Err(handle.trap(WorkerExecutorError::runtime(
+                                    "invalid RPC resource owner pattern",
+                                )));
+                            };
+                            *agent = AgentOwnerLeafPattern::agent(
+                                remote_agent_id,
+                                Some(remote.agent_type.type_name.clone()),
+                            );
+                            let creation = async {
+                                auth_ctx
+                                    .authorize_permission(
+                                        &crate::durable_host::authorization::targets::agent_target(
+                                            owner,
+                                            AgentVerb::Invoke,
+                                            AgentResourcePattern::Any,
+                                        ),
+                                    )
+                                    .map_err(|error| {
+                                        WorkerExecutorError::permission_denied(error.to_string())
+                                    })?;
+                                rpc.create_and_initialize(
+                                    target,
+                                    false,
+                                    created_by,
+                                    &caller_id,
+                                    &[],
+                                    stack,
+                                    &caller,
+                                    vec![],
+                                    &auth_ctx,
+                                    key,
+                                )
+                                .await
+                            };
+                            tokio::pin!(creation);
+                            let result =
+                                match futures::future::select(creation, interrupt.map(Error::from))
+                                    .await
+                                {
+                                    Either::Left((result, _)) => result,
+                                    Either::Right((error, _)) => return Err(handle.trap(error)),
+                                };
+                            let demand = match result {
+                                Ok(demand) => demand,
+                                Err(
+                                    error @ (WorkerExecutorError::AgentCreationFailed { .. }
+                                    | WorkerExecutorError::PermissionDenied { .. }
+                                    | WorkerExecutorError::AgentNotFound { .. }
+                                    | WorkerExecutorError::AgentKeyCollision { .. }
+                                    | WorkerExecutorError::InvalidRequest { .. }),
+                                ) => {
+                                    let error = InternalRpcError::from(error);
+                                    let finished = super::rpc_span_finished::<()>(
+                                        span.span_id(),
+                                        &Err(error.clone()),
+                                    );
+                                    let (_, delivery) = handle
+                                        .complete_access_deferred_with_span(
+                                            accessor,
+                                            accessor.getter(),
+                                            HostResponseGolemRpcCreate {
+                                                result: Err(error.clone().into()),
+                                                target_environment_id: environment,
+                                            },
+                                            finished,
+                                        )
+                                        .await?;
+                                    return Ok((Err(error.into()), delivery));
+                                }
+                                Err(error) => return Err(handle.trap(error)),
+                            };
+                            let fingerprint = demand.fingerprint();
+                            let (response, delivery) = handle
+                                .complete_access_deferred(
+                                    accessor,
+                                    accessor.getter(),
+                                    HostResponseGolemRpcCreate {
+                                        result: Ok(fingerprint),
+                                        target_environment_id: environment,
+                                    },
+                                )
+                                .await?;
+                            (
+                                None,
+                                response,
+                                delivery,
+                                WasmRpcTargetActivation::Activated {
+                                    target_fingerprint: fingerprint,
+                                    demand,
+                                    env: vec![],
+                                    config: vec![],
+                                },
+                            )
+                        }
+                    }
+                };
+                let mut payload = remote.client_payload(
+                    OwnedAgentId::new(response.target_environment_id, &remote_agent_id),
+                    span.span_id().clone(),
+                    creation_index,
+                    activation,
+                );
+                payload.ephemeral = ephemeral;
+                Ok::<_, anyhow::Error>((Ok(PreparedRpcBinding { payload, ownership }), delivery))
+            }
+            .await;
+            match send.send(result) {
+                Ok(()) | Err(Ok(_)) => Ok(()),
+                Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+            }
         };
-        let Some(reference) = response.result.map_err(anyhow::Error::msg)? else {
-            return Ok(Err(RpcError::RemoteAgentError(WitAgentError::InvalidType(
-                agent_type_name.to_string(),
-            ))));
-        };
-        let remote_component = self
-            .component_service()
-            .get_metadata(
-                reference.implemented_by.component_id,
-                Some(reference.implemented_by.component_revision),
-            )
-            .await?;
-        RemoteAgentType::from_reference(
-            reference,
-            &remote_component,
-            self.owner_component_metadata(),
-        )
-        .map(Ok)
+        captured.run(task).await
+    })?;
+    let (binding, delivery) = receive.await.map_err(|_| {
+        WorkerExecutorError::runtime("upsert continuation ended without a result")
+    })??;
+    match binding {
+        Ok(binding) => binding.deliver(accessor, delivery).await.map(Ok),
+        Err(error) => {
+            delivery.deliver_at_accessor_terminal(accessor).await?;
+            Ok(Err(error))
+        }
     }
 }
 
@@ -725,134 +1027,6 @@ impl RemoteAgentType {
 }
 
 impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
-    async fn upsert(
-        &mut self,
-        agent_type_name: String,
-        constructor: core_wire::SchemaValueTree,
-    ) -> anyhow::Result<Result<Resource<WasmRpcEntry>, RpcError>> {
-        self.check_rpc_admission("golem::rpc::wasm-rpc::upsert")?;
-        let remote = match self.remote_agent_type(&agent_type_name).await? {
-            Ok(remote) => remote,
-            Err(error) => {
-                discard_owned_rpc_input(constructor, self);
-                return Ok(Err(error));
-            }
-        };
-        let parameters = match schema_value_tree_to_typed_constructor_parameters(
-            constructor,
-            &remote.agent_type,
-            self,
-        ) {
-            Ok(parameters) => parameters,
-            Err(err) => {
-                return Ok(Err(RpcError::RemoteAgentError(
-                    WitAgentError::InvalidInput(format!("Invalid constructor input: {err}")),
-                )));
-            }
-        };
-        let constructor = match ParsedAgentKey::try_new(AgentTypeName(agent_type_name), parameters)
-        {
-            Ok(constructor) => constructor,
-            Err(err) => {
-                return Ok(Err(RpcError::RemoteAgentError(
-                    WitAgentError::InvalidInput(err),
-                )));
-            }
-        };
-        let environment_id = self.owned_agent_id.environment_id;
-        let component_id = remote.registered.implemented_by.component_id;
-        let type_id = remote.registered.type_id;
-        let RemoteAgentType {
-            registered,
-            agent_type,
-            method_streams,
-            owner,
-        } = remote;
-
-        if registered.agent_type.mode == AgentMode::Ephemeral {
-            // A client of an ephemeral agent type is a logical proxy: every invocation runs on
-            // a new one-shot instance. Its logical ID never addresses an instance.
-            let logical_id = AgentId::ephemeral_proxy(environment_id, type_id, &constructor)
-                .map_err(anyhow::Error::msg)?;
-            let mut logical_remote_agent_id = OwnedAgentId::new(environment_id, &logical_id);
-            let (handle, span) = start_rpc_connection_call::<_, GolemRpcWasmRpcUpsert>(
-                self,
-                HostRequestGolemRpcCreate {
-                    remote_agent_id: logical_remote_agent_id.agent_id,
-                },
-                false,
-            )
-            .await?;
-            let creation_index = (!self.state.snapshotting_mode).then(|| handle.start_index());
-            let live = if handle.is_live() {
-                Some(handle)
-            } else {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(response) => {
-                        logical_remote_agent_id.environment_id = response.target_environment_id;
-                        None
-                    }
-                    CallReplayOutcome::Incomplete(live) => Some(live),
-                }
-            };
-            if let Some(live) = live {
-                live.complete(
-                    self,
-                    HostResponseGolemRpcCreate {
-                        result: Ok(AgentFingerprint(uuid::Uuid::nil())),
-                        target_environment_id: logical_remote_agent_id.environment_id,
-                    },
-                )
-                .await?;
-            }
-            return construct_ephemeral_wasm_rpc_resource(
-                self,
-                logical_remote_agent_id,
-                EphemeralRpcTarget {
-                    type_id,
-                    component_id,
-                    constructor,
-                },
-                vec![],
-                vec![],
-                span,
-                agent_type,
-                method_streams,
-                owner,
-                creation_index,
-            )
-            .map(Ok);
-        }
-
-        let target = match keyed_target(environment_id, type_id, component_id, constructor) {
-            Ok(target) => target,
-            Err(err) => {
-                return Ok(Err(RpcError::RemoteAgentError(
-                    WitAgentError::InvalidInput(err.to_string()),
-                )));
-            }
-        };
-        let (handle, span) = start_rpc_connection_call::<_, GolemRpcWasmRpcUpsert>(
-            self,
-            HostRequestGolemRpcCreate {
-                remote_agent_id: target.owned_agent_id.agent_id,
-            },
-            true,
-        )
-        .await?;
-        bind_rpc_connection(
-            self,
-            handle,
-            span,
-            Box::new(target),
-            agent_type,
-            component_id,
-            method_streams,
-            owner,
-        )
-        .await
-    }
-
     async fn get_by_id(
         &mut self,
         agent_type_name: String,
@@ -1055,71 +1229,4 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
         Ok(())
     }
-}
-
-/// Completes the connection call of a durable client: replays a recorded binding, or binds the
-/// client live.
-async fn bind_rpc_connection<Ctx: WorkerCtx, F>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    handle: DurableCallSession<F, NotCancellable>,
-    span: Arc<InvocationContextSpan>,
-    binding: Box<ResolvedTarget>,
-    agent_type: Arc<AgentTypeSchema>,
-    component_id: ComponentId,
-    method_streams: Arc<BTreeMap<String, bool>>,
-    owner: AgentOwnerPattern,
-) -> anyhow::Result<Result<Resource<WasmRpcEntry>, RpcError>>
-where
-    F: golem_common::model::oplog::payload::HostPayloadPair<
-            Req = HostRequestGolemRpcCreate,
-            Resp = HostResponseGolemRpcCreate,
-        >,
-{
-    let creation_index = (!ctx.state.snapshotting_mode).then(|| handle.start_index());
-    let handle = if handle.is_live() {
-        handle
-    } else {
-        match handle.replay(ctx).await? {
-            CallReplayOutcome::Replayed(response) => {
-                let fingerprint = match response.result {
-                    Ok(fingerprint) => fingerprint,
-                    Err(error) => {
-                        finish_span_in_memory(ctx, span.span_id())?;
-                        return Ok(Err(InternalRpcError::from(error).into()));
-                    }
-                };
-                return reconstruct_wasm_rpc_resource(
-                    ctx,
-                    binding.owned_agent_id.agent_id,
-                    response.target_environment_id,
-                    fingerprint,
-                    vec![],
-                    vec![],
-                    span,
-                    agent_type,
-                    component_id,
-                    method_streams,
-                    owner,
-                    creation_index,
-                )
-                .await
-                .map(Ok);
-            }
-            CallReplayOutcome::Incomplete(live) => live,
-        }
-    };
-    construct_wasm_rpc_resource(
-        ctx,
-        handle,
-        binding,
-        &[],
-        vec![],
-        span,
-        agent_type,
-        component_id,
-        method_streams,
-        owner,
-        creation_index,
-    )
-    .await
 }

@@ -22,10 +22,10 @@ fn encode_constructor(
 /// Connects through the host `upsert`: the keyed agent of the constructor
 /// value, created when it is missing, or a one-shot instance per invocation
 /// for an ephemeral type.
-fn Transport::upsert(
+async fn Transport::upsert(
   type_name : String,
   constructor_value : @model.SchemaValue,
-) -> Transport raise ReflectError {
+) -> Transport {
   let input = encode_constructor(constructor_value)
   match @agentHost.WasmRpc::upsert(type_name, input) {
     Ok(raw) => Transport::new(raw)

@@ -200,6 +200,23 @@ agent_type_discovery_test!(
     "rpc-upsert"
 );
 agent_type_discovery_test!(rpc_upsert_binding_dropped, "dropped", "rpc-upsert");
+agent_type_discovery_test!(rpc_upsert_prelude_live, "live", "rpc-upsert-prelude");
+agent_type_discovery_test!(
+    rpc_upsert_prelude_pending_restart,
+    "pending-restart",
+    "rpc-upsert-prelude"
+);
+agent_type_discovery_test!(
+    rpc_upsert_prelude_completed_restart,
+    "completed-restart",
+    "rpc-upsert-prelude"
+);
+agent_type_discovery_test!(rpc_upsert_prelude_dropped, "dropped", "rpc-upsert-prelude");
+agent_type_discovery_test!(
+    rpc_upsert_binding_missing_end_restart,
+    "pending-restart",
+    "rpc-upsert-lost-end"
+);
 agent_type_discovery_test!(rpc_get_by_id_binding_live, "live", "rpc-get-by-id");
 agent_type_discovery_test!(
     rpc_get_by_id_binding_pending_restart,
@@ -229,6 +246,257 @@ agent_type_discovery_test!(
     "pending-restart",
     "rpc-bind-self-lost-end"
 );
+
+#[derive(Default)]
+struct UpsertDemands {
+    acquired: AtomicUsize,
+    dropped: Arc<AtomicUsize>,
+}
+
+struct ObservedUpsertDemand {
+    inner: Box<dyn golem_worker_executor::services::rpc::RpcDemand>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl golem_worker_executor::services::rpc::RpcDemand for ObservedUpsertDemand {
+    fn fingerprint(&self) -> golem_common::model::AgentFingerprint {
+        self.inner.fingerprint()
+    }
+}
+
+impl Drop for ObservedUpsertDemand {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl golem_worker_executor_test_utils::RpcDecorator for UpsertDemands {
+    async fn create_and_initialize(
+        &self,
+        inner: &dyn golem_worker_executor::services::rpc::Rpc,
+        target: golem_worker_executor::worker::target::ResolvedTarget,
+        exclusive: bool,
+        self_created_by: AccountId,
+        self_agent_id: &golem_common::model::AgentId,
+        self_env: &[(String, String)],
+        self_stack: golem_common::model::invocation_context::InvocationContextStack,
+        caller: &golem_common::model::caller::Caller,
+        config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<Box<dyn golem_worker_executor::services::rpc::RpcDemand>, WorkerExecutorError> {
+        assert!(!exclusive, "upsert must not require an absent keyed agent");
+        let inner = inner
+            .create_and_initialize(
+                target,
+                exclusive,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                config,
+                auth_ctx,
+                idempotency_key,
+            )
+            .await?;
+        self.acquired.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(ObservedUpsertDemand {
+            inner,
+            dropped: self.dropped.clone(),
+        }))
+    }
+}
+
+#[test]
+#[timeout("180s")]
+async fn rpc_upsert_waits_for_target_initialization(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    rpc_upsert_initialization_scenario(false, last_unique_id, deps, guest).await
+}
+
+#[test]
+#[timeout("180s")]
+async fn rpc_upsert_dropped_waiter_releases_actual_demand(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    rpc_upsert_initialization_scenario(true, last_unique_id, deps, guest).await
+}
+
+async fn rpc_upsert_initialization_scenario(
+    dropping: bool,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_worker_executor_test_utils::RpcDecorator;
+    let context = TestContext::new(last_unique_id);
+    let demands = Arc::new(UpsertDemands::default());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_rpc: Some(demands.clone().wrap_rpc()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let parent = agent_key!("SharedTally", context.redis_prefix());
+    let parent = executor.start_agent(&component.id, parent).await?;
+    let child_key = agent_key!("SharedTally", format!("{}-new", context.redis_prefix()));
+    let child = executor.keyed_agent_id(context.default_environment_id, &child_key)?;
+    let cancel: Option<PromiseId> = if dropping {
+        Some(
+            executor
+                .invoke_and_await_agent_by_id(
+                    &component,
+                    &parent,
+                    None,
+                    "create_release",
+                    data_value!(),
+                )
+                .await?
+                .into_typed()?,
+        )
+    } else {
+        None
+    };
+    let mut gate = executor
+        .gate_next_agent_initialization_enqueue(&child.agent_id)
+        .await;
+    let mut output = executor.make_worker_log_event_stream(&parent).await?;
+    let key = IdempotencyKey::fresh();
+    let args = data_value!(
+        cancel.clone(),
+        "rpc-upsert-new".to_string(),
+        golem_schema::AgentId::new(parent.agent_id.as_uuid())
+    );
+    let request = executor
+        .invocation(&component, "discover_agent_types_with_progress")
+        .on_agent(&parent)
+        .with_component_id()
+        .input(args.clone())?
+        .idempotency_key(&key)
+        .with_request_key()
+        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
+        .build()?;
+    executor.invoke_agent_session(request).await?;
+    within(
+        GATE_TIMEOUT,
+        "target initialization enqueue",
+        gate.entered(),
+    )
+    .await?;
+    output
+        .wait_for_stdout(
+            "agent-type discovery sibling task progressed\n",
+            GATE_TIMEOUT,
+        )
+        .await?;
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "sibling invocation while the target initializes",
+            executor.invoke_and_await_agent_by_id(
+                &component,
+                &parent,
+                None,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 23u64),
+            ),
+        )
+        .await??
+        .into_typed::<u64>()?,
+        23
+    );
+    let history = executor.get_oplog(&parent, OplogIndex::INITIAL).await?;
+    let starts = history.starts_of("golem::rpc::wasm-rpc::upsert");
+    assert_eq!(starts.len(), 1);
+    let start = starts[0].oplog_index;
+    assert!(
+        history.call(start).ends.is_empty(),
+        "upsert must await initialization"
+    );
+    assert_eq!(demands.acquired.load(Ordering::SeqCst), 0);
+    if let Some(cancel) = cancel {
+        executor
+            .complete_promise(&component.environment_id, &cancel, vec![])
+            .await?;
+        output
+            .wait_for_stdout("agent-type discovery future dropped\n", GATE_TIMEOUT)
+            .await?;
+        let result: Option<Vec<String>> = within(
+            GATE_TIMEOUT,
+            "dropped upsert returns before target initialization",
+            executor.invoke_and_await_agent_by_id(
+                &component,
+                &parent,
+                Some(&key),
+                "discover_agent_types_with_progress",
+                args.clone(),
+            ),
+        )
+        .await??
+        .into_typed()?;
+        assert_eq!(result, None);
+        assert_eq!(demands.acquired.load(Ordering::SeqCst), 0);
+    }
+    gate.release();
+    let result: Option<Vec<String>> = within(
+        GATE_TIMEOUT,
+        "upsert completion after target initialization",
+        executor.invoke_and_await_agent_by_id(
+            &component,
+            &parent,
+            Some(&key),
+            "discover_agent_types_with_progress",
+            args,
+        ),
+    )
+    .await??
+    .into_typed()?;
+    assert_eq!(
+        result,
+        (!dropping).then(|| vec![child.agent_id.as_uuid().to_string()])
+    );
+    executor
+        .wait_for_status(&parent, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    poll_until(
+        GATE_TIMEOUT,
+        Duration::from_millis(10),
+        "actual RPC demand release",
+        || async {
+            let dropped = demands.dropped.load(Ordering::SeqCst);
+            Ok(if dropped == 1 {
+                Ok(())
+            } else {
+                Err(format!("{dropped} demands dropped"))
+            })
+        },
+    )
+    .await?;
+    assert_eq!(demands.acquired.load(Ordering::SeqCst), 1);
+    let history = executor.get_oplog(&parent, OplogIndex::INITIAL).await?;
+    let call = history.call(start);
+    assert_eq!(call.ends.len(), 1);
+    assert_eq!(call.deliveries.len(), usize::from(!dropping));
+    assert_eq!(call.discards.len(), usize::from(dropping));
+    assert!(call.cancellations.is_empty());
+    Ok(())
+}
 
 async fn agent_type_discovery_scenario(
     scenario: &str,
@@ -263,17 +531,23 @@ async fn agent_type_discovery_scenario(
     };
     use golem_common::model::oplog::host_functions::HostFunctionName;
     let binding_function = match lookup {
-        "rpc-upsert" => Some(HostFunctionName::GolemRpcWasmRpcUpsert),
+        "rpc-upsert" | "rpc-upsert-lost-end" => Some(HostFunctionName::GolemRpcWasmRpcUpsert),
         "rpc-get-by-id" => Some(HostFunctionName::GolemRpcWasmRpcGetById),
         "rpc-bind-self" | "rpc-bind-self-lost-end" => {
             Some(HostFunctionName::GolemRpcWasmRpcBindSelf)
         }
         _ => None,
     };
-    let refuse_lookup_end = matches!(lookup, "keyed-lost-end" | "rpc-bind-self-lost-end");
+    let upsert_prelude = lookup == "rpc-upsert-prelude";
+    let refuse_lookup_end = matches!(
+        lookup,
+        "keyed-lost-end" | "rpc-bind-self-lost-end" | "rpc-upsert-lost-end"
+    );
     let hold_lookup_end = lookup == "keyed-end" || refuse_lookup_end || binding_function.is_some();
     let lookup = if lookup == "rpc-bind-self-lost-end" {
         "rpc-bind-self"
+    } else if lookup == "rpc-upsert-lost-end" || upsert_prelude {
+        "rpc-upsert"
     } else if lookup == "keyed-end" || refuse_lookup_end {
         "keyed"
     } else {
@@ -302,6 +576,7 @@ async fn agent_type_discovery_scenario(
         "by-id" => "golem::agent::get_agent_type_by_agent_id",
         "keyed" if hold_lookup_end => "golem::agent::lookup_agent_id",
         "keyed" => "golem::rpc::wasm-rpc::resolve-agent-type",
+        "rpc-upsert" if upsert_prelude => "golem::rpc::wasm-rpc::resolve-agent-type",
         "rpc-upsert" => "golem::rpc::wasm-rpc::upsert",
         "rpc-get-by-id" => "golem::rpc::wasm-rpc::get-by-id",
         "rpc-bind-self" => "golem::rpc::wasm-rpc::bind-self",
@@ -420,7 +695,7 @@ async fn agent_type_discovery_scenario(
     assert_eq!(history.starts_of(function), vec![&original_start]);
     let call = history.call(original_start.oplog_index);
     assert_eq!(call.ends.len(), 1);
-    let call = if lookup == "keyed" {
+    let call = if lookup == "keyed" || lookup == "rpc-upsert" {
         let prelude = history.starts_of("golem::rpc::wasm-rpc::resolve-agent-type");
         assert_eq!(prelude.len(), 1);
         let call = history.call(prelude[0].oplog_index);
@@ -428,7 +703,11 @@ async fn agent_type_discovery_scenario(
         assert!(call.deliveries.is_empty());
         assert!(call.discards.is_empty());
         assert!(call.cancellations.is_empty());
-        let starts = history.starts_of("golem::agent::lookup_agent_id");
+        let starts = history.starts_of(if lookup == "keyed" {
+            "golem::agent::lookup_agent_id"
+        } else {
+            "golem::rpc::wasm-rpc::upsert"
+        });
         assert_eq!(starts.len(), 1);
         let PublicOplogEntry::Start(start) = &starts[0].entry else {
             unreachable!()

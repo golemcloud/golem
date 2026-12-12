@@ -158,12 +158,12 @@ describe('unstructured outputs under option and result', () => {
   });
 
   it('round-trips every case through the guest and a remote client', async () => {
-    const client = defineAgentClient({
+    const client = await defineAgentClient({
       name: 'UnstructuredOutputs',
       id: {},
       methods,
     }).client.upsert({});
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     for (const [name, cases] of Object.entries(outputs)) {
       const codec = compileSchema(returns[name as keyof typeof returns]);
       for (const [id, expected] of Object.entries(cases)) {

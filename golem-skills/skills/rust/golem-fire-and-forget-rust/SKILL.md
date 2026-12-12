@@ -14,13 +14,13 @@ A **fire-and-forget** call enqueues a method invocation on the target agent and 
 Every method on the generated `<AgentName>Client` has a corresponding async `trigger_` variant. It returns `Result<golem_rust::Invocation<R>, golem_rust::GolemReflectError>`, where `R` is the method's return type, for durable and ephemeral targets alike:
 
 ```rust
-let counter = CounterAgentClient::upsert("my-counter".to_string());
+let counter = CounterAgentClient::upsert("my-counter".to_string()).await;
 
 // Returns once the target accepted the invocation, not when it finished
 counter.trigger_increment().await?;
 
 // With arguments
-let processor = DataProcessorClient::upsert("pipeline-1".to_string());
+let processor = DataProcessorClient::upsert("pipeline-1".to_string()).await;
 processor.trigger_process_batch(batch_data).await?;
 ```
 
@@ -59,11 +59,11 @@ let again = Invocation::<u32>::get(&id);
 
 ```rust
 // In AgentA — calls AgentB and waits
-let b = AgentBClient::upsert("b1".to_string());
+let b = AgentBClient::upsert("b1".to_string()).await;
 let result = b.do_work(data).await; // OK: awaited call
 
 // In AgentB — notifies AgentA without waiting for its result (would deadlock if awaited)
-let a = AgentAClient::upsert("a1".to_string());
+let a = AgentAClient::upsert("a1".to_string()).await;
 a.trigger_on_work_done(result).await?; // OK: waits only for acceptance
 ```
 

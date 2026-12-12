@@ -81,11 +81,10 @@ fn generated_params(tokens: proc_macro2::TokenStream, name: &str) -> Vec<String>
 fn durable_agents_generate_upsert_create_get_by_id_and_agent_id() {
     let rendered = render_client(true);
 
-    assert!(rendered.contains("pub fn upsert (name : String , enabled : bool ,) -> Self"));
-    assert!(
-        rendered
-            .contains("agentic :: __upsert_agent_or_panic (\"ExampleAgent\" , constructor_value)")
-    );
+    assert!(rendered.contains("pub async fn upsert (name : String , enabled : bool ,) -> Self"));
+    assert!(rendered.contains(
+        "agentic :: __upsert_agent_or_panic (\"ExampleAgent\" , constructor_value) . await"
+    ));
     assert!(rendered.contains(
         "pub async fn create (name : String , enabled : bool , options : golem_rust :: CreateOptions < Config > ,) -> Result < Self , golem_rust :: GolemReflectError >"
     ));
@@ -105,7 +104,7 @@ fn durable_agents_generate_upsert_create_get_by_id_and_agent_id() {
         "pub async fn agent_id (& self) -> Result < golem_rust :: AgentId , golem_rust :: GolemReflectError >"
     ));
     assert!(rendered.contains("agentic :: __agent_id (& self . wasm_rpc) . await"));
-    assert!(rendered.contains("agentic :: __bind_self (\"ExampleAgent\") ?"));
+    assert!(rendered.contains("agentic :: __bind_self (\"ExampleAgent\") . await ?"));
     for removed in [
         "phantom",
         "get_with_config",
@@ -124,7 +123,7 @@ fn durable_agents_generate_upsert_create_get_by_id_and_agent_id() {
 fn ephemeral_agents_generate_only_upsert() {
     let rendered = render_client(false);
 
-    assert!(rendered.contains("pub fn upsert (name : String , enabled : bool ,) -> Self"));
+    assert!(rendered.contains("pub async fn upsert (name : String , enabled : bool ,) -> Self"));
     assert!(rendered.contains("agentic :: __upsert_agent_or_panic"));
     for absent in [
         "fn create (",
@@ -176,7 +175,7 @@ fn caller_defined_clients_return_typed_errors_from_every_constructor() {
     assert!(!rendered.contains("get_agent_type"));
     assert!(!rendered.contains("component_id"));
     assert!(rendered.contains(
-        "pub fn upsert (name : String ,) -> Result < Self , golem_rust :: GolemReflectError >"
+        "pub async fn upsert (name : String ,) -> Result < Self , golem_rust :: GolemReflectError >"
     ));
     assert!(rendered.contains(
         "agentic :: __upsert_agent (\"remote:example/agent\" , golem_rust :: encode_schema_value"
@@ -325,16 +324,15 @@ fn constructor_helper_does_not_duplicate_user_method_name() {
             "generated client must not emit a constructor helper with the same inherent method name as a user method:\n{rendered}"
         );
     }
-    assert!(rendered.contains("pub fn upsert1 () -> Self"));
+    assert!(rendered.contains("pub async fn upsert1 () -> Self"));
     assert!(
         rendered.contains("pub async fn create1 (options : golem_rust :: CreateOptions < () > ,)")
     );
     assert!(rendered.contains("pub fn get_by_id1 (agent_id : & golem_rust :: AgentId)"));
     assert!(rendered.contains("pub async fn bind_self1 ("));
-    assert!(
-        rendered
-            .contains("pub fn bind_self2 () -> Result < Self , golem_rust :: GolemReflectError >")
-    );
+    assert!(rendered.contains(
+        "pub async fn bind_self2 () -> Result < Self , golem_rust :: GolemReflectError >"
+    ));
 }
 
 #[test]

@@ -205,7 +205,7 @@ impl CapabilityRpcSender for CapabilityRpcSenderImpl {
         };
         let sent_card_id = card.id();
         let quota = QuotaToken::new("capability-rpc", 1);
-        let client = CapabilityRpcReceiverClient::upsert(receiver_name);
+        let client = CapabilityRpcReceiverClient::upsert(receiver_name).await;
         let receiver_agent_id = client
             .agent_id()
             .await

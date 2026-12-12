@@ -10,10 +10,10 @@ pub(all) struct DynamicAgentClient {
 /// Connects to the keyed agent of the constructor value, which the host
 /// creates when it is missing. For an ephemeral type every invocation runs on
 /// a new one-shot instance, whose ID the invocation metadata returns.
-pub fn DynamicAgentClient::upsert(
+pub async fn DynamicAgentClient::upsert(
   type_name : String,
   constructor_value : @model.SchemaValue,
-) -> DynamicAgentClient raise ReflectError {
+) -> DynamicAgentClient {
   { transport: Transport::upsert(type_name, constructor_value), }
 }
 

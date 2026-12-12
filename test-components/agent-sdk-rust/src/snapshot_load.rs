@@ -132,7 +132,8 @@ impl SnapshotLoadProbe for SnapshotLoadProbeImpl {
                 }
                 "rpc" => {
                     let client =
-                        ReadonlyAgentClient::upsert("snapshot-load-probe-rpc-target".to_string());
+                        ReadonlyAgentClient::upsert("snapshot-load-probe-rpc-target".to_string())
+                            .await;
                     let _ = client.get_count().await;
                 }
                 other => return Err(format!("unsupported snapshot load mode: {other}")),

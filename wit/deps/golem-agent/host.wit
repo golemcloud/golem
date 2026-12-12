@@ -122,7 +122,7 @@ interface host {
       ///
       /// `constructor` is a value tree whose root encodes the target agent
       /// constructor's parameter list.
-      upsert: static func(agent-type-name: string, %constructor: schema-value-tree) -> result<wasm-rpc, rpc-error>;
+      upsert: static async func(agent-type-name: string, %constructor: schema-value-tree) -> result<wasm-rpc, rpc-error>;
 
       /// Creates an RPC client connecting to the existing agent with the given ID. Never
       /// creates the agent. Fails with `not-found` when no agent of the given type has the ID.

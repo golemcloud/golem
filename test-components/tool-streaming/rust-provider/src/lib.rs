@@ -2481,7 +2481,10 @@ impl Streaming for StreamingImpl {
             .await;
         }
         if let Some(name) = mode.strip_prefix("call-agent:") {
-            let report = CallerReportClient::upsert(name.to_string()).report().await;
+            let report = CallerReportClient::upsert(name.to_string())
+                .await
+                .report()
+                .await;
             return write_text(stdout, report).await;
         }
         let after_denied_fork = mode.strip_prefix("call-agent-bump-after-denied-fork:");
@@ -2493,6 +2496,7 @@ impl Streaming for StreamingImpl {
                 ));
             }
             let report = CallerReportClient::upsert(name.to_string())
+                .await
                 .report_and_bump()
                 .await;
             return write_text(
@@ -2503,6 +2507,7 @@ impl Streaming for StreamingImpl {
         }
         if let Some(name) = mode.strip_prefix("schedule-bump:") {
             CallerReportClient::upsert(name.to_string())
+                .await
                 .schedule_bump(two_seconds_from_now())
                 .await
                 .expect("schedule bump");
@@ -2510,6 +2515,7 @@ impl Streaming for StreamingImpl {
         }
         if let Some(name) = mode.strip_prefix("schedule-and-cancel-bump:") {
             let invocation = CallerReportClient::upsert(name.to_string())
+                .await
                 .schedule_bump(two_seconds_from_now())
                 .await
                 .expect("schedule bump");
@@ -2880,7 +2886,7 @@ impl Streaming for StreamingImpl {
         let id = golem_rust::golem_agentic::golem::agent::invocation_context::invocation_id()
             .expect("tool runs inside an invocation");
         if let Some(name) = rpc_name {
-            let _report = CallerReportClient::upsert(name).report().await;
+            let _report = CallerReportClient::upsert(name).await.report().await;
         }
         let owner = match id.owner {
             wire::InvocationOwner::Agent(agent) => {

@@ -120,8 +120,8 @@ export const RpcLive: Layer.Layer<RpcClient> = Layer.succeed(
         catch: (cause) => new RpcHostError(cause, "WasmRpc.bindSelf"),
       }),
     upsert: (agentTypeName, constructorValue) =>
-      Effect.try({
-        try: () => wrapWasmRpc(WasmRpc.upsert(agentTypeName, constructorValue)),
+      Effect.tryPromise({
+        try: async () => wrapWasmRpc(await WasmRpc.upsert(agentTypeName, constructorValue)),
         catch: (cause) => new RpcHostError(cause, "WasmRpc.upsert"),
       }),
     getById: (agentTypeName, agentId) =>

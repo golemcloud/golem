@@ -23,7 +23,7 @@ Trigger and schedule return a handle of the invocation. The handle reads its sta
   <Tabs.Tab>
 ```typescript
 // Excerpt: inside a method of ReportAgent
-const reviewer = ReviewerAgent.client.upsert({ team: "finance" });
+const reviewer = await ReviewerAgent.client.upsert({ team: "finance" });
 
 // Await the result
 const review = await reviewer.review({ draft: this.draftText });
@@ -57,7 +57,7 @@ yield* scheduled.cancel;
   <Tabs.Tab>
 ```rust
 // Excerpt: inside a method of ReportAgent
-let reviewer = ReviewerAgentClient::upsert("finance".to_string());
+let reviewer = ReviewerAgentClient::upsert("finance".to_string()).await;
 
 // Await the result
 let review = reviewer.review(self.draft_text.clone()).await;
@@ -77,17 +77,17 @@ scheduled.cancel().await?;
   <Tabs.Tab>
 ```scala
 // Excerpt: inside a method of ReportAgentImpl
-val reviewer = ReviewerAgentClient.upsert("finance")
+val reviewer: Future[ReviewerAgentClient] = ReviewerAgentClient.upsert("finance")
 
 // Await the result
-val review: Future[String] = reviewer.review(draftText)
+val review: Future[String] = reviewer.flatMap(_.review(draftText))
 
 // Trigger without waiting for the result
-reviewer.review.trigger(draftText)
+reviewer.flatMap(_.review.trigger(draftText))
 
 // Schedule for one hour from now, then cancel
-reviewer.review
-  .scheduleAt(draftText, Datetime.afterSeconds(3600))
+reviewer
+  .flatMap(_.review.scheduleAt(draftText, Datetime.afterSeconds(3600)))
   .flatMap(scheduled => scheduled.cancel())
 ```
   </Tabs.Tab>

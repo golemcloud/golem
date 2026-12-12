@@ -12,7 +12,7 @@ async function callDynamically() {
   const inputCheck = method.input.validateValue(input);
   if (!inputCheck.success) throw new Error(JSON.stringify(inputCheck.issues));
 
-  const client = type.client.upsert({ tenant: 'docs' });
+  const client = await type.client.upsert({ tenant: 'docs' });
   try {
     const result = await client.method(method.name).invokeValue(input);
     if (!method.output || result.value === undefined) {

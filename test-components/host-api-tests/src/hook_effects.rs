@@ -89,6 +89,7 @@ async fn http_get(port: u16) -> Result<(), String> {
 /// Calls the peer agent `HookEffect("rpc-peer", port)`, so each test has its own peer.
 async fn rpc_get(port: u16) -> u64 {
     HookEffectClient::upsert("rpc-peer".to_string(), port)
+        .await
         .value()
         .await
 }
@@ -209,6 +210,7 @@ impl HookEffect for HookEffectImpl {
 
     async fn call_rpc_wait(&self) {
         HookEffectClient::upsert("rpc-peer".to_string(), self.state.port)
+            .await
             .wait_forever()
             .await;
     }

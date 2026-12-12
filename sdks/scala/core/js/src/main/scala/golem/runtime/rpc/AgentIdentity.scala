@@ -56,13 +56,13 @@ private[golem] object AgentIdentity {
     agentTypeName: String,
     constructorPayload: JsSchemaValueTree
   ): Future[Either[AgentRpcError, RemoteAgentClient]] =
-    registeredTypeName(agentTypeName).map(_.flatMap { typeName =>
-      WasmRpcApi
-        .upsert(typeName, constructorPayload)
-        .left
-        .map(AgentRpcError.fromRpcError)
-        .map(client(typeName, _, None))
-    })
+    registeredTypeName(agentTypeName).flatMap {
+      case Left(error)     => Future.successful(Left(error))
+      case Right(typeName) =>
+        WasmRpcApi
+          .upsert(typeName, constructorPayload)
+          .map(_.left.map(AgentRpcError.fromRpcError).map(client(typeName, _, None)))
+    }
 
   /**
    * Creates a durable agent. Fails with [[AgentRpcException]]; a keyed create

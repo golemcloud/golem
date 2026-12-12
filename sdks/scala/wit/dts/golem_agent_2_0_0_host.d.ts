@@ -42,7 +42,7 @@ declare module 'golem:agent/host@2.0.0' {
      * constructor's parameter list.
      * @throws RpcError
      */
-    static upsert(agentTypeName: string, constructor: SchemaValueTree): WasmRpc;
+    static upsert(agentTypeName: string, constructor: SchemaValueTree): Promise<WasmRpc>;
     /**
      * Creates an RPC client connecting to the existing agent with the given ID. Never
      * creates the agent. Fails with `not-found` when no agent of the given type has the ID.

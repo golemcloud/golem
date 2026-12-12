@@ -948,24 +948,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
     }
 
-    /// Replays a call whose protocol requires a recorded terminal rather than live repair.
-    pub async fn replay_expecting_completion<Ctx: WorkerCtx>(
-        self,
-        ctx: &mut DurableWorkerCtx<Ctx>,
-    ) -> Result<Pair::Resp, WorkerExecutorError> {
-        match self.replay(ctx).await? {
-            CallReplayOutcome::Replayed(response) => Ok(response),
-            CallReplayOutcome::Incomplete(mut handle) => {
-                handle.abandon_for_trap();
-                Err(WorkerExecutorError::unexpected_oplog_entry(
-                    handle.start_idx,
-                    "End or Cancelled",
-                    "an incomplete non-re-executable durable call".to_string(),
-                ))
-            }
-        }
-    }
-
     /// Replays a recorded response or completes the original incomplete call with a typed
     /// failure. This grants no permission to repeat the external effect.
     pub async fn replay_or_persist_failure<Ctx: WorkerCtx>(

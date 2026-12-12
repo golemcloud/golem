@@ -48,6 +48,7 @@ impl SnapshotSaveProbe for SnapshotSaveProbeImpl {
             }
             "rpc" => {
                 let _ = ReadonlyAgentClient::upsert(self.peer.clone())
+                    .await
                     .increment()
                     .await;
             }

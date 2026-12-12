@@ -115,18 +115,18 @@ pub fn get_remote_client_for_type(
     let upsert_impl = if construction_fallible {
         quote! {
             #[doc = #upsert_doc]
-            pub fn #upsert_method_ident(#(#constructor_data_value_param_defs,)*) -> Result<Self, golem_rust::GolemReflectError> {
+            pub async fn #upsert_method_ident(#(#constructor_data_value_param_defs,)*) -> Result<Self, golem_rust::GolemReflectError> {
                 #encode_constructor
-                let wasm_rpc = golem_rust::agentic::__upsert_agent(#type_name, #constructor_tree)?;
+                let wasm_rpc = golem_rust::agentic::__upsert_agent(#type_name, #constructor_tree).await?;
                 Ok(#new_client)
             }
         }
     } else {
         quote! {
             #[doc = #upsert_doc]
-            pub fn #upsert_method_ident(#(#constructor_data_value_param_defs,)*) -> Self {
+            pub async fn #upsert_method_ident(#(#constructor_data_value_param_defs,)*) -> Self {
                 #encode_constructor
-                let wasm_rpc = golem_rust::agentic::__upsert_agent_or_panic(#type_name, #constructor_tree);
+                let wasm_rpc = golem_rust::agentic::__upsert_agent_or_panic(#type_name, #constructor_tree).await;
                 #new_client
             }
         }

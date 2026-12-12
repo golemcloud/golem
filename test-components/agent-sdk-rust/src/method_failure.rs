@@ -93,12 +93,13 @@ impl ExclusiveAgent for MethodFailure {
         input.finish().map_err(custom_error)?;
         if method_name == "fail_stream_after_dropping_rpc" {
             let rpc = WasmRpc::upsert(
-                self.type_name,
+                self.type_name.to_string(),
                 golem_rust::encode_schema_value(&SchemaValue::Record {
                     fields: vec![SchemaValue::String("rpc-target".into())],
                 })
                 .map_err(custom_error)?,
             )
+            .await
             .map_err(|error| custom_error(format!("{error:?}")))?;
             let input = golem_rust::encode_schema_value(&SchemaValue::Record { fields: vec![] })
                 .map_err(custom_error)?;

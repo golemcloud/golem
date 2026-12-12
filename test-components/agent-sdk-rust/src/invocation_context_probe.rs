@@ -203,16 +203,17 @@ impl InvocationContextProbe for InvocationContextProbeImpl {
     }
 
     async fn report_of_peer(&self, peer: String) -> String {
-        let client = InvocationContextProbeClient::upsert(peer.clone());
+        let client = InvocationContextProbeClient::upsert(peer.clone()).await;
         let report: serde_json::Value =
             serde_json::from_str(&client.report().await).expect("peer report should be JSON");
         let rpc = WasmRpc::upsert(
-            "InvocationContextProbe",
+            "InvocationContextProbe".into(),
             golem_rust::encode_schema_value(&SchemaValue::Record {
                 fields: vec![SchemaValue::String(peer)],
             })
             .expect("constructor should encode"),
         )
+        .await
         .expect("failed to create the RPC client");
         let input = golem_rust::encode_schema_value(&SchemaValue::Record { fields: vec![] })
             .expect("input should encode");

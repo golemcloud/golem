@@ -65,7 +65,7 @@ pub trait Counter {
 // --- In another agent, using the generated CounterClient: ---
 
 // Keyed: always the same agent for the same name
-let counter = CounterClient::upsert("shared".to_string());
+let counter = CounterClient::upsert("shared".to_string()).await;
 
 // New agents without a key: each call creates a brand new independent instance
 let first = CounterClient::create("shared".to_string(), Default::default()).await?;

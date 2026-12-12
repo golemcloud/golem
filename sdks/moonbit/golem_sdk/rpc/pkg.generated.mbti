@@ -39,7 +39,7 @@ pub async fn AgentClient::invoke_and_await(Self, String, @types.SchemaValueTree,
 pub async fn[T] AgentClient::schedule(Self, @system-clock.Instant, String, @types.SchemaValueTree, (@types.SchemaValueTree?) -> T raise) -> Invocation[T]
 pub fn AgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub async fn[T] AgentClient::trigger(Self, String, @types.SchemaValueTree, (@types.SchemaValueTree?) -> T raise) -> Invocation[T]
-pub fn AgentClient::upsert(String, @types.SchemaValueTree) -> Self raise @host.RpcError
+pub async fn AgentClient::upsert(String, @types.SchemaValueTree) -> Self
 
 pub struct Invocation[T] {
   // private fields

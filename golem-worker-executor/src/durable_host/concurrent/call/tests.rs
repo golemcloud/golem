@@ -798,7 +798,6 @@ fn a_replayed_cancellation_of_a_recorded_completion_has_the_end_as_expected_step
             end_idx: OplogIndex::from_u64(9),
             response: None,
             delivery_marker: None,
-            forced_commit: false,
         },
         Resolution::CompletedButDiscarded {
             end_idx: OplogIndex::from_u64(9),

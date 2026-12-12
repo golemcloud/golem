@@ -610,11 +610,11 @@ function configEntriesToWit(entries: readonly AgentConfigEntry[]) {
  * created when it is missing; for an ephemeral target, each invocation runs on a new one-shot
  * instance. Host failures throw a {@link RemoteCallError}.
  */
-export function upsertRemoteAgent(
+export async function upsertRemoteAgent(
   agentTypeName: string,
   constructorValue: SchemaValue,
-): RemoteAgentHandle {
-  const rpc = mapRpcError(`Failed to upsert remote agent ${agentTypeName}`, () =>
+): Promise<RemoteAgentHandle> {
+  const rpc = await mapAsyncRpcError(`Failed to upsert remote agent ${agentTypeName}`, () =>
     WasmRpc.upsert(agentTypeName, schemaValueToWit(constructorValue)),
   );
   return boundRemoteAgent(agentTypeName, rpc);

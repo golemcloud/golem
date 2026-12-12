@@ -63,7 +63,7 @@ Use the reflected type's client factory just like a typed definition factory,
 then select the method by name:
 
 ```typescript
-const counter = counterType.client.upsert({ name: 'main' });
+const counter = await counterType.client.upsert({ name: 'main' });
 const invocation = await counter.method('add').invoke({ by: 5 });
 
 console.log(invocation.value);
@@ -144,7 +144,7 @@ const CounterClient = defineAgentClient({
   },
 });
 
-const counter = CounterClient.client.upsert({ name: 'main' });
+const counter = await CounterClient.client.upsert({ name: 'main' });
 const first = await counter.echo({ message: 'from Zod' });
 
 const agentId = await counter.agentId();
@@ -209,7 +209,7 @@ if (!requestType || requestType.mode !== 'ephemeral') {
   throw new Error('RequestAgent must be ephemeral');
 }
 
-const request = requestType.client.upsert({ route: 'summarize' });
+const request = await requestType.client.upsert({ route: 'summarize' });
 
 const result = await request.method('run').invoke({ text: 'hello' });
 console.log(result.metadata.agentId, result.metadata.invocationId.toString());
@@ -238,7 +238,8 @@ if (!type || !search || type.mode !== 'durable') throw new Error('SearchAgent.se
 
 const checked = search.input.validateJson({ query: 'golem' });
 if (!checked.success) throw new Error(JSON.stringify(checked.issues));
-const result = await type.client.upsert({ tenant: 'docs' }).method('search').invoke({
+const client = await type.client.upsert({ tenant: 'docs' });
+const result = await client.method('search').invoke({
   query: 'golem',
 });
 console.log(result.value);
@@ -257,7 +258,7 @@ import { getReflectedAgentType, isRemoteCallError } from '@golemcloud/golem-ts-s
 
 const type = await getReflectedAgentType('CounterAgent');
 if (!type || type.mode !== 'durable') throw new Error('CounterAgent unavailable');
-const client = type.client.upsert({ name: 'main' });
+const client = await type.client.upsert({ name: 'main' });
 const add = client.method('add');
 const abort = new AbortController();
 
@@ -301,7 +302,8 @@ async function callDynamically() {
   if (!inputCheck.success) throw new Error(JSON.stringify(inputCheck.issues));
 
   try {
-    const id = await type.client.upsert({ tenant: 'docs' }).agentId();
+    const client = await type.client.upsert({ tenant: 'docs' });
+    const id = await client.agentId();
     const dynamic = await DynamicAgentClient.getById(id);
     const result = await dynamic.method(method.name).invokeValue(input);
     if (!method.output || result.value === undefined) {

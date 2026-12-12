@@ -14,7 +14,7 @@ The `#[agent_definition]` macro auto-generates a `<AgentName>Client` type for ea
 Use `<AgentName>Client::upsert(...)` with the target agent's constructor parameters:
 
 ```rust
-let counter = CounterAgentClient::upsert("my-counter".to_string());
+let counter = CounterAgentClient::upsert("my-counter".to_string()).await;
 ```
 
 `upsert` connects to the **keyed** agent of these constructor parameters. If the agent does not exist yet, `upsert` creates it and returns after its initialization. If it already exists, you get a handle to the existing instance, and its constructor does not run again.

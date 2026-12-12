@@ -1642,6 +1642,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         gate: Option<golem_rust::PromiseId>,
     ) -> Vec<String> {
         ToolStreamingCallerClient::upsert(target)
+            .await
             .produce_tool_results(capable, gate)
             .await
             .collect()
@@ -3172,7 +3173,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn overlapping_incomplete_calls(&self, http_port: u16, peer: String) {
         let rpc = async move {
-            ToolStreamingCallerClient::upsert(peer).wait_long().await;
+            ToolStreamingCallerClient::upsert(peer)
+                .await
+                .wait_long()
+                .await;
         };
         let http = silent_http_get(http_port);
         let body = async {
