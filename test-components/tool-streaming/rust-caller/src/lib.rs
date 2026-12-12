@@ -5348,7 +5348,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             );
             std::fs::write("/capable-publication-observed.bin", b"observed")
                 .expect("record the observed capable output");
-            golem_rust::oplog_commit(0);
+            golem_rust::oplog_commit(0).await;
             wait_at_crash_checkpoint("caller-observed-capable-publication").await;
             read_tool_stdout(stdout).await
         };
@@ -5888,7 +5888,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                     .open("/after-input-and-stdout.checkpoint")
                     .and_then(|mut file| file.write_all(b"reached"))
                     .expect("append caller input/output checkpoint once");
-                golem_rust::oplog_commit(0);
+                golem_rust::oplog_commit(0).await;
                 assert_eq!(first_chunk(&mut invocation).await, b"checkpoint");
                 wait_at_crash_checkpoint("after-input-and-stdout").await;
                 drop(source);
@@ -5905,7 +5905,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 );
                 std::fs::write("/after-eof-before-terminal.checkpoint", b"reached")
                     .expect("write caller EOF checkpoint");
-                golem_rust::oplog_commit(0);
+                golem_rust::oplog_commit(0).await;
                 assert_eq!(raw_chunk(&mut stdout).await, b"eof-observed");
                 let _ = raw_result(&result).await;
                 drop(stdout);
@@ -5931,7 +5931,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 );
                 std::fs::write("/after-stdout-terminal.checkpoint", b"reached")
                     .expect("write caller stdout-terminal checkpoint");
-                golem_rust::oplog_commit(0);
+                golem_rust::oplog_commit(0).await;
                 assert_eq!(read_all(stdout).await, b"checkpoint");
                 wait_at_crash_checkpoint("after-stdout-terminal").await;
                 drop(source);
@@ -5959,7 +5959,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                     .expect("write caller terminal checkpoint");
                 drop(source);
                 assert_eq!(read_all(stdout).await, b"checkpoint");
-                golem_rust::oplog_commit(0);
+                golem_rust::oplog_commit(0).await;
                 wait_at_crash_checkpoint("after-entity-terminal").await;
                 let _ = raw_result(&result).await;
             }
@@ -6042,7 +6042,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert_eq!(output, input);
         std::fs::write("/capable-terminal-published.checkpoint", b"reached")
             .expect("record capable terminal publication");
-        golem_rust::oplog_commit(0);
+        golem_rust::oplog_commit(0).await;
         wait_at_crash_checkpoint("capable-terminal-published").await;
     }
 
@@ -6058,7 +6058,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert_eq!(output, input);
         std::fs::write("/capable-published-observed.checkpoint", b"reached")
             .expect("record post-publication capable checkpoint");
-        golem_rust::oplog_commit(0);
+        golem_rust::oplog_commit(0).await;
         wait_at_crash_checkpoint("capable-published").await;
     }
 

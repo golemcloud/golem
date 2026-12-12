@@ -13,7 +13,7 @@ trait RustBenchmarkAgent {
     #[endpoint(post = "/cpu-intensive")]
     fn cpu_intensive(&mut self, length: f64) -> u32; // length is f64 to have the same interface as the TS agent
 
-    fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32;
+    async fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32;
     fn sleep(&mut self, millis: u64) -> bool;
 }
 
@@ -39,8 +39,8 @@ impl RustBenchmarkAgent for RustBenchmarkAgentImpl {
         common_lib::cpu_intensive(length as u32)
     }
 
-    fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32 {
-        common_lib::oplog_heavy(length, commit)
+    async fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32 {
+        common_lib::oplog_heavy(length, commit).await
     }
 
     fn sleep(&mut self, millis: u64) -> bool {
@@ -56,7 +56,7 @@ trait RustEphemeralBenchmarkAgent {
     fn echo(&mut self, message: String) -> String;
     fn large_input(&mut self, input: Vec<u8>) -> u32;
     fn cpu_intensive(&mut self, length: f64) -> u32;
-    fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32;
+    async fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32;
 }
 
 struct RustEphemeralBenchmarkAgentImpl {
@@ -81,8 +81,8 @@ impl RustEphemeralBenchmarkAgent for RustEphemeralBenchmarkAgentImpl {
         common_lib::cpu_intensive(length as u32)
     }
 
-    fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32 {
-        common_lib::oplog_heavy(length, commit)
+    async fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32 {
+        common_lib::oplog_heavy(length, commit).await
     }
 }
 

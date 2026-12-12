@@ -84,8 +84,10 @@ object AgentHostApi {
       .fromPromise(AgentRegistryModule.getAllAgentTypes())
       .map(_.toList)(golem.concurrent.Implicits.global)
 
-  def resolveComponentId(componentReference: String): Option[ComponentIdLiteral] =
-    toOption(HostModule.resolveComponentId(componentReference))
+  def resolveComponentId(componentReference: String): scala.concurrent.Future[Option[ComponentIdLiteral]] =
+    golem.FutureInterop
+      .fromPromise(HostModule.resolveComponentId(componentReference))
+      .map(toOption[ComponentIdLiteral])(golem.concurrent.Implicits.global)
 
   def getSelfMetadata(): AgentMetadata =
     HostModule.getSelfMetadata().asInstanceOf[AgentMetadata]
@@ -120,7 +122,7 @@ object AgentHostApi {
   def trap(reason: String): Unit =
     HostModule.trap(reason)
 
-  def oplogCommit(replicas: Int): Unit =
+  def oplogCommit(replicas: Int): js.Promise[Unit] =
     HostModule.oplogCommit(replicas)
 
   def generateIdempotencyKey(): UuidLiteral =
@@ -281,7 +283,7 @@ object AgentHostApi {
   @js.native
   @JSImport("golem:api/host@1.5.0", JSImport.Namespace)
   private object HostModule extends js.Object {
-    def resolveComponentId(componentReference: String): js.Any = js.native
+    def resolveComponentId(componentReference: String): js.Promise[js.Any] = js.native
 
     def getSelfMetadata(): js.Any = js.native
 
@@ -295,7 +297,7 @@ object AgentHostApi {
 
     def trap(reason: String): Unit = js.native
 
-    def oplogCommit(replicas: Int): Unit = js.native
+    def oplogCommit(replicas: Int): js.Promise[Unit] = js.native
 
     def generateIdempotencyKey(): UuidLiteral = js.native
 

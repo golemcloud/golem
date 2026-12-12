@@ -90,6 +90,7 @@ pub struct ComponentServiceOutage {
     metadata_fetches: Mutex<Vec<ComponentRevision>>,
     cached_metadata_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     cached_metadata_fetches: AtomicUsize,
+    resolutions: AtomicUsize,
 }
 
 impl ComponentServiceOutage {
@@ -112,6 +113,11 @@ impl ComponentServiceOutage {
 
     pub fn cached_metadata_fetches(&self) -> usize {
         self.cached_metadata_fetches.load(Ordering::SeqCst)
+    }
+
+    /// The number of component references the service has resolved.
+    pub fn resolutions(&self) -> usize {
+        self.resolutions.load(Ordering::SeqCst)
     }
 
     /// Holds the next fetch of the component of `revision` until the gate is released.
@@ -384,6 +390,7 @@ impl ComponentService for FlakyComponentService {
         resolving_application: ApplicationId,
         resolving_account: AccountId,
     ) -> Result<Option<ComponentId>, WorkerExecutorError> {
+        self.outage.resolutions.fetch_add(1, Ordering::SeqCst);
         self.inner
             .resolve_component(
                 component_reference,
