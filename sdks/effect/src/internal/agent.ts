@@ -385,11 +385,12 @@ export interface AgentMetadata<
    */
   readonly snapshotting?: S
   /**
-   * Whether the agent starts an invocation only while it is idle. Every
-   * agent is serial; the flag defaults to `true`. Surfaced as
+   * Whether the agent starts an invocation only while it is idle; defaults
+   * to `true`. With `false`, a new invocation can start while others wait,
+   * and the overlapping invocations share the agent's state. Surfaced as
    * `agent-type.serial`.
    */
-  readonly serial?: true
+  readonly serial?: boolean
   /** Declares one of the methods as the agent's A2A handler; surfaced as `agent-type.a2a`. */
   readonly a2a?: A2aHandler<keyof Methods & string>
 }
@@ -960,7 +961,7 @@ export const registerAgent = <
       methods: agentMethods,
       dependencies: [...(metadata.dependencies ?? [])],
       mode: metadata.mode ?? "durable",
-      serial: true,
+      serial: metadata.serial ?? true,
       httpMount: compiledHttp.mount,
       snapshotting,
       config: [...configDeclarations],
