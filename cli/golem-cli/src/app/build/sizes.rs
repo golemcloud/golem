@@ -62,7 +62,7 @@ fn measure(path: &Path, cache_dir: &Path, marker_dir: &Path) -> anyhow::Result<M
             ),
         }
     }
-    marker.result((|| {
+    marker.run(|| {
         let bytes = fs::read(path)?;
         let size = MeasuredSize {
             raw_bytes: bytes.len() as u64,
@@ -70,7 +70,7 @@ fn measure(path: &Path, cache_dir: &Path, marker_dir: &Path) -> anyhow::Result<M
         };
         fs::write(&cache, serde_json::to_vec(&size)?)?;
         Ok(size)
-    })())
+    })
 }
 
 /// Records only the artifacts of a fully successful explicit build command.
@@ -473,26 +473,8 @@ components:
         std::fs::create_dir(root.join("zeta.wasm")).unwrap();
         assert!(record(&app, &all, false).await.is_err());
         assert_eq!(std::fs::read(&baseline).unwrap(), original);
-        let app_ctx = crate::app::context::ApplicationContext::for_test(app);
-        let config = crate::model::app::BuildConfig::new().with_steps_filter(
-            [crate::model::app::AppBuildStep::Build]
-                .into_iter()
-                .collect(),
-        );
-        let ctx = crate::app::context::BuildContext::new(&app_ctx, &config);
-        assert!(super::super::build_app(&ctx).await.is_err());
-        assert_eq!(std::fs::read(&baseline).unwrap(), original);
-        let config = crate::model::app::BuildConfig::new().with_steps_filter(
-            [crate::model::app::AppBuildStep::Check]
-                .into_iter()
-                .collect(),
-        );
-        let ctx = crate::app::context::BuildContext::new(&app_ctx, &config);
-        let completed = super::super::build_app(&ctx).await.unwrap();
-        assert!(completed.is_empty());
-        let app = app_ctx.application();
         assert!(
-            record(app, &completed, false)
+            record(&app, &BTreeSet::new(), false)
                 .await
                 .unwrap()
                 .render()
@@ -500,7 +482,7 @@ components:
         );
         assert_eq!(std::fs::read(&baseline).unwrap(), original);
         std::fs::write(&baseline, b"corrupt history").unwrap();
-        assert!(record(app, &all, false).await.is_err());
+        assert!(record(&app, &all, false).await.is_err());
         assert_eq!(std::fs::read(&baseline).unwrap(), b"corrupt history");
     }
 

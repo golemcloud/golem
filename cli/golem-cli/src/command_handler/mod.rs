@@ -348,21 +348,25 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                     source,
                     trust_store,
                 } => {
-                    crate::package::install(&ctx.global_flags, &source, trust_store.as_deref())
+                    let flags = ctx.global_flags.clone();
+                    ctx.global_flags.disable_app_manifest_discovery = true;
+                    ctx.get_or_init()
+                        .await?
+                        .app_handler()
+                        .cmd_install(&flags, &source, trust_store.as_deref())
                         .await
                 }
                 GolemCliSubcommand::Package {
                     subcommand: crate::command::PackageSubcommand::Pack { output },
                 } => {
-                    let ctx = ctx.get_or_init().await?;
-                    let (report, bytes) = ctx.component_handler().pack_application().await?;
-                    crate::package::write_package(&output, &bytes)?;
-                    ctx.log_handler().log_output(report)
+                    ctx.get_or_init()
+                        .await?
+                        .app_handler()
+                        .cmd_pack(output)
+                        .await
                 }
                 GolemCliSubcommand::Publish { dry_run: _ } => {
-                    let ctx = ctx.get_or_init().await?;
-                    let (report, _) = ctx.component_handler().pack_application().await?;
-                    ctx.log_handler().log_output(report)
+                    ctx.get_or_init().await?.app_handler().cmd_publish().await
                 }
                 GolemCliSubcommand::GenerateBridge {
                     language,

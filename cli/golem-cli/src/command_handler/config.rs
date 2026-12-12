@@ -91,6 +91,7 @@ impl ConfigCommandHandler {
         component_name: Option<ComponentName>,
         agent_type_name: Option<AgentTypeName>,
     ) -> anyhow::Result<Vec<StaticConfigFieldView>> {
+        let _operation = self.ctx.start_application_operation().await?;
         self.ctx
             .app_handler()
             .must_select_components(
@@ -109,7 +110,11 @@ impl ConfigCommandHandler {
         let mut owner_found = agent_type_name.is_none();
         for name in &components {
             let agent_types = extract_and_store_agent_types(
-                &BuildContext::new(app_ctx, &BuildConfig::new()),
+                &BuildContext::new(
+                    app_ctx,
+                    &BuildConfig::new(),
+                    &crate::app::build::BuildExecution::default(),
+                ),
                 name,
             )
             .await?;

@@ -137,6 +137,8 @@ impl TypeScriptRepl {
     }
 
     async fn generate_repl_package(&self, args: &BridgeReplArgs) -> anyhow::Result<()> {
+        self.ctx.reload_application().await?;
+        let _operation = self.ctx.start_application_operation().await?;
         let app_ctx = self.ctx.app_context_lock().await;
         let app_ctx = app_ctx.some_or_err()?;
 
@@ -149,10 +151,7 @@ impl TypeScriptRepl {
             &args.repl_root_dir,
         )?)?;
 
-        let build_config = BuildConfig::new();
-        let build_ctx = BuildContext::new(app_ctx, &build_config);
-
-        new_task_up_to_date_check(&build_ctx)
+        new_task_up_to_date_check(app_ctx)
             .with_task_result_marker(GenerateBridgeReplMarkerHash {
                 language: GuestLanguage::TypeScript,
                 agent_type_names: repl_metadata.agents.keys().sorted().as_slice(),
@@ -179,6 +178,9 @@ impl TypeScriptRepl {
                         &tsconfig_json_path,
                     )?;
 
+                    let build_config = BuildConfig::new();
+                    let execution = crate::app::build::BuildExecution::default();
+                    let build_ctx = BuildContext::new(app_ctx, &build_config, &execution);
                     let method_parameter_names = self
                         .collect_agent_method_parameter_names(
                             &build_ctx,

@@ -24,6 +24,7 @@ mod template;
 
 pub use description::TemplateDescription;
 pub use generator::InMemoryFs;
+pub(super) use generator::on_demand_common_marker;
 pub use list_view::TemplateListView;
 pub use metadata::AppTemplateMetadata;
 pub use plan::{

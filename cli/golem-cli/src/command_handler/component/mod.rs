@@ -355,6 +355,7 @@ impl ComponentCommandHandler {
                 )
                 .await?;
         }
+        let _operation = self.ctx.start_application_operation().await?;
         self.ctx
             .app_handler()
             .must_select_components(
@@ -379,7 +380,11 @@ impl ComponentCommandHandler {
             let metadata = if resolved {
                 Some(
                     extract_and_store_component_metadata(
-                        &BuildContext::new(app_ctx, &BuildConfig::new()),
+                        &BuildContext::new(
+                            app_ctx,
+                            &BuildConfig::new(),
+                            &crate::app::build::BuildExecution::default(),
+                        ),
                         &component_name,
                     )
                     .await?,
@@ -934,7 +939,7 @@ impl ComponentCommandHandler {
                     .remote_release_references()
                     .next()
                     .is_some(),
-                app.installed_package_calls.clone(),
+                app.installed_package_calls().clone(),
             )
         };
 
@@ -2048,7 +2053,7 @@ impl ComponentCommandHandler {
         let tools = extracted_metadata.tools;
         let tool_middlewares = extracted_metadata.tool_middlewares;
         let component = app_ctx.application().component(component_name);
-        let installed = app_ctx.installed_components.get(component_name);
+        let installed = app_ctx.installed_component(component_name);
         let wasm_path =
             installed.map_or_else(|| component.wasm(), |installed| installed.wasm_path.clone());
         validate_component_config_root(&agent_types, component.config().as_ref())?;

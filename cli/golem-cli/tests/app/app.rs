@@ -2646,9 +2646,8 @@ async fn explicit_guest_component_matcher_with_missing_wasm_is_not_silently_skip
 
     let outputs = ctx.cli([cmd::BUILD, flag::STEP, "gen-bridge"]).await;
     assert!(!outputs.success());
-    assert!(outputs.stdout_contains(
-        "The following agent matchers were not found during Rust guest bridge SDK generation: app:missing"
-    ));
+    assert!(outputs.stdout_contains("Build requires existing file"));
+    assert!(outputs.stdout_contains("missing-final.wasm"));
     assert!(
         !ctx.cwd_path_join("bridge/rust-guest/bar-agent-guest-client/Cargo.toml")
             .exists()
@@ -2687,9 +2686,9 @@ async fn explicit_guest_wildcard_matcher_with_missing_wasm_is_not_silently_skipp
 
     let outputs = ctx.cli([cmd::BUILD, flag::STEP, "gen-bridge"]).await;
     assert!(!outputs.success());
-    assert!(outputs.stdout_contains(
-        "The following selected components could not be inspected during Rust guest bridge SDK generation: app:missing"
-    ));
+    assert!(outputs.stdout_contains("Build requires existing file"));
+    assert!(outputs.stdout_contains("missing-final.wasm"));
+    assert!(!ctx.cwd_path_join("bridge").exists());
 }
 
 #[test]
@@ -2702,22 +2701,21 @@ async fn dependency_guest_bridge_enabled_for_rust_consumer(_tracing: &Tracing) {
 
     copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
 
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let producer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
+    let producer_agent_types = serde_json::json!([{
+        "type_name": "BarAgent",
+        "kind": "regular",
+        "description": "",
+        "constructor": {
+            "description": "",
+            "input_schema": {"tag": "parameters", "value": []}
+        },
+        "methods": [],
+        "dependencies": [],
+        "mode": "Durable",
+        "serial": true,
+        "snapshotting": {"type": "Disabled"}
+    }])
+    .to_string();
     seed_extracted_metadata(
         &ctx,
         "app:producer",
@@ -2779,6 +2777,42 @@ async fn dependency_guest_bridge_enabled_for_rust_consumer(_tracing: &Tracing) {
         ctx.cwd_path_join("golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml")
             .exists()
     );
+
+    let bridge = ctx.cwd_path_join("golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client");
+    let source = bridge.join("src/lib.rs");
+    let expected = fs::read(&source).unwrap();
+    let manifest = bridge.join("Cargo.toml");
+    let unrelated = bridge.join("consumer-output");
+    for regenerate in [false, true, false] {
+        fs::write(&unrelated, b"not a generator output").unwrap();
+        super::backdate_mtime(&unrelated);
+        if regenerate {
+            for entry in walkdir::WalkDir::new(&bridge) {
+                let entry = entry.unwrap();
+                if entry.file_type().is_file() {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(entry.path())
+                        .unwrap()
+                        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                        .unwrap();
+                }
+            }
+        }
+        let previous_modified = std::fs::metadata(&manifest).unwrap().modified().unwrap();
+        let outputs = ctx
+            .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
+            .await;
+        assert!(outputs.success_or_dump());
+        assert_eq!(fs::read(&source).unwrap(), expected);
+        assert_eq!(unrelated.exists(), !regenerate);
+        if !regenerate {
+            assert_eq!(
+                std::fs::metadata(&manifest).unwrap().modified().unwrap(),
+                previous_modified
+            );
+        }
+    }
 }
 
 #[test]
@@ -3808,6 +3842,13 @@ async fn dependency_guest_bridge_gen_bridge_step_includes_selected_dependencies(
         ctx.cwd_path_join("golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml")
             .exists()
     );
+    assert!(!ctx.cwd_path_join("consumer/consumer-final.wasm").exists());
+    std::fs::remove_file(&producer_final_wasm).unwrap();
+    let outputs = ctx
+        .cli([cmd::BUILD, "app:consumer", flag::STEP, "gen-bridge"])
+        .await;
+    assert!(!outputs.success());
+    assert!(outputs.stdout_contains("Build requires existing file"));
 }
 
 #[test]
@@ -7822,11 +7863,19 @@ async fn app_build_with_rust_component(_tracing: &Tracing) {
         ctx.cwd_path_join("target/wasm32-wasip2/debug/test_app_name_rust_main.wasm")
             .is_file()
     );
+    let wasm_path = ctx.cwd_path_join("target/wasm32-wasip2/debug/test_app_name_rust_main.wasm");
+    let wasm = fs::read(&wasm_path).unwrap();
+    let wasm_modified = std::fs::metadata(&wasm_path).unwrap().modified().unwrap();
 
     // Rebuild - 1
     let outputs = ctx.cli([cmd::BUILD]).await;
     assert!(outputs.success_or_dump());
     assert!(!outputs.stdout_contains("Compiling test_app_name_rust_main v0.0.1"));
+    assert_eq!(fs::read(&wasm_path).unwrap(), wasm);
+    assert_eq!(
+        std::fs::metadata(&wasm_path).unwrap().modified().unwrap(),
+        wasm_modified
+    );
 
     // Rebuild - 2
     let outputs = ctx.cli([cmd::BUILD]).await;
@@ -7911,13 +7960,16 @@ async fn build_check(_tracing: &Tracing) {
     cargo_toml["dependencies"]["golem-rust"] = value("999.0.0");
     fs::write_str(&cargo_toml_path, cargo_toml.to_string()).unwrap();
 
-    // Phase 2: intentionally break versions/settings and verify build check can auto-fix them.
+    // Check reports repairs without applying them, including with --yes.
+    let paths = [&package_json_path, &tsconfig_path, &cargo_toml_path];
+    let before = paths.map(|path| fs::read_to_string(path).unwrap());
     let outputs = ctx.cli([flag::YES, cmd::BUILD, flag::STEP, "check"]).await;
     assert!(outputs.success_or_dump());
     assert!(
         outputs.stdout_contains("Planned required changes for dependencies and configurations")
     );
-    assert!(outputs.stdout_contains("Applying dependency and configuration updates"));
+    assert!(!outputs.stdout_contains("Applying dependency and configuration updates"));
+    assert_eq!(paths.map(|path| fs::read_to_string(path).unwrap()), before);
 
     fs::write_str(
         &package_json_path,
@@ -7946,16 +7998,18 @@ async fn build_check(_tracing: &Tracing) {
         .unwrap();
     fs::write_str(&cargo_toml_path, cargo_toml.to_string()).unwrap();
 
-    // Phase 3: remove other dependencies and verify check restores everything needed.
+    // Missing dependencies also remain unchanged during check.
+    let before = paths.map(|path| fs::read_to_string(path).unwrap());
     let outputs = ctx.cli([flag::YES, cmd::BUILD, flag::STEP, "check"]).await;
     assert!(outputs.success_or_dump());
     assert!(
         outputs.stdout_contains("Planned required changes for dependencies and configurations")
     );
-    assert!(outputs.stdout_contains("Applying dependency and configuration updates"));
+    assert!(!outputs.stdout_contains("Applying dependency and configuration updates"));
+    assert_eq!(paths.map(|path| fs::read_to_string(path).unwrap()), before);
 
-    // Phase 4: full build should succeed after all auto-applied fixes.
-    let outputs = ctx.cli([cmd::BUILD]).await;
+    // An authorized build applies repairs and reloads them before executing.
+    let outputs = ctx.cli([flag::YES, cmd::BUILD]).await;
     assert!(outputs.success_or_dump());
 }
 
