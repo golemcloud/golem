@@ -878,6 +878,21 @@ impl Secret for SecretImpl {
     }
 }
 
+/// Fails with a declared error that returns the caller's quota token.
+#[tool_definition]
+pub trait QuotaRefusal {
+    async fn refuse(&self, token: MatrixCapacityToken) -> Result<(), QuotaRefusalError>;
+}
+
+struct QuotaRefusalImpl;
+
+#[tool_implementation]
+impl QuotaRefusal for QuotaRefusalImpl {
+    async fn refuse(&self, token: MatrixCapacityToken) -> Result<(), QuotaRefusalError> {
+        Err(QuotaRefusalError::Returned { token })
+    }
+}
+
 #[tool_definition]
 pub trait Quota {
     async fn exchange(
@@ -897,11 +912,13 @@ impl Quota for QuotaImpl {
         context: InvocationContext,
     ) -> QuotaExchange {
         let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
-        let reserved = token
-            .0
-            .reserve(1)
-            .map(|reservation| reservation.commit(1))
-            .is_ok();
+        let reserved = match token.0.reserve(1).await {
+            Ok(reservation) => {
+                reservation.commit(1).await;
+                true
+            }
+            Err(_) => false,
+        };
         QuotaExchange {
             provider,
             principal,
@@ -1014,9 +1031,9 @@ impl EnvironmentProbe for EnvironmentProbeImpl {
             .get()
             .expect("caller environment secret is readable and revealable");
         let token = QuotaToken::new("owner-capacity", expected_use);
-        let reserved = match token.reserve(amount) {
+        let reserved = match token.reserve(amount).await {
             Ok(reservation) => {
-                reservation.commit(commit_amount);
+                reservation.commit(commit_amount).await;
                 true
             }
             Err(_) => false,
@@ -1347,6 +1364,12 @@ pub struct StreamSummary {
 pub enum StreamingError {
     #[tool_error(kind = "runtime-error", exit_code = 7)]
     Declared { bytes_read: u64 },
+}
+
+#[derive(ToolError)]
+pub enum QuotaRefusalError {
+    #[tool_error(kind = "runtime-error", exit_code = 9)]
+    Returned { token: MatrixCapacityToken },
 }
 
 #[derive(Debug, Clone, ToolError)]

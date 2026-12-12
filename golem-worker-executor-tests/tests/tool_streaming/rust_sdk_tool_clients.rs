@@ -20,6 +20,7 @@ use super::support::{
 };
 use super::*;
 use golem_common::model::agent::ParsedAgentKey;
+use golem_worker_executor_test_utils::Teardown;
 use test_r::{test, timeout};
 
 /// The issuer of the user who calls the caller agent.
@@ -202,6 +203,77 @@ async fn gol40_rust_sdk_proxy_reflection_and_terminal_rows_use_real_components(
 
 /// The generated proxy reaches the provider with the user as the original caller and the agent
 /// as the immediate one.
+/// A tool's declared error that returns the caller's quota token gives each observation of the
+/// invocation its own token: the caller awaits one handle twice and keeps both errors, live and
+/// when a new executor replays that history.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn each_observation_of_a_custom_tool_error_keeps_its_own_quota_token(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture = start_rust_provider(deps, last_unique_id, provider, caller).await?;
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "custom-error-quota-token-observations");
+    let worker_id = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent_id.clone())
+        .await?;
+    let caller = callers::user_with_claims(USER_ISSUER, USER_SUBJECT, "{}");
+
+    let invocation: String = fixture
+        .executor
+        .invoke_and_await_agent_as_caller(
+            &fixture.caller,
+            &agent_id,
+            caller.clone(),
+            "trigger_quota_refusal",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    let errors: Vec<String> = fixture
+        .executor
+        .invoke_and_await_agent_as_caller(
+            &fixture.caller,
+            &agent_id,
+            caller.clone(),
+            "observe_quota_refusal_twice",
+            data_value!(invocation),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(errors, vec!["returned".to_string(); 2]);
+
+    // The new executor reconstructs the agent from its oplog, so the next call replays both
+    // observations first.
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    assert_eq!(fixture.executor.instance_load_count(&worker_id.agent_id), 0);
+    let probe: String = fixture
+        .executor
+        .invoke_and_await_agent_as_caller(
+            &fixture.caller,
+            &agent_id,
+            caller,
+            "replay_probe",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(
+        probe, "replayed",
+        "the replay of both observations keeps their custom errors and reaches the next call"
+    );
+    assert!(
+        fixture.executor.instance_load_count(&worker_id.agent_id) > 0,
+        "the call after the restart reconstructs the agent"
+    );
+    Ok(())
+}
+
 async fn assert_generated_proxy_parity(agent: &ConformanceAgent<'_>) -> anyhow::Result<()> {
     let executor = &agent.fixture.executor;
     let proxy: Vec<String> = executor

@@ -47,6 +47,8 @@ wasmtime::component::bindgen!({
         "golem:network/dns.resolve": concurrent | trappable,
         "golem:secrets/disguise.disguise": concurrent | trappable,
         "golem:file-lock/locks.acquire": concurrent | trappable,
+        "golem:quota/types.reserve": concurrent | trappable,
+        "golem:quota/types.[static]reservation.commit": concurrent | trappable,
         "golem:durability/durability.begin-custom-durable-invocation": concurrent | trappable,
         "golem:durability/durability.begin-custom-durable-invocation-async": store | async | trappable,
         "golem:durability/durability.[static]live-custom-durable-invocation.finish": concurrent | trappable,

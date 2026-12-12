@@ -14,14 +14,18 @@
 
 use crate::services::quota::LeaseInterest;
 
+use golem_common::model::OplogIndex;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::{HostRequest, HostResponse, QuotaTokenId};
 use golem_common::model::quota::Reservation;
 use golem_common::model::quota::ResourceName;
-use golem_schema::schema::wit::QuotaTokenHandleRep;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use wasmtime::component::Resource;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 
 /// Parameters needed to perform a deferred (lazy) lease acquire during replay.
+#[derive(Clone)]
 pub struct PendingAcquire {
     pub environment_id: EnvironmentId,
     pub resource_name: ResourceName,
@@ -34,6 +38,7 @@ pub struct PendingAcquire {
 }
 
 /// State of the lease held by a `QuotaTokenEntry`.
+#[derive(Clone)]
 pub enum LeaseInterestHandle {
     /// Live mode: the acquire already happened and the `LeaseInterest` is live.
     Live(LeaseInterest),
@@ -48,13 +53,156 @@ pub enum LeaseInterestHandle {
 /// [`QuotaTokenHandleRep`](golem_schema::schema::wit::QuotaTokenHandleRep);
 /// this entry is the real quota/lease state stored inside that erased payload.
 pub struct QuotaTokenEntry {
+    pub id: Option<QuotaTokenId>,
     pub lease: LeaseInterestHandle,
+    pub terminal: Arc<tokio::sync::Mutex<()>>,
+}
+
+pub type QuotaTokenHandle = Arc<Mutex<QuotaTokenEntry>>;
+
+#[derive(Default, Debug)]
+pub(in crate::durable_host) struct QuotaReplayState {
+    tokens: HashMap<QuotaTokenId, Weak<Mutex<QuotaTokenEntry>>>,
+    pending: HashMap<QuotaTokenId, ReplayedQuotaCredit>,
+}
+
+impl QuotaReplayState {
+    pub fn register(
+        &mut self,
+        id: QuotaTokenId,
+        token: &QuotaTokenHandle,
+        live_published: bool,
+    ) -> Result<(), WorkerExecutorError> {
+        if live_published && !self.pending.contains_key(&id) {
+            return Ok(());
+        }
+        if self.tokens.get(&id).and_then(Weak::upgrade).is_some() {
+            return Err(WorkerExecutorError::runtime(format!(
+                "duplicate quota token identity {id:?}"
+            )));
+        }
+        if let Some(credit) = self.pending.remove(&id) {
+            credit.apply(&mut token.lock().unwrap())?;
+        }
+        self.tokens.insert(id, Arc::downgrade(token));
+        Ok(())
+    }
+
+    pub fn apply(&mut self, credit: ReplayedQuotaCredit) -> Result<(), WorkerExecutorError> {
+        let Some(id) = credit.token else {
+            return Ok(());
+        };
+        match self.tokens.get(&id) {
+            Some(token) => {
+                if let Some(token) = token.upgrade() {
+                    credit.apply(&mut token.lock().unwrap())?;
+                }
+            }
+            None => {
+                let pending = self.pending.entry(id).or_insert(credit);
+                *pending = ReplayedQuotaCredit {
+                    expected_use: credit.expected_use.or(pending.expected_use),
+                    ..credit
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::durable_host) struct ReplayedQuotaCredit {
+    pub token: Option<QuotaTokenId>,
+    pub expected_use: Option<u64>,
+    pub credit: i64,
+    pub at: jiff::Timestamp,
+}
+
+impl ReplayedQuotaCredit {
+    fn apply(self, token: &mut QuotaTokenEntry) -> Result<(), WorkerExecutorError> {
+        token.update_replayed_credit(self.credit, self.at)?;
+        if let Some(expected_use) = self.expected_use {
+            token.set_expected_use(expected_use);
+        }
+        Ok(())
+    }
+
+    pub fn from_end(
+        function: &HostFunctionName,
+        request: HostRequest,
+        response: HostResponse,
+    ) -> Result<Option<Self>, String> {
+        let (token, expected_use, credit, seconds, nanos) = match (function, request, response) {
+            (
+                HostFunctionName::GolemQuotaTokenReserve,
+                HostRequest::QuotaReserveRequest(req),
+                HostResponse::QuotaReserveResult(res),
+            ) => (
+                req.token,
+                None,
+                res.credit_after,
+                res.credit_at_seconds,
+                res.credit_at_nanos,
+            ),
+            (
+                HostFunctionName::GolemQuotaReservationCommit,
+                HostRequest::QuotaCommitRequest(req),
+                HostResponse::QuotaCommitResult(res),
+            ) => (
+                req.token,
+                None,
+                res.credit_after,
+                res.credit_at_seconds,
+                res.credit_at_nanos,
+            ),
+            (
+                HostFunctionName::GolemQuotaTokenSplit,
+                HostRequest::QuotaSplitRequest(req),
+                HostResponse::QuotaSplitResult(res),
+            ) => {
+                let Ok(res) = res.result else { return Ok(None) };
+                (
+                    req.parent,
+                    Some(res.parent_expected_use),
+                    res.parent_credit,
+                    res.credit_at_seconds,
+                    res.credit_at_nanos,
+                )
+            }
+            (
+                HostFunctionName::GolemQuotaTokenMerge,
+                HostRequest::QuotaMergeRequest(req),
+                HostResponse::QuotaMergeResult(res),
+            ) => (
+                req.survivor,
+                Some(res.expected_use),
+                res.credit,
+                res.credit_at_seconds,
+                res.credit_at_nanos,
+            ),
+            _ => {
+                return Err(format!(
+                    "wrong request or response variant for {function:?}"
+                ));
+            }
+        };
+        let at = jiff::Timestamp::new(seconds, nanos)
+            .map_err(|error| format!("invalid quota credit timestamp: {error}"))?;
+        Ok(Some(Self {
+            token,
+            expected_use,
+            credit,
+            at,
+        }))
+    }
 }
 
 impl QuotaTokenEntry {
     pub fn live(interest: LeaseInterest) -> Self {
         Self {
+            id: None,
             lease: LeaseInterestHandle::Live(interest),
+            terminal: Default::default(),
         }
     }
 
@@ -66,6 +214,8 @@ impl QuotaTokenEntry {
         last_credit_at: jiff::Timestamp,
     ) -> Self {
         Self {
+            id: None,
+            terminal: Default::default(),
             lease: LeaseInterestHandle::Pending(PendingAcquire {
                 environment_id,
                 resource_name,
@@ -149,5 +299,7 @@ impl QuotaTokenEntry {
 /// Resource table entry for a `reservation` WIT resource.
 pub struct ReservationEntry {
     pub reservation: Reservation,
-    pub token: Resource<QuotaTokenHandleRep>,
+    pub reserve_start: OplogIndex,
+    pub token_id: Option<QuotaTokenId>,
+    pub token: Weak<Mutex<QuotaTokenEntry>>,
 }

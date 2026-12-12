@@ -399,7 +399,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             accessor,
             ToolCallTarget::Underlying(underlying.clone()),
             input,
-        )?;
+        )
+        .await?;
         let mut command_path = command_path;
         let mut response_edge = None;
         if let Ok(input) = &attempt.input {
@@ -539,6 +540,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingInvokeResultWithStore<U>
         })?;
         let response =
             observe_tool_invoke_plans(&accessor, vec![plan], async |mut responses, owner| {
+                let start = owner.map(|(call, _)| call.start_index());
                 let response = responses
                     .pop()
                     .expect("a scalar underlying result await must return one response");
@@ -559,7 +561,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingInvokeResultWithStore<U>
                     owner,
                 )
                 .await?;
-                Ok(project_tool_response(&accessor, response))
+                Ok(project_tool_response(&accessor, response, start, 0))
             })
             .await?;
         Ok(response.map(|result| result.result))
@@ -605,9 +607,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<Dura
                 .observe_function_call("golem::tool::host::tool-rpc", "invoke-and-await");
         });
         let rpc = tool_rpc_resource(accessor, &self_)?;
-        let response =
+        let (response, start) =
             invoke_tool_terminal(accessor, rpc, command_path, input, stdin, stdout, stderr).await?;
-        Ok(project_tool_response(accessor, response))
+        Ok(project_tool_response(accessor, response, start, 0))
     }
 }
 

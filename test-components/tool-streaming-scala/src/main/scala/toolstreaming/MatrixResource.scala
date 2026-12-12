@@ -58,7 +58,7 @@ trait MatrixSecretTool {
 @toolDefinition(name = "quota", version = "1.0.0")
 trait MatrixQuotaTool {
   @command(name = "exchange")
-  def quotaExchange(token: NamedQuotaToken["matrix-capacity"], context: InvocationContext): QuotaExchange
+  def quotaExchange(token: NamedQuotaToken["matrix-capacity"], context: InvocationContext): Future[QuotaExchange]
 }
 
 @toolDefinition(name = "permissions", version = "1.0.0")
@@ -99,13 +99,19 @@ final class MatrixSecretToolImpl extends MatrixSecretTool {
 }
 
 final class MatrixQuotaToolImpl extends MatrixQuotaTool {
-  override def quotaExchange(token: NamedQuotaToken["matrix-capacity"], context: InvocationContext): QuotaExchange = {
+  private implicit val ec: ExecutionContext = golem.concurrent.Implicits.global
+
+  override def quotaExchange(
+    token: NamedQuotaToken["matrix-capacity"],
+    context: InvocationContext
+  ): Future[QuotaExchange] = {
     val (provider, principalEvidence, ownerAgentId) = matrixResourceEvidence(context)
-    val reserved = token.reserve(BigInt(1)) match {
-      case Right(reservation) => reservation.commit(BigInt(1)); true
-      case Left(_)            => false
+    token.reserve(BigInt(1)).flatMap {
+      case Right(reservation) => reservation.commit(BigInt(1)).map(_ => true)
+      case Left(_)            => Future.successful(false)
+    }.map { reserved =>
+      QuotaExchange(provider, principalEvidence, ownerAgentId, reserved, token)
     }
-    QuotaExchange(provider, principalEvidence, ownerAgentId, reserved, token)
   }
 }
 
@@ -226,22 +232,23 @@ final class ScalaResourceToolStreamingCallerImpl(name: String, config: Config[Ma
 
   override def matrix_quota_observation(): Future[MatrixResourceObservation] = {
     val original = QuotaToken.named["matrix-capacity"](BigInt(2))
-    MatrixResourceToolClient().quota().quotaExchange(original).map {
-      case Left(error) => throw new IllegalStateException(s"matrix quota exchange failed: $error")
+    MatrixResourceToolClient().quota().quotaExchange(original).flatMap {
+      case Left(error)     => Future.failed(new IllegalStateException(s"matrix quota exchange failed: $error"))
       case Right(exchange) =>
         val originalConsumed = !original.isPresent
-        val returnedUsable = exchange.token.reserve(BigInt(0)) match {
-          case Right(reservation) => reservation.commit(BigInt(0)); true
-          case Left(_)            => false
+        exchange.token.reserve(BigInt(0)).flatMap {
+          case Right(reservation) => reservation.commit(BigInt(0)).map(_ => true)
+          case Left(_)            => Future.successful(false)
+        }.map { returnedUsable =>
+          emptyObservation.copy(
+            quotaProvider = exchange.provider,
+            quotaReserved = exchange.reserved,
+            quotaReturnedUsable = returnedUsable,
+            quotaOriginalConsumed = originalConsumed,
+            quotaPrincipal = exchange.principal,
+            quotaOwnerAgentId = exchange.ownerAgentId
+          )
         }
-        emptyObservation.copy(
-          quotaProvider = exchange.provider,
-          quotaReserved = exchange.reserved,
-          quotaReturnedUsable = returnedUsable,
-          quotaOriginalConsumed = originalConsumed,
-          quotaPrincipal = exchange.principal,
-          quotaOwnerAgentId = exchange.ownerAgentId
-        )
     }
   }
 
@@ -293,32 +300,17 @@ final class ScalaResourceToolStreamingCallerImpl(name: String, config: Config[Ma
           case Right(secondSecret) =>
             val quota = QuotaToken.named["matrix-capacity"](BigInt(2))
             MatrixResourceToolClient().quota().quotaExchange(quota).flatMap {
-              case Left(error) => Future.failed(new IllegalStateException(s"matrix quota exchange failed: $error"))
+              case Left(error)          => Future.failed(new IllegalStateException(s"matrix quota exchange failed: $error"))
               case Right(quotaExchange) =>
                 val quotaOriginalConsumed = !quota.isPresent
-                val quotaReturnedUsable = quotaExchange.token.reserve(BigInt(0)) match {
-                  case Right(reservation) => reservation.commit(BigInt(0)); true
-                  case Left(_)            => false
-                }
-                MatrixPermissionIssuerClient().issue().flatMap {
-                  case Left(error) => Future.failed(new IllegalStateException(s"matrix permission issue failed: $error"))
-                  case Right(issue) if issue.issuer != "rust" =>
-                    Future.failed(new IllegalStateException(s"matrix permission issuer was ${issue.issuer}, expected rust"))
-                  case Right(issue) if !isAcceptanceCaller(issue.principal) =>
-                    Future.failed(
-                      new IllegalStateException(
-                        s"matrix permission issuer principal was ${issue.principal}, expected a user caller with subject matrix-resource-acceptance"
-                      )
-                    )
-                  case Right(issue) if issue.ownerAgentId != HostApi.getSelfMetadata().agentId.toString =>
-                    Future.failed(
-                      new IllegalStateException(
-                        s"matrix permission issuer owner was ${issue.ownerAgentId}, expected the calling agent"
-                      )
-                    )
-                  case Right(issue) =>
-                    val originalCard = issue.card
-                    MatrixResourceToolClient().permissions().permissionExchange(originalCard).flatMap {
+                quotaExchange.token
+                  .reserve(BigInt(0))
+                  .flatMap {
+                    case Right(reservation) => reservation.commit(BigInt(0)).map(_ => true)
+                    case Left(_)            => Future.successful(false)
+                  }
+                  .flatMap { quotaReturnedUsable =>
+                    MatrixPermissionIssuerClient().issue().flatMap {
                       case Left(error) =>
                         Future.failed(new IllegalStateException(s"matrix permission exchange failed: $error"))
                       case Right(permissionExchange) =>

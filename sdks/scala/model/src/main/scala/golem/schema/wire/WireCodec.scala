@@ -273,7 +273,7 @@ object SchemaWire {
         case QuotaTokenHandle(h) =>
           if (!h.isPresent)
             throw SchemaEncodeError(
-              "quota-token handle was already transferred; an owned quota-token can only be sent once"
+              "quota-token handle is borrowed or already transferred"
             )
           if (!seenHandles.add(h))
             throw SchemaEncodeError("the same quota-token handle appeared more than once in one value tree")

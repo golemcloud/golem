@@ -386,6 +386,12 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemQuotaTokenReserve => {
             pair::<host_functions::GolemQuotaTokenReserve>(Bare::Neither)
         }
+        HostFunctionName::GolemQuotaTokenSplit => {
+            pair::<host_functions::GolemQuotaTokenSplit>(Bare::Neither)
+        }
+        HostFunctionName::GolemQuotaTokenMerge => {
+            pair::<host_functions::GolemQuotaTokenMerge>(Bare::Neither)
+        }
         HostFunctionName::GolemQuotaReservationCommit => {
             pair::<host_functions::GolemQuotaReservationCommit>(Bare::Neither)
         }

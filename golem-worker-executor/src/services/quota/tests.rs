@@ -3809,6 +3809,8 @@ fn commit_on_lost_lease_is_noop() {
                     interest: StdMutex::new(Arc::downgrade(&interest_arc)),
                     inner: Mutex::new(LeaseInner {
                         waiters: Vec::new(),
+                        grants: Default::default(),
+                        debts: Default::default(),
                         next_demand: None,
                         demand_task: None,
                         lease: TrackedLease::Bounded(BoundedLease {
@@ -3858,4 +3860,319 @@ fn commit_on_lost_lease_is_noop() {
             "commit on Lost lease should not modify credit"
         );
     });
+}
+
+#[test]
+async fn accepting_a_grant_debits_current_credit_not_request_credit() {
+    let rid = test_resource_definition_id();
+    let svc = GrpcQuotaService::new_inner(
+        Arc::new(
+            MockShardManager::new()
+                .with_acquire(Ok(bounded_lease_with_distant_expiry(rid, 1, 10, 10))),
+        ),
+        ExecutorEndpoint::without_advertised_ip(9093),
+        Duration::ZERO,
+        Duration::ZERO,
+    );
+    let mut interest = svc
+        .acquire(test_env_id(), test_resource_name(), 10, 31, None)
+        .await;
+    interest.credit_rate = 0.0;
+    let request = interest.clone();
+    interest.credit_back(17);
+    let QuotaAllocation::Granted(grant) = svc.reserve_grant(request, 4).await else {
+        panic!("expected a grant");
+    };
+    assert_eq!(interest.last_credit_value, 48);
+    let reservation = grant.accept(&mut interest);
+    assert_eq!(interest.last_credit_value, 44);
+    assert_matches!(reservation, Reservation::Bounded { reserved: 4, .. });
+}
+
+#[test]
+async fn dropping_an_unaccepted_grant_returns_its_capacity_to_a_waiter() {
+    let rid = test_resource_definition_id();
+    let svc = GrpcQuotaService::new_inner(
+        Arc::new(
+            MockShardManager::new()
+                .with_acquire(Ok(bounded_lease_with_distant_expiry(rid, 1, 10, 10))),
+        ),
+        ExecutorEndpoint::without_advertised_ip(9093),
+        Duration::ZERO,
+        Duration::from_secs(120),
+    );
+    let interest = svc
+        .acquire(test_env_id(), test_resource_name(), 10, 0, None)
+        .await;
+    let QuotaAllocation::Granted(grant) = svc.reserve_grant(interest.clone(), 10).await else {
+        panic!("expected the whole allocation");
+    };
+    let mut waiting = Box::pin(svc.reserve_grant(interest.clone(), 10));
+    assert!(futures::poll!(&mut waiting).is_pending());
+
+    drop(grant);
+    let QuotaAllocation::Granted(next) = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("the returned capacity serves the waiter without a renewal")
+    else {
+        panic!("expected the returned capacity");
+    };
+    assert_matches!(
+        next.disarm(),
+        Reservation::Bounded {
+            epoch: LeaseEpoch(1),
+            reserved: 10,
+            ..
+        }
+    );
+}
+
+#[test]
+async fn renewal_waits_for_unaccepted_grants_and_reports_their_refunds() {
+    let rid = test_resource_definition_id();
+    let mock = Arc::new(
+        MockShardManager::new()
+            .with_acquire(Ok(bounded_lease_with_distant_expiry(rid, 1, 10, 10)))
+            .with_renew_fn(move |_, _, _| Ok(bounded_lease_with_distant_expiry(rid, 1, 2, 10))),
+    );
+    let svc = GrpcQuotaService::new_inner(
+        mock.clone(),
+        ExecutorEndpoint::without_advertised_ip(9093),
+        Duration::ZERO,
+        Duration::ZERO,
+    );
+    let mut interest = svc
+        .acquire(test_env_id(), test_resource_name(), 10, 0, None)
+        .await;
+    assert_matches!(
+        svc.try_reserve(&mut interest, 3).await,
+        ReserveResult::Ok(_)
+    );
+    let QuotaAllocation::Granted(dropped) = svc.reserve_grant(interest.clone(), 4).await else {
+        panic!("expected the first grant");
+    };
+    let QuotaAllocation::Granted(late) = svc.reserve_grant(interest.clone(), 2).await else {
+        panic!("expected the second grant");
+    };
+    let key = (interest.environment_id, interest.resource_name.clone());
+    let entry = svc.get_slot(&key).await.unwrap();
+
+    drop(dropped);
+    svc.demand_renewal(&key, &mut *entry.inner.lock().await)
+        .await;
+    assert!(
+        mock.renewed().is_empty(),
+        "a renewal must not report an unaccepted grant as spent"
+    );
+    drop(late);
+    svc.demand_renewal(&key, &mut *entry.inner.lock().await)
+        .await;
+    let renewals = mock.renewed();
+    assert_eq!(
+        (renewals[0].epoch, renewals[0].unused),
+        (1, 7),
+        "the renewal reports both dropped grants as unused"
+    );
+}
+
+#[test]
+async fn renewal_reports_a_published_grant_before_the_guest_receives_it() {
+    let rid = test_resource_definition_id();
+    let mock = Arc::new(
+        MockShardManager::new()
+            .with_acquire(Ok(bounded_lease_with_distant_expiry(rid, 1, 10, 10)))
+            .with_renew_fn(move |_, _, _| Ok(bounded_lease_with_distant_expiry(rid, 2, 10, 10))),
+    );
+    let svc = GrpcQuotaService::new_inner(
+        mock.clone(),
+        ExecutorEndpoint::without_advertised_ip(9093),
+        Duration::ZERO,
+        Duration::ZERO,
+    );
+    let mut interest = svc
+        .acquire(test_env_id(), test_resource_name(), 10, 0, None)
+        .await;
+    let QuotaAllocation::Granted(grant) = svc.reserve_grant(interest.clone(), 4).await else {
+        panic!("the grant must fit");
+    };
+    let delivery = grant
+        .protect_delivery()
+        .expect("a grant from a bounded lease is refundable");
+    grant.accept(&mut interest);
+
+    // The durable debit is published; the guest has not received the terminal yet.
+    let key = (interest.environment_id, interest.resource_name.clone());
+    let entry = svc.get_slot(&key).await.unwrap();
+    svc.demand_renewal(&key, &mut *entry.inner.lock().await)
+        .await;
+    let renewals = mock.renewed();
+    assert_eq!(
+        renewals.len(),
+        1,
+        "renewal does not wait for the guest to receive the terminal"
+    );
+    assert_eq!(
+        renewals[0].unused, 6,
+        "the renewal reports the published debit as spent"
+    );
+    drop(delivery);
+}
+
+#[test]
+async fn demand_renewal_resumes_when_the_last_unaccepted_grant_settles() {
+    for accept in [false, true] {
+        let rid = test_resource_definition_id();
+        let mock = Arc::new(
+            MockShardManager::new()
+                .with_acquire(Ok(bounded_lease_with_distant_expiry(rid, 1, 10, 20)))
+                .with_renew_fn(move |_, _, _| {
+                    Ok(bounded_lease_with_distant_expiry(rid, 2, 20, 20))
+                }),
+        );
+        let svc = GrpcQuotaService::new_inner(
+            mock.clone(),
+            ExecutorEndpoint::without_advertised_ip(9093),
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
+        let mut interest = svc
+            .acquire(test_env_id(), test_resource_name(), 10, 0, None)
+            .await;
+        let QuotaAllocation::Granted(grant) = svc.reserve_grant(interest.clone(), 4).await else {
+            panic!("expected the initial grant");
+        };
+
+        let mut waiting = Box::pin(svc.reserve_grant(interest.clone(), 11));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::task::yield_now().await;
+        assert!(
+            mock.renewed().is_empty(),
+            "the demand renewal waits for the unaccepted grant"
+        );
+        if accept {
+            grant.accept(&mut interest);
+        } else {
+            drop(grant);
+        }
+        let QuotaAllocation::Granted(grant) = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+        else {
+            panic!("expected the waiting grant after demand renewal");
+        };
+        assert_matches!(
+            grant.accept(&mut interest),
+            Reservation::Bounded {
+                epoch: LeaseEpoch(2),
+                reserved: 11,
+                ..
+            }
+        );
+        let renewals = mock.renewed();
+        assert_eq!(renewals.len(), 1);
+        assert_eq!(renewals[0].unused, if accept { 6 } else { 10 });
+    }
+}
+
+#[test]
+async fn prepared_commit_holds_no_lease_and_publishes_or_abandons_refunds_and_debt() {
+    // The lease has 2 left after the reservation of 2. A refund of 1 lets a probe of 3 fit, and a
+    // debt of 1 stops a probe of 2 from fitting, only once the settlement publishes.
+    for (used, publish, probe_amount, granted) in [
+        (1, false, 3, false),
+        (1, true, 3, true),
+        (3, false, 2, true),
+        (3, true, 2, false),
+    ] {
+        let rid = test_resource_definition_id();
+        let mut lease = bounded_lease_with_distant_expiry(rid, 1, 4, 0);
+        if let QuotaLease::Bounded {
+            enforcement_action, ..
+        } = &mut lease
+        {
+            *enforcement_action = EnforcementAction::Reject;
+        }
+        let svc = GrpcQuotaService::new_inner(
+            Arc::new(MockShardManager::new().with_acquire(Ok(lease))),
+            ExecutorEndpoint::without_advertised_ip(9093),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        let mut interest = svc
+            .acquire(test_env_id(), test_resource_name(), 4, 100, None)
+            .await;
+        interest.credit_rate = 0.0;
+        let ReserveResult::Ok(reservation) = svc.try_reserve(&mut interest, 2).await else {
+            panic!("the initial reservation must fit");
+        };
+        let credit_before = interest.last_credit_value;
+        let mut probe_interest = interest.clone();
+        let settlement = svc
+            .prepare_commit(interest.clone(), reservation, used)
+            .await;
+        // While the commit persists, another reserve runs against the unadjusted lease.
+        let while_persisting = tokio::time::timeout(
+            Duration::from_secs(2),
+            svc.try_reserve(&mut probe_interest, 3),
+        )
+        .await
+        .expect("a prepared commit does not hold the lease while it persists");
+        assert_matches!(
+            while_persisting,
+            ReserveResult::InsufficientAllocation { .. },
+            "the unadjusted lease has 2 left"
+        );
+
+        if publish {
+            interest = settlement.publish();
+        } else {
+            drop(settlement);
+        }
+        let result = svc.try_reserve(&mut probe_interest, probe_amount).await;
+        assert_eq!(matches!(result, ReserveResult::Ok(_)), granted);
+        assert_eq!(
+            interest.last_credit_value,
+            credit_before + i64::from(publish && used == 1),
+        );
+    }
+}
+
+#[test]
+async fn unobserved_grant_keeps_its_funding_lease_after_the_token_is_dropped() {
+    let rid = test_resource_definition_id();
+    let mock = Arc::new(
+        MockShardManager::new()
+            .with_acquire(Ok(bounded_lease_with_distant_expiry(rid, 1, 100, 100))),
+    );
+    let svc = GrpcQuotaService::new_inner(
+        mock.clone(),
+        ExecutorEndpoint::without_advertised_ip(9093),
+        Duration::ZERO,
+        Duration::from_secs(600),
+    );
+    let interest = svc
+        .acquire(test_env_id(), test_resource_name(), 100, 0, None)
+        .await;
+    let QuotaAllocation::Granted(grant) = svc.reserve_grant(interest.clone(), 30).await else {
+        panic!("expected a bounded grant");
+    };
+    let delivery = grant.protect_delivery().unwrap();
+    grant.disarm();
+    drop(interest);
+
+    svc.renew_all().await;
+    assert!(
+        mock.releases().is_empty(),
+        "an unread completion still owns its lease"
+    );
+    assert!(
+        mock.renewed().is_empty(),
+        "the funding epoch must not change before observation"
+    );
+
+    drop(delivery);
+    svc.renew_all().await;
+    let releases = mock.releases();
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0], (rid, 1, 70));
 }

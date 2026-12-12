@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
@@ -45,19 +46,51 @@ import (
 // ErrQuotaTokenMoved reports a quota token used after it was handed on.
 var ErrQuotaTokenMoved = errors.New("golem: the quota token was moved to another agent")
 
+// ErrQuotaTokenBorrowed reports an attempted transfer while a host call uses the token.
+var ErrQuotaTokenBorrowed = errors.New("golem: the quota token has a pending host call")
+
 // QuotaToken is a claim on a quota-limited resource. Copies share the claim.
 type QuotaToken struct{ st *quotaTokenState }
 
 type quotaTokenState struct {
-	h *types.QuotaToken
+	mu      sync.Mutex
+	h       *types.QuotaToken
+	borrows uint64
 }
 
 //nolint:unused // called from quota_wasm.go
-func (t QuotaToken) handle() *types.QuotaToken {
-	if t.st == nil || t.st.h == nil {
+func (t QuotaToken) borrow() (*types.QuotaToken, func()) {
+	if t.st == nil {
 		panic(ErrQuotaTokenMoved)
 	}
-	return t.st.h
+	t.st.mu.Lock()
+	defer t.st.mu.Unlock()
+	if t.st.h == nil {
+		panic(ErrQuotaTokenMoved)
+	}
+	t.st.borrows++
+	return t.st.h, func() {
+		t.st.mu.Lock()
+		defer t.st.mu.Unlock()
+		t.st.borrows--
+	}
+}
+
+func (t QuotaToken) take() (*types.QuotaToken, error) {
+	if t.st == nil {
+		return nil, ErrQuotaTokenMoved
+	}
+	t.st.mu.Lock()
+	defer t.st.mu.Unlock()
+	if t.st.h == nil {
+		return nil, ErrQuotaTokenMoved
+	}
+	if t.st.borrows != 0 {
+		return nil, ErrQuotaTokenBorrowed
+	}
+	h := t.st.h
+	t.st.h = nil
+	return h, nil
 }
 
 // FailedReservation reports that the resource rejected a reservation.
@@ -117,11 +150,10 @@ func compileQuotaToken(c *engine.Codec) {
 	}
 	c.Encode = func(b *engine.ValBuilder, v reflect.Value) int32 {
 		t := v.Interface().(QuotaToken)
-		if t.st == nil || t.st.h == nil {
-			panic(&engine.EncodeError{Msg: ErrQuotaTokenMoved.Error()})
+		h, err := t.take()
+		if err != nil {
+			panic(&engine.EncodeError{Msg: err.Error()})
 		}
-		h := t.st.h
-		t.st.h = nil
 		return b.Push(types.MakeSchemaValueNodeQuotaTokenHandle(h))
 	}
 	c.Decode = func(d *engine.Decoder, dst reflect.Value, idx int32) error {

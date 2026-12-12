@@ -80,9 +80,9 @@ These examples use the `api-calls` rate quota above to limit a greeting endpoint
 ```typescript
 import { acquireQuotaToken, withReservation } from "@golemcloud/golem-ts-sdk"
 
-export function greet(name: string): string {
+export async function greet(name: string): Promise<string> {
   const token = acquireQuotaToken("api-calls", 1n)
-  const result = withReservation(token, 1n, () => ({
+  const result = await withReservation(token, 1n, () => ({
     used: 1n,
     value: `Hello, ${name}`,
   }))

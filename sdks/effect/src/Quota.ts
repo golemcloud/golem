@@ -5,6 +5,7 @@ import { QuotaClient } from "./host/QuotaClient.js"
 import { assertCapabilityReady } from "./internal/schema-model/capabilityTransaction.js"
 import { QUOTA_INTERNAL } from "./internal/schema-model/quotaInternal.js"
 import {
+  borrowGuestQuotaTokenHandle,
   createGuestQuotaTokenHandle,
   GuestQuotaTokenHandle,
   isGuestQuotaTokenHandle,
@@ -124,25 +125,36 @@ export const reserve = (
 ): Effect.Effect<Reservation, FailedReservationError | QuotaHostError, Scope.Scope | QuotaClient> =>
   Effect.gen(function* () {
     const host = yield* QuotaClient
+    let pending: Promise<ReservationImpl> | undefined
+    const release = async (value: ReservationImpl, signal: AbortSignal) => {
+      if (!value.committed) {
+        value.committed = true
+        try {
+          await host.commit(value.raw, 0n, signal)
+        } catch {
+          /* best-effort resource drop */
+        }
+      }
+    }
     return yield* Effect.acquireRelease(
-      Effect.try({
-        try: () => reservation(host.reserve(rawOf(token), amount)),
+      Effect.tryPromise({
+        try: (signal) =>
+          (pending = borrowGuestQuotaTokenHandle(QUOTA_INTERNAL, handleOf(token), (raw) =>
+            host.reserve(raw, amount, signal),
+          ).then(reservation)),
         catch: (cause) =>
           isFailed(cause)
             ? new FailedReservationError(cause)
             : new QuotaHostError("reserve", cause),
-      }),
-      (value) =>
-        Effect.sync(() => {
-          if (!value.committed) {
-            try {
-              host.commit(value.raw, 0n)
-            } catch {
-              /* best-effort resource drop */
-            }
-            value.committed = true
-          }
-        }),
+      }).pipe(
+        Effect.onInterrupt(() =>
+          Effect.promise(async (signal) => {
+            await pending?.then((value) => release(value, signal), () => undefined)
+          }),
+        ),
+      ),
+      (value) => Effect.promise((signal) => release(value, signal)),
+      { interruptible: true },
     )
   })
 
@@ -155,11 +167,13 @@ export const commit = (
     if (r.committed)
       return yield* Effect.fail(new QuotaHostError("commit", new Error("already committed")))
     const host = yield* QuotaClient
-    yield* Effect.try({
-      try: () => host.commit(r.raw, used),
+    yield* Effect.tryPromise({
+      try: (signal) => {
+        r.committed = true
+        return host.commit(r.raw, used, signal)
+      },
       catch: (cause) => new QuotaHostError("commit", cause),
     })
-    r.committed = true
   })
 
 export const split = (

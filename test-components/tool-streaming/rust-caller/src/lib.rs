@@ -262,6 +262,11 @@ struct RawRunInput {
 }
 
 #[derive(IntoSchema)]
+struct RawQuotaRefusalInput {
+    token: CapacityToken,
+}
+
+#[derive(IntoSchema)]
 struct RawNoStreamInput {
     value: String,
 }
@@ -810,6 +815,20 @@ pub struct TypedInputEvidence {
     pub ordinal: u32,
 }
 
+/// The text form of an owned invocation ID that [`invocation_handle`] reads back.
+fn owned_invocation_id(id: &golem_rust::schema::wit::wire::InvocationId) -> String {
+    let owner = match &id.owner {
+        golem_rust::schema::wit::wire::InvocationOwner::Agent(agent) => {
+            golem_rust::Uuid::from_u64_pair(agent.uuid.high_bits, agent.uuid.low_bits).to_string()
+        }
+        golem_rust::schema::wit::wire::InvocationOwner::Tool(name) => format!("tool:{name}"),
+    };
+    format!(
+        "{owner}.{}",
+        golem_rust::Uuid::from_u64_pair(id.id.high_bits, id.id.low_bits)
+    )
+}
+
 fn invocation_handle(id: &str) -> golem_rust::golem_agentic::golem::agent::host::Invocation {
     use golem_rust::golem_agentic::golem::agent::host;
     use golem_rust::schema::wit::wire;
@@ -884,6 +903,13 @@ pub trait ToolStreamingCaller {
         chunk_size: u32,
     ) -> StreamingBenchmarkResult;
     async fn collect(&self, mode: String, input: Vec<u8>, fragment_size: u32) -> StreamEvidence;
+    /// Triggers the `quota-refusal` tool, whose declared error returns the caller's quota
+    /// token, and returns the owned ID of the invocation.
+    async fn trigger_quota_refusal(&self) -> String;
+
+    /// Awaits the invocation `id` twice. Returns the error name of each observation.
+    async fn observe_quota_refusal_twice(&self, id: String) -> Vec<String>;
+
     async fn start_unit_trigger(&self) -> String;
     async fn observe_unit_trigger(&self, id: String);
     async fn rust_proxy_generated_parity(&self) -> Vec<String>;
@@ -1204,6 +1230,36 @@ fn raw_no_stream_input(value: &str) -> golem_rust::schema::wit::wire::TypedSchem
     .into_typed_schema_value()
     .expect("encode raw no-stream tool input");
     golem_rust::encode_typed_schema_value(&value).expect("encode raw no-stream wire input")
+}
+
+fn raw_quota_refusal_input() -> golem_rust::schema::wit::wire::TypedSchemaValue {
+    let value = RawQuotaRefusalInput {
+        token: CapacityToken(QuotaToken::new("matrix-capacity", 2)),
+    }
+    .into_typed_schema_value()
+    .expect("encode raw quota refusal tool input");
+    golem_rust::encode_typed_schema_value(&value).expect("encode raw quota refusal wire input")
+}
+
+/// A quota token of the provider's `matrix-capacity` resource, as its tool input declares it.
+struct CapacityToken(QuotaToken);
+
+impl IntoSchema for CapacityToken {
+    fn type_id() -> golem_rust::schema::TypeId {
+        QuotaToken::type_id()
+    }
+
+    fn register_in(
+        _builder: &mut golem_rust::schema::SchemaBuilder,
+    ) -> golem_rust::schema::SchemaType {
+        golem_rust::schema::SchemaType::quota_token(golem_rust::schema::QuotaTokenSpec {
+            resource_name: Some("matrix-capacity".to_string()),
+        })
+    }
+
+    fn to_value(&self) -> golem_rust::schema::SchemaValue {
+        self.0.to_value()
+    }
 }
 
 fn raw_optional_streams_input() -> golem_rust::schema::wit::wire::TypedSchemaValue {
@@ -1806,19 +1862,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             }
             Err(error) => panic!("unexpected trigger failure: {error:?}"),
         };
-        let id = invocation.id();
-        let owner = match id.owner {
-            golem_rust::schema::wit::wire::InvocationOwner::Agent(agent) => {
-                golem_rust::Uuid::from_u64_pair(agent.uuid.high_bits, agent.uuid.low_bits)
-                    .to_string()
-            }
-            golem_rust::schema::wit::wire::InvocationOwner::Tool(name) => format!("tool:{name}"),
-        };
-        drop(invocation);
-        Ok(format!(
-            "{owner}.{}",
-            golem_rust::Uuid::from_u64_pair(id.id.high_bits, id.id.low_bits)
-        ))
+        Ok(owned_invocation_id(&invocation.id()))
     }
 
     async fn trigger_input(&self, bytes: Vec<u8>, pause: bool, fail: bool, mode: String) -> String {
@@ -2173,6 +2217,30 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         output
             .extend(read_tool_stdout(invocation.stdout.expect("streaming tool has stdout")).await);
         evidence(result, output)
+    }
+
+    async fn trigger_quota_refusal(&self) -> String {
+        let invocation = ToolRpc::create("quota-refusal")
+            .unwrap()
+            .trigger(vec!["refuse".to_string()], raw_quota_refusal_input(), None)
+            .await
+            .expect("accept the quota refusal tool");
+        owned_invocation_id(&invocation.id())
+    }
+
+    async fn observe_quota_refusal_twice(&self, id: String) -> Vec<String> {
+        let invocation = invocation_handle(&id);
+        // Both errors, with the quota tokens they carry, stay alive until both observations end.
+        let mut errors = Vec::new();
+        for _ in 0..2 {
+            match invocation.await_().await {
+                Err(RpcError::RemoteToolError(WireToolError::CustomError(error))) => {
+                    errors.push(error)
+                }
+                result => panic!("expected the declared quota refusal, got {result:?}"),
+            }
+        }
+        errors.into_iter().map(|error| error.name).collect()
     }
 
     async fn start_unit_trigger(&self) -> String {
@@ -6480,11 +6548,13 @@ impl RustResourceToolStreamingCaller for RustResourceToolStreamingCallerImpl {
             .await
             .expect("matrix quota exchange succeeds");
         let quota_original_consumed = encode_schema_value(&quota_original.to_value()).is_err();
-        let quota_returned_usable = quota_exchange
-            .token
-            .reserve(0)
-            .map(|reservation| reservation.commit(0))
-            .is_ok();
+        let quota_returned_usable = match quota_exchange.token.reserve(0).await {
+            Ok(reservation) => {
+                reservation.commit(0).await;
+                true
+            }
+            Err(_) => false,
+        };
 
         MatrixResourceObservation {
             quota_provider: quota_exchange.provider,

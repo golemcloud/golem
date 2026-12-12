@@ -46,7 +46,7 @@ impl QuotaRpcReceiver for QuotaRpcReceiverImpl {
         max_iterations: u64,
     ) {
         for _ in 0..max_iterations {
-            match token.reserve(1) {
+            match token.reserve(1).await {
                 Err(_) => break,
                 Ok(reservation) => {
                     let _ = wasi_fetch::Client::new()
@@ -55,7 +55,7 @@ impl QuotaRpcReceiver for QuotaRpcReceiverImpl {
                         .send()
                         .await
                         .unwrap();
-                    reservation.commit(1);
+                    reservation.commit(1).await;
                 }
             }
         }
@@ -107,7 +107,7 @@ impl QuotaRpcSender for QuotaRpcSenderImpl {
             .expect("failed to trigger reserve_and_call_in_loop");
 
         for _ in 0..max_iterations {
-            match token.reserve(1) {
+            match token.reserve(1).await {
                 Err(_) => break,
                 Ok(reservation) => {
                     wasi_fetch::Client::new()
@@ -116,7 +116,7 @@ impl QuotaRpcSender for QuotaRpcSenderImpl {
                         .send()
                         .await
                         .unwrap();
-                    reservation.commit(1);
+                    reservation.commit(1).await;
                 }
             }
         }

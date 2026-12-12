@@ -29,7 +29,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -225,10 +225,38 @@ pub trait QuotaService: Send + Sync {
     /// Immediately available reservations are granted even with a zero threshold.
     /// Once started, the deadline survives notifications and lease changes.
     /// A renewal RPC that has already started runs to completion.
-    async fn try_reserve(&self, interest: &mut LeaseInterest, amount: u64) -> ReserveResult;
+    async fn try_reserve(&self, interest: &mut LeaseInterest, amount: u64) -> ReserveResult {
+        match self.reserve_grant(interest.clone(), amount).await {
+            QuotaAllocation::Granted(grant) => ReserveResult::Ok(grant.accept(interest)),
+            QuotaAllocation::InsufficientAllocation {
+                enforcement_action,
+                estimated_wait_nanos,
+            } => ReserveResult::InsufficientAllocation {
+                enforcement_action,
+                estimated_wait_nanos,
+            },
+        }
+    }
+
+    /// Reserves like `try_reserve`, with a priority snapshot instead of the mutable token credit.
+    /// The returned grant stays refundable until its caller accepts or disarms it.
+    async fn reserve_grant(&self, interest: LeaseInterest, amount: u64) -> QuotaAllocation;
+
+    /// Prepare actual usage without exposing refunds or debt before publication.
+    async fn prepare_commit(
+        &self,
+        interest: LeaseInterest,
+        reservation: Reservation,
+        used: u64,
+    ) -> QuotaSettlement;
 
     /// Commit actual usage after a reservation.
-    async fn commit(&self, interest: &mut LeaseInterest, reservation: Reservation, used: u64);
+    async fn commit(&self, interest: &mut LeaseInterest, reservation: Reservation, used: u64) {
+        *interest = self
+            .prepare_commit(interest.clone(), reservation, used)
+            .await
+            .publish();
+    }
 }
 
 pub struct LazyQuotaService {
@@ -298,20 +326,211 @@ impl QuotaService for LazyQuotaService {
             .await
     }
 
-    async fn try_reserve(&self, interest: &mut LeaseInterest, amount: u64) -> ReserveResult {
+    async fn reserve_grant(&self, interest: LeaseInterest, amount: u64) -> QuotaAllocation {
         let lock = self.inner.read().await;
         lock.as_ref()
             .expect("LazyQuotaService not initialized")
-            .try_reserve(interest, amount)
+            .reserve_grant(interest, amount)
             .await
     }
 
-    async fn commit(&self, interest: &mut LeaseInterest, reservation: Reservation, used: u64) {
+    async fn prepare_commit(
+        &self,
+        interest: LeaseInterest,
+        reservation: Reservation,
+        used: u64,
+    ) -> QuotaSettlement {
         let lock = self.inner.read().await;
         lock.as_ref()
             .expect("LazyQuotaService not initialized")
-            .commit(interest, reservation, used)
+            .prepare_commit(interest, reservation, used)
             .await
+    }
+}
+
+/// The slot of a lease that a published refund wakes. Its holder keeps the lease interest alive.
+struct SlotWakeup {
+    service: Weak<GrpcQuotaService>,
+    entry: Arc<LeaseEntry>,
+    key: ResourceKey,
+    runtime: Handle,
+    interest: Arc<()>,
+}
+
+impl SlotWakeup {
+    /// Offers the slot's waiters the capacity that `grants` returned, if `grants` still belongs
+    /// to the slot's lease. A free slot is processed now; a busy slot is not waited for.
+    fn wake(self, grants: Arc<StdMutex<UnpublishedGrants>>) {
+        let Self {
+            service,
+            entry,
+            key,
+            runtime,
+            interest,
+        } = self;
+        let process = move |slot: &mut LeaseInner| {
+            if Arc::ptr_eq(&grants, &slot.grants)
+                && !slot.waiters.is_empty()
+                && let Some(service) = service.upgrade()
+            {
+                service.process_waiters(slot, &key);
+            }
+        };
+        if Handle::try_current().is_ok()
+            && let Ok(mut slot) = entry.inner.try_lock()
+        {
+            process(&mut slot);
+            return;
+        }
+        runtime.spawn(async move {
+            let _interest = interest;
+            process(&mut *entry.inner.lock().await);
+        });
+    }
+}
+
+/// An unpublished usage adjustment. Dropping it leaves capacity and credit unchanged.
+pub struct QuotaSettlement {
+    interest: LeaseInterest,
+    adjustment: Option<PreparedQuotaAdjustment>,
+}
+
+/// The adjustment holds no slot lock while its effect persists. A refund publishes through the
+/// unpublished-grant counter of the exact lease it was prepared against, which a replaced lease
+/// no longer reads. A debt publishes to the slot, and the lease that is current then pays it.
+struct PreparedQuotaAdjustment {
+    wakeup: SlotWakeup,
+    grants: Arc<StdMutex<UnpublishedGrants>>,
+    debts: Arc<StdMutex<u64>>,
+    amount: QuotaAdjustment,
+}
+
+enum QuotaAdjustment {
+    Refund(u64),
+    Debt(u64),
+}
+
+impl QuotaSettlement {
+    pub fn interest(&self) -> &LeaseInterest {
+        &self.interest
+    }
+
+    /// Publishes the adjustment to the lease it was prepared against. The next user of the slot
+    /// applies it before it grants or renews; a refund also wakes the waiters of the slot.
+    pub fn publish(self) -> LeaseInterest {
+        if let Some(adjustment) = self.adjustment {
+            match adjustment.amount {
+                QuotaAdjustment::Refund(amount) => {
+                    adjustment.grants.lock().unwrap().returned += amount;
+                    adjustment.wakeup.wake(adjustment.grants);
+                }
+                QuotaAdjustment::Debt(amount) => {
+                    *adjustment.debts.lock().unwrap() += amount;
+                }
+            }
+        }
+        self.interest
+    }
+}
+
+/// A grant stays refundable until its caller takes ownership of the reservation.
+#[derive(Debug)]
+pub struct QuotaGrant {
+    reservation: Option<Reservation>,
+    refund: Option<GrantRefund>,
+    debit: Option<u64>,
+}
+
+pub enum QuotaAllocation {
+    Granted(QuotaGrant),
+    InsufficientAllocation {
+        enforcement_action: EnforcementAction,
+        estimated_wait_nanos: Option<u64>,
+    },
+}
+
+struct GrantRefund {
+    wakeup: SlotWakeup,
+    grants: Arc<StdMutex<UnpublishedGrants>>,
+}
+
+impl std::fmt::Debug for GrantRefund {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrantRefund")
+            .field("key", &self.wakeup.key)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The grants of one lease that their callers have not accepted or dropped yet, and the
+/// capacity that dropped grants returned. A renewal must not report a pending grant as spent.
+#[derive(Debug, Default)]
+struct UnpublishedGrants {
+    pending: usize,
+    returned: u64,
+    settled: Arc<Notify>,
+}
+
+impl UnpublishedGrants {
+    fn settle(&mut self, returned: u64) {
+        self.returned += returned;
+        self.pending -= 1;
+        if self.pending == 0 {
+            self.settled.notify_waiters();
+        }
+    }
+}
+
+/// Keeps the lease that funds a grant until the guest consumes or discards the terminal. It does
+/// not count the grant as pending: once the durable debit publishes, renewal may report it as
+/// spent.
+pub(crate) struct QuotaGrantDelivery {
+    _interest: Arc<()>,
+}
+
+impl QuotaGrant {
+    pub fn accept(self, interest: &mut LeaseInterest) -> Reservation {
+        self.apply_debit(interest);
+        self.disarm()
+    }
+
+    /// Prepare current credit without transferring ownership of the refundable grant.
+    pub(crate) fn prepare(&self, mut interest: LeaseInterest) -> (Reservation, LeaseInterest) {
+        self.apply_debit(&mut interest);
+        (self.reservation.as_ref().unwrap().clone(), interest)
+    }
+
+    /// Keep the funding lease until the guest consumes or discards the terminal.
+    pub(crate) fn protect_delivery(&self) -> Option<QuotaGrantDelivery> {
+        let refund = self.refund.as_ref()?;
+        Some(QuotaGrantDelivery {
+            _interest: refund.wakeup.interest.clone(),
+        })
+    }
+
+    fn apply_debit(&self, interest: &mut LeaseInterest) {
+        if let Some(amount) = self.debit {
+            interest.debit(amount);
+        }
+    }
+
+    pub(crate) fn disarm(mut self) -> Reservation {
+        if let Some(refund) = self.refund.take() {
+            refund.grants.lock().unwrap().settle(0);
+        }
+        self.reservation.take().unwrap()
+    }
+}
+
+impl Drop for QuotaGrant {
+    fn drop(&mut self) {
+        if let (Some(GrantRefund { wakeup, grants }), Some(Reservation::Bounded { reserved, .. })) =
+            (self.refund.take(), self.reservation.take())
+        {
+            // Return the capacity before waking: a renewal that takes the slot first reads it.
+            grants.lock().unwrap().settle(reserved);
+            wakeup.wake(grants);
+        }
     }
 }
 
@@ -461,15 +680,53 @@ struct LeaseEntry {
 struct LeaseInner {
     waiters: Vec<Waiter>,
     lease: TrackedLease,
+    grants: Arc<StdMutex<UnpublishedGrants>>,
+    /// Debt that published commits owe beyond their reservations. A replaced lease keeps it.
+    debts: Arc<StdMutex<u64>>,
     next_demand: Option<Instant>,
     demand_task: Option<AbortOnDropHandle<()>>,
 }
 
 impl LeaseInner {
+    fn apply_returned_grants(&mut self) {
+        let returned = std::mem::take(&mut self.grants.lock().unwrap().returned);
+        self.apply(returned);
+    }
+
+    /// Adds `returned` to a bounded lease and charges the published debts to it.
+    fn apply(&mut self, returned: u64) {
+        if let TrackedLease::Bounded(lease) = &mut self.lease {
+            let owed = std::mem::take(&mut *self.debts.lock().unwrap());
+            lease.remaining = (lease.remaining + returned).saturating_sub(owed);
+        }
+    }
+
+    /// A renewal must not report a tentative debit as spent. The slot lock excludes new grants;
+    /// check the count and drain refunds together so a final concurrent refund is not missed.
+    /// Returns the notification of the last pending grant when a grant is still pending.
+    fn prepare_renewal(&mut self) -> Result<(), tokio::sync::futures::OwnedNotified> {
+        let mut grants = self.grants.lock().unwrap();
+        if grants.pending != 0 {
+            return Err(grants.settled.clone().notified_owned());
+        }
+        let returned = std::mem::take(&mut grants.returned);
+        drop(grants);
+        self.apply(returned);
+        Ok(())
+    }
+
+    fn replace_lease(&mut self, lease: TrackedLease) -> TrackedLease {
+        // A replacement can reuse the same shard-manager epoch after expiry.
+        // An outstanding grant owns the return counter for its exact lease.
+        self.grants = Default::default();
+        std::mem::replace(&mut self.lease, lease)
+    }
+
     // take the lease, replacing it with a lost lease. Should only be called immediately
     // before releasing the lease back to the shard manager.
     fn take_lease(&mut self) -> TrackedLease {
-        std::mem::replace(&mut self.lease, TrackedLease::Lost)
+        self.apply_returned_grants();
+        self.replace_lease(TrackedLease::Lost)
     }
 }
 
@@ -682,6 +939,7 @@ impl GrpcQuotaService {
     }
 
     fn process_waiters(&self, slot: &mut LeaseInner, key: &ResourceKey) {
+        slot.apply_returned_grants();
         info!("processing quota waiters");
         slot.waiters.retain(|w| !w.is_closed());
         // Budget notifications in priority order without spending the lease.
@@ -879,7 +1137,7 @@ impl GrpcQuotaService {
                     .await
                 {
                     Ok(new_lease) => {
-                        slot.lease = Self::from_quota_lease(&new_lease);
+                        slot.replace_lease(Self::from_quota_lease(&new_lease));
                         self.process_waiters(slot, key);
                     }
                     Err(err) => {
@@ -907,6 +1165,11 @@ impl GrpcQuotaService {
     /// can refund the unused allocation and re-grant one sized to the waiters.
     /// Called with the slot lock held; a no-op for non-bounded leases.
     async fn demand_renewal(&self, key: &ResourceKey, slot: &mut LeaseInner) {
+        if let Err(settled) = slot.prepare_renewal() {
+            // An unpublished grant cannot be reported as spent; renew once it settles.
+            self.renew_demand_after(key, settled);
+            return;
+        }
         let TrackedLease::Bounded(b) = &slot.lease else {
             return;
         };
@@ -940,15 +1203,15 @@ impl GrpcQuotaService {
                                     total_available = b.total_available_amount,
                                     "demand renewal: received new allocation"
                                 );
-                                slot.lease = TrackedLease::Bounded(b);
+                                slot.replace_lease(TrackedLease::Bounded(b));
                             } else {
-                                slot.lease = Self::from_quota_lease(&new_lease);
+                                slot.replace_lease(Self::from_quota_lease(&new_lease));
                             }
                             self.process_waiters(slot, key);
                             return;
                         }
                         Err(QuotaError::LeaseNotFound(_) | QuotaError::StaleEpoch(_)) => {
-                            slot.lease = TrackedLease::Lost;
+                            slot.replace_lease(TrackedLease::Lost);
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "Demand renewal failed");
@@ -970,6 +1233,42 @@ impl GrpcQuotaService {
             let next = slot.next_demand.map_or(retry, |next| retry.min(next));
             self.schedule_demand(slot, key, Some(next));
         }
+    }
+
+    /// Notifies the shard manager of the slot's demand once `settled` fires, outside the caller's
+    /// slot lock.
+    fn renew_demand_after(&self, key: &ResourceKey, settled: tokio::sync::futures::OwnedNotified) {
+        let weak_self = self.weak_self.clone();
+        let shutdown_token = self.shutdown_token.clone();
+        let key = key.clone();
+        tokio::spawn(
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_token.cancelled() => return,
+                    _ = settled => {}
+                }
+                let Some(svc) = weak_self.upgrade() else {
+                    return;
+                };
+                let Some(entry) = svc.get_slot(&key).await else {
+                    return;
+                };
+                let mut slot = tokio::select! {
+                    biased;
+                    _ = shutdown_token.cancelled() => return,
+                    slot = entry.inner.lock() => slot,
+                };
+                svc.process_waiters(&mut slot, &key);
+                if slot.waiters.iter().any(Waiter::awaits_allocation)
+                    && !shutdown_token.is_cancelled()
+                {
+                    svc.notify_demand(&key, &mut slot).await;
+                    svc.process_waiters(&mut slot, &key);
+                }
+            }
+            .instrument(info_span!("quota_demand_renewal")),
+        );
     }
 
     /// Reuse an existing entry. Called while holding the scc bucket lock.
@@ -1061,7 +1360,11 @@ impl GrpcQuotaService {
             let now = Instant::now();
             let (destinations, batch): (Vec<_>, Vec<_>) = locked
                 .into_iter()
-                .filter_map(|(key, slot)| {
+                .filter_map(|(key, mut slot)| {
+                    // A pending grant defers this lease to the next pass.
+                    if slot.prepare_renewal().is_err() {
+                        return None;
+                    }
                     let TrackedLease::Bounded(b) = &slot.lease else {
                         return None;
                     };
@@ -1114,7 +1417,7 @@ impl GrpcQuotaService {
                                             "renew_all: received new allocation"
                                         );
                                     }
-                                    slot.lease = Self::from_quota_lease(&new_lease);
+                                    slot.replace_lease(Self::from_quota_lease(&new_lease));
                                     self.process_waiters(&mut slot, key);
                                 }
                                 Err(QuotaError::LeaseNotFound(_) | QuotaError::StaleEpoch(_)) => {
@@ -1122,7 +1425,7 @@ impl GrpcQuotaService {
                                         resource_definition_id = %resource_definition_id,
                                         "Lease lost during batch renewal"
                                     );
-                                    slot.lease = TrackedLease::Lost;
+                                    slot.replace_lease(TrackedLease::Lost);
                                 }
                                 Err(err) => {
                                     tracing::error!(
@@ -1131,7 +1434,7 @@ impl GrpcQuotaService {
                                         "Failed to renew bounded quota lease in batch"
                                     );
                                     if Instant::now() >= expires_at {
-                                        slot.lease = TrackedLease::Lost;
+                                        slot.replace_lease(TrackedLease::Lost);
                                     }
                                 }
                             }
@@ -1156,7 +1459,7 @@ impl GrpcQuotaService {
                         .await
                     {
                         Ok(new_lease) => {
-                            slot.lease = Self::from_quota_lease(&new_lease);
+                            slot.replace_lease(Self::from_quota_lease(&new_lease));
                             self.process_waiters(&mut slot, key);
                             if slot.waiters.iter().any(Waiter::awaits_allocation)
                                 && !self.shutdown_token.is_cancelled()
@@ -1169,7 +1472,7 @@ impl GrpcQuotaService {
                         Err(err) => {
                             tracing::error!(error = %err, "Failed to renew unlimited quota lease");
                             if Instant::now() >= expires_at {
-                                slot.lease = TrackedLease::Lost;
+                                slot.replace_lease(TrackedLease::Lost);
                             }
                         }
                     }
@@ -1201,7 +1504,7 @@ impl GrpcQuotaService {
                             resource_name = %resource_name,
                             "Re-acquired lost lease"
                         );
-                        slot.lease = Self::from_quota_lease(&new_lease);
+                        slot.replace_lease(Self::from_quota_lease(&new_lease));
                         self.process_waiters(&mut slot, key);
                         // The re-acquire carries no pending reservations, so it
                         // can grant only the baseline share of the pool. If waiters
@@ -1294,6 +1597,8 @@ impl QuotaService for GrpcQuotaService {
                     inner: Mutex::new(LeaseInner {
                         waiters: Vec::new(),
                         lease: TrackedLease::Lost,
+                        grants: Default::default(),
+                        debts: Default::default(),
                         next_demand: None,
                         demand_task: None,
                     }),
@@ -1304,7 +1609,7 @@ impl QuotaService for GrpcQuotaService {
         }
     }
 
-    async fn try_reserve(&self, interest: &mut LeaseInterest, amount: u64) -> ReserveResult {
+    async fn reserve_grant(&self, interest: LeaseInterest, amount: u64) -> QuotaAllocation {
         let key: ResourceKey = (interest.environment_id, interest.resource_name.clone());
         debug!(amount, environment_id = %key.0, resource_name = %key.1, "reserving quota units");
 
@@ -1326,7 +1631,7 @@ impl QuotaService for GrpcQuotaService {
             .as_mut()
             .unwrap()
             .waiters
-            .push(Waiter::from_interest(amount, interest, tx.clone()));
+            .push(Waiter::from_interest(amount, &interest, tx.clone()));
         let mut first_attempt = true;
         let mut waited = false;
         loop {
@@ -1340,7 +1645,7 @@ impl QuotaService for GrpcQuotaService {
                 && let Some((at, enforcement_action)) = state.inline_deadline
                 && Instant::now() >= at
             {
-                return ReserveResult::InsufficientAllocation {
+                return QuotaAllocation::InsufficientAllocation {
                     enforcement_action,
                     estimated_wait_nanos: state.estimated_wait_time.map(|d| d.as_nanos() as u64),
                 };
@@ -1375,16 +1680,33 @@ impl QuotaService for GrpcQuotaService {
                         TrackedLease::Unlimited(_) => Reservation::Unlimited,
                         TrackedLease::Lost => unreachable!(),
                     };
+                    // A bounded claim stays refundable until its caller accepts it.
+                    let refund = matches!(reservation, Reservation::Bounded { .. }).then(|| {
+                        slot.grants.lock().unwrap().pending += 1;
+                        GrantRefund {
+                            wakeup: SlotWakeup {
+                                service: self.weak_self.clone(),
+                                entry: slot_mutex.clone(),
+                                key: key.clone(),
+                                runtime: Handle::current(),
+                                interest: interest._token.clone(),
+                            },
+                            grants: slot.grants.clone(),
+                        }
+                    });
                     receiver.entry = Weak::new();
-                    interest.debit(amount);
-                    return ReserveResult::Ok(reservation);
+                    return QuotaAllocation::Granted(QuotaGrant {
+                        reservation: Some(reservation),
+                        refund,
+                        debit: Some(amount),
+                    });
                 }
                 WaiterOutcome::Insufficient {
                     enforcement_action,
                     estimated_wait_time,
                 } => {
                     receiver.entry = Weak::new();
-                    return ReserveResult::InsufficientAllocation {
+                    return QuotaAllocation::InsufficientAllocation {
                         enforcement_action,
                         estimated_wait_nanos: estimated_wait_time.map(|d| d.as_nanos() as u64),
                     };
@@ -1439,9 +1761,19 @@ impl QuotaService for GrpcQuotaService {
         }
     }
 
-    async fn commit(&self, interest: &mut LeaseInterest, reservation: Reservation, used: u64) {
+    async fn prepare_commit(
+        &self,
+        mut interest: LeaseInterest,
+        reservation: Reservation,
+        used: u64,
+    ) -> QuotaSettlement {
         let (key, reserved, reservation_epoch) = match reservation {
-            Reservation::Unlimited => return,
+            Reservation::Unlimited => {
+                return QuotaSettlement {
+                    interest,
+                    adjustment: None,
+                };
+            }
             Reservation::Bounded {
                 environment_id,
                 resource_name,
@@ -1460,23 +1792,21 @@ impl QuotaService for GrpcQuotaService {
             "commit must be called with consistent interest and reservation"
         );
 
+        let mut adjustment = None;
         if let Some(slot_mutex) = self.get_slot(&key).await {
             let mut slot = slot_mutex.inner.lock().await;
-            let credit_back_amount = match &mut slot.lease {
+            slot.apply_returned_grants();
+            let amount = match &slot.lease {
                 TrackedLease::Bounded(lease) => match used.cmp(&reserved) {
-                    std::cmp::Ordering::Greater => {
-                        let excess = used - reserved;
-                        lease.remaining = lease.remaining.saturating_sub(excess);
-                        None
-                    }
+                    std::cmp::Ordering::Greater => Some(QuotaAdjustment::Debt(used - reserved)),
                     std::cmp::Ordering::Less => {
                         // we can only process refunds if the epochs match, otherwise the capacity
                         // might have already been lost due to bucket limits etc.
                         if lease.epoch == reservation_epoch {
                             let credit = reserved - used;
                             debug!("Returning {credit} credits to {}/{}", key.0, key.1);
-                            lease.remaining += credit;
-                            Some(credit)
+                            interest.credit_back(credit);
+                            Some(QuotaAdjustment::Refund(credit))
                         } else {
                             None
                         }
@@ -1486,13 +1816,24 @@ impl QuotaService for GrpcQuotaService {
                 TrackedLease::Unlimited(_) | TrackedLease::Lost => None,
             };
 
-            if let Some(amount) = credit_back_amount {
-                interest.credit_back(amount);
+            if let Some(amount) = amount {
+                adjustment = Some(PreparedQuotaAdjustment {
+                    wakeup: SlotWakeup {
+                        service: self.weak_self.clone(),
+                        entry: slot_mutex.clone(),
+                        key: key.clone(),
+                        runtime: Handle::current(),
+                        interest: interest._token.clone(),
+                    },
+                    grants: slot.grants.clone(),
+                    debts: slot.debts.clone(),
+                    amount,
+                });
             }
-
-            if credit_back_amount.is_some() && !slot.waiters.is_empty() {
-                self.process_waiters(&mut slot, &key);
-            }
+        }
+        QuotaSettlement {
+            interest,
+            adjustment,
         }
     }
 }
@@ -1523,11 +1864,25 @@ impl QuotaService for UnlimitedQuotaService {
         }
     }
 
-    async fn try_reserve(&self, _interest: &mut LeaseInterest, _amount: u64) -> ReserveResult {
-        ReserveResult::Ok(Reservation::Unlimited)
+    async fn reserve_grant(&self, _interest: LeaseInterest, _amount: u64) -> QuotaAllocation {
+        QuotaAllocation::Granted(QuotaGrant {
+            reservation: Some(Reservation::Unlimited),
+            refund: None,
+            debit: None,
+        })
     }
 
-    async fn commit(&self, _interest: &mut LeaseInterest, _reservation: Reservation, _used: u64) {}
+    async fn prepare_commit(
+        &self,
+        interest: LeaseInterest,
+        _reservation: Reservation,
+        _used: u64,
+    ) -> QuotaSettlement {
+        QuotaSettlement {
+            interest,
+            adjustment: None,
+        }
+    }
 }
 
 #[cfg(test)]
