@@ -23,15 +23,19 @@ mod selection_tests;
 pub const FILE_READ_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Rejects a noncanonical raw path before any path normalization: a relative path, an empty
-/// segment, a `.` or `..` segment, and a NUL. No URI decoding. A file name can hold every other
-/// character, such as a control character or a backslash, which its escaped form names.
+/// segment, a `.` or `..` segment, a NUL, and a segment that holds a native path separator, such
+/// as a backslash on Windows. No URI decoding. A file name can hold every other character, such
+/// as a control character or, on POSIX, a backslash, which its escaped form names.
 pub fn validate_file_read_path(path: &str) -> Result<(), FileReadError> {
     if !path.starts_with('/')
         || path.contains('\0')
         || (path != "/"
-            && path[1..]
-                .split('/')
-                .any(|part| part.is_empty() || part == "." || part == ".."))
+            && path[1..].split('/').any(|part| {
+                part.is_empty()
+                    || part == "."
+                    || part == ".."
+                    || part.contains(std::path::is_separator)
+            }))
     {
         return Err(FileReadError::InvalidTarget);
     }
@@ -484,7 +488,6 @@ mod tests {
             "/",
             "/public/sub/file",
             "/public/%2e%2e/%2f/$1/café+e\u{301}",
-            "/a\\b",
             "/a\nb/c\td",
             "/a\u{7f}\u{85}",
             "/a*b/*/**",
@@ -492,5 +495,21 @@ mod tests {
         ] {
             assert_eq!(validate_file_read_path(path), Ok(()), "{path:?}");
         }
+    }
+
+    #[test]
+    fn file_read_path_rejects_a_native_separator_inside_a_segment() {
+        // A snapshot read opens the raw path as a native path. On Windows a backslash separates
+        // components there, so `child\secret.txt` would name a file one level below what a grant
+        // on `/public/*` checked. On POSIX it is literal file name text.
+        let expected = if cfg!(windows) {
+            Err(FileReadError::InvalidTarget)
+        } else {
+            Ok(())
+        };
+        assert_eq!(
+            validate_file_read_path("/public/child\\secret.txt"),
+            expected
+        );
     }
 }
