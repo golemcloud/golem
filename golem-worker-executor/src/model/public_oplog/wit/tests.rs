@@ -1553,3 +1553,228 @@ fn rpc_waiter_entries_survive_raw_wit_roundtrip_and_encode_publicly() {
     };
     assert_eq!(Uuid::from(woken.invocation_id), invocation_id.0);
 }
+
+/// The raw WIT forms of the records of a control's effect carry their requester as the oplog's
+/// bytes, and the public WIT forms carry the public caller. Bytes that do not decode as a caller
+/// are refused. An internal effect keeps no requester through either form.
+#[test]
+fn wit_control_records_keep_their_requester() {
+    use golem_common::model::InvocationId;
+    use golem_common::model::component::PluginInstallationId;
+    use golem_common::model::component::PluginPriority;
+    use golem_common::model::oplog::public_oplog_entry::{
+        ActivatePluginParams, CancelPendingInvocationParams, DeactivatePluginParams,
+        InterruptedParams, PluginInstallationDescription, ResumeRequestedParams, ResumedParams,
+        RevertParams, SimulatedCrashParams,
+    };
+
+    let timestamp = Timestamp::now_utc().rounded();
+    let requester = crate::test_callers::sample_caller();
+    let boxed = || Box::new(requester.clone());
+    let invocation_id = InvocationId::new();
+    let region = OplogRegion {
+        start: OplogIndex::from_u64(3),
+        end: OplogIndex::from_u64(7),
+    };
+    let entries = [
+        OplogEntry::Interrupted {
+            timestamp,
+            requester: Some(boxed()),
+        },
+        OplogEntry::Resumed {
+            timestamp,
+            requester: Some(boxed()),
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp,
+            invocation_id,
+            requester: Some(boxed()),
+        },
+        OplogEntry::SimulatedCrash {
+            timestamp,
+            requester: boxed(),
+        },
+        OplogEntry::ResumeRequested {
+            timestamp,
+            requester: boxed(),
+        },
+        OplogEntry::Revert {
+            timestamp,
+            dropped_region: region.clone(),
+            restored_revision: ComponentRevision::new(4).unwrap(),
+            requester: boxed(),
+        },
+        OplogEntry::ActivatePlugin {
+            timestamp,
+            installation_id: PluginInstallationId::new(),
+            requester: boxed(),
+        },
+        OplogEntry::DeactivatePlugin {
+            timestamp,
+            installation_id: PluginInstallationId::new(),
+            requester: boxed(),
+        },
+    ];
+
+    fn requester_bytes(entry: &mut oplog::OplogEntry) -> &mut Vec<u8> {
+        match entry {
+            oplog::OplogEntry::Interrupted(params) => params.requester.as_mut().unwrap(),
+            oplog::OplogEntry::Resumed(params) => params.requester.as_mut().unwrap(),
+            oplog::OplogEntry::CancelPendingInvocation(params) => {
+                params.requester.as_mut().unwrap()
+            }
+            oplog::OplogEntry::SimulatedCrash(params) => &mut params.requester,
+            oplog::OplogEntry::ResumeRequested(params) => &mut params.requester,
+            oplog::OplogEntry::Revert(params) => &mut params.requester,
+            oplog::OplogEntry::ActivatePlugin(params) => &mut params.requester,
+            oplog::OplogEntry::DeactivatePlugin(params) => &mut params.requester,
+            other => panic!("expected a raw WIT record with a requester, got {other:?}"),
+        }
+    }
+
+    for entry in entries {
+        let mut encoded = oplog::OplogEntry::try_from(entry.clone()).unwrap();
+        assert_eq!(
+            golem_common::serialization::deserialize::<Caller>(requester_bytes(&mut encoded))
+                .unwrap(),
+            requester,
+            "{entry:?}"
+        );
+        assert_eq!(
+            golem_common::model::oplog::OplogEnrichmentEntry::try_from(encoded).unwrap(),
+            entry.clone().into()
+        );
+        for bytes in [Vec::new(), vec![3], vec![99, 1, 2]] {
+            let mut broken = oplog::OplogEntry::try_from(entry.clone()).unwrap();
+            *requester_bytes(&mut broken) = bytes.clone();
+            let error =
+                golem_common::model::oplog::OplogEnrichmentEntry::try_from(broken).unwrap_err();
+            assert!(
+                error.contains("requester does not decode"),
+                "{entry:?} {bytes:?}: {error}"
+            );
+        }
+    }
+
+    for internal in [
+        OplogEntry::Interrupted {
+            timestamp,
+            requester: None,
+        },
+        OplogEntry::Resumed {
+            timestamp,
+            requester: None,
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp,
+            invocation_id,
+            requester: None,
+        },
+    ] {
+        let encoded = oplog::OplogEntry::try_from(internal.clone()).unwrap();
+        assert_eq!(
+            golem_common::model::oplog::OplogEnrichmentEntry::try_from(encoded).unwrap(),
+            internal.into()
+        );
+    }
+
+    let public = PublicCaller::new(&requester, ClaimVisibility::Hidden);
+    let expected = format!(
+        "{:?}",
+        super::public_entries::public_caller_to_wit(public.clone())
+    );
+    let public_requesters = |requester: Option<PublicCaller>| {
+        [
+            PublicOplogEntry::Interrupted(InterruptedParams {
+                timestamp,
+                requester: requester.clone(),
+            }),
+            PublicOplogEntry::Resumed(ResumedParams {
+                timestamp,
+                requester: requester.clone(),
+            }),
+            PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+                timestamp,
+                invocation_id,
+                requester,
+            }),
+        ]
+        .map(
+            |entry| match oplog::PublicOplogEntry::try_from(entry).unwrap() {
+                oplog::PublicOplogEntry::Interrupted(params) => params.requester,
+                oplog::PublicOplogEntry::Resumed(params) => params.requester,
+                oplog::PublicOplogEntry::CancelPendingInvocation(params) => params.requester,
+                other => panic!("unexpected public WIT entry {other:?}"),
+            },
+        )
+    };
+    for wit in public_requesters(Some(public.clone())) {
+        assert_eq!(format!("{:?}", wit.expect("a requester")), expected);
+    }
+    for wit in public_requesters(None) {
+        assert!(wit.is_none());
+    }
+    let crash = PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
+        timestamp,
+        requester: public.clone(),
+    });
+    let oplog::PublicOplogEntry::SimulatedCrash(params) =
+        oplog::PublicOplogEntry::try_from(crash).unwrap()
+    else {
+        panic!("expected a public WIT simulated crash");
+    };
+    assert_eq!(format!("{:?}", params.requester), expected);
+    let resume = PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+        timestamp,
+        requester: public.clone(),
+    });
+    let oplog::PublicOplogEntry::ResumeRequested(params) =
+        oplog::PublicOplogEntry::try_from(resume).unwrap()
+    else {
+        panic!("expected a public WIT resume request");
+    };
+    assert_eq!(format!("{:?}", params.requester), expected);
+    let revert = PublicOplogEntry::Revert(RevertParams {
+        timestamp,
+        dropped_region: region,
+        restored_revision: ComponentRevision::new(4).unwrap(),
+        requester: public.clone(),
+    });
+    let oplog::PublicOplogEntry::Revert(params) =
+        oplog::PublicOplogEntry::try_from(revert).unwrap()
+    else {
+        panic!("expected a public WIT revert");
+    };
+    assert_eq!(params.restored_revision, 4);
+    assert_eq!(format!("{:?}", params.requester), expected);
+    let plugin = PluginInstallationDescription {
+        installation_id: PluginInstallationId::new(),
+        installation_name: "installation".to_string(),
+        plugin_priority: PluginPriority(1),
+        plugin_name: "plugin".to_string(),
+        plugin_version: "1.0.0".to_string(),
+        parameters: BTreeMap::new(),
+    };
+    let activate = PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
+        timestamp,
+        plugin: plugin.clone(),
+        requester: public.clone(),
+    });
+    let oplog::PublicOplogEntry::ActivatePlugin(params) =
+        oplog::PublicOplogEntry::try_from(activate).unwrap()
+    else {
+        panic!("expected a public WIT plugin activation");
+    };
+    assert_eq!(format!("{:?}", params.requester), expected);
+    let deactivate = PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
+        timestamp,
+        plugin,
+        requester: public,
+    });
+    let oplog::PublicOplogEntry::DeactivatePlugin(params) =
+        oplog::PublicOplogEntry::try_from(deactivate).unwrap()
+    else {
+        panic!("expected a public WIT plugin deactivation");
+    };
+    assert_eq!(format!("{:?}", params.requester), expected);
+}

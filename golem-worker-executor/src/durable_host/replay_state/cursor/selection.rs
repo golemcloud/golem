@@ -68,6 +68,8 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::ActivatePlugin { .. }
         | OplogEntry::DeactivatePlugin { .. }
         | OplogEntry::Revert { .. }
+        | OplogEntry::SimulatedCrash { .. }
+        | OplogEntry::ResumeRequested { .. }
         | OplogEntry::CancelPendingInvocation { .. }
         | OplogEntry::Snapshot { .. }
         | OplogEntry::SnapshotConfirmed { .. }
@@ -144,6 +146,8 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::ActivatePlugin { .. }
         | OplogEntry::DeactivatePlugin { .. }
         | OplogEntry::Revert { .. }
+        | OplogEntry::SimulatedCrash { .. }
+        | OplogEntry::ResumeRequested { .. }
         | OplogEntry::CancelPendingInvocation { .. }
         | OplogEntry::BeginRemoteTransaction { .. }
         | OplogEntry::PreCommitRemoteTransaction { .. }

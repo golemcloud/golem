@@ -97,6 +97,10 @@ export type LogParameters = OplogTypes.LogParameters;
 export type ActivatePluginParameters = OplogTypes.ActivatePluginParameters;
 export type DeactivatePluginParameters = OplogTypes.DeactivatePluginParameters;
 export type RevertParameters = OplogTypes.RevertParameters;
+export type InterruptedParameters = OplogTypes.InterruptedParameters;
+export type ResumedParameters = OplogTypes.ResumedParameters;
+export type SimulatedCrashParameters = OplogTypes.SimulatedCrashParameters;
+export type ResumeRequestedParameters = OplogTypes.ResumeRequestedParameters;
 export type CancelPendingInvocationParameters = OplogTypes.CancelPendingInvocationParameters;
 export type SpanKind = OplogTypes.SpanKind;
 export type SpanOutcome = OplogTypes.SpanOutcome;
@@ -149,6 +153,12 @@ export type RawCreateResourceParameters = OplogTypes.RawCreateResourceParameters
 export type RawDropResourceParameters = OplogTypes.RawDropResourceParameters;
 export type RawActivatePluginParameters = OplogTypes.RawActivatePluginParameters;
 export type RawDeactivatePluginParameters = OplogTypes.RawDeactivatePluginParameters;
+export type RawRevertParameters = OplogTypes.RawRevertParameters;
+export type RawInterruptedParameters = OplogTypes.RawInterruptedParameters;
+export type RawResumedParameters = OplogTypes.RawResumedParameters;
+export type RawSimulatedCrashParameters = OplogTypes.RawSimulatedCrashParameters;
+export type RawResumeRequestedParameters = OplogTypes.RawResumeRequestedParameters;
+export type RawCancelPendingInvocationParameters = OplogTypes.RawCancelPendingInvocationParameters;
 export type RawBeginRemoteTransactionParameters = OplogTypes.RawBeginRemoteTransactionParameters;
 export type RawSnapshotParameters = OplogTypes.RawSnapshotParameters;
 export type RawOplogProcessorCheckpointParameters =
@@ -208,7 +218,7 @@ export type PublicOplogEntry =
   | { tag: 'suspend'; val: Timestamp }
   | { tag: 'error'; val: ErrorParameters }
   | { tag: 'recovery-succeeded'; val: Timestamp }
-  | { tag: 'interrupted'; val: Timestamp }
+  | { tag: 'interrupted'; val: InterruptedParameters }
   | { tag: 'exited'; val: Timestamp }
   | { tag: 'set-retry-policy'; val: SetRetryPolicyParameters }
   | { tag: 'pending-agent-invocation'; val: PendingAgentInvocationParameters }
@@ -221,6 +231,7 @@ export type PublicOplogEntry =
   | { tag: 'drop-resource'; val: DropResourceParameters }
   | { tag: 'log'; val: LogParameters }
   | { tag: 'restart'; val: Timestamp }
+  | { tag: 'resumed'; val: ResumedParameters }
   | { tag: 'activate-plugin'; val: ActivatePluginParameters }
   | { tag: 'deactivate-plugin'; val: DeactivatePluginParameters }
   | { tag: 'revert'; val: RevertParameters }
@@ -238,7 +249,9 @@ export type PublicOplogEntry =
   | { tag: 'secret-stand-in-created'; val: SecretStandInCreatedParameters }
   | { tag: 'rpc-waiter-registered'; val: RpcWaiterRegisteredParameters }
   | { tag: 'rpc-waiters-woken'; val: RpcWaitersWokenParameters }
-  | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters };
+  | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters }
+  | { tag: 'simulated-crash'; val: SimulatedCrashParameters }
+  | { tag: 'resume-requested'; val: ResumeRequestedParameters };
 
 /** A public oplog entry with what executed it: the agent itself, or an entity inside it. */
 export type AttributedPublicOplogEntry = {

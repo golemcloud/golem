@@ -2745,7 +2745,7 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
     for loader in loaders {
         let id = target(&seed, &format!("restart-creator-{loader}"));
         if loader == "existing-only" {
-            Worker::interrupt(seed.all(), &id, false, None).await?;
+            Worker::interrupt(seed.all(), &id, false, None, None).await?;
         }
         let worker = acquire(&seed, &id).await?;
         let entries = worker
@@ -2849,7 +2849,7 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
         InitializationTest::start(last_unique_id, deps, component).await?;
     let id = target(&seed, "cancelled-creator");
     let all = seed.all().clone();
-    Worker::interrupt(&all, &id, false, None).await?;
+    Worker::interrupt(&all, &id, false, None, None).await?;
     assert!(!executor.worker_is_cached(&id).await);
     assert!(
         !seed
@@ -2899,7 +2899,7 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
     .expect("creator must reach the initialization enqueue");
     creating.abort();
     assert!(creating.await.err().unwrap().is_cancelled());
-    let mut existing = Box::pin(Worker::interrupt(&all, &id, false, None));
+    let mut existing = Box::pin(Worker::interrupt(&all, &id, false, None, None));
     let mut competing = Box::pin(acquire(&seed, &id));
     assert!(poll!(&mut existing).is_pending());
     assert!(poll!(&mut competing).is_pending());
@@ -3465,6 +3465,7 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
                 end: invalidated_prefix,
             },
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ))
         .await?;
     worker
@@ -3672,6 +3673,7 @@ async fn revert_projection_finishes_without_its_producer(
                     end: revert_index.previous(),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ))
             .await?;
         // The checkpoint lookup is inside actor-owned reconstruction, after the commit receipt.
@@ -3813,6 +3815,7 @@ async fn failure_handler_status_read_follows_concurrent_revert(
                         end: error_index,
                     },
                     ComponentRevision::INITIAL,
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
                 ))
                 .await?;
             // Polling enqueues this commit while the failure handler is still waiting on its

@@ -677,6 +677,7 @@ pub struct TestWorkerExecutor {
     caller: Option<AuthCtx>,
     /// The start function that created this executor, which `restart` calls again.
     started_with: Option<restart::StartedWith>,
+    requester: Option<Caller>,
 }
 
 impl TestWorkerExecutor {
@@ -982,6 +983,16 @@ impl TestWorkerExecutor {
     /// executor, so it works when the shard of the agent is no longer assigned here. It works with
     /// the test worker context and with the production worker context.
     pub async fn stored_oplog(&self, agent_id: &AgentId) -> Vec<OplogEntry> {
+        self.stored_oplog_in_mode(agent_id, AgentMode::Durable)
+            .await
+    }
+
+    /// The stored oplog of an agent of `agent_mode`, which selects the storage the entries are in.
+    pub async fn stored_oplog_in_mode(
+        &self,
+        agent_id: &AgentId,
+        agent_mode: AgentMode,
+    ) -> Vec<OplogEntry> {
         use golem_worker_executor::services::HasOplogService;
 
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
@@ -991,13 +1002,13 @@ impl TestWorkerExecutor {
             (None, None) => panic!("the executor has no captured oplog service"),
         };
         let last = oplog
-            .get_last_index(&owned_agent_id, AgentMode::Durable)
+            .get_last_index(&owned_agent_id, agent_mode)
             .await
             .expect("the oplog of the test agent reads");
         oplog
             .read_exact(
                 &owned_agent_id,
-                AgentMode::Durable,
+                agent_mode,
                 OplogIndex::INITIAL,
                 last.as_u64(),
             )
@@ -1192,6 +1203,20 @@ impl TestWorkerExecutor {
             caller: Some(caller),
             ..self.clone()
         }
+    }
+
+    /// The same executor, whose management controls (interrupt, resume, revert, cancel and update)
+    /// carry `requester` as their caller instead of the anonymous caller.
+    pub fn as_requester(&self, requester: Caller) -> Self {
+        Self {
+            requester: Some(requester),
+            ..self.clone()
+        }
+    }
+
+    /// The caller that the management controls of this executor handle carry.
+    pub fn requester(&self) -> Caller {
+        self.requester.clone().unwrap_or_else(Caller::anonymous)
     }
 
     pub fn auth_ctx(&self) -> AuthCtx {
@@ -4054,6 +4079,7 @@ async fn start_executor_with_config(
                 leak_detector,
                 caller: None,
                 started_with: None,
+                requester: None,
             });
         } else if start.elapsed().as_secs() > 10 {
             break Err(anyhow::anyhow!("Timeout waiting for server to start"));
@@ -6350,6 +6376,7 @@ async fn run_production_context_bootstrap(
                 leak_detector,
                 caller: None,
                 started_with: None,
+                requester: None,
             });
         } else if start.elapsed().as_secs() > 10 {
             return Err(anyhow::anyhow!(timeout_msg));

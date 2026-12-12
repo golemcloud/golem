@@ -118,7 +118,11 @@ async fn complete_revert_fold_retains_prefix_items_and_discards_suffix_streams()
             .into_inline_entry();
     let (_, marker_index) = oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -276,7 +280,11 @@ async fn reverted_consumer_tail_does_not_advance_source_unavailable_overlay() {
             .into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -693,7 +701,11 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
         .into_inline_entry();
         let (_, marker_index) = copied
             .add_pair(
-                OplogEntry::revert(region, ComponentRevision::INITIAL),
+                OplogEntry::revert(
+                    region,
+                    ComponentRevision::INITIAL,
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
+                ),
                 Box::new(move |_| marker),
             )
             .await
@@ -776,7 +788,11 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
             .into_inline_entry();
     copied
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -891,7 +907,11 @@ async fn revert_epoch_fences_a_deleted_session_prepared_again_under_the_same_key
     let marker = entry(StreamSessionRecord::ForkCut(cut));
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -1055,7 +1075,11 @@ async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
         .into_inline_entry();
         oplog
             .add_pair(
-                OplogEntry::revert(region, ComponentRevision::INITIAL),
+                OplogEntry::revert(
+                    region,
+                    ComponentRevision::INITIAL,
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
+                ),
                 Box::new(move |_| marker),
             )
             .await
@@ -1080,6 +1104,7 @@ async fn fork_after_bare_revert_uses_the_fixed_horizon() {
         .add(OplogEntry::revert(
             OplogRegion::from_range(2..=3),
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ))
         .await
         .unwrap();

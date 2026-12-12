@@ -4295,7 +4295,10 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: Some(invocation_id()),
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: ts() }),
-        PublicOplogEntry::Interrupted(InterruptedParams { timestamp: ts() }),
+        PublicOplogEntry::Interrupted(InterruptedParams {
+            timestamp: ts(),
+            requester: Some(marker_user_caller()),
+        }),
         PublicOplogEntry::Exited(ExitedParams { timestamp: ts() }),
         PublicOplogEntry::SuccessfulUpdate(SuccessfulUpdateParams {
             timestamp: ts(),
@@ -4380,10 +4383,12 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
             timestamp: ts(),
             plugin: marker_plugin(),
+            requester: marker_account_caller(),
         }),
         PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
             timestamp: ts(),
             plugin: marker_plugin(),
+            requester: marker_user_caller(),
         }),
         PublicOplogEntry::Revert(RevertParams {
             timestamp: ts(),
@@ -4392,10 +4397,20 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                 end: OplogIndex::from_u64(10),
             },
             restored_revision: golem_common::model::component::ComponentRevision::new(3).unwrap(),
+            requester: marker_user_caller(),
+        }),
+        PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
+            timestamp: ts(),
+            requester: marker_user_caller(),
+        }),
+        PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+            timestamp: ts(),
+            requester: marker_user_caller(),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: ts(),
             invocation_id: invocation_id(),
+            requester: Some(marker_user_caller()),
         }),
         PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
             timestamp: ts(),
@@ -4548,7 +4563,10 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             timestamp: ts(),
             invocation_id: invocation_id(),
         }),
-        PublicOplogEntry::Resumed(ResumedParams { timestamp: ts() }),
+        PublicOplogEntry::Resumed(ResumedParams {
+            timestamp: ts(),
+            requester: Some(marker_account_caller()),
+        }),
     ];
     for invocation in invocations {
         entries.push(PublicOplogEntry::AgentInvocationStarted(
@@ -4715,7 +4733,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 59, "{kinds:?}");
+    assert_eq!(kinds.len(), 61, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =
@@ -5020,6 +5038,45 @@ fn update_requester_keeps_kinds_and_turns_pairs_into_tokens() {
         record_field(original.payload.as_deref().unwrap(), "authentication"),
         &text("apiToken".to_string())
     );
+}
+
+/// The requester on the entry of a control's effect is exported as a caller: kinds kept, pairs as
+/// tokens, no claims.
+#[test]
+fn control_requester_keeps_kinds_and_turns_pairs_into_tokens() {
+    let entries = every_entry_kind();
+    for (entry_type, original_kind, immediate_kind) in [
+        ("Interrupted", "user", "agent"),
+        ("Resumed", "account", "tool"),
+        ("CancelPendingInvocation", "user", "agent"),
+        ("SimulatedCrash", "user", "agent"),
+        ("ResumeRequested", "user", "agent"),
+        ("Revert", "user", "agent"),
+        ("ActivatePlugin", "account", "tool"),
+        ("DeactivatePlugin", "user", "agent"),
+    ] {
+        let entry = entries
+            .iter()
+            .find(|e| e.entry.entry_type() == entry_type)
+            .unwrap_or_else(|| panic!("an entry of type {entry_type}"));
+        let out = rendered(KeepFlags::default(), entry, None);
+        let report = json(&out.entry);
+        assert!(!report.contains("claims"), "{entry_type}: {report}");
+        assert_no_marker(&report, "MARKER");
+        let requester = field(&out.entry, "requester");
+        let original = as_case(record_field(requester, "original"));
+        let immediate = as_case(record_field(requester, "immediate"));
+        assert_eq!(
+            original.case.as_deref(),
+            Some(original_kind),
+            "{entry_type}"
+        );
+        assert_eq!(
+            immediate.case.as_deref(),
+            Some(immediate_kind),
+            "{entry_type}"
+        );
+    }
 }
 
 #[test]

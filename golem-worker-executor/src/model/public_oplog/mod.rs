@@ -67,11 +67,12 @@ use golem_common::model::oplog::public_oplog_entry::{
     LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
     PeriodicSnapshotRejectionsParams, PreCommitRemoteTransactionParams,
     PreRollbackRemoteTransactionParams, RecoverySucceededParams, RemoveRetryPolicyParams,
-    RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
-    RpcWaiterRegisteredParams, RpcWaitersWokenParams, SecretStandInCreatedParams,
-    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
-    StreamItemsParams, StreamRegisteredParams, StreamSessionParams, StreamTerminalParams,
-    SuccessfulUpdateParams, SuspendParams,
+    RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
+    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
+    SecretStandInCreatedParams, SetRetryPolicyParams, SimulatedCrashParams,
+    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
+    StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams,
+    SuspendParams,
 };
 use golem_common::model::oplog::public_oplog_entry::{
     PublicSpanAttributes, PublicSpanFinished, PublicSpanKind, PublicSpanLink, PublicSpanOutcome,

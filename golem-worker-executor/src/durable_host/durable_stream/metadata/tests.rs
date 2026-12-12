@@ -1136,7 +1136,7 @@ async fn persisted_producer_cold_load_pages_only_requested_payloads() {
     for _ in 0..2100 {
         fixture
             .oplog
-            .add(OplogEntry::interrupted())
+            .add(OplogEntry::interrupted(None))
             .await
             .expect("oplog write");
     }
@@ -1482,7 +1482,7 @@ async fn archived_projection_extends_nested_chunk_and_replays_lazily() {
     for _ in 0..1021 {
         fixture
             .oplog
-            .add(OplogEntry::interrupted())
+            .add(OplogEntry::interrupted(None))
             .await
             .expect("oplog write");
     }

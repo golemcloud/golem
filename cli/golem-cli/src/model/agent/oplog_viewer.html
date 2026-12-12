@@ -263,7 +263,7 @@ const KINDS = {
   Suspend: ['SUSPEND', 'lifecycle', 1], Error: ['ERROR', 'error', 1], RecoverySucceeded: ['RECOVERY SUCCEEDED', 'lifecycle', 1],
   Interrupted: ['INTERRUPTED', 'lifecycle', 1],
   Exited: ['EXITED', 'lifecycle', 1], Restart: ['RESTART', 'lifecycle', 1], Resumed: ['RESUMED', 'lifecycle', 1],
-  Revert: ['REVERT', 'lifecycle', 1], GrowMemory: ['GROW MEMORY', 'lifecycle', 1],
+  Revert: ['REVERT', 'lifecycle', 1], SimulatedCrash: ['SIMULATED CRASH', 'lifecycle', 1], ResumeRequested: ['RESUME REQUESTED', 'lifecycle', 1], GrowMemory: ['GROW MEMORY', 'lifecycle', 1],
   MemorySizeReconciled: ['MEMORY SIZE RECONCILED', 'lifecycle', 1],
   BeginRemoteTransaction: ['BEGIN REMOTE TRANSACTION', 'region', 1], PreCommitRemoteTransaction: ['PRE COMMIT', 'region', 1],
   PreRollbackRemoteTransaction: ['PRE ROLLBACK', 'region', 1], CommittedRemoteTransaction: ['COMMITTED', 'region', 1],
@@ -752,6 +752,16 @@ function snapshotText(s) {
 }
 function dft(d) { if (!d) return ''; const t = d.type || ''; return t.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase() + (d.index != null ? ' #' + d.index : ''); }
 const span = (cls, ...k) => h('span', { class: cls }, ...k);
+// Who requested a control: its original principal, and its immediate principal when another one.
+// An effect of internal work has no requester and shows none.
+// A principal is its kind and its issuer and subject pair, so the text names the whole identity.
+function principalText(pr) { if (!pr) return ''; if (isReportNode(pr)) return fieldText(pr, 60); return pr.kind + (pr.pair ? ` ${pr.pair.subject} (${pr.pair.issuer})` : ''); }
+function requesterText(r) {
+  if (!r) return '';
+  if (isReportNode(r)) return ' · requested by ' + fieldText(r, 80);
+  const original = principalText(r.original); const immediate = principalText(r.immediate);
+  return ' · requested by ' + original + (immediate !== original ? ' via ' + immediate : '');
+}
 const arrow = () => span('arrow', '→');
 
 function summary(e) {
@@ -769,9 +779,12 @@ function summary(e) {
     case 'AgentInvocationFinished': { const r = p.result; const err = resultError(r); const out = resultOutput(r); return [span('val', p.methodName || (r && r.type) || ''), ' ', err ? [span('err', 'error: ' + err)] : out ? [arrow(), span('val', typedText(out, 120))] : r && r.type === 'SaveSnapshot' ? [arrow(), span('val', snapshotText(r.snapshot))] : span('ok', 'ok')]; }
     case 'AgentInvocationSettled': return [span('val', 'background work ended · invocation id ' + (EXPORT ? fieldText(p.invocationId) : (p.invocationId && p.invocationId.value || p.invocationId)))];
     case 'PendingAgentInvocation': { const inv = p.invocation; const inp = invocationInput(inv); return [span('fn', invocationName(inv)), inp ? span('val', '(' + typedText(inp, 100) + ')') : null, span('val', ' · queued')]; }
-    case 'CancelPendingInvocation': return [span('val', 'invocation id ' + (EXPORT ? fieldText(p.invocationId) : (p.invocationId && p.invocationId.value || p.invocationId)))];
+    case 'CancelPendingInvocation': return [span('val', 'invocation id ' + (EXPORT ? fieldText(p.invocationId) : (p.invocationId && p.invocationId.value || p.invocationId)) + requesterText(p.requester))];
+    case 'Interrupted': case 'Resumed': return [span('val', p.requester ? requesterText(p.requester).replace(/^ · /, '') : 'internal')];
+    case 'SimulatedCrash': return [span('val', requesterText(p.requester).replace(/^ · /, ''))];
+    case 'ResumeRequested': return [span('val', requesterText(p.requester).replace(/^ · /, ''))];
     case 'Error': return [span('err', (p.kind || '') + ': ' + (EXPORT ? fieldText(p.error, 200) : trunc(String(p.error || ''), 200))), span('val', ` · retry from #${idxOf(p.retryFrom)}` + (e.attempt ? ` · attempt ${e.attempt}` : ''))];
-    case 'Revert': return [span('val', `dropped #${idxOf(p.droppedRegion.start)} … #${idxOf(p.droppedRegion.end)} · reverted to #${idxOf(p.droppedRegion.start) - 1}`)];
+    case 'Revert': return [span('val', `dropped #${idxOf(p.droppedRegion.start)} … #${idxOf(p.droppedRegion.end)} · reverted to #${idxOf(p.droppedRegion.start) - 1}`), span('val', requesterText(p.requester))];
     case 'BeginRemoteTransaction': return [span('val', 'transaction ' + (EXPORT ? fieldText(p.transactionId) : (p.transactionId && p.transactionId.value || p.transactionId)))];
     case 'PreCommitRemoteTransaction': case 'PreRollbackRemoteTransaction': case 'CommittedRemoteTransaction': case 'RolledBackRemoteTransaction': return [span('val', 'begin #' + idxOf(p.beginIndex))];
     case 'PendingUpdate': return [span('fn', '→ revision ' + p.targetRevision), span('val', ' · ' + (p.description && p.description.type || '').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase() + ` · attempt #${idxOf(p.updateAttemptIndex)}`)];
@@ -781,7 +794,7 @@ function summary(e) {
     case 'MemorySizeReconciled': return [span('val', 'allocated ' + bytesText(p.bytes))];
     case 'CreateResource': case 'DropResource': return [span('fn', p.name || ''), span('val', ` · id ${fieldText(p.id)} · owner ${fieldText(p.owner)}`)];
     case 'Log': return [span('val', `[${p.level}] `), span(p.level === 'Stderr' ? 'err' : '', EXPORT ? fieldText(p.message, 300) : trunc(String(p.message || '').replace(/\n+$/, ''), 300)), p.context ? span('val', ' · ' + fieldText(p.context)) : null];
-    case 'ActivatePlugin': case 'DeactivatePlugin': if (isReportNode(p.plugin)) return [span('fn', 'plugin'), span('val', ' ' + fieldText(p.plugin))]; return [span('fn', p.plugin.pluginName), span('val', ` v${p.plugin.pluginVersion} · priority ${idxOf(p.plugin.pluginPriority)}`)];
+    case 'ActivatePlugin': case 'DeactivatePlugin': if (isReportNode(p.plugin)) return [span('fn', 'plugin'), span('val', ' ' + fieldText(p.plugin) + requesterText(p.requester))]; return [span('fn', p.plugin.pluginName), span('val', ` v${p.plugin.pluginVersion} · priority ${idxOf(p.plugin.pluginPriority)}` + requesterText(p.requester))];
     case 'OplogProcessorCheckpoint': return [span('fn', isReportNode(p.plugin) ? 'plugin ' + fieldText(p.plugin) : p.plugin.pluginName), span('val', ` · confirmed up to #${idxOf(p.confirmedUpTo)} · sending up to #${idxOf(p.sendingUpTo)}`)];
     case 'Snapshot': return [span('val', snapshotText(p.data)), p.filesystemSnapshot ? span('val', ' · fs ' + fieldText(p.filesystemSnapshot)) : null];
     case 'Omitted': return [span('val', EXPORT ? `${p.entryType} · ${fmtBytes(p.size || 0)} · ${p.reason === 'tooLarge' ? 'too large for --max-entry-bytes' : 'read failed'}` : `${p.entryType} · ${fmtBytes(p.size || 0)} · omitted from the oplog page`)];

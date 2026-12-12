@@ -1232,7 +1232,7 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
             .schedule_invocation(invocation(other_key), due)
             .await?;
         assert_eq!(
-            worker.cancel_invocation(other_key).await?,
+            worker.cancel_invocation(other_key, None).await?,
             CancelInvocationOutcome::Withdrawn
         );
     }
@@ -1254,7 +1254,7 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
 
     // The withdrawal of a key that only the Bloom filter may hold names no request.
     worker
-        .add_and_commit_oplog(OplogEntry::cancel_pending_invocation(finished))
+        .add_and_commit_oplog(OplogEntry::cancel_pending_invocation(finished, None))
         .await?;
     drop(worker);
 

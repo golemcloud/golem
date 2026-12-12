@@ -42,7 +42,8 @@ and entity bodies), `retries.md` (in-function versus trap-based retries), and
    process, sockets, channels and subscriptions can vanish while work is pending. Suspension,
    eviction, restart and crash must all be recoverable the same way, on the same executor: throw
    the instance away, build a new `Store`, replay the oplog, continue. Lifecycle hints (`Suspend`,
-   `Interrupted`, `Restart`) change status and scheduling policy, not the recovery mechanism.
+   `Interrupted`, `Restart`, `SimulatedCrash`, `ResumeRequested`) change status and scheduling
+   policy or record who asked for a change, not the recovery mechanism.
    Losing the shard does not reconstruct in place: a durable agent's oplog asserts this
    executor's shard epoch whenever it appends or deletes entries in storage, and once another
    executor holds the shard, the write is refused (`OplogError::Fenced`) instead of accepted. The agent is then *retired for
@@ -1820,15 +1821,22 @@ success marker. Structured metadata reports the underlying `Failed`/`Retrying` s
 A queued update still starts a terminally failed worker but does not cosmetically change that
 durable health status until recovery succeeds.
 
-Resuming an interrupted **active durable invocation** appends and commits the timestamp-only
-`Resumed` hint while the instance lock still proves the worker is unloaded. This happens only
+Resuming an interrupted **active durable invocation** appends and commits the `Resumed` hint,
+with the requester of a management resume, while the instance lock still proves the worker is unloaded. This happens only
 after reading the worker's memory requirement succeeds and before changing the resident state to
 `WaitingForPermit`. The status fold therefore changes `Interrupted` back to `Running` immediately,
 even if permit admission is still blocked (for example while the interrupted invocation is parked
 in a pending p3 wait). `Resumed` does not enqueue an invocation: the existing
 `current_idempotency_key` identifies the invocation that reconstruction continues. A `Restart`
 does not use this marker and retains its normal `Idle`/automatic-recovery semantics; ephemeral
-agents retain their clean fail-stop lifecycle and never append it.
+agents retain their clean fail-stop lifecycle and never append it. Every other accepted management
+resume (of a suspended, idle or retrying agent, a forced resume, or a resume of an interrupted
+agent without running work) commits the status-neutral `ResumeRequested` hint with its requester
+under the instance lock instead, before it starts or wakes the agent. A refused resume writes
+nothing. `start_if_needed_by` sets `last_resume_request` before it takes the instance lock and
+before its own acceptance checks, so a resume refused by those checks still moves the resume
+timestamp, and the invocation loop can then ignore an older suspension request without a record
+of the resume.
 
 ### Resharding, revocation and the oplog epoch fence
 
@@ -2064,7 +2072,7 @@ order and skips hints. Key kinds:
   `HostResponse::GolemRdbmsTransactionTerminal { outcome }`; phase hints do not replace it.
 - `PendingUpdate`, `SuccessfulUpdate`, `FailedUpdate`, `Snapshot` (hint).
 - Lifecycle hints: `Suspend`, `Error`, `RecoverySucceeded`, `Interrupted`, `Resumed`, `Exited`,
-  `Restart`.
+  `Restart`, `SimulatedCrash`, `ResumeRequested`.
 
 Hints are skipped by `skip_forward` (the physical cursor moves past them, but
 `last_replayed_non_hint_index` does not), take part in no `Start`/terminal pairing, and never

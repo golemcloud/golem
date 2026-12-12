@@ -406,26 +406,74 @@ object OplogApi {
     traceContext: Option[LogTraceContext]
   )
 
+  /** A plugin activation. The requester is who asked for it. */
   final case class ActivatePluginParameters(
     timestamp: ContextApi.DateTime,
-    plugin: PluginInstallationDescription
+    plugin: PluginInstallationDescription,
+    requester: PublicCaller
   )
 
+  /** A plugin deactivation. The requester is who asked for it. */
   final case class DeactivatePluginParameters(
     timestamp: ContextApi.DateTime,
-    plugin: PluginInstallationDescription
+    plugin: PluginInstallationDescription,
+    requester: PublicCaller
   )
 
+  /**
+   * A revert of the region from `start` to `end`. The requester is who asked
+   * for it.
+   */
   final case class RevertParameters(
     timestamp: ContextApi.DateTime,
     start: OplogIndex,
     end: OplogIndex,
-    restoredRevision: BigInt
+    restoredRevision: BigInt,
+    requester: PublicCaller
   )
 
+  /**
+   * An interrupt. The requester is who asked for it, and is empty for an
+   * internal interrupt.
+   */
+  final case class InterruptedParameters(
+    timestamp: ContextApi.DateTime,
+    requester: Option[PublicCaller]
+  )
+
+  /**
+   * A start that continues an interrupted invocation. The requester is who
+   * asked for it with a management resume, and is empty for a start that no
+   * resume asked for.
+   */
+  final case class ResumedParameters(
+    timestamp: ContextApi.DateTime,
+    requester: Option[PublicCaller]
+  )
+
+  /** An accepted simulated crash and who requested it. */
+  final case class SimulatedCrashParameters(
+    timestamp: ContextApi.DateTime,
+    requester: PublicCaller
+  )
+
+  /**
+   * An accepted management resume that continues no interrupted invocation, and
+   * who requested it.
+   */
+  final case class ResumeRequestedParameters(
+    timestamp: ContextApi.DateTime,
+    requester: PublicCaller
+  )
+
+  /**
+   * The cancellation of a pending invocation. The requester is who asked for
+   * it, and is empty for internal cleanup.
+   */
   final case class CancelPendingInvocationParameters(
     timestamp: ContextApi.DateTime,
-    invocationId: UUID
+    invocationId: UUID,
+    requester: Option[PublicCaller]
   )
 
   final case class BeginRemoteTransactionParameters(
@@ -487,8 +535,8 @@ object OplogApi {
     final case class RecoverySucceeded(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class Interrupted(ts: ContextApi.DateTime) extends OplogEntry {
-      def timestamp: ContextApi.DateTime = ts
+    final case class Interrupted(params: InterruptedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class Exited(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
@@ -535,8 +583,8 @@ object OplogApi {
     final case class Restart(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class Resumed(ts: ContextApi.DateTime) extends OplogEntry {
-      def timestamp: ContextApi.DateTime = ts
+    final case class Resumed(params: ResumedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class ActivatePlugin(params: ActivatePluginParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
@@ -606,6 +654,12 @@ object OplogApi {
       def timestamp: ContextApi.DateTime = ts
     }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class SimulatedCrash(params: SimulatedCrashParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class ResumeRequested(params: ResumeRequestedParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class Start(params: StartParameters) extends OplogEntry {
@@ -686,7 +740,7 @@ object OplogApi {
         case "suspend"            => Suspend(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "error"              => Error(parseErrorParameters(v.asInstanceOf[JsErrorParameters]))
         case "recovery-succeeded" => RecoverySucceeded(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
-        case "interrupted"        => Interrupted(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
+        case "interrupted"        => Interrupted(parseInterruptedParameters(v.asInstanceOf[JsInterruptedParameters]))
         case "exited"             => Exited(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "set-retry-policy"   =>
           SetRetryPolicy(parseSetRetryPolicyParameters(v.asInstanceOf[JsSetRetryPolicyParameters]))
@@ -711,7 +765,7 @@ object OplogApi {
         case "drop-resource"   => DropResource(parseDropResourceParameters(v.asInstanceOf[JsDropResourceParameters]))
         case "log"             => Log(parseLogParameters(v.asInstanceOf[JsLogParameters]))
         case "restart"         => Restart(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
-        case "resumed"         => Resumed(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
+        case "resumed"         => Resumed(parseResumedParameters(v.asInstanceOf[JsResumedParameters]))
         case "activate-plugin" =>
           ActivatePlugin(parseActivatePluginParameters(v.asInstanceOf[JsActivatePluginParameters]))
         case "deactivate-plugin" =>
@@ -792,6 +846,10 @@ object OplogApi {
               lastBatchStart = BigInt(cp.lastBatchStart.toString)
             )
           )
+        case "simulated-crash" =>
+          SimulatedCrash(parseSimulatedCrashParameters(v.asInstanceOf[JsSimulatedCrashParameters]))
+        case "resume-requested" =>
+          ResumeRequested(parseResumeRequestedParameters(v.asInstanceOf[JsResumeRequestedParameters]))
         case other =>
           throw new IllegalArgumentException(s"Unknown oplog entry tag: $other")
       }
@@ -1296,13 +1354,15 @@ object OplogApi {
   private def parseActivatePluginParameters(raw: JsActivatePluginParameters): ActivatePluginParameters =
     ActivatePluginParameters(
       timestamp = parseDateTime(raw.timestamp),
-      plugin = parsePluginInstallationDescription(raw.plugin)
+      plugin = parsePluginInstallationDescription(raw.plugin),
+      requester = parsePublicCaller(raw.requester)
     )
 
   private def parseDeactivatePluginParameters(raw: JsDeactivatePluginParameters): DeactivatePluginParameters =
     DeactivatePluginParameters(
       timestamp = parseDateTime(raw.timestamp),
-      plugin = parsePluginInstallationDescription(raw.plugin)
+      plugin = parsePluginInstallationDescription(raw.plugin),
+      requester = parsePublicCaller(raw.requester)
     )
 
   private def parseRevertParameters(raw: JsRevertParameters): RevertParameters =
@@ -1310,7 +1370,32 @@ object OplogApi {
       timestamp = parseDateTime(raw.timestamp),
       start = BigInt(raw.droppedRegion.start.toString),
       end = BigInt(raw.droppedRegion.end.toString),
-      restoredRevision = BigInt(raw.restoredRevision.toString)
+      restoredRevision = BigInt(raw.restoredRevision.toString),
+      requester = parsePublicCaller(raw.requester)
+    )
+
+  private def parseInterruptedParameters(raw: JsInterruptedParameters): InterruptedParameters =
+    InterruptedParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = raw.requester.toOption.map(parsePublicCaller)
+    )
+
+  private def parseResumedParameters(raw: JsResumedParameters): ResumedParameters =
+    ResumedParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = raw.requester.toOption.map(parsePublicCaller)
+    )
+
+  private def parseSimulatedCrashParameters(raw: JsSimulatedCrashParameters): SimulatedCrashParameters =
+    SimulatedCrashParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = parsePublicCaller(raw.requester)
+    )
+
+  private def parseResumeRequestedParameters(raw: JsResumeRequestedParameters): ResumeRequestedParameters =
+    ResumeRequestedParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = parsePublicCaller(raw.requester)
     )
 
   private def parseCancelPendingInvocationParameters(
@@ -1318,7 +1403,8 @@ object OplogApi {
   ): CancelPendingInvocationParameters =
     CancelPendingInvocationParameters(
       timestamp = parseDateTime(raw.timestamp),
-      invocationId = JsUuid.toUuid(raw.invocationId)
+      invocationId = JsUuid.toUuid(raw.invocationId),
+      requester = raw.requester.toOption.map(parsePublicCaller)
     )
 
   private def parseBeginRemoteTransactionParameters(

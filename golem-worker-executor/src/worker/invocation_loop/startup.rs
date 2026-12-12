@@ -38,7 +38,9 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             // is terminal for an ephemeral owner, just as losing its invocation body is.
             if self
                 .parent
-                .add_and_commit_oplog(OplogEntry::interrupted())
+                .add_and_commit_oplog(OplogEntry::interrupted(
+                    self.parent.interrupt_requester(kind),
+                ))
                 .await
                 .is_err()
             {
@@ -100,7 +102,9 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             InterruptKind::Interrupt(_) => {
                 if self
                     .parent
-                    .add_and_commit_oplog(OplogEntry::interrupted())
+                    .add_and_commit_oplog(OplogEntry::interrupted(
+                        self.parent.interrupt_requester(kind),
+                    ))
                     .await
                     .is_err()
                 {

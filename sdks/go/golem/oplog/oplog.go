@@ -85,6 +85,12 @@ type (
 	AgentInvocationFinishedParameters = oplogwit.AgentInvocationFinishedParameters
 	AgentInvocationFailedParameters   = oplogwit.AgentInvocationFailedParameters
 	AgentInvocationSettledParameters  = oplogwit.AgentInvocationSettledParameters
+	InterruptedParameters             = oplogwit.InterruptedParameters
+	ResumedParameters                 = oplogwit.ResumedParameters
+	SimulatedCrashParameters          = oplogwit.SimulatedCrashParameters
+	ResumeRequestedParameters         = oplogwit.ResumeRequestedParameters
+	CancelPendingInvocationParameters = oplogwit.CancelPendingInvocationParameters
+	RevertParameters                  = oplogwit.RevertParameters
 	ErrorParameters                   = oplogwit.ErrorParameters
 	LogParameters                     = oplogwit.LogParameters
 	// Timestamp is the time of an entry: seconds and nanoseconds since the epoch.

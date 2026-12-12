@@ -101,6 +101,8 @@ where
         | OplogEntry::ActivatePlugin { .. }
         | OplogEntry::DeactivatePlugin { .. }
         | OplogEntry::Revert { .. }
+        | OplogEntry::SimulatedCrash { .. }
+        | OplogEntry::ResumeRequested { .. }
         | OplogEntry::CancelPendingInvocation { .. }
         | OplogEntry::BeginRemoteTransaction { .. }
         | OplogEntry::PreCommitRemoteTransaction { .. }

@@ -42,10 +42,10 @@ use crate::model::oplog::public_oplog_entry::{
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
     InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
     PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
-    RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
-    RpcWaiterRegisteredParams, RpcWaitersWokenParams, SetRetryPolicyParams,
-    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, SuccessfulUpdateParams,
-    SuspendParams,
+    RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
+    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
+    SetRetryPolicyParams, SimulatedCrashParams, SnapshotConfirmedParams, SnapshotParams,
+    SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
@@ -1989,6 +1989,7 @@ fn agent_invocation_settled_is_a_hint_and_roundtrips() {
 fn interrupted_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Interrupted(InterruptedParams {
         timestamp: Timestamp::now_utc().rounded(),
+        requester: None,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -2340,6 +2341,7 @@ fn restart_serialization_poem_serde_equivalence() {
 fn resumed_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Resumed(ResumedParams {
         timestamp: Timestamp::now_utc().rounded(),
+        requester: None,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -2663,13 +2665,19 @@ fn invocation_terminals_carry_their_invocation_id_through_public_roundtrips() {
 fn resumed_raw_and_public_protobuf_roundtrip() {
     let timestamp = Timestamp::now_utc().rounded();
 
-    let raw = OplogEntry::Resumed { timestamp };
+    let raw = OplogEntry::Resumed {
+        timestamp,
+        requester: None,
+    };
     let raw_proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
         raw.clone().try_into().unwrap();
     let raw_roundtrip: OplogEntry = raw_proto.try_into().unwrap();
     assert_eq!(raw, raw_roundtrip);
 
-    let public = PublicOplogEntry::Resumed(ResumedParams { timestamp });
+    let public = PublicOplogEntry::Resumed(ResumedParams {
+        timestamp,
+        requester: None,
+    });
     let public_proto: golem_api_grpc::proto::golem::worker::OplogEntry =
         public.clone().try_into().unwrap();
     let public_roundtrip: PublicOplogEntry = public_proto.try_into().unwrap();
@@ -2688,6 +2696,7 @@ fn activate_plugin_serialization_poem_serde_equivalence() {
             plugin_version: "1.0.0".to_string(),
             parameters: BTreeMap::from_iter(vec![("key".to_string(), "value".to_string())]),
         },
+        requester: PublicCaller::new(&sample_caller(), ClaimVisibility::Hidden),
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -2706,6 +2715,7 @@ fn deactivate_plugin_serialization_poem_serde_equivalence() {
             plugin_version: "2.0.0".to_string(),
             parameters: BTreeMap::new(),
         },
+        requester: PublicCaller::new(&sample_caller(), ClaimVisibility::Hidden),
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -2721,6 +2731,7 @@ fn revert_serialization_poem_serde_equivalence() {
             end: OplogIndex::from_u64(10),
         },
         restored_revision: ComponentRevision::new(3).unwrap(),
+        requester: PublicCaller::new(&sample_caller(), ClaimVisibility::Hidden),
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -2732,6 +2743,7 @@ fn cancel_pending_invocation_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543215).into(),
+        requester: None,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -4111,6 +4123,7 @@ mod scope_projection {
                         end: idx(11),
                     },
                     ComponentRevision::INITIAL,
+                    Box::new(crate::base_model::caller::Caller::anonymous()),
                 ),
             ),
             (
@@ -4887,4 +4900,447 @@ fn oplog_search_matches_the_requester_pair_but_never_claims() {
             }
         }
     }
+}
+
+fn plugin_description() -> PluginInstallationDescription {
+    PluginInstallationDescription {
+        installation_id: PluginInstallationId(Uuid::from_u128(0x91)),
+        installation_name: "my-installation".to_string(),
+        plugin_priority: PluginPriority(1),
+        plugin_name: "my-plugin".to_string(),
+        plugin_version: "1.0.0".to_string(),
+        parameters: BTreeMap::new(),
+    }
+}
+
+/// Every raw entry that records the requester of a control: the effects `Interrupted`,
+/// `Resumed`, `CancelPendingInvocation`, `Revert`, `ActivatePlugin` and `DeactivatePlugin`, and
+/// the hints `SimulatedCrash` and `ResumeRequested`.
+fn raw_control_records(requester: &Caller) -> Vec<OplogEntry> {
+    let timestamp = Timestamp::from(3_000);
+    let requester = Box::new(requester.clone());
+    vec![
+        OplogEntry::Interrupted {
+            timestamp,
+            requester: Some(requester.clone()),
+        },
+        OplogEntry::Resumed {
+            timestamp,
+            requester: Some(requester.clone()),
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp,
+            invocation_id: Uuid::from_u128(0xc1).into(),
+            requester: Some(requester.clone()),
+        },
+        OplogEntry::SimulatedCrash {
+            timestamp,
+            requester: requester.clone(),
+        },
+        OplogEntry::ResumeRequested {
+            timestamp,
+            requester: requester.clone(),
+        },
+        OplogEntry::Revert {
+            timestamp,
+            dropped_region: OplogRegion {
+                start: OplogIndex::from_u64(5),
+                end: OplogIndex::from_u64(9),
+            },
+            restored_revision: ComponentRevision::new(4).unwrap(),
+            requester: requester.clone(),
+        },
+        OplogEntry::ActivatePlugin {
+            timestamp,
+            installation_id: plugin_description().installation_id,
+            requester: requester.clone(),
+        },
+        OplogEntry::DeactivatePlugin {
+            timestamp,
+            installation_id: plugin_description().installation_id,
+            requester,
+        },
+    ]
+}
+
+/// The public forms of [`raw_control_records`].
+fn public_control_records(requester: &PublicCaller) -> Vec<PublicOplogEntry> {
+    let timestamp = Timestamp::from(3_000);
+    vec![
+        PublicOplogEntry::Interrupted(InterruptedParams {
+            timestamp,
+            requester: Some(requester.clone()),
+        }),
+        PublicOplogEntry::Resumed(ResumedParams {
+            timestamp,
+            requester: Some(requester.clone()),
+        }),
+        PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+            timestamp,
+            invocation_id: Uuid::from_u128(0xc1).into(),
+            requester: Some(requester.clone()),
+        }),
+        PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
+            timestamp,
+            requester: requester.clone(),
+        }),
+        PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+            timestamp,
+            requester: requester.clone(),
+        }),
+        PublicOplogEntry::Revert(RevertParams {
+            timestamp,
+            dropped_region: OplogRegion {
+                start: OplogIndex::from_u64(5),
+                end: OplogIndex::from_u64(9),
+            },
+            restored_revision: ComponentRevision::new(4).unwrap(),
+            requester: requester.clone(),
+        }),
+        PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
+            timestamp,
+            plugin: plugin_description(),
+            requester: requester.clone(),
+        }),
+        PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
+            timestamp,
+            plugin: plugin_description(),
+            requester: requester.clone(),
+        }),
+    ]
+}
+
+/// The records of internal effects, which have no requester.
+fn raw_internal_records() -> Vec<OplogEntry> {
+    let timestamp = Timestamp::from(3_000);
+    vec![
+        OplogEntry::Interrupted {
+            timestamp,
+            requester: None,
+        },
+        OplogEntry::Resumed {
+            timestamp,
+            requester: None,
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp,
+            invocation_id: Uuid::from_u128(0xc1).into(),
+            requester: None,
+        },
+    ]
+}
+
+/// The public forms of [`raw_internal_records`].
+fn public_internal_records() -> Vec<PublicOplogEntry> {
+    let timestamp = Timestamp::from(3_000);
+    vec![
+        PublicOplogEntry::Interrupted(InterruptedParams {
+            timestamp,
+            requester: None,
+        }),
+        PublicOplogEntry::Resumed(ResumedParams {
+            timestamp,
+            requester: None,
+        }),
+        PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+            timestamp,
+            invocation_id: Uuid::from_u128(0xc1).into(),
+            requester: None,
+        }),
+    ]
+}
+
+fn control_requester_of(entry: &OplogEntry) -> &Caller {
+    match entry {
+        OplogEntry::Interrupted {
+            requester: Some(requester),
+            ..
+        }
+        | OplogEntry::Resumed {
+            requester: Some(requester),
+            ..
+        }
+        | OplogEntry::CancelPendingInvocation {
+            requester: Some(requester),
+            ..
+        }
+        | OplogEntry::SimulatedCrash { requester, .. }
+        | OplogEntry::ResumeRequested { requester, .. }
+        | OplogEntry::Revert { requester, .. }
+        | OplogEntry::ActivatePlugin { requester, .. }
+        | OplogEntry::DeactivatePlugin { requester, .. } => requester.as_ref(),
+        other => panic!("expected a control record, got {other:?}"),
+    }
+}
+
+/// Whether the requester of `entry` is optional: absent for an internal effect.
+fn has_optional_requester(entry: &OplogEntry) -> bool {
+    matches!(
+        entry,
+        OplogEntry::Interrupted { .. }
+            | OplogEntry::Resumed { .. }
+            | OplogEntry::CancelPendingInvocation { .. }
+    )
+}
+
+/// The records of a control keep their requester (both roles, the tokens and the exact claims)
+/// and their parameters through the binary codec and the raw protobuf, and their public forms
+/// through JSON and the public protobuf, with claims only when they are shown. A protobuf
+/// message without its requester decodes as an internal effect when the requester is optional,
+/// and does not decode otherwise. The records of internal effects keep having no requester.
+#[test]
+fn control_records_round_trip_the_requester() {
+    use golem_api_grpc::proto::golem::worker::{
+        OplogEntry as PublicProtoEntry, RawOplogEntry, oplog_entry, raw_oplog_entry,
+    };
+
+    let requester = sample_caller();
+    assert!(!requester.original.equals(&requester.immediate));
+    for (entry, internal) in raw_control_records(&requester).into_iter().zip(
+        raw_internal_records()
+            .into_iter()
+            .map(Some)
+            .chain(std::iter::repeat(None)),
+    ) {
+        let bytes = crate::serialization::serialize(&entry).unwrap();
+        let binary = crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap();
+        assert_eq!(binary, entry);
+        assert_eq!(control_requester_of(&binary), &requester);
+        assert_eq!(
+            original_claims_json(control_requester_of(&binary)),
+            original_claims_json(&requester)
+        );
+
+        let proto: RawOplogEntry = entry.clone().try_into().unwrap();
+        let decoded = OplogEntry::try_from(proto.clone()).unwrap();
+        assert_eq!(decoded, entry);
+        assert_eq!(
+            original_claims_json(control_requester_of(&decoded)),
+            original_claims_json(&requester)
+        );
+
+        let mut without = proto;
+        match without.entry.as_mut() {
+            Some(raw_oplog_entry::Entry::Interrupted(params)) => params.requester = None,
+            Some(raw_oplog_entry::Entry::Resumed(params)) => params.requester = None,
+            Some(raw_oplog_entry::Entry::CancelPendingInvocation(params)) => {
+                params.requester = None
+            }
+            Some(raw_oplog_entry::Entry::SimulatedCrash(params)) => params.requester = None,
+            Some(raw_oplog_entry::Entry::ResumeRequested(params)) => params.requester = None,
+            Some(raw_oplog_entry::Entry::Revert(params)) => params.requester = None,
+            Some(raw_oplog_entry::Entry::ActivatePlugin(params)) => params.requester = None,
+            Some(raw_oplog_entry::Entry::DeactivatePlugin(params)) => params.requester = None,
+            other => panic!("expected a raw control record, got {other:?}"),
+        }
+        if has_optional_requester(&entry) {
+            assert_eq!(OplogEntry::try_from(without).unwrap(), internal.unwrap());
+        } else {
+            assert!(OplogEntry::try_from(without).is_err(), "{entry:?}");
+        }
+    }
+    for internal in raw_internal_records() {
+        let bytes = crate::serialization::serialize(&internal).unwrap();
+        assert_eq!(
+            crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap(),
+            internal
+        );
+        let proto: RawOplogEntry = internal.clone().try_into().unwrap();
+        assert_eq!(OplogEntry::try_from(proto).unwrap(), internal);
+    }
+
+    for claims in [ClaimVisibility::Hidden, ClaimVisibility::Shown] {
+        let public_requester = PublicCaller::new(&requester, claims);
+        assert_eq!(
+            public_requester.original.claims().is_some(),
+            claims.is_shown()
+        );
+        for public in public_control_records(&public_requester)
+            .into_iter()
+            .chain(public_internal_records())
+        {
+            if !claims.is_shown() {
+                assert_eq!(
+                    serde_json::from_str::<PublicOplogEntry>(&public.to_json_string()).unwrap(),
+                    public
+                );
+            }
+            assert_eq!(
+                serde_json::from_str::<PublicOplogEntry>(&serde_json::to_string(&public).unwrap())
+                    .unwrap(),
+                public
+            );
+
+            let proto: PublicProtoEntry = public.clone().try_into().unwrap();
+            assert_eq!(PublicOplogEntry::try_from(proto.clone()).unwrap(), public);
+
+            let mut without = proto;
+            let required = match without.entry.as_mut() {
+                Some(oplog_entry::Entry::Interrupted(params)) => {
+                    params.requester = None;
+                    false
+                }
+                Some(oplog_entry::Entry::Resumed(params)) => {
+                    params.requester = None;
+                    false
+                }
+                Some(oplog_entry::Entry::CancelInvocation(params)) => {
+                    params.requester = None;
+                    false
+                }
+                Some(oplog_entry::Entry::SimulatedCrash(params)) => {
+                    params.requester = None;
+                    true
+                }
+                Some(oplog_entry::Entry::ResumeRequested(params)) => {
+                    params.requester = None;
+                    true
+                }
+                Some(oplog_entry::Entry::Revert(params)) => {
+                    params.requester = None;
+                    true
+                }
+                Some(oplog_entry::Entry::ActivatePlugin(params)) => {
+                    params.requester = None;
+                    true
+                }
+                Some(oplog_entry::Entry::DeactivatePlugin(params)) => {
+                    params.requester = None;
+                    true
+                }
+                other => panic!("expected a public control record, got {other:?}"),
+            };
+            assert_eq!(
+                PublicOplogEntry::try_from(without).is_err(),
+                required,
+                "{public:?}"
+            );
+        }
+    }
+}
+
+fn user_named(subject: &str) -> Principal {
+    Principal::User(UserPrincipal {
+        pair: Pair::new("http://test-idp.com", subject),
+        claims: Claims::from_json(
+            r#"{"email":"secretmarker@mail.example","groups":["auditors"]}"#.to_string(),
+        )
+        .unwrap(),
+        authenticated_at: Timestamp::from(1_000),
+    })
+}
+
+/// An oplog search finds the records of a control by each role of their requester, never by the
+/// other role and never by claims. `requester:/.+/` selects exactly the records of controls and
+/// the update admissions, and no record of an internal effect.
+#[test]
+fn oplog_search_finds_control_records_by_each_role_of_their_requester() {
+    let first = PublicCaller::new(
+        &Caller {
+            original: user_named("alpha"),
+            immediate: user_named("bravo"),
+            tokens: Vec::new(),
+        },
+        ClaimVisibility::Shown,
+    );
+    let second = PublicCaller::new(
+        &Caller {
+            original: user_named("charlie"),
+            immediate: user_named("delta"),
+            tokens: Vec::new(),
+        },
+        ClaimVisibility::Shown,
+    );
+    for (requester, original, immediate, other_original) in [
+        (&first, "alpha", "bravo", "charlie"),
+        (&second, "charlie", "delta", "alpha"),
+    ] {
+        for entry in public_control_records(requester) {
+            for query in [
+                format!("requester.original:{original}"),
+                format!("requester.immediate:{immediate}"),
+                format!("original:{original}"),
+                format!("immediate:{immediate}"),
+                format!("requester:{immediate}"),
+                "requester:/.+/".to_string(),
+            ] {
+                assert!(
+                    entry.matches(&Query::parse(&query).unwrap()),
+                    "{query} must match {entry:?}"
+                );
+            }
+            for query in [
+                format!("requester.original:{immediate}"),
+                format!("requester.immediate:{original}"),
+                format!("requester.original:{other_original}"),
+                "secretmarker".to_string(),
+                "requester:auditors".to_string(),
+                "caller:alpha".to_string(),
+            ] {
+                assert!(
+                    !entry.matches(&Query::parse(&query).unwrap()),
+                    "{query} must not match {entry:?}"
+                );
+            }
+        }
+    }
+
+    let crash = Query::parse("simulated-crash").unwrap();
+    let resume_requested = Query::parse("resume-requested").unwrap();
+    for entry in public_control_records(&first)
+        .into_iter()
+        .chain(public_internal_records())
+    {
+        assert_eq!(
+            entry.matches(&crash),
+            matches!(entry, PublicOplogEntry::SimulatedCrash(_)),
+            "{entry:?}"
+        );
+        assert_eq!(
+            entry.matches(&resume_requested),
+            matches!(entry, PublicOplogEntry::ResumeRequested(_)),
+            "{entry:?}"
+        );
+    }
+
+    let caller = PublicCaller::new(&Caller::entry(user_named("alpha")), ClaimVisibility::Shown);
+    let mut oplog: Vec<PublicOplogEntry> = public_invocations_with_caller(caller.clone())
+        .into_iter()
+        .map(|invocation| {
+            PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+                timestamp: Timestamp::from(2_000),
+                not_before: None,
+                invocation,
+            })
+        })
+        .collect();
+    oplog.extend(public_internal_records());
+    let admissions = vec![
+        PublicOplogEntry::PendingUpdate(PendingUpdateParams {
+            timestamp: Timestamp::from(2_000),
+            target_revision: ComponentRevision::new(3).unwrap(),
+            description: PublicUpdateDescription::Automatic(Empty {}),
+            update_attempt_index: OplogIndex::from_u64(4),
+            requester: caller.clone(),
+        }),
+        PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            timestamp: Timestamp::from(2_000),
+            not_before: None,
+            invocation: PublicAgentInvocation::ManualUpdate(
+                crate::model::oplog::ManualUpdateParameters {
+                    target_revision: ComponentRevision::new(3).unwrap(),
+                    requester: caller,
+                },
+            ),
+        }),
+    ];
+    let mut expected = public_control_records(&first);
+    expected.extend(admissions);
+    oplog.extend(expected.clone());
+    let query = Query::parse("requester:/.+/").unwrap();
+    let selected: Vec<PublicOplogEntry> = oplog
+        .into_iter()
+        .filter(|entry| entry.matches(&query))
+        .collect();
+    assert_eq!(selected, expected);
 }

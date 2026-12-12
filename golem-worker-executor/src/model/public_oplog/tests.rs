@@ -1048,6 +1048,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             OplogEntry::ActivatePlugin {
                 timestamp,
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
             oplog_service.clone(),
             components.clone(),
@@ -5260,6 +5261,159 @@ async fn pending_update_public_form_shows_the_requester() {
     }
 }
 
+/// The records of a control's effect, a simulated crash and a resume request show their requester in both roles
+/// with its tokens, with claims only when they are shown, and keep their dropped region and
+/// invocation. An internal effect shows no requester. Guests get both roles through the WIT,
+/// never the claims.
+#[test]
+async fn control_records_public_forms_show_the_requester() {
+    use crate::preview2::golem_api_1_x::oplog;
+
+    let (oplog_service, owned_agent_id, raw_oplog) = open_test_oplog("control-requester").await;
+    let requester = crate::test_callers::sample_caller();
+    let cancelled = golem_common::model::InvocationId(Uuid::from_u128(0x301));
+    let at = Timestamp::from(1_000);
+    let dropped_region = OplogRegion {
+        start: OplogIndex::from_u64(2),
+        end: OplogIndex::from_u64(3),
+    };
+    for entry in [
+        OplogEntry::Interrupted {
+            timestamp: at,
+            requester: Some(Box::new(requester.clone())),
+        },
+        OplogEntry::Resumed {
+            timestamp: at,
+            requester: Some(Box::new(requester.clone())),
+        },
+        OplogEntry::SimulatedCrash {
+            timestamp: at,
+            requester: Box::new(requester.clone()),
+        },
+        OplogEntry::ResumeRequested {
+            timestamp: at,
+            requester: Box::new(requester.clone()),
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp: at,
+            invocation_id: cancelled,
+            requester: Some(Box::new(requester.clone())),
+        },
+        OplogEntry::Revert {
+            timestamp: at,
+            dropped_region: dropped_region.clone(),
+            restored_revision: ComponentRevision::INITIAL,
+            requester: Box::new(requester.clone()),
+        },
+        OplogEntry::Interrupted {
+            timestamp: at,
+            requester: None,
+        },
+    ] {
+        raw_oplog.add(entry).await.unwrap();
+    }
+    raw_oplog.commit(CommitLevel::Always).await.unwrap();
+    let components = metadata_component_service(&owned_agent_id);
+
+    for claims in [ClaimVisibility::Hidden, ClaimVisibility::Shown] {
+        let expected = PublicCaller::new(&requester, claims);
+        assert_eq!(expected.original.claims().is_some(), claims.is_shown());
+
+        let chunk = get_public_oplog_chunk(
+            components.clone(),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            ComponentRevision::INITIAL,
+            OplogIndex::INITIAL,
+            100,
+            claims,
+        )
+        .await
+        .unwrap();
+        let mut seen = Vec::new();
+        for entry in &chunk.entries {
+            let wit = oplog::PublicOplogEntry::try_from(entry.entry.clone())
+                .unwrap_or_else(|error| panic!("{:?}: {error}", entry.entry));
+            let (name, public, wit_requester) = match (&entry.entry, wit) {
+                (
+                    PublicOplogEntry::Interrupted(params),
+                    oplog::PublicOplogEntry::Interrupted(wit),
+                ) => ("interrupted", params.requester.clone(), wit.requester),
+                (PublicOplogEntry::Resumed(params), oplog::PublicOplogEntry::Resumed(wit)) => {
+                    ("resumed", params.requester.clone(), wit.requester)
+                }
+                (
+                    PublicOplogEntry::SimulatedCrash(params),
+                    oplog::PublicOplogEntry::SimulatedCrash(wit),
+                ) => (
+                    "simulated crash",
+                    Some(params.requester.clone()),
+                    Some(wit.requester),
+                ),
+                (
+                    PublicOplogEntry::ResumeRequested(params),
+                    oplog::PublicOplogEntry::ResumeRequested(wit),
+                ) => (
+                    "resume requested",
+                    Some(params.requester.clone()),
+                    Some(wit.requester),
+                ),
+                (
+                    PublicOplogEntry::CancelPendingInvocation(params),
+                    oplog::PublicOplogEntry::CancelPendingInvocation(wit),
+                ) => {
+                    assert_eq!(params.invocation_id, cancelled);
+                    assert_eq!(Uuid::from(wit.invocation_id), cancelled.0);
+                    ("cancel", params.requester.clone(), wit.requester)
+                }
+                (PublicOplogEntry::Revert(params), oplog::PublicOplogEntry::Revert(wit)) => {
+                    assert_eq!(params.dropped_region, dropped_region);
+                    (
+                        "revert",
+                        Some(params.requester.clone()),
+                        Some(wit.requester),
+                    )
+                }
+                _ => continue,
+            };
+            let Some(public) = public else {
+                assert!(wit_requester.is_none(), "{name}");
+                seen.push((name, false));
+                continue;
+            };
+            assert_eq!(public, expected, "{name}");
+            seen.push((name, true));
+            let wit_requester = wit_requester.expect("the WIT form keeps the requester");
+            let oplog::PublicPrincipal::User(user) = wit_requester.original else {
+                panic!("expected a user at the root of the requester");
+            };
+            assert_eq!(user.pair.subject, "user-1");
+            let oplog::PublicPrincipal::Agent(agent) = wit_requester.immediate else {
+                panic!("expected an agent as the immediate requester");
+            };
+            assert_eq!(agent.agent_type, "TestAgent");
+            assert_eq!(wit_requester.tokens.len(), 2);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("interrupted", true),
+                ("resumed", true),
+                ("simulated crash", true),
+                ("resume requested", true),
+                ("cancel", true),
+                ("revert", true),
+                ("interrupted", false),
+            ]
+        );
+    }
+}
+
 /// A range read shows the claims of a caller exactly when the reader asks for them, as a page
 /// read does.
 #[test]
@@ -6664,6 +6818,7 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
         log_entry(2),
         update(expired_revision),
         OplogEntry::ActivatePlugin {
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             timestamp: Timestamp::now_utc(),
             installation_id,
         },
@@ -7277,6 +7432,7 @@ async fn a_read_decodes_each_entry_around_a_revert_with_the_revision_that_the_ag
                 end: inside,
             },
             initial,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ))
         .await
         .unwrap();
@@ -7465,6 +7621,7 @@ async fn a_read_continued_after_a_later_revert_decodes_the_entries_after_it_with
                 end: inside,
             },
             initial,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ))
         .await
         .unwrap();

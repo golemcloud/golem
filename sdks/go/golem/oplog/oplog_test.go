@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	oplogwit "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_oplog"
+	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
 
 // TestEveryEntryCaseHasAConstant — cases.go aliases the generated case tags;
@@ -106,5 +107,77 @@ func TestAttributionNamesTheNestedEntityInvocation(t *testing.T) {
 	}
 	if !slices.Equal(got, []string{"agent", "audit>lookup"}) {
 		t.Fatalf("attributions = %v", got)
+	}
+}
+
+func TestControlEffectsKeepBothRolesOfTheirRequester(t *testing.T) {
+	requester := oplogwit.PublicCaller{
+		Original: oplogwit.MakePublicPrincipalUser(oplogwit.PublicUserPrincipal{
+			Pair: oplogwit.PublicPrincipalRef{Issuer: "http://test-idp.com", Subject: "bob"},
+		}),
+		Immediate: oplogwit.MakePublicPrincipalAccount(oplogwit.PublicAccountPrincipal{
+			Pair: oplogwit.PublicPrincipalRef{Issuer: "https://golem.example", Subject: "account:7"},
+		}),
+	}
+	some := witTypes.Some(requester)
+	entries := []Entry{
+		oplogwit.MakePublicOplogEntryInterrupted(InterruptedParameters{Requester: some}),
+		oplogwit.MakePublicOplogEntryInterrupted(InterruptedParameters{Requester: witTypes.None[oplogwit.PublicCaller]()}),
+		oplogwit.MakePublicOplogEntryResumed(ResumedParameters{Requester: some}),
+		oplogwit.MakePublicOplogEntryCancelPendingInvocation(CancelPendingInvocationParameters{Requester: some}),
+		oplogwit.MakePublicOplogEntrySimulatedCrash(SimulatedCrashParameters{Requester: requester}),
+		oplogwit.MakePublicOplogEntryResumeRequested(ResumeRequestedParameters{Requester: requester}),
+		oplogwit.MakePublicOplogEntryRevert(RevertParameters{
+			DroppedRegion:    oplogwit.OplogRegion{Start: 3, End: 9},
+			RestoredRevision: 4,
+			Requester:        requester,
+		}),
+	}
+	var got []string
+	for _, e := range entries {
+		var requested witTypes.Option[oplogwit.PublicCaller]
+		switch e.Tag() {
+		case Interrupted:
+			requested = e.Interrupted().Requester
+			got = append(got, "interrupted")
+		case Resumed:
+			requested = e.Resumed().Requester
+			got = append(got, "resumed")
+		case CancelPendingInvocation:
+			requested = e.CancelPendingInvocation().Requester
+			got = append(got, "cancel-pending-invocation")
+		case SimulatedCrash:
+			requested = witTypes.Some(e.SimulatedCrash().Requester)
+			got = append(got, "simulated-crash")
+		case ResumeRequested:
+			requested = witTypes.Some(e.ResumeRequested().Requester)
+			got = append(got, "resume-requested")
+		case Revert:
+			if region := e.Revert().DroppedRegion; region.Start != 3 || region.End != 9 {
+				t.Fatalf("dropped region = %+v", region)
+			}
+			if revision := e.Revert().RestoredRevision; revision != 4 {
+				t.Fatalf("restored revision = %d", revision)
+			}
+			requested = witTypes.Some(e.Revert().Requester)
+			got = append(got, "revert")
+		default:
+			t.Fatalf("unexpected tag %d", e.Tag())
+		}
+		if requested.IsNone() {
+			got[len(got)-1] += " (internal)"
+			continue
+		}
+		caller := requested.Some()
+		if caller.Original.Tag() != oplogwit.PublicPrincipalUser || caller.Original.User().Pair.Subject != "bob" {
+			t.Fatalf("original = %+v", caller.Original)
+		}
+		if caller.Immediate.Tag() != oplogwit.PublicPrincipalAccount || caller.Immediate.Account().Pair.Subject != "account:7" {
+			t.Fatalf("immediate = %+v", caller.Immediate)
+		}
+	}
+	want := []string{"interrupted", "interrupted (internal)", "resumed", "cancel-pending-invocation", "simulated-crash", "resume-requested", "revert"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("cases = %v, want %v", got, want)
 	}
 }

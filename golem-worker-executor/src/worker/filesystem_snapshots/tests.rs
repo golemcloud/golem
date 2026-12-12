@@ -1054,7 +1054,7 @@ impl PeriodicSnapshotHost for ScriptedHost {
         if self.entry_fails {
             Err("no payload".to_string())
         } else {
-            Ok(OplogEntry::interrupted())
+            Ok(OplogEntry::interrupted(None))
         }
     }
 

@@ -841,6 +841,9 @@ message ExportStreamControl {
   optional string slot = 2;
   string expected_method = 3;
   string route_scope = 4;
+  // The caller of the route request. A delete that withdraws the session's queued
+  // invocation records it as the requester of the cancel.
+  golem.component.Caller caller = 5;
 }
 
 enum ExportStreamControlResult {

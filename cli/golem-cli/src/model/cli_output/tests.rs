@@ -3535,6 +3535,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Interrupted(InterruptedParams {
             timestamp: timestamp(),
+            requester: Some(relayed_caller()),
         }),
         PublicOplogEntry::Exited(ExitedParams {
             timestamp: timestamp(),
@@ -3716,14 +3717,17 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Resumed(ResumedParams {
             timestamp: timestamp(),
+            requester: Some(account_caller()),
         }),
         PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
             timestamp: timestamp(),
             plugin: plugin(2),
+            requester: account_caller(),
         }),
         PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
             timestamp: timestamp(),
             plugin: plugin(3),
+            requester: relayed_caller(),
         }),
         PublicOplogEntry::Revert(RevertParams {
             timestamp: timestamp(),
@@ -3732,10 +3736,29 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 end: OplogIndex::from_u64(10),
             },
             restored_revision: ComponentRevision::new(3).unwrap(),
+            requester: account_caller(),
+        }),
+        PublicOplogEntry::SimulatedCrash(
+            golem_common::model::oplog::public_oplog_entry::SimulatedCrashParams {
+                timestamp: timestamp(),
+                requester: relayed_caller(),
+            },
+        ),
+        PublicOplogEntry::ResumeRequested(
+            golem_common::model::oplog::public_oplog_entry::ResumeRequestedParams {
+                timestamp: timestamp(),
+                requester: relayed_caller(),
+            },
+        ),
+        PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(8)),
+            requester: Some(tool_caller()),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: timestamp(),
             invocation_id: InvocationId(Uuid::from_u128(7)),
+            requester: None,
         }),
         PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
             timestamp: timestamp(),

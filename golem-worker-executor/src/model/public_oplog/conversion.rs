@@ -704,11 +704,13 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::RecoverySucceeded { timestamp } => Ok(PublicOplogEntry::RecoverySucceeded(
                 RecoverySucceededParams { timestamp },
             )),
-            OplogEntry::Interrupted { timestamp } => {
-                Ok(PublicOplogEntry::Interrupted(InterruptedParams {
-                    timestamp,
-                }))
-            }
+            OplogEntry::Interrupted {
+                timestamp,
+                requester,
+            } => Ok(PublicOplogEntry::Interrupted(InterruptedParams {
+                timestamp,
+                requester: requester.map(|requester| PublicCaller::new(&requester, claims)),
+            })),
             OplogEntry::Exited { timestamp } => {
                 Ok(PublicOplogEntry::Exited(ExitedParams { timestamp }))
             }
@@ -936,12 +938,17 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::Restart { timestamp } => {
                 Ok(PublicOplogEntry::Restart(RestartParams { timestamp }))
             }
-            OplogEntry::Resumed { timestamp } => {
-                Ok(PublicOplogEntry::Resumed(ResumedParams { timestamp }))
-            }
+            OplogEntry::Resumed {
+                timestamp,
+                requester,
+            } => Ok(PublicOplogEntry::Resumed(ResumedParams {
+                timestamp,
+                requester: requester.map(|requester| PublicCaller::new(&requester, claims)),
+            })),
             OplogEntry::ActivatePlugin {
                 timestamp,
                 installation_id,
+                requester,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -963,11 +970,13 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 Ok(PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
                     timestamp,
                     plugin: desc,
+                    requester: PublicCaller::new(&requester, claims),
                 }))
             }
             OplogEntry::DeactivatePlugin {
                 timestamp,
                 installation_id,
+                requester,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -989,24 +998,43 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 Ok(PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
                     timestamp,
                     plugin: desc,
+                    requester: PublicCaller::new(&requester, claims),
                 }))
             }
             OplogEntry::Revert {
                 timestamp,
                 dropped_region,
                 restored_revision,
+                requester,
             } => Ok(PublicOplogEntry::Revert(RevertParams {
                 timestamp,
                 dropped_region,
                 restored_revision,
+                requester: PublicCaller::new(&requester, claims),
+            })),
+            OplogEntry::SimulatedCrash {
+                timestamp,
+                requester,
+            } => Ok(PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
+                timestamp,
+                requester: PublicCaller::new(&requester, claims),
+            })),
+            OplogEntry::ResumeRequested {
+                timestamp,
+                requester,
+            } => Ok(PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+                timestamp,
+                requester: PublicCaller::new(&requester, claims),
             })),
             OplogEntry::CancelPendingInvocation {
                 timestamp,
                 invocation_id,
+                requester,
             } => Ok(PublicOplogEntry::CancelPendingInvocation(
                 CancelPendingInvocationParams {
                     timestamp,
                     invocation_id,
+                    requester: requester.map(|requester| PublicCaller::new(&requester, claims)),
                 },
             )),
             OplogEntry::BeginRemoteTransaction {
