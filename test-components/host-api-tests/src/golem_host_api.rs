@@ -248,40 +248,40 @@ pub trait GolemHostApi {
     async fn open_kept_oplog_search(&mut self, query: String) -> Result<(), String>;
     /// Reads the kept search until it ends, and gives the indexes of the entries that it found.
     /// Fails when the search has not ended after `max_batches` batches.
-    fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String>;
-    fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String>;
+    async fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String>;
+    async fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String>;
     /// Reads the first batch of the agent's oplog from `start`, and gives the number of its
     /// entries.
-    fn read_oplog_batch_size(&self, agent_id: AgentId, start: u64) -> Result<Option<u64>, String>;
+    async fn read_oplog_batch_size(&self, agent_id: AgentId, start: u64) -> Result<Option<u64>, String>;
     /// Reads the first batch of the agent's oplog from `start`, and gives the name of each agent
     /// method invocation in it with the `u64` values of its decoded input.
-    fn read_oplog_method_inputs(
+    async fn read_oplog_method_inputs(
         &self,
         agent_id: AgentId,
         start: u64,
     ) -> Result<Vec<(String, Vec<u64>)>, String>;
     /// Reads the first batch of the agent's oplog from `start`, and gives the method name of each
     /// finished agent method invocation in it with the `u64` values of its decoded output.
-    fn read_oplog_method_outputs(
+    async fn read_oplog_method_outputs(
         &self,
         agent_id: AgentId,
         start: u64,
     ) -> Result<Vec<(String, Vec<u64>)>, String>;
     /// The number of entries in the first batch from `start`, and the values of the expected
     /// request of each failed update in it.
-    fn read_oplog_divergence_requests(
+    async fn read_oplog_divergence_requests(
         &self,
         agent_id: AgentId,
         start: u64,
     ) -> Result<Option<(u64, Vec<Option<Vec<u64>>>)>, String>;
     /// The index of each failed update in the first batch of a search, with the values of its
     /// expected request.
-    fn search_oplog_divergence_requests(
+    async fn search_oplog_divergence_requests(
         &self,
         agent_id: AgentId,
         query: String,
     ) -> Result<Option<Vec<(u64, Option<Vec<u64>>)>>, String>;
-    fn search_oplog_result(
+    async fn search_oplog_result(
         &mut self,
         agent_id: AgentId,
         query: String,
@@ -289,7 +289,7 @@ pub trait GolemHostApi {
     /// The index of each entry in the first batch of a search, with the start indexes of the
     /// entity invocations that executed it, from the root to the immediate one; none for an entry
     /// that the agent itself executed.
-    fn search_oplog_attributions(
+    async fn search_oplog_attributions(
         &self,
         agent_id: AgentId,
         query: String,
@@ -998,6 +998,7 @@ impl GolemHostApi for GolemHostApiImpl {
         let agent_id = wire_agent_id(metadata.agent_id);
         GetOplog::new(agent_id, 0)
             .get_next()
+            .await
             .map(|_| ())
             .map_err(|error| match error {
                 OplogReadError::PermissionDenied => "permission denied".to_string(),
@@ -1014,6 +1015,7 @@ impl GolemHostApi for GolemHostApiImpl {
         );
         SearchOplog::new(agent_id, &query)
             .get_next()
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
@@ -1033,6 +1035,7 @@ impl GolemHostApi for GolemHostApiImpl {
         for batch in 0..max_batches {
             if search
                 .get_next()
+                .await
                 .map_err(|error| format!("{error:?}"))?
                 .is_none()
             {
@@ -1052,19 +1055,19 @@ impl GolemHostApi for GolemHostApiImpl {
                 .agent_id,
         );
         let search = SearchOplog::new(agent_id, &query);
-        search.get_next().map_err(|error| format!("{error:?}"))?;
+        search.get_next().await.map_err(|error| format!("{error:?}"))?;
         self.kept_search = Some(search);
         Ok(())
     }
 
-    fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String> {
+    async fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String> {
         let search = self
             .kept_search
             .as_ref()
             .ok_or("open_kept_oplog_search must be called first")?;
         let mut found = Vec::new();
         for _ in 0..max_batches {
-            match search.get_next().map_err(|error| format!("{error:?}"))? {
+            match search.get_next().await.map_err(|error| format!("{error:?}"))? {
                 Some(batch) => found.extend(batch.into_iter().map(|(index, _)| index)),
                 None => return Ok(found),
             }
@@ -1074,21 +1077,23 @@ impl GolemHostApi for GolemHostApiImpl {
         ))
     }
 
-    fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String> {
+    async fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String> {
         GetOplog::new(wire_agent_id(agent_id), 0)
             .get_next()
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn read_oplog_batch_size(&self, agent_id: AgentId, start: u64) -> Result<Option<u64>, String> {
+    async fn read_oplog_batch_size(&self, agent_id: AgentId, start: u64) -> Result<Option<u64>, String> {
         GetOplog::new(wire_agent_id(agent_id), start)
             .get_next()
+            .await
             .map(|batch| batch.map(|entries| entries.len() as u64))
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn read_oplog_method_inputs(
+    async fn read_oplog_method_inputs(
         &self,
         agent_id: AgentId,
         start: u64,
@@ -1097,6 +1102,7 @@ impl GolemHostApi for GolemHostApiImpl {
 
         let entries = GetOplog::new(wire_agent_id(agent_id), start)
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?
             .unwrap_or_default();
         Ok(entries
@@ -1126,7 +1132,7 @@ impl GolemHostApi for GolemHostApiImpl {
             .collect())
     }
 
-    fn read_oplog_method_outputs(
+    async fn read_oplog_method_outputs(
         &self,
         agent_id: AgentId,
         start: u64,
@@ -1135,6 +1141,7 @@ impl GolemHostApi for GolemHostApiImpl {
 
         let entries = GetOplog::new(wire_agent_id(agent_id), start)
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?
             .unwrap_or_default();
         Ok(entries
@@ -1167,13 +1174,14 @@ impl GolemHostApi for GolemHostApiImpl {
             .collect())
     }
 
-    fn read_oplog_divergence_requests(
+    async fn read_oplog_divergence_requests(
         &self,
         agent_id: AgentId,
         start: u64,
     ) -> Result<Option<(u64, Vec<Option<Vec<u64>>>)>, String> {
         let batch = GetOplog::new(wire_agent_id(agent_id), start)
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?;
         Ok(batch.map(|entries| {
             (
@@ -1186,13 +1194,14 @@ impl GolemHostApi for GolemHostApiImpl {
         }))
     }
 
-    fn search_oplog_divergence_requests(
+    async fn search_oplog_divergence_requests(
         &self,
         agent_id: AgentId,
         query: String,
     ) -> Result<Option<Vec<(u64, Option<Vec<u64>>)>>, String> {
         let batch = SearchOplog::new(wire_agent_id(agent_id), &query)
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?;
         Ok(batch.map(|entries| {
             entries
@@ -1204,18 +1213,18 @@ impl GolemHostApi for GolemHostApiImpl {
         }))
     }
 
-    fn search_oplog_result(
+    async fn search_oplog_result(
         &mut self,
         agent_id: AgentId,
         query: String,
     ) -> Result<Option<Vec<u64>>, String> {
         let search = SearchOplog::new(wire_agent_id(agent_id), &query);
-        let batch = search.get_next().map_err(|error| format!("{error:?}"))?;
+        let batch = search.get_next().await.map_err(|error| format!("{error:?}"))?;
         self.kept_search = Some(search);
         Ok(batch.map(|entries| entries.into_iter().map(|(index, _)| index).collect()))
     }
 
-    fn search_oplog_attributions(
+    async fn search_oplog_attributions(
         &self,
         agent_id: AgentId,
         query: String,
@@ -1224,6 +1233,7 @@ impl GolemHostApi for GolemHostApiImpl {
 
         let batch = SearchOplog::new(wire_agent_id(agent_id), &query)
             .get_next()
+            .await
             .map_err(|error| format!("{error:?}"))?;
         Ok(batch.map(|entries| {
             entries
@@ -1284,6 +1294,7 @@ impl GolemHostApi for GolemHostApiImpl {
             vec![(entry_index, entry)],
             metadata.component_revision,
         )
+        .await
         .map(|_| ())
     }
 

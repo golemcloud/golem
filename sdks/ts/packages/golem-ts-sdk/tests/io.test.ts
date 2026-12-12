@@ -665,7 +665,7 @@ describe('blobstore', () => {
     let consume!: () => Promise<void>;
     const body = vi
       .spyOn(HostOutgoingValue.prototype, 'outgoingValueWriteBody')
-      .mockImplementation(function (data) {
+      .mockImplementation(function (this: HostOutgoingValue, data) {
         consume = async () => {
           const streamed: number[] = [];
           for await (const byte of data) streamed.push(byte);

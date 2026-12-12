@@ -568,6 +568,58 @@ impl SharedTally for SharedTallyImpl {
                         .into_iter()
                         .map(|metadata| metadata.agent_id.uuid.to_string())
                         .collect()),
+                    "api-get-oplog-next" => {
+                        Ok(golem_rust::bindings::golem::api::oplog::GetOplog::new(
+                            (&agent_id).into(),
+                            1,
+                        )
+                        .get_next()
+                        .await
+                        .expect("oplog batch")
+                        .filter(|entries| !entries.is_empty())
+                        .map(|_| agent_id.uuid.to_string())
+                        .into_iter()
+                        .collect())
+                    }
+                    "api-search-oplog-next" => {
+                        Ok(golem_rust::bindings::golem::api::oplog::SearchOplog::new(
+                            (&agent_id).into(),
+                            "SharedTally",
+                        )
+                        .get_next()
+                        .await
+                        .expect("oplog search batch")
+                        .map(|_| agent_id.uuid.to_string())
+                        .into_iter()
+                        .collect())
+                    }
+                    "api-enrich-oplog" => {
+                        use golem_rust::bindings::golem::api::oplog;
+                        let metadata = golem_rust::get_self_metadata()
+                            .await
+                            .expect("self metadata");
+                        let (high_bits, low_bits) = metadata.environment_id.uuid.as_u64_pair();
+                        let environment_id = oplog::EnvironmentId {
+                            uuid: golem_rust::schema::wit::wire::Uuid {
+                                high_bits,
+                                low_bits,
+                            },
+                        };
+                        let entry = oplog::OplogEntry::Suspend(oplog::Timestamp {
+                            timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+                        });
+                        Ok(oplog::enrich_oplog_entries(
+                            environment_id,
+                            (&agent_id).into(),
+                            vec![(1, entry)],
+                            metadata.component_revision,
+                        )
+                        .await
+                        .expect("enriched oplog entries")
+                        .into_iter()
+                        .map(|_| agent_id.uuid.to_string())
+                        .collect())
+                    }
                     lookup if lookup.starts_with("api-resolve-component:") => {
                         let name = &lookup["api-resolve-component:".len()..];
                         Ok(golem_rust::resolve_component_id(name)

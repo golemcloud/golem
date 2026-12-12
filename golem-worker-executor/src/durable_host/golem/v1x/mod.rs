@@ -1433,7 +1433,7 @@ mod conversions;
 mod oplog;
 mod promises;
 pub use agents::GetAgentsEntry;
-pub use oplog::{GetOplogEntry, SearchOplogEntry};
+pub use oplog::{GetOplogEntry, GetOplogReader, SearchOplogEntry, SearchOplogReader};
 pub use promises::GetPromiseResultEntry;
 
 #[cfg(test)]

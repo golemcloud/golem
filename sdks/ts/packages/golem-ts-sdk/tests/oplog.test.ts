@@ -7,8 +7,8 @@ import {
 } from 'golem:api/oplog@1.5.0';
 import { AgentId, enrichOplogEntries } from '../src/host/oplog';
 
-describe('oplog checkpoint enrichment', () => {
-  it('preserves the source component revision while wrapping the target agent ID', () => {
+describe('oplog checkpoint enrichment', async () => {
+  it('preserves the source component revision while wrapping the target agent ID', async () => {
     const environmentId = { uuid: { highBits: 0n, lowBits: 1n } };
     const agentId = AgentId.parse('00000007-0000-8000-8000-000000000002');
     const checkpoint: RawPublicOplogEntry = {
@@ -30,11 +30,11 @@ describe('oplog checkpoint enrichment', () => {
         lastBatchStart: 12n,
       },
     };
-    vi.mocked(rawEnrichOplogEntries).mockReturnValue([
+    vi.mocked(rawEnrichOplogEntries).mockResolvedValue([
       { attribution: { tag: 'agent' }, entry: checkpoint },
     ]);
 
-    const [attributed] = enrichOplogEntries(environmentId, agentId, [], 99n);
+    const [attributed] = await enrichOplogEntries(environmentId, agentId, [], 99n);
     expect(attributed?.attribution).toEqual({ tag: 'agent' });
     const entry = attributed?.entry;
     expect(entry?.tag).toBe('oplog-processor-checkpoint');
@@ -48,7 +48,7 @@ describe('oplog checkpoint enrichment', () => {
 
   it.each(['component-agent', 'oplog-processor', 'standalone-tool'] satisfies OwnerKind[])(
     'keeps the owner kind %s and the never-live mark of a create entry',
-    (ownerKind) => {
+    async (ownerKind) => {
       const environmentId = { uuid: { highBits: 0n, lowBits: 1n } };
       const agentId = AgentId.parse('00000007-0000-8000-8000-000000000002');
       const create = (neverLive: boolean): RawPublicOplogEntry => ({
@@ -70,12 +70,12 @@ describe('oplog checkpoint enrichment', () => {
           neverLive,
         },
       });
-      vi.mocked(rawEnrichOplogEntries).mockReturnValue([
+      vi.mocked(rawEnrichOplogEntries).mockResolvedValue([
         { attribution: { tag: 'agent' }, entry: create(true) },
         { attribution: { tag: 'agent' }, entry: create(false) },
       ]);
 
-      const [marked, unmarked] = enrichOplogEntries(environmentId, agentId, [], 99n).map(
+      const [marked, unmarked] = (await enrichOplogEntries(environmentId, agentId, [], 99n)).map(
         (attributed) => attributed.entry,
       );
       if (marked?.tag !== 'create' || unmarked?.tag !== 'create') {
@@ -88,7 +88,7 @@ describe('oplog checkpoint enrichment', () => {
       expect(marked.val.agentId.toString()).toBe('00000007-0000-8000-8000-000000000002');
     },
   );
-  it('keeps the nested entity attribution of an entry', () => {
+  it('keeps the nested entity attribution of an entry', async () => {
     const environmentId = { uuid: { highBits: 0n, lowBits: 1n } };
     const agentId = AgentId.parse('00000007-0000-8000-8000-000000000002');
     const invocation = (
@@ -101,7 +101,7 @@ describe('oplog checkpoint enrichment', () => {
       callMode: 'synchronous',
       operation: undefined,
     });
-    vi.mocked(rawEnrichOplogEntries).mockReturnValue([
+    vi.mocked(rawEnrichOplogEntries).mockResolvedValue([
       {
         attribution: {
           tag: 'entity',
@@ -114,7 +114,7 @@ describe('oplog checkpoint enrichment', () => {
       },
     ]);
 
-    const [attributed] = enrichOplogEntries(environmentId, agentId, [], 99n);
+    const [attributed] = await enrichOplogEntries(environmentId, agentId, [], 99n);
     if (attributed?.attribution.tag !== 'entity') throw new Error('Expected an entity');
     expect(attributed.attribution.val.invocation.startIndex).toBe(7n);
     expect(attributed.attribution.val.ancestors.map((ancestor) => ancestor.entity.name)).toEqual([

@@ -302,8 +302,8 @@ export class GetOplog {
     this.inner = new RawGetOplog(AgentId.toWit(agentId), start);
   }
 
-  getNext(): AttributedPublicOplogEntry[] | undefined {
-    const raw = this.inner.getNext();
+  async getNext(): Promise<AttributedPublicOplogEntry[] | undefined> {
+    const raw = await this.inner.getNext();
     return raw ? raw.map(wrapAttributedPublicOplogEntry) : undefined;
   }
 }
@@ -315,8 +315,8 @@ export class SearchOplog {
     this.inner = new RawSearchOplog(AgentId.toWit(agentId), text);
   }
 
-  getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined {
-    const raw = this.inner.getNext();
+  async getNext(): Promise<[OplogIndex, AttributedPublicOplogEntry][] | undefined> {
+    const raw = await this.inner.getNext();
     return raw
       ? raw.map(
           ([idx, entry]) =>
@@ -329,16 +329,17 @@ export class SearchOplog {
   }
 }
 
-export function enrichOplogEntries(
+export async function enrichOplogEntries(
   environmentId: RawEnvironmentId,
   agentId: AgentId,
   entries: [OplogIndex, import('golem:api/oplog@1.5.0').OplogEntry][],
   componentRevision: ComponentRevision,
-): AttributedPublicOplogEntry[] {
-  return rawEnrichOplogEntries(
+): Promise<AttributedPublicOplogEntry[]> {
+  const raw = await rawEnrichOplogEntries(
     environmentId,
     AgentId.toWit(agentId),
     entries,
     componentRevision,
-  ).map(wrapAttributedPublicOplogEntry);
+  );
+  return raw.map(wrapAttributedPublicOplogEntry);
 }

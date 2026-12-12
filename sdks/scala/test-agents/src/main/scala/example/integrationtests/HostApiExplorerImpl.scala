@@ -94,16 +94,17 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
     sb.toString()
   }
 
-  private def exploreOplogAsync(): Future[String] = golem.HostApi.getSelfMetadata().map { selfMeta =>
-    val sb       = new StringBuilder
-    val reader   = golem.host.OplogApi.GetOplog(selfMeta.agentId, BigInt(0))
-    val batch    = reader.getNext()
-    sb.append(s"OplogApi.GetOplog entries=${batch.map(_.size).getOrElse(0)}\n")
-    batch.foreach { entries =>
-      entries.take(5).foreach(e => sb.append(s"  $e\n"))
-      if (entries.size > 5) sb.append(s"  ... and ${entries.size - 5} more\n")
+  private def exploreOplogAsync(): Future[String] = golem.HostApi.getSelfMetadata().flatMap { selfMeta =>
+    val reader = golem.host.OplogApi.GetOplog(selfMeta.agentId, BigInt(0))
+    reader.getNext().map { batch =>
+      val sb = new StringBuilder
+      sb.append(s"OplogApi.GetOplog entries=${batch.map(_.size).getOrElse(0)}\n")
+      batch.foreach { entries =>
+        entries.take(5).foreach(e => sb.append(s"  $e\n"))
+        if (entries.size > 5) sb.append(s"  ... and ${entries.size - 5} more\n")
+      }
+      sb.toString()
     }
-    sb.toString()
   }
 
   private def exploreKeyValueAsync(): Future[String] = {

@@ -253,6 +253,7 @@ impl OplogProcessorGuest for OplogProcessorComponent {
             indexed_entries,
             metadata.component_revision,
         )
+        .await
         .unwrap();
         for (oplog_index, entry) in oplog_indexes
             .iter()

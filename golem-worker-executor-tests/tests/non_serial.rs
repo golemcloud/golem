@@ -298,6 +298,46 @@ agent_type_discovery_test!(
     "api-get-next"
 );
 agent_type_discovery_test!(api_get_agents_next_dropped, "dropped", "api-get-next");
+agent_type_discovery_test!(api_get_oplog_next_live, "live", "api-get-oplog-next");
+agent_type_discovery_test!(
+    api_get_oplog_next_pending_restart,
+    "pending-restart",
+    "api-get-oplog-next"
+);
+agent_type_discovery_test!(
+    api_get_oplog_next_completed_restart,
+    "completed-restart",
+    "api-get-oplog-next"
+);
+agent_type_discovery_test!(api_get_oplog_next_dropped, "dropped", "api-get-oplog-next");
+agent_type_discovery_test!(api_search_oplog_next_live, "live", "api-search-oplog-next");
+agent_type_discovery_test!(
+    api_search_oplog_next_pending_restart,
+    "pending-restart",
+    "api-search-oplog-next"
+);
+agent_type_discovery_test!(
+    api_search_oplog_next_completed_restart,
+    "completed-restart",
+    "api-search-oplog-next"
+);
+agent_type_discovery_test!(
+    api_search_oplog_next_dropped,
+    "dropped",
+    "api-search-oplog-next"
+);
+agent_type_discovery_test!(api_enrich_oplog_live, "live", "api-enrich-oplog");
+agent_type_discovery_test!(
+    api_enrich_oplog_pending_restart,
+    "pending-restart",
+    "api-enrich-oplog"
+);
+agent_type_discovery_test!(
+    api_enrich_oplog_completed_restart,
+    "completed-restart",
+    "api-enrich-oplog"
+);
+agent_type_discovery_test!(api_enrich_oplog_dropped, "dropped", "api-enrich-oplog");
 
 #[derive(Default)]
 struct UpsertDemands {
@@ -598,6 +638,9 @@ async fn agent_type_discovery_scenario(
         "api-self-metadata" => Some(HostFunctionName::GolemApiGetSelfMetadata),
         "api-agent-metadata" => Some(HostFunctionName::GolemApiGetAgentMetadata),
         "api-get-next" => Some(HostFunctionName::GolemApiGetAgents),
+        "api-get-oplog-next" => Some(HostFunctionName::GolemApiGetOplogNext),
+        "api-search-oplog-next" => Some(HostFunctionName::GolemApiSearchOplogNext),
+        "api-enrich-oplog" => Some(HostFunctionName::GolemApiEnrichOplogEntries),
         _ => None,
     };
     let upsert_prelude = lookup == "rpc-upsert-prelude";
@@ -651,6 +694,9 @@ async fn agent_type_discovery_scenario(
         "api-self-metadata" => "golem::api::get_self_metadata",
         "api-agent-metadata" => "golem::api::get_agent_metadata",
         "api-get-next" => "golem::api::get-agents::get-next",
+        "api-get-oplog-next" => "golem::api::get-oplog::get-next",
+        "api-search-oplog-next" => "golem::api::search-oplog::get-next",
+        "api-enrich-oplog" => "golem::api::oplog::enrich-oplog-entries",
         _ => unreachable!(),
     };
     let mut output = executor.make_worker_log_event_stream(&worker).await?;

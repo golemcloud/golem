@@ -15,7 +15,7 @@ declare module 'golem:api/oplog@1.5.0' {
    * in `entries`, so the oplog grant of the caller must cover them.
    * @throws string
    */
-  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): AttributedPublicOplogEntry[];
+  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): Promise<AttributedPublicOplogEntry[]>;
   export class GetOplog {
     constructor(agentId: AgentId, start: OplogIndex);
     /**
@@ -24,7 +24,7 @@ declare module 'golem:api/oplog@1.5.0' {
      * the attribution of an entry reads.
      * @throws OplogReadError
      */
-    getNext(): AttributedPublicOplogEntry[] | undefined;
+    getNext(): Promise<AttributedPublicOplogEntry[] | undefined>;
   }
   export class SearchOplog {
     constructor(agentId: AgentId, text: string);
@@ -32,7 +32,7 @@ declare module 'golem:api/oplog@1.5.0' {
      * A batch is refused with `permission-denied` like a batch of `get-oplog`.
      * @throws OplogReadError
      */
-    getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined;
+    getNext(): Promise<[OplogIndex, AttributedPublicOplogEntry][] | undefined>;
   }
   export type Datetime = wasiClocks030SystemClock.Instant;
   export type AccountId = golemCore200Types.AccountId;
