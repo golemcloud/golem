@@ -65,11 +65,11 @@ pub struct WebsocketConnection {
 /// `ReportConnectionLoss` applies: after runtime reconstruction the next
 /// operation raises `WebsocketError::SessionLost` and no replacement
 /// connection is opened.
-pub fn connect(
+pub async fn connect(
   url : String,
   headers? : Array[(String, String)],
   reconstruction_policy? : ReconstructionPolicy,
-) -> WebsocketConnection raise WebsocketError {
+) -> WebsocketConnection {
   let policy = reconstruction_policy.map(policy => {
     match policy {
       ReconnectAutomatically =>
@@ -86,10 +86,10 @@ pub fn connect(
 
 ///|
 /// Sends a text or binary frame.
-pub fn WebsocketConnection::send(
+pub async fn WebsocketConnection::send(
   self : WebsocketConnection,
   message : Message,
-) -> Unit raise WebsocketError {
+) -> Unit {
   let message = match message {
     Text(text) => @client.Message::Text(text)
     Binary(bytes) =>
@@ -128,11 +128,11 @@ pub async fn WebsocketConnection::receive_with_timeout(
 
 ///|
 /// Sends a close frame with an optional code and reason.
-pub fn WebsocketConnection::close(
+pub async fn WebsocketConnection::close(
   self : WebsocketConnection,
   code? : UInt32,
   reason? : String,
-) -> Unit raise WebsocketError {
+) -> Unit {
   match self.raw.close(code, reason) {
     Ok(_) => ()
     Err(error) => raise from_host(error)

@@ -9,7 +9,7 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
 <Tabs.Tab>
     The Golem TypeScript SDK provides a WebSocket client API. `connectWebsocket` opens a
     connection and returns a `WebSocketHandle` with `send`, `receive`, `receiveWithTimeout`, and
-    `close` methods. Received messages are `{ tag: "text", val }` / `{ tag: "binary", val }`, and
+    `close` methods. All five operations are asynchronous. Received messages are `{ tag: "text", val }` / `{ tag: "binary", val }`, and
     a graceful close surfaces as a `WebsocketError` with `tag === "closed"` and a `closeInfo`.
 
     ```typescript
@@ -30,7 +30,7 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
         async run() {
           const ws = await connectWebsocket("wss://example.com/chat");
           console.log("Connected");
-          ws.send("Hello, server!");
+          await ws.send("Hello, server!");
           try {
             for (;;) {
               const message = await ws.receive();
@@ -92,9 +92,9 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
     use golem_rust::{WebSocketError, WebSocketMessage, WebsocketConnection};
 
     async fn run_websocket() -> Result<(), WebSocketError> {
-        let ws = WebsocketConnection::connect("wss://example.com/chat", None, None)?;
+        let ws = WebsocketConnection::connect("wss://example.com/chat", None, None).await?;
         println!("Connected");
-        ws.send(&WebSocketMessage::Text("Hello, server!".to_string()))?;
+        ws.send(&WebSocketMessage::Text("Hello, server!".to_string())).await?;
         loop {
             match ws.receive().await {
                 Ok(WebSocketMessage::Text(text)) => println!("Text: {text}"),
@@ -313,7 +313,7 @@ let ws = WebsocketConnection::connect(
     "wss://example.com/chat",
     None,
     Some(WebSocketReconstructionPolicy::ReportConnectionLoss),
-)?;
+).await?;
 // Match WebSocketError::SessionLost from live access.
 ```
 </Tabs.Tab>
@@ -322,16 +322,19 @@ Scala's `golem.websocket.WebsocketConnection.connect` takes an optional `reconst
 
 ```scala
 import golem.websocket.{ReconstructionPolicy, WebsocketConnection, WebsocketError, WebsocketMessage}
+import golem.concurrent.Implicits.global
 
-val ws = WebsocketConnection
-  .connect("wss://example.com/chat", reconstructionPolicy = Some(ReconstructionPolicy.ReportConnectionLoss))
-  .fold(error => throw new Exception(s"Connect failed: $error"), identity)
-ws.send(WebsocketMessage.Text("Hello, server!")) match {
-  case Left(WebsocketError.SessionLost) => // reconcile, then connect and initialize again
-  case Left(other)                      => // an ordinary connection error
+val sent = for {
+  connected <- WebsocketConnection.connect(
+    "wss://example.com/chat", reconstructionPolicy = Some(ReconstructionPolicy.ReportConnectionLoss))
+  ws = connected.fold(error => throw new Exception(s"Connect failed: $error"), identity)
+  result <- ws.send(WebsocketMessage.Text("Hello, server!"))
+} yield result match {
+  case Left(WebsocketError.SessionLost) => () // reconcile, then connect and initialize again
+  case Left(other)                      => throw new Exception(s"Send failed: $other")
   case Right(())                        => ()
 }
-// receive() and receiveWithTimeout(ms) return a Future of the same Either.
+// connect, send, close, receive and receiveWithTimeout return a Future of an Either.
 ```
 </Tabs.Tab>
 <Tabs.Tab>

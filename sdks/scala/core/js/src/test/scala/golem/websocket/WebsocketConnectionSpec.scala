@@ -7,6 +7,8 @@
 package golem.websocket
 
 import scala.scalajs.js
+import scala.scalajs.js.JSConverters._
+import scala.concurrent.Promise
 import zio.ZIO
 import zio.test._
 
@@ -22,9 +24,9 @@ object WebsocketConnectionSpec extends ZIOSpecDefault {
         (
           (url: String, headers: js.Any, policy: js.Any) => {
             recorded.connects :+= ((url, headers, policy))
-            connection
+            js.Promise.resolve[js.Any](connection)
           }
-        ): js.Function3[String, js.Any, js.Any, js.Object]
+        ): js.Function3[String, js.Any, js.Any, js.Promise[js.Any]]
       )
     )
     recorded
@@ -35,22 +37,30 @@ object WebsocketConnectionSpec extends ZIOSpecDefault {
   override def spec = suite("WebsocketConnectionSpec")(
     test("connect without a policy sends none, so the host default applies; a policy is sent as given") {
       val recorded = install(js.Dynamic.literal())
-      WebsocketConnection.connect("wss://peer")
-      WebsocketConnection.connect(
-        "wss://peer",
-        Seq("authorization" -> "token"),
-        Some(ReconstructionPolicy.ReconnectAutomatically)
-      )
-      WebsocketConnection.connect("wss://peer", reconstructionPolicy = Some(ReconstructionPolicy.ReportConnectionLoss))
-      val (absent, automatic, report) = (recorded.connects(0), recorded.connects(1), recorded.connects(2))
-      assertTrue(
-        recorded.connects.size == 3,
-        js.isUndefined(absent._2),
-        js.isUndefined(absent._3),
-        js.JSON.stringify(automatic._2) == """[["authorization","token"]]""",
-        automatic._3.asInstanceOf[String] == "reconnect-automatically",
-        report._3.asInstanceOf[String] == "report-connection-loss"
-      )
+      ZIO.fromFuture { implicit ec =>
+        for {
+          _ <- WebsocketConnection.connect("wss://peer")
+          _ <- WebsocketConnection.connect(
+                 "wss://peer",
+                 Seq("authorization" -> "token"),
+                 Some(ReconstructionPolicy.ReconnectAutomatically)
+               )
+          _ <- WebsocketConnection.connect(
+                 "wss://peer",
+                 reconstructionPolicy = Some(ReconstructionPolicy.ReportConnectionLoss)
+               )
+        } yield ()
+      }.map { _ =>
+        val (absent, automatic, report) = (recorded.connects(0), recorded.connects(1), recorded.connects(2))
+        assertTrue(
+          recorded.connects.size == 3,
+          js.isUndefined(absent._2),
+          js.isUndefined(absent._3),
+          js.JSON.stringify(automatic._2) == """[["authorization","token"]]""",
+          automatic._3.asInstanceOf[String] == "reconnect-automatically",
+          report._3.asInstanceOf[String] == "report-connection-loss"
+        )
+      }
     },
     test("session-lost is its own typed error on every operation, apart from ordinary failures") {
       val loss = js.Dynamic.literal(tag = "session-lost")
@@ -62,16 +72,19 @@ object WebsocketConnectionSpec extends ZIOSpecDefault {
           receiveWithTimeout = ((_: js.Any) => js.Promise.reject(loss)): js.Function1[js.Any, js.Any]
         )
       )
-      val connection = WebsocketConnection.connect("wss://peer").toOption.get
       ZIO.fromFuture { implicit ec =>
         for {
-          received <- connection.receive()
-          timed    <- connection.receiveWithTimeout(5)
-        } yield (received, timed)
-      }.map { case (received, timed) =>
+          connected <- WebsocketConnection.connect("wss://peer")
+          connection = connected.toOption.get
+          sent      <- connection.send(WebsocketMessage.Text("hello"))
+          closed    <- connection.close()
+          received  <- connection.receive()
+          timed     <- connection.receiveWithTimeout(5)
+        } yield (sent, closed, received, timed)
+      }.map { case (sent, closed, received, timed) =>
         assertTrue(
-          connection.send(WebsocketMessage.Text("hello")) == Left(WebsocketError.SessionLost),
-          connection.close() == Left(WebsocketError.SessionLost),
+          sent == Left(WebsocketError.SessionLost),
+          closed == Left(WebsocketError.SessionLost),
           received == Left(WebsocketError.SessionLost),
           timed == Left(WebsocketError.SessionLost)
         )
@@ -93,18 +106,54 @@ object WebsocketConnectionSpec extends ZIOSpecDefault {
           ): js.Function0[js.Any]
         )
       )
-      ZIO.fromFuture(_ => WebsocketConnection.connect("wss://peer").toOption.get.receive()).map { closed =>
+      ZIO.fromFuture { implicit ec =>
+        for {
+          rejected   <- refused
+          connection <- WebsocketConnection.connect("wss://peer")
+          closed     <- connection.toOption.get.receive()
+        } yield (rejected, closed)
+      }.map { case (rejected, closed) =>
         assertTrue(
-          refused == Left(WebsocketError.ConnectionFailure("refused")),
+          rejected == Left(WebsocketError.ConnectionFailure("refused")),
           closed == Left(WebsocketError.Closed(Some(CloseInfo(1001, "bye"))))
         )
       }
+    },
+    test("send and close wait for their independent host results") {
+      import golem.concurrent.Implicits.global
+
+      val send  = Promise[js.Any]()
+      val close = Promise[js.Any]()
+      install(
+        js.Dynamic.literal(
+          send = ((_: js.Any) => send.future.toJSPromise): js.Function1[js.Any, js.Promise[js.Any]],
+          close = (() => close.future.toJSPromise): js.Function0[js.Promise[js.Any]]
+        )
+      )
+      ZIO.fromFuture { implicit ec =>
+        WebsocketConnection.connect("wss://peer").flatMap { connected =>
+          val connection = connected.toOption.get
+          val sent       = connection.send(WebsocketMessage.Text("held"))
+          val closed     = connection.close()
+          Predef.assert(sent.value.isEmpty && closed.value.isEmpty)
+          send.success(())
+          sent.flatMap { result =>
+            Predef.assert(result == Right(()))
+            Predef.assert(closed.value.isEmpty)
+            close.failure(js.JavaScriptException(js.Dynamic.literal(tag = "session-lost")))
+            closed
+          }
+        }
+      }.map(result => assertTrue(result == Left(WebsocketError.SessionLost)))
     },
     test("messages round-trip text and binary frames") {
       var sent = Vector.empty[js.Dynamic]
       install(
         js.Dynamic.literal(
-          send = ((message: js.Dynamic) => { sent :+= message; () }): js.Function1[js.Dynamic, Unit],
+          send = ((message: js.Dynamic) => { sent :+= message; js.Promise.resolve[js.Any](()) }): js.Function1[
+            js.Dynamic,
+            js.Promise[js.Any]
+          ],
           receiveWithTimeout = (
             (_: js.Any) =>
               js.Promise.resolve[js.Any](
@@ -113,10 +162,15 @@ object WebsocketConnectionSpec extends ZIOSpecDefault {
           ): js.Function1[js.Any, js.Any]
         )
       )
-      val connection = WebsocketConnection.connect("wss://peer").toOption.get
-      connection.send(WebsocketMessage.Text("hi"))
-      connection.send(WebsocketMessage.Binary(Vector(1.toByte, -1.toByte)))
-      ZIO.fromFuture(_ => connection.receiveWithTimeout(5)).map { received =>
+      ZIO.fromFuture { implicit ec =>
+        for {
+          connected <- WebsocketConnection.connect("wss://peer")
+          connection = connected.toOption.get
+          _         <- connection.send(WebsocketMessage.Text("hi"))
+          _         <- connection.send(WebsocketMessage.Binary(Vector(1.toByte, -1.toByte)))
+          received  <- connection.receiveWithTimeout(5)
+        } yield received
+      }.map { received =>
         assertTrue(
           sent(0).tag.asInstanceOf[String] == "text",
           sent(0).selectDynamic("val").asInstanceOf[String] == "hi",
@@ -125,5 +179,5 @@ object WebsocketConnectionSpec extends ZIOSpecDefault {
         )
       }
     }
-  )
+  ) @@ TestAspect.sequential
 }

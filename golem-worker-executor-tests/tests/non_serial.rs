@@ -2114,6 +2114,355 @@ async fn a_pending_cache_vacancy_fill_admission_yields_and_replays_exact_bytes(
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
+async fn a_pending_websocket_connect_yields_and_replays_without_a_second_handshake(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::host_functions::HostFunctionName;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}/", listener.local_addr()?);
+    let connections = Arc::new(AtomicUsize::new(0));
+    let _peer = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+        let connections = connections.clone();
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.fetch_add(1, Ordering::SeqCst);
+                let connection = tokio_tungstenite::accept_async(stream).await;
+                drop(connection);
+            }
+        }
+    }));
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let connect_release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let sibling_release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    let key = IdempotencyKey::fresh();
+    let args = data_value!(url.clone(), connect_release.clone());
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "websocket_connect_after_release",
+            args.clone(),
+        )
+        .await?;
+    output
+        .wait_for_stdout("websocket ready before connect\n", GATE_TIMEOUT)
+        .await?;
+    let sibling_key = IdempotencyKey::fresh();
+    let sibling_args = data_value!(sibling_release.clone());
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &sibling_key,
+            "cache_sibling",
+            sibling_args.clone(),
+        )
+        .await?;
+    let sibling_start = poll_until(
+        GATE_TIMEOUT,
+        Duration::from_millis(10),
+        "websocket sibling promise Start",
+        || async {
+            executor.commit_oplog(&worker.agent_id).await?;
+            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            let Some(method) = history.method_starts("cache_sibling").first().copied() else {
+                return Ok(Err("websocket sibling has not started".to_string()));
+            };
+            Ok(history
+                .starts_of("golem::api::get_promise_result")
+                .into_iter()
+                .find(|entry| match &entry.entry {
+                    PublicOplogEntry::Start(start) => start
+                        .invocation_id
+                        .is_some_and(|id| id.anchor == method.oplog_index),
+                    _ => false,
+                })
+                .map(|entry| entry.oplog_index)
+                .ok_or_else(|| "websocket sibling promise has not started".to_string()))
+        },
+    )
+    .await?;
+    let (sibling_entered, sibling_receipt) = executor.gate_oplog_function_end_at(
+        &worker.agent_id,
+        HostFunctionName::GolemApiGetPromiseResult,
+        sibling_start,
+        false,
+    );
+    executor
+        .complete_promise(&component.environment_id, &sibling_release, vec![])
+        .await?;
+    within(
+        GATE_TIMEOUT,
+        "websocket sibling End receipt",
+        sibling_entered,
+    )
+    .await??;
+    let mut gate = executor
+        .gate_after_next_append(&worker.agent_id, |entry| {
+            matches!(
+                entry,
+                OplogEntry::Start {
+                    function_name: HostFunctionName::WebsocketClientConnect,
+                    ..
+                }
+            )
+        })
+        .await;
+    executor
+        .complete_promise(&component.environment_id, &connect_release, vec![])
+        .await?;
+    within(GATE_TIMEOUT, "websocket connect Start", gate.entered()).await?;
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    let _ = sibling_receipt.send(());
+    let progress = output
+        .wait_for_stdout("cache sibling added seven\n", GATE_TIMEOUT)
+        .await;
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    drop(gate);
+    progress?;
+    let result: Result<(), String> = executor
+        .invoke_and_await_typed_with_key(
+            &component,
+            &agent,
+            &key,
+            "websocket_connect_after_release",
+            args.clone(),
+        )
+        .await?;
+    assert_eq!(result, Ok(()));
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        executor
+            .invoke_and_await_typed_with_key::<u64>(
+                &component,
+                &agent,
+                &sibling_key,
+                "cache_sibling",
+                sibling_args,
+            )
+            .await?,
+        7
+    );
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "completed websocket replay and sibling state",
+            executor.invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!()),
+        )
+        .await??,
+        7
+    );
+    let replayed: Result<(), String> = executor
+        .invoke_and_await_typed_with_key(
+            &component,
+            &agent,
+            &key,
+            "websocket_connect_after_release",
+            args,
+        )
+        .await?;
+    assert_eq!(replayed, Ok(()));
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let starts = history.starts_of("golem:websocket/client::connect");
+    assert_eq!(starts.len(), 1);
+    let PublicOplogEntry::Start(start) = &starts[0].entry else {
+        unreachable!()
+    };
+    assert_eq!(
+        start.invocation_id.expect("connect attribution").anchor,
+        history.method_starts("websocket_connect_after_release")[0].oplog_index
+    );
+    let request = golem_common::model::oplog::HostRequestWebsocketConnect::from_value(
+        start.request.as_ref().expect("connect request").value(),
+    )?;
+    assert_eq!(request.url, url);
+    assert_eq!(request.headers, None);
+    assert_eq!(
+        request.reconstruction_policy,
+        golem_common::model::oplog::payload::types::SerializableWebsocketReconstructionPolicy::ReportConnectionLoss
+    );
+    let call = history.call(starts[0].oplog_index);
+    assert_eq!(call.ends.len(), 1);
+    assert_eq!(call.deliveries.len(), 1);
+    assert!(call.cancellations.is_empty());
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn dropping_websocket_connect_releases_its_socket_and_only_pool_permit(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::host_functions::HostFunctionName;
+
+    for phase in ["start", "handshake", "end"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}/", listener.local_addr()?);
+        let (accepted_send, accepted) = tokio::sync::oneshot::channel();
+        let (handshake_send, handshake) = tokio::sync::oneshot::channel();
+        let (closed_send, closed) = tokio::sync::oneshot::channel();
+        let _peer = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            use futures::StreamExt;
+            let (stream, _) = listener.accept().await?;
+            let _ = accepted_send.send(());
+            let _ = handshake.await;
+            let mut connection = tokio_tungstenite::accept_async(stream).await?;
+            while let Some(frame) = connection.next().await {
+                if frame.is_err() {
+                    break;
+                }
+            }
+            let _ = closed_send.send(());
+            anyhow::Ok(())
+        }));
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides::configured(|config| config.max_websocket_connections = 1),
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, guest)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let cancel: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        let mut output = executor.make_worker_log_event_stream(&worker).await?;
+        let key = IdempotencyKey::fresh();
+        let args = data_value!(url, phase == "start", cancel.clone());
+        let mut gate = executor
+            .gate_after_next_append(&worker.agent_id, |entry| {
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::WebsocketClientConnect,
+                        ..
+                    }
+                )
+            })
+            .await;
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent,
+                &key,
+                "drop_pending_websocket_connect",
+                args.clone(),
+            )
+            .await?;
+        within(GATE_TIMEOUT, "dropped connect Start", gate.entered()).await?;
+        let end_gate = if phase == "end" {
+            Some(executor.gate_next_call_end(&worker.agent_id, true).await)
+        } else {
+            None
+        };
+        if phase != "start" {
+            drop(gate);
+            within(GATE_TIMEOUT, "connect TCP accept", accepted).await??;
+            if let Some(mut end_gate) = end_gate {
+                let _ = handshake_send.send(());
+                within(GATE_TIMEOUT, "dropped connect End", end_gate.entered()).await?;
+                executor
+                    .complete_promise(&component.environment_id, &cancel, vec![])
+                    .await?;
+                let dropped = output
+                    .wait_for_stdout("websocket connect future dropped\n", GATE_TIMEOUT)
+                    .await;
+                drop(end_gate);
+                dropped?;
+            } else {
+                executor
+                    .complete_promise(&component.environment_id, &cancel, vec![])
+                    .await?;
+                let dropped = output
+                    .wait_for_stdout("websocket connect future dropped\n", GATE_TIMEOUT)
+                    .await;
+                let _ = handshake_send.send(());
+                dropped?;
+            }
+        } else {
+            let dropped = output
+                .wait_for_stdout("websocket connect future dropped\n", GATE_TIMEOUT)
+                .await;
+            drop(gate);
+            let _ = handshake_send.send(());
+            dropped?;
+        }
+        assert!(
+            !within(
+                GATE_TIMEOUT,
+                "dropped connect invocation result",
+                executor.invoke_and_await_typed_with_key::<bool>(
+                    &component,
+                    &agent,
+                    &key,
+                    "drop_pending_websocket_connect",
+                    args,
+                ),
+            )
+            .await??
+        );
+        assert!(executor.worker_is_loaded(&worker).await, "{phase}");
+        within(GATE_TIMEOUT, "discarded socket closes at the peer", closed).await??;
+        let pool = executor.websocket_connection_pool().expect("captured pool");
+        let permit = within(
+            GATE_TIMEOUT,
+            "only connection permit is released",
+            pool.acquire(),
+        )
+        .await??;
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        assert!(executor.worker_is_loaded(&worker).await, "{phase}");
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let starts = history.starts_of("golem:websocket/client::connect");
+        assert_eq!(starts.len(), 1, "{phase}");
+        let call = history.call(starts[0].oplog_index);
+        assert_eq!(call.ends.len(), 1, "{phase}");
+        assert!(call.cancellations.is_empty(), "{phase}");
+        assert!(call.deliveries.is_empty(), "{phase}");
+        assert_eq!(call.discards.len(), 1, "{phase}");
+        OplogShape::of(&history).assert_settled();
+        drop(permit);
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
 async fn a_pending_secret_reveal_yields_and_replays_the_selected_revision(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,

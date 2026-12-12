@@ -4561,6 +4561,7 @@ the exemption until update success is committed, including after the pending des
 Clock-only execution does not guarantee pending card-transfer progress. Permission-sensitive calls
 still synchronize. Replay-transition/cleanup lock contention is not eliminated by this exemption.
 WebSocket connect/send/close use accessor bindings so their asynchronous work releases the Store.
+All three also have an async guest ABI. They capture invocation attribution and activity before spawning retained Store work. Dropping the guest observer does not cancel the effect or its durable outcome; deferred completion records delivery or discard at the guest boundary. Connect owns the socket and pool permit until delivery; an abandoned result releases both without inserting a guest resource. Resource construction precedes the completion marker at the original accessor terminal. Send and close capture a stable connection owner before yielding, including reconstruction metadata, so a dropped guest handle and a reused table slot cannot redirect retained work. Completed replay restores a Replay handle without opening a socket; incomplete repair retains the original Start and rechecks authority. Reconstruction policies and receive cancellation remain unchanged.
 WebSocket drop only removes local state and does not await boundary work.
 Concurrent completions may finish in any host order, but the guest observes
 them in exactly one order per run, and that order is recorded by the `CompletionDelivered` markers.
@@ -4607,7 +4608,7 @@ retains the effect's identity. The repair terminal lies after the running invoca
 Test: `completed_invocation_cache_drops_repair_inside_next_invocation`.
 
 A replayed websocket handle is reconstructed per handle while concurrent accessor calls race to
-use it. `connect` on replay installs `WebSocketConnectionEntry::Replay(Arc<Mutex<()>>)` — the
+use it. `connect` on replay installs an Arc-owned connection with `WebSocketConnectionState::Replay(Arc<Mutex<()>>)` — the
 per-handle reconnect gate — and every `send`/`receive`/`receive-with-timeout`/`close` on that
 handle goes through `ensure_websocket_connection_live_access` in
 `durable_host/websocket/client.rs`.
@@ -4615,12 +4616,10 @@ The helper takes the gate (racing the wait against the interrupt signal via `wai
 re-reads the entry *while still holding it* (`classify_reconnect_entry`), and only a call that
 still sees its own gate in the entry applies the policy. With an explicit
 `reconnect-automatically`, it proceeds to take one pool permit, run the handshake, and
-publish `Live` in a single store window re-verified against the current entry. A queued peer
+publish `Live` under the owner's short state mutex, re-verified against the current entry. A queued peer
 therefore re-reads the entry instead of independently reconnecting: a `Live` entry published by
 the leader means it uses that entry and takes no permit, and a `Terminal` entry fails with the
-recorded error. The handle's calls borrow the resource, so the guest cannot drop the handle while
-one of its calls queues on the gate, and a fresh table after reconstruction discards the queued
-call — a call holding the gate can only ever see its own replay incarnation in the entry, so a
+recorded error. Each call retains the owner independently of its guest resource borrow. Cancelling the guest future can release that borrow while retained send/close work still queues or reconnects. Dropping the handle removes only the table entry; the retained owner keeps its own socket and gate until its operations finish. A fresh Store after reconstruction discards resident work. A call holding the gate can only ever see its own replay incarnation in the owner, so a
 different incarnation is the `InconsistentReplayGate` invariant violation, never a reconnect. A
 failed handshake publishes its terminal through the same re-verified window
 (`mark_websocket_reconnect_failure_terminal`): it only terminally closes the handle when the

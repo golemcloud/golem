@@ -36,18 +36,19 @@ impl WebsocketConnection {
     /// replacement connection is opened. Choose
     /// [`WebSocketReconstructionPolicy::ReconnectAutomatically`] only when the peer accepts a
     /// new session in place of the lost one.
-    pub fn connect(
+    pub async fn connect(
         url: &str,
         headers: Option<Vec<(String, String)>>,
         reconstruction_policy: Option<WebSocketReconstructionPolicy>,
     ) -> Result<Self, Error> {
-        RawWebsocketConnection::connect(url, headers.as_deref(), reconstruction_policy)
+        RawWebsocketConnection::connect(url.to_owned(), headers, reconstruction_policy)
+            .await
             .map(|inner| Self { inner })
     }
 
     /// Send a message (text or binary).
-    pub fn send(&self, message: &Message) -> Result<(), Error> {
-        self.inner.send(message)
+    pub async fn send(&self, message: &Message) -> Result<(), Error> {
+        self.inner.send(message.clone()).await
     }
 
     /// Receive the next message, blocking until one is available.
@@ -74,7 +75,7 @@ impl WebsocketConnection {
     }
 
     /// Send a close frame with optional code and reason.
-    pub fn close(&self, code: Option<u16>, reason: Option<String>) -> Result<(), Error> {
-        self.inner.close(code, reason.as_deref())
+    pub async fn close(&self, code: Option<u16>, reason: Option<String>) -> Result<(), Error> {
+        self.inner.close(code, reason).await
     }
 }

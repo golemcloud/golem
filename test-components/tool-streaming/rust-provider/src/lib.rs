@@ -3306,7 +3306,8 @@ async fn sqlite_step(path: &str, mode: &str) -> String {
     let connection = rusqlite::Connection::open(path).expect("open the SQLite database");
     let (kind, argument) = mode.split_once(':').expect("SQLite mode has an argument");
     let begin = || sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ()));
-    let insert = |value: &str| sqlite_outcome(connection.execute("INSERT INTO t VALUES (?1)", [value]));
+    let insert =
+        |value: &str| sqlite_outcome(connection.execute("INSERT INTO t VALUES (?1)", [value]));
     let commit = || sqlite_outcome(connection.execute("COMMIT", ()));
     match kind {
         "insert" => insert(argument),

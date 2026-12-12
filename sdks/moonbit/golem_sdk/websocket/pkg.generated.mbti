@@ -6,7 +6,7 @@ import {
 }
 
 // Values
-pub fn connect(String, headers? : Array[(String, String)], reconstruction_policy? : ReconstructionPolicy) -> WebsocketConnection raise WebsocketError
+pub async fn connect(String, headers? : Array[(String, String)], reconstruction_policy? : ReconstructionPolicy) -> WebsocketConnection
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -48,11 +48,11 @@ pub(all) enum ReconstructionPolicy {
 pub struct WebsocketConnection {
   // private fields
 }
-pub fn WebsocketConnection::close(Self, code? : UInt32, reason? : String) -> Unit raise WebsocketError
+pub async fn WebsocketConnection::close(Self, code? : UInt32, reason? : String) -> Unit
 pub fn WebsocketConnection::drop(Self) -> Unit
 pub async fn WebsocketConnection::receive(Self) -> Message
 pub async fn WebsocketConnection::receive_with_timeout(Self, UInt64) -> Message?
-pub fn WebsocketConnection::send(Self, Message) -> Unit raise WebsocketError
+pub async fn WebsocketConnection::send(Self, Message) -> Unit
 
 // Type aliases
 
