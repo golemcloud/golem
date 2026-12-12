@@ -883,7 +883,7 @@ const rpcLayer = (
     Layer.succeed(
       AgentHostClient,
       AgentHostClient.of({
-        getAgentTypeByAgentId: () => ({
+        getAgentTypeByAgentId: async () => ({
           agentType: { typeName: "PermissionReader", mode: "durable" },
         }),
       } as never),

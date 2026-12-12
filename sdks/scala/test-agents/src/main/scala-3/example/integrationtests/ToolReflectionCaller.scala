@@ -201,14 +201,14 @@ final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflect
     val full         = AgentClientDefinition.full[String]("ScalaPrincipalIdentity", InputRecordCodec.single[String]("name"))
     val methodOnly   = AgentClientDefinition.methodOnly
     val who          = full.method[Unit, String]("who", InputRecordCodec.unit, OutputCodec.single[String])
-    val prepared     = for {
-      agent <- Reflection
-                 .getAgentType("ScalaPrincipalIdentity")
-                 .flatMap(_.toRight(GolemReflectError.Discovery("ScalaPrincipalIdentity was not found")))
-      reflected       <- agent.client.upsert(Json.Object("name" -> Json.String(identityName)))
-      reflectedMethod <- reflected.method("who")
-      upserted        <- full.client.upsert(identityName)
-    } yield (reflected, reflectedMethod, upserted)
+    val prepared     = Reflection.getAgentType("ScalaPrincipalIdentity").map { discovered =>
+      for {
+        agent           <- discovered.flatMap(_.toRight(GolemReflectError.Discovery("ScalaPrincipalIdentity was not found")))
+        reflected       <- agent.client.upsert(Json.Object("name" -> Json.String(identityName)))
+        reflectedMethod <- reflected.method("who")
+        upserted        <- full.client.upsert(identityName)
+      } yield (reflected, reflectedMethod, upserted)
+    }
 
     def await[A](result: Future[Either[GolemReflectError, A]]): Future[A] =
       result.flatMap(ready)
@@ -219,7 +219,7 @@ final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflect
         case Right(value) => Future.successful(value)
       }
 
-    prepared match {
+    prepared.flatMap {
       case Left(error)                                   => Future.successful(s"error:$error")
       case Right((reflected, reflectedMethod, upserted)) =>
         (for {
@@ -227,12 +227,12 @@ final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflect
           upsertedId <- await(upserted.agentId())
           _          <- if (upsertedId == id) Future.unit
                else Future.failed(new RuntimeException(s"error:upsert gave $upsertedId, not $id"))
-          fullyBound     <- ready(full.getById(id))
-          methodBound    <- ready(methodOnly.getById(id))
+          fullyBound     <- await(full.getById(id))
+          methodBound    <- await(methodOnly.getById(id))
           reflectedCall  <- reflectedMethod.invokeJson(Json.Object())
           fullCall       <- fullyBound.method(who).invoke(())
           methodOnlyCall <- methodBound.method(who).invoke(())
-          generatedCall  <- ScalaPrincipalIdentityClient.upsert(identityName).who()
+          generatedCall  <- ScalaPrincipalIdentityClient.upsert(identityName).flatMap(_.who())
         } yield s"$reflectedCall|$fullCall|$methodOnlyCall|$generatedCall").recover { case error =>
           error.getMessage
         }
@@ -386,20 +386,20 @@ final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflect
   }
 
   override def agentRoundTrip(): Future[String] = {
-    val prepared = for {
-      agent <- Reflection
-                 .getAgentType("StatefulCounter")
-                 .flatMap(_.toRight(GolemReflectError.Discovery("StatefulCounter was not found")))
-      constructor <- Json
-                       .parse("""{"initialCount":0}""")
-                       .left
-                       .map(error => GolemReflectError.Validation(error.toString))
-      client    <- agent.client.upsert(constructor)
-      current   <- client.method("current")
-      increment <- client.method("increment")
-    } yield (agent, current, increment)
+    val prepared = Reflection.getAgentType("StatefulCounter").map { discovered =>
+      for {
+        agent       <- discovered.flatMap(_.toRight(GolemReflectError.Discovery("StatefulCounter was not found")))
+        constructor <- Json
+                         .parse("""{"initialCount":0}""")
+                         .left
+                         .map(error => GolemReflectError.Validation(error.toString))
+        client    <- agent.client.upsert(constructor)
+        current   <- client.method("current")
+        increment <- client.method("increment")
+      } yield (agent, current, increment)
+    }
 
-    prepared match {
+    prepared.flatMap {
       case Left(error)                        => Future.successful(s"error:$error")
       case Right((agent, current, increment)) =>
         val empty = SchemaValue.RecordValue(Nil)
@@ -411,22 +411,29 @@ final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflect
           dynamic   <- first match {
                        case Left(error)       => Future.successful(Left(error))
                        case Right(invocation) =>
-                         DynamicAgentClient.getById(invocation.metadata.agentId) match {
+                         DynamicAgentClient.getById(invocation.metadata.agentId).flatMap {
                            case Left(error)   => Future.successful(Left(error))
                            case Right(client) => client.method("current").invokeValue(empty)
                          }
                      }
+          discovered <- first match {
+                          case Left(error)       => Future.successful(Left(error))
+                          case Right(invocation) =>
+                            Reflection
+                              .getAgentTypeFor(invocation.metadata.agentId)
+                              .map(
+                                _.flatMap(_.toRight(GolemReflectError.Discovery("StatefulCounter ID was not found")))
+                              )
+                        }
         } yield {
           val result = for {
-            firstCall     <- first
-            nativeCall    <- native
-            increasedCall <- increased
-            secondCall    <- second
-            dynamicCall   <- dynamic
-            discovered    <- Reflection
-                            .getAgentTypeFor(firstCall.metadata.agentId)
-                            .flatMap(_.toRight(GolemReflectError.Discovery("StatefulCounter ID was not found")))
-          } yield s"${agent.name}|${discovered.name}|${firstCall.value}|${nativeCall.value}|${increasedCall.value}|${secondCall.value}|${dynamicCall.value}"
+            firstCall      <- first
+            nativeCall     <- native
+            increasedCall  <- increased
+            secondCall     <- second
+            dynamicCall    <- dynamic
+            discoveredType <- discovered
+          } yield s"${agent.name}|${discoveredType.name}|${firstCall.value}|${nativeCall.value}|${increasedCall.value}|${secondCall.value}|${dynamicCall.value}"
           result.fold(error => s"error:$error", identity)
         }
     }

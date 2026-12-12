@@ -30,13 +30,13 @@ import type * as CoreTypes from "golem:core/types@2.0.0"
 
 export interface AgentHostClientShape {
   /** Mirrors optional agent-type discovery by name. */
-  readonly getAgentType: (name: string) => AgentHost.RegisteredAgentType | undefined
+  readonly getAgentType: (name: string) => Promise<AgentHost.RegisteredAgentType | undefined>
   /** Mirrors discovery of the deployed agent type that the type tag of an agent ID names. */
   readonly getAgentTypeByAgentId: (
     agentId: CoreTypes.AgentId,
-  ) => AgentHost.RegisteredAgentType | undefined
+  ) => Promise<AgentHost.RegisteredAgentType | undefined>
   /** Mirrors discovery of every visible agent type. */
-  readonly getAllAgentTypes: () => ReadonlyArray<AgentHost.RegisteredAgentType>
+  readonly getAllAgentTypes: () => Promise<ReadonlyArray<AgentHost.RegisteredAgentType>>
   /**
    * Mirrors `golem:api/host.getSelfMetadata`. Synchronous; errors
    * thrown by the host become Effect defects when wrapped at the call

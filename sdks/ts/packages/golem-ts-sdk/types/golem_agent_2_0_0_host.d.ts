@@ -5,16 +5,16 @@ declare module 'golem:agent/host@2.0.0' {
   /**
    * Gets all the registered agent types
    */
-  export function getAllAgentTypes(): RegisteredAgentType[];
+  export function getAllAgentTypes(): Promise<RegisteredAgentType[]>;
   /**
    * Get a specific registered agent type by name
    */
-  export function getAgentType(agentTypeName: string): RegisteredAgentType | undefined;
+  export function getAgentType(agentTypeName: string): Promise<RegisteredAgentType | undefined>;
   /**
    * Gets the deployed agent type that the type tag of an agent ID names. Returns `none`
    * when no deployed agent type has that tag.
    */
-  export function getAgentTypeByAgentId(agentId: AgentId): RegisteredAgentType | undefined;
+  export function getAgentTypeByAgentId(agentId: AgentId): Promise<RegisteredAgentType | undefined>;
   /**
    * @throws WebhookError
    */
@@ -25,7 +25,7 @@ declare module 'golem:agent/host@2.0.0' {
    * `input` is a value tree whose root encodes the constructor's parameter list.
    * @throws RpcError
    */
-  export function lookupAgentId(agentTypeName: string, input: SchemaValueTree): AgentId | undefined;
+  export function lookupAgentId(agentTypeName: string, input: SchemaValueTree): Promise<AgentId | undefined>;
   /**
    * @throws ConfigValueError
    */
@@ -77,7 +77,7 @@ declare module 'golem:agent/host@2.0.0' {
      * connection preserve the recorded incarnation during replay.
      * @throws RpcError
      */
-    static bindSelf(): [AgentId, WasmRpc];
+    static bindSelf(): Promise<[AgentId, WasmRpc]>;
     /**
      * Invokes a remote method with the given parameters, and awaits the result.
      * `input` encodes the method's parameter list. The returned result is

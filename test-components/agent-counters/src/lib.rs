@@ -669,7 +669,7 @@ impl ConstructorCalls for ConstructorCallsImpl {
     async fn new(name: String, self_call: bool) -> Self {
         let mut effect = CounterClient::upsert(format!("{name}-constructor-effect"));
         assert_eq!(effect.increment().await, 1);
-        let mut this = ConstructorCallsClient::bind_self().expect("bind constructor owner");
+        let mut this = ConstructorCallsClient::bind_self().await.expect("bind constructor owner");
         if self_call {
             this.increment().await;
             panic!("constructor self-call unexpectedly returned");

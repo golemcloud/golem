@@ -67,6 +67,7 @@ use golem_worker_executor::storage::keyvalue::fault_injecting::{
 };
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+use golem_worker_executor_test_utils::component_service_outage::ComponentServiceOutage;
 use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, EmulatedWorkerService, LastUniqueId,
     PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
@@ -110,6 +111,372 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
+
+macro_rules! agent_type_discovery_test {
+    ($name:ident, $scenario:literal, $lookup:literal) => {
+        #[test]
+        #[timeout("180s")]
+        async fn $name(
+            last_unique_id: &LastUniqueId,
+            deps: &WorkerExecutorTestDependencies,
+            #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+            _tracing: &Tracing,
+        ) -> anyhow::Result<()> {
+            agent_type_discovery_scenario($scenario, $lookup, last_unique_id, deps, guest).await
+        }
+    };
+}
+
+agent_type_discovery_test!(agent_type_discovery_live, "live", "all");
+agent_type_discovery_test!(
+    agent_type_discovery_pending_restart,
+    "pending-restart",
+    "all"
+);
+agent_type_discovery_test!(
+    agent_type_discovery_completed_restart,
+    "completed-restart",
+    "all"
+);
+agent_type_discovery_test!(agent_type_discovery_dropped, "dropped", "all");
+agent_type_discovery_test!(agent_type_named_live, "live", "named");
+agent_type_discovery_test!(agent_type_named_pending_restart, "pending-restart", "named");
+agent_type_discovery_test!(
+    agent_type_named_completed_restart,
+    "completed-restart",
+    "named"
+);
+agent_type_discovery_test!(agent_type_named_dropped, "dropped", "named");
+agent_type_discovery_test!(agent_type_by_id_live, "live", "by-id");
+agent_type_discovery_test!(agent_type_by_id_pending_restart, "pending-restart", "by-id");
+agent_type_discovery_test!(
+    agent_type_by_id_completed_restart,
+    "completed-restart",
+    "by-id"
+);
+agent_type_discovery_test!(agent_type_by_id_dropped, "dropped", "by-id");
+agent_type_discovery_test!(keyed_agent_lookup_live, "live", "keyed");
+agent_type_discovery_test!(
+    keyed_agent_lookup_pending_restart,
+    "pending-restart",
+    "keyed"
+);
+agent_type_discovery_test!(
+    keyed_agent_lookup_completed_restart,
+    "completed-restart",
+    "keyed"
+);
+agent_type_discovery_test!(keyed_agent_lookup_dropped, "dropped", "keyed");
+agent_type_discovery_test!(keyed_agent_lookup_end_receipt_live, "live", "keyed-end");
+agent_type_discovery_test!(
+    keyed_agent_lookup_end_receipt_pending_restart,
+    "pending-restart",
+    "keyed-end"
+);
+agent_type_discovery_test!(
+    keyed_agent_lookup_end_receipt_completed_restart,
+    "completed-restart",
+    "keyed-end"
+);
+agent_type_discovery_test!(
+    keyed_agent_lookup_end_receipt_dropped,
+    "dropped",
+    "keyed-end"
+);
+agent_type_discovery_test!(
+    keyed_agent_lookup_missing_end_restart,
+    "pending-restart",
+    "keyed-lost-end"
+);
+agent_type_discovery_test!(rpc_upsert_binding_live, "live", "rpc-upsert");
+agent_type_discovery_test!(
+    rpc_upsert_binding_pending_restart,
+    "pending-restart",
+    "rpc-upsert"
+);
+agent_type_discovery_test!(
+    rpc_upsert_binding_completed_restart,
+    "completed-restart",
+    "rpc-upsert"
+);
+agent_type_discovery_test!(rpc_upsert_binding_dropped, "dropped", "rpc-upsert");
+agent_type_discovery_test!(rpc_get_by_id_binding_live, "live", "rpc-get-by-id");
+agent_type_discovery_test!(
+    rpc_get_by_id_binding_pending_restart,
+    "pending-restart",
+    "rpc-get-by-id"
+);
+agent_type_discovery_test!(
+    rpc_get_by_id_binding_completed_restart,
+    "completed-restart",
+    "rpc-get-by-id"
+);
+agent_type_discovery_test!(rpc_get_by_id_binding_dropped, "dropped", "rpc-get-by-id");
+agent_type_discovery_test!(rpc_bind_self_binding_live, "live", "rpc-bind-self");
+agent_type_discovery_test!(
+    rpc_bind_self_binding_pending_restart,
+    "pending-restart",
+    "rpc-bind-self"
+);
+agent_type_discovery_test!(
+    rpc_bind_self_binding_completed_restart,
+    "completed-restart",
+    "rpc-bind-self"
+);
+agent_type_discovery_test!(rpc_bind_self_binding_dropped, "dropped", "rpc-bind-self");
+agent_type_discovery_test!(
+    rpc_bind_self_binding_missing_end_restart,
+    "pending-restart",
+    "rpc-bind-self-lost-end"
+);
+
+async fn agent_type_discovery_scenario(
+    scenario: &str,
+    lookup: &str,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let outage = Arc::new(ComponentServiceOutage::default());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::default().with_component_service_outage(&outage),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let dropping = scenario == "dropped";
+    let cancel: Option<PromiseId> = if dropping {
+        Some(
+            executor
+                .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+                .await?,
+        )
+    } else {
+        None
+    };
+    use golem_common::model::oplog::host_functions::HostFunctionName;
+    let binding_function = match lookup {
+        "rpc-upsert" => Some(HostFunctionName::GolemRpcWasmRpcUpsert),
+        "rpc-get-by-id" => Some(HostFunctionName::GolemRpcWasmRpcGetById),
+        "rpc-bind-self" | "rpc-bind-self-lost-end" => {
+            Some(HostFunctionName::GolemRpcWasmRpcBindSelf)
+        }
+        _ => None,
+    };
+    let refuse_lookup_end = matches!(lookup, "keyed-lost-end" | "rpc-bind-self-lost-end");
+    let hold_lookup_end = lookup == "keyed-end" || refuse_lookup_end || binding_function.is_some();
+    let lookup = if lookup == "rpc-bind-self-lost-end" {
+        "rpc-bind-self"
+    } else if lookup == "keyed-end" || refuse_lookup_end {
+        "keyed"
+    } else {
+        lookup
+    };
+    let before = outage.cached_metadata_fetches();
+    let (entered, release) = if hold_lookup_end {
+        executor.gate_next_oplog_function_end(
+            &worker.agent_id,
+            binding_function.unwrap_or(HostFunctionName::GolemAgentLookupAgentId),
+            refuse_lookup_end,
+        )
+    } else {
+        let gate = outage.gate_cached_metadata();
+        (gate.entered, gate.release)
+    };
+    let key = IdempotencyKey::fresh();
+    let args = data_value!(
+        cancel.clone(),
+        lookup.to_string(),
+        golem_schema::AgentId::new(worker.agent_id.as_uuid())
+    );
+    let function = match lookup {
+        "all" => "golem::agent::get_all_agent_types",
+        "named" => "golem::agent::get_agent_type",
+        "by-id" => "golem::agent::get_agent_type_by_agent_id",
+        "keyed" if hold_lookup_end => "golem::agent::lookup_agent_id",
+        "keyed" => "golem::rpc::wasm-rpc::resolve-agent-type",
+        "rpc-upsert" => "golem::rpc::wasm-rpc::upsert",
+        "rpc-get-by-id" => "golem::rpc::wasm-rpc::get-by-id",
+        "rpc-bind-self" => "golem::rpc::wasm-rpc::bind-self",
+        _ => unreachable!(),
+    };
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    let discovery = executor
+        .invocation(&component, "discover_agent_types_with_progress")
+        .on_agent(&worker)
+        .with_component_id()
+        .input(args.clone())?
+        .idempotency_key(&key)
+        .with_request_key()
+        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
+        .build()?;
+    executor.invoke_agent_session(discovery).await?;
+    within(
+        GATE_TIMEOUT,
+        "agent-type discovery reaches the lookup",
+        entered,
+    )
+    .await??;
+    output
+        .wait_for_stdout(
+            "agent-type discovery sibling task progressed\n",
+            GATE_TIMEOUT,
+        )
+        .await?;
+    executor.commit_oplog(&worker.agent_id).await?;
+    let admitted = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let method_start = admitted.method_starts("discover_agent_types_with_progress")[0].oplog_index;
+    let starts = admitted.starts_of(function);
+    assert_eq!(starts.len(), 1);
+    let original_start = starts[0].clone();
+    let PublicOplogEntry::Start(start) = &original_start.entry else {
+        unreachable!()
+    };
+    assert_eq!(start.invocation_id.map(|id| id.anchor), Some(method_start));
+    assert_eq!(
+        admitted.call(original_start.oplog_index).ends.len(),
+        usize::from(hold_lookup_end && !refuse_lookup_end),
+        "the End receipt gate holds observation after enqueue; the metadata gate holds before End"
+    );
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "sibling invocation progresses during discovery",
+            executor.invoke_and_await_agent_by_id(
+                &component,
+                &worker,
+                None,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 17u64),
+            ),
+        )
+        .await??
+        .into_typed::<u64>()?,
+        17u64
+    );
+    if let Some(cancel) = cancel {
+        executor
+            .complete_promise(&component.environment_id, &cancel, vec![])
+            .await?;
+        output
+            .wait_for_stdout("agent-type discovery future dropped\n", GATE_TIMEOUT)
+            .await?;
+        let result: Option<Vec<String>> = within(
+            GATE_TIMEOUT,
+            "dropped discovery returns before the retained lookup",
+            executor.invoke_and_await_agent_by_id(
+                &component,
+                &worker,
+                Some(&key),
+                "discover_agent_types_with_progress",
+                args.clone(),
+            ),
+        )
+        .await??
+        .into_typed()?;
+        assert_eq!(result, None);
+    }
+    let executor = if scenario == "pending-restart" {
+        executor.restart(Teardown::Drop).await?
+    } else {
+        executor
+    };
+    let _ = release.send(());
+    let result: Option<Vec<String>> = within(
+        GATE_TIMEOUT,
+        "agent-type discovery result",
+        executor.invoke_and_await_agent_by_id(
+            &component,
+            &worker,
+            Some(&key),
+            "discover_agent_types_with_progress",
+            args.clone(),
+        ),
+    )
+    .await??
+    .into_typed()?;
+    assert_eq!(result.is_some(), !dropping);
+    if let Some(types) = &result {
+        if lookup == "all" {
+            assert!(types.iter().any(|name| name == "SharedTally"));
+        } else if lookup == "keyed" || lookup.starts_with("rpc-") {
+            assert_eq!(types, &[worker.agent_id.as_uuid().to_string()]);
+        } else {
+            assert_eq!(types, &["SharedTally".to_string()]);
+        }
+    }
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&history).assert_settled();
+    assert_eq!(history.starts_of(function), vec![&original_start]);
+    let call = history.call(original_start.oplog_index);
+    assert_eq!(call.ends.len(), 1);
+    let call = if lookup == "keyed" {
+        let prelude = history.starts_of("golem::rpc::wasm-rpc::resolve-agent-type");
+        assert_eq!(prelude.len(), 1);
+        let call = history.call(prelude[0].oplog_index);
+        assert_eq!(call.ends.len(), 1);
+        assert!(call.deliveries.is_empty());
+        assert!(call.discards.is_empty());
+        assert!(call.cancellations.is_empty());
+        let starts = history.starts_of("golem::agent::lookup_agent_id");
+        assert_eq!(starts.len(), 1);
+        let PublicOplogEntry::Start(start) = &starts[0].entry else {
+            unreachable!()
+        };
+        assert_eq!(start.invocation_id.map(|id| id.anchor), Some(method_start));
+        let call = history.call(starts[0].oplog_index);
+        assert_eq!(call.ends.len(), 1);
+        call
+    } else {
+        call
+    };
+    assert_eq!(call.deliveries.len(), usize::from(!dropping));
+    assert_eq!(call.discards.len(), usize::from(dropping));
+    assert!(call.cancellations.is_empty());
+    let attempts = before
+        + usize::from(!matches!(lookup, "rpc-get-by-id" | "rpc-bind-self"))
+        + usize::from(scenario == "pending-restart" && !hold_lookup_end);
+    assert_eq!(outage.cached_metadata_fetches(), attempts);
+    if scenario == "completed-restart" || dropping {
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_agent_by_id(
+                    &component,
+                    &worker,
+                    None,
+                    "read_total",
+                    data_value!()
+                )
+                .await?
+                .into_typed::<u64>()?,
+            17
+        );
+        let replayed: Option<Vec<String>> = executor
+            .invoke_and_await_agent_by_id(
+                &component,
+                &worker,
+                Some(&key),
+                "discover_agent_types_with_progress",
+                args,
+            )
+            .await?
+            .into_typed()?;
+        assert_eq!(replayed, result);
+        assert_eq!(outage.cached_metadata_fetches(), attempts);
+    }
+    Ok(())
+}
 
 macro_rules! webhook_creation_test {
     ($name:ident, $scenario:literal) => {

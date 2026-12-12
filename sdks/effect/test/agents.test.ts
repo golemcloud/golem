@@ -68,9 +68,9 @@ describe("Agents — metadata", () => {
     const ThrowingAgentHost = Layer.succeed(
       AgentHostClient,
       AgentHostClient.of({
-        getAgentType: (() => undefined) as never,
-        getAgentTypeByAgentId: (() => undefined) as never,
-        getAllAgentTypes: (() => []) as never,
+        getAgentType: (async () => undefined) as never,
+        getAgentTypeByAgentId: (async () => undefined) as never,
+        getAllAgentTypes: (async () => []) as never,
         getSelfMetadata: () => {
           throw new Error("nope")
         },

@@ -254,7 +254,7 @@ async fn cleanup_after_terminal_keeps_live_permit_until_event_is_consumed() {
 /// Builds a live-armed [`CompletionDelivery`] over the given oplog, exactly as
 /// [`AccessTerminalGuard::take_completion_delivery`] produces one for a persisted live call
 /// whose `End` is already durable.
-async fn live_delivery_token(
+pub(in crate::durable_host) async fn live_delivery_token(
     oplog: Arc<InMemoryOplog>,
     permit_counter: Arc<AtomicUsize>,
     cleanup_tx: mpsc::UnboundedSender<DropEvent>,
@@ -1460,7 +1460,7 @@ async fn marker_gated_preparation_keeps_tail_activity_until_delivery() {
 /// permit, so a test can hold the terminal or marker append open and observe what is (not) visible
 /// meanwhile.
 #[derive(Debug)]
-pub(super) struct InMemoryOplog {
+pub(in crate::durable_host) struct InMemoryOplog {
     entries: Arc<tokio::sync::Mutex<Vec<OplogEntry>>>,
     end_gate: Option<(mpsc::UnboundedSender<()>, Arc<tokio::sync::Semaphore>)>,
     next_reserved: Arc<std::sync::atomic::AtomicU64>,
@@ -1472,7 +1472,7 @@ pub(super) struct InMemoryOplog {
 }
 
 impl InMemoryOplog {
-    pub(super) fn new() -> Self {
+    pub(in crate::durable_host) fn new() -> Self {
         Self {
             entries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             end_gate: None,

@@ -21,12 +21,13 @@ method-only, discovered, or fully dynamic client with `getById`.
 
 ```scala
 import golem.reflection.Reflection
+import golem.concurrent.Implicits.global
 
-val target = Reflection.getAgentType("CounterAgent").flatMap(
-  _.toRight(golem.reflection.GolemReflectError.Discovery("CounterAgent is unavailable"))
+val target = Reflection.getAgentType("CounterAgent").map(
+  _.flatMap(_.toRight(golem.reflection.GolemReflectError.Discovery("CounterAgent is unavailable")))
 )
-val method = target.flatMap(
-  _.method("add").toRight(golem.reflection.GolemReflectError.Discovery("add is unavailable"))
+val method = target.map(
+  _.flatMap(_.method("add").toRight(golem.reflection.GolemReflectError.Discovery("add is unavailable")))
 )
 ```
 
@@ -45,8 +46,8 @@ as decimal strings. These
 strings reject `+`, leading zeroes, `-0`, and overflow. Capabilities, futures,
 and streams cannot be packed or unpacked as reflected JSON and project to an
 unsatisfiable reflection JSON Schema.
-`getAgentType` returns `Right(None)` for a missing type and reserves `Left` for
-discovery or decoding failures. The returned schemas are an immutable snapshot;
+`getAgentType` returns a `Future` with `Right(None)` for a missing type and reserves
+`Left` for discovery or decoding failures. The returned schemas are an immutable snapshot;
 call discovery again when a newer deployment must be observed.
 
 ## Use discovered clients
@@ -72,7 +73,7 @@ and manually construct the positional record:
 import golem.reflection.DynamicAgentClient
 import golem.schema.SchemaValue
 
-val call = DynamicAgentClient.getById(agentId) match {
+val call = DynamicAgentClient.getById(agentId).flatMap {
   case Left(error)   => Future.successful(Left(error))
   case Right(client) =>
     client.method("add").invokeValue(
@@ -175,8 +176,8 @@ val add = methods.method(
   OutputCodec.single[Int]
 )
 
-val counter = methods.getById(existingId) // Either[GolemReflectError, CallerCodecAgentClient]
-val result = counter match {
+val counter = methods.getById(existingId) // Future[Either[GolemReflectError, CallerCodecAgentClient]]
+val result = counter.flatMap {
   case Left(error)   => Future.successful(Left(error))
   case Right(client) => client.method(add).invoke(5)
 }

@@ -72,12 +72,11 @@ final class AgentClientDefinition[Capability <: AgentClientCapability, Construct
    */
   def getById(agentId: AgentId)(implicit
     canBind: CanBindAgentClient[Capability]
-  ): Either[GolemReflectError, CallerCodecAgentClient] =
+  ): Future[Either[GolemReflectError, CallerCodecAgentClient]] =
     contractName
-      .map(Right(_))
+      .map(name => Future.successful(Right(name)))
       .getOrElse(Transport.typeNameOf(agentId))
-      .flatMap(Transport.getById(_, agentId))
-      .map(new CallerCodecAgentClient(_))
+      .map(_.flatMap(Transport.getById(_, agentId)).map(new CallerCodecAgentClient(_)))
 }
 
 object AgentClientDefinition {

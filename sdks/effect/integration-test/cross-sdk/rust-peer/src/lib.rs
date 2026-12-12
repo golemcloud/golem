@@ -51,7 +51,7 @@ impl RustPeer for RustPeerImpl {
     }
     async fn reflected_ts_agent(&self) -> String {
         let result = async {
-            let agent_type = get_agent_type("TsPeer")?;
+            let agent_type = get_agent_type("TsPeer").await?;
             let client = agent_type.client().upsert_json(
                 &serde_json::json!({ "name": format!("rust-reflected-{}", self.name) }),
             )?;
@@ -62,7 +62,7 @@ impl RustPeer for RustPeerImpl {
             let before_native = count.invoke_value(empty.clone()).await?;
             mark.invoke_value(empty.clone()).await?;
             let after_json = count.invoke_json(&serde_json::json!({})).await?;
-            let discovered = get_agent_type_for(&before_json.metadata.agent_id)?;
+            let discovered = get_agent_type_for(&before_json.metadata.agent_id).await?;
             let rebound = discovered
                 .client()
                 .get_by_id(&before_json.metadata.agent_id)?;
@@ -70,7 +70,7 @@ impl RustPeer for RustPeerImpl {
                 .method("scheduledCount")?
                 .invoke_value(empty.clone())
                 .await?;
-            let dynamic = DynamicAgentClient::from_agent_id(&before_json.metadata.agent_id)?;
+            let dynamic = DynamicAgentClient::from_agent_id(&before_json.metadata.agent_id).await?;
             let dynamic_count = dynamic.method("scheduledCount").invoke_value(empty).await?;
             Ok::<_, GolemReflectError>(format!(
                 "{}|{}|{}|{:?}|{}|{:?}|{:?}",
@@ -94,7 +94,7 @@ impl RustPeer for RustPeerImpl {
         let result: Result<String, GolemReflectError> = async {
             let tenant = format!("principal-rust-{}", self.name);
             let owner = PrincipalRef::new("https://cross-sdk.example", "rust");
-            let agent_type = get_agent_type("TsPrincipalPeer")?;
+            let agent_type = get_agent_type("TsPrincipalPeer").await?;
             let reflected = agent_type.client().upsert_json(&serde_json::json!({
                 "tenant": tenant,
                 "owner": { "issuer": owner.issuer(), "subject": owner.subject() },
@@ -128,7 +128,8 @@ impl RustPeer for RustPeerImpl {
                 .invoke(&EmptyAgentInput {})
                 .await?;
             let method_call = method_only
-                .get_by_id(&host_id)?
+                .get_by_id(&host_id)
+                .await?
                 .method::<EmptyAgentInput, String>("value")?
                 .invoke(&EmptyAgentInput {})
                 .await?;

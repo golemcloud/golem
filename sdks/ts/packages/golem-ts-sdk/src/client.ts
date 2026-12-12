@@ -226,7 +226,7 @@ export interface RemoteClientFactory<
    * self-calls reentrant or bypass method permissions. A different client type throws
    * an error. Replay preserves the recorded incarnation.
    */
-  bindSelf(options?: RemoteClientOptions): RemoteClient<Methods>;
+  bindSelf(options?: RemoteClientOptions): Promise<RemoteClient<Methods>>;
   /**
    * Address the keyed agent of these constructor parameters, and create it when it is missing.
    * Host failures throw a {@link RemoteCallError}.
@@ -352,8 +352,8 @@ function defineAgentClientImpl(spec: {
   const methodCodecs = compileRemoteMethods(spec.methods);
   return Object.freeze({
     methods: spec.methods,
-    getById: (agentId: AgentId, options?: RemoteClientOptions) => {
-      const registered = getAgentTypeByAgentId(AgentId.toWit(agentId));
+    getById: async (agentId: AgentId, options?: RemoteClientOptions) => {
+      const registered = await getAgentTypeByAgentId(AgentId.toWit(agentId));
       if (registered === undefined) {
         throw new RemoteCallError(`Failed to connect to remote agent ${agentId.toString()}`, {
           tag: 'not-found',
@@ -618,7 +618,7 @@ export function buildAgentClientSurface<
     const durableClient = (remote: RemoteAgentHandle, options?: RemoteClientOptions) =>
       createRemoteClient<Methods, 'durable'>(methodCodecs, 'durable', remote, options);
     client = {
-      bindSelf: (options) => durableClient(bindSelfRemoteAgent(def.name), options),
+      bindSelf: async (options) => durableClient(await bindSelfRemoteAgent(def.name), options),
       upsert: (id, options) => upsert(id, options) as RemoteClient<Methods>,
       create: async (id, options = {}) => {
         const config = options.config

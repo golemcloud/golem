@@ -292,7 +292,7 @@ TsPeer.implement({
       }
     },
     async reflectedEffectAgent() {
-      const agentType = reflection.getAgentType("EffectSnapshotFixture")
+      const agentType = await reflection.getAgentType("EffectSnapshotFixture")
       if (!agentType) return "missing-snapshot-fixture"
       const client = agentType.client.upsert({ tenant: `ts-reflected-${this.name}` })
       const value = client.method("value")
@@ -302,7 +302,7 @@ TsPeer.implement({
       await client.method("add").invokeJson({ by: 1 })
       const afterJson = await value.invokeJson({})
       const agentId = AgentId.parse(beforeJson.metadata.agentId)
-      const discovered = reflection.getAgentTypeByAgentId(agentId)
+      const discovered = await reflection.getAgentTypeByAgentId(agentId)
       if (!discovered || !value.definition.output) return "missing-reflected-output"
       const rebound = await discovered.client.getById(agentId)
       const reboundValue = await rebound.method("value").invokeValue(empty)
@@ -318,7 +318,7 @@ TsPeer.implement({
       const owner = new PrincipalRef("https://cross-sdk.example", "ts-peer")
       const typed = TsPrincipalPeer.client.upsert({ tenant, owner })
       const complete = await typed.value()
-      const discovered = reflection.getAgentType("TsPrincipalPeer")
+      const discovered = await reflection.getAgentType("TsPrincipalPeer")
       if (!discovered) return "missing-principal-type"
       const reflected = await discovered.client
         .upsert({ tenant, owner: owner.toJSON() })
@@ -335,7 +335,7 @@ TsPeer.implement({
       return `${complete}|${reflected.value}|${completeById}|${reflectedById.value}`
     },
     async reflectedConfigRoundTrip() {
-      const agentType = reflection.getAgentType("EffectFixture")
+      const agentType = await reflection.getAgentType("EffectFixture")
       if (!agentType) return "missing-config-type"
       const tenant = `config-${this.name}`
       const prefix = `initial-${this.name}`
@@ -460,7 +460,7 @@ TsPeer.implement({
       return EffectSnapshotFixture.upsert(tenant).value()
     },
     async schemaNodesThroughEffect({ tenant }) {
-      const type = reflection.getAgentType("EffectSchemaFixture")
+      const type = await reflection.getAgentType("EffectSchemaFixture")
       if (!type || type.mode !== "durable") return "missing-schema-fixture"
       const client = type.client.upsert({ tenant })
       const invoke = (name: string, value: unknown) =>

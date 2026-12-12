@@ -180,7 +180,7 @@ export const TestAgentImpl = TestAgent.implement({
       const finalAgentId = first.metadata.agentId;
 
       try {
-        await EphemeralReuseContract.getById(finalAgentId).capture();
+        await (await EphemeralReuseContract.getById(finalAgentId)).capture();
         throw new Error("ephemeral agent identity was unexpectedly reusable");
       } catch (error) {
         if (!isRemoteCallError(error)) throw error;
@@ -199,8 +199,8 @@ export const TestAgentImpl = TestAgent.implement({
     },
     async reflectionDiscoveryTest() {
       const targetName = `reflection-${this.id}`;
-      const allTypes = getAllAgentTypes();
-      const reflected = getReflectedAgentType("Counter");
+      const allTypes = await getAllAgentTypes();
+      const reflected = await getReflectedAgentType("Counter");
       if (!reflected) throw new Error("Counter was not discovered");
 
       const method = reflected.method("get_value");
@@ -224,7 +224,7 @@ export const TestAgentImpl = TestAgent.implement({
       }
 
       const concreteAgentId = await firstClient.agentId();
-      const byAgentId = getAgentTypeByAgentId(concreteAgentId);
+      const byAgentId = await getAgentTypeByAgentId(concreteAgentId);
       if (!byAgentId) {
         throw new Error("existing Counter type was not resolved");
       }
@@ -246,12 +246,12 @@ export const TestAgentImpl = TestAgent.implement({
         firstValue: first.value,
         secondValue: second.value,
         missingName:
-          getReflectedAgentType("MissingReflectionAgent") === undefined,
+          (await getReflectedAgentType("MissingReflectionAgent")) === undefined,
         missingAgentId: missingAgentIdResult,
       };
     },
     async reflectedEphemeralTest() {
-      const reflected = getReflectedAgentType("EphemeralSingleUseAgent");
+      const reflected = await getReflectedAgentType("EphemeralSingleUseAgent");
       if (!reflected || reflected.mode !== "ephemeral") {
         throw new Error(
           "EphemeralSingleUseAgent was not discovered as ephemeral",

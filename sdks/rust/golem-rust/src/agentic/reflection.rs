@@ -580,39 +580,43 @@ impl AgentType {
 
     /// Gets the ID of the keyed agent of this type and constructor value, or `None` when no
     /// such agent exists. Never creates the agent.
-    pub fn lookup_agent_id_value(
+    pub async fn lookup_agent_id_value(
         &self,
         constructor: SchemaValue,
     ) -> Result<Option<AgentId>, GolemReflectError> {
         self.constructor_input.validate_value(&constructor)?;
-        super::identity::lookup(self.name(), &constructor)
+        super::identity::lookup(self.name(), &constructor).await
     }
 
     #[cfg(feature = "json")]
-    pub fn lookup_agent_id_json(
+    pub async fn lookup_agent_id_json(
         &self,
         constructor: &serde_json::Value,
     ) -> Result<Option<AgentId>, GolemReflectError> {
         self.lookup_agent_id_value(self.constructor_input.pack_json(constructor)?)
+            .await
     }
 }
 
-pub fn get_all_agent_types() -> Result<Vec<AgentType>, GolemReflectError> {
+pub async fn get_all_agent_types() -> Result<Vec<AgentType>, GolemReflectError> {
     host::get_all_agent_types()
+        .await
         .into_iter()
         .map(AgentType::from_registered)
         .collect()
 }
 
-pub fn get_agent_type(name: &str) -> Result<AgentType, GolemReflectError> {
-    let registered = host::get_agent_type(name)
+pub async fn get_agent_type(name: &str) -> Result<AgentType, GolemReflectError> {
+    let registered = host::get_agent_type(name.to_string())
+        .await
         .ok_or_else(|| GolemReflectError::AgentTypeNotFound(name.to_string()))?;
     AgentType::from_registered(registered)
 }
 
 /// Gets the deployed agent type that the type tag of `agent_id` names.
-pub fn get_agent_type_for(agent_id: &AgentId) -> Result<AgentType, GolemReflectError> {
+pub async fn get_agent_type_for(agent_id: &AgentId) -> Result<AgentType, GolemReflectError> {
     let registered = host::get_agent_type_by_agent_id(agent_id.into())
+        .await
         .ok_or_else(|| GolemReflectError::AgentTypeNotFound(agent_id.uuid.to_string()))?;
     AgentType::from_registered(registered)
 }
@@ -1036,8 +1040,8 @@ pub struct DynamicAgentClient {
 impl DynamicAgentClient {
     /// Connects to the existing agent with the given ID, whatever its type. Never creates the
     /// agent.
-    pub fn from_agent_id(agent_id: &AgentId) -> Result<Self, GolemReflectError> {
-        let transport = RpcTransport::get_by_id_of_any_type(agent_id)?;
+    pub async fn from_agent_id(agent_id: &AgentId) -> Result<Self, GolemReflectError> {
+        let transport = RpcTransport::get_by_id_of_any_type(agent_id).await?;
         Ok(Self {
             transport: Rc::new(transport),
             agent_id: agent_id.clone(),
@@ -1430,10 +1434,15 @@ impl RpcTransport {
 
     /// An ID whose type tag names no deployed agent type is
     /// [`GolemReflectError::RemoteNotFound`], like an unknown ID.
-    fn get_by_id_of_any_type(agent_id: &AgentId) -> Result<Self, GolemReflectError> {
-        let registered = host::get_agent_type_by_agent_id(agent_id.into()).ok_or_else(|| {
-            GolemReflectError::RemoteNotFound(format!("agent `{}` was not found", agent_id.uuid))
-        })?;
+    async fn get_by_id_of_any_type(agent_id: &AgentId) -> Result<Self, GolemReflectError> {
+        let registered = host::get_agent_type_by_agent_id(agent_id.into())
+            .await
+            .ok_or_else(|| {
+                GolemReflectError::RemoteNotFound(format!(
+                    "agent `{}` was not found",
+                    agent_id.uuid
+                ))
+            })?;
         Self::get_by_id(&registered.agent_type.type_name, agent_id)
     }
 
@@ -2636,10 +2645,13 @@ impl MethodOnlyAgentClientDefinition {
 
     /// Connects to the existing agent with the given ID, whatever its type. Never creates the
     /// agent.
-    pub fn get_by_id(&self, agent_id: &AgentId) -> Result<TypedAgentClient, GolemReflectError> {
+    pub async fn get_by_id(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<TypedAgentClient, GolemReflectError> {
         Ok(TypedAgentClient {
             definition: self.data.clone(),
-            transport: Rc::new(RpcTransport::get_by_id_of_any_type(agent_id)?),
+            transport: Rc::new(RpcTransport::get_by_id_of_any_type(agent_id).await?),
         })
     }
 }

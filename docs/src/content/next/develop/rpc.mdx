@@ -720,8 +720,9 @@ Every durable client returns the ID of its agent. If we know the **agent ID** of
   <Tabs.Tab>
     ```scala
     import golem.AgentId
+    import scala.concurrent.Future
 
-    def sameAgent(agentId: AgentId): WeatherAgentRemote =
+    def sameAgent(agentId: AgentId): Future[WeatherAgentRemote] =
       WeatherAgentClient.getById(agentId)
     ```
 

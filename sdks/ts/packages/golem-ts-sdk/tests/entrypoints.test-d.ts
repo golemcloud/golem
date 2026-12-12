@@ -72,22 +72,21 @@ agentId.client;
 // @ts-expect-error agent IDs do not expose their constructor parameters
 agentId.parts;
 // @ts-expect-error reflected agent types no longer name the implementing component
-getAgentType('ExampleAgent')!.implementedBy;
+(await getAgentType('ExampleAgent'))!.implementedBy;
 // @ts-expect-error getById returns the client at once
-getAgentType('ExampleAgent')!.client.getById(agentId) satisfies Promise<unknown>;
-getAgentType('ExampleAgent')!
+(await getAgentType('ExampleAgent'))!.client.getById(agentId) satisfies Promise<unknown>;
+(await getAgentType('ExampleAgent'))!
   .client.upsert({ name: 'example' })
   .agentId() satisfies Promise<AgentId>;
 
 const definition = defineAgentClient({
   methods: { ping: method({ input: { message: z.string() }, returns: z.string() }) },
 });
-definition.getById(agentId).ping({ message: 'hello' });
-// @ts-expect-error getById returns the client at once
+(await definition.getById(agentId)).ping({ message: 'hello' });
 definition.getById(agentId) satisfies Promise<unknown>;
 // @ts-expect-error method-only clients address agents by ID only
 definition.upsert;
-DynamicAgentClient.getById(agentId).method('ping').invokeValue(v.record([]));
+(await DynamicAgentClient.getById(agentId)).method('ping').invokeValue(v.record([]));
 // @ts-expect-error dynamic clients are only connected through getById
 new DynamicAgentClient(agentId);
 

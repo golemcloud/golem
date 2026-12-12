@@ -553,6 +553,109 @@ where
     }
 }
 
+pub(super) async fn start_rpc_binding_access<U, Ctx, F>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    invocation_id: crate::durable_host::concurrent::InvocationIdSource,
+    request: F::Req,
+    target_agent_id: &AgentId,
+    with_agent_authority: bool,
+) -> anyhow::Result<(
+    DurableCallSession<F, NotCancellable>,
+    Arc<InvocationContextSpan>,
+    F::Req,
+    super::UndeliveredRpcBinding,
+)>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+    F: golem_common::model::oplog::payload::HostPayloadPair,
+    F::Req: Clone,
+{
+    let started = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        let invocation = ctx.state.invocation_state();
+        SpanStarted {
+            span_id: SpanId::generate(),
+            trace_id: invocation.invocation_context.trace_id.clone(),
+            trace_states: invocation.invocation_context.trace_states.clone(),
+            parent_span_id: Some(invocation.current_span_id.clone()),
+            links: Vec::new(),
+            started_at: golem_common::model::Timestamp::now_utc(),
+            attributes: AttributeMap(BTreeMap::from([
+                (
+                    "name".to_string(),
+                    AttributeValue::String("rpc-connection".to_string()),
+                ),
+                (
+                    "target_agent_id".to_string(),
+                    AttributeValue::String(target_agent_id.to_string()),
+                ),
+            ])),
+            kind: SpanKind::Client,
+        }
+    });
+    let options = crate::durable_host::concurrent::AccessClaimOptions {
+        invocation_id,
+        ..Default::default()
+    };
+    let function_type = rpc_connection_function_type(with_agent_authority);
+    let mut handle = if with_agent_authority {
+        let request = request.clone();
+        let started = started.clone();
+        DurableCallSession::<F, NotCancellable>::start_access_with_agent_authority_and_indexed_request(
+            accessor, accessor.getter(), function_type, options,
+            move |_, _| Ok((request, Some(started))),
+        ).await?
+    } else {
+        DurableCallSession::<F, NotCancellable>::start_access_with_options_and_span(
+            accessor,
+            accessor.getter(),
+            function_type,
+            options,
+            request.clone(),
+            started.clone(),
+        )
+        .await?
+    };
+    let setup = async {
+        let (span, recorded) = if handle.is_live() {
+            let span = with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                let parent = ctx.state.invocation_state().current_span_id.clone();
+                install_embedded_span(ctx, &started, &parent)
+            })?;
+            (span, request)
+        } else {
+            let recorded = handle
+                .recorded_request_access(accessor, accessor.getter())
+                .await?;
+            let started = handle
+                .recorded_span_started_access(accessor, accessor.getter())
+                .await?
+                .ok_or_else(|| {
+                    WorkerExecutorError::unexpected_oplog_entry(
+                        handle.start_index(),
+                        "RPC connection Start carrying span_started",
+                        "RPC connection Start without span metadata",
+                    )
+                })?;
+            let span = with_import_access(accessor, |mut access| {
+                restore_embedded_span(access.get(), &started)
+            })?;
+            (span, recorded)
+        };
+        let ownership = with_import_access(accessor, |mut access| {
+            super::UndeliveredRpcBinding::new(access.get(), span.span_id().clone())
+        });
+        Ok::<_, anyhow::Error>((span, recorded, ownership))
+    }
+    .await;
+    match setup {
+        Ok((span, recorded, ownership)) => Ok((handle, span, recorded, ownership)),
+        Err(error) => Err(handle.trap(error)),
+    }
+}
+
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub fn outbound_agent_method_target(
         &mut self,

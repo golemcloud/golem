@@ -1425,7 +1425,7 @@ mod tests {
         let _ = ConfigAgentClient::create(Default::default()).await?;
         let _ = ConfigAgentClient::get_by_id(agent_id)?;
         let _ = ConfigAgentClient::upsert();
-        let _ = ConfigAgentClient::bind_self()?;
+        let _ = ConfigAgentClient::bind_self().await?;
         Ok(())
     }
 

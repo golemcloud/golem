@@ -15,7 +15,7 @@ impl PlannerAgent for PlannerAgentImpl {
     SlackAgent::upsert("ops".into())? //@
       .trigger_post(facts.summary.clone()).await?; //@
     // discover agents, their methods, and available tools:
-    let agents = reflection::get_all_agent_types()?.iter() //@
+    let agents = reflection::get_all_agent_types().await?.iter() //@
       .map(|a| format!("{}: {}", a.name(), a.methods().iter() //@
         .map(|m| m.name()).collect::<Vec<_>>().join(", "))) //@
       .collect();

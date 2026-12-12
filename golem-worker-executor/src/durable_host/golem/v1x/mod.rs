@@ -18,6 +18,7 @@ use crate::durable_host::InternalRetryResult;
 use crate::durable_host::authorization::targets::agent_worker_target;
 use crate::durable_host::concurrent::CallReplayOutcome;
 use crate::durable_host::concurrent::DurableCallSession;
+use crate::durable_host::concurrent::DurableContext;
 use crate::durable_host::concurrent::NotCancellable;
 use crate::durable_host::concurrent::ResolvedCall;
 use crate::durable_host::durability::HostFailureKind;
@@ -133,33 +134,35 @@ fn classify_worker_executor_error(err: &WorkerExecutorError) -> HostFailureKind 
 /// agent type that the ID's tag names, so a caller without permission cannot tell whether the
 /// agent exists. `None` when the agent does not exist and its tag names no deployed agent type.
 pub(crate) async fn resolve_agent_owner<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
+    ctx: &mut (impl DurableContext<Ctx> + Send),
     agent_id: &AgentId,
 ) -> Result<Option<AgentOwnerPattern>, WorkerExecutorError> {
-    let environment_id = ctx.owned_agent_id.environment_id;
-    let (component_id, agent_type) = if agent_id == ctx.agent_id() {
-        (
-            ctx.owner_component_metadata().id,
-            ctx.public_state
-                .worker()
-                .get_initial_worker_metadata()
-                .agent_type_name,
-        )
+    let (environment_id, self_id, self_component, self_type, workers, agent_types) =
+        ctx.with_ctx(|ctx| {
+            (
+                ctx.owned_agent_id.environment_id,
+                *ctx.agent_id(),
+                ctx.owner_component_metadata().id,
+                ctx.public_state
+                    .worker()
+                    .get_initial_worker_metadata()
+                    .agent_type_name,
+                ctx.state.worker_service.clone(),
+                ctx.state.agent_types_service.clone(),
+            )
+        });
+    let (component_id, agent_type) = if agent_id == &self_id {
+        (self_component, self_type)
     } else {
         let owned_agent_id = OwnedAgentId::new(environment_id, agent_id);
-        match ctx.state.worker_service.get(&owned_agent_id).await? {
+        match workers.get(&owned_agent_id).await? {
             Some(metadata) => (
                 metadata.initial_worker_metadata.component_id,
                 metadata.initial_worker_metadata.agent_type_name,
             ),
             None => {
                 let registered = match agent_id.type_id() {
-                    Some(type_id) => {
-                        ctx.state
-                            .agent_types_service
-                            .get_by_type_id(environment_id, type_id)
-                            .await?
-                    }
+                    Some(type_id) => agent_types.get_by_type_id(environment_id, type_id).await?,
                     None => None,
                 };
                 let Some(registered) = registered else {
@@ -184,18 +187,22 @@ pub(crate) async fn resolve_agent_owner<Ctx: WorkerCtx>(
 
 /// The metadata of a component of the caller's environment.
 pub(super) async fn component_owner<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
+    ctx: &mut (impl DurableContext<Ctx> + Send),
     component_id: ComponentId,
 ) -> Result<golem_service_base::model::component::Component, WorkerExecutorError> {
-    let component = if component_id == ctx.owner_component_metadata().id {
-        ctx.owner_component_metadata().clone()
+    let (owner_component, component_service, environment_id) = ctx.with_ctx(|ctx| {
+        (
+            ctx.owner_component_metadata().clone(),
+            ctx.state.component_service.clone(),
+            ctx.owned_agent_id.environment_id,
+        )
+    });
+    let component = if component_id == owner_component.id {
+        owner_component
     } else {
-        ctx.state
-            .component_service
-            .get_metadata(component_id, None)
-            .await?
+        component_service.get_metadata(component_id, None).await?
     };
-    if component.environment_id != ctx.owned_agent_id.environment_id {
+    if component.environment_id != environment_id {
         return Err(WorkerExecutorError::invalid_request(
             "The component does not belong to the caller's environment",
         ));

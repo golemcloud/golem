@@ -99,4 +99,7 @@ pub use drop_events::*;
 pub use replay::*;
 
 #[cfg(test)]
+pub(super) use tests::{InMemoryOplog, live_delivery_token};
+
+#[cfg(test)]
 mod tests;

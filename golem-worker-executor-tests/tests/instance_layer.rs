@@ -93,7 +93,9 @@ use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, TestDsl, within};
 use golem_worker_executor::durable_host::{
     DurableWorkerCtx, DurableWorkerCtxView, TestEntityBoundaryClaim, TestReplayEvent,
 };
-use golem_worker_executor::preview2::golem::agent::host::{ConfigValueError, Host as AgentHost};
+use golem_worker_executor::preview2::golem::agent::host::{
+    ConfigValueError, Host as AgentHost, HostWithStore as AgentHostWithStore,
+};
 use golem_worker_executor::preview2::golem::permissions::types::WalletCard;
 use golem_worker_executor::preview2::golem::permissions::{derive, types, wallet};
 use golem_worker_executor::preview2::golem_api_1_x::host::Host as GolemApiHost;
@@ -130,7 +132,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use uuid::Uuid;
-use wasmtime::component::{Instance, Resource};
+use wasmtime::component::{HasSelf, Instance, Resource};
 use wasmtime::{Store, StoreMemory};
 use wasmtime_wasi::p2::bindings::filesystem::preopens::Host as PreopensHost;
 
@@ -5167,11 +5169,17 @@ async fn entity_agent_config_uses_owner_component_declarations(
                         assert_eq!(config, 7_i32.to_value());
                     }
 
-                    let agent_type = AgentHost::get_agent_type(
-                        store.data_mut().durable_ctx_mut(),
-                        "LocalConfigAgent".to_string(),
-                    )
-                    .await?;
+                    let agent_type = store
+                        .run_concurrent(async |accessor| {
+                            let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+                            <HasSelf<DurableWorkerCtx<TestWorkerCtx>> as AgentHostWithStore<TestWorkerCtx>>::get_agent_type(
+                                &accessor,
+                                "LocalConfigAgent".to_string(),
+                            )
+                            .await
+                        })
+                        .await
+                        .map_err(anyhow::Error::from)??;
                     assert!(agent_type.is_some());
                     let ctx = store.data().durable_ctx();
                     assert_eq!(ctx.entity_invocation_scope().unwrap(), &scope_before,

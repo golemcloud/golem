@@ -15,7 +15,7 @@ mod recipe {
     use test_r::test;
 
     async fn search_dynamically() -> Result<Value, GolemReflectError> {
-        let agent_type = get_agent_type("SearchAgent")?;
+        let agent_type = get_agent_type("SearchAgent").await?;
         if agent_type.mode() != AgentMode::Durable {
             return Err(GolemReflectError::InvalidType(
                 "SearchAgent must be durable".to_string(),
@@ -29,9 +29,11 @@ mod recipe {
         method.input().validate_value(&input)?;
 
         let agent_id = agent_type
-            .lookup_agent_id_json(&json!({ "tenant": "docs" }))?
+            .lookup_agent_id_json(&json!({ "tenant": "docs" }))
+            .await?
             .ok_or_else(|| GolemReflectError::RemoteNotFound("SearchAgent(docs)".to_string()))?;
-        let result = match DynamicAgentClient::from_agent_id(&agent_id)?
+        let result = match DynamicAgentClient::from_agent_id(&agent_id)
+            .await?
             .method(method.name())
             .invoke_value(input)
             .await

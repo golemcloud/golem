@@ -17,10 +17,12 @@
 package golem
 
 import golem.host.js.JsEnvironmentId
+import zio.ZIO
 import zio.test._
 
 import scala.concurrent.Promise
 import scala.scalajs.js
+import scala.scalajs.js.JSConverters._
 
 object HostApiCompileSpec extends ZIOSpecDefault {
 
@@ -149,6 +151,44 @@ object HostApiCompileSpec extends ZIOSpecDefault {
       assertTrue(rat.typeName == "my-agent")
     },
 
+    test("agent enumeration waits for the host and maps the returned types") {
+      import golem.concurrent.Implicits.global
+
+      val pending = Promise[js.Array[js.Dynamic]]()
+      js.Dynamic.global.globalThis.updateDynamic("__golemScalaTestHost")(
+        js.Dynamic.literal(getAllAgentTypes = (() => pending.future.toJSPromise): js.Function0[js.Any])
+      )
+      val result = HostApi.getAllAgentTypes()
+      val waited = result.value.isEmpty
+      pending.success(
+        js.Array(
+          js.Dynamic.literal(agentType = js.Dynamic.literal(typeName = "Second")),
+          js.Dynamic.literal(agentType = js.Dynamic.literal(typeName = "First"))
+        )
+      )
+      ZIO.fromFuture(_ => result).map(types => assertTrue(waited, types.map(_.typeName) == List("Second", "First")))
+    },
+
+    test("reflection reports rejected asynchronous agent discovery") {
+      import golem.concurrent.Implicits.global
+
+      val pending = Promise[js.Array[js.Dynamic]]()
+      js.Dynamic.global.globalThis.updateDynamic("__golemScalaTestHost")(
+        js.Dynamic.literal(getAllAgentTypes = (() => pending.future.toJSPromise): js.Function0[js.Any])
+      )
+      val result = golem.reflection.Reflection.getAllAgentTypes()
+      val waited = result.value.isEmpty
+      pending.failure(new RuntimeException("discovery unavailable"))
+      ZIO
+        .fromFuture(_ => result)
+        .map(value =>
+          assertTrue(
+            waited,
+            value == Left(golem.reflection.GolemReflectError.Discovery("discovery unavailable"))
+          )
+        )
+    },
+
     // ---------------------------------------------------------------------------
     // Filter construction APIs
     // ---------------------------------------------------------------------------
@@ -269,5 +309,5 @@ object HostApiCompileSpec extends ZIOSpecDefault {
         pid.oplogIdx == js.BigInt(42)
       )
     }
-  )
+  ) @@ TestAspect.sequential
 }

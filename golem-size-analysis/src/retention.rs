@@ -58,7 +58,7 @@ static REFLECTION_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
         .map(|(name, _)| regex::escape(name))
         .collect();
     Regex::new(&format!(
-        r#"\(import\s+"([^"]+)"\s+"({})""#,
+        r#"\(import\s+"([^"]+)"\s+"(?:\[async-lower\])?({})""#,
         names.join("|")
     ))
     .expect("valid regex")
@@ -191,7 +191,7 @@ mod tests {
         one(
             "reflection",
             evidence(
-                r#"(module (import "golem:agent/host@2.0.0" "get-agent-type" (func)))"#,
+                r#"(module (import "golem:agent/host@2.0.0" "[async-lower]get-agent-type" (func)))"#,
                 "retention_reflection[1a2b]::has_agent_type",
             ),
         )
@@ -223,19 +223,17 @@ mod tests {
 
     #[test]
     fn wrong_fixture_polarity_fails() {
-        let error = evaluate_retention(
-            &one(
-                "tool",
-                evidence(r#"(import "golem:tool/host" "get-tool-type" (func))"#, ""),
-            ),
-            &reflection(),
-            false,
-        )
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("retains reflection imports"),
-            "{error}"
-        );
+        for wat in [
+            r#"(import "golem:tool/host" "get-tool-type" (func))"#,
+            r#"(import "golem:agent/host@2.0.0" "[async-lower]get-all-agent-types" (func))"#,
+        ] {
+            let error = evaluate_retention(&one("tool", evidence(wat, "")), &reflection(), false)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("retains reflection imports"),
+                "{error}"
+            );
+        }
 
         let error = evaluate_retention(
             &one("tool", Evidence::default()),
@@ -265,6 +263,7 @@ mod tests {
         for wat in [
             r#"(module (func (export "get-agent-type")))"#,
             r#"(module (import "example:unrelated/host" "get-agent-type" (func)))"#,
+            r#"(module (import "example:unrelated/host" "[async-lower]get-agent-type" (func)))"#,
         ] {
             let report =
                 evaluate_retention(&one("tool", evidence(wat, "")), &reflection(), false).unwrap();

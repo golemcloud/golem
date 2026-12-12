@@ -33,7 +33,7 @@ export const PollerAgent = defineAgent({
 // Self-scheduling helper: enqueue this agent's own `poll` to run after a delay.
 async function scheduleNext(delaySecs: bigint): Promise<void> {
     const nowSecs = BigInt(Math.floor(Date.now() / 1000));
-    await PollerAgent.client.bindSelf().poll.schedule({ seconds: nowSecs + delaySecs, nanoseconds: 0 });
+    await (await PollerAgent.client.bindSelf()).poll.schedule({ seconds: nowSecs + delaySecs, nanoseconds: 0 });
 }
 
 export const PollerAgentImpl = PollerAgent.implement({
@@ -120,7 +120,7 @@ export const PollerAgent = defineAgent({
 
 async function scheduleNext(generation: number, delaySecs: bigint): Promise<void> {
     const nowSecs = BigInt(Math.floor(Date.now() / 1000));
-    await PollerAgent.client.bindSelf().poll.schedule({
+    await (await PollerAgent.client.bindSelf()).poll.schedule({
         seconds: nowSecs + delaySecs, nanoseconds: 0,
     }, { generation });
 }
@@ -224,7 +224,7 @@ Keep the scheduling logic in one module-level helper so every method stays clean
 ```typescript
 async function scheduleNext(delaySecs: bigint): Promise<void> {
     const nowSecs = BigInt(Math.floor(Date.now() / 1000));
-    await PollerAgent.client.bindSelf().poll.schedule({ seconds: nowSecs + delaySecs, nanoseconds: 0 });
+    await (await PollerAgent.client.bindSelf()).poll.schedule({ seconds: nowSecs + delaySecs, nanoseconds: 0 });
 }
 ```
 

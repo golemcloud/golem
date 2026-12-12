@@ -14,6 +14,8 @@ through a method-only, discovered, or fully dynamic client.
 
 ## Discover and inspect schemas
 
+Enumerate agent types from an async function:
+
 ```moonbit
 let available = @reflection.get_all_agent_types()
 guard @reflection.get_agent_type("CounterAgent") is Some(counter_type) else {

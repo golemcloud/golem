@@ -492,9 +492,9 @@ export class ReflectedAgentMethod {
   }
 }
 
-export function getAllAgentTypes(): readonly AgentType[] {
+export async function getAllAgentTypes(): Promise<readonly AgentType[]> {
   return Object.freeze(
-    hostGetAllAgentTypes()
+    (await hostGetAllAgentTypes())
       .filter((registered) => registered.agentType.kind === 'regular')
       .map((registered) => new AgentType(registered)),
   );
@@ -507,8 +507,8 @@ export function getAllAgentTypes(): readonly AgentType[] {
  * the current environment. Once returned, each schema operation is strict and throws for malformed
  * JSON or schema values.
  */
-export function getAgentType(name: string): AgentType | undefined {
-  const registered = hostGetAgentType(name);
+export async function getAgentType(name: string): Promise<AgentType | undefined> {
+  const registered = await hostGetAgentType(name);
   return registered?.agentType.kind === 'regular' ? new AgentType(registered) : undefined;
 }
 
@@ -518,8 +518,8 @@ export function getAgentType(name: string): AgentType | undefined {
  * Returns `undefined` for routers, and when no deployed agent type has that tag. It does not check
  * that the agent exists.
  */
-export function getAgentTypeByAgentId(agentId: AgentId): AgentType | undefined {
-  const registered = hostGetAgentTypeByAgentId(AgentId.toWit(agentId));
+export async function getAgentTypeByAgentId(agentId: AgentId): Promise<AgentType | undefined> {
+  const registered = await hostGetAgentTypeByAgentId(AgentId.toWit(agentId));
   return registered?.agentType.kind === 'regular' ? new AgentType(registered) : undefined;
 }
 

@@ -68,7 +68,9 @@ function currentInvocation(): string {
 /** The immediate caller of the invocation that `ctx` belongs to, as the SDK reports it. */
 function callerOf(ctx: InvocationContext): string {
   const immediate = ctx.caller.immediate;
-  return immediate.kind === 'agent' ? `agent:${immediate.agentType}` : immediate.kind;
+  return immediate.kind === "agent"
+    ? `agent:${immediate.agentType}`
+    : immediate.kind;
 }
 
 function observe(ctx: InvocationContext): Observation {

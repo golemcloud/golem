@@ -16,8 +16,8 @@ import {
   getReflectedAgentType,
 } from '@golemcloud/golem-ts-sdk';
 
-const available = getAllAgentTypes();
-const counterType = getReflectedAgentType('CounterAgent');
+const available = await getAllAgentTypes();
+const counterType = await getReflectedAgentType('CounterAgent');
 
 if (!counterType) {
   throw new Error('CounterAgent is not visible in this environment');
@@ -109,7 +109,7 @@ const PingClient = defineAgentClient({
   },
 });
 
-const client = PingClient.getById(existingAgentId);
+const client = await PingClient.getById(existingAgentId);
 const result = await client.ping();
 ```
 
@@ -164,8 +164,8 @@ ID and bind it:
 ```typescript
 import { AgentId, getAgentTypeByAgentId } from '@golemcloud/golem-ts-sdk';
 
-function bindExisting(agentId: AgentId) {
-  const reflected = getAgentTypeByAgentId(agentId);
+async function bindExisting(agentId: AgentId) {
+  const reflected = await getAgentTypeByAgentId(agentId);
   if (!reflected || reflected.mode !== 'durable') {
     throw new Error('No deployed durable agent type has the type tag of this ID');
   }
@@ -199,7 +199,7 @@ For an ephemeral reflected type, only `upsert` and `upsertValue` are available;
 throw one. Each invocation returns its allocated one-shot identity in metadata:
 
 ```typescript
-const requestType = getReflectedAgentType('RequestAgent');
+const requestType = await getReflectedAgentType('RequestAgent');
 if (!requestType || requestType.mode !== 'ephemeral') {
   throw new Error('RequestAgent must be ephemeral');
 }
@@ -227,7 +227,7 @@ In Normal RPC and caller-defined static inputs, declare optional fields with the
 ```typescript
 import { getReflectedAgentType } from '@golemcloud/golem-ts-sdk';
 
-const type = getReflectedAgentType('SearchAgent');
+const type = await getReflectedAgentType('SearchAgent');
 const search = type?.method('search');
 if (!type || !search || type.mode !== 'durable') throw new Error('SearchAgent.search unavailable');
 
@@ -250,7 +250,7 @@ Withdraw an awaited agent call with `AbortSignal`: an abort before the invocatio
 ```typescript
 import { getReflectedAgentType, isRemoteCallError } from '@golemcloud/golem-ts-sdk';
 
-const type = getReflectedAgentType('CounterAgent');
+const type = await getReflectedAgentType('CounterAgent');
 if (!type || type.mode !== 'durable') throw new Error('CounterAgent unavailable');
 const client = type.client.upsert({ name: 'main' });
 const add = client.method('add');
@@ -285,7 +285,7 @@ import {
 } from '@golemcloud/golem-ts-sdk';
 
 async function callDynamically() {
-  const type = getReflectedAgentType('SearchAgent');
+  const type = await getReflectedAgentType('SearchAgent');
   const method = type?.method('search');
   if (!type || type.mode !== 'durable' || !method) {
     throw new Error('SearchAgent.search is unavailable');
@@ -297,7 +297,7 @@ async function callDynamically() {
 
   try {
     const id = await type.client.upsert({ tenant: 'docs' }).agentId();
-    const dynamic = DynamicAgentClient.getById(id);
+    const dynamic = await DynamicAgentClient.getById(id);
     const result = await dynamic.method(method.name).invokeValue(input);
     if (!method.output || result.value === undefined) {
       throw new Error('search returned an unexpected unit result');

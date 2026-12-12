@@ -61,24 +61,27 @@ object AgentIdentitySpec extends ZIOSpecDefault {
         js.Dynamic.literal(
           bindSelf = (() => {
             calls :+= "bind-self"
-            bindingError.foreach(error => throw error)
-            val rpc = js.Dynamic.literal()
-            js.Dynamic.global.Reflect.set(
-              rpc,
-              js.Dynamic.global.Symbol.dispose,
-              (() => { drops += 1 }): js.Function0[Unit]
-            )
-            js.Array[js.Any](JsAgentId.fromAgentId(selfId), rpc)
-          }): js.Function0[js.Array[js.Any]],
+            bindingError match {
+              case Some(error) => js.Promise.reject(error.asInstanceOf[js.JavaScriptException].exception)
+              case None =>
+                val rpc = js.Dynamic.literal()
+                js.Dynamic.global.Reflect.set(
+                  rpc,
+                  js.Dynamic.global.Symbol.dispose,
+                  (() => { drops += 1 }): js.Function0[Unit]
+                )
+                js.Promise.resolve[js.Any](js.Array[js.Any](JsAgentId.fromAgentId(selfId), rpc))
+            }
+          }): js.Function0[js.Promise[js.Any]],
           getAgentType = ((name: String) => {
             calls :+= s"lookup:$name"
-            registered
-          }): js.Function1[String, js.Any],
+            js.Promise.resolve[js.Any](registered)
+          }): js.Function1[String, js.Promise[js.Any]],
           getAgentTypeByAgentId = ((id: JsAgentId) => {
             calls :+= "type-of-id"
             typeOfIdArgument = Some(JsAgentId.toAgentId(id))
-            typeOfId
-          }): js.Function1[JsAgentId, js.Any],
+            js.Promise.resolve[js.Any](typeOfId)
+          }): js.Function1[JsAgentId, js.Promise[js.Any]],
           wasmRpcUpsert = (
             (name: String, input: js.Any) => {
               calls :+= s"upsert:$name"
@@ -128,9 +131,9 @@ object AgentIdentitySpec extends ZIOSpecDefault {
     test("self binding keeps the recorded ID and checks its type through the registry") {
       val host = new Host
       host.install()
-      val result = AgentIdentity.bindSelf("DisplayName")
       for {
-        id <- ZIO.fromFuture(_ => result.toOption.get.agentId())
+        result <- ZIO.fromFuture(_ => AgentIdentity.bindSelf("DisplayName"))
+        id     <- ZIO.fromFuture(_ => result.toOption.get.agentId())
       } yield assertTrue(
         result.exists(_.agentTypeName == "DisplayName"),
         id == selfId,
@@ -142,35 +145,45 @@ object AgentIdentitySpec extends ZIOSpecDefault {
     test("self binding refuses another client type and releases the resource") {
       val host = new Host
       host.install()
-      val result = AgentIdentity.bindSelf("Other")
-      assertTrue(
-        result == Left("invalid-type: self binding expects Other, identity is DisplayName"),
-        host.drops == 1
-      )
+      ZIO
+        .fromFuture(_ => AgentIdentity.bindSelf("Other"))
+        .map(result =>
+          assertTrue(
+            result == Left("invalid-type: self binding expects Other, identity is DisplayName"),
+            host.drops == 1
+          )
+        )
     },
     test("self binding preserves host refusal and releases only an acquired resource") {
       val host = new Host
       host.bindingError = Some(rpcError("denied", "ephemeral owner"))
       host.install()
-      val refused = AgentIdentity.bindSelf("DisplayName")
-      assertTrue(refused == Left("denied: ephemeral owner"), host.calls == List("bind-self"), host.drops == 0)
+      ZIO
+        .fromFuture(_ => AgentIdentity.bindSelf("DisplayName"))
+        .map(refused =>
+          assertTrue(refused == Left("denied: ephemeral owner"), host.calls == List("bind-self"), host.drops == 0)
+        )
     },
     test("upsert calls the upsert host function with the registered name and payload") {
       val host = new Host
       host.install()
-      val input  = payload
-      val result = AgentIdentity.upsert("lookup-name", input)
-      assertTrue(
-        result.exists(_.agentTypeName == "DisplayName"),
-        host.calls == List("lookup:lookup-name", "upsert:DisplayName"),
-        host.upsertPayload == input
-      )
+      val input = payload
+      ZIO
+        .fromFuture(_ => AgentIdentity.upsert("lookup-name", input))
+        .map(result =>
+          assertTrue(
+            result.exists(_.agentTypeName == "DisplayName"),
+            host.calls == List("lookup:lookup-name", "upsert:DisplayName"),
+            host.upsertPayload == input
+          )
+        )
     },
     test("the agent ID of an upsert client comes from the agent-id host method once") {
       val host = new Host
       host.install()
-      val client = AgentIdentity.upsert("lookup-name", payload).toOption.get
       for {
+        result <- ZIO.fromFuture(_ => AgentIdentity.upsert("lookup-name", payload))
+        client  = result.toOption.get
         first  <- ZIO.fromFuture(_ => client.agentId())
         second <- ZIO.fromFuture(_ => client.agentId())
       } yield assertTrue(first == lookedUp, second == lookedUp, host.calls.count(_ == "agent-id") == 1)
@@ -179,29 +192,38 @@ object AgentIdentitySpec extends ZIOSpecDefault {
       val host = new Host
       host.agentIdError = Some(rpcError("conflict", "the key belongs to another agent"))
       host.install()
-      val client = AgentIdentity.upsert("lookup-name", payload).toOption.get
-      failure(client.agentId()).map(error =>
-        assertTrue(error.contains(AgentRpcError.Conflict("the key belongs to another agent")))
-      )
+      ZIO
+        .fromFuture(_ => AgentIdentity.upsert("lookup-name", payload))
+        .flatMap(result =>
+          failure(result.toOption.get.agentId())
+            .map(error => assertTrue(error.contains(AgentRpcError.Conflict("the key belongs to another agent"))))
+        )
     },
     test("upsert of an unregistered type is not-found without a host call") {
       val host = new Host
       host.registered = js.undefined
       host.install()
-      val result = AgentIdentity.upsert("missing", payload)
-      assertTrue(
-        result == Left(AgentRpcError.NotFound("Agent type 'missing' is not registered on this host")),
-        host.calls == List("lookup:missing")
-      )
+      ZIO
+        .fromFuture(_ => AgentIdentity.upsert("missing", payload))
+        .map(result =>
+          assertTrue(
+            result == Left(AgentRpcError.NotFound("Agent type 'missing' is not registered on this host")),
+            host.calls == List("lookup:missing")
+          )
+        )
     },
     test("upsert reports conflict as a typed RPC error") {
       val host = new Host
       host.upsertError = Some(rpcError("conflict", "agent at the key has another key"))
       host.install()
-      assertTrue(
-        AgentIdentity.upsert("lookup-name", payload) ==
-          Left(AgentRpcError.Conflict("agent at the key has another key"))
-      )
+      ZIO
+        .fromFuture(_ => AgentIdentity.upsert("lookup-name", payload))
+        .map(result =>
+          assertTrue(
+            result ==
+              Left(AgentRpcError.Conflict("agent at the key has another key"))
+          )
+        )
     },
     test("keyed create passes keyed, config and env to the create host function") {
       val host = new Host
@@ -244,7 +266,8 @@ object AgentIdentitySpec extends ZIOSpecDefault {
       val host = new Host
       host.install()
       for {
-        client <- ZIO.fromEither(AgentIdentity.getById("lookup-name", createdId)).orDieWith(AgentRpcException(_))
+        result <- ZIO.fromFuture(_ => AgentIdentity.getById("lookup-name", createdId))
+        client <- ZIO.fromEither(result).orDieWith(AgentRpcException(_))
         id     <- ZIO.fromFuture(_ => client.agentId())
       } yield assertTrue(
         host.calls == List("lookup:lookup-name", "get-by-id:DisplayName"),
@@ -256,10 +279,14 @@ object AgentIdentitySpec extends ZIOSpecDefault {
       val host = new Host
       host.getByIdError = Some(rpcError("not-found", "no agent of the type has the ID"))
       host.install()
-      assertTrue(
-        AgentIdentity.getById("lookup-name", createdId).left.toOption ==
-          Some(AgentRpcError.NotFound("no agent of the type has the ID"))
-      )
+      ZIO
+        .fromFuture(_ => AgentIdentity.getById("lookup-name", createdId))
+        .map(result =>
+          assertTrue(
+            result.left.toOption ==
+              Some(AgentRpcError.NotFound("no agent of the type has the ID"))
+          )
+        )
     },
     test("reflected upsert maps host failures to typed RPC errors") {
       val host = new Host
@@ -277,25 +304,31 @@ object AgentIdentitySpec extends ZIOSpecDefault {
     test("reflected getById reads the agent type from the type tag of the ID") {
       val host = new Host
       host.install()
-      val result = DynamicAgentClient.getById(createdId)
-      assertTrue(
-        result.isRight,
-        host.typeOfIdArgument.contains(createdId),
-        host.calls.contains("get-by-id:DisplayName")
-      )
+      ZIO
+        .fromFuture(_ => DynamicAgentClient.getById(createdId))
+        .map(result =>
+          assertTrue(
+            result.isRight,
+            host.typeOfIdArgument.contains(createdId),
+            host.calls.contains("get-by-id:DisplayName")
+          )
+        )
     },
     test("reflected getById of an ID no deployed type tags is not-found without get-by-id") {
       val host = new Host
       host.typeOfId = js.undefined
       host.install()
-      val result = DynamicAgentClient.getById(createdId)
-      assertTrue(
-        result.left.toOption.exists {
-          case GolemReflectError.Remote(AgentRpcError.NotFound(_)) => true
-          case _                                                   => false
-        },
-        !host.calls.exists(_.startsWith("get-by-id"))
-      )
+      ZIO
+        .fromFuture(_ => DynamicAgentClient.getById(createdId))
+        .map(result =>
+          assertTrue(
+            result.left.toOption.exists {
+              case GolemReflectError.Remote(AgentRpcError.NotFound(_)) => true
+              case _                                                   => false
+            },
+            !host.calls.exists(_.startsWith("get-by-id"))
+          )
+        )
     }
   ) @@ TestAspect.sequential
 }

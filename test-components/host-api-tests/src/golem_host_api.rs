@@ -70,7 +70,7 @@ fn wire_agent_id(agent_id: AgentId) -> golem_rust::schema::wit::wire::AgentId {
 }
 
 /// Gets the ID of the keyed agent of `agent_type` whose single constructor parameter is `name`.
-fn lookup_agent_id(
+async fn lookup_agent_id(
     agent_type: &str,
     name: &str,
 ) -> Result<Option<golem_rust::schema::wit::wire::AgentId>, String> {
@@ -155,7 +155,11 @@ pub trait GolemHostApi {
         promise_id: PromiseId,
     ) -> Result<Vec<Vec<String>>, String>;
     fn get_self_metadata_result(&self) -> Result<String, String>;
-    fn lookup_agent_id_result(&self, agent_type: String, name: String) -> Result<bool, String>;
+    async fn lookup_agent_id_result(
+        &self,
+        agent_type: String,
+        name: String,
+    ) -> Result<bool, String>;
     fn self_fork_result(&self) -> Result<String, String>;
     fn get_self_uri(&self) -> AgentMetadata;
     fn get_worker_metadata(&self, agent_id: AgentId) -> Option<AgentMetadata>;
@@ -410,9 +414,12 @@ impl GolemHostApi for GolemHostApiImpl {
 
     async fn resolve_component(&self) -> ResolveComponentResult {
         let component_id = resolve_component_id("component-resolve-target");
-        let worker_id = lookup_agent_id("RpcCounter", "counter-1").expect("agent lookup failed");
-        let strict_worker_id =
-            lookup_agent_id("RpcCounter", "counter-2").expect("agent lookup failed");
+        let worker_id = lookup_agent_id("RpcCounter", "counter-1")
+            .await
+            .expect("agent lookup failed");
+        let strict_worker_id = lookup_agent_id("RpcCounter", "counter-2")
+            .await
+            .expect("agent lookup failed");
         ResolveComponentResult {
             component_found: component_id.is_some(),
             worker_found: worker_id.is_some(),
@@ -628,8 +635,14 @@ impl GolemHostApi for GolemHostApiImpl {
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn lookup_agent_id_result(&self, agent_type: String, name: String) -> Result<bool, String> {
-        lookup_agent_id(&agent_type, &name).map(|agent_id| agent_id.is_some())
+    async fn lookup_agent_id_result(
+        &self,
+        agent_type: String,
+        name: String,
+    ) -> Result<bool, String> {
+        lookup_agent_id(&agent_type, &name)
+            .await
+            .map(|agent_id| agent_id.is_some())
     }
 
     fn self_fork_result(&self) -> Result<String, String> {

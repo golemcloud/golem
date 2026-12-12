@@ -5591,14 +5591,6 @@ impl HostWasmRpc for TestWorkerCtx {
         self.durable_ctx.get_by_id(agent_type_name, agent_id).await
     }
 
-    async fn bind_self(
-        &mut self,
-    ) -> anyhow::Result<
-        Result<(golem_schema::schema::wit::wire::AgentId, Resource<WasmRpc>), RpcError>,
-    > {
-        self.durable_ctx.bind_self().await
-    }
-
     async fn drop(&mut self, rep: Resource<WasmRpc>) -> anyhow::Result<()> {
         HostWasmRpc::drop(&mut self.durable_ctx, rep).await
     }

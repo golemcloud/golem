@@ -319,8 +319,8 @@ object RpcCodegen {
       sb.append("   * self-calls reentrant or bypass method permissions. A different client type returns\n")
       sb.append("   * an error. Replay preserves the recorded incarnation.\n")
       sb.append("   */\n")
-      sb.append(s"  def bindSelf(): _root_.scala.Either[_root_.scala.Predef.String, $remoteName] =\n")
-      sb.append(s"    _root_.golem.runtime.rpc.AgentClientRuntime.bindSelfWire(agentType).map(bindRemote)\n\n")
+      sb.append(s"  def bindSelf(): $FutureType[_root_.scala.Either[_root_.scala.Predef.String, $remoteName]] =\n")
+      sb.append(s"    _root_.golem.runtime.rpc.AgentClientRuntime.bindSelfWire(agentType).map(_.map(bindRemote))($JsQueue)\n\n")
     }
 
     // Mode-aware constructors
@@ -394,7 +394,7 @@ object RpcCodegen {
   private val FutureType    = "_root_.scala.concurrent.Future"
   private val AgentIdType   = "_root_.golem.AgentId"
   private val RuntimeRef    = "_root_.golem.runtime.rpc.AgentClientRuntime"
-  private val JsQueue       = "_root_.scala.scalajs.concurrent.JSExecutionContext.Implicits.queue"
+  private val JsQueue       = "_root_.golem.concurrent.Implicits.global"
 
   /**
    * Build the packed constructor input expression from unpacked param names.
@@ -439,11 +439,11 @@ object RpcCodegen {
       sb.append(" The agent is created\n   * when it is missing.\n")
     sb.append("   * Throws `AgentRpcException` when the host rejects the client.\n")
     sb.append("   */\n")
-    sb.append(s"  def upsert($paramDecls): $remoteName =\n")
-    sb.append(s"    $RuntimeRef.upsertWire[$traitRef, Id](agentType, $packExpr) match {\n")
+    sb.append(s"  def upsert($paramDecls): $FutureType[$remoteName] =\n")
+    sb.append(s"    $RuntimeRef.upsertWire[$traitRef, Id](agentType, $packExpr).map {\n")
     sb.append(s"      case _root_.scala.Right(resolved) => bindRemote(resolved)\n")
     sb.append(s"      case _root_.scala.Left(err) => throw _root_.golem.runtime.rpc.AgentRpcException(err)\n")
-    sb.append(s"    }\n\n")
+    sb.append(s"    }($JsQueue)\n\n")
 
     if (agent.metadata.mode == "ephemeral") return
 
@@ -487,11 +487,11 @@ object RpcCodegen {
     sb.append("   * ID, or the ID of an agent of another type, throws `AgentRpcException` with\n")
     sb.append("   * `AgentRpcError.NotFound`.\n")
     sb.append("   */\n")
-    sb.append(s"  def getById(agentId: $AgentIdType): $remoteName =\n")
-    sb.append(s"    $RuntimeRef.getByIdWire[$traitRef](agentType, agentId) match {\n")
+    sb.append(s"  def getById(agentId: $AgentIdType): $FutureType[$remoteName] =\n")
+    sb.append(s"    $RuntimeRef.getByIdWire[$traitRef](agentType, agentId).map {\n")
     sb.append(s"      case _root_.scala.Right(resolved) => bindRemote(resolved)\n")
     sb.append(s"      case _root_.scala.Left(err) => throw _root_.golem.runtime.rpc.AgentRpcException(err)\n")
-    sb.append(s"    }\n\n")
+    sb.append(s"    }($JsQueue)\n\n")
   }
 
   private def constructorTypeExpr(ctor: ConstructorSurface): String =

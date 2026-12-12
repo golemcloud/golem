@@ -58,7 +58,7 @@ fn make_client(
 /// Scheduled work runs after construction finishes. This does not make awaited
 /// self-calls reentrant or bypass method permissions. A different client type raises
 /// an error. Replay preserves the recorded incarnation.
-pub fn AgentClient::bind_self(agent_type_name : String) -> AgentClient raise {
+pub async fn AgentClient::bind_self(agent_type_name : String) -> AgentClient {
   let (id, rpc) = match @agentHost.WasmRpc::bind_self() {
     Ok(bound) => bound
     Err(error) => raise error

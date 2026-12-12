@@ -81,11 +81,9 @@ private[golem] object WasmRpcApi {
       .map(_.map(created => (created.agentId, new WasmRpcClient(created.client))))
   }
 
-  def bindSelf(): Either[RpcError, (JsAgentId, WasmRpcClient)] =
-    try {
-      val bound = RawWasmRpc.bindSelf()
-      Right((bound._1, new WasmRpcClient(bound._2)))
-    } catch { case js.JavaScriptException(error) => Left(decodeRpcError(error)) }
+  def bindSelf(): Future[Either[RpcError, (JsAgentId, WasmRpcClient)]] =
+    rpcFuture(RawWasmRpc.bindSelf())
+      .map(_.map(bound => (bound._1, new WasmRpcClient(bound._2))))
 
   /**
    * Awaits a host promise whose rejection is an `rpc-error`. A synchronous
@@ -322,7 +320,7 @@ private[golem] object WasmRpcApi {
       agentTypeName: String,
       constructorPayload: JsSchemaValueTree,
       options: RawCreateOptions
-    ): js.Promise[RawCreated]                        = js.native
-    def bindSelf(): js.Tuple2[JsAgentId, RawWasmRpc] = js.native
+    ): js.Promise[RawCreated]                                    = js.native
+    def bindSelf(): js.Promise[js.Tuple2[JsAgentId, RawWasmRpc]] = js.native
   }
 }

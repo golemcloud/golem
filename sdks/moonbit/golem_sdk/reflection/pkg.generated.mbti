@@ -17,11 +17,11 @@ import {
 }
 
 // Values
-pub fn get_agent_type(String) -> AgentType? raise ReflectError
+pub async fn get_agent_type(String) -> AgentType?
 
-pub fn get_agent_type_by_agent_id(@schema.AgentId) -> AgentType? raise ReflectError
+pub async fn get_agent_type_by_agent_id(@schema.AgentId) -> AgentType?
 
-pub fn get_all_agent_types() -> Array[AgentType] raise ReflectError
+pub async fn get_all_agent_types() -> Array[AgentType]
 
 pub fn get_all_tool_types() -> Array[ToolType] raise ReflectError
 
@@ -157,7 +157,7 @@ pub(all) struct MethodOnlyAgentClient {
   // private fields
 }
 pub async fn MethodOnlyAgentClient::agent_id(Self) -> @schema.AgentId
-pub fn MethodOnlyAgentClient::bind(@schema.AgentId) -> Self raise ReflectError
+pub async fn MethodOnlyAgentClient::bind(@schema.AgentId) -> Self
 pub fn MethodOnlyAgentClient::drop(Self) -> Unit
 pub async fn[I : @schema.IntoSchema, O : @schema.FromSchema] MethodOnlyAgentClient::invoke(Self, String, I, scope_card? : @permissions.ScopeCard) -> InvocationOutput[O]
 pub async fn[I : @schema.IntoSchema] MethodOnlyAgentClient::invoke_unit(Self, String, I, scope_card? : @permissions.ScopeCard) -> InvocationOutput[Unit]

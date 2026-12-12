@@ -12194,6 +12194,69 @@ async fn golem_host_agent_operations_are_allowed_when_granted(
             .await?,
         Ok(true)
     );
+    let absent_agent = agent_key!("GolemHostApi", "lookup-does-not-create");
+    let absent_id = crate::agent::keyed_agent_id(allowed_component.environment_id, &absent_agent);
+    assert!(
+        executor
+            .get_worker_metadata_opt(&absent_id)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<Result<bool, String>>(
+                &allowed_component,
+                &allowed_agent,
+                "lookup_agent_id_result",
+                data_value!("GolemHostApi", "lookup-does-not-create"),
+            )
+            .await?,
+        Ok(false)
+    );
+    assert!(
+        executor
+            .get_worker_metadata_opt(&absent_id)
+            .await?
+            .is_none()
+    );
+    let unknown_type = executor
+        .invoke_and_await_typed::<Result<bool, String>>(
+            &allowed_component,
+            &allowed_agent,
+            "lookup_agent_id_result",
+            data_value!("UnknownLookupType", "unused"),
+        )
+        .await?;
+    assert_guest_error(
+        &unknown_type,
+        |error| error.contains("InvalidType"),
+        "an unknown lookup type must return its typed error",
+    );
+    let invalid_constructor = executor
+        .invoke_and_await_typed::<Result<bool, String>>(
+            &allowed_component,
+            &allowed_agent,
+            "lookup_agent_id_result",
+            data_value!("TcpGc", "missing-early-argument"),
+        )
+        .await?;
+    assert_guest_error(
+        &invalid_constructor,
+        |error| error.contains("InvalidInput"),
+        "an invalid lookup constructor must return its typed error",
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<Result<bool, String>>(
+                &allowed_component,
+                &allowed_agent,
+                "lookup_agent_id_result",
+                data_value!("EphemeralPromise", "lookup-does-not-create"),
+            )
+            .await?,
+        Ok(false),
+        "an ephemeral type has no keyed agent to look up"
+    );
     let allowed_fork = executor
         .invoke_and_await_typed::<Result<String, String>>(
             &allowed_component,

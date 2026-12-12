@@ -291,6 +291,11 @@ pub enum DropEvent {
     /// context (e.g. a p3 HTTP response dropped before its body was consumed). Finish it from the
     /// next drain point.
     FinishSpan { span_id: SpanId },
+    /// Releases a binding whose host result the guest did not consume. Cleanup names its
+    /// original invocation and span, so a later invocation or a reused rep cannot inherit it.
+    DiscardRpcBinding {
+        cleanup: Box<crate::durable_host::rpc::RpcBindingCleanup>,
+    },
     /// Guest abandonment of a p3 HTTP send/response. Live cleanup records a span hint at the
     /// captured abandonment time; replay only releases resident state. Neither changes the
     /// remote send's terminal.
@@ -475,6 +480,11 @@ async fn record_dropped_call_event<Ctx: WorkerCtx>(
         }
         DropEvent::FinishSpan { span_id } => {
             finish_span_in_memory(ctx, &span_id)
+                .map_err(|err| TerminalCallError::new(err, ambient_trap_context(ctx)))?;
+        }
+        DropEvent::DiscardRpcBinding { cleanup } => {
+            cleanup
+                .finish(ctx)
                 .map_err(|err| TerminalCallError::new(err, ambient_trap_context(ctx)))?;
         }
         DropEvent::FinishP3HttpSpan { cleanup } => {
@@ -816,6 +826,20 @@ pub(in crate::durable_host) async fn drain_dropped_call_events_initiation<Ctx: W
                 if let Err(err) = finish_result {
                     if first_error.is_none() {
                         first_error = Some(TerminalCallError::new(err, context));
+                    }
+                } else {
+                    recorded += 1;
+                }
+            }
+            DropEvent::DiscardRpcBinding { cleanup } => {
+                let cleanup = cleanup.clone();
+                let result = access
+                    .window(move |ctx| cleanup.finish(ctx))
+                    .await
+                    .and_then(|result| result);
+                if let Err(error) = result {
+                    if first_error.is_none() {
+                        first_error = Some(TerminalCallError::new(error, context));
                     }
                 } else {
                     recorded += 1;

@@ -30,7 +30,7 @@ pub(all) struct AgentClient {
   // private fields
 }
 pub async fn AgentClient::agent_id(Self) -> @schema.AgentId
-pub fn AgentClient::bind_self(String) -> Self raise
+pub async fn AgentClient::bind_self(String) -> Self
 pub fn AgentClient::check_scope_card(Self, scope_card? : @permissions.ScopeCard) -> Unit
 pub async fn AgentClient::create(String, @types.SchemaValueTree, keyed? : Bool, config? : Array[@common.TypedAgentConfigValue], env? : Array[(String, String)]) -> Self
 pub fn AgentClient::drop(Self) -> Unit

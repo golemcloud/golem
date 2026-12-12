@@ -164,7 +164,7 @@ const makeRuntime = (
       })),
   })
   const host = Layer.succeed(AgentHostClient, {
-    getAgentTypeByAgentId: () =>
+    getAgentTypeByAgentId: async () =>
       options.registered === undefined
         ? undefined
         : {
@@ -264,7 +264,7 @@ describe("Client 1.6 durable lifecycle", () => {
                     ] as const),
             }),
             Layer.succeed(AgentHostClient, {
-              getAgentTypeByAgentId: (id: CoreTypes.AgentId) => {
+              getAgentTypeByAgentId: async (id: CoreTypes.AgentId) => {
                 expect(id).toEqual(selfId)
                 return { agentType: { typeName, mode: "durable" } }
               },
