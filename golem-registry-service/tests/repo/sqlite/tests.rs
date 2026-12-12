@@ -58,3 +58,45 @@ async fn volume_catalog_rest_name_length(db: &SqliteDb) {
     )
     .await;
 }
+
+#[test]
+async fn card_store_install_refuses_an_unknown_card_without_foreign_keys(db: &SqliteDb) {
+    use golem_common::base_model::caller::Pair;
+    use golem_common::base_model::card::v2::CardId;
+    use golem_common::model::golem_issuer::GolemIssuer;
+    use golem_registry_service::repo::card_store::{CardStoreRepoError, DbCardStoreRepo};
+    use golem_registry_service::services::card_store::{CardStoreError, CardStoreService};
+    use golem_service_base::db::PoolApi;
+    use golem_service_base::db::sqlite::SqlitePool;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let pool = SqlitePool::configured(&DbSqliteConfig {
+        database: db.db_path.clone(),
+        max_connections: 1,
+        foreign_keys: false,
+    })
+    .await
+    .unwrap();
+    let store = CardStoreService::new(
+        Arc::new(DbCardStoreRepo::logged(pool.clone())),
+        GolemIssuer::generate(),
+    );
+    let holder = Pair::new("https://login.acme.example", Uuid::new_v4().to_string());
+
+    assert!(matches!(
+        store
+            .install(&holder, &CardId::Stored(Uuid::new_v4()))
+            .await,
+        Err(CardStoreError::Store(CardStoreRepoError::UnknownCard(_)))
+    ));
+    let (rows,): (i64,) = pool
+        .with_ro("test", "card_store_orphans")
+        .fetch_one_as(
+            sqlx::query_as("SELECT COUNT(*) FROM wallet_entries WHERE holder_subject = $1")
+                .bind(&holder.subject),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
