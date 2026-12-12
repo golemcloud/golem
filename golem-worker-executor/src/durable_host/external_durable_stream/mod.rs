@@ -410,6 +410,20 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
     reservation: Option<u64>,
     operation: impl AsyncFnOnce(Option<&str>) -> Result<T, DurableStreamError>,
 ) -> anyhow::Result<(Result<T, DurableStreamError>, Option<MemoryGrant>)> {
+    // The WIT timeout bounds the whole attempt: permission and memory admission
+    // count against it, and an attempt whose deadline passed during admission
+    // never dispatches its request.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let (active_agents, service, environment, interrupt) = accessor.with(|mut access| {
+        let ctx = access.get();
+        (
+            ctx.public_state.worker().active_agents(),
+            ctx.state.environment_state_service.clone(),
+            ctx.owner_component_metadata().environment_id,
+            ctx.create_interrupt_signal(),
+        )
+    });
+    tokio::pin!(interrupt);
     let url = match url {
         Ok(url) => url,
         Err(error) => return Ok((Err(error), None)),
@@ -440,46 +454,50 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
         Ok(permissions) => permissions,
         Err(error) => return Ok((Err(error), None)),
     };
-    let _permit = match authorize_live_permissions_at_serialized_access(
-        accessor,
-        accessor.getter(),
-        &permissions,
-    )
-    .await?
-    {
-        Ok(permit) => permit,
-        Err(_) => return Ok((Err(denied()), None)),
-    };
-    let (active_agents, service, environment, interrupt) = accessor.with(|mut access| {
-        let ctx = access.get();
-        (
-            ctx.public_state.worker().active_agents(),
-            ctx.state.environment_state_service.clone(),
-            ctx.owner_component_metadata().environment_id,
-            ctx.create_interrupt_signal(),
+    let admission = async {
+        let permit = match authorize_live_permissions_at_serialized_access(
+            accessor,
+            accessor.getter(),
+            &permissions,
         )
-    });
-    // The codec owns the allocation estimate; the host holds admission through durable handoff.
-    let reservation = reservation
-        .ok_or_else(|| anyhow::anyhow!("External durable stream batch limit is too large"))?;
-    let memory = match active_agents.try_acquire(reservation).await {
-        Some(memory) => memory,
-        None => {
-            return Ok((
-                Err(DurableStreamError::new(
+        .await?
+        {
+            Ok(permit) => permit,
+            Err(_) => return Ok(Err(denied())),
+        };
+        // The codec owns the allocation estimate; the host holds admission through durable handoff.
+        let reservation = reservation
+            .ok_or_else(|| anyhow::anyhow!("External durable stream batch limit is too large"))?;
+        let memory = match active_agents.try_acquire(reservation).await {
+            Some(memory) => memory,
+            None => {
+                return Ok(Err(DurableStreamError::new(
                     DurableStreamErrorKind::Unavailable,
                     "Insufficient memory for durable stream batch",
-                )),
-                None,
-            ));
-        }
+                )));
+            }
+        };
+        accessor.with(|mut access| {
+            let ctx = access.get();
+            ctx.state.check_and_increment_http_call_count()?;
+            ctx.record_monthly_http_call()
+        })?;
+        Ok::<_, anyhow::Error>(Ok((permit, memory)))
     };
-    accessor.with(|mut access| {
-        let ctx = access.get();
-        ctx.state.check_and_increment_http_call_count()?;
-        ctx.record_monthly_http_call()
-    })?;
+    let (_permit, memory) = tokio::select! {
+        result = tokio::time::timeout_at(deadline, admission) => match result {
+            Ok(result) => match result? {
+                Ok(admitted) => admitted,
+                Err(error) => return Ok((Err(error), None)),
+            },
+            Err(_) => return Ok((Err(attempt_timed_out()), None)),
+        },
+        kind = &mut interrupt => return Err(kind.into()),
+    };
     let action = async {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(attempt_timed_out());
+        }
         let token = if let Some(entry) = auth {
             let key = canonical_config_key(&entry).map_err(|_| denied())?;
             let secret = service
@@ -524,12 +542,19 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
         operation(token.as_deref()).await
     };
     let result = tokio::select! {
-        result = tokio::time::timeout(Duration::from_millis(timeout_ms), action) => {
-            result.unwrap_or_else(|_| Err(DurableStreamError::new(DurableStreamErrorKind::Timeout, "Durable stream attempt timed out")))
+        result = tokio::time::timeout_at(deadline, action) => {
+            result.unwrap_or_else(|_| Err(attempt_timed_out()))
         }
-        kind = interrupt => return Err(kind.into()),
+        kind = &mut interrupt => return Err(kind.into()),
     };
     Ok((result, Some(memory)))
+}
+
+fn attempt_timed_out() -> DurableStreamError {
+    DurableStreamError::new(
+        DurableStreamErrorKind::Timeout,
+        "Durable stream attempt timed out",
+    )
 }
 
 fn denied() -> DurableStreamError {

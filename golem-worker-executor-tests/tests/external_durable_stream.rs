@@ -19,7 +19,6 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
-use golem_common::model::IdempotencyKey;
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
 };
@@ -28,18 +27,21 @@ use golem_common::model::oplog::payload::{
     HostRequestDurableStreamAppend, HostRequestDurableStreamWriterNew,
 };
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
-use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
+use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId};
+use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue};
 use golem_common::{agent_id, data_value};
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::TestDsl;
+use golem_worker_executor::services::active_agents::memory_probe::{MemoryProbe, MemorySnapshot};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, start, start_with_overrides,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -912,5 +914,200 @@ async fn concurrent_appends_keep_identity_in_both_completion_orders(
             "completed append replay must not POST"
         );
     }
+    Ok(())
+}
+
+/// Bounds the wait for an idle victim to settle and for admission to evict it. It bounds a
+/// failure; it does not order the steps.
+const EVICTION_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The failure class `consume_json_once` returns.
+#[derive(Debug, PartialEq, FromSchema)]
+enum ReadFailure {
+    Timeout,
+    Other { details: String },
+}
+
+/// Memory usage that admission reads, controlled by the test. Under pressure the probe reports
+/// the whole limit. After `release_after`, it reports no usage once the delay passes, as a
+/// process RSS shows freed memory only some time after an evicted worker stops.
+#[derive(Debug, Default)]
+struct LaggingUsage {
+    pressure: Mutex<Option<Option<Instant>>>,
+}
+
+impl LaggingUsage {
+    fn press(&self) {
+        *self.pressure.lock().unwrap() = Some(None);
+    }
+
+    fn release_after(&self, delay: Duration) {
+        *self.pressure.lock().unwrap() = Some(Some(Instant::now() + delay));
+    }
+
+    fn relieve(&self) {
+        *self.pressure.lock().unwrap() = None;
+    }
+}
+
+#[derive(Debug)]
+struct LaggingProbe {
+    limit_bytes: u64,
+    usage: Arc<LaggingUsage>,
+}
+
+impl MemoryProbe for LaggingProbe {
+    fn snapshot(&self) -> MemorySnapshot {
+        let pressed = match *self.usage.pressure.lock().unwrap() {
+            None => false,
+            Some(None) => true,
+            Some(Some(release_at)) => Instant::now() < release_at,
+        };
+        MemorySnapshot {
+            limit_bytes: self.limit_bytes,
+            current_bytes: if pressed { self.limit_bytes } else { 0 },
+        }
+    }
+}
+
+/// Starts an idle agent that the next admission can evict.
+async fn idle_victim(
+    executor: &TestWorkerExecutor,
+    component: &golem_common::model::component::ComponentDto,
+    name: &str,
+    url: &str,
+) -> anyhow::Result<OwnedAgentId> {
+    let agent = agent_id!("ExternalDurableStreams", name);
+    let id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(
+            component,
+            &agent,
+            "consume_json",
+            data_value!(url.to_string(), "-1", "catch-up", 0u32),
+        )
+        .await?;
+    executor
+        .wait_for_status(&id, AgentStatus::Idle, EVICTION_SETTLE_TIMEOUT)
+        .await?;
+    let owned = OwnedAgentId::new(component.environment_id, &id);
+    assert!(executor.worker_is_loaded(&owned).await);
+    Ok(owned)
+}
+
+/// Reads once under memory pressure. Admission evicts `victim`, and the probe shows the freed
+/// memory 100 ms after the eviction.
+async fn read_under_pressure(
+    executor: &TestWorkerExecutor,
+    component: &golem_common::model::component::ComponentDto,
+    agent: &golem_common::model::agent::ParsedAgentId,
+    usage: &LaggingUsage,
+    victim: &OwnedAgentId,
+    url: &str,
+    timeout_ms: u64,
+) -> anyhow::Result<Result<Vec<String>, ReadFailure>> {
+    usage.press();
+    let observe_eviction = async {
+        tokio::time::timeout(EVICTION_SETTLE_TIMEOUT, async {
+            while executor.worker_is_loaded(victim).await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("admission did not evict the idle victim");
+        usage.release_after(Duration::from_millis(100));
+    };
+    let read = async {
+        executor
+            .invoke_and_await_agent(
+                component,
+                agent,
+                "consume_json_once",
+                data_value!(url.to_string(), timeout_ms),
+            )
+            .await?
+            .into_typed::<Result<Vec<String>, ReadFailure>>()
+    };
+    let ((), result) = tokio::join!(observe_eviction, read);
+    usage.relieve();
+    result
+}
+
+#[test]
+#[timeout("120s")]
+async fn admission_wait_counts_against_the_attempt_deadline(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let server = Server::start(false).await?;
+    let context = TestContext::new(last_unique_id);
+    let usage = Arc::new(LaggingUsage::default());
+    let probe_usage = usage.clone();
+    let overrides = TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.memory.system_memory_override = Some(64 * 1024 * 1024 * 1024);
+        })),
+        create_memory_probe: Some(Arc::new(move |limit_bytes| {
+            Box::new(LaggingProbe {
+                limit_bytes,
+                usage: probe_usage.clone(),
+            }) as Box<dyn MemoryProbe>
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = agent_id!("ExternalDurableStreams", "admission-deadline");
+    executor.start_agent(&component.id, agent.clone()).await?;
+    let expected = vec![
+        "[7,3]".to_string(),
+        "9007199254740993".to_string(),
+        r#"{"a":false}"#.to_string(),
+    ];
+
+    // With enough budget, the read waits in the post-eviction window and then sends its request.
+    let victim = idle_victim(&executor, &component, "victim-a", &server.url).await?;
+    let result = read_under_pressure(
+        &executor,
+        &component,
+        &agent,
+        &usage,
+        &victim,
+        &server.url,
+        10_000,
+    )
+    .await?;
+    assert_eq!(result, Ok(expected));
+    assert_eq!(server.peer.reads.load(Ordering::SeqCst), 1);
+
+    // A 30 ms attempt expires while admission waits for the freed memory, so it times out
+    // without a request, and with SDK retries off no later attempt sends one either.
+    let victim = idle_victim(&executor, &component, "victim-b", &server.url).await?;
+    let result = read_under_pressure(
+        &executor,
+        &component,
+        &agent,
+        &usage,
+        &victim,
+        &server.url,
+        30,
+    )
+    .await?;
+    assert_eq!(
+        result,
+        Err(ReadFailure::Timeout),
+        "the attempt must expire during admission"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        server.peer.reads.load(Ordering::SeqCst),
+        1,
+        "an attempt whose deadline passed during admission must not send its request"
+    );
     Ok(())
 }
