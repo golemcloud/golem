@@ -20,8 +20,9 @@ mod invocation;
 mod reading;
 mod snapshots;
 
+pub use attribution::OwnerStartAccess;
 use attribution::PublicOplogAttributionResolver;
-pub(crate) use attribution::{OwnerStartAccess, UnrestrictedOwnerStarts, enrichment_attributions};
+pub(crate) use attribution::{UnrestrictedOwnerStarts, enrichment_attributions};
 pub use conversion::PublicEntryError;
 #[cfg(test)]
 use conversion::host_response_to_public_value;
@@ -150,8 +151,9 @@ pub trait PublicOplogEntryOps: Sized {
     /// Converts the entry at `oplog_index`. The expected request of a replay divergence reads the
     /// recorded `Start` at the index of the divergence; `expected_request_window` limits that
     /// read to its indexes, and the request stays unknown for a divergence outside it. `None`
-    /// reads the `Start` at any index.
-    async fn from_oplog_entry(
+    /// reads the `Start` at any index. The result of an invocation or of a call that the entry
+    /// refers to reads the entry that holds the result only after `access` allows it.
+    async fn from_oplog_entry<A: OwnerStartAccess>(
         oplog_index: OplogIndex,
         value: OplogEntry,
         oplog_service: Arc<dyn OplogService>,
@@ -165,6 +167,7 @@ pub trait PublicOplogEntryOps: Sized {
         claims: ClaimVisibility,
         pinned_plugins: Option<&[InstalledPlugin]>,
         expected_request_window: Option<&RangeInclusive<OplogIndex>>,
+        access: &mut A,
     ) -> Result<Self, PublicEntryError> {
         Self::from_enrichment_entry(
             oplog_index,
@@ -180,11 +183,12 @@ pub trait PublicOplogEntryOps: Sized {
             claims,
             pinned_plugins,
             expected_request_window,
+            access,
         )
         .await
     }
 
-    async fn from_enrichment_entry(
+    async fn from_enrichment_entry<A: OwnerStartAccess>(
         oplog_index: OplogIndex,
         value: golem_common::model::oplog::OplogEnrichmentEntry,
         oplog_service: Arc<dyn OplogService>,
@@ -198,6 +202,7 @@ pub trait PublicOplogEntryOps: Sized {
         claims: ClaimVisibility,
         pinned_plugins: Option<&[InstalledPlugin]>,
         expected_request_window: Option<&RangeInclusive<OplogIndex>>,
+        access: &mut A,
     ) -> Result<Self, PublicEntryError>;
 }
 

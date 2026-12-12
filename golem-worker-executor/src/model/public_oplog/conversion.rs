@@ -119,7 +119,8 @@ impl From<PublicEntryError> for WorkerExecutorError {
 
 /// The value of the remote result that `reference` names, for the terminal at `terminal`. A read
 /// of the referenced entry or of its payload keeps its class. Any other failure is corrupt history
-/// at the terminal; its text shows no stored value.
+/// at the terminal; its text shows no stored value. The referenced entry is read only after
+/// `access` allows it.
 async fn public_remote_result(
     reference: &RemoteResultReference,
     terminal: OplogIndex,
@@ -127,6 +128,7 @@ async fn public_remote_result(
     oplog_service: &Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
+    access: &mut impl OwnerStartAccess,
 ) -> Result<SchemaValue, PublicEntryError> {
     let corrupt = |detail: String| {
         PublicEntryError::Unreadable(UnreadableOplog::new(
@@ -143,6 +145,7 @@ async fn public_remote_result(
             "reference {index} does not precede its terminal"
         )));
     }
+    access.check(index).await?;
     let entry = oplog_service
         .read_exact(owned_agent_id, agent_mode, index, 1)
         .await?
@@ -195,6 +198,11 @@ async fn public_remote_result(
     Ok(crate::durable_host::durable_session::strip_streams(value))
 }
 
+/// The public value of `response`, the response of the call at `start` that the terminal at
+/// `terminal` records. An RPC response that refers to its remote result reads the `Start` of the
+/// call after `access` allows it. The attribution of the terminal also checks this `Start`, but
+/// with a retention that it reads itself, which can keep fewer entries than the retention of
+/// `access` when the agent was deleted and created again in between.
 async fn public_host_response(
     mut response: HostResponse,
     terminal: OplogIndex,
@@ -202,10 +210,12 @@ async fn public_host_response(
     oplog_service: &Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
+    access: &mut impl OwnerStartAccess,
 ) -> Result<TypedSchemaValue, PublicEntryError> {
     match &mut response {
         HostResponse::GolemRpcInvokeAndAwait(response) => {
             if let RecordedRpcResult::Remote(reference) = &response.result {
+                access.check(start).await?;
                 let entry = oplog_service
                     .read_exact(owned_agent_id, agent_mode, start, 1)
                     .await?
@@ -225,6 +235,7 @@ async fn public_host_response(
                     oplog_service,
                     owned_agent_id,
                     agent_mode,
+                    access,
                 )
                 .await?));
             }
@@ -247,6 +258,7 @@ async fn public_host_response(
                         oplog_service,
                         owned_agent_id,
                         agent_mode,
+                        access,
                     )
                     .await?,
                 );
@@ -273,7 +285,7 @@ async fn public_host_response(
 
 #[async_trait]
 impl PublicOplogEntryOps for PublicOplogEntry {
-    async fn from_enrichment_entry(
+    async fn from_enrichment_entry<A: OwnerStartAccess>(
         oplog_index: OplogIndex,
         value: golem_common::model::oplog::OplogEnrichmentEntry,
         oplog_service: Arc<dyn OplogService>,
@@ -287,6 +299,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
         claims: ClaimVisibility,
         pinned_plugins: Option<&[InstalledPlugin]>,
         expected_request_window: Option<&RangeInclusive<OplogIndex>>,
+        access: &mut A,
     ) -> Result<Self, PublicEntryError> {
         let standalone = owner_kind == OwnerKind::StandaloneTool;
         let value = match value {
@@ -441,6 +454,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                             &oplog_service,
                             owned_agent_id,
                             agent_mode,
+                            access,
                         )
                         .await?,
                     )
@@ -478,6 +492,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                             &oplog_service,
                             owned_agent_id,
                             agent_mode,
+                            access,
                         )
                         .await?,
                     )
@@ -612,6 +627,11 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                             PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
                         })?,
                     golem_common::model::oplog::FinishedResult::Returned(reference) => {
+                        // The resolution refuses a reference that does not precede the terminal
+                        // as corrupt history, without a read.
+                        if reference < oplog_index {
+                            access.check(reference).await?;
+                        }
                         crate::services::oplog::resolve_finished_result(
                             &(oplog_service.as_ref(), owned_agent_id, agent_mode),
                             oplog_index,
