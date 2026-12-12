@@ -51,7 +51,7 @@ test("generator arguments register the native bridge, the forked wit-bindgen and
   assert.match(pairs[2][1], /git = "https:\/\/github.com\/golemcloud\/wit-bindgen"/);
   assert.equal(
     pairs[3][1],
-    'golem-websocket={ git = "https://github.com/golemcloud/wasm-rquickjs", rev = "53f6d3cdcdc9f622204d359670c9ec5643894388", default-features = false, optional = true }',
+    'golem-websocket={ git = "https://github.com/golemcloud/wasm-rquickjs", rev = "3e709cfa3205630cfffd652fd530e1e0acda2f4d", default-features = false, optional = true }',
   );
 });
 

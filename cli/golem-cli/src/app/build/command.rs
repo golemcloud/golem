@@ -310,7 +310,7 @@ fn execute_quickjs_create(
                     &WrapperCrateOptions {
                         dependencies: vec![DependencySpec {
                             key: "golem-websocket".to_string(),
-                            value: r#"{ git = "https://github.com/golemcloud/wasm-rquickjs", rev = "53f6d3cdcdc9f622204d359670c9ec5643894388", default-features = false, optional = true }"#.to_string(),
+                            value: r#"{ git = "https://github.com/golemcloud/wasm-rquickjs", rev = "3e709cfa3205630cfffd652fd530e1e0acda2f4d", default-features = false, optional = true }"#.to_string(),
                         }],
                         ..Default::default()
                     },
