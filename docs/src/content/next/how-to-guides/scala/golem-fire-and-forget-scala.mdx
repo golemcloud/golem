@@ -16,12 +16,12 @@ val counter = CounterAgentClient.upsert("my-counter")
 
 // Fire-and-forget — the returned future completes when the target accepted the invocation
 def bump(): Future[Unit] =
-  counter.increment.trigger().map(_ => ())
+  counter.flatMap(_.increment.trigger()).map(_ => ())
 
 // With arguments
 val processor = DataProcessorAgentClient.upsert("pipeline-1")
 def submit(): Future[Unit] =
-  processor.processBatch.trigger(batchData).map(_ => ())
+  processor.flatMap(_.processBatch.trigger(batchData)).map(_ => ())
 ```
 
 ## The Invocation Handle
@@ -32,7 +32,8 @@ The handle has `id: golem.InvocationId`, `status(): Future[InvocationStatus]`, `
 import golem.runtime.rpc.{Invocation, InvocationStatus}
 
 for {
-  invocation <- processor.processBatch.trigger(batchData)
+  client     <- processor
+  invocation <- client.processBatch.trigger(batchData)
   status     <- invocation.status()          // e.g. InvocationStatus.Pending
   result     <- invocation.awaitResult()     // awaits without resubmitting
 } yield result
@@ -56,12 +57,12 @@ for {
 ```scala
 // In AgentAImpl: return B's Future, keeping A's invocation open until B returns.
 override def run(data: String): Future[String] =
-  AgentBClient.upsert("b1").doWork(data)
+  AgentBClient.upsert("b1").flatMap(_.doWork(data))
 
 // In AgentBImpl: enqueue the callback without waiting for A to execute it.
 override def doWork(data: String): Future[String] = {
   val computed = s"processed: $data"
-  AgentAClient.upsert("a1").onWorkDone.trigger(computed).map(_ => computed)
+  AgentAClient.upsert("a1").flatMap(_.onWorkDone.trigger(computed)).map(_ => computed)
 }
 ```
 

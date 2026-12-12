@@ -63,7 +63,7 @@ object AgentIdentitySpec extends ZIOSpecDefault {
             calls :+= "bind-self"
             bindingError match {
               case Some(error) => js.Promise.reject(error.asInstanceOf[js.JavaScriptException].exception)
-              case None =>
+              case None        =>
                 val rpc = js.Dynamic.literal()
                 js.Dynamic.global.Reflect.set(
                   rpc,
@@ -292,10 +292,11 @@ object AgentIdentitySpec extends ZIOSpecDefault {
       val host = new Host
       host.upsertError = Some(rpcError("denied", "no permission"))
       host.install()
-      val denied = DynamicAgentClient.upsert("RawName", value)
-      host.upsertError = Some(new IllegalStateException("connection preparation failed"))
-      val unknown = DynamicAgentClient.upsert("RawName", value)
-      assertTrue(
+      for {
+        denied  <- ZIO.fromFuture(_ => DynamicAgentClient.upsert("RawName", value))
+        _        = host.upsertError = Some(new IllegalStateException("connection preparation failed"))
+        unknown <- ZIO.fromFuture(_ => DynamicAgentClient.upsert("RawName", value))
+      } yield assertTrue(
         denied == Left(GolemReflectError.Remote(AgentRpcError.Denied("no permission"))),
         unknown ==
           Left(GolemReflectError.Remote(AgentRpcError.Unknown("unknown", Some("connection preparation failed"))))

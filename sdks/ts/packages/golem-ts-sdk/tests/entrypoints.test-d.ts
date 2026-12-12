@@ -75,8 +75,7 @@ agentId.parts;
 (await getAgentType('ExampleAgent'))!.implementedBy;
 // @ts-expect-error getById returns the client at once
 (await getAgentType('ExampleAgent'))!.client.getById(agentId) satisfies Promise<unknown>;
-(await getAgentType('ExampleAgent'))!
-  .client.upsert({ name: 'example' })
+(await (await getAgentType('ExampleAgent'))!.client.upsert({ name: 'example' }))
   .agentId() satisfies Promise<AgentId>;
 
 const definition = defineAgentClient({
@@ -95,7 +94,7 @@ const fullDefinition = defineAgentClient({
   id: { name: z.string() },
   methods: { ping: method({ input: { message: z.string() }, returns: z.string() }) },
 });
-const upserted = fullDefinition.client.upsert({ name: 'example' });
+const upserted = await fullDefinition.client.upsert({ name: 'example' });
 upserted.ping({ message: 'upsert' });
 upserted.agentId() satisfies Promise<AgentId>;
 fullDefinition.client
@@ -126,7 +125,7 @@ const ephemeralDefinition = defineAgentClient({
 ephemeralDefinition.client.create;
 // @ts-expect-error ephemeral types cannot be addressed by ID
 ephemeralDefinition.client.getById;
-const ephemeralClient = ephemeralDefinition.client.upsert({ name: 'example' });
+const ephemeralClient = await ephemeralDefinition.client.upsert({ name: 'example' });
 // @ts-expect-error ephemeral clients have no stable agent ID
 ephemeralClient.agentId;
 ephemeralClient.ping().then(({ metadata, value }) => {

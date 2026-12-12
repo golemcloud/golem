@@ -863,12 +863,12 @@ mod tests {
         }
 
         async fn rpc_call(&self, string: String) -> String {
-            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone());
+            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone()).await;
             client.echo(string).await
         }
 
         async fn rpc_call_trigger(&self, string: String) -> String {
-            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone());
+            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone()).await;
             let invocation: golem_rust::Invocation<String> = client
                 .trigger_echo(string)
                 .await
@@ -877,7 +877,7 @@ mod tests {
         }
 
         async fn rpc_call_schedule(&self, string: String) -> String {
-            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone());
+            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone()).await;
             let invocation: golem_rust::Invocation<String> = client
                 .schedule_echo(
                     string,
@@ -914,7 +914,7 @@ mod tests {
         }
 
         async fn remote_upsert(&mut self) -> String {
-            let client = AgentWithReservedMethodsClient::upsert1("increment".to_string());
+            let client = AgentWithReservedMethodsClient::upsert1("increment".to_string()).await;
 
             client.upsert().await
         }
@@ -1424,7 +1424,7 @@ mod tests {
         let _: golem_rust::AgentId = created.agent_id().await?;
         let _ = ConfigAgentClient::create(Default::default()).await?;
         let _ = ConfigAgentClient::get_by_id(agent_id)?;
-        let _ = ConfigAgentClient::upsert();
+        let _ = ConfigAgentClient::upsert().await;
         let _ = ConfigAgentClient::bind_self().await?;
         Ok(())
     }
@@ -1988,14 +1988,17 @@ mod tests {
 
         async fn foo(&self, name: String) -> String {
             AgentWithContextInjection1Client::upsert(name.clone())
+                .await
                 .foo(name.clone())
                 .await;
 
             AgentWithContextInjection2Client::upsert(name.clone(), 1, "required".into())
+                .await
                 .foo(name.clone(), 1, "required".into())
                 .await;
 
             AgentWithContextInjection3Client::upsert(name.clone(), 1, Some("not-undefined".into()))
+                .await
                 .foo_without_context_1("name".into(), 1)
                 .await;
 

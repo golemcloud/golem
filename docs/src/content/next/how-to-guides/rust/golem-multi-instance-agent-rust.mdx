@@ -60,7 +60,7 @@ pub trait Counter {
 // --- In another actor, using the generated CounterClient: ---
 
 // Keyed: always the same actor for the same name
-let counter = CounterClient::upsert("shared".to_string());
+let counter = CounterClient::upsert("shared".to_string()).await;
 
 // New actors without a key: each call creates a brand new independent instance
 let first = CounterClient::create("shared".to_string(), Default::default()).await?;

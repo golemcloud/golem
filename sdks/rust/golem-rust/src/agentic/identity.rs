@@ -50,11 +50,13 @@ pub(crate) fn encode_config(
         .collect()
 }
 
-pub(crate) fn upsert(
+pub(crate) async fn upsert(
     type_name: &str,
     constructor: &SchemaValue,
 ) -> Result<host::WasmRpc, GolemReflectError> {
-    host::WasmRpc::upsert(type_name, encode_constructor(constructor)?).map_err(rpc_error_to_reflect)
+    host::WasmRpc::upsert(type_name.to_string(), encode_constructor(constructor)?)
+        .await
+        .map_err(rpc_error_to_reflect)
 }
 
 fn host_create_options(
@@ -130,19 +132,22 @@ pub async fn __bind_self(type_name: &str) -> Result<agentic_host::WasmRpc, Golem
 }
 
 #[doc(hidden)]
-pub fn __upsert_agent(
+pub async fn __upsert_agent(
     type_name: &str,
     constructor: SchemaValueTree,
 ) -> Result<agentic_host::WasmRpc, GolemReflectError> {
-    agentic_host::WasmRpc::upsert(type_name, constructor).map_err(agentic_rpc_error_to_reflect)
+    agentic_host::WasmRpc::upsert(type_name.to_string(), constructor)
+        .await
+        .map_err(agentic_rpc_error_to_reflect)
 }
 
 #[doc(hidden)]
-pub fn __upsert_agent_or_panic(
+pub async fn __upsert_agent_or_panic(
     type_name: &str,
     constructor: SchemaValueTree,
 ) -> agentic_host::WasmRpc {
-    agentic_host::WasmRpc::upsert(type_name, constructor)
+    agentic_host::WasmRpc::upsert(type_name.to_string(), constructor)
+        .await
         .unwrap_or_else(|error| panic!("Internal Error: Failed to connect to agent: {error:?}"))
 }
 

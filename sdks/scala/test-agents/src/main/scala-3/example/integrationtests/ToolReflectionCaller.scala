@@ -201,13 +201,21 @@ final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflect
     val full         = AgentClientDefinition.full[String]("ScalaPrincipalIdentity", InputRecordCodec.single[String]("name"))
     val methodOnly   = AgentClientDefinition.methodOnly
     val who          = full.method[Unit, String]("who", InputRecordCodec.unit, OutputCodec.single[String])
-    val prepared     = Reflection.getAgentType("ScalaPrincipalIdentity").map { discovered =>
-      for {
-        agent           <- discovered.flatMap(_.toRight(GolemReflectError.Discovery("ScalaPrincipalIdentity was not found")))
-        reflected       <- agent.client.upsert(Json.Object("name" -> Json.String(identityName)))
-        reflectedMethod <- reflected.method("who")
-        upserted        <- full.client.upsert(identityName)
-      } yield (reflected, reflectedMethod, upserted)
+    val prepared     = Reflection.getAgentType("ScalaPrincipalIdentity").flatMap { discovered =>
+      discovered.flatMap(_.toRight(GolemReflectError.Discovery("ScalaPrincipalIdentity was not found"))) match {
+        case Left(error)  => Future.successful(Left(error))
+        case Right(agent) =>
+          agent.client.upsert(Json.Object("name" -> Json.String(identityName))).flatMap {
+            case Left(error)      => Future.successful(Left(error))
+            case Right(reflected) =>
+              full.client.upsert(identityName).map { upserted =>
+                for {
+                  reflectedMethod <- reflected.method("who")
+                  bound           <- upserted
+                } yield (reflected, reflectedMethod, bound)
+              }
+          }
+      }
     }
 
     def await[A](result: Future[Either[GolemReflectError, A]]): Future[A] =
@@ -386,17 +394,25 @@ final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflect
   }
 
   override def agentRoundTrip(): Future[String] = {
-    val prepared = Reflection.getAgentType("StatefulCounter").map { discovered =>
-      for {
-        agent       <- discovered.flatMap(_.toRight(GolemReflectError.Discovery("StatefulCounter was not found")))
-        constructor <- Json
-                         .parse("""{"initialCount":0}""")
-                         .left
-                         .map(error => GolemReflectError.Validation(error.toString))
-        client    <- agent.client.upsert(constructor)
-        current   <- client.method("current")
-        increment <- client.method("increment")
-      } yield (agent, current, increment)
+    val prepared = Reflection.getAgentType("StatefulCounter").flatMap { discovered =>
+      val constructor = for {
+        agent <- discovered.flatMap(_.toRight(GolemReflectError.Discovery("StatefulCounter was not found")))
+        value <- Json
+                   .parse("""{"initialCount":0}""")
+                   .left
+                   .map(error => GolemReflectError.Validation(error.toString))
+      } yield (agent, value)
+      constructor match {
+        case Left(error)                 => Future.successful(Left(error))
+        case Right((agent, constructor)) =>
+          agent.client.upsert(constructor).map { connected =>
+            for {
+              client    <- connected
+              current   <- client.method("current")
+              increment <- client.method("increment")
+            } yield (agent, current, increment)
+          }
+      }
     }
 
     prepared.flatMap {

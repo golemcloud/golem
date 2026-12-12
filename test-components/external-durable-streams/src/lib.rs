@@ -480,7 +480,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         source_id: String,
         url: String,
     ) -> Result<Vec<String>, String> {
-        let source = ExternalDurableStreamsClient::upsert(source_id);
+        let source = ExternalDurableStreamsClient::upsert(source_id).await;
         source
             .output_json(url)
             .await
@@ -494,7 +494,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         source_id: String,
         url: String,
     ) -> Result<Vec<u8>, String> {
-        let source = ExternalDurableStreamsClient::upsert(source_id);
+        let source = ExternalDurableStreamsClient::upsert(source_id).await;
         source
             .output_bytes(url)
             .await

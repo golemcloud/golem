@@ -283,7 +283,6 @@ use spans::*;
 use target::*;
 use values::*;
 
-pub use target::construct_wasm_rpc_resource;
 #[cfg(test)]
 mod tests;
 

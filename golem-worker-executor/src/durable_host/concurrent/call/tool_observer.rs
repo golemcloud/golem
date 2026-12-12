@@ -474,13 +474,11 @@ mod tests {
                 end_idx: index,
                 response: None,
                 delivery_marker: None,
-                forced_commit: false,
             },
             Resolution::Completed {
                 end_idx: index,
                 response: None,
                 delivery_marker: Some(index.next()),
-                forced_commit: false,
             },
             Resolution::CompletedButDiscarded {
                 end_idx: index,

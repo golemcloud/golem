@@ -393,36 +393,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// cleanup may join the receipt without depending on itself. Runtime replacement and
     /// worker retirement retain the coordinator until cleanup completes.
     /// Replay uses the ordinary deferred replay interface; this callback is live-only.
-    pub async fn complete_access_deferred_with_effect<T, D, Ctx, R, A, F, E, EF>(
-        self,
-        store: &Accessor<T, D>,
-        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-        response: Pair::Resp,
-        accept: A,
-        publish: F,
-        failed: E,
-    ) -> Result<Result<(Pair::Resp, CompletionDelivery), (Self, Pair::Resp)>, TerminalCallError>
-    where
-        T: 'static,
-        D: HasData + ?Sized,
-        Ctx: WorkerCtx,
-        R: Send + 'static,
-        A: FnOnce(&Pair::Resp, Box<dyn FnOnce(R) + '_>),
-        F: FnOnce(R, OplogIndex) + Send + 'static,
-        E: FnOnce(WorkerExecutorError) -> EF + Send + 'static,
-        EF: Future<Output = ()> + Send + 'static,
-    {
-        self.complete_deferred_with_effect(
-            &mut AccessorContext::new(store, get_ctx),
-            response,
-            accept,
-            publish,
-            failed,
-        )
-        .await
-    }
-
-    /// Shared append-before-publication protocol; see [`Self::complete_access_deferred_with_effect`].
     pub(crate) async fn complete_deferred_with_effect<Ctx, R, A, F, E, EF>(
         mut self,
         access: &mut impl DurableContext<Ctx>,

@@ -23,7 +23,7 @@ Use the `.client` attached to the actor's **definition** (the value returned by
 import { Counter } from './counter-agent.js';
 
 // Get a handle to the keyed actor of this id record.
-const c1 = Counter.client.upsert({ name: 'my-counter' });
+const c1 = await Counter.client.upsert({ name: 'my-counter' });
 ```
 
 The id argument is the record declared in the target actor's `id: { … }` (for a
@@ -104,7 +104,7 @@ durable actor:
 ```typescript
 import { CounterAgent } from 'counter-agent-guest-client';
 
-const counter = CounterAgent.upsert('my-counter');
+const counter = await CounterAgent.upsert('my-counter');
 const count = await counter.increment();
 
 const triggered = await counter.increment.trigger();

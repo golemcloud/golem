@@ -227,7 +227,7 @@ export const PermissionCaller = defineAgent({
 
 async function calleeHolder(calleeName: string): Promise<permissions.Holder> {
   return permissions.Holder.agent(
-    await PermissionCallee.client.upsert({ name: calleeName }).agentId(),
+    await (await PermissionCallee.client.upsert({ name: calleeName })).agentId(),
   );
 }
 
@@ -261,11 +261,11 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     async scopeRpc({ calleeName }) {
       const template = templateCard();
       const scope = permissions.deriveScope([template], { lowerPositive: [envGrant] }).unwrap();
-      const callee = PermissionCallee.client.upsert({ name: calleeName });
+      const callee = await PermissionCallee.client.upsert({ name: calleeName });
       const before = await callee.scopeEnv();
       const during = await callee.scopeEnv({ scopeCard: scope });
       const after = await callee.scopeEnv();
-      const scoped = PermissionCallee.client.upsert({ name: calleeName }, { scopeCard: scope });
+      const scoped = await PermissionCallee.client.upsert({ name: calleeName }, { scopeCard: scope });
       const clientDefault = await scoped.scopeEnv();
       const suppressed = await scoped.scopeEnv({ scopeCard: null });
       const scopeCardKept = !scope.isMoved() && !template.isMoved();
@@ -275,7 +275,7 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     },
 
     async installAndRevoke({ calleeName }) {
-      const callee = PermissionCallee.client.upsert({ name: calleeName });
+      const callee = await PermissionCallee.client.upsert({ name: calleeName });
       const walletBefore = (await callee.walletKinds()).kinds;
       const parent = permissions
         .deriveFromWallet({ lowerPositive: [inspectGrant, envGrant] })
@@ -355,7 +355,7 @@ export const PermissionCallerImpl = PermissionCaller.implement({
           lowerPositive: [inspectGrant, envGrant],
         })
         .unwrap();
-      const callee = PermissionCallee.client.upsert({ name: calleeName });
+      const callee = await PermissionCallee.client.upsert({ name: calleeName });
       const calleeWithoutScope = await callee.walletKinds();
       const calleeWithScope = await callee.walletKinds({ scopeCard: scope });
       const result = {
@@ -386,7 +386,7 @@ export const PermissionCallerImpl = PermissionCaller.implement({
       const scope = this.keptScope;
       if (scope === undefined) throw new Error('no kept scope card');
       try {
-        return await PermissionCallee.client.upsert({ name: calleeName }).scopeEnv({ scopeCard: scope });
+        return await (await PermissionCallee.client.upsert({ name: calleeName })).scopeEnv({ scopeCard: scope });
       } catch (error) {
         return isRemoteCallError(error) ? error.cause.tag : `unexpected: ${errorMessage(error)}`;
       }
@@ -396,12 +396,12 @@ export const PermissionCallerImpl = PermissionCaller.implement({
       const card = permissions.deriveFromWallet({ lowerPositive: [inspectGrant] }).unwrap();
       if (!(card instanceof permissions.PermissionCard)) throw new Error('expected concrete card');
       const id = card.id();
-      const returned = await PermissionCallee.client.upsert({ name: calleeName }).echoCard({ card });
+      const client = await PermissionCallee.client.upsert({ name: calleeName });
+      const returned = await client.echoCard({ card });
       const template = templateCard();
       const templateId = template.id();
-      const returnedTemplate = await PermissionCallee.client
-        .upsert({ name: calleeName })
-        .echoTemplate({ card: template });
+      const templateClient = await PermissionCallee.client.upsert({ name: calleeName });
+      const returnedTemplate = await templateClient.echoTemplate({ card: template });
       const result = {
         movedAfterSend: card.isMoved(),
         sameCard: returned.id() === id,
@@ -435,7 +435,7 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     async lendToOverlapTimer({ overlapName, release, awaitTimer }) {
       const template = templateCard();
       const scope = permissions.deriveScope([template], { lowerPositive: [envGrant] }).unwrap();
-      const overlap = TsOverlap.client.upsert({ name: overlapName });
+      const overlap = await TsOverlap.client.upsert({ name: overlapName });
       let result;
       if (awaitTimer) {
         result = await overlap.armAndAwaitTimer({ release }, { scopeCard: scope });

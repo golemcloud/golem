@@ -115,14 +115,14 @@ an awaited call of a generated client; only a `ScopeCard` can be attached. Attac
 card; it stays usable after the call.
 
 ```scala
-val target = TargetClient.upsert("b")
+TargetClient.upsert("b").flatMap { target =>
+  target.work.withScopeCard(scope)(input)           // one call
+}
 
-target.work.withScopeCard(scope)(input)           // one call
-
-val scoped = target.withDefaultScopeCard(scope)   // every awaited call of this client
-scoped.work(input)
-scoped.work.trigger(input)                        // never carries a scope card
-scoped.withoutDefaultScopeCard
+val scoped = TargetClient.upsert("b").map(_.withDefaultScopeCard(scope))
+scoped.flatMap(_.work(input))                     // every awaited call carries the scope card
+scoped.flatMap(_.work.trigger(input))             // never carries a scope card
+val unscoped = scoped.map(_.withoutDefaultScopeCard)
 ```
 
 `ScopeCard` has no `revoke`, `install` or `derive` and no codec, so it cannot be sent as an

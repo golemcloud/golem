@@ -177,11 +177,10 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
             let _ = writer.write_one("trap".to_string()).await;
             let _ = writer.close().await;
         });
-        spawn_local(async move {
-            while let Some(Ok(_)) = input.next().await {}
-        });
+        spawn_local(async move { while let Some(Ok(_)) = input.next().await {} });
         let callee = format!("{}-callee", golem_rust::agentic::get_agent_id().uuid);
         DurableStreamAgentClient::upsert(callee)
+            .await
             .trapped_output(callee_input)
             .await
     }

@@ -20,10 +20,9 @@ use golem_rust::{
     agent_definition, agent_implementation, decode_schema_value, encode_schema_graph,
     tool_definition, tool_implementation,
 };
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::task::{Poll, Waker};
 use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 
 #[path = "../../rust-caller/src/nested_call.rs"]
@@ -2574,37 +2573,6 @@ impl Streaming for StreamingImpl {
             )
             .await;
         }
-        if let Some(name) = mode.strip_prefix("late-create-agent:") {
-            // A task of the body creates another agent once the body has returned its result. It
-            // waits on a signal that the body sets right before it returns. The executor drops a
-            // returned tool Store's pending calls, so the task makes only this one call.
-            let signal = Rc::new(RefCell::new((false, None::<Waker>)));
-            let wait = signal.clone();
-            let name = name.to_string();
-            spawn_local(async move {
-                std::future::poll_fn(|cx| {
-                    let mut state = wait.borrow_mut();
-                    if state.0 {
-                        Poll::Ready(())
-                    } else {
-                        state.1 = Some(cx.waker().clone());
-                        Poll::Pending
-                    }
-                })
-                .await;
-                let _created = CallerReportClient::upsert(name);
-            });
-            let summary = write_text(stdout, "started".to_string()).await;
-            let waker = {
-                let mut state = signal.borrow_mut();
-                state.0 = true;
-                state.1.take()
-            };
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-            return summary;
-        }
         if mode == "nested-caller" {
             let nested = run_nested_caller().await;
             return write_text(
@@ -2614,7 +2582,10 @@ impl Streaming for StreamingImpl {
             .await;
         }
         if let Some(name) = mode.strip_prefix("call-agent:") {
-            let report = CallerReportClient::upsert(name.to_string()).report().await;
+            let report = CallerReportClient::upsert(name.to_string())
+                .await
+                .report()
+                .await;
             return write_text(stdout, report).await;
         }
         let after_denied_fork = mode.strip_prefix("call-agent-bump-after-denied-fork:");
@@ -2626,6 +2597,7 @@ impl Streaming for StreamingImpl {
                 ));
             }
             let report = CallerReportClient::upsert(name.to_string())
+                .await
                 .report_and_bump()
                 .await;
             return write_text(
@@ -2636,6 +2608,7 @@ impl Streaming for StreamingImpl {
         }
         if let Some(name) = mode.strip_prefix("schedule-bump:") {
             CallerReportClient::upsert(name.to_string())
+                .await
                 .schedule_bump(two_seconds_from_now())
                 .await
                 .expect("schedule bump");
@@ -2643,6 +2616,7 @@ impl Streaming for StreamingImpl {
         }
         if let Some(name) = mode.strip_prefix("schedule-and-cancel-bump:") {
             let invocation = CallerReportClient::upsert(name.to_string())
+                .await
                 .schedule_bump(two_seconds_from_now())
                 .await
                 .expect("schedule bump");
@@ -3044,7 +3018,7 @@ impl Streaming for StreamingImpl {
         let id = golem_rust::golem_agentic::golem::agent::invocation_context::invocation_id()
             .expect("tool runs inside an invocation");
         if let Some(name) = rpc_name {
-            let _report = CallerReportClient::upsert(name).report().await;
+            let _report = CallerReportClient::upsert(name).await.report().await;
         }
         let owner = match id.owner {
             wire::InvocationOwner::Agent(agent) => {

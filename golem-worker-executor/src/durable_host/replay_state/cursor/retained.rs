@@ -509,11 +509,7 @@ impl RetainedClaims<'_> {
     ) -> Resolution {
         let marker = self.completion_marker(start_index);
         match entry {
-            OplogEntry::End {
-                response,
-                forced_commit,
-                ..
-            } => match marker {
+            OplogEntry::End { response, .. } => match marker {
                 Some(CompletionMarker::Discarded(marker_idx)) => {
                     Resolution::CompletedButDiscarded {
                         end_idx: terminal_idx,
@@ -524,13 +520,11 @@ impl RetainedClaims<'_> {
                 Some(CompletionMarker::Delivered(marker_idx)) => Resolution::Completed {
                     end_idx: terminal_idx,
                     response: response.clone(),
-                    forced_commit: *forced_commit,
                     delivery_marker: Some(marker_idx),
                 },
                 None => Resolution::Completed {
                     end_idx: terminal_idx,
                     response: response.clone(),
-                    forced_commit: *forced_commit,
                     delivery_marker: None,
                 },
             },
@@ -586,18 +580,13 @@ impl RetainedClaims<'_> {
                 .await?;
             match scan {
                 OplogEntryLookupResult::Found { index, entry, .. } => match *entry {
-                    OplogEntry::End {
-                        response,
-                        forced_commit,
-                        ..
-                    } => Some((
+                    OplogEntry::End { response, .. } => Some((
                         index,
                         match marker {
                             CompletionMarker::Delivered(marker_idx) => Resolution::Completed {
                                 end_idx: index,
                                 response,
                                 delivery_marker: Some(marker_idx),
-                                forced_commit,
                             },
                             CompletionMarker::Discarded(marker_idx) => {
                                 Resolution::CompletedButDiscarded {
