@@ -370,8 +370,8 @@ export const TsBlockingAgentImpl = TsBlockingAgent.implement({
     completedCount: 0,
   }),
   methods: {
-    prepareBlock() {
-      const id = createPromise();
+    async prepareBlock() {
+      const id = await createPromise();
       this.storedPromiseId = id;
       return id;
     },
@@ -566,7 +566,7 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
           : `unexpected:error:${String(error)}`;
       }
 
-      const completed = completePromise(
+      const completed = await completePromise(
         promiseId as unknown as PromiseId,
         new Uint8Array(),
       );
@@ -595,7 +595,7 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
       const awaiting = rebuilt.awaitResult();
       await collectGarbage();
       const collected = weak.deref() === undefined;
-      completePromise(promiseId as unknown as PromiseId, new Uint8Array());
+      await completePromise(promiseId as unknown as PromiseId, new Uint8Array());
       await running.awaitResult();
       const result = await awaiting;
       return { collected, result, finalStatus: await rebuilt.status() };

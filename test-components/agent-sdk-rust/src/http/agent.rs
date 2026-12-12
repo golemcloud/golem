@@ -463,7 +463,9 @@ impl WebhookAgent for WebhookAgentImpl {
     }
 
     async fn test_webhook(&self) -> WebhookResponse {
-        let webhook = create_webhook().expect("webhook creation should be allowed");
+        let webhook = create_webhook()
+            .await
+            .expect("webhook creation should be allowed");
 
         let url = WebhookUrl {
             webhook_url: webhook.url().to_string(),

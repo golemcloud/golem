@@ -100,16 +100,16 @@ object AgentHostApi {
   def nextAgentBatch(handle: GetAgentsHandle): Option[List[AgentMetadata]] =
     handle.getNext().toOption.map(_.toList)
 
-  def createPromise(): PromiseIdLiteral =
-    HostModule.createPromise().asInstanceOf[PromiseIdLiteral]
+  def createPromise(): js.Promise[PromiseIdLiteral] =
+    HostModule.createPromise().asInstanceOf[js.Promise[PromiseIdLiteral]]
 
   def getPromise(promiseId: PromiseIdLiteral): GetPromiseResultHandle =
     HostModule.getPromise(promiseId).asInstanceOf[GetPromiseResultHandle]
 
-  def completePromise(promiseId: PromiseIdLiteral, data: Uint8Array): Boolean =
+  def completePromise(promiseId: PromiseIdLiteral, data: Uint8Array): js.Promise[Boolean] =
     HostModule.completePromise(promiseId, data)
 
-  def createWebhook(promiseId: PromiseIdLiteral): String =
+  def createWebhook(promiseId: PromiseIdLiteral): js.Promise[String] =
     AgentRegistryModule.createWebhook(promiseId)
 
   def getConfigValue(key: List[String], expected: JsSchemaGraph): JsSchemaValueTree =
@@ -285,11 +285,11 @@ object AgentHostApi {
 
     def getAgentMetadata(agentId: AgentIdLiteral): js.Any = js.native
 
-    def createPromise(): js.Any = js.native
+    def createPromise(): js.Promise[js.Any] = js.native
 
     def getPromise(promiseId: PromiseIdLiteral): js.Any = js.native
 
-    def completePromise(promiseId: PromiseIdLiteral, data: Uint8Array): Boolean = js.native
+    def completePromise(promiseId: PromiseIdLiteral, data: Uint8Array): js.Promise[Boolean] = js.native
 
     def trap(reason: String): Unit = js.native
 
@@ -316,7 +316,7 @@ object AgentHostApi {
 
     def getAgentTypeByAgentId(agentId: AgentIdLiteral): RegisteredAgentType = js.native
 
-    def createWebhook(promiseId: PromiseIdLiteral): String = js.native
+    def createWebhook(promiseId: PromiseIdLiteral): js.Promise[String] = js.native
 
     def getConfigValue(key: js.Array[String], expected: JsSchemaGraph): JsSchemaValueTree = js.native
   }

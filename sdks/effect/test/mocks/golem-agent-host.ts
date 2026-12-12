@@ -27,13 +27,13 @@ export const __setLookupAgentIdImpl = (fn: (agentTypeName: string, input: any) =
  * responder via {@link __setCreateWebhookImpl}; the default throws so
  * forgetting to set it surfaces clearly.
  */
-let createWebhookImpl: (id: any) => string = () => {
+let createWebhookImpl: (id: any) => string | Promise<string> = () => {
   throw new Error("createWebhook not mocked")
 }
 
-export const createWebhook = (id: any): string => createWebhookImpl(id)
+export const createWebhook = async (id: any): Promise<string> => createWebhookImpl(id)
 
-export const __setCreateWebhookImpl = (fn: (id: any) => string): void => {
+export const __setCreateWebhookImpl = (fn: (id: any) => string | Promise<string>): void => {
   createWebhookImpl = fn
 }
 
@@ -103,9 +103,7 @@ export interface RecordedRpcCall {
  * returned invocation handle awaits.
  */
 export type RpcResponse =
-  | { tag: "ok"; val: any }
-  | { tag: "err"; val: any }
-  | { tag: "throw"; error: any }
+  { tag: "ok"; val: any } | { tag: "err"; val: any } | { tag: "throw"; error: any }
 
 export type RpcResponder = (
   call: Pick<RecordedRpcCall, "agentTypeName" | "methodName" | "input">,

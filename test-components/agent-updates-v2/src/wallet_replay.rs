@@ -39,7 +39,7 @@ fn wallet_cards() -> impl Iterator<Item = golem_rust::schema::wit::wire::Permiss
 #[agent_definition]
 pub trait WalletReplayProbe {
     fn new(name: String, #[agent_config] _config: Config<WalletReplayConfig>) -> Self;
-    fn create_release_promise(&self) -> PromiseId;
+    async fn create_release_promise(&self) -> PromiseId;
     async fn cancel_then_read_config(&self, release: PromiseId) -> (String, bool);
 }
 
@@ -51,8 +51,8 @@ impl WalletReplayProbe for WalletReplayProbeImpl {
         Self
     }
 
-    fn create_release_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_release_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn cancel_then_read_config(&self, release: PromiseId) -> (String, bool) {

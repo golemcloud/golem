@@ -27,7 +27,7 @@ interface host {
       internal-error(string),
     }
 
-    create-webhook: func(promise-id: promise-id) -> result<string, webhook-error>;
+    create-webhook: async func(promise-id: promise-id) -> result<string, webhook-error>;
 
     /// Gets the ID of the keyed agent of the given type and constructor parameters, or
     /// `none` when no such agent exists. Never creates the agent.

@@ -8,8 +8,8 @@ trait CheckoutAgent extends BaseAgent:
 final class CheckoutAgentImpl(orderId: String)
     extends CheckoutAgent:
   def pay(amount: Int): Future[Unit] =
-    val paid = HostApi.createWebhook()
     for
+      paid <- HostApi.createWebhook()
       _ <- createPaymentLink(orderId, amount, paid.url)
       // schedule a call on another agent for tomorrow:
       reminder <- MailerAgentClient.upsert(orderId) //@

@@ -8,7 +8,8 @@ use golem_rust::retry::{
 };
 use golem_rust::schema::wit::wire::InvocationOwner;
 use golem_rust::{
-    PromiseId, agent_definition, agent_implementation, await_promise, create_promise, read_only,
+    PromiseId, agent_definition, agent_implementation, await_promise, complete_promise,
+    create_promise, read_only,
 };
 
 use crate::invocation_context_probe::InvocationContextProbeClient;
@@ -2745,7 +2746,7 @@ pub trait SharedTallyStreamCaller {
     fn new(name: String) -> Self;
 
     /// Creates a promise that `add_stream` can wait for.
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// Calls `add_stream` on `SharedTally(tally)` with an input stream that sends `first`, waits
     /// for `release`, then sends `rest` and closes. Returns the tally's result.
@@ -2778,8 +2779,8 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
         Self
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn add_stream(
@@ -2880,7 +2881,7 @@ struct GatedSharedTallyImpl {
 #[agent_implementation]
 impl GatedSharedTally for GatedSharedTallyImpl {
     async fn new(_name: String) -> Self {
-        await_promise(&create_promise()).await;
+        await_promise(&create_promise().await).await;
         Self { constructed: true }
     }
 

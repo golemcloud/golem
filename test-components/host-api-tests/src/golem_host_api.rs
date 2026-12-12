@@ -79,9 +79,10 @@ fn lookup_agent_id(
     name: &str,
 ) -> Result<Option<golem_rust::schema::wit::wire::AgentId>, String> {
     agent_host::lookup_agent_id(
-        agent_type,
+        agent_type.to_string(),
         encode_parameters(vec![SchemaValue::String(name.to_string())])?,
     )
+    .await
     .map_err(|error| format!("{error:?}"))
 }
 
@@ -131,13 +132,13 @@ fn encode_tool_input(
 pub trait GolemHostApi {
     fn new(name: String) -> Self;
 
-    fn resolve_component(&self) -> ResolveComponentResult;
+    async fn resolve_component(&self) -> ResolveComponentResult;
 
-    fn create_promise(&self) -> PromiseId;
+    async fn create_promise(&self) -> PromiseId;
     fn await_promise(&self, promise_id: PromiseId) -> Vec<u8>;
     /// Makes `count` local durable calls, which commit nothing explicitly, then awaits the promise.
     fn local_calls_then_await_promise(&self, count: u64, promise_id: PromiseId) -> Vec<u8>;
-    fn create_and_await_promise(&self) -> Vec<u8>;
+    async fn create_and_await_promise(&self) -> Vec<u8>;
     fn fail_with_custom_max_retries(&self, max_retries: u64);
     fn trap_after_recorded_effect(&self, authority: String, via_host: bool) -> String;
     fn explicit_commit(&self, replicas: u8);
@@ -331,7 +332,7 @@ pub trait GolemHostApi {
         invocation_index: u64,
     ) -> Result<Option<String>, String>;
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String>;
-    fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
+    async fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
     fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
     fn update_agent_result(&self, agent_id: AgentId, revision: u64) -> Result<(), String>;
     fn fork_agent_result(&self, source_agent_id: AgentId, oplog_index: u64) -> Result<(), String>;
@@ -369,7 +370,7 @@ pub trait GolemHostApi {
 #[agent_definition(mode = "ephemeral")]
 pub trait EphemeralPromise {
     fn new(name: String) -> Self;
-    fn create_and_await_promise(&self) -> Vec<u8>;
+    async fn create_and_await_promise(&self) -> Vec<u8>;
     /// Awaits its own promise in `turns` turns of `turn_millis` each, then completes it and
     /// awaits it once more. A turn that times out drops its wait, which cancels the host call;
     /// with `keep_waits` it leaves the wait running in a spawned task instead, as a guest
@@ -390,8 +391,8 @@ impl EphemeralPromise for EphemeralPromiseImpl {
         Self
     }
 
-    fn create_and_await_promise(&self) -> Vec<u8> {
-        golem_rust::blocking_await_promise(&golem_rust::create_promise())
+    async fn create_and_await_promise(&self) -> Vec<u8> {
+        golem_rust::blocking_await_promise(&golem_rust::create_promise().await)
     }
 
     async fn await_promise_in_turns(
@@ -402,7 +403,7 @@ impl EphemeralPromise for EphemeralPromiseImpl {
     ) -> Vec<u8> {
         use futures_concurrency::future::Race;
 
-        let promise_id = golem_rust::create_promise();
+        let promise_id = golem_rust::create_promise().await;
         for _ in 0..turns {
             let timer = async {
                 golem_rust::wasip3::clocks::monotonic_clock::wait_for(
@@ -427,7 +428,7 @@ impl EphemeralPromise for EphemeralPromiseImpl {
                 return result;
             }
         }
-        golem_rust::complete_promise(&promise_id, &[7, 7]);
+        golem_rust::complete_promise(&promise_id, &[7, 7]).await;
         golem_rust::await_promise(&promise_id).await
     }
 }
@@ -504,7 +505,7 @@ impl GolemHostApi for GolemHostApiImpl {
         }
     }
 
-    fn resolve_component(&self) -> ResolveComponentResult {
+    async fn resolve_component(&self) -> ResolveComponentResult {
         let component_id = resolve_component_id("component-resolve-target");
         let worker_id = lookup_agent_id("RpcCounter", "counter-1").expect("agent lookup failed");
         let strict_worker_id =
@@ -516,8 +517,8 @@ impl GolemHostApi for GolemHostApiImpl {
         }
     }
 
-    fn create_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     fn await_promise(&self, promise_id: PromiseId) -> Vec<u8> {
@@ -531,8 +532,8 @@ impl GolemHostApi for GolemHostApiImpl {
         golem_rust::blocking_await_promise(&promise_id)
     }
 
-    fn create_and_await_promise(&self) -> Vec<u8> {
-        golem_rust::blocking_await_promise(&golem_rust::create_promise())
+    async fn create_and_await_promise(&self) -> Vec<u8> {
+        golem_rust::blocking_await_promise(&golem_rust::create_promise().await)
     }
 
     fn fail_with_custom_max_retries(&self, max_retries: u64) {
@@ -1460,8 +1461,9 @@ impl GolemHostApi for GolemHostApiImpl {
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String> {
+    async fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String> {
         agent_host::create_webhook((&promise_id).into())
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }

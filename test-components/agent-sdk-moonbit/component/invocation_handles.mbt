@@ -28,7 +28,7 @@ pub fn HandleTarget::value(self : Self) -> Int64 {
 
 ///|
 /// Creates the gate promise and returns its oplog index.
-pub fn HandleTarget::create_gate(self : Self) -> UInt64 {
+pub async fn HandleTarget::create_gate(self : Self) -> UInt64 {
   ignore(self.name)
   let gate = @api.create_promise()
   self.gate = Some(gate)

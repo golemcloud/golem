@@ -47,7 +47,7 @@ impl SnapshotSaveProbe for SnapshotSaveProbeImpl {
         }
         match self.mode.as_str() {
             "write" => {
-                let _ = create_promise();
+                let _ = create_promise().await;
             }
             "http" => {
                 let _ = wasi_fetch::Client::new().get(&self.peer).send().await;

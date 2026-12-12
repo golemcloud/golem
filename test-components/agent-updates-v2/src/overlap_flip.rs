@@ -8,7 +8,7 @@ use std::cell::RefCell;
 #[agent_definition(snapshotting = "enabled", serial = false)]
 pub trait OverlapFlipTest {
     fn new() -> Self;
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
     /// Waits for `release` when it is given, then adds `amount`.
     async fn add_when_released(&self, release: Option<PromiseId>, amount: u64) -> u64;
     /// The amounts added, in the order they were added.
@@ -20,7 +20,7 @@ pub trait OverlapFlipTest {
 #[agent_definition(snapshotting = "enabled")]
 pub trait OverlapFlipBackTest {
     fn new() -> Self;
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
     /// Waits for `release` when it is given, then adds `amount`.
     async fn add_when_released(&self, release: Option<PromiseId>, amount: u64) -> u64;
     /// The amounts added, in the order they were added.
@@ -69,8 +69,8 @@ impl OverlapFlipTest for OverlapFlipTestImpl {
         Self(Additions::default())
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn add_when_released(&self, release: Option<PromiseId>, amount: u64) -> u64 {
@@ -101,8 +101,8 @@ impl OverlapFlipBackTest for OverlapFlipBackTestImpl {
         Self(Additions::default())
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn add_when_released(&self, release: Option<PromiseId>, amount: u64) -> u64 {
