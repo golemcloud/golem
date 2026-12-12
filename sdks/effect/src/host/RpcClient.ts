@@ -125,8 +125,8 @@ export const RpcLive: Layer.Layer<RpcClient> = Layer.succeed(
         catch: (cause) => new RpcHostError(cause, "WasmRpc.upsert"),
       }),
     getById: (agentTypeName, agentId) =>
-      Effect.try({
-        try: () => wrapWasmRpc(WasmRpc.getById(agentTypeName, agentId)),
+      Effect.tryPromise({
+        try: async () => wrapWasmRpc(await WasmRpc.getById(agentTypeName, agentId)),
         catch: (cause) => new RpcHostError(cause, "WasmRpc.getById"),
       }),
     create: (agentTypeName, constructorValue, options) =>

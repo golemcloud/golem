@@ -1423,7 +1423,7 @@ mod tests {
         .await?;
         let _: golem_rust::AgentId = created.agent_id().await?;
         let _ = ConfigAgentClient::create(Default::default()).await?;
-        let _ = ConfigAgentClient::get_by_id(agent_id)?;
+        let _ = ConfigAgentClient::get_by_id(agent_id).await?;
         let _ = ConfigAgentClient::upsert().await;
         let _ = ConfigAgentClient::bind_self().await?;
         Ok(())

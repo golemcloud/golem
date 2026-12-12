@@ -453,8 +453,8 @@ Read the installation's values with `@config.load_config` inside the batch handl
 uses the type declarations and defaults only; there is no host config read at discovery time.
 Installation config fields must be static, not `Secret` fields.
 
-Each `<Name>Client` connects through `upsert(params)` (the keyed agent, created when missing; the
-only entry point of an ephemeral agent). A durable client also has `get_by_id(agent_id)` (never
+Each `<Name>Client` connects through async `upsert(params)` (the keyed agent, created when missing;
+the only entry point of an ephemeral agent). A durable client also has async `get_by_id(agent_id)` (never
 creates; an unknown or wrong-type ID raises `RpcError::NotFound`), async
 `create(params, keyed?, config?, env?)` (a keyed create of an existing key raises
 `RpcError::Conflict`; `config?` exists only when the agent has overridable config), async

@@ -50,7 +50,7 @@ pub trait RustParent {
     async fn call_ts_agent(&self, name: String) -> f64;
     async fn inspect_missing_rpc_type(&self) -> String;
     /// Looks up a `RustChild` by ID: "found", or the error of the lookup.
-    fn get_child_by_id(&self, agent_id: Uuid) -> String;
+    async fn get_child_by_id(&self, agent_id: Uuid) -> String;
 }
 
 struct RustParentImpl {
@@ -89,8 +89,8 @@ impl RustParent for RustParentImpl {
         }
     }
 
-    fn get_child_by_id(&self, agent_id: Uuid) -> String {
-        match RustChildClient::get_by_id(&golem_rust::AgentId::new(agent_id)) {
+    async fn get_child_by_id(&self, agent_id: Uuid) -> String {
+        match RustChildClient::get_by_id(&golem_rust::AgentId::new(agent_id)).await {
             Ok(_) => "found".to_string(),
             Err(error) => format!("{error:?}"),
         }

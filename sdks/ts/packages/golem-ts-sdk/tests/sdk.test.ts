@@ -95,7 +95,7 @@ async function remoteClientTypeChecks(): Promise<void> {
   void created.ping();
   const keyed = await factory.create({ name: 'counter' }, { keyed: true, env: { A: 'b' } });
   void keyed.agentId();
-  const byId = factory.getById(agentId);
+  const byId = await factory.getById(agentId);
   void byId.ping();
   // @ts-expect-error upsert takes no configuration overrides
   factory.upsert({ name: 'counter' }, { greeting: 'hello' });
@@ -835,7 +835,7 @@ describe('RPC client', () => {
   });
 
   it('maps getById to the host get-by-id with the agent type and the typed ID', async () => {
-    const client = clientDef.client.getById(remoteAgentId);
+    const client = await clientDef.client.getById(remoteAgentId);
     expect(WasmRpc.getById).toHaveBeenLastCalledWith(
       'ClientTestAgent',
       AgentId.toWit(remoteAgentId),
@@ -843,13 +843,14 @@ describe('RPC client', () => {
     expect(client.ping).toBeTypeOf('function');
   });
 
-  it('throws on getById of an unknown or wrong-type ID with a typed not-found error', () => {
-    vi.mocked(WasmRpc.getById).mockImplementationOnce(() => {
-      throw { tag: 'not-found', val: 'no ClientTestAgent has this ID' };
+  it('rejects getById of an unknown or wrong-type ID with a typed not-found error', async () => {
+    vi.mocked(WasmRpc.getById).mockRejectedValueOnce({
+      tag: 'not-found',
+      val: 'no ClientTestAgent has this ID',
     });
     const upserts = vi.mocked(WasmRpc.upsert).mock.calls.length;
     const creates = vi.mocked(WasmRpc.create).mock.calls.length;
-    const error = thrownBy(() => clientDef.client.getById(remoteAgentId));
+    const error = await clientDef.client.getById(remoteAgentId).catch((thrown: unknown) => thrown);
     expect(error).toBeInstanceOf(RemoteCallError);
     expect(error).toMatchObject({
       cause: { tag: 'not-found', details: 'no ClientTestAgent has this ID' },
@@ -1011,7 +1012,7 @@ describe('RPC client', () => {
       agentType: { typeName: 'ReportArchive', mode: 'durable' },
     } as never);
     const client = await definition.getById(remoteAgentId);
-    const rpc = vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
+    const rpc = await vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
     rpc.invokeAndAwait.mockRejectedValue({
       tag: 'remote-agent-error',
       val: { tag: 'invalid-method', val: 'analyze is not defined' },
@@ -1161,8 +1162,8 @@ describe('RPC client', () => {
       id: { id: s.u64() },
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    const client = def.client.getById(remoteAgentId);
-    const rpc = vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
+    const client = await def.client.getById(remoteAgentId);
+    const rpc = await vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
     rpc.invokeAndAwait.mockResolvedValue(hostInvocationResult());
 
     await expect(client.ping()).rejects.toThrow(
@@ -1396,12 +1397,3 @@ describe('RPC client', () => {
     expect(rpc.invokeAndAwait).not.toHaveBeenCalled();
   });
 });
-
-function thrownBy(operation: () => unknown): unknown {
-  try {
-    operation();
-  } catch (error) {
-    return error;
-  }
-  throw new Error('the operation did not throw');
-}

@@ -335,7 +335,7 @@ fn emit_client(
       "/// Connects to the existing agent with the given ID. Never creates an agent: an\n/// unknown ID, or the ID of an agent of another type, raises `RpcError::NotFound`.\n",
     )
     buf.write_string(
-      "pub fn \{client}::get_by_id(agent_id : @schema.AgentId) -> \{client} raise @agentHost.RpcError {\n",
+      "pub async fn \{client}::get_by_id(agent_id : @schema.AgentId) -> \{client} {\n",
     )
     buf.write_string(
       "  let client = @rpc.AgentClient::get_by_id(\"\{type_name}\", agent_id)\n",

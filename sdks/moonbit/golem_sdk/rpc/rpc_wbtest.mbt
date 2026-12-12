@@ -106,27 +106,31 @@ test "upsert raises the typed host error" {
 
 ///|
 test "get_by_id passes the typed agent ID to the host" {
-  fresh_rpc_host()
-  let client = AgentClient::get_by_id("Counter", host_agent_id)
-  inspect(
-    rpc_host_calls(),
-    content="get-by-id Counter 00000000-0000-002a-0000-000000000011",
-  )
-  client.drop()
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    let client = AgentClient::get_by_id("Counter", host_agent_id)
+    inspect(
+      rpc_host_calls(),
+      content="get-by-id Counter 00000000-0000-002a-0000-000000000011",
+    )
+    client.drop()
+  })
 }
 
 ///|
 test "get_by_id of an unknown or wrong-type ID raises not-found" {
-  fresh_rpc_host()
-  set_rpc_host_error(NOT_FOUND)
-  try AgentClient::get_by_id("Counter", host_agent_id) catch {
-    @agentHost.RpcError::NotFound(message) =>
-      inspect(message, content="no agent of the type has the ID")
-    error => fail("expected not-found, got \{Repr(error)}")
-  } noraise {
-    _ => fail("expected the lookup to fail")
-  }
-  assert_eq(rpc_host_drops(), 0)
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    set_rpc_host_error(NOT_FOUND)
+    try AgentClient::get_by_id("Counter", host_agent_id) catch {
+      @agentHost.RpcError::NotFound(message) =>
+        inspect(message, content="no agent of the type has the ID")
+      error => fail("expected not-found, got \{Repr(error)}")
+    } noraise {
+      _ => fail("expected the lookup to fail")
+    }
+    assert_eq(rpc_host_drops(), 0)
+  })
 }
 
 ///|

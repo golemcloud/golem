@@ -97,9 +97,11 @@ fn durable_agents_generate_upsert_create_get_by_id_and_agent_id() {
         "agentic :: __create_agent (\"ExampleAgent\" , constructor_value , options) . await ?"
     ));
     assert!(rendered.contains(
-        "pub fn get_by_id (agent_id : & golem_rust :: AgentId) -> Result < Self , golem_rust :: GolemReflectError >"
+        "pub async fn get_by_id (agent_id : & golem_rust :: AgentId) -> Result < Self , golem_rust :: GolemReflectError >"
     ));
-    assert!(rendered.contains("agentic :: __get_agent_by_id (\"ExampleAgent\" , agent_id) ?"));
+    assert!(
+        rendered.contains("agentic :: __get_agent_by_id (\"ExampleAgent\" , agent_id) . await ?")
+    );
     assert!(rendered.contains(
         "pub async fn agent_id (& self) -> Result < golem_rust :: AgentId , golem_rust :: GolemReflectError >"
     ));
@@ -186,7 +188,9 @@ fn caller_defined_clients_return_typed_errors_from_every_constructor() {
         "agentic :: __create_agent (\"remote:example/agent\" , golem_rust :: encode_schema_value"
     ));
     assert!(
-        rendered.contains("agentic :: __get_agent_by_id (\"remote:example/agent\" , agent_id) ?")
+        rendered.contains(
+            "agentic :: __get_agent_by_id (\"remote:example/agent\" , agent_id) . await ?"
+        )
     );
     assert!(!rendered.contains("__upsert_agent_or_panic"));
     assert!(!rendered.contains("WasmRpc :: create"));
@@ -328,7 +332,7 @@ fn constructor_helper_does_not_duplicate_user_method_name() {
     assert!(
         rendered.contains("pub async fn create1 (options : golem_rust :: CreateOptions < () > ,)")
     );
-    assert!(rendered.contains("pub fn get_by_id1 (agent_id : & golem_rust :: AgentId)"));
+    assert!(rendered.contains("pub async fn get_by_id1 (agent_id : & golem_rust :: AgentId)"));
     assert!(rendered.contains("pub async fn bind_self1 ("));
     assert!(rendered.contains(
         "pub async fn bind_self2 () -> Result < Self , golem_rust :: GolemReflectError >"

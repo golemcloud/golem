@@ -411,7 +411,7 @@ const currentType = await getAgentTypeByAgentId(parsed)
 if (!currentType || currentType.mode !== "durable") {
   throw new Error("Agent type unavailable or not durable")
 }
-const rebound = currentType.client.getById(parsed)
+const rebound = await currentType.client.getById(parsed)
 ```
 
 `AgentId.parse` checks only the UUID text form.
@@ -442,7 +442,7 @@ use golem_rust::get_agent_type_for;
 let client = counter_type.client().upsert_json(&json!({ "name": "main" })).await?;
 let id = client.agent_id().await?;
 let current_type = get_agent_type_for(&id).await?;
-let rebound = current_type.client().get_by_id(&id)?;
+let rebound = current_type.client().get_by_id(&id).await?;
 ```
 
 `golem_rust::AgentId::new(uuid)` wraps a saved `golem_rust::Uuid`. `counter_type.lookup_agent_id_json(&constructor).await` returns the ID of an existing keyed agent, or `None`, and never creates it.
@@ -458,10 +458,10 @@ val rebound = prepared.flatMap {
     case Left(error) => scala.concurrent.Future.successful(Left(error))
     case Right(client) => client.agentId().flatMap {
       case Left(error) => scala.concurrent.Future.successful(Left(error))
-      case Right(id) => Reflection.getAgentTypeFor(id).map {
+      case Right(id) => Reflection.getAgentTypeFor(id).flatMap {
         case Right(Some(currentType)) => currentType.getById(id)
-        case Right(None) => Left(GolemReflectError.Discovery("Agent type unavailable"))
-        case Left(error) => Left(error)
+        case Right(None) => scala.concurrent.Future.successful(Left(GolemReflectError.Discovery("Agent type unavailable")))
+        case Left(error) => scala.concurrent.Future.successful(Left(error))
       }
     }
   }
@@ -515,7 +515,7 @@ An ephemeral agent type offers only `upsert` (in MoonBit reflection, `ephemeral_
 ```typescript
 const fresh = await counterType.client.create({ name: "main" })
 const id = await fresh.agentId()
-const known = counterType.client.getById(id)
+const known = await counterType.client.getById(id)
 const result = await known.method("add").invoke({ by: 5 })
 ```
 
@@ -564,7 +564,7 @@ let fresh = counter_type
     .create_json(&json!({ "name": "main" }), Default::default())
     .await?;
 let id = fresh.agent_id().await?;
-let known = counter_type.client().get_by_id(&id)?;
+let known = counter_type.client().get_by_id(&id).await?;
 let result = known.method("add")?.invoke_json(&args).await?;
 ```
 
@@ -581,8 +581,8 @@ val known = prepared.flatMap {
     counterType.client.create(constructor).flatMap {
       case Left(error) => Future.successful(Left(error))
       case Right(fresh) =>
-        fresh.agentId().map {
-          case Left(error) => Left(error)
+        fresh.agentId().flatMap {
+          case Left(error) => Future.successful(Left(error))
           case Right(id)   => counterType.client.getById(id)
         }
     }

@@ -521,9 +521,9 @@ Typed inputs use the schema library's normal optional-field syntax. Canonical re
 ```ts
 import { getReflectedAgentType, isRemoteCallError } from '@golemcloud/golem-ts-sdk';
 
-const type = getReflectedAgentType('Counter');
+const type = await getReflectedAgentType('Counter');
 if (!type || type.mode !== 'durable') throw new Error('Counter is unavailable');
-const client = type.client.upsert({ name: 'main' });
+const client = await type.client.upsert({ name: 'main' });
 const add = client.method('add');
 
 try {

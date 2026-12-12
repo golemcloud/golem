@@ -36,9 +36,9 @@ a durable agent type:
 
 | Method | Description |
 |--------|-------------|
-| `upsert(params...)` | Connect to the **keyed** agent of the parameters, and create it when it is missing |
+| `upsert(params...)` | `async`: connect to the **keyed** agent of the parameters, and create it when it is missing |
 | `create(params..., options)` | `async`: create an agent and return after its initialization. Without `keyed`, the new agent has no key and a new agent ID |
-| `get_by_id(&agent_id)` | Connect to the existing agent with this ID. Never creates the agent |
+| `get_by_id(&agent_id)` | `async`: connect to the existing agent with this ID. Never creates the agent |
 | `agent_id()` | `async`: the agent ID of the agent the client connects to |
 
 `create` takes a `golem_rust::CreateOptions`:
@@ -76,7 +76,7 @@ let second = CounterClient::create("shared".to_string(), Default::default()).awa
 let id: golem_rust::AgentId = first.agent_id().await?;
 
 // Reconnect to the existing agent by its ID
-let same_as_first = CounterClient::get_by_id(&id)?;
+let same_as_first = CounterClient::get_by_id(&id).await?;
 ```
 
 `create`, `get_by_id` and `agent_id` return `Result<_, golem_rust::GolemReflectError>`, so call

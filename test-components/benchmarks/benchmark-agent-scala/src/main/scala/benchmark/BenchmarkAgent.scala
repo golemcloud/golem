@@ -80,8 +80,8 @@ trait ScalaRpcBenchmarkAgent extends BaseAgent {
 
 @agentImplementation()
 final class ScalaRpcBenchmarkAgentImpl(name: String) extends ScalaRpcBenchmarkAgent {
-  def echo(message: String): Future[String] = ScalaBenchmarkAgentClient.upsert(name).echo(message)
-  def largeInput(input: Array[UByte]): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).largeInput(input)
-  def cpuIntensive(length: Double): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).cpuIntensive(length)
-  def oplogHeavy(length: UInt, commit: Boolean): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).oplogHeavy(length, commit)
+  def echo(message: String): Future[String] = ScalaBenchmarkAgentClient.upsert(name).flatMap(_.echo(message))
+  def largeInput(input: Array[UByte]): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).flatMap(_.largeInput(input))
+  def cpuIntensive(length: Double): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).flatMap(_.cpuIntensive(length))
+  def oplogHeavy(length: UInt, commit: Boolean): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).flatMap(_.oplogHeavy(length, commit))
 }

@@ -208,7 +208,7 @@ export const TestAgentImpl = TestAgent.implement({
       // The ID of this agent names another agent type, so a Counter lookup by it finds nothing.
       let missingAgentIdResult = false;
       try {
-        reflected.client.getById(this.getId());
+        await reflected.client.getById(this.getId());
       } catch (error) {
         missingAgentIdResult =
           isRemoteCallError(error) && error.cause.tag === "not-found";
@@ -228,8 +228,9 @@ export const TestAgentImpl = TestAgent.implement({
         throw new Error("existing Counter type was not resolved");
       }
 
-      const second = await byAgentId.client
-        .getById(concreteAgentId)
+      const second = await (
+        await byAgentId.client.getById(concreteAgentId)
+      )
         .method("get_value")
         .invoke({});
       if (typeof second.value !== "string") {

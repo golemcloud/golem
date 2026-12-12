@@ -907,11 +907,11 @@ impl TypeScriptBridgeGenerator {
         drop(method);
 
         writer.write_doc(GET_BY_ID_DOC);
-        let mut method = writer.begin_static_method("getById");
+        let mut method = writer.begin_static_async_method("getById");
         method.param("agentId", "Parameters<typeof base.getRemoteAgentById>[1]");
         method.result(class_name);
         method.write_line(format!(
-            "return new {class_name}(base.getRemoteAgentById({type_name}, agentId));"
+            "return new {class_name}(await base.getRemoteAgentById({type_name}, agentId));"
         ));
         Ok(())
     }

@@ -95,13 +95,13 @@ private[golem] object AgentIdentity {
    * of an agent of another type, fails with [[AgentRpcError.NotFound]].
    */
   def getById(agentTypeName: String, agentId: AgentId): Future[Either[AgentRpcError, RemoteAgentClient]] =
-    registeredTypeName(agentTypeName).map(_.flatMap { typeName =>
-      WasmRpcApi
-        .getById(typeName, JsAgentId.fromAgentId(agentId))
-        .left
-        .map(AgentRpcError.fromRpcError)
-        .map(client(typeName, _, Some(agentId)))
-    })
+    registeredTypeName(agentTypeName).flatMap {
+      case Left(error)     => Future.successful(Left(error))
+      case Right(typeName) =>
+        WasmRpcApi
+          .getById(typeName, JsAgentId.fromAgentId(agentId))
+          .map(_.left.map(AgentRpcError.fromRpcError).map(client(typeName, _, Some(agentId))))
+    }
 
   private def registeredTypeName(agentTypeName: String): Future[Either[AgentRpcError, String]] =
     AgentHostApi
