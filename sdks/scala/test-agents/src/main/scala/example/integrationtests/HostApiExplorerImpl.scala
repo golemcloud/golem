@@ -139,22 +139,19 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
   private def exploreBlobstoreAsync(): Future[String] = {
     val sb = new StringBuilder
 
-    val exists1 = wasi.Blobstore.containerExists("test-blob-container")
-    sb.append(s"containerExists('test-blob-container') = $exists1\n")
-
-    val container = wasi.Blobstore.createContainer("test-blob-container")
-    sb.append(s"createContainer('test-blob-container') OK, name=${container.name()}\n")
-
-    val exists2 = wasi.Blobstore.containerExists("test-blob-container")
-    sb.append(s"containerExists('test-blob-container') = $exists2\n")
-
-    val hasObj1 = container.hasObject("greeting")
-    sb.append(s"hasObject('greeting') = $hasObj1\n")
-
-    container.listObjects().map { objects =>
-      sb.append(s"listObjects() = $objects\n")
-
-      wasi.Blobstore.deleteContainer("test-blob-container")
+    for {
+      exists1   <- wasi.Blobstore.containerExists("test-blob-container")
+      _          = sb.append(s"containerExists('test-blob-container') = $exists1\n")
+      container <- wasi.Blobstore.createContainer("test-blob-container")
+      _          = sb.append(s"createContainer('test-blob-container') OK, name=${container.name()}\n")
+      exists2   <- wasi.Blobstore.containerExists("test-blob-container")
+      _          = sb.append(s"containerExists('test-blob-container') = $exists2\n")
+      hasObj1   <- container.hasObject("greeting")
+      _          = sb.append(s"hasObject('greeting') = $hasObj1\n")
+      objects   <- container.listObjects()
+      _          = sb.append(s"listObjects() = $objects\n")
+      _         <- wasi.Blobstore.deleteContainer("test-blob-container")
+    } yield {
       sb.append(s"deleteContainer('test-blob-container') OK\n")
 
       sb.toString()
