@@ -373,6 +373,28 @@ async fn installed_agent_static_config_uses_installer_layers() -> anyhow::Result
     );
     ctx.start_server().await;
 
+    let original = r#"InstalledConfigAgent("reader")"#;
+    let read_config = async |environment: &str, agent: &str| -> anyhow::Result<String> {
+        let invoked = ctx
+            .cli([
+                "--environment",
+                environment,
+                "--format",
+                "json",
+                cmd::AGENT,
+                cmd::INVOKE,
+                agent,
+                "read",
+                "--no-stream",
+            ])
+            .await;
+        assert!(invoked.success_or_dump(), "{environment}: {agent}");
+        let result = invoked.stdout_json::<InvokeResultView>();
+        Ok(String::from_value(
+            result[0].result_json.as_ref().unwrap().value(),
+        )?)
+    };
+
     for (environment, instructions, layer) in [
         ("local", "Installer instructions", "common"),
         ("preview", "Preview instructions", "environment-presets"),
@@ -451,26 +473,57 @@ async fn installed_agent_static_config_uses_installer_layers() -> anyhow::Result
                 .await
                 .success_or_dump()
         );
-        let invoked = ctx
-            .cli([
-                "--environment",
-                environment,
-                "--format",
-                "json",
-                cmd::AGENT,
-                cmd::INVOKE,
-                r#"InstalledConfigAgent("reader")"#,
-                "read",
-                "--no-stream",
-            ])
-            .await;
-        assert!(invoked.success_or_dump());
-        let result = invoked.stdout_json::<InvokeResultView>();
-        let value = String::from_value(result[0].result_json.as_ref().unwrap().value())?;
-        assert_eq!(value, format!("{instructions} / Package greeting"));
+        assert_eq!(
+            read_config(environment, original).await?,
+            format!("{instructions} / Package greeting"),
+            "initial deployment in {environment}"
+        );
     }
 
     let installed_manifest = fs::read_to_string(&manifest)?;
+    fs::write_str(
+        &manifest,
+        installed_manifest.replace(
+            "instructions: Installer instructions",
+            "instructions: Revised installer instructions",
+        ),
+    )?;
+    assert!(
+        ctx.cli(["--environment", "local", cmd::DEPLOY, flag::YES])
+            .await
+            .success_or_dump()
+    );
+    assert_eq!(
+        read_config("local", r#"InstalledConfigAgent("fresh-reader")"#).await?,
+        "Revised installer instructions / Package greeting",
+        "fresh agent after redeploy"
+    );
+    assert_eq!(
+        read_config("local", original).await?,
+        "Installer instructions / Package greeting",
+        "original agent after redeploy"
+    );
+    assert!(
+        ctx.cli([
+            "--environment",
+            "local",
+            flag::YES,
+            cmd::AGENT,
+            "update",
+            original,
+            "auto",
+            "--await",
+        ])
+        .await
+        .success_or_dump(),
+        "explicit update of the original agent"
+    );
+    assert_eq!(
+        read_config("local", original).await?,
+        "Revised installer instructions / Package greeting",
+        "original agent after explicit update"
+    );
+
     for (environment, valid_fill, path) in [
         ("local", "Installer instructions", "config.instructions"),
         (
