@@ -6,6 +6,7 @@ import {
   s,
   type PermissionCard,
   type PolymorphicPermissionCard,
+  type Result,
   type ScopeCard,
 } from '../src';
 
@@ -50,7 +51,13 @@ permissions.Lifespan.of('P1M');
 client.takeTemplate({ card: template });
 const derived: PermissionCard | PolymorphicPermissionCard = template.derive({}).unwrap();
 permissions.deriveScope([template, card, scope], {});
-const expiry: permissions.Timestamp | undefined = scope.expiresAt();
+const expiry: Promise<permissions.Timestamp | undefined> = scope.expiresAt();
+const cardId: Promise<permissions.CardId> = card.id();
+const view: Promise<Result<permissions.CardView, permissions.PermissionError>> = card.inspect();
+const version: Promise<permissions.WalletVersionToken> = permissions.walletVersion();
+// @ts-expect-error the card accessors are asynchronous
+const syncExpiry: permissions.Timestamp | undefined = template.expiresAt();
+void [cardId, view, version, syncExpiry];
 void [derived, expiry];
 
 async function returnedTemplate(): Promise<PolymorphicPermissionCard> {
@@ -58,35 +65,38 @@ async function returnedTemplate(): Promise<PolymorphicPermissionCard> {
 }
 void returnedTemplate;
 
-for (const entry of permissions.wallet()) {
-  switch (entry.tag) {
-    case 'concrete': {
-      const concrete: PermissionCard = entry.card;
-      // @ts-expect-error a concrete wallet card is not a template card
-      const wrong: PolymorphicPermissionCard = entry.card;
-      void [concrete, wrong];
-      break;
-    }
-    case 'template': {
-      const templateCard: PolymorphicPermissionCard = entry.card;
-      // @ts-expect-error a template wallet card is not a concrete card
-      const wrong: PermissionCard = entry.card;
-      void [templateCard, wrong];
-      break;
-    }
-    case 'scope': {
-      const scopeCard: ScopeCard = entry.card;
-      // @ts-expect-error a scope wallet card is not a persistent card
-      const wrong: PermissionCard = entry.card;
-      void [scopeCard, wrong];
-      break;
-    }
-    default: {
-      const exhaustive: never = entry;
-      void exhaustive;
+async function walletKinds(): Promise<void> {
+  for (const entry of await permissions.wallet()) {
+    switch (entry.tag) {
+      case 'concrete': {
+        const concrete: PermissionCard = entry.card;
+        // @ts-expect-error a concrete wallet card is not a template card
+        const wrong: PolymorphicPermissionCard = entry.card;
+        void [concrete, wrong];
+        break;
+      }
+      case 'template': {
+        const templateCard: PolymorphicPermissionCard = entry.card;
+        // @ts-expect-error a template wallet card is not a concrete card
+        const wrong: PermissionCard = entry.card;
+        void [templateCard, wrong];
+        break;
+      }
+      case 'scope': {
+        const scopeCard: ScopeCard = entry.card;
+        // @ts-expect-error a scope wallet card is not a persistent card
+        const wrong: PermissionCard = entry.card;
+        void [scopeCard, wrong];
+        break;
+      }
+      default: {
+        const exhaustive: never = entry;
+        void exhaustive;
+      }
     }
   }
 }
+void walletKinds;
 
 // @ts-expect-error a concrete card is not a template card
 client.takeTemplate({ card });

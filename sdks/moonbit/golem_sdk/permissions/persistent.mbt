@@ -20,7 +20,7 @@ fn PersistentCard::from_raw(raw : @raw.PersistentCard) -> PersistentCard {
 }
 
 ///|
-pub fn PersistentCard::id(self : PersistentCard) -> CardId {
+pub async fn PersistentCard::id(self : PersistentCard) -> CardId {
   match self {
     Concrete(card) => card.id()
     Template(card) => card.id()
@@ -28,7 +28,7 @@ pub fn PersistentCard::id(self : PersistentCard) -> CardId {
 }
 
 ///|
-pub fn PersistentCard::parents(self : PersistentCard) -> Array[CardId] {
+pub async fn PersistentCard::parents(self : PersistentCard) -> Array[CardId] {
   match self {
     Concrete(card) => card.parents()
     Template(card) => card.parents()
@@ -36,7 +36,7 @@ pub fn PersistentCard::parents(self : PersistentCard) -> Array[CardId] {
 }
 
 ///|
-pub fn PersistentCard::expires_at(self : PersistentCard) -> Timestamp? {
+pub async fn PersistentCard::expires_at(self : PersistentCard) -> Timestamp? {
   match self {
     Concrete(card) => card.expires_at()
     Template(card) => card.expires_at()
@@ -44,9 +44,7 @@ pub fn PersistentCard::expires_at(self : PersistentCard) -> Timestamp? {
 }
 
 ///|
-pub fn PersistentCard::inspect(
-  self : PersistentCard,
-) -> CardView raise PermissionError {
+pub async fn PersistentCard::inspect(self : PersistentCard) -> CardView {
   match self {
     Concrete(card) => card.inspect()
     Template(card) => card.inspect()

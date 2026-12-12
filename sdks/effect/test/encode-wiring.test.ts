@@ -65,7 +65,12 @@ const layers = (calls: Array<string>) => {
       tag: "concrete",
       val: { serial: ++serial } as unknown as CoreTypes.PermissionCard,
     }),
-    inspect: () => ({ lowerPositive: [], lowerNegative: [], upperPositive: [], upperNegative: [] }),
+    inspect: async () => ({
+      lowerPositive: [],
+      lowerNegative: [],
+      upperPositive: [],
+      upperNegative: [],
+    }),
   }
   const connection = {
     invokeAndAwait: (name: string) => {
