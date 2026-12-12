@@ -17,28 +17,25 @@ import { createPromise } from 'golem:api/host@1.5.0';
 import { awaitPromise } from './host/hostapi';
 
 export function createWebhook(): WebhookHandler {
-  const promiseId: PromiseId = createPromise();
-
-  const webhookUrl = createWebhookHost(promiseId);
-
-  return new WebhookHandler(webhookUrl, promiseId);
+  return new WebhookHandler(
+    (async () => {
+      const promiseId = await createPromise();
+      const url = await createWebhookHost(promiseId);
+      return { url, promiseId };
+    })(),
+  );
 }
 
 export class WebhookHandler implements PromiseLike<WebhookRequestPayload> {
-  private readonly url: string;
-  private readonly promiseId: PromiseId;
+  constructor(private readonly initialization: Promise<{ url: string; promiseId: PromiseId }>) {}
 
-  constructor(url: string, promiseId: PromiseId) {
-    this.url = url;
-    this.promiseId = promiseId;
-  }
-
-  public getUrl(): string {
-    return this.url;
+  public async getUrl(): Promise<string> {
+    return (await this.initialization).url;
   }
 
   private async wait(): Promise<WebhookRequestPayload> {
-    const bytes = await awaitPromise(this.promiseId);
+    const { promiseId } = await this.initialization;
+    const bytes = await awaitPromise(promiseId);
 
     return new WebhookRequestPayload(bytes);
   }

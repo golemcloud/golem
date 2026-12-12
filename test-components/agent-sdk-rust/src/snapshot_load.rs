@@ -122,7 +122,7 @@ impl SnapshotLoadProbe for SnapshotLoadProbeImpl {
             match mode.as_str() {
                 "read" => {}
                 "write" => {
-                    let _ = create_promise();
+                    let _ = create_promise().await;
                 }
                 "http" => {
                     let _ = wasi_fetch::Client::new()

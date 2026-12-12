@@ -45,7 +45,7 @@ pub trait DurableStreamAgent {
     async fn delayed_output(&self, handle_delay_ms: u64, delay_ms: u64) -> AgentStream<String>;
 
     #[endpoint(put = "/create-output-gate")]
-    fn create_output_gate(&mut self) -> u64;
+    async fn create_output_gate(&mut self) -> u64;
 
     #[endpoint(put = "/gated-output")]
     async fn gated_output(&self) -> AgentStream<String>;
@@ -186,8 +186,8 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
         stream
     }
 
-    fn create_output_gate(&mut self) -> u64 {
-        let gate = golem_rust::create_promise();
+    async fn create_output_gate(&mut self) -> u64 {
+        let gate = golem_rust::create_promise().await;
         let index = gate.oplog_idx;
         self.output_gate = Some(gate);
         index

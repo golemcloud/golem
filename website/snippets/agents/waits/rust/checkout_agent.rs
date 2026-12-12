@@ -11,7 +11,7 @@ struct CheckoutAgentImpl { order_id: String }
 impl CheckoutAgent for CheckoutAgentImpl {
   fn new(order_id: String) -> Self { Self { order_id } }
   async fn pay(&mut self, amount: u64) -> Result<(), AppError> {
-    let paid = create_webhook()?;
+    let paid = create_webhook().await?;
     create_payment_link(&self.order_id, amount, paid.url()).await?;
     // schedule a call on another agent for tomorrow:
     let reminder = MailerAgentClient::upsert(self.order_id.clone()) //@

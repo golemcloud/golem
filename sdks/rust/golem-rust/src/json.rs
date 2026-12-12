@@ -45,10 +45,10 @@ pub async fn await_promise_json<T: DeserializeOwned>(
 }
 
 /// Completes a promise with a JSON payload
-pub fn complete_promise_json<T: Serialize>(
+pub async fn complete_promise_json<T: Serialize>(
     promise_id: &PromiseId,
     value: T,
 ) -> Result<bool, serde_json::Error> {
     let bytes = serde_json::to_vec(&value)?;
-    Ok(complete_promise(promise_id, &bytes))
+    Ok(complete_promise(promise_id, &bytes).await)
 }

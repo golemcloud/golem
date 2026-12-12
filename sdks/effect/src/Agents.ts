@@ -528,7 +528,7 @@ export const Promises = {
   /** Create a new host promise. */
   create: Effect.gen(function* () {
     const pc = yield* PromiseClient
-    return yield* Effect.try({
+    return yield* Effect.tryPromise({
       try: () => pc.createPromise(),
       catch: (e: unknown) => new AgentsHostError(e),
     })
@@ -569,7 +569,7 @@ export const Promises = {
   ): Effect.Effect<true, AgentsHostError | PromiseAlreadyCompletedError, PromiseClient> =>
     Effect.gen(function* () {
       const pc = yield* PromiseClient
-      const ok = yield* Effect.try({
+      const ok = yield* Effect.tryPromise({
         try: () => pc.completePromise(id, payload),
         catch: (e) => new AgentsHostError(e),
       })

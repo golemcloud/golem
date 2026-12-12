@@ -321,7 +321,7 @@ export const __setPromiseGetError = (error: unknown | undefined): void => {
   _promiseGetError = error
 }
 
-export const createPromise = (): PromiseId => {
+export const createPromise = async (): Promise<PromiseId> => {
   const id: PromiseId = {
     agentId: _selfMetadata.agentId,
     fingerprint: _selfFingerprint,
@@ -331,7 +331,7 @@ export const createPromise = (): PromiseId => {
   return id
 }
 
-export const completePromise = (id: PromiseId, payload: Uint8Array): boolean => {
+export const completePromise = async (id: PromiseId, payload: Uint8Array): Promise<boolean> => {
   const entry = _promises.get(promiseKey(id))
   if (entry === undefined) return false
   if (entry.payload !== undefined) return false

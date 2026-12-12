@@ -52,7 +52,7 @@ pub trait CustomDurability {
 
     fn warmup_environment(&self);
 
-    fn create_promise(&self) -> golem_rust::PromiseId;
+    async fn create_promise(&self) -> golem_rust::PromiseId;
 
     async fn concurrent_promises(
         &self,
@@ -101,8 +101,8 @@ impl CustomDurability for CustomDurabilityImpl {
         std::env::var("PORT").unwrap();
     }
 
-    fn create_promise(&self) -> golem_rust::PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> golem_rust::PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn concurrent_promises(

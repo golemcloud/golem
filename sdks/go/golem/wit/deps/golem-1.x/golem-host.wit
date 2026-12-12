@@ -194,14 +194,14 @@ interface host {
     }
 
     /// Create a new promise
-    create-promise: func() -> promise-id;
+    create-promise: async func() -> promise-id;
 
     /// Gets a handle to the result of the promise. Can only be called in the same agent that orignally created the promise.
     get-promise: func(promise-id: promise-id) -> get-promise-result;
 
     /// Completes the given promise with the given payload. Returns true if the promise was completed, false
     /// if the promise was already completed. The payload is passed to the agent that is awaiting the promise.
-    complete-promise: func(promise-id: promise-id, data: list<u8>) -> bool;
+    complete-promise: async func(promise-id: promise-id, data: list<u8>) -> bool;
 
     /// Blocks the execution until the oplog has been written to at least the specified number of replicas,
     /// or the maximum number of replicas if the requested number is higher.

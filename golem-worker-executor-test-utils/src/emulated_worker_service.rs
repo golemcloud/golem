@@ -22,7 +22,7 @@
 //! under test, as the real worker service does when it routes a call to the executor that owns
 //! the agent.
 //!
-//! It emulates `DeliverCardTransfer`, `ResumeWorker` and the invocation session
+//! It emulates `DeliverCardTransfer`, `ResumeWorker`, `CompletePromise` and the invocation session
 //! `InvokeAgentSession`. With [`WorkerServiceOptions::component_owner`], it also emulates
 //! `PrepareWorker` and `ForkWorker`, and fills the owner into the start of a session: the calls
 //! that the executor sends through the worker service when the target agent lives on another
@@ -54,8 +54,8 @@ use golem_api_grpc::proto::golem::worker::v1::{
     LaunchNewWorkerResponse, LaunchNewWorkerSuccessResponse, ProcessOplogEntriesRequest,
     ProcessOplogEntriesResponse, ResumeWorkerRequest, ResumeWorkerResponse, RevertWorkerRequest,
     RevertWorkerResponse, UpdateWorkerRequest, UpdateWorkerResponse, WorkerExecutionError,
-    agent_error, deliver_card_transfer_response, fork_worker_response, launch_new_worker_response,
-    resume_worker_response,
+    agent_error, complete_promise_response, deliver_card_transfer_response, fork_worker_response,
+    launch_new_worker_response, resume_worker_response,
 };
 use golem_api_grpc::proto::golem::worker::{
     InvocationRequest, InvocationResponse, invocation_request, invocation_response,
@@ -197,6 +197,7 @@ struct State {
     options: WorkerServiceOptions,
     executor: watch::Sender<Option<Attached>>,
     card_transfers: Mutex<Vec<RecordedCardTransfer>>,
+    promise_completions: Mutex<Vec<CompletePromiseRequest>>,
     lost_card_transfer_responses: Mutex<HashSet<uuid::Uuid>>,
     held_resume: Mutex<Option<Arc<Notify>>>,
     lose_resume_response: AtomicBool,
@@ -222,6 +223,7 @@ impl EmulatedWorkerService {
             options,
             executor: watch::Sender::new(None),
             card_transfers: Mutex::default(),
+            promise_completions: Mutex::default(),
             lost_card_transfer_responses: Mutex::default(),
             evidence: Arc::default(),
         });
@@ -265,6 +267,11 @@ impl EmulatedWorkerService {
     /// it records one.
     pub fn card_transfers(&self) -> Vec<RecordedCardTransfer> {
         self.state.card_transfers.lock().unwrap().clone()
+    }
+
+    /// The promise completion requests, including their authority, recorded before forwarding.
+    pub fn promise_completions(&self) -> Vec<CompletePromiseRequest> {
+        self.state.promise_completions.lock().unwrap().clone()
     }
 
     /// What the invocation sessions through the service carried.
@@ -642,9 +649,52 @@ impl WorkerService for Handler {
 
     async fn complete_promise(
         &self,
-        _request: Request<CompletePromiseRequest>,
+        request: Request<CompletePromiseRequest>,
     ) -> Result<Response<CompletePromiseResponse>, Status> {
-        unimplemented("CompletePromise")
+        let request = request.into_inner();
+        self.0
+            .promise_completions
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        let result = async {
+            let parameters = request
+                .complete_parameters
+                .ok_or_else(|| bad_request("complete_parameters not found"))?;
+            let response = self
+                .executor()
+                .await?
+                .client
+                .complete_promise(executor::CompletePromiseRequest {
+                    promise_id: Some(golem_api_grpc::proto::golem::worker::PromiseId {
+                        agent_id: request.agent_id,
+                        oplog_idx: parameters.oplog_idx,
+                        fingerprint: parameters.fingerprint,
+                    }),
+                    data: parameters.data,
+                    environment_id: request.environment_id,
+                    auth_ctx: request.auth_ctx,
+                })
+                .await
+                .map_err(transport_error)?
+                .into_inner();
+            match response.result {
+                Some(executor::complete_promise_response::Result::Success(success)) => {
+                    Ok(success.completed)
+                }
+                Some(executor::complete_promise_response::Result::Failure(error)) => {
+                    Err(executor_failure(error))
+                }
+                None => Err(no_result("complete_promise")),
+            }
+        }
+        .await;
+        Ok(Response::new(CompletePromiseResponse {
+            result: Some(match result {
+                Ok(completed) => complete_promise_response::Result::Success(completed),
+                Err(error) => complete_promise_response::Result::Error(error),
+            }),
+        }))
     }
 
     async fn invoke_agent(

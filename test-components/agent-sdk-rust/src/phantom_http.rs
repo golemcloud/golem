@@ -82,7 +82,7 @@ impl SelectedQueryAgent for SelectedQueryAgentImpl {
     }
 
     async fn webhook(&mut self, callback_server: String) -> u32 {
-        let webhook = create_webhook().expect("webhook creation is allowed");
+        let webhook = create_webhook().await.expect("webhook creation is allowed");
         super::http::agent::send_json_post(
             &callback_server,
             serde_json::to_vec(&serde_json::json!({ "webhookUrl": webhook.url() })).unwrap(),

@@ -554,7 +554,7 @@ pub trait Networking {
     /// Queries `golem:network/dns` for the records of type `record_type` (`a`, `mx`, `txt`, ...)
     /// of `name`, each rendered as `ttl data`.
     async fn dns_resolve(&self, name: String, record_type: String) -> Result<Vec<String>, String>;
-    fn create_promise(&self) -> golem_rust::PromiseId;
+    async fn create_promise(&self) -> golem_rust::PromiseId;
     /// Starts an A lookup of `name`, waits for `cancel`, then drops the lookup without reading
     /// its answer. Returns false when the answer became ready before the drop.
     async fn dns_discard_a(&self, name: String, cancel: golem_rust::PromiseId) -> bool;
@@ -743,8 +743,8 @@ impl Networking for NetworkingImpl {
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn create_promise(&self) -> golem_rust::PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> golem_rust::PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn dns_discard_a(&self, name: String, cancel: golem_rust::PromiseId) -> bool {

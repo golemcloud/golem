@@ -170,7 +170,7 @@ trait Counter {
 
     /// Creates a promise, waits until it is completed, then increments and returns the
     /// counter. Lifecycle tests stop the agent while the invocation waits for the promise.
-    fn increment_after_promise(&mut self) -> u32;
+    async fn increment_after_promise(&mut self) -> u32;
 }
 
 struct CounterImpl {
@@ -251,8 +251,8 @@ impl Counter for CounterImpl {
         self.count
     }
 
-    fn increment_after_promise(&mut self) -> u32 {
-        let promise = golem_rust::create_promise();
+    async fn increment_after_promise(&mut self) -> u32 {
+        let promise = golem_rust::create_promise().await;
         golem_rust::blocking_await_promise(&promise);
         self.count += 1;
         self.count
@@ -680,7 +680,7 @@ impl ConstructorCalls for ConstructorCallsImpl {
         })
         .await
         .expect("schedule during construction");
-        let promise = golem_rust::create_promise();
+        let promise = golem_rust::create_promise().await;
         println!("constructor-calls:promise:{}", promise.oplog_idx);
         golem_rust::await_promise(&promise).await;
         Self { count: 0 }
@@ -808,7 +808,7 @@ mod constructor_probe {
 
             println!("constructor-probe:entered:{name}");
             if block {
-                let promise = golem_rust::create_promise();
+                let promise = golem_rust::create_promise().await;
                 println!("constructor-probe:promise:{}", promise.oplog_idx);
                 golem_rust::await_promise(&promise).await;
             }
@@ -936,7 +936,7 @@ mod constructor_probe {
                 Err(error) => Err(error),
             }
             .map_err(|error| format!("{error:?}"));
-            let promise = golem_rust::create_promise();
+            let promise = golem_rust::create_promise().await;
             println!("constructor-parent:promise:{}", promise.oplog_idx);
             golem_rust::blocking_await_promise(&promise);
             result

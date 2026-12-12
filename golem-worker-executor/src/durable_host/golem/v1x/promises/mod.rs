@@ -14,10 +14,14 @@
 
 use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
+use crate::durable_host::attribution::with_import_access;
+use crate::durable_host::concurrent::AccessClaimOptions;
 use crate::durable_host::concurrent::CallReplayOutcome;
 use crate::durable_host::concurrent::Cancellable;
+use crate::durable_host::concurrent::DeferredCallReplayOutcome;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::NotCancellable;
+use crate::durable_host::concurrent::access_invocation_id;
 use crate::durable_host::concurrent::drain_dropped_call_events_access;
 use crate::durable_host::concurrent::reserve_invocation_id_before_await;
 use crate::durable_host::suspendable_wait::ParkOutcome;
@@ -37,9 +41,12 @@ use golem_common::model::PromiseId;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::DurableFunctionType;
+use golem_common::model::oplog::HostRequestGolemApiPromiseId;
 use golem_common::model::oplog::HostRequestNoInput;
+use golem_common::model::oplog::HostResponseGolemApiPromiseCompletion;
 use golem_common::model::oplog::HostResponseGolemApiPromiseId;
 use golem_common::model::oplog::HostResponseGolemApiPromiseResult;
+use golem_common::model::oplog::host_functions::GolemApiCompletePromise;
 use golem_common::model::oplog::host_functions::GolemApiCreatePromise;
 use golem_common::model::oplog::host_functions::GolemApiGetPromiseResult;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -53,67 +60,186 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
     async fn create_promise(
         accessor: &Accessor<U, Self>,
     ) -> anyhow::Result<golem_api_1_x::host::PromiseId> {
-        // A synchronous guest import must still let concurrent host admissions release their
-        // authority boundary; holding an exclusive Store borrow here would deadlock them.
-        let mut handle = DurableCallSession::<GolemApiCreatePromise, NotCancellable>::start_access_with(
-            accessor,
-            accessor.getter(),
-            DurableFunctionType::WriteLocal,
-            |context, mut access| {
-                Box::pin(async move {
-                    if context.is_live {
-                        let _ = crate::durable_host::call_coordinator::capture_live_agent_authority_initiation(
-                            &mut access,
-                            |_| (),
-                        )
-                        .await?;
-                    }
-                    Ok(HostRequestNoInput {})
-                })
-            },
-        )
-        .await?;
-
-        if !handle.is_live() {
-            match handle.replay_access(accessor, accessor.getter()).await? {
-                CallReplayOutcome::Replayed(response) => return Ok(response.promise_id.into()),
-                CallReplayOutcome::Incomplete(live) => {
-                    handle = live;
-                    crate::durable_host::call_coordinator::synchronize_live_agent_authority_access(
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (promise_service, owned_agent_id, fingerprint, captured, activity) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                (
+                    ctx.public_state.promise_service.clone(),
+                    ctx.owned_agent_id().clone(),
+                    ctx.public_state
+                        .worker()
+                        .get_initial_worker_metadata()
+                        .fingerprint,
+                    ctx.attribution.capture(),
+                    ctx.tail_work_tracker().activity(),
+                )
+            });
+        let (send, receive) = tokio::sync::oneshot::channel();
+        accessor.spawn(async move |accessor| {
+            captured.run(async move {
+                let _activity = activity;
+                let result = async {
+                    let mut handle = DurableCallSession::<GolemApiCreatePromise, NotCancellable>::start_access_with_options_and_builder(
                         accessor,
                         accessor.getter(),
-                    )
-                    .await?;
+                        DurableFunctionType::WriteLocal,
+                        AccessClaimOptions { invocation_id, ..Default::default() },
+                        |context, mut access| {
+                            Box::pin(async move {
+                                if context.is_live {
+                                    let _ = crate::durable_host::call_coordinator::capture_live_agent_authority_initiation(
+                                        &mut access, |_| (),
+                                    ).await?;
+                                }
+                                Ok(HostRequestNoInput {})
+                            })
+                        },
+                    ).await?;
+                    if !handle.is_live() {
+                        match handle.replay_access_deferred(accessor, accessor.getter()).await? {
+                            DeferredCallReplayOutcome::Replayed(response, delivery) => return Ok((response, delivery)),
+                            DeferredCallReplayOutcome::Incomplete(live) => {
+                                handle = live;
+                                if let Err(error) = crate::durable_host::call_coordinator::synchronize_live_agent_authority_access(
+                                    accessor, accessor.getter(),
+                                ).await {
+                                    return Err(handle.trap(error));
+                                }
+                            }
+                        }
+                    }
+                    // The Start index remains the promise identity across incomplete replay.
+                    let promise_id = match promise_service.create(&owned_agent_id, fingerprint, handle.start_index()).await {
+                        Ok(promise_id) => promise_id,
+                        Err(error) => return Err(handle.trap(error)),
+                    };
+                    Ok(handle.complete_access_deferred(
+                        accessor, accessor.getter(), HostResponseGolemApiPromiseId { promise_id },
+                    ).await?)
+                }.await;
+                match send.send(result) {
+                    Ok(()) | Err(Ok(_)) => Ok(()),
+                    Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
                 }
-            }
-        }
-        let (promise_service, owned_agent_id, fingerprint) = accessor.with(|mut access| {
-            let ctx = access.get();
-            (
-                ctx.public_state.promise_service.clone(),
-                ctx.owned_agent_id().clone(),
-                ctx.public_state
-                    .worker()
-                    .get_initial_worker_metadata()
-                    .fingerprint,
-            )
-        });
-        // The Start index remains the promise identity across incomplete replay.
-        let promise_id = match promise_service
-            .create(&owned_agent_id, fingerprint, handle.start_index())
-            .await
-        {
-            Ok(promise_id) => promise_id,
-            Err(error) => return Err(handle.trap(error)),
-        };
-        let result = handle
-            .complete_access(
-                accessor,
-                accessor.getter(),
-                HostResponseGolemApiPromiseId { promise_id },
-            )
-            .await?;
+            }).await
+        })?;
+        let (result, delivery) = receive.await.map_err(|_| {
+            WorkerExecutorError::runtime("promise creation continuation ended without a result")
+        })??;
+        delivery.deliver_at_accessor_terminal(accessor).await?;
         Ok(result.promise_id.into())
+    }
+
+    async fn complete_promise(
+        accessor: &Accessor<U, Self>,
+        promise_id: golem_api_1_x::host::PromiseId,
+        data: Vec<u8>,
+    ) -> anyhow::Result<bool> {
+        let promise_id: PromiseId = promise_id.into();
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (promise_service, worker_proxy, shard_service, environment_id, captured, activity) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                (
+                    ctx.public_state.promise_service.clone(),
+                    ctx.state.worker_proxy.clone(),
+                    ctx.state.shard_service.clone(),
+                    ctx.owned_agent_id().environment_id,
+                    ctx.attribution.capture(),
+                    ctx.tail_work_tracker().activity(),
+                )
+            });
+        let (send, receive) = tokio::sync::oneshot::channel();
+        accessor.spawn(async move |accessor| {
+            captured.run(async move {
+                let _activity = activity;
+                let result = async {
+                    let initial_is_local_worker = if with_import_access(accessor, |mut access| access.get().state.is_live()) {
+                        Some(match shard_service.check_worker(&promise_id.agent_id) {
+                            Ok(()) => true,
+                            Err(WorkerExecutorError::InvalidShardId { .. }) => false,
+                            Err(error) => return Err(error.into()),
+                        })
+                    } else {
+                        None
+                    };
+                    let request = HostRequestGolemApiPromiseId { promise_id: promise_id.clone() };
+                    let options = AccessClaimOptions { invocation_id, ..Default::default() };
+                    let mut handle = if initial_is_local_worker == Some(false) {
+                        DurableCallSession::<GolemApiCompletePromise, NotCancellable>::start_access_with_agent_authority_and_indexed_request(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::WriteLocal,
+                            options,
+                            move |_, _| Ok((request, None)),
+                        ).await?
+                    } else {
+                        DurableCallSession::<GolemApiCompletePromise, NotCancellable>::start_access_with_options(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::WriteLocal,
+                            options,
+                            request,
+                        ).await?
+                    };
+                    if !handle.is_live() {
+                        match handle.replay_access_deferred(accessor, accessor.getter()).await? {
+                            DeferredCallReplayOutcome::Replayed(response, delivery) => return Ok((response.completed, delivery)),
+                            DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                        }
+                    }
+
+                    // Incomplete replay resolves the current owner; completed replay does no lookup.
+                    let is_local_worker = match initial_is_local_worker {
+                        Some(local) => local,
+                        None => match shard_service.check_worker(&promise_id.agent_id) {
+                            Ok(()) => true,
+                            Err(WorkerExecutorError::InvalidShardId { .. }) => false,
+                            Err(error) => return Err(handle.trap(error)),
+                        },
+                    };
+                    let completed = if is_local_worker {
+                        match promise_service.complete(environment_id, promise_id, data).await {
+                            Ok(completed) => completed,
+                            Err(error) => return Err(handle.trap(error)),
+                        }
+                    } else {
+                        let newly_captured_auth_ctx = if initial_is_local_worker == Some(false) {
+                            None
+                        } else {
+                            match crate::durable_host::call_coordinator::capture_live_agent_authority_access(
+                                accessor, accessor.getter(), |ctx| ctx.agent_auth_ctx(),
+                            ).await {
+                                Ok(Some(auth_ctx)) => Some(auth_ctx),
+                                Ok(None) => return Err(handle.trap(WorkerExecutorError::runtime(
+                                    "remote promise completion did not switch to live execution",
+                                ))),
+                                Err(error) => return Err(handle.trap(error)),
+                            }
+                        };
+                        let auth_ctx = newly_captured_auth_ctx.as_ref().unwrap_or_else(|| handle.agent_auth_ctx());
+                        match worker_proxy.complete_promise(environment_id, promise_id, data, auth_ctx).await {
+                            Ok(completed) => completed,
+                            Err(error) => return Err(handle.trap(error)),
+                        }
+                    };
+                    let (_, delivery) = handle.complete_access_deferred(
+                        accessor, accessor.getter(), HostResponseGolemApiPromiseCompletion { completed },
+                    ).await?;
+                    Ok((completed, delivery))
+                }.await;
+                match send.send(result) {
+                    Ok(()) | Err(Ok(_)) => Ok(()),
+                    Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                }
+            }).await
+        })?;
+        let (completed, delivery) = receive.await.map_err(|_| {
+            WorkerExecutorError::runtime("promise completion continuation ended without a result")
+        })??;
+        delivery.deliver_at_accessor_terminal(accessor).await?;
+        Ok(completed)
     }
 }
 

@@ -987,13 +987,6 @@ impl AgentHost for Context {
         AgentHost::lookup_agent_id(&mut self.durable_ctx, agent_type_name, input).await
     }
 
-    async fn create_webhook(
-        &mut self,
-        promise_id: golem_schema::schema::wit::wire::PromiseId,
-    ) -> anyhow::Result<Result<String, crate::preview2::golem::agent::host::WebhookError>> {
-        AgentHost::create_webhook(&mut self.durable_ctx, promise_id).await
-    }
-
     async fn get_config_value(
         &mut self,
         key: Vec<String>,

@@ -79,8 +79,8 @@ export const FaultMatrixFixture = defineAgent({
 export const FaultMatrixFixtureImpl = FaultMatrixFixture.implement({
   init: () => ({}),
   methods: {
-    create_gate() {
-      const id = createPromise();
+    async create_gate() {
+      const id = await createPromise();
       return {
         ...id,
         agentId: { uuid: Uuid.from(id.agentId.uuid) },

@@ -135,13 +135,13 @@ impl ReturnBoundaryProbe for ReturnBoundaryProbeImpl {
                 let authority = authority.clone();
                 start_pending_return_tail(async move {
                     fetch_checkpoint(&authority).await;
-                    let _ = golem_rust::create_promise();
+                    let _ = golem_rust::create_promise().await;
                 })
                 .await;
             } else {
                 start_pending_return_tail(async {
                     sleep_ms(1_000).await;
-                    let _ = golem_rust::create_promise();
+                    let _ = golem_rust::create_promise().await;
                 })
                 .await;
             }
@@ -433,7 +433,7 @@ impl ClockRace for ClockRaceImpl {
     }
 
     async fn race_promise_and_p3_sleep(&self, secs: u64) -> Result<String, ClockRaceError> {
-        let promise_id = golem_rust::create_promise();
+        let promise_id = golem_rust::create_promise().await;
         let promise = async {
             golem_rust::await_promise(&promise_id).await;
             "promise".to_string()
@@ -850,6 +850,7 @@ impl Secret for SecretImpl {
     ) -> SecretExchange {
         let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
         let revealed = reveal_string(&secret)
+            .await
             .map(|value| value == "matrix-secret-value")
             .unwrap_or(false);
         SecretExchange {
@@ -998,6 +999,7 @@ impl EnvironmentProbe for EnvironmentProbeImpl {
         let marker = owner_config_string("marker").expect("caller owner marker is configured");
         let secret = ConfigSecret::<String>::new(vec!["secret".to_string()])
             .get()
+            .await
             .expect("caller environment secret is readable and revealable");
         let token = QuotaToken::new("owner-capacity", expected_use);
         let reserved = match token.reserve(amount).await {
@@ -1939,6 +1941,7 @@ async fn run_open_websocket_receive_wait(
         None,
         None,
     )
+    .await
     .expect("connect the held WebSocket");
     let receive = async {
         let message = connection.receive().await;
@@ -2200,7 +2203,7 @@ async fn wait_at_promise_checkpoint(name: &str) {
     use golem_rust::wasip3::http::{client, types};
     use golem_rust::wasip3::{wit_future, wit_stream};
 
-    let promise = golem_rust::create_promise();
+    let promise = golem_rust::create_promise().await;
     let port = std::env::var("PROVIDER_PROMISE_CHECKPOINT_PORT")
         .expect("provider promise checkpoint port is configured");
     let headers = types::Fields::from_list(&[]).expect("valid checkpoint fields");
@@ -3323,7 +3326,11 @@ async fn sqlite_step(path: &str, mode: &str) -> String {
         }
         "cross" => {
             let mut parts = argument.splitn(3, ':');
-            let millis = parts.next().expect("cross wait").parse().expect("cross wait");
+            let millis = parts
+                .next()
+                .expect("cross wait")
+                .parse()
+                .expect("cross wait");
             let other = parts.next().expect("cross path");
             let value = parts.next().expect("cross value");
             assert_eq!(begin(), "ok");

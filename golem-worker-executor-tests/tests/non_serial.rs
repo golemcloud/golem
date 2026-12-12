@@ -25,6 +25,7 @@ use golem_api_grpc::proto::golem::worker::{
 };
 use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
+use golem_common::model::agent::AgentTypeName;
 use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
@@ -43,7 +44,10 @@ use golem_service_base::clients::shard_manager::{
     BatchRenewalEntry, ExecutorEndpoint, QuotaError, ShardLease, ShardLeaseError, ShardManager,
     ShardManagerError, ShardRegistration,
 };
+use golem_service_base::custom_api::AgentWebhookId;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::AgentDeploymentDetails;
+use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::quota_lease::{PendingReservation, QuotaLease};
 use golem_service_base::storage::blob::{
     BlobMetadata, BlobStorageNamespace, ExistsResult, NormalizedBlobPath,
@@ -56,15 +60,18 @@ use golem_test_framework::oplog::{Count, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::{QuotaServiceConfig, SnapshotPolicy};
 use golem_worker_executor::services::quota::{GrpcQuotaService, QuotaService};
 use golem_worker_executor::services::quota::{LeaseInterest, QuotaAllocation, QuotaSettlement};
+use golem_worker_executor::services::{HasPromiseService, UsesAllDeps};
 use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
 use golem_worker_executor_test_utils::Teardown;
+use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    BlobStorageDecorator, BlobStorageInner, LastUniqueId, PrecompiledComponent, TestContext,
-    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, WrappedBlobStorage,
-    callers, start, start_with_overrides,
+    BlobStorageDecorator, BlobStorageInner, EmulatedWorkerService, LastUniqueId,
+    PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, WrappedBlobStorage, callers, fake_ownership, start,
+    start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
@@ -103,6 +110,778 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
+
+macro_rules! webhook_creation_test {
+    ($name:ident, $scenario:literal) => {
+        #[test]
+        #[timeout("180s")]
+        async fn $name(
+            last_unique_id: &LastUniqueId,
+            deps: &WorkerExecutorTestDependencies,
+            #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+            _tracing: &Tracing,
+        ) -> anyhow::Result<()> {
+            webhook_creation_scenario($scenario, last_unique_id, deps, guest).await
+        }
+    };
+}
+
+webhook_creation_test!(webhook_creation_live, "live");
+webhook_creation_test!(webhook_creation_pending_restart, "pending-restart");
+webhook_creation_test!(webhook_creation_completed_restart, "completed-restart");
+webhook_creation_test!(webhook_creation_dropped, "dropped");
+
+async fn webhook_creation_scenario(
+    scenario: &str,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let environment = Arc::new(TestEnvironmentStateService::default());
+    environment.set_agent_deployment(
+        context.default_environment_id,
+        AgentDeploymentDetails {
+            agent_type_name: AgentTypeName("SharedTally".to_string()),
+            webhook_prefix_authority_and_path: Some("hooks.example/held".into()),
+        },
+    );
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::default().with_environment_state(&environment),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let promise: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let dropping = scenario == "dropped";
+    let cancel: Option<PromiseId> = if dropping {
+        Some(
+            executor
+                .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let before = environment.agent_deployment_calls();
+    let gate = environment.pause_next_agent_deployment();
+    let key = IdempotencyKey::fresh();
+    let args = data_value!(promise.clone(), cancel.clone());
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "create_webhook_with_progress",
+            args.clone(),
+        )
+        .await?;
+    poll_until(
+        GATE_TIMEOUT,
+        Duration::from_millis(10),
+        "webhook creation reaches deployment lookup",
+        || async {
+            Ok(if environment.agent_deployment_calls() == before + 1 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{} deployment lookups",
+                    environment.agent_deployment_calls()
+                ))
+            })
+        },
+    )
+    .await?;
+    output
+        .wait_for_stdout("webhook creation sibling task progressed\n", GATE_TIMEOUT)
+        .await?;
+    executor.commit_oplog(&worker.agent_id).await?;
+    let admitted = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let method_start = admitted.method_starts("create_webhook_with_progress")[0].oplog_index;
+    let starts = admitted.starts_of("golem::agent::create_webhook");
+    assert_eq!(starts.len(), 1);
+    let original_start = starts[0].clone();
+    let PublicOplogEntry::Start(start) = &original_start.entry else {
+        unreachable!()
+    };
+    assert_eq!(start.invocation_id.map(|id| id.anchor), Some(method_start));
+    assert!(admitted.call(original_start.oplog_index).ends.is_empty());
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "sibling invocation progresses during deployment lookup",
+            executor.invoke_and_await_typed::<u64>(
+                &component,
+                &agent,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 11u64),
+            ),
+        )
+        .await??,
+        11
+    );
+    if let Some(cancel) = cancel {
+        executor
+            .complete_promise(&component.environment_id, &cancel, vec![])
+            .await?;
+        output
+            .wait_for_stdout("webhook creation future dropped\n", GATE_TIMEOUT)
+            .await?;
+        let result: Option<String> = within(
+            GATE_TIMEOUT,
+            "dropped webhook future returns before the retained lookup",
+            executor.invoke_and_await_typed_with_key(
+                &component,
+                &agent,
+                &key,
+                "create_webhook_with_progress",
+                args.clone(),
+            ),
+        )
+        .await??;
+        assert_eq!(result, None);
+        assert_eq!(environment.agent_deployment_calls(), before + 1);
+    }
+    let executor = if scenario == "pending-restart" {
+        executor.restart(Teardown::Drop).await?
+    } else {
+        executor
+    };
+    gate.notify_one();
+    let result: Option<String> = within(
+        GATE_TIMEOUT,
+        "webhook registration result",
+        executor.invoke_and_await_typed_with_key(
+            &component,
+            &agent,
+            &key,
+            "create_webhook_with_progress",
+            args.clone(),
+        ),
+    )
+    .await??;
+    assert_eq!(result.is_some(), !dropping);
+    if let Some(url) = &result {
+        let encoded = url
+            .split_once("://hooks.example/held/")
+            .expect("deployed webhook prefix")
+            .1;
+        assert_eq!(
+            AgentWebhookId::from_base64_url(encoded)?.into_promise_id(),
+            promise
+        );
+    }
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&history).assert_settled();
+    assert_eq!(
+        history.starts_of("golem::agent::create_webhook"),
+        vec![&original_start]
+    );
+    let call = history.call(original_start.oplog_index);
+    assert_eq!(call.ends.len(), 1);
+    assert_eq!(call.deliveries.len(), usize::from(!dropping));
+    assert_eq!(call.discards.len(), usize::from(dropping));
+    assert!(call.cancellations.is_empty());
+    let attempts = before + 1 + usize::from(scenario == "pending-restart");
+    assert_eq!(environment.agent_deployment_calls(), attempts);
+    let executor = if scenario == "completed-restart" || dropping {
+        environment.set_agent_deployment(
+            context.default_environment_id,
+            AgentDeploymentDetails {
+                agent_type_name: AgentTypeName("SharedTally".to_string()),
+                webhook_prefix_authority_and_path: Some("replacement.example/new".into()),
+            },
+        );
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_typed::<u64>(&component, &agent, "read_total", data_value!())
+                .await?,
+            11
+        );
+        let replayed: Option<String> = executor
+            .invoke_and_await_typed_with_key(
+                &component,
+                &agent,
+                &key,
+                "create_webhook_with_progress",
+                args,
+            )
+            .await?;
+        assert_eq!(replayed, result);
+        assert_eq!(environment.agent_deployment_calls(), attempts);
+        executor
+    } else {
+        executor
+    };
+    let payload = vec![0u8, 255, 23, 129];
+    executor
+        .complete_promise(&component.environment_id, &promise, payload.clone())
+        .await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<Vec<u8>>(
+                &component,
+                &agent,
+                "promise_payload",
+                data_value!(promise)
+            )
+            .await?,
+        payload
+    );
+    Ok(())
+}
+
+macro_rules! promise_creation_test {
+    ($name:ident, $scenario:literal) => {
+        #[test]
+        #[timeout("180s")]
+        async fn $name(
+            last_unique_id: &LastUniqueId,
+            deps: &WorkerExecutorTestDependencies,
+            #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+            _tracing: &Tracing,
+        ) -> anyhow::Result<()> {
+            promise_creation_scenario($scenario, last_unique_id, deps, guest).await
+        }
+    };
+}
+
+promise_creation_test!(promise_creation_live, "live");
+promise_creation_test!(promise_creation_pending_restart, "pending-restart");
+promise_creation_test!(promise_creation_completed_restart, "completed-restart");
+promise_creation_test!(promise_creation_dropped, "dropped");
+
+async fn promise_creation_scenario(
+    scenario: &str,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let faults = KeyValueStorageFaults::default();
+    let wrapped = faults.clone();
+    let overrides = TestExecutorOverrides {
+        wrap_key_value_storage: Some(Arc::new(move |inner| {
+            Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let dropping = scenario == "dropped";
+    let cancel: Option<PromiseId> = if dropping {
+        Some(
+            executor
+                .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let fingerprint = executor.get_worker_metadata(&worker).await?.fingerprint;
+    let before = faults.entity_calls("create", "promise");
+    let gate = faults.pause_next("create");
+    let key = IdempotencyKey::fresh();
+    let args = data_value!(cancel.clone());
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "create_promise_with_progress",
+            args.clone(),
+        )
+        .await?;
+    within(
+        GATE_TIMEOUT,
+        "promise creation reaches storage",
+        gate.entered(),
+    )
+    .await?;
+    assert_eq!(faults.entity_calls("create", "promise"), before + 1);
+    output
+        .wait_for_stdout("promise creation sibling task progressed\n", GATE_TIMEOUT)
+        .await?;
+    executor.commit_oplog(&worker.agent_id).await?;
+    let admitted = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let method_start = admitted.method_starts("create_promise_with_progress")[0].oplog_index;
+    let starts = admitted.starts_of("golem::api::create_promise");
+    let original_start = (*starts.last().expect("promise creation Start")).clone();
+    let PublicOplogEntry::Start(start) = &original_start.entry else {
+        unreachable!()
+    };
+    assert_eq!(start.invocation_id.map(|id| id.anchor), Some(method_start));
+    assert!(admitted.call(original_start.oplog_index).ends.is_empty());
+    let promise = PromiseId {
+        agent_id: worker.agent_id,
+        fingerprint,
+        oplog_idx: original_start.oplog_index,
+    };
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "sibling progresses while promise creation is pending",
+            executor.invoke_and_await_typed::<u64>(
+                &component,
+                &agent,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 7u64)
+            ),
+        )
+        .await??,
+        7
+    );
+    if let Some(cancel) = cancel {
+        executor
+            .complete_promise(&component.environment_id, &cancel, vec![])
+            .await?;
+        output
+            .wait_for_stdout("promise creation future dropped\n", GATE_TIMEOUT)
+            .await?;
+        let result: Option<PromiseId> = within(
+            GATE_TIMEOUT,
+            "dropped creation returns before its retained effect",
+            executor.invoke_and_await_typed_with_key(
+                &component,
+                &agent,
+                &key,
+                "create_promise_with_progress",
+                args.clone(),
+            ),
+        )
+        .await??;
+        assert_eq!(result, None);
+        assert_eq!(faults.entity_calls("create", "promise"), before + 1);
+    }
+    let executor = if scenario == "pending-restart" {
+        executor.restart(Teardown::Drop).await?
+    } else {
+        executor
+    };
+    gate.release();
+    let result: Option<PromiseId> = within(
+        GATE_TIMEOUT,
+        "promise creation result",
+        executor.invoke_and_await_typed_with_key(
+            &component,
+            &agent,
+            &key,
+            "create_promise_with_progress",
+            args,
+        ),
+    )
+    .await??;
+    assert_eq!(result, (!dropping).then_some(promise.clone()));
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&history).assert_settled();
+    let call = history.call(original_start.oplog_index);
+    assert_eq!(
+        history.starts_of("golem::api::create_promise").len(),
+        starts.len()
+    );
+    assert_eq!(
+        *history
+            .starts_of("golem::api::create_promise")
+            .last()
+            .unwrap(),
+        &original_start
+    );
+    assert_eq!(call.ends.len(), 1);
+    assert_eq!(call.deliveries.len(), usize::from(!dropping));
+    assert_eq!(call.discards.len(), usize::from(dropping));
+    assert!(call.cancellations.is_empty());
+    let attempts = before + 1 + usize::from(scenario == "pending-restart");
+    assert_eq!(faults.entity_calls("create", "promise"), attempts);
+    let executor = if scenario == "completed-restart" || dropping {
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_typed::<u64>(&component, &agent, "read_total", data_value!())
+                .await?,
+            7
+        );
+        assert_eq!(faults.entity_calls("create", "promise"), attempts);
+        executor
+    } else {
+        executor
+    };
+    let payload = vec![0u8, 255, 19, 128, 3];
+    executor
+        .complete_promise(&component.environment_id, &promise, payload.clone())
+        .await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<Vec<u8>>(
+                &component,
+                &agent,
+                "promise_payload",
+                data_value!(promise)
+            )
+            .await?,
+        payload
+    );
+    Ok(())
+}
+
+macro_rules! promise_completion_test {
+    ($name:ident, $scenario:literal) => {
+        #[test]
+        #[timeout("180s")]
+        async fn $name(
+            last_unique_id: &LastUniqueId,
+            deps: &WorkerExecutorTestDependencies,
+            #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+            _tracing: &Tracing,
+        ) -> anyhow::Result<()> {
+            promise_completion_scenario($scenario, last_unique_id, deps, guest).await
+        }
+    };
+}
+
+promise_completion_test!(promise_completion_live, "live");
+promise_completion_test!(promise_completion_pending_restart, "pending-restart");
+promise_completion_test!(promise_completion_completed_restart, "completed-restart");
+promise_completion_test!(promise_completion_dropped, "dropped");
+promise_completion_test!(promise_completion_remote_live, "remote-live");
+promise_completion_test!(
+    promise_completion_remote_pending_restart,
+    "remote-pending-restart"
+);
+promise_completion_test!(
+    promise_completion_remote_completed_restart,
+    "remote-completed-restart"
+);
+promise_completion_test!(promise_completion_remote_dropped, "remote-dropped");
+promise_completion_test!(
+    promise_completion_local_to_remote_pending_restart,
+    "local-to-remote-pending-restart"
+);
+
+async fn promise_completion_scenario(
+    scenario: &str,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let faults = KeyValueStorageFaults::default();
+    let wrapped = faults.clone();
+    let service = EmulatedWorkerService::start(Default::default()).await?;
+    let (mut overrides, ownership) = fake_ownership();
+    overrides.wrap_key_value_storage = Some(Arc::new(move |inner| {
+        Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
+    }));
+    let executor =
+        start_with_overrides(deps, &context, overrides.with_worker_service(&service)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let remote = scenario.starts_with("remote-");
+    let changes_to_remote = scenario.starts_with("local-to-remote-");
+    let target = if remote || changes_to_remote {
+        agent_key!("SharedTally", format!("{}-target", context.redis_prefix()))
+    } else {
+        agent.clone()
+    };
+    let target_worker = if remote || changes_to_remote {
+        executor.start_agent(&component.id, target.clone()).await?
+    } else {
+        worker.clone()
+    };
+    let promise: PromiseId = executor
+        .invoke_and_await_typed(&component, &target, "create_release", data_value!())
+        .await?;
+    let cancel: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let dropping = scenario.ends_with("dropped");
+    // Hydrate the cancellation signal before arming the completion gate: its first poll
+    // uses the same storage label as completion's existence check.
+    let _cancel_handle = if dropping {
+        Some(
+            executor
+                .active_agent(&worker)
+                .await
+                .expect("started agent must be resident")
+                .primary()
+                .all()
+                .promise_service()
+                .poll(component.environment_id, cancel.clone())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let waiter = IdempotencyKey::fresh();
+    if !remote && !changes_to_remote {
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &target,
+                &waiter,
+                "promise_payload",
+                data_value!(promise.clone()),
+            )
+            .await?;
+        poll_until(
+            GATE_TIMEOUT,
+            Duration::from_millis(10),
+            "active promise waiter",
+            || async {
+                executor.commit_oplog(&target_worker.agent_id).await?;
+                let history = executor
+                    .get_oplog(&target_worker, OplogIndex::INITIAL)
+                    .await?;
+                Ok((!history
+                    .starts_of("golem::api::get_promise_result")
+                    .is_empty())
+                .then_some(())
+                .ok_or_else(|| "promise waiter has not started".to_string()))
+            },
+        )
+        .await?;
+    }
+    let payload = vec![0u8, 255, 19, 128, 3];
+    let method = if dropping {
+        "drop_pending_promise_completion"
+    } else {
+        "complete_promise_payload"
+    };
+    let args = if dropping {
+        data_value!(promise.clone(), payload.clone(), cancel.clone())
+    } else {
+        data_value!(promise.clone(), payload.clone())
+    };
+    let before = faults.entity_calls("complete", "promise");
+    let gate = faults.pause_next("complete");
+    let key = IdempotencyKey::fresh();
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    if remote {
+        ownership.report_remote_once(promise.agent_id);
+    }
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, method, args.clone())
+        .await?;
+    within(
+        GATE_TIMEOUT,
+        "promise completion reaches storage",
+        gate.entered(),
+    )
+    .await?;
+    assert_eq!(faults.entity_calls("complete", "promise"), before);
+    executor.commit_oplog(&worker.agent_id).await?;
+    let admitted = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let starts = admitted.starts_of("golem::api::complete_promise");
+    assert_eq!(starts.len(), 1);
+    let original_start = starts[0].clone();
+    let PublicOplogEntry::Start(start) = &original_start.entry else {
+        unreachable!()
+    };
+    let method_start = admitted.method_starts(method)[0].oplog_index;
+    assert_eq!(start.invocation_id.map(|id| id.anchor), Some(method_start));
+    assert!(admitted.call(original_start.oplog_index).ends.is_empty());
+    if !dropping {
+        output
+            .wait_for_stdout("promise completion sibling task progressed\n", GATE_TIMEOUT)
+            .await?;
+    }
+    let requests = service.promise_completions();
+    assert_eq!(requests.len(), usize::from(remote));
+    if let Some(request) = requests.first() {
+        assert_eq!(request.agent_id, Some(promise.agent_id.into()));
+        assert_eq!(
+            request.environment_id,
+            Some(component.environment_id.into())
+        );
+        let parameters = request.complete_parameters.as_ref().unwrap();
+        assert_eq!(parameters.oplog_idx, promise.oplog_idx.as_u64());
+        assert_eq!(parameters.fingerprint, Some(promise.fingerprint.0.into()));
+        assert_eq!(parameters.data, payload);
+        let auth =
+            AuthCtx::try_from(request.auth_ctx.clone().unwrap()).map_err(anyhow::Error::msg)?;
+        let AuthCtx::Agent(auth) = auth else {
+            anyhow::bail!("remote completion did not capture agent authority")
+        };
+        assert_eq!(auth.account_id, context.account_id);
+    }
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "sibling progresses while promise completion is pending",
+            executor.invoke_and_await_typed::<u64>(
+                &component,
+                &agent,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 7u64),
+            ),
+        )
+        .await??,
+        7
+    );
+    if dropping {
+        executor
+            .complete_promise(&component.environment_id, &cancel, vec![])
+            .await?;
+        output
+            .wait_for_stdout("promise completion future dropped\n", GATE_TIMEOUT)
+            .await?;
+        assert!(
+            !within(
+                GATE_TIMEOUT,
+                "dropped completion returns before its retained effect",
+                executor.invoke_and_await_typed_with_key::<bool>(
+                    &component,
+                    &agent,
+                    &key,
+                    method,
+                    args.clone(),
+                ),
+            )
+            .await??,
+        );
+        assert_eq!(faults.entity_calls("complete", "promise"), before + 1);
+    }
+    let executor = if scenario.ends_with("pending-restart") {
+        if changes_to_remote {
+            ownership.report_remote_once(promise.agent_id);
+        }
+        executor.restart(Teardown::Drop).await?
+    } else {
+        executor
+    };
+    gate.release();
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "promise completion result",
+            executor.invoke_and_await_typed_with_key::<bool>(
+                &component,
+                &agent,
+                &key,
+                method,
+                args.clone(),
+            ),
+        )
+        .await??,
+        !dropping
+    );
+    if !remote && !changes_to_remote {
+        assert_eq!(
+            executor
+                .invoke_and_await_typed_with_key::<Vec<u8>>(
+                    &component,
+                    &target,
+                    &waiter,
+                    "promise_payload",
+                    data_value!(promise.clone())
+                )
+                .await?,
+            payload,
+        );
+    }
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&history).assert_settled();
+    let calls = history.starts_of("golem::api::complete_promise");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(*calls[0], original_start);
+    let call = history.call(calls[0].oplog_index);
+    assert_eq!(call.ends.len(), 1);
+    assert_eq!(call.deliveries.len(), usize::from(!dropping));
+    assert_eq!(call.discards.len(), usize::from(dropping));
+    assert!(call.cancellations.is_empty());
+    let effects = before + 1 + usize::from(dropping);
+    assert_eq!(faults.entity_calls("complete", "promise"), effects);
+    assert_eq!(
+        service.promise_completions().len(),
+        usize::from(remote) + usize::from(changes_to_remote)
+    );
+    if scenario.ends_with("completed-restart") || dropping {
+        let before_remote = ownership.agent_moved_reports();
+        if remote {
+            ownership.report_remote_once(promise.agent_id);
+        }
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_typed::<u64>(&component, &agent, "read_total", data_value!())
+                .await?,
+            7
+        );
+        assert_eq!(
+            executor
+                .invoke_and_await_typed_with_key::<bool>(&component, &agent, &key, method, args)
+                .await?,
+            !dropping
+        );
+        assert_eq!(faults.entity_calls("complete", "promise"), effects);
+        assert_eq!(service.promise_completions().len(), usize::from(remote));
+        assert_eq!(ownership.agent_moved_reports(), before_remote);
+        let actual: Vec<u8> = executor
+            .invoke_and_await_typed(
+                &component,
+                &target,
+                "promise_payload",
+                data_value!(promise.clone()),
+            )
+            .await?;
+        assert_eq!(actual, payload);
+        assert!(
+            !executor
+                .invoke_and_await_typed::<bool>(
+                    &component,
+                    &agent,
+                    "complete_promise_payload",
+                    data_value!(promise.clone(), vec![91u8, 4]),
+                )
+                .await?
+        );
+        let actual: Vec<u8> = executor
+            .invoke_and_await_typed(&component, &target, "promise_payload", data_value!(promise))
+            .await?;
+        assert_eq!(actual, payload);
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        OplogShape::of(&history).assert_settled();
+        let calls = history.starts_of("golem::api::complete_promise");
+        assert_eq!(calls.len(), 2);
+        let call = history.call(calls[0].oplog_index);
+        assert_eq!(call.ends.len(), 1);
+        assert_eq!(call.deliveries.len(), usize::from(!dropping));
+        assert_eq!(call.discards.len(), usize::from(dropping));
+        assert!(call.cancellations.is_empty());
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 struct GatedBlobProvider {

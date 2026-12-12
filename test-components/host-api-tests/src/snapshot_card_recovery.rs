@@ -349,7 +349,7 @@ pub trait ScopeCardAgent {
     /// initial card is `root_card_id`; see [`lent_scope_card_observation`].
     fn inspect_lent_scope(&self, root_card_id: CardId) -> (bool, bool, Option<CardId>);
 
-    fn create_release_promise(&self) -> PromiseId;
+    async fn create_release_promise(&self) -> PromiseId;
 
     async fn await_release(&self, release: PromiseId) -> bool;
 
@@ -825,8 +825,8 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         lent_scope_card_observation(&root_card_id)
     }
 
-    fn create_release_promise(&self) -> PromiseId {
-        create_promise()
+    async fn create_release_promise(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn await_release(&self, release: PromiseId) -> bool {
@@ -1291,6 +1291,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             .await
             .expect("failed to get the scope-card agent ID");
         let mut client = ScopeCardInspectorClient::get_by_id(&target_id)
+            .await
             .expect("failed to bind the scope-card inspector");
         client.set_default_scope_card(&scope_card);
         let observed = client
@@ -1596,7 +1597,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         witness_release: PromiseId,
     ) -> PromiseId {
         let template = raw::template();
-        let release = create_promise();
+        let release = create_promise().await;
         let background_release = release.clone();
         let returned = ReturnGate::default();
         let background_returned = returned.clone();
@@ -1809,7 +1810,7 @@ pub trait SharedScopeAgent {
     fn new(name: String) -> Self;
 
     /// Creates the promise that `hold_lent_scope` waits for.
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// Keeps the handle of the scope card lent to this invocation in the agent value, then uses
     /// it towards the `ScopeCardAgent` `witness`: before an await, after waiting for `release`,
@@ -1874,8 +1875,8 @@ impl SharedScopeAgent for SharedScopeAgentImpl {
         }
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn hold_lent_scope(&self, witness: String, release: PromiseId) {

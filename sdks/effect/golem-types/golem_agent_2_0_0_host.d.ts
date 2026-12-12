@@ -18,7 +18,7 @@ declare module 'golem:agent/host@2.0.0' {
   /**
    * @throws WebhookError
    */
-  export function createWebhook(promiseId: PromiseId): string;
+  export function createWebhook(promiseId: PromiseId): Promise<string>;
   /**
    * Gets the ID of the keyed agent of the given type and constructor parameters, or
    * `none` when no such agent exists. Never creates the agent.

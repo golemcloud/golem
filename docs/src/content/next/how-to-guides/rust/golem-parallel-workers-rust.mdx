@@ -81,7 +81,10 @@ impl Coordinator for CoordinatorImpl {
 
     async fn dispatch_and_collect(&mut self, regions: Vec<String>) -> Vec<String> {
         // Create one promise per child
-        let promise_ids: Vec<PromiseId> = regions.iter().map(|_| create_promise()).collect();
+        let mut promise_ids = Vec::with_capacity(regions.len());
+        for _ in &regions {
+            promise_ids.push(create_promise().await);
+        }
 
         // Fire-and-forget: trigger each child with its promise ID
         for (region, pid) in regions.iter().zip(&promise_ids) {
@@ -106,7 +109,7 @@ impl Coordinator for CoordinatorImpl {
 #[agent_definition]
 pub trait RegionWorker {
     fn new(region: String) -> Self;
-    fn run_report(&mut self, promise_id: PromiseId);
+    async fn run_report(&mut self, promise_id: PromiseId);
 }
 
 struct RegionWorkerImpl { region: String }
@@ -115,9 +118,9 @@ struct RegionWorkerImpl { region: String }
 impl RegionWorker for RegionWorkerImpl {
     fn new(region: String) -> Self { Self { region } }
 
-    fn run_report(&mut self, promise_id: PromiseId) {
+    async fn run_report(&mut self, promise_id: PromiseId) {
         let report = format!("Report for {}: OK", self.region);
-        complete_promise(&promise_id, report.as_bytes());
+        complete_promise(&promise_id, report.as_bytes()).await;
     }
 }
 ```
@@ -216,7 +219,7 @@ use golem_rust::{
 };
 
 async fn parallel_compute(&mut self) -> Result<String, String> {
-    let promise_id = create_promise();
+    let promise_id = create_promise().await;
 
     Ok(match fork().map_err(|e| format!("Fork failed: {e:?}"))? {
         ForkResult::Original(_details) => {
@@ -228,7 +231,7 @@ async fn parallel_compute(&mut self) -> Result<String, String> {
         ForkResult::Forked(_details) => {
             // Do work in the forked copy
             let result = "forked-result";
-            complete_promise(&promise_id, result.as_bytes());
+            complete_promise(&promise_id, result.as_bytes()).await;
             "forked done".to_string() // Only seen by the forked agent
         }
     })
@@ -247,7 +250,10 @@ use golem_rust::{
 };
 
 async fn multi_fork(&mut self, n: u32) -> Result<Vec<String>, String> {
-    let promise_ids: Vec<PromiseId> = (0..n).map(|_| create_promise()).collect();
+    let mut promise_ids = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        promise_ids.push(create_promise().await);
+    }
 
     for i in 0..n {
         match fork().map_err(|e| format!("Fork failed: {e:?}"))? {
@@ -257,7 +263,7 @@ async fn multi_fork(&mut self, n: u32) -> Result<Vec<String>, String> {
             ForkResult::Forked(_) => {
                 // Each forked agent does its slice of work
                 let output = format!("result-from-fork-{i}");
-                complete_promise(&promise_ids[i as usize], output.as_bytes());
+                complete_promise(&promise_ids[i as usize], output.as_bytes()).await;
                 return Ok(vec![]); // Forked agent exits here
             }
         }

@@ -10046,6 +10046,7 @@ struct FakeOwnershipState {
     /// answers its callers directly, so it is the wrong instrument for a test
     /// aimed at the periodic ownership re-check.
     agent_moved: AtomicBool,
+    remote_once: Mutex<Option<AgentId>>,
     /// Make the next check announce itself, wait, and only then report that the
     /// agent is not ours.
     hold_next_check: AtomicBool,
@@ -10069,6 +10070,24 @@ struct FakeOwnership {
 
 impl ShardService for FakeOwnership {
     fn check_worker(&self, agent_id: &AgentId) -> Result<(), WorkerExecutorError> {
+        let remote_once = {
+            let mut target = self.state.remote_once.lock().unwrap();
+            if target.as_ref() == Some(agent_id) {
+                target.take();
+                true
+            } else {
+                false
+            }
+        };
+        if remote_once {
+            self.state
+                .agent_moved_reports
+                .fetch_add(1, Ordering::SeqCst);
+            return Err(WorkerExecutorError::invalid_shard_id(
+                ShardId::new(0),
+                HashSet::new(),
+            ));
+        }
         if self.state.assignment_missing.load(Ordering::SeqCst) {
             self.state
                 .assignment_missing_reports
@@ -10217,6 +10236,12 @@ pub struct OwnershipControls {
 }
 
 impl OwnershipControls {
+    /// Routes the next lookup of this agent through the worker service, then reports truth.
+    /// Admission is unchanged, so the emulated service can deliver back to this executor.
+    pub fn report_remote_once(&self, agent_id: AgentId) {
+        *self.state.remote_once.lock().unwrap() = Some(agent_id);
+    }
+
     /// Report every ownership check the way an executor whose shard assignment
     /// has not arrived reports it. Lasts until [`Self::stop_pretending`].
     pub fn pretend_the_assignment_is_missing(&self) {
@@ -10275,6 +10300,7 @@ pub fn fake_ownership() -> (TestExecutorOverrides, OwnershipControls) {
     let state = Arc::new(FakeOwnershipState {
         assignment_missing: AtomicBool::new(false),
         agent_moved: AtomicBool::new(false),
+        remote_once: Mutex::new(None),
         hold_next_check: AtomicBool::new(false),
         assignment_missing_reports: AtomicUsize::new(0),
         agent_moved_reports: AtomicUsize::new(0),

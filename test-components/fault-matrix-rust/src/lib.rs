@@ -60,7 +60,7 @@ impl FaultMatrix for FaultMatrixImpl {
 pub trait FaultMatrixFixture {
     fn new(name: String) -> Self;
 
-    fn create_gate(&self) -> PromiseId;
+    async fn create_gate(&self) -> PromiseId;
 
     fn produce(&self, run: u32, count: u32, pause_after: u32, gate: PromiseId) -> AgentStream<u32>;
 
@@ -93,8 +93,8 @@ impl FaultMatrixFixture for FaultMatrixFixtureImpl {
         Self
     }
 
-    fn create_gate(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_gate(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     fn produce(&self, run: u32, count: u32, pause_after: u32, gate: PromiseId) -> AgentStream<u32> {

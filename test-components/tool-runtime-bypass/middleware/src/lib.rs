@@ -150,7 +150,7 @@ async fn universal_one(
         && matches!(input.value(), SchemaValue::Record { fields } if matches!(fields.get(1), Some(SchemaValue::String(mode)) if mode == "stale"))
     {
         let stale_input = rewrite_claimed(input, "stale-U1");
-        let promise = golem_rust::create_promise();
+        let promise = golem_rust::create_promise().await;
         let checkpoint = promise.oplog_idx;
         spawn_local(async move {
             announce_checkpoint(checkpoint).await;
@@ -428,7 +428,7 @@ async fn permission_layer(
         let inner = with_permission_path(&input, rest);
         let first =
             describe_permission_outcome(underlying.invoke(read(), inner.clone(), None).await);
-        let promise = golem_rust::create_promise();
+        let promise = golem_rust::create_promise().await;
         announce(&format!("permission-ready/{}", promise.oplog_idx)).await;
         golem_rust::await_promise(&promise).await;
         let second = describe_permission_outcome(underlying.invoke(read(), inner, None).await);
@@ -449,7 +449,7 @@ async fn permission_layer(
         return permission_result(format!("first={first};second={second}"));
     }
     if let Some(rest) = path.strip_prefix("/wait-delete") {
-        let promise = golem_rust::create_promise();
+        let promise = golem_rust::create_promise().await;
         announce(&format!("wait-ready/{}", promise.oplog_idx)).await;
         golem_rust::await_promise(&promise).await;
         let outcome = underlying

@@ -457,7 +457,7 @@ async fn record_effect(key: &str) {
 /// Counts its constructor and `inc` runs in key-value storage, which survives the agent.
 #[agent_definition(mode = "ephemeral")]
 pub trait ScheduledEphemeralTarget {
-    fn new(name: String) -> Self;
+    async fn new(name: String) -> Self;
     /// Counts the run, then waits `hold_ms` before returning
     async fn inc(&self, hold_ms: u64);
 }
@@ -618,7 +618,7 @@ pub trait StreamingRpcTarget {
         &self,
     ) -> (AgentStream<NestedStreamItem>, AgentStream<NestedStreamItem>);
     fn produce_siblings(&self) -> (AgentStream<String>, AgentStream<u32>);
-    fn create_output_gate(&self) -> PromiseId;
+    async fn create_output_gate(&self) -> PromiseId;
     fn produce_gated_siblings(&self, gate: PromiseId) -> (AgentStream<String>, AgentStream<u32>);
     fn benchmark_output(&self, length: u32, domain: u32) -> AgentStream<u32>;
     fn benchmark_gated_output(&self, length: u32, domain: u32, gate: PromiseId)
@@ -1110,8 +1110,8 @@ impl StreamingRpcTarget for StreamingRpcTargetImpl {
         )
     }
 
-    fn create_output_gate(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_output_gate(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     fn produce_gated_siblings(&self, gate: PromiseId) -> (AgentStream<String>, AgentStream<u32>) {
@@ -1273,7 +1273,7 @@ pub trait EphemeralStreamingRpcTarget {
 
     fn transform(&self, input: AgentStream<u32>) -> AgentStream<u32>;
     fn produce_siblings(&self) -> (AgentStream<String>, AgentStream<u32>);
-    fn produce_gated_siblings(&self) -> (PromiseId, AgentStream<String>, AgentStream<u32>);
+    async fn produce_gated_siblings(&self) -> (PromiseId, AgentStream<String>, AgentStream<u32>);
     fn produce_then_spin(&self, input: AgentStream<u32>) -> AgentStream<u32>;
     async fn hold_input(&self, input: AgentStream<u32>) -> u64;
     fn spin(&self) -> u64;
@@ -1299,8 +1299,8 @@ impl EphemeralStreamingRpcTarget for EphemeralStreamingRpcTargetImpl {
         self.inner.produce_siblings()
     }
 
-    fn produce_gated_siblings(&self) -> (PromiseId, AgentStream<String>, AgentStream<u32>) {
-        let gate = golem_rust::create_promise();
+    async fn produce_gated_siblings(&self) -> (PromiseId, AgentStream<String>, AgentStream<u32>) {
+        let gate = golem_rust::create_promise().await;
         let (strings, numbers) = self.inner.produce_gated_siblings(gate.clone());
         (gate, strings, numbers)
     }
@@ -1334,7 +1334,7 @@ pub trait StreamingRpcCaller {
         chunk_count: u32,
         chunk_size: u32,
     ) -> StreamingRpcBenchmarkResult;
-    fn create_input_gate(&self) -> PromiseId;
+    async fn create_input_gate(&self) -> PromiseId;
     async fn recover_input_after_caller_crash(&self, gate: PromiseId) -> Vec<u32>;
     async fn recover_cancelled_output(
         &self,
@@ -1522,8 +1522,8 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
         }
     }
 
-    fn create_input_gate(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_input_gate(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn drop_gated_output(&self, gate: PromiseId) -> u64 {
@@ -2086,7 +2086,7 @@ pub trait RpcBlockingCounter {
     fn inc_by(&mut self, value: u64);
     fn get_value(&self) -> u64;
     /// Creates a promise and returns its ID so the test can complete it later
-    fn create_promise(&self) -> PromiseId;
+    async fn create_promise(&self) -> PromiseId;
     /// Blocks on a previously created promise
     fn await_promise(&self, promise_id: PromiseId);
     fn inc_after_promise(&mut self, promise_id: PromiseId) -> u64;
@@ -2116,8 +2116,8 @@ impl RpcBlockingCounter for RpcBlockingCounterImpl {
         self.value
     }
 
-    fn create_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     fn await_promise(&self, promise_id: PromiseId) {

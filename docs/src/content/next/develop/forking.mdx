@@ -374,7 +374,7 @@ Each example below creates a promise before forking. The original agent prepares
     init: ({ id }) => ({ name: id.name }),
     methods: {
       async run(): Promise<void> {
-        const promiseId: PromiseId = createPromise();
+        const promiseId: PromiseId = await createPromise();
 
         switch (fork().tag) {
           case 'original': {
@@ -395,7 +395,7 @@ Each example below creates a promise before forking. The original agent prepares
             };
 
             const rawResult: Uint8Array = new TextEncoder().encode(JSON.stringify(result));
-            completePromise(promiseId, rawResult);
+            await completePromise(promiseId, rawResult);
 
             break;
           }
@@ -489,7 +489,7 @@ impl ExampleAgent for ExampleAgentImpl {
     }
 
     async fn run(&self) -> Result<(), String> {
-        let promise_id = create_promise();
+        let promise_id = create_promise().await;
 
         match fork().map_err(|err| err.to_string())? {
             ForkResult::Original(_) => {
@@ -511,7 +511,7 @@ impl ExampleAgent for ExampleAgentImpl {
                     message: format!("Hello from forked agent with name: {}", self.name),
                 };
 
-                complete_promise_json(&promise_id, result).map_err(|err| err.to_string())?;
+                complete_promise_json(&promise_id, result).await.map_err(|err| err.to_string())?;
 
                 Ok(())
             }
@@ -545,8 +545,7 @@ final case class RunResult(message: String) derives Schema
 
 @agentImplementation()
 final class ExampleAgentImpl(@unused private val name: String) extends ExampleAgent {
-  override def run(): Future[Unit] = {
-    val promiseId = HostApi.createPromise()
+  override def run(): Future[Unit] = HostApi.createPromise().flatMap { promiseId =>
 
     HostApi.fork() match {
       case ForkResult.Original(_) =>
@@ -561,8 +560,7 @@ final class ExampleAgentImpl(@unused private val name: String) extends ExampleAg
       case ForkResult.Forked(_) =>
         val result = RunResult(s"Hello from forked agent with name: $name")
 
-        HostApi.completePromiseJson(promiseId, result)
-        Future.successful(())
+        HostApi.completePromiseJson(promiseId, result).map(_ => ())
     }
   }
 }

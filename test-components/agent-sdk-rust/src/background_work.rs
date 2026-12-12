@@ -12,7 +12,7 @@ pub trait Tally {
     fn new(name: String) -> Self;
 
     /// Creates a promise that `add_when_released` can wait for.
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// Waits for `release` when it is given, then adds `amount` and returns the new total.
     async fn add_when_released(&mut self, release: Option<PromiseId>, amount: u64) -> u64;
@@ -30,8 +30,8 @@ impl Tally for TallyImpl {
         Self { total: 0 }
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn add_when_released(&mut self, release: Option<PromiseId>, amount: u64) -> u64 {
@@ -53,7 +53,7 @@ pub trait BackgroundWork {
     fn new(name: String) -> Self;
 
     /// Creates a promise that background work can wait for.
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// Spawns background work and returns at once. The background work waits for `release`,
     /// then adds `amount` on the tally agent named `tally` (which first waits for
@@ -136,8 +136,8 @@ impl BackgroundWork for BackgroundWorkImpl {
         }
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn add_after_release(

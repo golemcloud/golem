@@ -264,8 +264,7 @@ toolDefinition("ts-streaming")
         if (mode === "referenced-timer-awaited") {
           await new Promise<void>((resolve, reject) =>
             setTimeout(() => {
-              createPromise();
-              resolve();
+              createPromise().then(() => resolve(), reject);
             }, 20),
           );
         } else {

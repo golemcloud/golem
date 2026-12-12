@@ -7,7 +7,7 @@ declare module 'golem:api/host@1.5.0' {
   /**
    * Create a new promise
    */
-  export function createPromise(): PromiseId;
+  export function createPromise(): Promise<PromiseId>;
   /**
    * Gets a handle to the result of the promise. Can only be called in the same agent that orignally created the promise.
    */
@@ -16,7 +16,7 @@ declare module 'golem:api/host@1.5.0' {
    * Completes the given promise with the given payload. Returns true if the promise was completed, false
    * if the promise was already completed. The payload is passed to the agent that is awaiting the promise.
    */
-  export function completePromise(promiseId: PromiseId, data: Uint8Array): boolean;
+  export function completePromise(promiseId: PromiseId, data: Uint8Array): Promise<boolean>;
   /**
    * Blocks the execution until the oplog has been written to at least the specified number of replicas,
    * or the maximum number of replicas if the requested number is higher.

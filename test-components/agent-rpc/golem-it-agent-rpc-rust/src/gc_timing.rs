@@ -119,7 +119,7 @@ pub trait GcTimingCaller {
     fn new(name: String) -> Self;
     fn configure(&mut self, release: ReleaseSchedule, release_after_restore: ReleaseSchedule);
     fn configure_abandon(&mut self, live: AbandonSchedule, after_restore: AbandonSchedule);
-    fn create_promise(&self) -> PromiseId;
+    async fn create_promise(&self) -> PromiseId;
     /// Creates one client per iteration, increments the target through it and checks that the
     /// target saw exactly the increments of this caller.
     async fn run(&mut self, count: u32) -> u64;
@@ -316,8 +316,8 @@ impl GcTimingCaller for GcTimingCallerImpl {
         self.abandon_after_restore = after_restore;
     }
 
-    fn create_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn run(&mut self, count: u32) -> u64 {
@@ -496,7 +496,7 @@ impl GcTimingCaller for GcTimingCallerImpl {
         else {
             panic!("fill requires a vacant key")
         };
-        let mut value = Some(vacancy.vacancy_fill(None));
+        let mut value = Some(vacancy.vacancy_fill(None).await);
         value
             .as_ref()
             .unwrap()

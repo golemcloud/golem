@@ -44,13 +44,13 @@ export interface AgentHostClientShape {
    */
   readonly getSelfMetadata: () => ApiHost.AgentMetadata
   /**
-   * Mirrors `golem:agent/host.createWebhook`. Synchronous; errors
-   * thrown by the host (e.g. agent-not-deployed-via-http-api,
+   * Mirrors `golem:agent/host.createWebhook`. Rejections
+   * from the host (e.g. agent-not-deployed-via-http-api,
    * cross-component promise reuse) become Effect defects when wrapped
    * at the call site (see `src/webhook.ts:create`, which routes them
    * into a typed `WebhookHostError`).
    */
-  readonly createWebhook: (promiseId: ApiHost.PromiseId) => string
+  readonly createWebhook: (promiseId: ApiHost.PromiseId) => Promise<string>
   /** Mirrors `golem:api/host.getAgentMetadata`. */
   readonly getAgentMetadata: (id: ApiHost.AgentId) => ApiHost.AgentMetadata | undefined
   /** Mirrors `golem:api/host.updateAgent`. */

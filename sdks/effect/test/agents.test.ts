@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest"
-import { Cause, Effect, Layer, Exit, Fiber, Stream } from "effect"
+import { Cause, Deferred, Effect, Layer, Exit, Fiber, Stream } from "effect"
 import * as Agents from "../src/Agents.js"
 import { AgentHostClient, AgentHostLive } from "../src/host/AgentHostClient.js"
-import { PromiseLive } from "../src/host/PromiseClient.js"
+import { PromiseClient, PromiseLive } from "../src/host/PromiseClient.js"
 import * as ApiHostMock from "./mocks/golem-api-host.js"
 import { uuidToString } from "./mocks/golem-core-types.js"
 
@@ -319,6 +319,53 @@ describe("Agents — getAgents stream", () => {
 })
 
 describe("Agents — Promises", () => {
+  it.effect("completion waits for the host and preserves success, refusal and failure", () =>
+    Effect.gen(function* () {
+      for (const outcome of [true, false, new Error("completion failed")]) {
+        const id = yield* Effect.promise(() => ApiHostMock.createPromise())
+        const entered = yield* Deferred.make<void>()
+        let release!: () => void
+        let settled = false
+        const host = Layer.succeed(PromiseClient, {
+          createPromise: ApiHostMock.createPromise,
+          getPromise: ApiHostMock.getPromise,
+          completePromise: () => {
+            Effect.runSync(Deferred.succeed(entered, undefined))
+            return new Promise<boolean>((resolve, reject) => {
+              release = () => (outcome instanceof Error ? reject(outcome) : resolve(outcome))
+            })
+          },
+        })
+        const completion = yield* Effect.forkChild(
+          Effect.exit(Agents.Promises.complete(id, new Uint8Array([3, 255, 19]))).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                settled = true
+              }),
+            ),
+            Effect.provide(host),
+          ),
+        )
+        yield* Deferred.await(entered)
+        yield* Effect.yieldNow
+        expect(settled).toBe(false)
+        release()
+        const exit = yield* Fiber.join(completion)
+        expect(settled).toBe(true)
+        if (outcome === true) {
+          expect(exit).toEqual(Exit.succeed(true))
+        } else {
+          expect(Exit.isFailure(exit)).toBe(true)
+          if (Exit.isFailure(exit)) {
+            expect(Cause.squash(exit.cause)).toBeInstanceOf(
+              outcome === false ? Agents.PromiseAlreadyCompletedError : Agents.AgentsHostError,
+            )
+          }
+        }
+      }
+    }),
+  )
+
   it.effect("complete fails with PromiseAlreadyCompletedError on a second call", () =>
     Effect.gen(function* () {
       const id = yield* Agents.Promises.create
@@ -371,9 +418,21 @@ describe("Agents — Promises", () => {
   it.live("await is interruptible while the host promise remains pending", () =>
     Effect.gen(function* () {
       const id = yield* Agents.Promises.create
+      const entered = yield* Deferred.make<void>()
+      const pendingHost = Layer.succeed(PromiseClient, {
+        createPromise: ApiHostMock.createPromise,
+        completePromise: ApiHostMock.completePromise,
+        getPromise: (promiseId) => {
+          const handle = ApiHostMock.getPromise(promiseId)
+          Effect.runSync(Deferred.succeed(entered, undefined))
+          return handle
+        },
+      })
       // The promise is never completed; the awaiting fiber is interrupted.
-      const fiber = yield* Effect.forkChild(Agents.Promises.await(id))
-      yield* Effect.sleep("1 millis")
+      const fiber = yield* Effect.forkChild(
+        Agents.Promises.await(id).pipe(Effect.provide(pendingHost)),
+      )
+      yield* Deferred.await(entered)
       yield* Fiber.interrupt(fiber)
       const exit = yield* Fiber.await(fiber)
       expect(Exit.isFailure(exit)).toBe(true)

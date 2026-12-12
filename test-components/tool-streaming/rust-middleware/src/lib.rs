@@ -566,7 +566,7 @@ async fn human_approval(
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
     let request_id = golem_rust::generate_idempotency_key();
-    let promise = golem_rust::create_promise();
+    let promise = golem_rust::create_promise().await;
     let metadata = golem_rust::get_self_metadata()
         .map_err(|error| ToolInvokeError::InternalError(format!("owner metadata: {error:?}")))?;
     let owner = HumanApprovalOwner {
@@ -945,7 +945,7 @@ async fn wait_at_middleware_promise_checkpoint(name: &str) {
     use golem_rust::wasip3::http::{client, types};
     use golem_rust::wasip3::{wit_future, wit_stream};
 
-    let promise = golem_rust::create_promise();
+    let promise = golem_rust::create_promise().await;
     let port = std::env::var("MIDDLEWARE_PROMISE_CHECKPOINT_PORT")
         .expect("middleware promise checkpoint port is configured");
     let headers = types::Fields::from_list(&[]).expect("valid checkpoint fields");

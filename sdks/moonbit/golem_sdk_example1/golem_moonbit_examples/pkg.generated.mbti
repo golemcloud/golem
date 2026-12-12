@@ -681,7 +681,7 @@ pub(all) struct WebhookAgentClient {
   client : @rpc.AgentClient
 }
 pub async fn WebhookAgentClient::agent_id(Self) -> @schema.AgentId
-pub fn WebhookAgentClient::bind_self() -> Self raise
+pub async fn WebhookAgentClient::bind_self() -> Self
 pub async fn WebhookAgentClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn WebhookAgentClient::drop(Self) -> Unit
 pub fn WebhookAgentClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError

@@ -12,17 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::targets::{
     agent_method_target, agent_owner, config_segments_target,
 };
 use crate::durable_host::concurrent::{
-    AccessClaimOptions, CallReplayOutcome, DurableCallSession, NotCancellable, ResolvedCall,
-    SharedDurableContext, authorize_live_permissions_at_serialized_access,
+    AccessClaimOptions, CallReplayOutcome, DeferredCallReplayOutcome, DurableCallSession,
+    NotCancellable, ResolvedCall, SharedDurableContext, access_invocation_id,
+    authorize_live_permissions_at_serialized_access,
 };
 use crate::durable_host::durability::HostFailureKind;
 use crate::durable_host::secrets::secret_hold_target_for_path;
 use crate::durable_host::{DurableWorkerCtx, InternalRetryResult};
-use crate::preview2::golem::agent::host::{ConfigValueError, Host, RpcError, WebhookError};
+use crate::preview2::golem::agent::host::{
+    ConfigValueError, Host, HostWithStore, RpcError, WebhookError,
+};
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 
@@ -55,6 +59,8 @@ use golem_common::schema::validation::subtyping::is_equivalent_cross_graph;
 use golem_common::schema::validation::value::validate_value;
 use golem_schema::schema::wit::wire as core_wire;
 use golem_schema::schema::wit::{decode_graph, decode_value_with, encode_value, encode_value_with};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use wasmtime::component::{Accessor, HasSelf};
 
 const WEBHOOK_PERMISSION_DENIED: &str = "permission denied";
 
@@ -720,106 +726,6 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         self.lookup_keyed_agent_id(agent_type_name, input).await
     }
 
-    async fn create_webhook(
-        &mut self,
-        promise_id: core_wire::PromiseId,
-    ) -> anyhow::Result<Result<String, WebhookError>> {
-        let promise_id: PromiseId = promise_id.into();
-        let begun = DurableCallSession::<GolemAgentCreateWebhook, NotCancellable>::begin(
-            self,
-            DurableFunctionType::ReadRemote,
-        )
-        .await?;
-
-        let response = 'result: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let denied = match agent_method_target(
-                        agent_owner(self),
-                        AgentVerb::Invoke,
-                        "create-webhook",
-                    ) {
-                        Ok(target) => self.authorize_live_permission(&target).await?.is_err(),
-                        Err(_) => true,
-                    };
-                    let request = HostRequestGolemApiPromiseId {
-                        promise_id: promise_id.clone(),
-                    };
-                    if denied {
-                        break 'result begun
-                            .start_live_denied(self, request, WEBHOOK_PERMISSION_DENIED.to_string())
-                            .await?;
-                    }
-                    begun.start_live(self, request).await?
-                }
-                ResolvedCall::Replay(handle) => handle,
-            };
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-
-            if promise_id.agent_id.type_id() != self.agent_id().type_id() {
-                let error = "Attempted to create a webhook for a promise not created by an agent of the current agent type".to_string();
-                break 'result handle
-                    .complete(
-                        self,
-                        HostResponseGolemAgentWebhookUrl { result: Err(error) },
-                    )
-                    .await?;
-            }
-
-            let agent_type = match self.state.owner_context.agent() {
-                Some(agent_id) => agent_id.agent_type.clone(),
-                None => {
-                    let error = "Creating webhook urls is only supported for agentic components"
-                        .to_string();
-                    break 'result handle
-                        .complete(
-                            self,
-                            HostResponseGolemAgentWebhookUrl { result: Err(error) },
-                        )
-                        .await?;
-                }
-            };
-
-            let webhook_url = match self
-                .state
-                .agent_webhooks_service
-                .get_agent_webhook_url_for_promise(
-                    self.owner_component_metadata().environment_id,
-                    &agent_type,
-                    &promise_id,
-                )
-                .await
-            {
-                Ok(webhook_url) => webhook_url,
-                Err(err) => {
-                    return Err(handle.trap(err));
-                }
-            };
-
-            let Some(webhook_url) = webhook_url else {
-                return Err(handle.trap(anyhow!(
-                    "Agent is not currently deployed as part of an http api. Only deployed agents can create webhook urls"
-                )));
-            };
-
-            handle
-                .complete(
-                    self,
-                    HostResponseGolemAgentWebhookUrl {
-                        result: Ok(webhook_url),
-                    },
-                )
-                .await?
-        };
-
-        Ok(response.result.map_err(webhook_error))
-    }
-
     async fn get_config_value(
         &mut self,
         path: Vec<String>,
@@ -893,6 +799,80 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         }
         .map_err(|e| anyhow!("Failed to encode config value to wire form: {e}"))?;
         Ok(Ok(encoded))
+    }
+}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWorkerCtx<Ctx>> {
+    async fn create_webhook(
+        accessor: &Accessor<U, Self>,
+        promise_id: core_wire::PromiseId,
+    ) -> anyhow::Result<Result<String, WebhookError>> {
+        let promise_id: PromiseId = promise_id.into();
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (environment, service, same_type, agent_type, targets, captured, activity) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                (
+                    ctx.owner_component_metadata().environment_id,
+                    ctx.state.agent_webhooks_service.clone(),
+                    promise_id.agent_id.type_id() == ctx.agent_id().type_id(),
+                    ctx.state
+                        .owner_context
+                        .agent()
+                        .map(|id| id.agent_type.clone()),
+                    agent_method_target(agent_owner(ctx), AgentVerb::Invoke, "create-webhook")
+                        .map(|target| vec![target])
+                        .map_err(|_| WEBHOOK_PERMISSION_DENIED.to_string()),
+                    ctx.attribution.capture(),
+                    ctx.tail_work_tracker().activity(),
+                )
+            });
+        let (send, receive) = tokio::sync::oneshot::channel();
+        accessor.spawn(async move |accessor| {
+            captured.run(async move {
+                let _activity = activity;
+                let result = async {
+                    let (mut handle, decision) = DurableCallSession::<GolemAgentCreateWebhook, NotCancellable>::start_authorized_access(
+                        accessor, accessor.getter(), DurableFunctionType::ReadRemote,
+                        AccessClaimOptions { invocation_id, ..Default::default() },
+                        HostRequestGolemApiPromiseId { promise_id: promise_id.clone() }, targets,
+                    ).await?;
+                    if !handle.is_live() {
+                        match handle.replay_access_deferred(accessor, accessor.getter()).await? {
+                            DeferredCallReplayOutcome::Replayed(response, delivery) => return Ok((response, delivery)),
+                            DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                        }
+                    }
+                    let result = if decision.is_some_and(|decision| decision.is_err()) {
+                        Err(WEBHOOK_PERMISSION_DENIED.to_string())
+                    } else if !same_type {
+                        Err("Attempted to create a webhook for a promise not created by an agent of the current agent type".to_string())
+                    } else if let Some(agent_type) = agent_type {
+                        match service.get_agent_webhook_url_for_promise(environment, &agent_type, &promise_id).await {
+                            Ok(Some(url)) => Ok(url),
+                            Ok(None) => return Err(handle.trap(anyhow!(
+                                "Agent is not currently deployed as part of an http api. Only deployed agents can create webhook urls"
+                            ))),
+                            Err(error) => return Err(handle.trap(error)),
+                        }
+                    } else {
+                        Err("Creating webhook urls is only supported for agentic components".to_string())
+                    };
+                    Ok(handle.complete_access_deferred(
+                        accessor, accessor.getter(), HostResponseGolemAgentWebhookUrl { result },
+                    ).await?)
+                }.await;
+                match send.send(result) {
+                    Ok(()) | Err(Ok(_)) => Ok(()),
+                    Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                }
+            }).await
+        })?;
+        let (response, delivery) = receive.await.map_err(|_| {
+            WorkerExecutorError::runtime("webhook creation continuation ended without a result")
+        })??;
+        delivery.deliver_at_accessor_terminal(accessor).await?;
+        Ok(response.result.map_err(webhook_error))
     }
 }
 

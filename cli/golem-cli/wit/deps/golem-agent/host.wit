@@ -27,7 +27,7 @@ interface host {
       internal-error(string),
     }
 
-    create-webhook: func(promise-id: promise-id) -> result<string, webhook-error>;
+    create-webhook: async func(promise-id: promise-id) -> result<string, webhook-error>;
 
     /// Possible failures of an RPC call
     variant rpc-error {

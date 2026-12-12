@@ -38,7 +38,7 @@ To use webhooks, your agent must:
 
         async function waitForCallback(): Promise<MyEvent> {
           const webhook = createWebhook()
-          const url: string = webhook.getUrl()
+          const url: string = await webhook.getUrl()
           // Send `url` to the external system to POST to
           const payload = await webhook
           const result: MyEvent = payload.json()
@@ -81,7 +81,7 @@ To use webhooks, your agent must:
         }
 
         async fn wait_for_callback() -> MyEvent {
-            let webhook = create_webhook().expect("failed to create webhook");
+            let webhook = create_webhook().await.expect("failed to create webhook");
             let url: String = webhook.url().to_owned();
             // Send `url` to the external system to POST to
             let request = webhook.await;
@@ -98,17 +98,18 @@ To use webhooks, your agent must:
         import zio.blocks.schema.Schema
 
         import scala.concurrent.Future
-        import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+        import golem.concurrent.Implicits.global
 
         final case class MyEvent(action: String, resourceId: String) derives Schema
 
         def waitForCallback(): Future[MyEvent] =
-          val webhook = HostApi.createWebhook()
-          val url: String = webhook.url
-          // Send `url` to the external system to POST to
-          webhook.await().map { payload =>
-            val event = payload.json[MyEvent]()
-            event
+          HostApi.createWebhook().flatMap { webhook =>
+            val url: String = webhook.url
+            // Send `url` to the external system to POST to
+            webhook.await().map { payload =>
+              val event = payload.json[MyEvent]()
+              event
+            }
           }
         ```
     </Tabs.Tab>

@@ -7677,7 +7677,13 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
     assert_protected_rdbms_imports(&executor, &authority, &component).await?;
     let caller = agent_key!("GolemHostApi", "every-protected-agent-import");
     assert_protected_agent_imports(&executor, &authority, &component, &caller).await?;
+    let deployment_lookups = environment_state_service.agent_deployment_calls();
     assert_protected_oplog_config_and_webhook_imports(&executor, &component, &caller).await?;
+    assert_eq!(
+        environment_state_service.agent_deployment_calls(),
+        deployment_lookups,
+        "denied webhook registration and its repair must not look up a deployment"
+    );
     assert_protected_agent_rpc_imports(&executor, &component, &caller).await?;
     assert_protected_tool_imports(&executor, &environment_state_service, &component, &caller)
         .await?;
@@ -7848,15 +7854,38 @@ async fn assert_protected_oplog_config_and_webhook_imports(
     let promise = executor
         .invoke_and_await_typed::<PromiseId>(component, caller, "create_promise", data_value!())
         .await?;
-    let denied_webhook = executor
-        .invoke_and_await_typed::<Result<(), String>>(
+    let worker = crate::agent::keyed_agent_id(component.environment_id, caller);
+    for lose_end in [false, true] {
+        let invocation = executor.invoke_and_await_typed::<Result<(), String>>(
             component,
             caller,
             "create_webhook_result",
-            data_value!(promise),
-        )
-        .await?;
-    assert!(denied_webhook.is_err(), "webhook creation must be denied");
+            data_value!(promise.clone()),
+        );
+        let denied_webhook = if lose_end {
+            invoke_losing_end(
+                executor,
+                &worker.agent_id,
+                HostFunctionName::GolemAgentCreateWebhook,
+                invocation,
+                || {},
+            )
+            .await?
+        } else {
+            invocation.await?
+        };
+        assert_eq!(
+            denied_webhook,
+            Err("WebhookError::PermissionDenied".to_string())
+        );
+    }
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let starts = history.starts_of("golem::agent::create_webhook");
+    assert_eq!(starts.len(), 2);
+    for start in starts {
+        assert!(matches!(&start.entry, PublicOplogEntry::Start(call) if call.denial.is_some()));
+        assert_eq!(history.call(start.oplog_index).ends.len(), 1);
+    }
     Ok(())
 }
 

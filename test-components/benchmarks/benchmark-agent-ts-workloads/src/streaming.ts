@@ -85,8 +85,8 @@ Target.implement({
         produce_binary_chunks: ({ chunk_count, chunk_size }) => AgentStream.from((async function* () {
             for (let i = 0; i < chunk_count; i++) yield new Uint8Array(chunk_size).fill(i % 251);
         })()),
-        create_output_gate() {
-            const gate = createPromise();
+        async create_output_gate() {
+            const gate = await createPromise();
             return {
                 agentId: { uuid: Uuid.from(gate.agentId.uuid) },
                 fingerprint: Uuid.from(gate.fingerprint),

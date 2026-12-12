@@ -33,7 +33,7 @@ All functions/classes are in `@golemcloud/golem-ts-sdk`:
 | Function / Type | Description |
 |---|---|
 | `createWebhook()` | Creates a webhook (promise + public URL) and returns a `WebhookHandler` |
-| `WebhookHandler.getUrl()` | Returns the public URL to share with external systems |
+| `WebhookHandler.getUrl()` | Returns a `Promise<string>` for the public URL to share with external systems |
 | `WebhookHandler` (await) | Implements `PromiseLike` — use `await` to get the `WebhookRequestPayload` |
 | `WebhookRequestPayload.json<T>()` | Decodes the POST body as JSON |
 | `WebhookRequestPayload.bytes()` | Returns the raw POST body as `Uint8Array` |
@@ -91,7 +91,7 @@ http: http.mount('/api/events/{name}', { webhookSuffix: '/{agent-type}/callbacks
 
 ```typescript
 const webhook = createWebhook();
-const url = webhook.getUrl();
+const url = await webhook.getUrl();
 
 // Share `url` with an external service (e.g., register it as a callback URL)
 // Awaiting can suspend the durable agent after the suspension policy delay
@@ -105,7 +105,7 @@ const payload = await webhook;
 type PaymentEvent = { status: string; amount: number };
 
 const webhook = createWebhook();
-// ... share webhook.getUrl() ...
+// ... share await webhook.getUrl() ...
 const payload = await webhook;
 const event = payload.json<PaymentEvent>();
 ```
@@ -114,7 +114,7 @@ const event = payload.json<PaymentEvent>();
 
 ```typescript
 const webhook = createWebhook();
-// ... share webhook.getUrl() ...
+// ... share await webhook.getUrl() ...
 const payload = await webhook;
 const raw: Uint8Array = payload.bytes();
 ```
@@ -143,7 +143,7 @@ export const IntegrationAgentImpl = IntegrationAgent.implement({
     async registerAndWait() {
       // 1. Create a webhook
       const webhook = createWebhook();
-      const url = webhook.getUrl();
+      const url = await webhook.getUrl();
 
       // 2. In a real scenario, you would register `url` with an external service here.
       //    For this example, the URL is created so the caller can POST to it.

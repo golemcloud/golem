@@ -406,7 +406,7 @@ pub trait SharedConfigAgent {
 
     async fn echo_local_config(&self) -> String;
 
-    fn create_replay_gate(&self) -> PromiseId;
+    async fn create_replay_gate(&self) -> PromiseId;
 
     async fn reveal_secret_then_await_replay_gate(&self, promise_id: PromiseId) -> String;
 
@@ -437,8 +437,8 @@ impl SharedConfigAgent for SharedConfigAgentImpl {
         serde_json::to_string(&result_json).unwrap()
     }
 
-    fn create_replay_gate(&self) -> PromiseId {
-        create_promise()
+    async fn create_replay_gate(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn reveal_secret_then_await_replay_gate(&self, promise_id: PromiseId) -> String {
@@ -542,7 +542,7 @@ pub trait SecretHandleAgent {
 
     async fn disguise_secret_results(&mut self, count: u32) -> Vec<Result<String, String>>;
 
-    fn disguise_cancellation_promise(&self) -> PromiseId;
+    async fn disguise_cancellation_promise(&self) -> PromiseId;
 
     async fn disguise_cancel_creator(
         &mut self,
@@ -656,8 +656,8 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
         self.disguise_secret_results(1).await
     }
 
-    fn disguise_cancellation_promise(&self) -> PromiseId {
-        create_promise()
+    async fn disguise_cancellation_promise(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn disguise_cancel_creator(

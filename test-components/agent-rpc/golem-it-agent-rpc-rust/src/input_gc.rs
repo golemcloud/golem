@@ -9,7 +9,7 @@ pub trait InputGc {
     fn new(name: String) -> Self;
     /// Drop before the next host call (0), after it (1), or retain the stream (2).
     fn configure(&mut self, live: u32, replay: u32);
-    fn promise(&self) -> PromiseId;
+    async fn promise(&self) -> PromiseId;
     async fn run_to_end(&mut self);
     fn wait(&self, gate: PromiseId);
     async fn run(
@@ -54,8 +54,8 @@ impl InputGc for InputGcImpl {
         self.state.replay = replay;
     }
 
-    fn promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn run_to_end(&mut self) {

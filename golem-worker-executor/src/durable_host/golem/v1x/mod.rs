@@ -38,7 +38,6 @@ use anyhow::anyhow;
 use golem_common::model::AgentId;
 use golem_common::model::OplogIndex;
 use golem_common::model::OwnedAgentId;
-use golem_common::model::PromiseId;
 use golem_common::model::RetryContext;
 use golem_common::model::card::AgentResourcePattern;
 use golem_common::model::card::AgentVerb;
@@ -50,7 +49,6 @@ use golem_common::model::oplog::DurableFunctionType;
 use golem_common::model::oplog::HostRequestGolemApiAgentId;
 use golem_common::model::oplog::HostRequestGolemApiComponentSlug;
 use golem_common::model::oplog::HostRequestGolemApiForkAgent;
-use golem_common::model::oplog::HostRequestGolemApiPromiseId;
 use golem_common::model::oplog::HostRequestGolemApiRevertAgent;
 use golem_common::model::oplog::HostRequestGolemApiUpdateAgent;
 use golem_common::model::oplog::HostRequestNoInput;
@@ -58,11 +56,9 @@ use golem_common::model::oplog::HostResponseGolemApiAgentMetadata;
 use golem_common::model::oplog::HostResponseGolemApiComponentId;
 use golem_common::model::oplog::HostResponseGolemApiFork;
 use golem_common::model::oplog::HostResponseGolemApiIdempotencyKey;
-use golem_common::model::oplog::HostResponseGolemApiPromiseCompletion;
 use golem_common::model::oplog::HostResponseGolemApiSelfAgentMetadata;
 use golem_common::model::oplog::HostResponseGolemApiUnit;
 use golem_common::model::oplog::OplogEntry;
-use golem_common::model::oplog::host_functions::GolemApiCompletePromise;
 use golem_common::model::oplog::host_functions::GolemApiFork;
 use golem_common::model::oplog::host_functions::GolemApiForkWorker;
 use golem_common::model::oplog::host_functions::GolemApiGenerateIdempotencyKey;
@@ -231,130 +227,6 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             self.state.promise_service.clone(),
         );
         Ok(self.table().push(entry)?)
-    }
-
-    async fn complete_promise(
-        &mut self,
-        promise_id: golem_api_1_x::host::PromiseId,
-        data: Vec<u8>,
-    ) -> anyhow::Result<bool> {
-        let promise_id: PromiseId = promise_id.into();
-
-        let initial_is_local_worker = if self.state.is_live() {
-            Some(
-                match self.state.shard_service.check_worker(&promise_id.agent_id) {
-                    Ok(()) => true,
-                    Err(WorkerExecutorError::InvalidShardId { .. }) => false,
-                    Err(other) => return Err(other.into()),
-                },
-            )
-        } else {
-            None
-        };
-        let request = HostRequestGolemApiPromiseId {
-            promise_id: promise_id.clone(),
-        };
-        let mut handle = if initial_is_local_worker == Some(false) {
-            DurableCallSession::<GolemApiCompletePromise, NotCancellable>::start_with_agent_authority(
-                self,
-                request,
-                DurableFunctionType::WriteLocal,
-            )
-            .await?
-        } else {
-            DurableCallSession::<GolemApiCompletePromise, NotCancellable>::start(
-                self,
-                request,
-                DurableFunctionType::WriteLocal,
-            )
-            .await?
-        };
-
-        let result = 'result: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-
-            // A promise must be completed on the instance that is owning the agent that originally created here.
-            let agent_id = &promise_id.agent_id;
-
-            let is_local_worker = match initial_is_local_worker {
-                Some(is_local_worker) => is_local_worker,
-                None => match self.state.shard_service.check_worker(agent_id) {
-                    Ok(()) => true,
-                    Err(WorkerExecutorError::InvalidShardId { .. }) => false,
-                    Err(other) => {
-                        return Err(handle.trap(other));
-                    }
-                },
-            };
-
-            let promise_completion_result = if is_local_worker {
-                match self
-                    .public_state
-                    .promise_service
-                    .complete(
-                        self.owned_agent_id().environment_id,
-                        promise_id.clone(),
-                        data,
-                    )
-                    .await
-                {
-                    Ok(completed) => completed,
-                    Err(err) => {
-                        return Err(handle.trap(err));
-                    }
-                }
-            } else {
-                // talk to the executor that actually owns the promise
-                let newly_captured_auth_ctx = if initial_is_local_worker == Some(false) {
-                    None
-                } else {
-                    Some(match self.capture_agent_auth_ctx_at_boundary().await {
-                        Ok(Some(auth_ctx)) => auth_ctx,
-                        Ok(None) => {
-                            return Err(handle.trap(WorkerExecutorError::runtime(
-                                "remote promise completion did not switch to live execution",
-                            )));
-                        }
-                        Err(error) => return Err(handle.trap(error)),
-                    })
-                };
-                let auth_ctx = newly_captured_auth_ctx
-                    .as_ref()
-                    .unwrap_or_else(|| handle.agent_auth_ctx());
-                match self
-                    .state
-                    .worker_proxy
-                    .complete_promise(
-                        self.owned_agent_id.environment_id,
-                        promise_id.clone(),
-                        data,
-                        auth_ctx,
-                    )
-                    .await
-                {
-                    Ok(completed) => completed,
-                    Err(err) => {
-                        return Err(handle.trap(err));
-                    }
-                }
-            };
-
-            handle
-                .complete(
-                    self,
-                    HostResponseGolemApiPromiseCompletion {
-                        completed: promise_completion_result,
-                    },
-                )
-                .await?
-        };
-
-        Ok(result.completed)
     }
 
     async fn oplog_commit(&mut self, replicas: u8) -> anyhow::Result<()> {

@@ -19,6 +19,7 @@ package golem
 import golem.host.js.JsEnvironmentId
 import zio.test._
 
+import scala.concurrent.Promise
 import scala.scalajs.js
 
 object HostApiCompileSpec extends ZIOSpecDefault {

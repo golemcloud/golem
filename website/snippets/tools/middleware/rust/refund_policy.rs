@@ -15,7 +15,7 @@ impl RefundMiddleware for RefundPolicy { //@
     check_rate_limit(ctx.caller().original()).await?; //@
     if amount > 10_000 {
       // the durable caller can wait for a person across restarts:
-      let approval = create_promise(); //@
+      let approval = create_promise().await; //@
       ask_finance(&approval, &charge, amount).await?;
       let verdict = await_promise(&approval).await; //@
       if !approved(&verdict) { return Err(refuse("declined")); } //@

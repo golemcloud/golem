@@ -6,7 +6,7 @@ use golem_rust::{PromiseId, agent_definition, agent_implementation};
 #[agent_definition(snapshotting = "enabled")]
 pub trait TcpGc {
     fn new(name: String, early: bool) -> Self;
-    fn prepare(&self) -> PromiseId;
+    async fn prepare(&self) -> PromiseId;
     async fn run(&mut self, port: u16, gate: PromiseId) -> String;
     fn inspect(&self) -> (bool, String);
 }
@@ -27,8 +27,8 @@ impl TcpGc for TcpGcImpl {
         }
     }
 
-    fn prepare(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn prepare(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn run(&mut self, port: u16, gate: PromiseId) -> String {

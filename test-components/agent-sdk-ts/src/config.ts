@@ -261,8 +261,8 @@ export const SharedConfigAgentImpl = SharedConfigAgent.implement({
         complexSecret: await config.complexSecret.get(),
       });
     },
-    createReplayGate() {
-      const promiseId = createPromise();
+    async createReplayGate() {
+      const promiseId = await createPromise();
       return {
         ...promiseId,
         agentId: {

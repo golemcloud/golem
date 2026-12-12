@@ -18,12 +18,12 @@ package example.integrationtests
 
 import golem.HostApi
 import golem.HostApi.ForkResult
+import golem.concurrent.Implicits.global
 import golem.runtime.annotations.agentImplementation
 import zio.blocks.schema.Schema
 
 import scala.annotation.unused
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 
 final case class ForkState(count: Int)
 
@@ -34,9 +34,7 @@ object ForkState {
 @agentImplementation()
 final class ForkDemoImpl(@unused private val name: String) extends ForkDemo {
 
-  override def runFork(): Future[String] = {
-    val promiseId = HostApi.createPromise()
-
+  override def runFork(): Future[String] = HostApi.createPromise().flatMap { promiseId =>
     HostApi.fork() match {
       case ForkResult.Original(_) =>
         HostApi.awaitPromise(promiseId).map { result =>
@@ -46,14 +44,11 @@ final class ForkDemoImpl(@unused private val name: String) extends ForkDemo {
 
       case ForkResult.Forked(_) =>
         val msg = "Hello from forked agent!"
-        HostApi.completePromise(promiseId, msg.getBytes("UTF-8"))
-        Future.successful(s"forked result")
+        HostApi.completePromise(promiseId, msg.getBytes("UTF-8")).map(_ => s"forked result")
     }
   }
 
-  override def runForkJson(): Future[String] = {
-    val promiseId = HostApi.createPromise()
-
+  override def runForkJson(): Future[String] = HostApi.createPromise().flatMap { promiseId =>
     HostApi.fork() match {
       case ForkResult.Original(_) =>
         HostApi.awaitPromiseJson[ForkState](promiseId).map { state =>
@@ -61,8 +56,9 @@ final class ForkDemoImpl(@unused private val name: String) extends ForkDemo {
         }
 
       case ForkResult.Forked(_) =>
-        val completed = HostApi.completePromiseJson(promiseId, ForkState(count = 42))
-        Future.successful(s"forked-completed: $completed")
+        HostApi.completePromiseJson(promiseId, ForkState(count = 42)).map { completed =>
+          s"forked-completed: $completed"
+        }
     }
   }
 }

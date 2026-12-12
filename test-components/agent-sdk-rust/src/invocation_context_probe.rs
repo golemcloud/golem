@@ -100,7 +100,7 @@ pub trait InvocationContextProbe {
     fn caller_summary(&self, ctx: InvocationContext) -> String;
 
     /// A new promise, for `caller_around_promise`.
-    fn create_promise(&self) -> golem_rust::PromiseId;
+    async fn create_promise(&self) -> golem_rust::PromiseId;
 
     /// The caller of this call before it waits for `promise` and after the promise completes,
     /// each in the form of `caller_summary`.
@@ -178,8 +178,8 @@ impl InvocationContextProbe for InvocationContextProbeImpl {
         caller_text(ctx.caller())
     }
 
-    fn create_promise(&self) -> golem_rust::PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> golem_rust::PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn caller_around_promise(

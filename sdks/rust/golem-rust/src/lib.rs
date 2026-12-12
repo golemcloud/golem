@@ -994,8 +994,8 @@ impl PromiseResult {
     }
 }
 
-pub fn create_promise() -> PromiseId {
-    wire_promise_id_to_schema(host_api::create_promise())
+pub async fn create_promise() -> PromiseId {
+    wire_promise_id_to_schema(host_api::create_promise().await)
 }
 
 pub fn get_promise(promise_id: &PromiseId) -> PromiseResult {
@@ -1004,8 +1004,8 @@ pub fn get_promise(promise_id: &PromiseId) -> PromiseResult {
     }
 }
 
-pub fn complete_promise(promise_id: &PromiseId, data: &[u8]) -> bool {
-    host_api::complete_promise(schema_promise_id_to_wire(promise_id), data)
+pub async fn complete_promise(promise_id: &PromiseId, data: &[u8]) -> bool {
+    host_api::complete_promise(schema_promise_id_to_wire(promise_id), data.to_vec()).await
 }
 
 pub fn oplog_commit(replicas: u8) {
