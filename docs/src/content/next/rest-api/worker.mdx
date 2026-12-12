@@ -229,6 +229,29 @@ expectedFingerprint|string|No|-
 {}
 ```
 
+## Simulate a crash of an agent
+
+Path|Method|Protected
+---|---|---
+`/v1/runtime/envs/{environment_id}/agents/{agent_id}/simulate-crash`|POST|Yes
+
+Records a simulated crash in the agent's oplog and restarts the agent from its oplog, as
+after a real crash. The agent's status does not change: a running invocation continues
+after the restart. A simulated crash of an agent that is not running, suspended or
+retrying changes nothing.
+
+**Query Parameters**
+
+Name|Type|Required|Description
+---|---|---|---
+expectedFingerprint|string|No|-
+
+**Example Response JSON**
+
+```json copy
+{}
+```
+
 ## Resume an agent
 
 Path|Method|Protected

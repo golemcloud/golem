@@ -553,7 +553,6 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
-    // The server selects the verb from the request's `recover_immediately`.
     CommandRow {
         path: &["agent", "simulate-crash"],
         modes: &[only(

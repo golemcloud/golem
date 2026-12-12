@@ -203,6 +203,46 @@ impl WorkerApi {
         record.result(response)
     }
 
+    /// Simulate a crash of an agent
+    ///
+    /// Records a simulated crash in the agent's oplog and restarts the agent from its oplog, as
+    /// after a real crash. The agent's status does not change: a running invocation continues
+    /// after the restart. A simulated crash of an agent that is not running, suspended or
+    /// retrying changes nothing.
+    #[oai(
+        path = "/:environment_id/agents/:agent_id/simulate-crash",
+        method = "post",
+        operation_id = "simulate_crash"
+    )]
+    async fn simulate_crash(
+        &self,
+        environment_id: Path<EnvironmentId>,
+        agent_id: Path<AgentId>,
+        #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
+        token: GolemSecurityScheme,
+    ) -> Result<Json<SimulateCrashResponse>> {
+        let auth = self.auth_service.authenticate_token(token.secret()).await?;
+        let agent_id = OwnedAgentId::new(environment_id.0, &agent_id.0);
+        let record = recorded_http_api_request!("simulate_crash", agent_id = agent_id.to_string());
+
+        let response = async {
+            self.worker_service
+                .simulate_crash(
+                    &agent_id,
+                    expected_fingerprint.0,
+                    auth,
+                    Surface::Rest,
+                    RequestOrigin::EntryPoint,
+                )
+                .await?;
+            Ok(Json(SimulateCrashResponse {}))
+        }
+        .instrument(record.span.clone())
+        .await;
+
+        record.result(response)
+    }
+
     /// Get metadata of an agent
     ///
     /// Returns metadata about an existing agent:

@@ -957,8 +957,17 @@ impl AgentCommandHandler {
             format!("for agent {}", format_agent_id_match(&agent_id_match)),
         );
 
-        self.interrupt_agent(&agent_id_match, &agent_id, true)
-            .await?;
+        self.ctx
+            .golem_clients()
+            .await?
+            .worker
+            .simulate_crash(
+                &agent_id_match.environment.environment_id.0,
+                &agent_id.0,
+                None,
+            )
+            .await
+            .map_service_error()?;
 
         log_action(
             "Simulated crash",

@@ -104,6 +104,35 @@ fn oplog_read_failure(
 }
 
 impl TestWorkerExecutor {
+    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, recover_immediately))]
+    async fn interrupt_with_optional_recovery(
+        &self,
+        agent_id: &OwnedAgentId,
+        recover_immediately: bool,
+    ) -> anyhow::Result<()> {
+        let response = self
+            .client
+            .clone()
+            .interrupt_worker(InterruptWorkerRequest {
+                agent_id: Some(agent_id.agent_id.into()),
+                environment_id: Some(agent_id.environment_id.into()),
+                recover_immediately,
+                auth_ctx: Some(self.auth_ctx().into()),
+                caller: Some(self.requester().into()),
+                expected_fingerprint: None,
+            })
+            .await?
+            .into_inner();
+
+        match response.result {
+            Some(interrupt_worker_response::Result::Success(_)) => Ok(()),
+            Some(interrupt_worker_response::Result::Failure(error)) => {
+                panic!("Failed to interrupt worker: {error:?}")
+            }
+            _ => panic!("Failed to interrupt worker: unknown error"),
+        }
+    }
+
     /// Converts the entries of an oplog page, and reads each entry that the page omitted in
     /// full. Tests then see the full oplog, like `golem agent oplog` without `--omit-payloads`.
     async fn full_oplog_entries(
@@ -1058,33 +1087,12 @@ impl TestDsl for TestWorkerExecutor {
         Ok(result)
     }
 
-    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, recover_immediately))]
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()> {
-        let response = self
-            .client
-            .clone()
-            .interrupt_worker(InterruptWorkerRequest {
-                agent_id: Some(agent_id.agent_id.into()),
-                environment_id: Some(agent_id.environment_id.into()),
-                recover_immediately,
-                auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(self.requester().into()),
-                expected_fingerprint: None,
-            })
-            .await?
-            .into_inner();
+    async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
+        self.interrupt_with_optional_recovery(agent_id, false).await
+    }
 
-        match response.result {
-            Some(interrupt_worker_response::Result::Success(_)) => Ok(()),
-            Some(interrupt_worker_response::Result::Failure(error)) => {
-                panic!("Failed to interrupt worker: {error:?}")
-            }
-            _ => panic!("Failed to interrupt worker: unknown error"),
-        }
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
+        self.interrupt_with_optional_recovery(agent_id, true).await
     }
 
     #[tracing::instrument(level = "info", skip_all, fields(%agent_id, force))]

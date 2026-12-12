@@ -2142,6 +2142,46 @@ impl WorkerService {
         Ok(())
     }
 
+    /// Simulates a crash of the agent: the executor records a `SimulatedCrash` with the caller as
+    /// its requester, then restarts the agent from its oplog.
+    pub async fn simulate_crash(
+        &self,
+        agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        auth_ctx: AuthCtx,
+        surface: Surface,
+        origin: RequestOrigin,
+    ) -> WorkerResult<()> {
+        // Today's card check of a simulated crash is the interrupt check.
+        let agent = self
+            .managed_agent(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                &AgentAccess::agent(
+                    CatalogOperation::SimulateCrash,
+                    AgentVerb::Interrupt,
+                    AgentResourcePattern::Empty,
+                )
+                .with_origin(&origin),
+                surface,
+            )
+            .await?;
+
+        self.worker_client
+            .interrupt(
+                &agent_id.agent_id,
+                true,
+                agent_id.environment_id,
+                agent.metadata.fingerprint,
+                Some(agent.requester),
+                auth_ctx,
+            )
+            .await?;
+
+        Ok(())
+    }
+
     pub async fn get_metadata(
         &self,
         agent_id: &OwnedAgentId,
@@ -10519,9 +10559,8 @@ mod tests {
             .unwrap();
         decided(service);
         service
-            .interrupt(
+            .simulate_crash(
                 &owned,
-                true,
                 None,
                 auth.clone(),
                 Surface::Rest,
@@ -15434,9 +15473,8 @@ mod tests {
 
             harness
                 .worker_service
-                .interrupt(
+                .simulate_crash(
                     &harness.owned(&agent_id),
-                    true,
                     None,
                     auth_ctx,
                     Surface::Rest,
