@@ -24,6 +24,6 @@ interface wallet {
     /// Only agent targets are currently supported. Account and application
     /// targets return `not-permitted("install-card currently supports only
     /// agent targets")` before any wallet or oplog mutation.
-    install-card: func(card: permission-card, target: holder)
+    install-card: async func(card: permission-card, target: holder)
         -> result<_, permission-error>;
 }

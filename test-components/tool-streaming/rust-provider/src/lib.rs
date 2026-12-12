@@ -764,6 +764,7 @@ struct MatrixPermissionIssuerImpl;
 impl MatrixPermissionIssuer for MatrixPermissionIssuerImpl {
     async fn issue(&self, context: InvocationContext) -> PermissionIssue {
         let card = permissions::derive_from_wallet(&Default::default(), None)
+            .await
             .expect("matrix permission issuer derives a card from the owner wallet");
         let permissions::PersistentCard::Concrete(card) = card else {
             panic!("matrix permission issuer expects a concrete card");

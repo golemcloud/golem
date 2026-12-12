@@ -65,6 +65,16 @@ fn[T] expect_error(
 }
 
 ///|
+/// Runs the asynchronous `f` and returns the error it raises.
+async fn[T] expect_async_error(f : async () -> T) -> Error {
+  try f() catch {
+    error => error
+  } noraise {
+    _ => fail("expected a permission error")
+  }
+}
+
+///|
 fn concrete(card : @permissions.WalletCard) -> @permissions.PermissionCard {
   guard card is Concrete(card) else { abort("expected a concrete wallet card") }
   card
@@ -189,9 +199,9 @@ test "a failed revoke still moves the card" {
   @test_support.run_async(async fn() {
     fresh_host()
     let card = wallet_cards().1
-    let error = expect_error(() => card.revoke())
-    guard error is CardRevoked(message) else {
-      fail("expected card-revoked, got \{repr(error)}")
+    let error = expect_async_error(async fn() { card.revoke() })
+    guard error is @permissions.PermissionError::CardRevoked(message) else {
+      fail("expected card-revoked")
     }
     assert_eq(message, "permission card is unknown or revoked")
     card.drop()
@@ -208,11 +218,21 @@ test "install maps a recipient mismatch and moves the card" {
     let target : @permissions.Holder = Agent(
       @schema.AgentId::from_uuid(@schema.Uuid::from_bits(1, 2)),
     )
-    let concrete_error = expect_error(() => concrete_card.install(target))
-    assert_eq(concrete_error.kind(), "install-recipient-mismatch")
+    let concrete_error = expect_async_error(async fn() {
+      concrete_card.install(target)
+    })
+    guard concrete_error
+      is @permissions.PermissionError::InstallRecipientMismatch(_) else {
+      fail("expected install-recipient-mismatch")
+    }
     assert_eq(permission_host_stat(3), 11)
     assert_true(concrete_card.is_moved())
-    let error = expect_error(() => card.install(target))
+    let raised = expect_async_error(async fn() { card.install(target) })
+    guard raised
+      is @permissions.PermissionError::InstallRecipientMismatch(message) else {
+      fail("expected install-recipient-mismatch")
+    }
+    let error : @permissions.PermissionError = InstallRecipientMismatch(message)
     assert_eq(error.kind(), "install-recipient-mismatch")
     assert_eq(error.message(), "card does not cover the recipient")
     inspect(
@@ -229,13 +249,13 @@ test "install maps a recipient mismatch and moves the card" {
 test "derive_from_wallet maps not-permitted" {
   @test_support.run_async(async fn() {
     fresh_host()
-    let denied = expect_error(() => {
+    let denied = expect_async_error(async fn() {
       @permissions.derive_from_wallet(
         @permissions.Bounds::new(lower_positive=[grant("forbidden")]),
       )
     })
-    guard denied is NotPermitted(message) else {
-      fail("expected not-permitted, got \{repr(denied)}")
+    guard denied is @permissions.PermissionError::NotPermitted(message) else {
+      fail("expected not-permitted")
     }
     assert_eq(message, "card:derive is not permitted")
     let card = @permissions.derive_from_wallet(

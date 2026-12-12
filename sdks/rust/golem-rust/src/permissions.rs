@@ -44,15 +44,17 @@
 //!         ..Bounds::default()
 //!     },
 //!     None,
-//! )?;
+//! )
+//! .await?;
 //! let child = card.derive(
 //!     &Bounds {
 //!         lower_positive: vec![grant],
 //!         ..Bounds::default()
 //!     },
 //!     Some(&Lifespan::iso8601("PT1H")?),
-//! )?;
-//! let revoked = card.revoke()?; // revokes `card` and `child`
+//! )
+//! .await?;
+//! let revoked = card.revoke().await?; // revokes `card` and `child`
 //! ```
 
 use crate::bindings::golem::permissions::{
@@ -65,7 +67,6 @@ use crate::schema::wit::direct::{
 };
 use crate::schema::wit::wire;
 use crate::{AgentId, FromSchema, FromWire, IntoSchema, IntoWire, Uuid, WireSchema};
-use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "export_golem_agentic")]
 use std::sync::Weak;
@@ -88,8 +89,8 @@ use crate::schema::{
 /// as an agent method argument or return value move the host handle out of
 /// the card. Every later use of a moved card panics.
 ///
-/// The asynchronous borrowing operations hold the handle until their future
-/// completes or is dropped. While such a future is pending, a consuming
+/// The borrowing operations are asynchronous and hold the handle until their
+/// future completes or is dropped. While such a future is pending, a consuming
 /// operation panics, and encoding the card as an agent method argument or
 /// return value fails without moving the handle.
 ///
@@ -159,30 +160,30 @@ impl PersistentCard {
     }
 
     /// Derives a child whose kind is selected by the host.
-    pub fn derive(
+    pub async fn derive(
         &self,
         bounds: &Bounds,
         lifespan: Option<&Lifespan>,
     ) -> Result<Self, PermissionError> {
         match self {
-            Self::Concrete(card) => card.derive(bounds, lifespan),
-            Self::Template(card) => card.derive(bounds, lifespan),
+            Self::Concrete(card) => card.derive(bounds, lifespan).await,
+            Self::Template(card) => card.derive(bounds, lifespan).await,
         }
     }
 
     /// Revokes this card and its descendants, consuming the handle.
-    pub fn revoke(self) -> Result<u32, PermissionError> {
+    pub async fn revoke(self) -> Result<u32, PermissionError> {
         match self {
-            Self::Concrete(card) => card.revoke(),
-            Self::Template(card) => card.revoke(),
+            Self::Concrete(card) => card.revoke().await,
+            Self::Template(card) => card.revoke().await,
         }
     }
 
     /// Installs this card for the target, consuming the handle.
-    pub fn install(self, target: &Holder) -> Result<(), PermissionError> {
+    pub async fn install(self, target: &Holder) -> Result<(), PermissionError> {
         match self {
-            Self::Concrete(card) => card.install(target),
-            Self::Template(card) => card.install(target),
+            Self::Concrete(card) => card.install(target).await,
+            Self::Template(card) => card.install(target).await,
         }
     }
 }
@@ -249,12 +250,12 @@ impl PermissionCard {
     /// # Panics
     ///
     /// Panics if the card was moved.
-    pub fn derive(
+    pub async fn derive(
         &self,
         bounds: &Bounds,
         lifespan: Option<&Lifespan>,
     ) -> Result<PersistentCard, PermissionError> {
-        derive_child(&self.handle, bounds, lifespan)
+        derive_child(&self.handle, bounds, lifespan).await
     }
 
     /// Revokes this card and every card derived from it. Requires `card:revoke`.
@@ -264,10 +265,10 @@ impl PermissionCard {
     ///
     /// # Panics
     ///
-    /// Panics if the card was already moved, or if an asynchronous borrowing
-    /// operation on the card is still pending.
-    pub fn revoke(self) -> Result<u32, PermissionError> {
-        revoke_card(&self.handle)
+    /// Panics when first polled if the card was already moved, or if an
+    /// asynchronous borrowing operation on the card is still pending.
+    pub async fn revoke(self) -> Result<u32, PermissionError> {
+        revoke_card(&self.handle).await
     }
 
     /// Installs this card into the wallet of `target`. Requires `card:install`.
@@ -280,10 +281,10 @@ impl PermissionCard {
     ///
     /// # Panics
     ///
-    /// Panics if the card was already moved, or if an asynchronous borrowing
-    /// operation on the card is still pending.
-    pub fn install(self, target: &Holder) -> Result<(), PermissionError> {
-        install_card(&self.handle, target)
+    /// Panics when first polled if the card was already moved, or if an
+    /// asynchronous borrowing operation on the card is still pending.
+    pub async fn install(self, target: &Holder) -> Result<(), PermissionError> {
+        install_card(&self.handle, target).await
     }
 }
 
@@ -375,12 +376,12 @@ impl PolymorphicPermissionCard {
     /// # Panics
     ///
     /// Panics if the card was moved.
-    pub fn derive(
+    pub async fn derive(
         &self,
         bounds: &Bounds,
         lifespan: Option<&Lifespan>,
     ) -> Result<PersistentCard, PermissionError> {
-        derive_child(&self.handle, bounds, lifespan)
+        derive_child(&self.handle, bounds, lifespan).await
     }
 
     /// Revokes this card and every card derived from it, as
@@ -390,10 +391,10 @@ impl PolymorphicPermissionCard {
     ///
     /// # Panics
     ///
-    /// Panics if the card was already moved, or if an asynchronous borrowing
-    /// operation on the card is still pending.
-    pub fn revoke(self) -> Result<u32, PermissionError> {
-        revoke_card(&self.handle)
+    /// Panics when first polled if the card was already moved, or if an
+    /// asynchronous borrowing operation on the card is still pending.
+    pub async fn revoke(self) -> Result<u32, PermissionError> {
+        revoke_card(&self.handle).await
     }
 
     /// Installs this card into the wallet of `target`, as
@@ -405,10 +406,10 @@ impl PolymorphicPermissionCard {
     ///
     /// # Panics
     ///
-    /// Panics if the card was already moved, or if an asynchronous borrowing
-    /// operation on the card is still pending.
-    pub fn install(self, target: &Holder) -> Result<(), PermissionError> {
-        install_card(&self.handle, target)
+    /// Panics when first polled if the card was already moved, or if an
+    /// asynchronous borrowing operation on the card is still pending.
+    pub async fn install(self, target: &Holder) -> Result<(), PermissionError> {
+        install_card(&self.handle, target).await
     }
 }
 
@@ -428,15 +429,6 @@ fn handle_state(handle: &GuestPermissionCardHandle) -> &'static str {
     } else {
         "moved"
     }
-}
-
-fn with_raw_card<R>(
-    handle: &GuestPermissionCardHandle,
-    f: impl FnOnce(&wire::PermissionCard) -> R,
-) -> R {
-    handle
-        .with_handle(f)
-        .unwrap_or_else(|| panic!("{CARD_MOVED}"))
 }
 
 fn borrow_raw_card(handle: &GuestPermissionCardHandle) -> Arc<wire::PermissionCard> {
@@ -479,37 +471,43 @@ async fn inspect_card(handle: &GuestPermissionCardHandle) -> Result<CardView, Pe
         .map_err(PermissionError::from)
 }
 
-fn derive_child(
+async fn derive_child(
     handle: &GuestPermissionCardHandle,
     bounds: &Bounds,
     lifespan: Option<&Lifespan>,
 ) -> Result<PersistentCard, PermissionError> {
+    let card = borrow_raw_card(handle);
     let bounds = RawBounds::from(bounds);
     let lifespan = lifespan.map(Lifespan::to_raw);
-    with_raw_card(handle, |card| {
-        raw_derive::derive(
-            card,
-            &bounds.lower_positive,
-            &bounds.lower_negative,
-            &bounds.upper_positive,
-            &bounds.upper_negative,
-            lifespan.as_ref(),
-        )
-    })
+    raw_derive::derive(
+        &card,
+        bounds.lower_positive,
+        bounds.lower_negative,
+        bounds.upper_positive,
+        bounds.upper_negative,
+        lifespan,
+    )
+    .await
     .map(PersistentCard::from_raw)
     .map_err(PermissionError::from)
 }
 
-fn revoke_card(handle: &GuestPermissionCardHandle) -> Result<u32, PermissionError> {
-    raw_revoke::revoke_card(take_raw_card(handle)).map_err(PermissionError::from)
+async fn revoke_card(handle: &GuestPermissionCardHandle) -> Result<u32, PermissionError> {
+    let card = take_raw_card(handle);
+    raw_revoke::revoke_card(card)
+        .await
+        .map_err(PermissionError::from)
 }
 
-fn install_card(
+async fn install_card(
     handle: &GuestPermissionCardHandle,
     target: &Holder,
 ) -> Result<(), PermissionError> {
+    let card = take_raw_card(handle);
     let target = target.to_raw();
-    raw_wallet::install_card(take_raw_card(handle), target).map_err(PermissionError::from)
+    raw_wallet::install_card(card, target)
+        .await
+        .map_err(PermissionError::from)
 }
 
 /// A card in the caller's [`wallet`], labelled with its kind.
@@ -590,19 +588,20 @@ pub async fn wallet_version() -> WalletVersionToken {
 /// The host validates slots in every requested grant, including denials.
 /// Tool owners with slots use metadata-free normalization: short aliases
 /// that need metadata are refused.
-pub fn derive_from_wallet(
+pub async fn derive_from_wallet(
     bounds: &Bounds,
     lifespan: Option<&Lifespan>,
 ) -> Result<PersistentCard, PermissionError> {
     let bounds = RawBounds::from(bounds);
     let lifespan = lifespan.map(Lifespan::to_raw);
     raw_derive::derive_from_wallet(
-        &bounds.lower_positive,
-        &bounds.lower_negative,
-        &bounds.upper_positive,
-        &bounds.upper_negative,
-        lifespan.as_ref(),
+        bounds.lower_positive,
+        bounds.lower_negative,
+        bounds.upper_positive,
+        bounds.upper_negative,
+        lifespan,
     )
+    .await
     .map(PersistentCard::from_raw)
     .map_err(PermissionError::from)
 }
@@ -616,23 +615,27 @@ pub fn derive_from_wallet(
 /// Requested slots are refused with [`PermissionError::InvalidPattern`]:
 /// scope grants must be concrete.
 ///
+/// The parents stay borrowed until the returned future completes or is
+/// dropped; while it is pending, moving a parent panics.
+///
 /// # Panics
 ///
-/// Panics if a parent card was moved.
-pub fn derive_scope(
+/// Panics when first polled if a parent card was moved.
+pub async fn derive_scope(
     parents: &[ScopeParent<'_>],
     bounds: &Bounds,
 ) -> Result<ScopeCard, PermissionError> {
+    let parents = borrow_raw_parents(parents);
+    let parents = parents.iter().map(Arc::as_ref).collect::<Vec<_>>();
     let bounds = RawBounds::from(bounds);
-    with_raw_parents(parents, |parents| {
-        raw_derive::derive_scope(
-            parents,
-            &bounds.lower_positive,
-            &bounds.lower_negative,
-            &bounds.upper_positive,
-            &bounds.upper_negative,
-        )
-    })
+    raw_derive::derive_scope(
+        parents,
+        bounds.lower_positive,
+        bounds.lower_negative,
+        bounds.upper_positive,
+        bounds.upper_negative,
+    )
+    .await
     .map(|raw| ScopeCard { raw: Arc::new(raw) })
     .map_err(PermissionError::from)
 }
@@ -840,57 +843,17 @@ pub async fn __invoke_and_await(
     .await
 }
 
-/// Borrows the host handles of all `parents` at the same time.
-///
-/// Each persistent card's handle is behind its own lock, so a card that
-/// appears more than once is locked once and its handle is passed again.
-fn with_raw_parents<R>(
-    parents: &[ScopeParent<'_>],
-    f: impl FnOnce(&[&wire::PermissionCard]) -> R,
-) -> R {
-    type WithRawCards<'a, R> = Box<dyn FnOnce(&[&wire::PermissionCard]) -> R + 'a>;
-
-    fn go<R>(
-        parents: &[ScopeParent<'_>],
-        first_index: &HashMap<*const (), usize>,
-        acc: &[&wire::PermissionCard],
-        f: WithRawCards<'_, R>,
-    ) -> R {
-        let Some((parent, rest)) = parents.split_first() else {
-            return f(acc);
-        };
-        let handle = match parent {
-            ScopeParent::Scope(scope) => {
-                let mut next = acc.to_vec();
-                next.push(scope.raw.as_ref());
-                return go(rest, first_index, &next, f);
-            }
-            ScopeParent::Card(card) => &card.handle,
-            ScopeParent::Template(card) => &card.handle,
-        };
-        let index = first_index[&handle.cell_id()];
-        if index < acc.len() {
-            let mut next = acc.to_vec();
-            next.push(acc[index]);
-            return go(rest, first_index, &next, f);
-        }
-        with_raw_card(handle, |raw| {
-            let mut next = acc.to_vec();
-            next.push(raw);
-            go(rest, first_index, &next, f)
+/// Borrows the host handles of all `parents` at the same time, in order. A card that appears
+/// more than once is borrowed once for each appearance.
+fn borrow_raw_parents(parents: &[ScopeParent<'_>]) -> Vec<Arc<wire::PermissionCard>> {
+    parents
+        .iter()
+        .map(|parent| match parent {
+            ScopeParent::Card(card) => borrow_raw_card(&card.handle),
+            ScopeParent::Template(card) => borrow_raw_card(&card.handle),
+            ScopeParent::Scope(scope) => scope.raw.clone(),
         })
-    }
-
-    let mut first_index = HashMap::new();
-    for (index, parent) in parents.iter().enumerate() {
-        let handle = match parent {
-            ScopeParent::Card(card) => &card.handle,
-            ScopeParent::Template(card) => &card.handle,
-            ScopeParent::Scope(_) => continue,
-        };
-        first_index.entry(handle.cell_id()).or_insert(index);
-    }
-    go(parents, &first_index, &[], Box::new(f))
+        .collect()
 }
 
 /// An opaque card identifier.
@@ -1606,11 +1569,11 @@ mod tests {
         let message = panic_message(std::panic::AssertUnwindSafe(|| poll_once(alias.inspect())));
         assert!(message.contains("already been moved"), "{message}");
         let message = panic_message(std::panic::AssertUnwindSafe(|| {
-            let _ = alias.derive(&Bounds::default(), None);
+            poll_once(alias.derive(&Bounds::default(), None));
         }));
         assert!(message.contains("already been moved"), "{message}");
         let message = panic_message(std::panic::AssertUnwindSafe(|| {
-            let _ = derive_scope(&[(&alias).into()], &Bounds::default());
+            poll_once(derive_scope(&[(&alias).into()], &Bounds::default()));
         }));
         assert!(message.contains("already been moved"), "{message}");
 
@@ -1618,14 +1581,14 @@ mod tests {
             handle: alias.handle.clone(),
         };
         let message = panic_message(std::panic::AssertUnwindSafe(move || {
-            let _ = revoked.revoke();
+            poll_once(revoked.revoke());
         }));
         assert!(message.contains("already been moved"), "{message}");
         let installed = PermissionCard {
             handle: alias.handle.clone(),
         };
         let message = panic_message(std::panic::AssertUnwindSafe(move || {
-            let _ = installed.install(&Holder::Account(Uuid::nil()));
+            poll_once(installed.install(&Holder::Account(Uuid::nil())));
         }));
         assert!(message.contains("already been moved"), "{message}");
     }
@@ -1644,14 +1607,14 @@ mod tests {
             handle: card.handle.clone(),
         };
         let message = panic_message(std::panic::AssertUnwindSafe(move || {
-            let _ = revoked.revoke();
+            poll_once(revoked.revoke());
         }));
         assert!(message.contains("still borrowed"), "{message}");
         let installed = PermissionCard {
             handle: card.handle.clone(),
         };
         let message = panic_message(std::panic::AssertUnwindSafe(move || {
-            let _ = installed.install(&Holder::Account(Uuid::nil()));
+            poll_once(installed.install(&Holder::Account(Uuid::nil())));
         }));
         assert!(message.contains("still borrowed"), "{message}");
         assert_eq!(format!("{card:?}"), "PermissionCard(<present>)");
@@ -1756,23 +1719,26 @@ mod tests {
     }
 
     #[test]
-    fn scope_parents_are_each_locked_once() {
+    fn scope_parents_are_borrowed_in_order_with_repeats() {
         let first = fake_card(21);
         let second = fake_card(22);
         let template = fake_template(26);
         let scope = fake_scope(24);
-        let handles = with_raw_parents(
-            &[
-                (&first).into(),
-                (&template).into(),
-                (&scope).into(),
-                (&second).into(),
-                (&template).into(),
-                (&first).into(),
-            ],
-            |raw| raw.iter().map(|card| card.handle()).collect::<Vec<_>>(),
-        );
+        let borrowed = borrow_raw_parents(&[
+            (&first).into(),
+            (&template).into(),
+            (&scope).into(),
+            (&second).into(),
+            (&template).into(),
+            (&first).into(),
+        ]);
+        let handles = borrowed
+            .iter()
+            .map(|card| card.handle())
+            .collect::<Vec<_>>();
         assert_eq!(handles, vec![21, 26, 24, 22, 26, 21]);
+        assert!(first.handle.is_borrowed());
+        drop(borrowed);
         assert_eq!(forget(first), Some(21));
         assert_eq!(forget(second), Some(22));
         assert_eq!(forget_template(template), Some(26));
@@ -1795,10 +1761,10 @@ mod tests {
             Box::new(|card| poll_once(card.expires_at())),
             Box::new(|card| poll_once(card.inspect())),
             Box::new(|card| {
-                let _ = card.derive(&Bounds::default(), None);
+                poll_once(card.derive(&Bounds::default(), None));
             }),
             Box::new(|card| {
-                let _ = derive_scope(&[card.into()], &Bounds::default());
+                poll_once(derive_scope(&[card.into()], &Bounds::default()));
             }),
         ] {
             let message = panic_message(std::panic::AssertUnwindSafe(|| operation(&alias)));
@@ -1809,14 +1775,14 @@ mod tests {
             handle: alias.handle.clone(),
         };
         let message = panic_message(std::panic::AssertUnwindSafe(move || {
-            let _ = revoked.revoke();
+            poll_once(revoked.revoke());
         }));
         assert!(message.contains("already been moved"), "{message}");
         let installed = PolymorphicPermissionCard {
             handle: alias.handle.clone(),
         };
         let message = panic_message(std::panic::AssertUnwindSafe(move || {
-            let _ = installed.install(&Holder::Account(Uuid::nil()));
+            poll_once(installed.install(&Holder::Account(Uuid::nil())));
         }));
         assert!(message.contains("already been moved"), "{message}");
     }

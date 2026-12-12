@@ -112,12 +112,10 @@ fn scope_and_persistent_cards_share_the_metadata_and_inspection_shape() {
 
 #[test]
 fn persistent_operations_reject_scope_cards() {
-    let scope = scope_card(CardId(Uuid::from_u128(10)), Vec::new());
-
     for operation in ["derive", "revoke-card", "install-card"] {
         assert!(matches!(
-            ResolvedPermissionCard::Scope(scope.clone()).into_persistent(operation),
-            Err(permissions_types::PermissionError::NotPermitted(message))
+            scope_card_operation_error(operation),
+            permissions_types::PermissionError::NotPermitted(message)
                 if message == format!("{operation} does not accept scope cards")
         ));
     }

@@ -52,11 +52,11 @@ pub async fn PersistentCard::inspect(self : PersistentCard) -> CardView {
 }
 
 ///|
-pub fn PersistentCard::derive_child(
+pub async fn PersistentCard::derive_child(
   self : PersistentCard,
   bounds : Bounds,
   lifespan? : Lifespan,
-) -> PersistentCard raise PermissionError {
+) -> PersistentCard {
   match self {
     Concrete(card) => card.derive_child(bounds, lifespan?)
     Template(card) => card.derive_child(bounds, lifespan?)
@@ -65,9 +65,7 @@ pub fn PersistentCard::derive_child(
 
 ///|
 /// Consumes this card even if the host rejects the revocation.
-pub fn PersistentCard::revoke(
-  self : PersistentCard,
-) -> UInt32 raise PermissionError {
+pub async fn PersistentCard::revoke(self : PersistentCard) -> UInt32 {
   match self {
     Concrete(card) => card.revoke()
     Template(card) => card.revoke()
@@ -76,10 +74,10 @@ pub fn PersistentCard::revoke(
 
 ///|
 /// Consumes this card even if the host rejects the installation.
-pub fn PersistentCard::install(
+pub async fn PersistentCard::install(
   self : PersistentCard,
   target : Holder,
-) -> Unit raise PermissionError {
+) -> Unit {
   match self {
     Concrete(card) => card.install(target)
     Template(card) => card.install(target)

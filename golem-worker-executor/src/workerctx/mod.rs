@@ -165,8 +165,8 @@ pub enum ReplayAdmissionStage {
 }
 
 /// Test-harness coordination at the host-scheduling boundaries of durable call replay: where a
-/// replaying accessor call is admitted to claim its recorded `Start`, and where a direct
-/// (Store-holding) call begins waiting for its recorded terminal.
+/// replaying accessor call is admitted to claim its recorded `Start`, and where a replayed
+/// durable call begins waiting for its recorded terminal. Production installs no hook.
 #[doc(hidden)]
 #[async_trait]
 pub trait ReplayAdmissionHook: Send + Sync {
@@ -174,9 +174,9 @@ pub trait ReplayAdmissionHook: Send + Sync {
     /// recovery stage. Deferred-call stages also run on live execution.
     async fn before_replay_access_start(&self, function: &'static str, stage: ReplayAdmissionStage);
 
-    /// Runs synchronously on the Store-holding direct call right before it waits for its
-    /// recorded terminal.
-    fn before_direct_replay_wait(&self, function: &'static str, start_index: OplogIndex);
+    /// Runs synchronously right before a replayed durable call waits for its recorded terminal,
+    /// on the Store-holding direct path and on the deferred path of accessor and context calls.
+    fn before_replay_wait(&self, function: &'static str, start_index: OplogIndex);
 
     /// Runs after normal card replay advancement, before consuming the owner's audit receipt.
     async fn before_runtime_card_audit_lookup(&self, start_index: OplogIndex);

@@ -69,9 +69,15 @@ impl WalletMutation for WalletMutationImpl {
         assert!(host::get_config_value(&["probe".to_string()], &expected).is_ok());
         if let Some(target) = target {
             wallet::install_card(card, types::Holder::Agent((&target).into()))
+                .await
                 .expect("transfer installed concrete card");
         } else {
-            assert_eq!(revoke::revoke_card(card).expect("revoke installed card"), 1);
+            assert_eq!(
+                revoke::revoke_card(card)
+                    .await
+                    .expect("revoke installed card"),
+                1
+            );
         }
         let present = wallet_card(&id).await.is_some();
         let generation = wallet::self_version().await.generation;

@@ -570,11 +570,14 @@ create one, take or borrow its raw handle, or call any other operation on it.
   revoke, install, persistent derive, schema or wire support. A scope card is valid only during the
   invocation that derived or received it; after it the host retires the handle, so attaching it is denied and
   deriving from it is not permitted, while dropping it stays safe.
-- `id`, `parents`, `expires_at` and `inspect` of every card type, `wallet()` and
-  `wallet_version()` are `async`, because their host imports are `async func`. A card's holder
-  counts the pending host calls that borrow its handle (`@card.with_borrowed`,
-  `@card.with_borrowed_scope`); moving or dropping the card meanwhile aborts the invocation. The
-  async `inspect` raises `Error`: a refused inspection is a `PermissionError`.
+- Every `golem:permissions` import except `kernel-introspection` is `async func`, so every card
+  operation except `drop` and `is_moved`, and `wallet()`, `wallet_version()`,
+  `derive_from_wallet` and `derive_scope`, are `async` and raise `Error`: a refusal is a
+  `PermissionError`. A card's holder counts the pending host calls that borrow its handle
+  (`@card.with_borrowed`, `@card.with_borrowed_scope`); `derive_scope` borrows every parent before
+  the host call. Moving or dropping a card meanwhile aborts the invocation. `revoke` and `install`
+  take the handle when they are called. The fake host in `scripts/run-wasm-test.mjs` implements
+  these imports with the `[async-lower]` ABI.
 - `PermissionError` mirrors the WIT `permission-error`. `permissions/moon.pkg` turns the
   `partial_match` warning into an error, so a new WIT case breaks the build at the exhaustive
   conversion.

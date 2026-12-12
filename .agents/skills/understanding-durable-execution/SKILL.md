@@ -4879,7 +4879,7 @@ are *entity bodies*: guest code in its own Wasmtime `Store` with **no oplog or c
 (`durable_host/entity.rs`). They record into the owner's oplog and share its `ReplayState`
 cursor (`OwnerExecution`, `worker/instance/mod.rs`).
 
-- `get_all_tools_model` and `get_tool_model` durably record a
+- `get_all_tools_access` and `get_tool_model_access` durably record a
   `SerializableToolDiscoverySnapshot`: the optional selected deployment revision plus ordered,
   per-import projected MCP observations, including empty tool lists and exclusions. Live selection
   chooses the latest deployment containing the running owner's component ID/revision, not the
@@ -5114,12 +5114,15 @@ cached_handle_reports_card_expired_after_its_lifespan,
 derive_from_a_card_that_expires_before_its_creation_records_card_expired,
 a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_revoked}`.
 
-The `id`, `parents` and `expires-at` accessors, `inspect-card`, `self-wallet` and `self-version`
-are `async func` imports, registered `concurrent | trappable` (`permissions/{handles,inspect,
-wallet}.rs`); `derive`, `derive-from-wallet`, `derive-scope`, `revoke-card` and `install-card`
-stay synchronous. Each async import reads its handle in one import window, then runs its durable
-calls in a retained, attributed Store task (`retained_access`): sibling guest tasks run while it
-waits, and a guest that drops the import does not cancel the calls. Each operation records exactly
+Every `golem:permissions` import except `kernel-introspection` is an `async func`, registered
+`concurrent | trappable` (`permissions/{handles,inspect,derive,revoke,wallet}.rs`): the `id`,
+`parents` and `expires-at` accessors, `inspect-card`, `derive`, `derive-from-wallet`,
+`derive-scope`, `revoke-card`, `self-wallet`, `self-version` and `install-card`. Each async import
+reads or takes its handles in one import window, then runs its durable calls in a retained,
+attributed Store task (`retained_access`): sibling guest tasks run while it waits, and a guest
+that drops the import does not cancel the calls. A dropped `derive`, `derive-from-wallet`,
+`install-card` or `revoke-card` completes and keeps its effect; only the guest result is
+discarded. Each operation records exactly
 one guest completion marker, on the call whose result ends it. An accessor on a scope-card handle
 runs no durable call, and on a persistent handle its `card-liveness` call delivers. `inspect-card`
 decides first: a denial, a scope-card handle or an invalid handle ends the operation at the
@@ -5130,8 +5133,17 @@ decision, and an allowed decision on a persistent handle settles host-internal
 is held only while that invocation is still bound to the scope card; otherwise it is created
 retired. The wallet read (`call_coordinator.rs::active_agent_wallet_cards_snapshot_initiation`)
 holds the owner's card-event boundary in one worker task, without a Store window, and then applies
-the scope roots in one Store window only when the admitted scope card is unchanged. Tests:
-`tests/scope_cards/non_serial_imports.rs`.
+the scope roots in one Store window only when the admitted scope card is unchanged. `derive`
+decides in a recorded call, resolves the parent's liveness, reads `WallClockNow` and delivers on
+`persist-derived-card`; `derive-from-wallet` does the same after its parent-selection decision.
+Every earlier call settles host-internal, and a refusal ends the operation on the call that refuses.
+`derive-scope` reserves its mint ordinal when the import is called, decides every parent, resolves
+the liveness of each persistent parent and creates the scope handle at delivery. `revoke-card`
+takes its handle at the call and delivers on its single `persist-revoked-cards` call.
+`install-card` takes its handle at the call, resolves liveness, decides, reads the clock for a
+template card and delivers on the transfer call. The install decision records whether the source
+card was in the owner wallet, and the live transfer start refuses a source card that the decision
+saw in the wallet and that has left it since. Tests: `tests/scope_cards/non_serial_imports.rs`.
 
 Source transfer progress is status state, not an oplog scan. The fold keeps
 `AgentStatusRecord::source_card_transfers` (`worker/status/fields.rs::calculate_source_card_transfers`):

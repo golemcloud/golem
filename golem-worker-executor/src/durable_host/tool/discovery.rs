@@ -13,19 +13,20 @@
 // limitations under the License.
 
 use super::{
-    Accessor, Arc, CallReplayOutcome, ClassifiedHostError, Context, DiscoveredTool,
-    DurableCallSession, DurableFunctionType, DurableWorkerCtx, GolemSpecificWasmTrap,
-    GolemToolGetAllTools, GolemToolGetTool, HasSelf, HostFailureKind, HostRequestGolemToolGetTool,
-    HostRequestNoInput, HostResponseGolemToolTool, HostResponseGolemToolTools, InternalRetryResult,
-    NotCancellable, ResolvedOwnerContext, SerializableToolDiscoverySnapshot, ToolBindingOwner,
-    ToolDeploymentState, ToolDiscoveryError, ToolName, WitRegisteredTool, WitTool, WorkerCtx,
-    WorkerExecutorError, get_accessible_tool_from_deployment, get_accessible_tools_from_deployment,
+    Accessor, Arc, ClassifiedHostError, Context, DiscoveredTool, DurableCallSession,
+    DurableFunctionType, DurableWorkerCtx, GolemSpecificWasmTrap, GolemToolGetAllTools,
+    GolemToolGetTool, HasSelf, HostFailureKind, HostRequestGolemToolGetTool, HostRequestNoInput,
+    HostResponseGolemToolTool, HostResponseGolemToolTools, InternalRetryResult, NotCancellable,
+    ResolvedOwnerContext, SerializableToolDiscoverySnapshot, ToolBindingOwner, ToolDeploymentState,
+    ToolDiscoveryError, ToolName, WitRegisteredTool, WitTool, WorkerCtx, WorkerExecutorError,
+    get_accessible_tool_from_deployment, get_accessible_tools_from_deployment,
 };
 use crate::durable_host::call_coordinator::{
     capture_live_agent_authority_access, process_pending_replay_events_access,
 };
 use crate::durable_host::concurrent::{
-    AccessClaimOptions, CompletionDelivery, DeferredCallReplayOutcome, access_invocation_id,
+    AccessClaimOptions, CompletionDelivery, DeferredCallReplayOutcome, InvocationIdSource,
+    access_invocation_id,
 };
 use crate::durable_host::golem::v1x::retained_access;
 use crate::services::environment_state::EnvironmentStateService;
@@ -282,93 +283,11 @@ fn is_mcp_limit_exceeded<T>(result: &Result<T, ToolDiscoveryError>) -> bool {
     )
 }
 
-impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
-    /// Discovers one tool from a synchronous host operation; the `get-tool` import uses
-    /// [`get_tool_access`] and records the same payloads.
-    pub(crate) async fn get_tool_model(
-        &mut self,
-        tool_name: String,
-    ) -> anyhow::Result<Option<Arc<DiscoveredTool>>> {
-        self.process_pending_replay_events().await?;
-        let valid_tool_name = ToolName::try_from(tool_name.as_str()).ok();
-        let probe = ToolDiscoveryProbe::capture(self);
-
-        let mut handle = DurableCallSession::<GolemToolGetTool, NotCancellable>::start(
-            self,
-            HostRequestGolemToolGetTool {
-                name: tool_name.clone(),
-            },
-            DurableFunctionType::ReadRemote,
-        )
-        .await?;
-        let mut live_deployment = None;
-
-        let response = 'result: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-
-            let result = match &valid_tool_name {
-                None => Ok((
-                    SerializableToolDiscoverySnapshot {
-                        deployment_revision: None,
-                        dynamic_tools: Vec::new(),
-                    },
-                    None,
-                )),
-                Some(valid_tool_name) => loop {
-                    let result = probe
-                        .observe(Some(valid_tool_name), async || {
-                            self.capture_agent_auth_ctx_at_boundary().await
-                        })
-                        .await;
-                    if is_mcp_limit_exceeded(&result) {
-                        return Err(handle
-                            .trap(GolemSpecificWasmTrap::WorkerMonthlyHttpCallBudgetExhausted));
-                    }
-                    match handle
-                        .try_trigger_retry_or_loop(self, &result, classify_tool_discovery_error)
-                        .await?
-                    {
-                        InternalRetryResult::Persist => break result,
-                        InternalRetryResult::RetryInternally => continue,
-                    }
-                },
-            };
-            let result = result.map(|(snapshot, deployment)| {
-                live_deployment = deployment;
-                snapshot
-            });
-
-            handle
-                .complete(
-                    self,
-                    HostResponseGolemToolTool {
-                        result: result.map_err(|error| error.to_string()),
-                    },
-                )
-                .await?
-        };
-
-        let snapshot = probe.snapshot(Some(&tool_name), response.result)?;
-        let Some(valid_tool_name) = valid_tool_name else {
-            return Ok(None);
-        };
-        Ok(probe
-            .merge(Some(&valid_tool_name), snapshot, live_deployment)
-            .await?
-            .into_iter()
-            .find(|tool| tool.lookup_name == valid_tool_name.as_str()))
-    }
-}
-
 /// Runs a discovery Start, probe and End in a retained Store task, then merges the recorded
 /// snapshot. A guest that drops the import leaves the task running to its End.
 async fn discover_tools_access<U, Ctx, Pair>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    invocation_id: InvocationIdSource,
     request: Pair::Req,
     tool_name: Option<String>,
     response: fn(Result<SerializableToolDiscoverySnapshot, String>) -> Pair::Resp,
@@ -379,7 +298,6 @@ where
     Ctx: WorkerCtx,
     Pair: golem_common::model::oplog::payload::HostPayloadPair + Sync,
 {
-    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
     // `None` discovers every tool; `Some(None)` is an invalid name, which records an empty
     // snapshot without a probe.
     let selected = tool_name
@@ -489,6 +407,7 @@ where
 {
     let (tools, delivery) = discover_tools_access::<_, _, GolemToolGetAllTools>(
         accessor,
+        access_invocation_id(accessor, accessor.getter())?,
         HostRequestNoInput {},
         None,
         |result| HostResponseGolemToolTools { result },
@@ -519,6 +438,7 @@ where
 {
     let (tools, delivery) = discover_tools_access::<_, _, GolemToolGetTool>(
         accessor,
+        access_invocation_id(accessor, accessor.getter())?,
         HostRequestGolemToolGetTool {
             name: tool_name.clone(),
         },
@@ -539,6 +459,36 @@ where
     let (tool, delivery) = tool?;
     delivery.deliver_at_accessor_terminal(accessor).await?;
     Ok(tool)
+}
+
+/// Discovers one tool for a guest import that makes its durable calls in a Store task and
+/// needs the tool's definition, such as a permission derivation. It records the same payloads as
+/// the `get-tool` import. `invocation_id` identifies the import's durable calls. The `get-tool` call's guest completion is returned for
+/// the caller to deliver, or to settle when the operation goes on.
+pub(crate) async fn get_tool_model_access<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    invocation_id: InvocationIdSource,
+    tool_name: String,
+) -> anyhow::Result<(Option<Arc<DiscoveredTool>>, CompletionDelivery)>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
+    let (tools, delivery) = discover_tools_access::<_, _, GolemToolGetTool>(
+        accessor,
+        invocation_id,
+        HostRequestGolemToolGetTool {
+            name: tool_name.clone(),
+        },
+        Some(tool_name.clone()),
+        |result| HostResponseGolemToolTool { result },
+        |response| response.result,
+    )
+    .await?;
+    Ok((
+        tools.into_iter().find(|tool| tool.lookup_name == tool_name),
+        delivery,
+    ))
 }
 
 pub(super) fn merge_discovered_tools(

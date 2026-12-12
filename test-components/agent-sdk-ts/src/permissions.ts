@@ -236,12 +236,12 @@ export const PermissionCallerImpl = PermissionCaller.implement({
   methods: {
     async walletDerivation() {
       const template = await templateCard();
-      const parent = permissions
-        .deriveFromWallet({ lowerPositive: [inspectGrant, envGrant] })
-        .unwrap();
-      const child = parent
-        .derive({ lowerPositive: [envGrant] }, permissions.Lifespan.of(Duration.hours(1)))
-        .unwrap();
+      const parent = (
+        await permissions.deriveFromWallet({ lowerPositive: [inspectGrant, envGrant] })
+      ).unwrap();
+      const child = (
+        await parent.derive({ lowerPositive: [envGrant] }, permissions.Lifespan.of(Duration.hours(1)))
+      ).unwrap();
       const now = BigInt(Math.floor(Date.now() / 1000));
       const expiresAt = await child.expiresAt();
       const parentParents = await parent.parents();
@@ -262,7 +262,9 @@ export const PermissionCallerImpl = PermissionCaller.implement({
 
     async scopeRpc({ calleeName }) {
       const template = await templateCard();
-      const scope = permissions.deriveScope([template], { lowerPositive: [envGrant] }).unwrap();
+      const scope = (
+        await permissions.deriveScope([template], { lowerPositive: [envGrant] })
+      ).unwrap();
       const callee = await PermissionCallee.client.upsert({ name: calleeName });
       const before = await callee.scopeEnv();
       const during = await callee.scopeEnv({ scopeCard: scope });
@@ -279,11 +281,12 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     async installAndRevoke({ calleeName }) {
       const callee = await PermissionCallee.client.upsert({ name: calleeName });
       const walletBefore = (await callee.walletKinds()).kinds;
-      const parent = permissions
-        .deriveFromWallet({ lowerPositive: [inspectGrant, envGrant] })
-        .unwrap();
-      const child = parent.derive({ lowerPositive: [envGrant] }).unwrap();
-      const installed = child.install(await calleeHolder(calleeName)).isOk();
+      const parent = (
+        await permissions.deriveFromWallet({ lowerPositive: [inspectGrant, envGrant] })
+      ).unwrap();
+      const child = (await parent.derive({ lowerPositive: [envGrant] })).unwrap();
+      const holder = await calleeHolder(calleeName);
+      const installed = (await child.install(holder)).isOk();
       let movedError = '';
       try {
         await child.id();
@@ -292,8 +295,8 @@ export const PermissionCallerImpl = PermissionCaller.implement({
       }
       const walletAfterInstall = (await callee.walletKinds()).kinds;
       const envAfterInstall = await callee.scopeEnv();
-      const keptChild = parent.derive({ lowerPositive: [envGrant] }).unwrap();
-      const revokedCount = parent.revoke().unwrap();
+      const keptChild = (await parent.derive({ lowerPositive: [envGrant] })).unwrap();
+      const revokedCount = (await parent.revoke()).unwrap();
       const walletAfterRevoke = (await callee.walletKinds()).kinds;
       const envAfterRevoke = await callee.scopeEnv();
       keptChild.release();
@@ -312,15 +315,15 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     async walletCardKinds({ calleeName }) {
       const ownBefore = (await walletKinds()).kinds;
       const template = await templateCard();
-      const deriveFor = (hours: number) =>
-        template
-          .derive(
+      const deriveFor = async (hours: number) =>
+        (
+          await template.derive(
             { lowerPositive: [inspectGrant, envGrant] },
             permissions.Lifespan.of(Duration.hours(hours)),
           )
-          .unwrap();
-      const longParent = deriveFor(2);
-      const parent = deriveFor(1);
+        ).unwrap();
+      const longParent = await deriveFor(2);
+      const parent = await deriveFor(1);
       const templateChildIsConcrete = parent instanceof permissions.PermissionCard;
       const longExpiresAt = (await longParent.expiresAt())?.seconds ?? -1n;
       const parentExpiresAt = (await parent.expiresAt())?.seconds ?? -1n;
@@ -328,8 +331,8 @@ export const PermissionCallerImpl = PermissionCaller.implement({
       // A persistent scope parent must be in the wallet, so install the expiring cards on this
       // agent and take them from the wallet again.
       const self = permissions.Holder.agent((await getSelfMetadata()).agentId);
-      longParent.install(self).unwrap();
-      parent.install(self).unwrap();
+      (await longParent.install(self)).unwrap();
+      (await parent.install(self)).unwrap();
       const own: string[] = [];
       let walletTemplate: PolymorphicPermissionCard | undefined;
       let walletLong: permissions.PermissionCard | undefined;
@@ -353,11 +356,11 @@ export const PermissionCallerImpl = PermissionCaller.implement({
       }
       // The two-hour root comes first and the template root never expires, so only the earliest
       // root expiry gives the one-hour expiry of `parent`.
-      const scope = permissions
-        .deriveScope([walletLong, walletTemplate, walletShort], {
+      const scope = (
+        await permissions.deriveScope([walletLong, walletTemplate, walletShort], {
           lowerPositive: [inspectGrant, envGrant],
         })
-        .unwrap();
+      ).unwrap();
       const callee = await PermissionCallee.client.upsert({ name: calleeName });
       const calleeWithoutScope = await callee.walletKinds();
       const calleeWithScope = await callee.walletKinds({ scopeCard: scope });
@@ -381,7 +384,9 @@ export const PermissionCallerImpl = PermissionCaller.implement({
 
     async keepScopeCard() {
       const template = await templateCard();
-      this.keptScope = permissions.deriveScope([template], { lowerPositive: [envGrant] }).unwrap();
+      this.keptScope = (
+        await permissions.deriveScope([template], { lowerPositive: [envGrant] })
+      ).unwrap();
       template.release();
     },
 
@@ -396,7 +401,7 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     },
 
     async cardRoundTrip({ calleeName }) {
-      const card = permissions.deriveFromWallet({ lowerPositive: [inspectGrant] }).unwrap();
+      const card = (await permissions.deriveFromWallet({ lowerPositive: [inspectGrant] })).unwrap();
       if (!(card instanceof permissions.PermissionCard)) throw new Error('expected concrete card');
       const id = await card.id();
       const client = await PermissionCallee.client.upsert({ name: calleeName });
@@ -421,10 +426,11 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     },
 
     async recipientMismatch({ calleeName }) {
-      const card = permissions
-        .deriveFromWallet({ lowerPositive: [mismatchedRecipientGrant] })
-        .unwrap();
-      const result = card.install(await calleeHolder(calleeName));
+      const card = (
+        await permissions.deriveFromWallet({ lowerPositive: [mismatchedRecipientGrant] })
+      ).unwrap();
+      const holder = await calleeHolder(calleeName);
+      const result = await card.install(holder);
       return {
         error: result.isErr() ? result.unwrapErr().kind : 'installed',
         moved: card.isMoved(),
@@ -437,7 +443,9 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     // has observed.
     async lendToOverlapTimer({ overlapName, release, awaitTimer }) {
       const template = await templateCard();
-      const scope = permissions.deriveScope([template], { lowerPositive: [envGrant] }).unwrap();
+      const scope = (
+        await permissions.deriveScope([template], { lowerPositive: [envGrant] })
+      ).unwrap();
       const overlap = await TsOverlap.client.upsert({ name: overlapName });
       let result;
       if (awaitTimer) {
@@ -469,8 +477,8 @@ export const PermissionNoAuthority = defineAgent({
 export const PermissionNoAuthorityImpl = PermissionNoAuthority.implement({
   init: () => ({}),
   methods: {
-    deriveFromWallet() {
-      const result = permissions.deriveFromWallet({ lowerPositive: [inspectGrant] });
+    async deriveFromWallet() {
+      const result = await permissions.deriveFromWallet({ lowerPositive: [inspectGrant] });
       if (result.isOk()) {
         result.unwrap().release();
         return 'derived';

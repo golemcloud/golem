@@ -26,7 +26,7 @@ declare module 'golem:permissions/wallet@0.1.0' {
    * agent targets")` before any wallet or oplog mutation.
    * @throws PermissionError
    */
-  export function installCard(card: PermissionCard, target: Holder): void;
+  export function installCard(card: PermissionCard, target: Holder): Promise<void>;
   export type PermissionCard = golemCore200Types.PermissionCard;
   export type PermissionError = golemPermissions010Types.PermissionError;
   export type WalletVersionToken = golemPermissions010Types.WalletVersionToken;

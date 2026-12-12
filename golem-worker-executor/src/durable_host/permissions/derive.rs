@@ -12,6 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::decisions::record_card_decision_access;
+use super::durable_now_access;
+use super::grants::normalize_tool_grants_access;
+use super::handles::{
+    HandleCard, handle_card, invalid_handle_error, invalid_handle_permission_error,
+    permission_card_snapshot_from_rep, resolve_permission_card_access, scope_card_operation_error,
+    scope_card_snapshot_error,
+};
+use super::operation::OperationDelivery;
 use super::{
     AccountEmail, AgentPermissionMonomorphizationContext, BTreeSet, Card, CardId,
     CardResourcePattern, CardVerb, DecidedScopeParent, DelegationCard, DelegationSurface,
@@ -20,18 +29,26 @@ use super::{
     GolemPermissionsDerivePersist, GolemPermissionsDeriveScopeDecision, PermissionCardEntry,
     PermissionCardHandleRep, PermissionPattern, PersistentDerivationSource, PolymorphicCard,
     PolymorphicPermissionPattern, Resource, ScopeCard, ScopeDerivationParent,
-    SerializablePermissionError, StoredCard, WalletDerivationParent, WorkerCtx,
+    SerializablePermissionError, StoredCard, Uuid, WalletDerivationParent, WorkerCtx,
     WorkerExecutorError, agent_delegation_surface_from_wallet, anyhow,
-    caller_monomorphization_context, derive_expires_at, durable_now, ensure_card_permission,
-    ensure_card_permission_in_surface, handle_card_id, monomorphize_card_for_agent,
-    normalize_tool_grants, parse_polymorphic_permission_fields, permission_card_envelope,
-    permission_card_scope_card, permission_card_scope_lineage_of_child, permission_card_snapshot,
-    permission_error_from_algebra, permission_error_from_parse, permission_error_from_serializable,
-    permission_error_to_serializable, permissions_derive, permissions_types, persist_runtime_card,
-    record_card_decision, refuse_cut_off_scope_card, resolve_permission_card,
-    resolve_permission_card_handle, wallet_permission_error_from_algebra,
+    caller_monomorphization_context, derive_expires_at, ensure_card_permission,
+    ensure_card_permission_in_surface, monomorphize_card_for_agent,
+    parse_polymorphic_permission_fields, permission_card_envelope, permission_error_from_algebra,
+    permission_error_from_parse, permission_error_from_serializable,
+    permission_error_to_serializable, permissions_derive, permissions_types,
+    refuse_cut_off_scope_card, wallet_permission_error_from_algebra,
     worker_error_to_permission_error,
 };
+use crate::durable_host::IdempotencyKeyPosition;
+use crate::durable_host::attribution::with_import_access;
+use crate::durable_host::call_coordinator::with_agent_authority_at_boundary_initiation;
+use crate::durable_host::concurrent::initiation::InlineInitiationAccess;
+use crate::durable_host::concurrent::{AccessorContext, InvocationIdSource, access_invocation_id};
+use crate::durable_host::execution_state::ScopeHandleReservation;
+use crate::durable_host::golem::v1x::retained_access;
+use crate::durable_host::permissions::creation::persist_runtime_card_access;
+use golem_schema::schema::schema_value::PermissionCardValuePayload;
+use wasmtime::component::{Accessor, HasSelf};
 
 impl DerivedGrantSets {
     pub(super) fn envelope(
@@ -272,94 +289,6 @@ pub(super) fn wallet_parent_for_agent(
     Ok(monomorphize_card_for_agent(wallet_card, context))
 }
 
-pub(super) fn decide_scope_derivation_parent<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    wallet: &[StoredCard],
-    handle: &Resource<PermissionCardHandleRep>,
-    invocation_key: &golem_common::model::InvocationId,
-) -> DecidedScopeParent {
-    match permission_card_scope_card(ctx, handle) {
-        Err(error) => DecidedScopeParent::Refused(permission_error_to_serializable(
-            worker_error_to_permission_error(error),
-        )),
-        Ok(Some((card, owner_invocation_key))) => {
-            if owner_invocation_key.as_ref() != Some(invocation_key) {
-                DecidedScopeParent::Refused(SerializablePermissionError::NotPermitted(
-                    "scope-card parent is not valid in this invocation".to_string(),
-                ))
-            } else if let Err(error) = permission_card_scope_lineage_of_child(ctx, handle)
-                .map_err(|error| format!("invalid permission-card handle: {error}"))
-                .and_then(|lineage| {
-                    refuse_cut_off_scope_card(
-                        card.scope_card_id,
-                        &lineage,
-                        ctx.state.authority().cut_off_scope_card(),
-                    )
-                })
-            {
-                DecidedScopeParent::Refused(SerializablePermissionError::NotPermitted(error))
-            } else {
-                DecidedScopeParent::Scope(card)
-            }
-        }
-        Ok(None) => {
-            let card_id = permission_card_snapshot(ctx, handle)
-                .ok()
-                .map(|snapshot| CardId(snapshot.card_id));
-            DecidedScopeParent::Persistent(card_id.and_then(|card_id| {
-                wallet
-                    .iter()
-                    .find(|card| card.card_id() == card_id)
-                    .cloned()
-            }))
-        }
-    }
-}
-
-/// Resolves the parents of a scope derivation in argument order from its recorded decision. A
-/// persistent parent resolves its liveness in its own recorded call and must match the wallet
-/// copy that the decision saw.
-pub(super) async fn resolve_scope_derivation_parents<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    context: &AgentPermissionMonomorphizationContext,
-    handles: &[Resource<PermissionCardHandleRep>],
-    decided: Vec<DecidedScopeParent>,
-) -> anyhow::Result<Result<Vec<ScopeDerivationParent>, permissions_types::PermissionError>> {
-    if decided.len() != handles.len() {
-        return Err(WorkerExecutorError::unexpected_oplog_entry(
-            ctx.state.replay_state.last_replayed_index(),
-            format!("a derive-scope decision for {} parents", decided.len()),
-            format!("a derive-scope decision for {} parents", handles.len()),
-        )
-        .into());
-    }
-    let mut parents = Vec::with_capacity(handles.len());
-    for (handle, decided) in handles.iter().zip(decided) {
-        match decided {
-            DecidedScopeParent::Scope(card) => parents.push(ScopeDerivationParent::scope(&card)),
-            DecidedScopeParent::Refused(error) => {
-                return Ok(Err(permission_error_from_serializable(error)));
-            }
-            DecidedScopeParent::Persistent(wallet_card) => {
-                let resolved = match resolve_permission_card(ctx, handle).await? {
-                    Ok(resolved) => resolved,
-                    Err(error) => return Ok(Err(error)),
-                };
-                match persistent_scope_parent_from_wallet(
-                    wallet_card.as_slice(),
-                    &resolved,
-                    context,
-                ) {
-                    Ok(parent) => parents.push(parent),
-                    Err(error) => return Ok(Err(error)),
-                }
-            }
-        }
-    }
-
-    Ok(Ok(parents))
-}
-
 pub(super) fn select_wallet_derivation_parent(
     wallet: &[StoredCard],
     context: &golem_common::model::card::AgentPermissionMonomorphizationContext,
@@ -428,76 +357,365 @@ pub(super) fn ensure_persistent_derivation_repair_authority(
     Ok(())
 }
 
-pub(super) async fn persist_derived_card<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    parent_id: CardId,
-    parent_expires_at: Option<jiff::Timestamp>,
-    grants: DerivedGrantSets,
-    created_at: jiff::Timestamp,
-    expires_at: Option<jiff::Timestamp>,
-    source: PersistentDerivationSource,
-) -> anyhow::Result<Result<permissions_types::PersistentCard, permissions_types::PermissionError>> {
-    let created = match persist_runtime_card::<Ctx, GolemPermissionsDerivePersist, _, _, _>(
-        ctx,
-        crate::durable_host::authorization::context::derived_card_id,
-        move |card_id| grants.into_card(card_id, parent_id, created_at, expires_at),
-        parent_expires_at,
-        move |ctx| {
-            ensure_persistent_derivation_repair_authority(
-                ctx.state.authority().effective_surface(),
-                &ctx.state.created_by_email,
-                parent_id,
-                source,
-                ctx.agent_wallet_cards_snapshot()
-                    .iter()
-                    .any(|card| card.card_id() == parent_id),
-            )
-        },
-    )
-    .await?
-    {
-        Ok(created) => created,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
-
-    let template = matches!(&created, StoredCard::Polymorphic(_));
-    let handle = ctx.table().push(PermissionCardHandleRep::new(
-        PermissionCardEntry::from_card(created),
-    ))?;
-    Ok(Ok(if template {
-        permissions_types::PersistentCard::Template(handle)
-    } else {
-        permissions_types::PersistentCard::Concrete(handle)
-    }))
+/// What a derivation import captures in its first Store window, before its durable calls.
+struct DerivationCall {
+    call_invocation_id: InvocationIdSource,
+    invocation_id: Option<golem_common::model::InvocationId>,
+    invocation_key: Option<golem_common::model::InvocationId>,
+    key_position: IdempotencyKeyPosition,
+    context: AgentPermissionMonomorphizationContext,
 }
 
-pub(super) async fn derive_and_persist_card<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
+impl DerivationCall {
+    fn capture<Ctx: WorkerCtx>(
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        call_invocation_id: InvocationIdSource,
+    ) -> Self {
+        let logical = ctx.state.take_logical_key_position();
+        Self {
+            call_invocation_id,
+            invocation_id: ctx
+                .attribution
+                .resolve()
+                .and_then(|key| key.invocation_id()),
+            invocation_key: ctx.state.get_current_idempotency_key(),
+            key_position: ctx.idempotency_key_position(logical),
+            context: caller_monomorphization_context(ctx),
+        }
+    }
+}
+
+/// Derives a persistent card for a guest import that runs in a Store task: a `WallClockNow`
+/// call, then the `persist-derived-card` call, which ends the operation unless the lifespan is
+/// refused.
+async fn derive_and_persist_card_access<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    call: &DerivationCall,
+    delivery: &mut OperationDelivery,
     parent: &Card,
     grants: DerivedGrantSets,
     lifespan: Option<&permissions_types::Duration>,
     source: PersistentDerivationSource,
-) -> anyhow::Result<Result<permissions_types::PersistentCard, permissions_types::PermissionError>> {
-    let now = durable_now(ctx).await?;
+) -> anyhow::Result<Result<StoredCard, permissions_types::PermissionError>>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
+    delivery.settle()?;
+    let (now, now_delivery) = durable_now_access(accessor, call.call_invocation_id).await?;
+    delivery.keep(now_delivery)?;
     let expires_at = match derive_expires_at(now, lifespan, parent.expires_at) {
         Ok(expires_at) => expires_at,
         Err(error) => return Ok(Err(error)),
     };
-    persist_derived_card(
-        ctx,
-        parent.card_id,
-        parent.expires_at,
-        grants,
-        now,
-        expires_at,
-        source,
-    )
-    .await
+    let parent_id = parent.card_id;
+    delivery.settle()?;
+    let (created, persist_delivery) =
+        persist_runtime_card_access::<_, _, GolemPermissionsDerivePersist, _, _>(
+            accessor,
+            call.call_invocation_id,
+            call.invocation_key,
+            call.key_position.clone(),
+            crate::durable_host::authorization::context::derived_card_id,
+            move |card_id| grants.into_card(card_id, parent_id, now, expires_at),
+            parent.expires_at,
+            move |ctx| {
+                ensure_persistent_derivation_repair_authority(
+                    ctx.state.authority().effective_surface(),
+                    &ctx.state.created_by_email,
+                    parent_id,
+                    source,
+                    ctx.agent_wallet_cards_snapshot()
+                        .iter()
+                        .any(|card| card.card_id() == parent_id),
+                )
+            },
+        )
+        .await?;
+    delivery.keep(persist_delivery)?;
+    Ok(created)
 }
 
-impl<Ctx: WorkerCtx> permissions_derive::Host for DurableWorkerCtx<Ctx> {
+/// The guest handle of a persistent card that a derivation created.
+fn push_persistent_card<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    created: StoredCard,
+) -> anyhow::Result<permissions_types::PersistentCard> {
+    let template = matches!(&created, StoredCard::Polymorphic(_));
+    let handle = ctx.table().push(PermissionCardHandleRep::new(
+        PermissionCardEntry::from_card(created),
+    ))?;
+    Ok(if template {
+        permissions_types::PersistentCard::Template(handle)
+    } else {
+        permissions_types::PersistentCard::Concrete(handle)
+    })
+}
+
+/// What a `derive-scope` import reads from one parent handle when it is called. A borrowed
+/// handle is valid only while the import runs, and the retained task can outlive the import.
+pub(super) enum ScopeParentHandle {
+    Invalid(WorkerExecutorError),
+    Scope {
+        rep: u32,
+        card: ScopeCard,
+        owner_invocation_key: Option<golem_common::model::InvocationId>,
+        lineage_of_child: BTreeSet<CardId>,
+    },
+    Persistent {
+        snapshot: PermissionCardValuePayload,
+        cached: Option<StoredCard>,
+    },
+}
+
+impl ScopeParentHandle {
+    pub(super) fn capture<Ctx: WorkerCtx>(
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        handle: &Resource<PermissionCardHandleRep>,
+    ) -> Self {
+        let rep = match ctx.table().get(handle) {
+            Ok(rep) => rep,
+            Err(error) => return Self::Invalid(invalid_handle_error(error)),
+        };
+        match rep.downcast_ref::<PermissionCardEntry>() {
+            Some(
+                entry @ PermissionCardEntry::Scope {
+                    card,
+                    invocation_key,
+                    ..
+                },
+            ) => Self::Scope {
+                rep: handle.rep(),
+                card: card.clone(),
+                owner_invocation_key: *invocation_key,
+                lineage_of_child: entry.scope_lineage_of_child(),
+            },
+            Some(PermissionCardEntry::Persistent { snapshot, card }) => Self::Persistent {
+                snapshot: snapshot.clone(),
+                cached: card.clone(),
+            },
+            None => match permission_card_snapshot_from_rep(rep) {
+                Ok(snapshot) => Self::Persistent {
+                    snapshot,
+                    cached: None,
+                },
+                Err(error) => Self::Invalid(error),
+            },
+        }
+    }
+
+    pub(super) fn card_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Invalid(_) => None,
+            Self::Scope { card, .. } => Some(card.scope_card_id.0),
+            Self::Persistent { snapshot, .. } => Some(snapshot.card_id),
+        }
+    }
+
+    /// The root cards that a scope card derived from this parent depends on: the roots of a
+    /// scope parent, or a persistent parent itself.
+    fn root_card_ids(&self) -> Vec<CardId> {
+        match self {
+            Self::Invalid(_) => Vec::new(),
+            Self::Scope { card, .. } => card.root_card_ids.clone(),
+            Self::Persistent { snapshot, .. } => vec![CardId(snapshot.card_id)],
+        }
+    }
+
+    pub(super) fn lineage_of_child(&self) -> BTreeSet<CardId> {
+        match self {
+            Self::Scope {
+                lineage_of_child, ..
+            } => lineage_of_child.clone(),
+            Self::Invalid(_) | Self::Persistent { .. } => BTreeSet::new(),
+        }
+    }
+
+    /// The invocation that owns a scope parent when the derivation decides: the handle's entry
+    /// if the guest still holds it, or else the owner it had when the import was called.
+    fn current_scope_owner<Ctx: WorkerCtx>(
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+        scope_card_id: CardId,
+        captured: Option<golem_common::model::InvocationId>,
+    ) -> Option<golem_common::model::InvocationId> {
+        let handle = Resource::<PermissionCardHandleRep>::new_borrow(rep);
+        match ctx
+            .table()
+            .get(&handle)
+            .ok()
+            .and_then(|rep| rep.downcast_ref::<PermissionCardEntry>())
+        {
+            Some(PermissionCardEntry::Scope {
+                card,
+                invocation_key,
+                ..
+            }) if card.scope_card_id == scope_card_id => *invocation_key,
+            _ => captured,
+        }
+    }
+}
+
+/// Decides whether a `derive-scope` parent is usable in the invocation `invocation_key`, after
+/// the scope card `cut_off` was hidden from the calling code.
+pub(super) fn decide_scope_derivation_parent<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    wallet: &[StoredCard],
+    parent: &ScopeParentHandle,
+    invocation_key: &golem_common::model::InvocationId,
+) -> DecidedScopeParent {
+    match parent {
+        ScopeParentHandle::Invalid(error) => DecidedScopeParent::Refused(
+            permission_error_to_serializable(worker_error_to_permission_error(error.clone())),
+        ),
+        ScopeParentHandle::Scope {
+            rep,
+            card,
+            owner_invocation_key,
+            lineage_of_child,
+        } => {
+            let owner = ScopeParentHandle::current_scope_owner(
+                ctx,
+                *rep,
+                card.scope_card_id,
+                *owner_invocation_key,
+            );
+            if owner.as_ref() != Some(invocation_key) {
+                DecidedScopeParent::Refused(SerializablePermissionError::NotPermitted(
+                    "scope-card parent is not valid in this invocation".to_string(),
+                ))
+            } else if let Err(error) = refuse_cut_off_scope_card(
+                card.scope_card_id,
+                lineage_of_child,
+                ctx.state.authority().cut_off_scope_card(),
+            ) {
+                DecidedScopeParent::Refused(SerializablePermissionError::NotPermitted(error))
+            } else {
+                DecidedScopeParent::Scope(card.clone())
+            }
+        }
+        ScopeParentHandle::Persistent { snapshot, .. } => DecidedScopeParent::Persistent(
+            wallet
+                .iter()
+                .find(|card| card.card_id().0 == snapshot.card_id)
+                .cloned(),
+        ),
+    }
+}
+
+/// Resolves the parents of a scope derivation in argument order from its recorded decision. A
+/// persistent parent resolves its liveness in its own recorded `card-liveness` call and must
+/// match the wallet copy that the decision saw.
+async fn resolve_scope_derivation_parents_access<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    call: &DerivationCall,
+    delivery: &mut OperationDelivery,
+    handles: &[ScopeParentHandle],
+    decided: Vec<DecidedScopeParent>,
+) -> anyhow::Result<Result<Vec<ScopeDerivationParent>, permissions_types::PermissionError>>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
+    if decided.len() != handles.len() {
+        let last_replayed = with_import_access(accessor, |mut access| {
+            access.get().state.replay_state.last_replayed_index()
+        });
+        return Err(WorkerExecutorError::unexpected_oplog_entry(
+            last_replayed,
+            format!("a derive-scope decision for {} parents", decided.len()),
+            format!("a derive-scope decision for {} parents", handles.len()),
+        )
+        .into());
+    }
+    let mut parents = Vec::with_capacity(handles.len());
+    for (handle, decided) in handles.iter().zip(decided) {
+        match decided {
+            DecidedScopeParent::Scope(card) => parents.push(ScopeDerivationParent::scope(&card)),
+            DecidedScopeParent::Refused(error) => {
+                return Ok(Err(permission_error_from_serializable(error)));
+            }
+            DecidedScopeParent::Persistent(wallet_card) => {
+                let (snapshot, cached) = match handle {
+                    ScopeParentHandle::Persistent { snapshot, cached } => {
+                        (snapshot.clone(), cached.clone())
+                    }
+                    ScopeParentHandle::Scope { .. } => {
+                        return Ok(Err(invalid_handle_permission_error(
+                            scope_card_snapshot_error(),
+                        )));
+                    }
+                    ScopeParentHandle::Invalid(error) => {
+                        return Ok(Err(invalid_handle_permission_error(error.clone())));
+                    }
+                };
+                delivery.settle()?;
+                let (resolved, liveness_delivery) = resolve_permission_card_access(
+                    accessor,
+                    call.call_invocation_id,
+                    snapshot,
+                    cached,
+                )
+                .await?;
+                delivery.keep(liveness_delivery)?;
+                let resolved = match resolved {
+                    Ok(resolved) => resolved,
+                    Err(error) => return Ok(Err(error)),
+                };
+                match persistent_scope_parent_from_wallet(
+                    wallet_card.as_slice(),
+                    &resolved,
+                    &call.context,
+                ) {
+                    Ok(parent) => parents.push(parent),
+                    Err(error) => return Ok(Err(error)),
+                }
+            }
+        }
+    }
+    Ok(Ok(parents))
+}
+
+/// The guest handle of a scope card that `derive-scope` minted for the invocation
+/// `invocation_key`. It is held only while the delivering code is still attributed to that open
+/// invocation and the call's handle reservation still stands: no root of the card was revoked,
+/// and the invocation's scope was not cleared or replaced, since the import was called.
+/// Otherwise the guest receives it retired.
+fn push_scope_card<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    card: ScopeCard,
+    invocation_key: golem_common::model::InvocationId,
+    lineage: BTreeSet<CardId>,
+    reservation: Option<ScopeHandleReservation>,
+) -> anyhow::Result<Resource<PermissionCardHandleRep>> {
+    let held = ctx.state.attributed_to_open_invocation(invocation_key)
+        && reservation.is_some_and(|reservation| {
+            ctx.state
+                .authority_mut()
+                .take_scope_handle_reservation(reservation)
+        });
+    let root_card_ids = card.root_card_ids.clone();
+    let mut entry = PermissionCardEntry::from_scope(card, invocation_key, lineage);
+    if !held {
+        entry.retire();
+    }
+    let handle = ctx.table().push(PermissionCardHandleRep::new(entry))?;
+    if held {
+        ctx.state
+            .authority_mut()
+            .hold_scope_handle(handle.rep(), root_card_ids);
+    }
+    Ok(handle)
+}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> permissions_derive::HostWithStore<U>
+    for HasSelf<DurableWorkerCtx<Ctx>>
+{
+    /// Normalizes tool grants in recorded `get-tool` calls, decides in a recorded call, resolves
+    /// the parent's liveness, then creates the card. Every call settles without a guest
+    /// observation except the one whose result ends the operation.
     async fn derive(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         parent: Resource<PermissionCardHandleRep>,
         mut lower_positive_to_retain: Vec<permissions_types::PatternGrant>,
         mut lower_negative_to_add: Vec<permissions_types::PatternGrant>,
@@ -506,90 +724,150 @@ impl<Ctx: WorkerCtx> permissions_derive::Host for DurableWorkerCtx<Ctx> {
         lifespan: Option<permissions_types::Duration>,
     ) -> anyhow::Result<Result<permissions_types::PersistentCard, permissions_types::PermissionError>>
     {
-        DurabilityHost::observe_function_call(self, "golem::permissions::derive", "derive");
-
-        if let Err(error) = normalize_tool_grants(
-            self,
-            [
-                &mut lower_positive_to_retain,
-                &mut lower_negative_to_add,
-                &mut upper_positive_to_retain,
-                &mut upper_negative_to_add,
-            ],
-        )
-        .await?
-        {
-            return Ok(Err(error));
-        }
-        async {
-            // A template parent must be in the caller's wallet, so the decision records the
-            // wallet's copy of the parent card.
-            let parent_card_id = handle_card_id(self, &parent);
-            let wallet_parent = match record_card_decision::<
-                _,
-                GolemPermissionsDeriveDecision,
-                Option<StoredCard>,
-                _,
-            >(
-                self,
-                parent_card_id.into_iter().collect(),
-                async |ctx| {
-                    Ok(ctx
-                        .with_agent_authority_at_boundary(|ctx| {
-                            ensure_card_permission(
-                                ctx,
-                                CardVerb::Derive,
-                                CardResourcePattern::Any,
-                            )?;
-                            Ok(parent_card_id.and_then(|card_id| {
-                                ctx.agent_wallet_cards_snapshot()
-                                    .into_iter()
-                                    .find(|card| card.card_id().0 == card_id)
-                            }))
-                        })
-                        .await?)
-                },
+        let call_invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (card, call) = with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            DurabilityHost::observe_function_call(ctx, "golem::permissions::derive", "derive");
+            (
+                handle_card(ctx, &parent),
+                DerivationCall::capture(ctx, call_invocation_id),
             )
-            .await?
-            {
-                Ok(wallet_parent) => wallet_parent,
-                Err(error) => return Ok(Err(error)),
-            };
-            let wallet = Vec::from_iter(wallet_parent);
-            let context = caller_monomorphization_context(self);
-            let parent = match resolve_permission_card_handle(self, &parent)
-                .await?
-                .and_then(|parent| parent.into_persistent("derive"))
-            {
-                Ok(parent) => parent,
-                Err(error) => return Ok(Err(error)),
-            };
-            let (parent, source) = match parent {
-                StoredCard::Concrete(parent) => (parent, PersistentDerivationSource::ExplicitCard),
-                template @ StoredCard::Polymorphic(_) => {
-                    match wallet_parent_for_agent(&wallet, &template, &context) {
-                        Ok(parent) => (parent, PersistentDerivationSource::ExplicitTemplateCard),
-                        Err(error) => return Ok(Err(error)),
+        });
+        let (result, delivery) =
+            retained_access(accessor, "permission-card derivation", move |accessor| {
+                Box::pin(async move {
+                    let mut delivery = OperationDelivery::default();
+                    let outcome = async {
+                        if let Err(error) = normalize_tool_grants_access(
+                            accessor,
+                            call.call_invocation_id,
+                            &mut delivery,
+                            [
+                                &mut lower_positive_to_retain,
+                                &mut lower_negative_to_add,
+                                &mut upper_positive_to_retain,
+                                &mut upper_negative_to_add,
+                            ],
+                        )
+                        .await?
+                        {
+                            return anyhow::Ok(Err(error));
+                        }
+                        // A template parent must be in the caller's wallet, so the decision records the
+                        // wallet's copy of the parent card.
+                        let parent_card_id = card.as_ref().ok().map(HandleCard::card_id);
+                        delivery.settle()?;
+                        let (decided, decision_delivery) = record_card_decision_access::<
+                            _,
+                            _,
+                            GolemPermissionsDeriveDecision,
+                            Option<StoredCard>,
+                            _,
+                        >(
+                            accessor,
+                            call.call_invocation_id,
+                            call.invocation_id,
+                            parent_card_id.into_iter().collect(),
+                            move |accessor| {
+                                Box::pin(async move {
+                                    let mut context =
+                                        AccessorContext::new(accessor, accessor.getter());
+                                    Ok(with_agent_authority_at_boundary_initiation(
+                                        &mut InlineInitiationAccess::new(&mut context),
+                                        move |ctx| {
+                                            ensure_card_permission(
+                                                ctx,
+                                                CardVerb::Derive,
+                                                CardResourcePattern::Any,
+                                            )?;
+                                            Ok(parent_card_id.and_then(|card_id| {
+                                                ctx.agent_wallet_cards_snapshot()
+                                                    .into_iter()
+                                                    .find(|card| card.card_id().0 == card_id)
+                                            }))
+                                        },
+                                    )
+                                    .await?)
+                                })
+                            },
+                        )
+                        .await?;
+                        delivery.keep(decision_delivery)?;
+                        let wallet = match decided {
+                            Ok(wallet_parent) => Vec::from_iter(wallet_parent),
+                            Err(error) => return anyhow::Ok(Err(error)),
+                        };
+                        let (snapshot, cached) = match card {
+                            Err(error) => {
+                                return anyhow::Ok(Err(invalid_handle_permission_error(error)));
+                            }
+                            Ok(HandleCard::Scope(_)) => {
+                                return anyhow::Ok(Err(scope_card_operation_error("derive")));
+                            }
+                            Ok(HandleCard::Persistent { snapshot, cached }) => (snapshot, cached),
+                        };
+                        delivery.settle()?;
+                        let (resolved, liveness_delivery) = resolve_permission_card_access(
+                            accessor,
+                            call.call_invocation_id,
+                            snapshot,
+                            cached,
+                        )
+                        .await?;
+                        delivery.keep(liveness_delivery)?;
+                        let (parent, source) = match resolved {
+                            Ok(StoredCard::Concrete(parent)) => {
+                                (parent, PersistentDerivationSource::ExplicitCard)
+                            }
+                            Ok(template @ StoredCard::Polymorphic(_)) => {
+                                match wallet_parent_for_agent(&wallet, &template, &call.context) {
+                                    Ok(parent) => {
+                                        (parent, PersistentDerivationSource::ExplicitTemplateCard)
+                                    }
+                                    Err(error) => return anyhow::Ok(Err(error)),
+                                }
+                            }
+                            Err(error) => return anyhow::Ok(Err(error)),
+                        };
+                        let grants = match derive_grant_sets(
+                            &parent,
+                            &lower_positive_to_retain,
+                            &lower_negative_to_add,
+                            &upper_positive_to_retain,
+                            &upper_negative_to_add,
+                        ) {
+                            Ok(grants) => grants,
+                            Err(error) => return anyhow::Ok(Err(error)),
+                        };
+                        let created = derive_and_persist_card_access(
+                            accessor,
+                            &call,
+                            &mut delivery,
+                            &parent,
+                            grants,
+                            lifespan.as_ref(),
+                            source,
+                        )
+                        .await?;
+                        anyhow::Ok(created)
                     }
-                }
-            };
-            let grants = match derive_grant_sets(
-                &parent,
-                &lower_positive_to_retain,
-                &lower_negative_to_add,
-                &upper_positive_to_retain,
-                &upper_negative_to_add,
-            ) {
-                Ok(grants) => grants,
-                Err(error) => return Ok(Err(error)),
-            };
-            derive_and_persist_card(self, &parent, grants, lifespan.as_ref(), source).await
-        }
-        .await
+                    .await;
+                    delivery.finish(outcome)
+                })
+            })
+            .await?;
+        delivery
+            .deliver(accessor, move |ctx| match result {
+                Ok(created) => Ok(Ok(push_persistent_card(ctx, created)?)),
+                Err(error) => Ok(Err(error)),
+            })
+            .await
     }
 
+    /// Normalizes tool grants in recorded `get-tool` calls, selects the wallet parent in a
+    /// recorded decision, then creates the card.
     async fn derive_from_wallet(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         mut lower_positive: Vec<permissions_types::PatternGrant>,
         mut lower_negative: Vec<permissions_types::PatternGrant>,
         mut upper_positive: Vec<permissions_types::PatternGrant>,
@@ -597,71 +875,121 @@ impl<Ctx: WorkerCtx> permissions_derive::Host for DurableWorkerCtx<Ctx> {
         lifespan: Option<permissions_types::Duration>,
     ) -> anyhow::Result<Result<permissions_types::PersistentCard, permissions_types::PermissionError>>
     {
-        DurabilityHost::observe_function_call(
-            self,
-            "golem::permissions::derive",
-            "derive-from-wallet",
-        );
-
-        if let Err(error) = normalize_tool_grants(
-            self,
-            [
-                &mut lower_positive,
-                &mut lower_negative,
-                &mut upper_positive,
-                &mut upper_negative,
-            ],
-        )
-        .await?
-        {
-            return Ok(Err(error));
-        }
-        async {
-            let grants = match parse_derived_grant_sets(
-                &lower_positive,
-                &lower_negative,
-                &upper_positive,
-                &upper_negative,
-            ) {
-                Ok(grants) => grants,
-                Err(error) => return Ok(Err(error)),
-            };
-            let parent = match record_card_decision::<
-                _,
-                GolemPermissionsDeriveFromWalletDecision,
-                Card,
-                _,
-            >(self, Vec::new(), async |ctx| {
-                Ok(ctx
-                    .with_agent_authority_at_boundary(|ctx| {
-                        ensure_card_permission(ctx, CardVerb::Derive, CardResourcePattern::Any)?;
-                        select_wallet_derivation_parent(
-                            &ctx.agent_wallet_cards_snapshot(),
-                            &caller_monomorphization_context(ctx),
-                            &grants,
+        let call_invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let call = with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            DurabilityHost::observe_function_call(
+                ctx,
+                "golem::permissions::derive",
+                "derive-from-wallet",
+            );
+            DerivationCall::capture(ctx, call_invocation_id)
+        });
+        let (result, delivery) = retained_access(
+            accessor,
+            "permission-card wallet derivation",
+            move |accessor| {
+                Box::pin(async move {
+                    let mut delivery = OperationDelivery::default();
+                    let outcome = async {
+                        if let Err(error) = normalize_tool_grants_access(
+                            accessor,
+                            call.call_invocation_id,
+                            &mut delivery,
+                            [
+                                &mut lower_positive,
+                                &mut lower_negative,
+                                &mut upper_positive,
+                                &mut upper_negative,
+                            ],
                         )
-                    })
-                    .await?)
+                        .await?
+                        {
+                            return anyhow::Ok(Err(error));
+                        }
+                        let grants = match parse_derived_grant_sets(
+                            &lower_positive,
+                            &lower_negative,
+                            &upper_positive,
+                            &upper_negative,
+                        ) {
+                            Ok(grants) => grants,
+                            Err(error) => return anyhow::Ok(Err(error)),
+                        };
+                        let decision_grants = grants.clone();
+                        delivery.settle()?;
+                        let (decided, decision_delivery) = record_card_decision_access::<
+                            _,
+                            _,
+                            GolemPermissionsDeriveFromWalletDecision,
+                            Card,
+                            _,
+                        >(
+                            accessor,
+                            call.call_invocation_id,
+                            call.invocation_id,
+                            Vec::new(),
+                            move |accessor| {
+                                Box::pin(async move {
+                                    let mut context =
+                                        AccessorContext::new(accessor, accessor.getter());
+                                    Ok(with_agent_authority_at_boundary_initiation(
+                                        &mut InlineInitiationAccess::new(&mut context),
+                                        move |ctx| {
+                                            ensure_card_permission(
+                                                ctx,
+                                                CardVerb::Derive,
+                                                CardResourcePattern::Any,
+                                            )?;
+                                            select_wallet_derivation_parent(
+                                                &ctx.agent_wallet_cards_snapshot(),
+                                                &caller_monomorphization_context(ctx),
+                                                &decision_grants,
+                                            )
+                                        },
+                                    )
+                                    .await?)
+                                })
+                            },
+                        )
+                        .await?;
+                        delivery.keep(decision_delivery)?;
+                        let parent = match decided {
+                            Ok(parent) => parent,
+                            Err(error) => return anyhow::Ok(Err(error)),
+                        };
+                        let created = derive_and_persist_card_access(
+                            accessor,
+                            &call,
+                            &mut delivery,
+                            &parent,
+                            grants,
+                            lifespan.as_ref(),
+                            PersistentDerivationSource::Wallet,
+                        )
+                        .await?;
+                        anyhow::Ok(created)
+                    }
+                    .await;
+                    delivery.finish(outcome)
+                })
+            },
+        )
+        .await?;
+        delivery
+            .deliver(accessor, move |ctx| match result {
+                Ok(created) => Ok(Ok(push_persistent_card(ctx, created)?)),
+                Err(error) => Ok(Err(error)),
             })
-            .await?
-            {
-                Ok(parent) => parent,
-                Err(error) => return Ok(Err(error)),
-            };
-            derive_and_persist_card(
-                self,
-                &parent,
-                grants,
-                lifespan.as_ref(),
-                PersistentDerivationSource::Wallet,
-            )
             .await
-        }
-        .await
     }
 
+    /// Normalizes tool grants in recorded `get-tool` calls, decides every parent in a recorded
+    /// call, then resolves the liveness of each persistent parent. The scope card's mint ordinal
+    /// is reserved when the import is called, so concurrent derivations of one invocation mint
+    /// distinct cards.
     async fn derive_scope(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         parents: Vec<Resource<PermissionCardHandleRep>>,
         mut lower_positive: Vec<permissions_types::PatternGrant>,
         mut lower_negative: Vec<permissions_types::PatternGrant>,
@@ -669,101 +997,178 @@ impl<Ctx: WorkerCtx> permissions_derive::Host for DurableWorkerCtx<Ctx> {
         mut upper_negative: Vec<permissions_types::PatternGrant>,
     ) -> anyhow::Result<Result<Resource<PermissionCardHandleRep>, permissions_types::PermissionError>>
     {
-        DurabilityHost::observe_function_call(self, "golem::permissions::derive", "derive-scope");
-
-        if let Err(error) = normalize_tool_grants(
-            self,
-            [
-                &mut lower_positive,
-                &mut lower_negative,
-                &mut upper_positive,
-                &mut upper_negative,
-            ],
-        )
-        .await?
-        {
-            return Ok(Err(error));
-        }
-        // An unusable parent handle is refused by the decision below.
-        let lineage = parents
-            .iter()
-            .flat_map(|parent| {
-                permission_card_scope_lineage_of_child(self, parent).unwrap_or_default()
-            })
-            .collect::<BTreeSet<_>>();
-        let card_ids = parents
-            .iter()
-            .filter_map(|parent| handle_card_id(self, parent))
-            .collect();
-        let decided = match record_card_decision::<
-            _,
-            GolemPermissionsDeriveScopeDecision,
-            Vec<DecidedScopeParent>,
-            _,
-        >(self, card_ids, async |ctx| {
-            Ok(ctx
-                .with_agent_authority_at_boundary(|ctx| {
-                    ensure_card_permission(ctx, CardVerb::Derive, CardResourcePattern::Any)?;
-                    let invocation_key =
-                        ctx.state.get_current_idempotency_key().ok_or_else(|| {
-                            permissions_types::PermissionError::NotPermitted(
-                                "derive-scope requires an active invocation".to_string(),
-                            )
-                        })?;
-                    let wallet = ctx.agent_wallet_cards_snapshot();
-                    Ok(parents
+        let call_invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (handles, call, ordinal, reservation) = with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            DurabilityHost::observe_function_call(
+                ctx,
+                "golem::permissions::derive",
+                "derive-scope",
+            );
+            let handles = parents
+                .iter()
+                .map(|parent| ScopeParentHandle::capture(ctx, parent))
+                .collect::<Vec<_>>();
+            let ordinal = ctx.state.invocation_state().scope_card_mint_ordinal;
+            let reserved = ordinal.checked_add(1).map(|next| {
+                ctx.state.invocation_state_mut().scope_card_mint_ordinal = next;
+                ordinal
+            });
+            let call = DerivationCall::capture(ctx, call_invocation_id);
+            let reservation = call
+                .invocation_key
+                .filter(|key| ctx.state.attributed_to_open_invocation(*key))
+                .map(|_| {
+                    let root_card_ids = handles
                         .iter()
-                        .map(|parent| {
-                            decide_scope_derivation_parent(ctx, &wallet, parent, &invocation_key)
-                        })
-                        .collect())
+                        .flat_map(ScopeParentHandle::root_card_ids)
+                        .collect();
+                    ctx.state
+                        .authority_mut()
+                        .reserve_scope_handle(root_card_ids)
+                });
+            (handles, call, reserved, reservation)
+        });
+        let (result, delivery) = retained_access(
+            accessor,
+            "permission scope-card derivation",
+            move |accessor| {
+                Box::pin(async move {
+                    let mut delivery = OperationDelivery::default();
+                    let outcome = async {
+                        if let Err(error) = normalize_tool_grants_access(
+                            accessor,
+                            call.call_invocation_id,
+                            &mut delivery,
+                            [
+                                &mut lower_positive,
+                                &mut lower_negative,
+                                &mut upper_positive,
+                                &mut upper_negative,
+                            ],
+                        )
+                        .await?
+                        {
+                            return anyhow::Ok(Err(error));
+                        }
+                        // An unusable parent handle is refused by the decision below.
+                        let lineage = handles
+                            .iter()
+                            .flat_map(ScopeParentHandle::lineage_of_child)
+                            .collect::<BTreeSet<_>>();
+                        let card_ids = handles
+                            .iter()
+                            .filter_map(ScopeParentHandle::card_id)
+                            .collect();
+                        let handles = std::sync::Arc::new(handles);
+                        let decision_handles = handles.clone();
+                        let invocation_key = call.invocation_key;
+                        delivery.settle()?;
+                        let (decided, decision_delivery) = record_card_decision_access::<
+                            _,
+                            _,
+                            GolemPermissionsDeriveScopeDecision,
+                            Vec<DecidedScopeParent>,
+                            _,
+                        >(
+                            accessor,
+                            call.call_invocation_id,
+                            call.invocation_id,
+                            card_ids,
+                            move |accessor| {
+                                Box::pin(async move {
+                                    let mut context =
+                                        AccessorContext::new(accessor, accessor.getter());
+                                    Ok(with_agent_authority_at_boundary_initiation(
+                                        &mut InlineInitiationAccess::new(&mut context),
+                                        move |ctx| {
+                                            ensure_card_permission(
+                                                ctx,
+                                                CardVerb::Derive,
+                                                CardResourcePattern::Any,
+                                            )?;
+                                            let invocation_key = invocation_key.ok_or_else(|| {
+                                            permissions_types::PermissionError::NotPermitted(
+                                                "derive-scope requires an active invocation"
+                                                    .to_string(),
+                                            )
+                                        })?;
+                                            let wallet = ctx.agent_wallet_cards_snapshot();
+                                            Ok(decision_handles
+                                                .iter()
+                                                .map(|parent| {
+                                                    decide_scope_derivation_parent(
+                                                        ctx,
+                                                        &wallet,
+                                                        parent,
+                                                        &invocation_key,
+                                                    )
+                                                })
+                                                .collect())
+                                        },
+                                    )
+                                    .await?)
+                                })
+                            },
+                        )
+                        .await?;
+                        delivery.keep(decision_delivery)?;
+                        let decided = match decided {
+                            Ok(decided) => decided,
+                            Err(error) => return anyhow::Ok(Err(error)),
+                        };
+                        let invocation_key = invocation_key
+                            .ok_or_else(|| anyhow!("derive-scope requires an active invocation"))?;
+                        let parents = match resolve_scope_derivation_parents_access(
+                            accessor,
+                            &call,
+                            &mut delivery,
+                            &handles,
+                            decided,
+                        )
+                        .await?
+                        {
+                            Ok(parents) => parents,
+                            Err(error) => return anyhow::Ok(Err(error)),
+                        };
+                        let card = (|| {
+                            let grants = parse_derived_grant_sets(
+                                &lower_positive,
+                                &lower_negative,
+                                &upper_positive,
+                                &upper_negative,
+                            )?;
+                            let ordinal = ordinal.ok_or_else(|| {
+                                permissions_types::PermissionError::NotPermitted(
+                                    "scope-card mint ordinal exhausted".to_string(),
+                                )
+                            })?;
+                            let scope_card_id = with_import_access(accessor, |mut access| {
+                                access.get().derive_scope_card_id(&invocation_key, ordinal)
+                            });
+                            build_scope_card(scope_card_id, &parents, grants)
+                        })();
+                        anyhow::Ok(card.map(|card| (card, invocation_key, lineage)))
+                    }
+                    .await;
+                    delivery.finish(outcome)
                 })
-                .await?)
-        })
-        .await?
-        {
-            Ok(decided) => decided,
-            Err(error) => return Ok(Err(error)),
-        };
-        let invocation_key = self
-            .state
-            .get_current_idempotency_key()
-            .ok_or_else(|| anyhow!("derive-scope requires an active invocation"))?;
-        let context = caller_monomorphization_context(self);
-        let parents =
-            match resolve_scope_derivation_parents(self, &context, &parents, decided).await? {
-                Ok(parents) => parents,
-                Err(error) => return Ok(Err(error)),
-            };
-        let result = (|| {
-            let grants = parse_derived_grant_sets(
-                &lower_positive,
-                &lower_negative,
-                &upper_positive,
-                &upper_negative,
-            )?;
-            let ordinal = self.state.invocation_state().scope_card_mint_ordinal;
-            let next_ordinal = ordinal.checked_add(1).ok_or_else(|| {
-                permissions_types::PermissionError::NotPermitted(
-                    "scope-card mint ordinal exhausted".to_string(),
-                )
-            })?;
-            let scope_card_id = self.derive_scope_card_id(&invocation_key, ordinal);
-            let card = build_scope_card(scope_card_id, &parents, grants)?;
-            Ok((card, invocation_key, next_ordinal))
-        })();
-        let (card, invocation_key, next_ordinal) = match result {
-            Ok(result) => result,
-            Err(error) => return Ok(Err(error)),
-        };
-        let root_card_ids = card.root_card_ids.clone();
-        let handle = self.table().push(PermissionCardHandleRep::new(
-            PermissionCardEntry::from_scope(card, invocation_key, lineage),
-        ))?;
-        self.state
-            .authority_mut()
-            .hold_scope_handle(handle.rep(), root_card_ids);
-        self.state.invocation_state_mut().scope_card_mint_ordinal = next_ordinal;
-        Ok(Ok(handle))
+            },
+        )
+        .await?;
+        delivery
+            .deliver(accessor, move |ctx| match result {
+                Ok((card, invocation_key, lineage)) => Ok(Ok(push_scope_card(
+                    ctx,
+                    card,
+                    invocation_key,
+                    lineage,
+                    reservation,
+                )?)),
+                Err(error) => Ok(Err(error)),
+            })
+            .await
     }
 }
+
+impl<Ctx: WorkerCtx> permissions_derive::Host for DurableWorkerCtx<Ctx> {}

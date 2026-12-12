@@ -635,7 +635,8 @@ impl WalletBaseline {
 pub(crate) struct OwnerWallet {
     snapshot: ArcSwap<WalletSnapshot>,
     latest_replay: std::sync::Mutex<WalletReplayReceipt>,
-    /// Receipts and consumed IDs live until their primary invocation or entity body ends.
+    /// The audits of runtime-card creations. An entity body's audits live until the body ends; a
+    /// parent-less audit lives until an invocation close after its consumption.
     derivations: std::sync::Mutex<HashMap<CardId, ReplayDerivationEntry>>,
     entity_prefixes: std::sync::Mutex<HashMap<OplogIndex, Arc<EntityReplayWallet>>>,
     replay_published: AtomicBool,
@@ -1361,11 +1362,17 @@ impl OwnerWallet {
         Ok(())
     }
 
+    /// Removes the consumed audits that have no entity parent. Audits are keyed by their card id,
+    /// which is unique to one runtime-card creation. A parent-less `CardDerived` cannot be
+    /// attributed to its invocation, so a close removes only consumed audits: an unconsumed one
+    /// can still belong to an overlapping invocation that has not reached its creation yet. A
+    /// consumed audit stays until the next close, so a second consumption or a duplicate audit of
+    /// its card is still refused.
     pub(crate) fn finish_replayed_invocation(&self) {
         self.derivations
             .lock()
             .unwrap()
-            .retain(|_, entry| entry.parent.is_some());
+            .retain(|_, entry| entry.parent.is_some() || entry.evidence.is_some());
     }
 
     pub(crate) fn finish_replayed_entity(&self, start_index: OplogIndex) {

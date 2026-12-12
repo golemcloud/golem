@@ -125,6 +125,7 @@ impl HookEffectImpl {
             }
             "card" => {
                 permissions::derive_from_wallet(&Bounds::default(), None)
+                    .await
                     .map_err(|error| format!("{error:?}"))?;
             }
             "tcp" => {

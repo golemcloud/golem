@@ -94,7 +94,19 @@ object PermissionsApiSpec extends ZIOSpecDefault {
     }
   }
 
-  private val asyncImports = Set("id", "parents", "expiresAt", "inspectCard", "selfWallet", "selfVersion")
+  private val asyncImports = Set(
+    "id",
+    "parents",
+    "expiresAt",
+    "inspectCard",
+    "selfWallet",
+    "selfVersion",
+    "derive",
+    "deriveFromWallet",
+    "deriveScope",
+    "revokeCard",
+    "installCard"
+  )
 
   private def await[A](future: => Future[A]): zio.Task[A] = zio.ZIO.fromFuture(_ => future)
 
@@ -270,36 +282,37 @@ object PermissionsApiSpec extends ZIOSpecDefault {
         card.toOption.collect { case PersistentCard.Concrete(value) => value }
       val parentRaw = host.rawCard("template")
       val parent    = template(parentRaw)
-      val derived   = concrete(parent.derive(Bounds(lowerPositive = List(inspectGrant)), Some(Lifespan(1.minute))))
-      val args      = host.args("derive")
       val revoking  = template(host.rawCard("revoking"))
-      val revoked   = revoking.revoke()
       val installed = template(host.rawCard("installed"))
-      val result    = installed.install(Holder.App(new java.util.UUID(1L, 2L)))
       val denied    = template(host.rawCard("install-denied"))
-      val refused   = denied.install(Holder.App(new java.util.UUID(1L, 2L)))
       val released  = template(host.rawCard("released"))
       released.release()
       released.release()
-      await(installed.inspect()).either.map { inspected =>
-        assertTrue(
-          derived.exists(_.isPresent),
-          derived.exists(_.toString == "PermissionCard(<opaque>)"),
-          args(0) eq parentRaw,
-          args(5).asInstanceOf[js.Dynamic].iso8601.asInstanceOf[String] == "PT60S",
-          parent.isPresent,
-          revoked == Left(PermissionError.CardRevoked("already revoked")),
-          !revoking.isPresent,
-          Try(revoking.revoke()).failed.toOption.exists(_.isInstanceOf[IllegalStateException]),
-          result == Right(()),
-          !installed.isPresent,
-          inspected.left.toOption.exists(_.isInstanceOf[IllegalStateException]),
-          refused == Left(PermissionError.NotPermitted("card:install missing")),
-          !denied.isPresent,
-          !released.isPresent,
-          host.disposed.toList == List("released")
-        )
-      }
+      for {
+        child     <- await(parent.derive(Bounds(lowerPositive = List(inspectGrant)), Some(Lifespan(1.minute))))
+        derived    = concrete(child)
+        args       = host.args("derive")
+        revoked   <- await(revoking.revoke())
+        result    <- await(installed.install(Holder.App(new java.util.UUID(1L, 2L))))
+        refused   <- await(denied.install(Holder.App(new java.util.UUID(1L, 2L))))
+        inspected <- await(installed.inspect()).either
+      } yield assertTrue(
+        derived.exists(_.isPresent),
+        derived.exists(_.toString == "PermissionCard(<opaque>)"),
+        args(0) eq parentRaw,
+        args(5).asInstanceOf[js.Dynamic].iso8601.asInstanceOf[String] == "PT60S",
+        parent.isPresent,
+        revoked == Left(PermissionError.CardRevoked("already revoked")),
+        !revoking.isPresent,
+        Try(revoking.revoke()).failed.toOption.exists(_.isInstanceOf[IllegalStateException]),
+        result == Right(()),
+        !installed.isPresent,
+        inspected.left.toOption.exists(_.isInstanceOf[IllegalStateException]),
+        refused == Left(PermissionError.NotPermitted("card:install missing")),
+        !denied.isPresent,
+        !released.isPresent,
+        host.disposed.toList == List("released")
+      )
     },
     test("derive sends retained and added grants in WIT order with the lifespan and keeps the parent") {
       val host        = new FakeHost
@@ -320,9 +333,12 @@ object PermissionsApiSpec extends ZIOSpecDefault {
         upperPositive = List(inspectGrant, deriveGrant),
         upperNegative = List(agentGrant)
       )
-      val derived = parentCard.derive(bounds, Some(Lifespan(90.5.seconds)))
-      val args    = host.args("derive")
-      assertTrue(
+      for {
+        derived  <- await(parentCard.derive(bounds, Some(Lifespan(90.5.seconds))))
+        args      = host.args("derive")
+        _        <- await(parentCard.derive(Bounds.empty))
+        unbounded = host.args("derive")(5)
+      } yield assertTrue(
         derived.isRight,
         derived.toOption.get.isPresent,
         parentCard.isPresent,
@@ -332,7 +348,7 @@ object PermissionsApiSpec extends ZIOSpecDefault {
         grantNames(args(3)) == List("card:inspect:*", "card:derive:*"),
         grantNames(args(4)) == List("agent:invoke:Target"),
         args(5).asInstanceOf[js.Dynamic].iso8601.asInstanceOf[String] == "PT90.5S",
-        js.isUndefined { parentCard.derive(Bounds.empty); host.args("derive")(5) }
+        js.isUndefined(unbounded)
       )
     },
     test("persistent derivation uses the host tag without inspecting or inferring from bounds") {
@@ -342,23 +358,27 @@ object PermissionsApiSpec extends ZIOSpecDefault {
         .on("derive")(_ => walletEntry(tag, host.rawCard("child")))
         .on("deriveFromWallet")(_ => walletEntry(tag, host.rawCard("wallet-child")))
         .install()
-      val parent         = card(host.rawCard("parent"))
-      val templateChild  = parent.derive(Bounds.empty).toOption.get
-      val walletTemplate = PermissionsApi.deriveFromWallet(Bounds.empty).toOption.get
-      tag = "concrete"
-      val concreteChild  = parent.derive(Bounds(lowerPositive = List(toolGrant.copy(owner = "?agent")))).toOption.get
-      val walletConcrete = PermissionsApi.deriveFromWallet(Bounds.empty).toOption.get
-      val parentPresent  = parent.isPresent
-      val observed       = assertTrue(
-        templateChild.isInstanceOf[PersistentCard.Template],
-        walletTemplate.isInstanceOf[PersistentCard.Template],
-        concreteChild.isInstanceOf[PersistentCard.Concrete],
-        walletConcrete.isInstanceOf[PersistentCard.Concrete],
-        host.count("inspectCard") == 0,
-        parentPresent
-      )
-      List(templateChild, walletTemplate, concreteChild, walletConcrete, parent).foreach(_.release())
-      observed
+      val parent = card(host.rawCard("parent"))
+      for {
+        templateChild  <- await(parent.derive(Bounds.empty)).map(_.toOption.get)
+        walletTemplate <- await(PermissionsApi.deriveFromWallet(Bounds.empty)).map(_.toOption.get)
+        _               = { tag = "concrete" }
+        concreteChild  <- await(parent.derive(Bounds(lowerPositive = List(toolGrant.copy(owner = "?agent")))))
+                           .map(_.toOption.get)
+        walletConcrete <- await(PermissionsApi.deriveFromWallet(Bounds.empty)).map(_.toOption.get)
+      } yield {
+        val parentPresent = parent.isPresent
+        val observed      = assertTrue(
+          templateChild.isInstanceOf[PersistentCard.Template],
+          walletTemplate.isInstanceOf[PersistentCard.Template],
+          concreteChild.isInstanceOf[PersistentCard.Concrete],
+          walletConcrete.isInstanceOf[PersistentCard.Concrete],
+          host.count("inspectCard") == 0,
+          parentPresent
+        )
+        List(templateChild, walletTemplate, concreteChild, walletConcrete, parent).foreach(_.release())
+        observed
+      }
     },
     test("persistent card codecs retain the case and the affine payload") {
       val host   = new FakeHost
@@ -422,10 +442,10 @@ object PermissionsApiSpec extends ZIOSpecDefault {
           else throwJs(js.Dynamic.newInstance(js.Dynamic.global.Error)("trap"))
         )
         .install()
-      val denied   = PermissionsApi.deriveFromWallet(Bounds(lowerPositive = List(inspectGrant)))
       val unknown  = Try(PermissionsApi.validateGrant(inspectGrant))
       val wrongVal = PermissionError.fromJs(js.Dynamic.literal(tag = "not-permitted", `val` = 3))
       for {
+        denied    <- await(PermissionsApi.deriveFromWallet(Bounds(lowerPositive = List(inspectGrant))))
         trapped   <- await(card(host.rawCard("c")).inspect()).either
         inspected <- await(card(host.rawCard("denied")).inspect())
       } yield assertTrue(
@@ -446,23 +466,25 @@ object PermissionsApiSpec extends ZIOSpecDefault {
         )
         .on("id")(_ => cardIdJs(1, 1))
         .install()
-      val ok           = card(host.rawCard("ok"))
-      val failed       = card(host.rawCard("failed"))
-      val okResult     = ok.revoke()
-      val failedResult = failed.revoke()
-      val reuseRevoke  = Try(ok.revoke())
-      await(failed.id).either.map { reuseId =>
-        assertTrue(
-          okResult == Right(3L),
-          failedResult == Left(PermissionError.CardRevoked("already revoked")),
-          !ok.isPresent,
-          !failed.isPresent,
-          reuseId.left.toOption.exists(_.isInstanceOf[IllegalStateException]),
-          reuseRevoke.failed.toOption.exists(_.isInstanceOf[IllegalStateException]),
-          host.count("revokeCard") == 2,
-          host.count("id") == 0
-        )
-      }
+      val ok            = card(host.rawCard("ok"))
+      val failed        = card(host.rawCard("failed"))
+      val pendingOk     = ok.revoke()
+      val pendingFailed = failed.revoke()
+      val movedAtCall   = !ok.isPresent && !failed.isPresent
+      val reuseRevoke   = Try(ok.revoke())
+      for {
+        okResult     <- await(pendingOk)
+        failedResult <- await(pendingFailed)
+        reuseId      <- await(failed.id).either
+      } yield assertTrue(
+        okResult == Right(3L),
+        failedResult == Left(PermissionError.CardRevoked("already revoked")),
+        movedAtCall,
+        reuseId.left.toOption.exists(_.isInstanceOf[IllegalStateException]),
+        reuseRevoke.failed.toOption.exists(_.isInstanceOf[IllegalStateException]),
+        host.count("revokeCard") == 2,
+        host.count("id") == 0
+      )
     },
     test("install sends the holder variant and maps a recipient mismatch") {
       val host = new FakeHost
@@ -473,15 +495,16 @@ object PermissionsApiSpec extends ZIOSpecDefault {
           else js.undefined
         )
         .install()
-      val target      = golem.AgentId(new java.util.UUID(7L, 8L))
-      val agentCard   = card(host.rawCard("a"))
-      val agentResult = agentCard.install(Holder.Agent(target))
-      val agentArgs   = host.args("installCard")
-      val appCard     = card(host.rawCard("b"))
-      val appResult   = appCard.install(Holder.App(new java.util.UUID(5L, 6L)))
-      val appArgs     = host.args("installCard")
-      val holder      = agentArgs(1).asInstanceOf[js.Dynamic]
-      assertTrue(
+      val target    = golem.AgentId(new java.util.UUID(7L, 8L))
+      val agentCard = card(host.rawCard("a"))
+      val appCard   = card(host.rawCard("b"))
+      for {
+        agentResult <- await(agentCard.install(Holder.Agent(target)))
+        agentArgs    = host.args("installCard")
+        appResult   <- await(appCard.install(Holder.App(new java.util.UUID(5L, 6L))))
+        appArgs      = host.args("installCard")
+        holder       = agentArgs(1).asInstanceOf[js.Dynamic]
+      } yield assertTrue(
         agentResult == Left(PermissionError.InstallRecipientMismatch("card recipient is another agent")),
         !agentCard.isPresent,
         holder.`val`.uuid.highBits.toString == "7",
@@ -515,19 +538,52 @@ object PermissionsApiSpec extends ZIOSpecDefault {
       val blockedRevoke  = Try(held.revoke())
       val blockedRelease = Try(held.release())
       val stillPresent   = held.isPresent
-      await(pending).map { _ =>
-        val revoked = held.revoke()
-        assertTrue(
-          blockedRevoke.failed.toOption.exists(_.getMessage.contains("borrowed by a pending host call")),
-          blockedRelease.failed.toOption.exists(_.getMessage.contains("borrowed by a pending host call")),
-          stillPresent,
-          host.count("id") == 1,
-          revoked == Right(1L),
-          !held.isPresent,
-          host.count("revokeCard") == 1,
-          host.disposed.isEmpty
-        )
-      }
+      for {
+        _       <- await(pending)
+        revoked <- await(held.revoke())
+      } yield assertTrue(
+        blockedRevoke.failed.toOption.exists(_.getMessage.contains("borrowed by a pending host call")),
+        blockedRelease.failed.toOption.exists(_.getMessage.contains("borrowed by a pending host call")),
+        stillPresent,
+        host.count("id") == 1,
+        revoked == Right(1L),
+        !held.isPresent,
+        host.count("revokeCard") == 1,
+        host.disposed.isEmpty
+      )
+    },
+    test("pending derivations keep their parents in place until they complete") {
+      val host = new FakeHost
+      host
+        .on("derive")(_ => js.Dynamic.literal(tag = "concrete", `val` = host.rawCard("child")))
+        .on("deriveScope")(_ => host.rawCard("scope"))
+        .on("revokeCard")(_ => 1)
+        .on("installCard")(_ => js.undefined)
+        .install()
+      val parent        = card(host.rawCard("parent"))
+      val other         = card(host.rawCard("other"))
+      val pendingChild  = parent.derive(Bounds.empty)
+      val pendingScope  = PermissionsApi.deriveScope(List(parent, other), Bounds.empty)
+      val target        = Holder.Agent(golem.AgentId(new java.util.UUID(7L, 8L)))
+      val blockedRevoke = Try(parent.revoke())
+      val blockedMove   = Try(other.install(target))
+      val stillPresent  = parent.isPresent && other.isPresent
+      for {
+        child   <- await(pendingChild)
+        scope   <- await(pendingScope)
+        revoked <- await(parent.revoke())
+        moved   <- await(other.install(target))
+      } yield assertTrue(
+        blockedRevoke.failed.toOption.exists(_.getMessage.contains("borrowed by a pending host call")),
+        blockedMove.failed.toOption.exists(_.getMessage.contains("borrowed by a pending host call")),
+        stillPresent,
+        child.isRight,
+        scope.isRight,
+        revoked == Right(1L),
+        moved == Right(()),
+        host.count("revokeCard") == 1,
+        host.count("installCard") == 1
+      )
     },
     test("deriveScope returns a scope card, borrows persistent and scope parents in order, rejects a moved parent") {
       val host     = new FakeHost
@@ -541,16 +597,19 @@ object PermissionsApiSpec extends ZIOSpecDefault {
           if (scopes == 1) scopeRaw else host.rawCard(s"scope-$scopes")
         }
         .install()
-      val first      = card(a)
-      val second     = card(b)
-      val scope      = PermissionsApi.deriveScope(List(second, first), Bounds(lowerPositive = List(inspectGrant)))
-      val parents    = host.args("deriveScope")(0).asInstanceOf[js.Array[js.Any]]
-      val scopeCard  = scope.toOption.get
-      val nested     = PermissionsApi.deriveScope(List(scopeCard, second), Bounds.empty)
-      val nestedArgs = host.args("deriveScope")(0).asInstanceOf[js.Array[js.Any]]
-      first.release()
-      val moved = Try(PermissionsApi.deriveScope(List(second, first), Bounds.empty))
-      assertTrue(
+      val first  = card(a)
+      val second = card(b)
+      for {
+        scope     <- await(PermissionsApi.deriveScope(List(second, first), Bounds(lowerPositive = List(inspectGrant))))
+        parents    = host.args("deriveScope")(0).asInstanceOf[js.Array[js.Any]]
+        scopeCard  = scope.toOption.get
+        nested    <- await(PermissionsApi.deriveScope(List(scopeCard, second), Bounds.empty))
+        nestedArgs = host.args("deriveScope")(0).asInstanceOf[js.Array[js.Any]]
+        _          = first.release()
+        moved     <- await(PermissionsApi.deriveScope(List(second, first), Bounds.empty)).either
+        // The borrow of the first parent ended when the second could not be borrowed.
+        released = Try(second.release())
+      } yield assertTrue(
         scope.isRight,
         scopeCard.isInstanceOf[ScopeCard],
         scopeCard.toString == "ScopeCard(<opaque>)",
@@ -561,8 +620,9 @@ object PermissionsApiSpec extends ZIOSpecDefault {
         nestedArgs(0) eq scopeRaw,
         nestedArgs(1) eq b,
         scopeCard.isPresent,
-        second.isPresent,
-        moved.failed.toOption.exists(_.isInstanceOf[IllegalStateException]),
+        moved.left.toOption.exists(_.isInstanceOf[IllegalStateException]),
+        released.isSuccess,
+        !second.isPresent,
         host.count("deriveScope") == 2
       )
     },

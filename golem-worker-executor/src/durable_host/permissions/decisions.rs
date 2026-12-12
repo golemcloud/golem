@@ -107,59 +107,11 @@ pub(super) fn permission_error_from_serializable(
 /// the attribution, the same way live and on replay; the fallback to the loop's invocation is not
 /// recorded, because the loop's key after a snapshot is random. Replay and repair fail when the
 /// recorded decision belongs to a different invocation than the one now asking for it.
-pub(super) async fn record_card_decision<Ctx, Pair, T, Decide>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    card_ids: Vec<Uuid>,
-    decide: Decide,
-) -> anyhow::Result<Result<T, permissions_types::PermissionError>>
-where
-    Ctx: WorkerCtx,
-    Pair: HostPayloadPair<
-            Req = HostRequestPermissionCardDecision,
-            Resp = HostResponsePermissionCardDecision,
-        >,
-    T: BinarySerializer + BinaryDeserializer,
-    Decide: AsyncFnOnce(
-        &mut DurableWorkerCtx<Ctx>,
-    ) -> anyhow::Result<Result<T, permissions_types::PermissionError>>,
-{
-    let invocation_id = ctx
-        .attribution
-        .resolve()
-        .and_then(|key| key.invocation_id());
-    let mut call = DurableCallSession::<Pair, NotCancellable>::start(
-        ctx,
-        HostRequestPermissionCardDecision {
-            invocation_id,
-            card_ids,
-        },
-        DurableFunctionType::ReadLocal,
-    )
-    .await?;
-    if !call.is_live() {
-        let recorded = match call.recorded_request(ctx).await {
-            Ok(recorded) => recorded,
-            Err(error) => return Err(call.trap(error)),
-        };
-        if recorded.invocation_id != invocation_id {
-            return Err(call.trap(decision_invocation_mismatch(
-                call.start_index(),
-                invocation_id,
-                recorded.invocation_id,
-            )));
-        }
-    }
-    let start_index = call.start_index();
-    let response = call
-        .run(ctx, async move |ctx| decision_response(decide(ctx).await?))
-        .await?;
-    decided_from_response(&ctx.state.owned_agent_id.agent_id, start_index, response)
-}
-
-/// [`record_card_decision`] for a guest import that runs in a Store task. `invocation_id` is the
-/// invocation that the import is attributed to, read when the import was called, and
-/// `call_invocation_id` the identity of the import's durable calls. The decision call's guest
-/// completion is returned for the caller to deliver, or to settle when the operation goes on.
+///
+/// The import runs in a Store task. `invocation_id` is the invocation that the import is
+/// attributed to, read when the import was called, and `call_invocation_id` the identity of the
+/// import's durable calls. The decision call's guest completion is returned for the caller to
+/// deliver, or to settle when the operation goes on.
 pub(super) async fn record_card_decision_access<U, Ctx, Pair, T, Decide>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     call_invocation_id: InvocationIdSource,

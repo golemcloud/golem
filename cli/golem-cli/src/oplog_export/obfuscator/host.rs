@@ -569,9 +569,6 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemPermissionsCardLiveness => {
             pair::<host_functions::GolemPermissionsCardLiveness>(Bare::Neither)
         }
-        HostFunctionName::GolemPermissionsInstallChildPersist => {
-            pair::<host_functions::GolemPermissionsInstallChildPersist>(Bare::Neither)
-        }
         HostFunctionName::GolemPermissionsInstallTransfer => {
             pair::<host_functions::GolemPermissionsInstallTransfer>(Bare::Neither)
         }

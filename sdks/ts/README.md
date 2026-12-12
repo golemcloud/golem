@@ -14,13 +14,16 @@ npx pnpm run test # or per package: Ex: cd packages/golem-ts-sdk && pnpm run tes
 
 ## Permission derivation
 
-`permissions.deriveFromWallet` and persistent-card `.derive` return
-`PermissionCard | PolymorphicPermissionCard`. The SDK preserves the host's result tag;
+`permissions.deriveFromWallet` and persistent-card `.derive` resolve to
+`Result<PermissionCard | PolymorphicPermissionCard, PermissionError>`. The SDK preserves the host's result tag;
 use `instanceof permissions.PermissionCard` or `instanceof permissions.PolymorphicPermissionCard`
 before sending a child through a kind-specific schema. Child slots name the eventual
 holder and the host validates them universally. Parent templates resolve in the caller's
 wallet. Slot tool owners do not resolve aliases using caller metadata.
 `permissions.deriveScope` remains concrete and rejects slots with `invalid-pattern`.
+The five derive, revoke and install operations are asynchronous host calls. `revoke` and
+`install` move the card when they are called; a pending derive borrows its parents, which
+cannot move until it settles.
 
 ## Self metadata and restrictive permissions
 

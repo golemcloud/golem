@@ -50,10 +50,13 @@ return `PersistentCard`. Match `Concrete(PermissionCard)` or
 `Template(PolymorphicPermissionCard)` to transfer a typed card. The host supplies
 the tag; the SDK does not infer it from request strings or call `inspect`.
 Both cases support `id`, `parents`, `expires_at`, `inspect`, `derive_child`,
-`install`, `revoke`, `drop`, and `is_moved` directly on the result. `id`,
-`parents`, `expires_at` and `inspect` are `async`, as are `@permissions.wallet()`
-and `@permissions.wallet_version()`. Moving or dropping a card while one of them
-is pending aborts the invocation.
+`install`, `revoke`, `drop`, and `is_moved` directly on the result. Every card
+operation except `drop` and `is_moved` is `async` and raises `Error`, as are
+`@permissions.wallet()`, `@permissions.wallet_version()`,
+`@permissions.derive_from_wallet` and `@permissions.derive_scope`; a refusal is a
+`PermissionError`. Moving or dropping a card while `id`, `parents`,
+`expires_at`, `inspect`, `derive_child` or `derive_scope` borrows it aborts the
+invocation. `revoke` and `install` move the card when they are called.
 
 Slots in persistent bounds name the eventual holder. The host checks attenuation
 for every holder. A template parent still contributes only the authority resolved

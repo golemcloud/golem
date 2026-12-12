@@ -46,7 +46,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         let (replay, pending_call) = self.take_replay_call()?.begin_resolution();
         let (replay_state, oplog) = access.with_ctx(|ctx| {
             if let Some(hook) = ctx.replay_admission_hook() {
-                hook.before_direct_replay_wait(Pair::FQFN, self.start_idx);
+                hook.before_replay_wait(Pair::FQFN, self.start_idx);
             }
             (ctx.state.replay_state.clone(), ctx.state.oplog.clone())
         });
@@ -663,6 +663,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         access: &mut impl DurableContext<Ctx>,
         destination: AccessResultDestination,
     ) -> Result<DeferredCallReplayOutcome<Pair, P>, WorkerExecutorError> {
+        access.with_ctx(|ctx| {
+            if let Some(hook) = ctx.replay_admission_hook() {
+                hook.before_replay_wait(Pair::FQFN, self.start_idx);
+            }
+        });
         match self.resolve_deferred_to(access, destination).await? {
             DeferredReplayResolution::Resolved(outcome) => Ok(*outcome),
             DeferredReplayResolution::Cancelled(parked) => {

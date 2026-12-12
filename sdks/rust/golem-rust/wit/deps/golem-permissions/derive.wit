@@ -23,7 +23,7 @@ interface derive {
     /// A template parent (one whose grants carry slot variables) must be in
     /// the caller's wallet and is resolved against the caller's identity.
     /// Only its grants addressed to the caller can be retained.
-    derive: func(
+    derive: async func(
         parent: borrow<permission-card>,
         lower-positive-to-retain: list<pattern-grant>,
         lower-negative-to-add:    list<pattern-grant>,
@@ -33,7 +33,7 @@ interface derive {
     ) -> result<persistent-card, permission-error>;
 
     /// Derive a card directly from the caller's wallet.
-    derive-from-wallet: func(
+    derive-from-wallet: async func(
         lower-positive:  list<pattern-grant>,
         lower-negative:  list<pattern-grant>,
         upper-positive:  list<pattern-grant>,
@@ -44,7 +44,7 @@ interface derive {
     /// Derive an invocation-local card from one or more persistent or scope
     /// parents. Scope cards are attenuated in-memory and are never persisted.
     /// Requested grants must be concrete; slots return `invalid-pattern`.
-    derive-scope: func(
+    derive-scope: async func(
         parents:        list<borrow<permission-card>>,
         lower-positive: list<pattern-grant>,
         lower-negative: list<pattern-grant>,

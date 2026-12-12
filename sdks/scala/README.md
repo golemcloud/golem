@@ -329,17 +329,19 @@ HostApi.oplogCommit(1) // Future[Unit]: completes once the oplog reaches one rep
 ## Permission card derivation
 
 `PermissionsApi.deriveFromWallet` and both persistent card types' `derive` methods
-return `Either[PermissionError, PersistentCard]`. Match `PersistentCard.Concrete(card)`
+return `Future[Either[PermissionError, PersistentCard]]`. Match `PersistentCard.Concrete(card)`
 for a `PermissionCard`, or `PersistentCard.Template(card)` for a
 `PolymorphicPermissionCard`. The host selects the case. The SDK never infers the
 kind from request strings and does not call `inspect` to discover it.
 
 The result provides the common card operations directly: `id`, `parents`,
 `expiresAt`, `inspect`, `derive`, `revoke`, `install`, `isPresent`, and `release`.
-`id`, `parents`, `expiresAt` and `inspect` are asynchronous host calls and return a
-`Future`, as do `PermissionsApi.wallet()` and `PermissionsApi.walletVersion()`. A
-card cannot move while one of these calls borrows it: `release`, `revoke`,
-`install` and sending it throw until the `Future` completes.
+Every card operation except `isPresent` and `release` is an asynchronous host call
+and returns a `Future`, as do `PermissionsApi.wallet()`, `walletVersion()`,
+`deriveFromWallet` and `deriveScope`. A card cannot move while `id`, `parents`,
+`expiresAt`, `inspect`, `derive` or `deriveScope` borrows it: `release`, `revoke`,
+`install` and sending it throw until the `Future` completes. `revoke` and `install`
+move the card when they are called, also when the host returns an error.
 It can also be a parent of `deriveScope`. Its schema codecs preserve the sum and
 the owned payload. Sending, installing, revoking, or releasing the payload also
 moves the result; wrapping it does not duplicate authority.

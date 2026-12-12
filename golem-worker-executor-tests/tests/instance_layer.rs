@@ -97,12 +97,14 @@ use golem_worker_executor::preview2::golem::agent::host::{
     ConfigValueError, Host as AgentHost, HostWithStore as AgentHostWithStore,
 };
 use golem_worker_executor::preview2::golem::permissions::types::WalletCard;
-use golem_worker_executor::preview2::golem::permissions::{derive, types, wallet};
+use golem_worker_executor::preview2::golem::permissions::{derive, revoke, types, wallet};
 use golem_worker_executor::preview2::golem_api_1_x::host::Host as GolemApiHost;
 use golem_worker_executor::preview2::golem_api_1_x::retry::Host as RetryHost;
 use golem_worker_executor::services::HasComponentService;
 use golem_worker_executor::services::active_agents::ActiveAgent;
-use golem_worker_executor::services::card::{CardService, CardState, RuntimeCardCreation};
+use golem_worker_executor::services::card::{
+    CardRevokeResult, CardService, CardState, RuntimeCardCreation,
+};
 use golem_worker_executor::services::oplog::CommitLevel;
 use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor::worker::entity_slot::EntitySlot;
@@ -184,6 +186,53 @@ impl CardService for FailingCheckCardService {
         } else {
             TestCardService.check_cards(card_ids).await
         }
+    }
+}
+
+/// A card service that revokes cards: a revoked card is reported revoked by every later check.
+#[derive(Default)]
+struct RevokingCardService {
+    revoked: std::sync::Mutex<std::collections::HashSet<CardId>>,
+}
+
+#[async_trait]
+impl CardService for RevokingCardService {
+    async fn record_revoked_cards(&self, card_ids: &[CardId]) {
+        TestCardService.record_revoked_cards(card_ids).await;
+    }
+
+    async fn create_runtime_card(
+        &self,
+        card: StoredCard,
+        provenance: CardManagedByRuntimeDerived,
+    ) -> Result<RuntimeCardCreation, WorkerExecutorError> {
+        TestCardService.create_runtime_card(card, provenance).await
+    }
+
+    async fn check_cards(
+        &self,
+        card_ids: Vec<CardId>,
+    ) -> Result<HashMap<CardId, CardState>, WorkerExecutorError> {
+        let revoked = self.revoked.lock().unwrap().clone();
+        let mut states = TestCardService.check_cards(card_ids).await?;
+        for (card_id, state) in states.iter_mut() {
+            if revoked.contains(card_id) {
+                *state = CardState::Revoked;
+            }
+        }
+        Ok(states)
+    }
+
+    async fn revoke_card(&self, card_id: CardId) -> Result<CardRevokeResult, WorkerExecutorError> {
+        self.revoked.lock().unwrap().insert(card_id);
+        Ok(CardRevokeResult::Revoked(vec![card_id]))
+    }
+
+    async fn live_ancestor_ids_including_self(
+        &self,
+        card: &StoredCard,
+    ) -> Result<Vec<CardId>, WorkerExecutorError> {
+        Ok(vec![card.card_id()])
     }
 }
 
@@ -567,30 +616,26 @@ async fn gol838_derivation_pairs_wallet_with_live_or_historical_namespace(
         stage_entity_boundary(active, &scope).await?;
         let claim = if historical {
             // Instantiating the entity Store runs the core initializer, whose calls come first.
-            // The body then reads its wallet once. The test makes that read from host code, not
-            // from a guest import, so it records no invocation id and takes no ordinal. Each of
-            // its two scope derivations records its
+            // The body then reads its wallet once. Each of its two scope derivations records its
             // authorization decision and then checks the liveness of every wallet parent, and
-            // the refused wallet derivation records its decision. The initializer calls and the
+            // the refused wallet derivation records its decision. The test makes the wallet read
+            // and the derivations from host code, not from guest imports, so none of their calls
+            // records an invocation id or takes an ordinal. The initializer calls and the
             // decisions are copied from the live body, which decided on the same wallet cards.
-            let mut ordinal = 0u64;
-            for call in &live_initializer_calls {
+            for (ordinal, call) in (0u64..).zip(&live_initializer_calls) {
                 record_entity_call(active, parent_start.next(), Some(ordinal), call).await?;
-                ordinal += 1;
             }
             record_entity_self_wallet(active, parent_start.next(), &wallet_cards).await?;
             let mut decisions = live_decisions.iter();
             for _ in 0..2 {
                 let decision = decisions.next().expect("a live scope-derivation decision");
-                record_entity_call(active, parent_start.next(), Some(ordinal), decision).await?;
-                ordinal += 1;
+                record_entity_call(active, parent_start.next(), None, decision).await?;
                 for card in &wallet_cards {
-                    record_live_card_liveness(active, parent_start.next(), ordinal, card).await?;
-                    ordinal += 1;
+                    record_live_card_liveness(active, parent_start.next(), None, card).await?;
                 }
             }
             let decision = decisions.next().expect("a live wallet-derivation decision");
-            record_entity_call(active, parent_start.next(), Some(ordinal), decision).await?;
+            record_entity_call(active, parent_start.next(), None, decision).await?;
             finish_entity_boundary(active, parent_start.next()).await?;
             active
                 .execution()
@@ -631,64 +676,31 @@ async fn gol838_derivation_pairs_wallet_with_live_or_historical_namespace(
             move |_, store| {
                 Box::pin(async move {
                     let parents = self_wallet(store).await?;
-                    let ctx = store.data_mut().durable_ctx_mut();
                     let borrowed = || {
                         parents
                             .iter()
                             .map(|p| Resource::new_borrow(wallet_card_handle(p).rep()))
                             .collect()
                     };
-                    let scope = derive::Host::derive_scope(
-                        ctx,
-                        borrowed(),
-                        vec![expected.clone()],
-                        vec![],
-                        vec![],
-                        vec![],
-                    )
-                    .await?;
+                    let scope = derive_scope(store, borrowed(), expected.clone()).await?;
                     assert!(
                         scope.is_ok(),
                         "expected namespace scope: historical={historical}, {scope:?}"
                     );
-                    let wrong = derive::Host::derive_scope(
-                        ctx,
-                        borrowed(),
-                        vec![unexpected.clone()],
-                        vec![],
-                        vec![],
-                        vec![],
-                    )
-                    .await?;
+                    let wrong = derive_scope(store, borrowed(), unexpected.clone()).await?;
                     assert!(
                         matches!(wrong, Err(types::PermissionError::LowerBoundTooBroad(_))),
                         "other namespace scope must be refused: historical={historical}, {wrong:?}"
                     );
                     // A wrong namespace must be refused before persistent creation. Replay returns
                     // the recorded refusal.
-                    let wrong = derive::Host::derive_from_wallet(
-                        ctx,
-                        vec![unexpected],
-                        vec![],
-                        vec![],
-                        vec![],
-                        None,
-                    )
-                    .await?;
+                    let wrong = derive_from_wallet(store, unexpected).await?;
                     assert!(
                         matches!(wrong, Err(types::PermissionError::LowerBoundTooBroad(_))),
                         "other namespace wallet must be refused: historical={historical}, {wrong:?}"
                     );
                     if !historical {
-                        let derived = derive::Host::derive_from_wallet(
-                            ctx,
-                            vec![expected],
-                            vec![],
-                            vec![],
-                            vec![],
-                            None,
-                        )
-                        .await?;
+                        let derived = derive_from_wallet(store, expected).await?;
                         assert!(
                             derived.is_ok(),
                             "live canonical wallet derivation: {derived:?}"
@@ -1069,8 +1081,8 @@ async fn cross_store_wallet_change(
                             source = Some(handle);
                         }
                     }
-                    let result = wallet::Host::install_card(
-                        store.data_mut().durable_ctx_mut(),
+                    let result = install_card(
+                        store,
                         source.expect("source is in the wallet"),
                         types::Holder::Agent(
                             transfer_target
@@ -1217,6 +1229,437 @@ async fn gol838_concrete_source_transfer_removes_existing_entity_grant(
         false,
     )
     .await
+}
+
+/// Two tasks of one invocation install the same concrete wallet card through two handles. The
+/// first install's transfer `End` is held until the second install has run: the second decision
+/// runs after the first transfer started and removed the card from the wallet, so it does not
+/// see the card in the wallet. The first transfer's record refuses the second transfer, so
+/// exactly one transfer starts and is confirmed, and the other install is refused.
+#[test]
+#[timeout("120s")]
+async fn concurrent_installs_of_one_wallet_card_transfer_it_once(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let worker_service = EmulatedWorkerService::start(
+        WorkerServiceOptions::default().accept_card_transfers_without_delivery(),
+    )
+    .await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::default().with_worker_service(&worker_service),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, component)
+        .update_agent_provision_config("RpcCounter", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .push(parse_polymorphic_permission("card(*) @ * : install : *").unwrap());
+        })
+        .store()
+        .await?;
+    let agent = agent_key!("RpcCounter", "concurrent-installs");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "get_value", data_value!())
+        .await?;
+    let target = executor
+        .start_agent(&component.id, agent_key!("RpcCounter", "card-recipient"))
+        .await?
+        .agent_id;
+    let active = executor.active_agent(&worker_id).await.unwrap();
+    let metadata = owner_component_metadata(&active, component.id, component.revision).await?;
+    let owner = EntityOwner {
+        caller: callers::agent(worker_id.agent_id, agent.agent_type.clone()),
+        agent,
+        id: worker_id.clone(),
+        active: active.clone(),
+        metadata: metadata.clone(),
+    };
+    let card = StoredCard::Concrete(Card {
+        card_id: CardId::new(),
+        parent_ids: Vec::new(),
+        lower_positive: vec![
+            parse_permission_fields("config", "*/*/*/*/*", "*", "read", "target").unwrap(),
+        ],
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        created_at: jiff::Timestamp::now(),
+        expires_at: None,
+        system_card: false,
+        managed_by: None,
+    });
+    TestCardService
+        .create_runtime_card(
+            card.clone(),
+            CardManagedByRuntimeDerived {
+                environment_id: context.default_environment_id,
+                agent_id: worker_id.agent_id,
+                invocation_key: InvocationId(Uuid::new_v4()),
+                oplog_index: OplogIndex::INITIAL,
+            },
+        )
+        .await?;
+    executor
+        .queue_card_install(&worker_id.agent_id, card.clone())
+        .await?;
+    let wallet = active.primary().get_wallet_cards().await?;
+    let card_id = card.card_id();
+    assert!(
+        wallet.iter().any(|card| card.card_id() == card_id),
+        "the card must be in the wallet before the installs"
+    );
+    let parent_start = active
+        .execution()
+        .oplog()
+        .current_oplog_index()
+        .await
+        .next();
+    let parent_id = OwnerInvocationId::Agent(parent_start);
+    let parent = active.execution().lane().enter_primary(parent_start)?;
+    let entity =
+        AgentEntity::ToolMiddleware(ToolMiddlewareName::try_from("card-installer").unwrap());
+    let scope = owner
+        .scope(
+            &entity,
+            parent_start.next(),
+            parent_start,
+            Arc::new(middleware_activation(
+                ExecutableTarget::new(component.id, component.revision),
+                ToolMiddlewareName::try_from("card-installer").unwrap(),
+            )),
+            InvocationExecutionMode::Live,
+            LIVE_IDS,
+        )
+        .with_authority_wallet(wallet);
+    let (transferred, release_transfer) = executor.gate_next_oplog_function_end(
+        &worker_id.agent_id,
+        HostFunctionName::GolemPermissionsInstallTransfer,
+        false,
+    );
+    let installer = active.start_entity_invocation(
+        parent_id.clone(),
+        scope,
+        metadata,
+        EntityCallMode::Synchronous,
+        move |_instance, store| {
+            Box::pin(async move {
+                let mut handles = Vec::new();
+                for _ in 0..2 {
+                    for handle in self_wallet(store).await? {
+                        let handle = into_wallet_card_handle(handle);
+                        let id = handle_card_id(store, &handle).await?;
+                        if golem_schema::model::CardId::from(id).uuid == card_id.0 {
+                            handles.push(handle);
+                        } else {
+                            PermissionCardResolver::drop_permission_card_handle(
+                                store.data_mut().durable_ctx_mut(),
+                                handle,
+                            );
+                        }
+                    }
+                }
+                let [first, second]: [_; 2] = handles
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("each wallet read lists the card once"))?;
+                let holder = || types::Holder::Agent(target.into());
+                let (first, second) = store
+                    .run_concurrent(async move |accessor| {
+                        let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+                        let install = |card| {
+                            <HasSelf<DurableWorkerCtx<TestWorkerCtx>> as wallet::HostWithStore<
+                                TestWorkerCtx,
+                            >>::install_card(&accessor, card, holder())
+                        };
+                        let second = async {
+                            transferred
+                                .await
+                                .expect("the first install's transfer reaches its End");
+                            let second = install(second).await;
+                            release_transfer.send(()).unwrap();
+                            second
+                        };
+                        let (first, second) = futures::join!(install(first), second);
+                        anyhow::Ok((first?, second?))
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)??;
+                Ok((first, second))
+            })
+        },
+        std::future::ready,
+    )?;
+    let (first, second) = installer.await_result(&parent_id).await?;
+    drop(parent);
+    let refused = match (first, second) {
+        (Ok(()), Err(refused)) | (Err(refused), Ok(())) => refused,
+        other => panic!("exactly one install must transfer the card: {other:?}"),
+    };
+    assert!(
+        matches!(&refused, types::PermissionError::NotPermitted(message)
+            if message.contains("no longer in the wallet")),
+        "the other install must be refused because the card left the wallet: {refused:?}"
+    );
+    let oplog = active.execution().oplog();
+    let tip = oplog.current_oplog_index().await;
+    let entries = oplog
+        .read_exact(OplogIndex::INITIAL, u64::from(tip))
+        .await
+        .unwrap();
+    let started = entries
+        .values()
+        .filter(|entry| {
+            matches!(entry,
+            OplogEntry::CardTransferStarted { card_id: id, .. } if *id == card_id)
+        })
+        .count();
+    let confirmed = entries
+        .values()
+        .filter(|entry| {
+            matches!(entry,
+            OplogEntry::CardTransferConfirmed { source_card_id, .. } if *source_card_id == card_id)
+        })
+        .count();
+    assert_eq!(started, 1, "exactly one transfer of the card must start");
+    assert_eq!(
+        confirmed, 1,
+        "exactly one transfer of the card must be confirmed"
+    );
+    let transfers = entries
+        .values()
+        .filter(|entry| {
+            matches!(entry, OplogEntry::Start { function_name, .. }
+            if *function_name == HostFunctionName::GolemPermissionsInstallTransfer)
+        })
+        .count();
+    assert_eq!(transfers, 2, "both installs must reach their transfer call");
+    assert!(
+        !active
+            .primary()
+            .get_wallet_cards()
+            .await?
+            .iter()
+            .any(|card| card.card_id() == card_id),
+        "the transferred card must have left the wallet"
+    );
+    Ok(())
+}
+
+/// One task of an invocation installs a wallet card while another revokes it. The install's
+/// decision sees the card in the wallet; its `End` is held until the revoke has completed and
+/// removed the card from the wallet. The transfer then refuses the card, so no transfer starts.
+#[test]
+#[timeout("120s")]
+async fn install_racing_a_revoke_of_one_wallet_card_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let worker_service = EmulatedWorkerService::start(
+        WorkerServiceOptions::default().accept_card_transfers_without_delivery(),
+    )
+    .await?;
+    let card_service = Arc::new(RevokingCardService::default());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            create_card_service: Some(Arc::new({
+                let card_service = card_service.clone();
+                move || card_service.clone() as Arc<dyn CardService>
+            })),
+            ..Default::default()
+        }
+        .with_worker_service(&worker_service),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, component)
+        .update_agent_provision_config("RpcCounter", |config| {
+            let grants = &mut config.initial_permissions.lower_bound.positive;
+            grants.push(parse_polymorphic_permission("card(*) @ * : install : *").unwrap());
+            grants.push(parse_polymorphic_permission("card(*) @ * : revoke : *").unwrap());
+        })
+        .store()
+        .await?;
+    let agent = agent_key!("RpcCounter", "install-revoke-race");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "get_value", data_value!())
+        .await?;
+    let target = executor
+        .start_agent(&component.id, agent_key!("RpcCounter", "card-recipient"))
+        .await?
+        .agent_id;
+    let active = executor.active_agent(&worker_id).await.unwrap();
+    let metadata = owner_component_metadata(&active, component.id, component.revision).await?;
+    let owner = EntityOwner {
+        caller: callers::agent(worker_id.agent_id, agent.agent_type.clone()),
+        agent,
+        id: worker_id.clone(),
+        active: active.clone(),
+        metadata: metadata.clone(),
+    };
+    let card = StoredCard::Concrete(Card {
+        card_id: CardId::new(),
+        parent_ids: Vec::new(),
+        lower_positive: vec![
+            parse_permission_fields("config", "*/*/*/*/*", "*", "read", "target").unwrap(),
+        ],
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        created_at: jiff::Timestamp::now(),
+        expires_at: None,
+        system_card: false,
+        managed_by: None,
+    });
+    TestCardService
+        .create_runtime_card(
+            card.clone(),
+            CardManagedByRuntimeDerived {
+                environment_id: context.default_environment_id,
+                agent_id: worker_id.agent_id,
+                invocation_key: InvocationId(Uuid::new_v4()),
+                oplog_index: OplogIndex::INITIAL,
+            },
+        )
+        .await?;
+    executor
+        .queue_card_install(&worker_id.agent_id, card.clone())
+        .await?;
+    let wallet = active.primary().get_wallet_cards().await?;
+    let card_id = card.card_id();
+    assert!(
+        wallet.iter().any(|card| card.card_id() == card_id),
+        "the card must be in the wallet before the install"
+    );
+    let parent_start = active
+        .execution()
+        .oplog()
+        .current_oplog_index()
+        .await
+        .next();
+    let parent_id = OwnerInvocationId::Agent(parent_start);
+    let parent = active.execution().lane().enter_primary(parent_start)?;
+    let entity =
+        AgentEntity::ToolMiddleware(ToolMiddlewareName::try_from("card-installer").unwrap());
+    let scope = owner
+        .scope(
+            &entity,
+            parent_start.next(),
+            parent_start,
+            Arc::new(middleware_activation(
+                ExecutableTarget::new(component.id, component.revision),
+                ToolMiddlewareName::try_from("card-installer").unwrap(),
+            )),
+            InvocationExecutionMode::Live,
+            LIVE_IDS,
+        )
+        .with_authority_wallet(wallet);
+    let (decided, release_decision) = executor.gate_next_oplog_function_end(
+        &worker_id.agent_id,
+        HostFunctionName::GolemPermissionsInstallDecision,
+        false,
+    );
+    let installer = active.start_entity_invocation(
+        parent_id.clone(),
+        scope,
+        metadata,
+        EntityCallMode::Synchronous,
+        move |_instance, store| {
+            Box::pin(async move {
+                let mut handles = Vec::new();
+                for _ in 0..2 {
+                    for handle in self_wallet(store).await? {
+                        let handle = into_wallet_card_handle(handle);
+                        let id = handle_card_id(store, &handle).await?;
+                        if golem_schema::model::CardId::from(id).uuid == card_id.0 {
+                            handles.push(handle);
+                        } else {
+                            PermissionCardResolver::drop_permission_card_handle(
+                                store.data_mut().durable_ctx_mut(),
+                                handle,
+                            );
+                        }
+                    }
+                }
+                let [installed, revoked]: [_; 2] = handles
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("each wallet read lists the card once"))?;
+                let (installed, revoked) = store
+                    .run_concurrent(async move |accessor| {
+                        let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+                        let install = <HasSelf<DurableWorkerCtx<TestWorkerCtx>> as wallet::HostWithStore<
+                            TestWorkerCtx,
+                        >>::install_card(
+                            &accessor, installed, types::Holder::Agent(target.into())
+                        );
+                        let revoke = async {
+                            decided.await.expect("the install decision reaches its End");
+                            let revoked = <HasSelf<DurableWorkerCtx<TestWorkerCtx>> as revoke::HostWithStore<
+                                TestWorkerCtx,
+                            >>::revoke_card(&accessor, revoked)
+                            .await;
+                            release_decision.send(()).unwrap();
+                            revoked
+                        };
+                        let (installed, revoked) = futures::join!(install, revoke);
+                        anyhow::Ok((installed?, revoked?))
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)??;
+                Ok((installed, revoked))
+            })
+        },
+        std::future::ready,
+    )?;
+    let (installed, revoked) = installer.await_result(&parent_id).await?;
+    drop(parent);
+    assert!(
+        matches!(revoked, Ok(1)),
+        "the revoke must complete first: {revoked:?}"
+    );
+    assert!(
+        matches!(&installed, Err(types::PermissionError::NotPermitted(message))
+            if message.contains("no longer in the wallet")),
+        "the install must be refused because the card left the wallet: {installed:?}"
+    );
+    let oplog = active.execution().oplog();
+    let tip = oplog.current_oplog_index().await;
+    let entries = oplog
+        .read_exact(OplogIndex::INITIAL, u64::from(tip))
+        .await
+        .unwrap();
+    assert!(
+        !entries.values().any(|entry| matches!(entry,
+            OplogEntry::CardTransferStarted { card_id: id, .. } if *id == card_id)),
+        "no transfer of the revoked card may start"
+    );
+    assert!(
+        entries.values().any(|entry| matches!(entry,
+            OplogEntry::CardRevokedCascade { revoked_card_ids, .. }
+                if revoked_card_ids.contains(&card_id))),
+        "the revoke must record its cascade"
+    );
+    let transfers = entries
+        .values()
+        .filter(|entry| {
+            matches!(entry, OplogEntry::Start { function_name, .. }
+            if *function_name == HostFunctionName::GolemPermissionsInstallTransfer)
+        })
+        .count();
+    assert_eq!(transfers, 1, "the install must reach its transfer call");
+    Ok(())
 }
 
 #[test]
@@ -1950,7 +2393,7 @@ async fn record_entity_self_wallet(
 async fn record_live_card_liveness(
     active: &ActiveAgent<TestWorkerCtx>,
     entity_start: OplogIndex,
-    ordinal: u64,
+    ordinal: Option<u64>,
     card: &StoredCard,
 ) -> Result<(), WorkerExecutorError> {
     let call = (
@@ -1968,7 +2411,7 @@ async fn record_live_card_liveness(
         ))),
         None,
     );
-    record_entity_call(active, entity_start, Some(ordinal), &call).await
+    record_entity_call(active, entity_start, ordinal, &call).await
 }
 
 async fn finish_entity_boundary(
@@ -5209,6 +5652,69 @@ async fn self_wallet(store: &mut Store<TestWorkerCtx>) -> anyhow::Result<Vec<Wal
         .await
         .map_err(anyhow::Error::from)??;
     Ok(cards)
+}
+
+async fn derive_from_wallet(
+    store: &mut Store<TestWorkerCtx>,
+    lower_positive: types::PatternGrant,
+) -> anyhow::Result<Result<types::PersistentCard, types::PermissionError>> {
+    let derived = store
+        .run_concurrent(async move |accessor| {
+            let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+            <HasSelf<DurableWorkerCtx<TestWorkerCtx>> as derive::HostWithStore<TestWorkerCtx>>::derive_from_wallet(
+                &accessor,
+                vec![lower_positive],
+                vec![],
+                vec![],
+                vec![],
+                None,
+            )
+            .await
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(derived)
+}
+
+async fn derive_scope(
+    store: &mut Store<TestWorkerCtx>,
+    parents: Vec<Resource<PermissionCardHandleRep>>,
+    lower_positive: types::PatternGrant,
+) -> anyhow::Result<Result<Resource<PermissionCardHandleRep>, types::PermissionError>> {
+    let derived = store
+        .run_concurrent(async move |accessor| {
+            let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+            <HasSelf<DurableWorkerCtx<TestWorkerCtx>> as derive::HostWithStore<TestWorkerCtx>>::derive_scope(
+                &accessor,
+                parents,
+                vec![lower_positive],
+                vec![],
+                vec![],
+                vec![],
+            )
+            .await
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(derived)
+}
+
+async fn install_card(
+    store: &mut Store<TestWorkerCtx>,
+    card: Resource<PermissionCardHandleRep>,
+    target: types::Holder,
+) -> anyhow::Result<Result<(), types::PermissionError>> {
+    let installed = store
+        .run_concurrent(async move |accessor| {
+            let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+            <HasSelf<DurableWorkerCtx<TestWorkerCtx>> as wallet::HostWithStore<TestWorkerCtx>>::install_card(
+                &accessor, card, target,
+            )
+            .await
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(installed)
 }
 
 async fn self_version(

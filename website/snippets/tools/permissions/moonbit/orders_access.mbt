@@ -4,9 +4,9 @@ let orders_api : @permissions.PatternGrant = {
   verb: "connect", resource_id: "orders.example.com:443", //@
 }
 
-pub fn share_orders(
+pub async fn share_orders(
   target : @types.AgentId,
-) -> @permissions.PersistentCard raise {
+) -> @permissions.PersistentCard {
   let bounds = @permissions.Bounds::new(lower_positive=[orders_api])
   let parent = @permissions.derive_from_wallet(bounds)
   // install a one-hour child; keep its parent for revocation:
@@ -17,9 +17,9 @@ pub fn share_orders(
   parent
 }
 
-pub fn revoke_orders(
+pub async fn revoke_orders(
   parent : @permissions.PersistentCard,
-) -> Unit raise {
+) -> Unit {
   // revoking it revokes the child and every card derived from it:
   ignore(parent.revoke()) //@
 }

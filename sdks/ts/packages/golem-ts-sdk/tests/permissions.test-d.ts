@@ -49,8 +49,21 @@ scope.derive({});
 permissions.Lifespan.of('P1M');
 
 client.takeTemplate({ card: template });
-const derived: PermissionCard | PolymorphicPermissionCard = template.derive({}).unwrap();
-permissions.deriveScope([template, card, scope], {});
+const derived: PermissionCard | PolymorphicPermissionCard = (await template.derive({})).unwrap();
+const scoped: Promise<Result<ScopeCard, permissions.PermissionError>> = permissions.deriveScope(
+  [template, card, scope],
+  {},
+);
+const fromWallet: Promise<
+  Result<PermissionCard | PolymorphicPermissionCard, permissions.PermissionError>
+> = permissions.deriveFromWallet({});
+const revoked: Promise<Result<number, permissions.PermissionError>> = card.revoke();
+const installed: Promise<Result<void, permissions.PermissionError>> = template.install(
+  permissions.Holder.app(undefined as never),
+);
+// @ts-expect-error derivation is asynchronous
+const syncDerived: Result<PermissionCard, permissions.PermissionError> = card.derive({});
+void [scoped, fromWallet, revoked, installed, syncDerived];
 const expiry: Promise<permissions.Timestamp | undefined> = scope.expiresAt();
 const cardId: Promise<permissions.CardId> = card.id();
 const view: Promise<Result<permissions.CardView, permissions.PermissionError>> = card.inspect();

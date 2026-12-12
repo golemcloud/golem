@@ -42,7 +42,6 @@ import {
   type GuestPermissionCardHandle,
   isGuestPermissionCardHandle,
   type PermissionCardKind,
-  peekGuestPermissionCardHandle,
   releaseGuestPermissionCardHandle,
   takeGuestPermissionCardHandle,
 } from "./internal/schema-model/permissionCardHandle.js"
@@ -52,7 +51,6 @@ import {
   createScopeCard,
   type GuestScopeCard,
   isScopeCard,
-  peekScopeCard,
   releaseScopeCard,
 } from "./internal/scopeCard.js"
 
@@ -451,19 +449,6 @@ const requireCard = (card: PersistentCard): PersistentCard => {
   return card
 }
 
-const borrow = (card: PersistentCard): CoreTypes.PermissionCard => {
-  const raw = peekGuestPermissionCardHandle(PERMISSION_CARD_INTERNAL, requireCard(card))
-  if (raw === undefined) throw new Error("permission card has already been moved")
-  return raw
-}
-
-const borrowAny = (card: AnyCard): CoreTypes.PermissionCard => {
-  if (!isScopeCard(card)) return borrow(card)
-  const raw = peekScopeCard(card)
-  if (raw === undefined) throw new Error("scope card has already been released")
-  return raw
-}
-
 /**
  * Run an async host call that borrows the resource of `card`. The card cannot move until the
  * call settles, because the host holds the borrow until then.
@@ -475,6 +460,25 @@ const withBorrowed = <T>(
   isScopeCard(card)
     ? borrowScopeCard(card, run)
     : borrowGuestPermissionCardHandle(PERMISSION_CARD_INTERNAL, requireCard(card), run)
+
+/**
+ * Run an async host call that borrows the resources of every card in `cards`. Every card is
+ * borrowed before the call starts, and none can move until it settles.
+ */
+const withBorrowedAll = <T>(
+  cards: ReadonlyArray<AnyCard>,
+  run: (raws: Array<CoreTypes.PermissionCard>) => Promise<T>,
+): Promise<T> => {
+  const raws: Array<CoreTypes.PermissionCard> = []
+  const borrowFrom = (index: number): Promise<T> =>
+    index === cards.length
+      ? run(raws)
+      : withBorrowed(cards[index]!, async (raw) => {
+          raws.push(raw)
+          return borrowFrom(index + 1)
+        })
+  return borrowFrom(0)
+}
 
 const take = (card: PersistentCard): CoreTypes.PermissionCard => {
   const raw = takeGuestPermissionCardHandle(PERMISSION_CARD_INTERNAL, requireCard(card))
@@ -654,18 +658,19 @@ export const derive = (
 ): Effect.Effect<PersistentCard, PermissionError | PermissionsHostError, PermissionsClient> =>
   Effect.gen(function* () {
     const host = yield* PermissionsClient
-    return yield* Effect.try({
-      try: () =>
-        wrapPersistent(
-          host.derive(
-            borrow(card),
-            toWitGrants(bounds.lowerPositive),
-            toWitGrants(bounds.lowerNegative),
-            toWitGrants(bounds.upperPositive),
-            toWitGrants(bounds.upperNegative),
-            toWitLifespan(lifespan),
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const lowerPositive = toWitGrants(bounds.lowerPositive)
+        const lowerNegative = toWitGrants(bounds.lowerNegative)
+        const upperPositive = toWitGrants(bounds.upperPositive)
+        const upperNegative = toWitGrants(bounds.upperNegative)
+        const duration = toWitLifespan(lifespan)
+        return wrapPersistent(
+          await withBorrowed(requireCard(card), (raw) =>
+            host.derive(raw, lowerPositive, lowerNegative, upperPositive, upperNegative, duration),
           ),
-        ),
+        )
+      },
       catch: failure("derive"),
     })
   })
@@ -683,10 +688,10 @@ export const deriveFromWallet = (
 ): Effect.Effect<PersistentCard, PermissionError | PermissionsHostError, PermissionsClient> =>
   Effect.gen(function* () {
     const host = yield* PermissionsClient
-    return yield* Effect.try({
-      try: () =>
+    return yield* Effect.tryPromise({
+      try: async () =>
         wrapPersistent(
-          host.deriveFromWallet(
+          await host.deriveFromWallet(
             toWitGrants(bounds.lowerPositive),
             toWitGrants(bounds.lowerNegative),
             toWitGrants(bounds.upperPositive),
@@ -713,17 +718,18 @@ export const deriveScope = (
 ): Effect.Effect<ScopeCard, PermissionError | PermissionsHostError, PermissionsClient> =>
   Effect.gen(function* () {
     const host = yield* PermissionsClient
-    return yield* Effect.try({
-      try: () =>
-        createScopeCard(
-          host.deriveScope(
-            parents.map(borrowAny),
-            toWitGrants(bounds.lowerPositive),
-            toWitGrants(bounds.lowerNegative),
-            toWitGrants(bounds.upperPositive),
-            toWitGrants(bounds.upperNegative),
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const lowerPositive = toWitGrants(bounds.lowerPositive)
+        const lowerNegative = toWitGrants(bounds.lowerNegative)
+        const upperPositive = toWitGrants(bounds.upperPositive)
+        const upperNegative = toWitGrants(bounds.upperNegative)
+        return createScopeCard(
+          await withBorrowedAll(parents, (raws) =>
+            host.deriveScope(raws, lowerPositive, lowerNegative, upperPositive, upperNegative),
           ),
-        ),
+        )
+      },
       catch: failure("deriveScope"),
     })
   })
@@ -740,8 +746,8 @@ export const revoke = (
 ): Effect.Effect<number, PermissionError | PermissionsHostError, PermissionsClient> =>
   Effect.gen(function* () {
     const host = yield* PermissionsClient
-    return yield* Effect.try({
-      try: () => host.revoke(take(card)),
+    return yield* Effect.tryPromise({
+      try: async () => host.revoke(take(card)),
       catch: failure("revoke"),
     })
   })
@@ -764,8 +770,8 @@ export const install = (
       try: () => toWitHolder(target),
       catch: hostFailure("install"),
     })
-    yield* Effect.try({
-      try: () => host.install(take(card), holder),
+    yield* Effect.tryPromise({
+      try: async () => host.install(take(card), holder),
       catch: failure("install"),
     })
   })

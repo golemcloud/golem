@@ -1351,7 +1351,7 @@ fn guest_mode_consumers_cannot_forge_or_serialize_permission_cards() {
     );
     assert_rejected(
         permissions,
-        r#"pub fn scope(card : @permissions.PolymorphicPermissionCard) -> @permissions.ScopeCard raise {
+        r#"pub async fn scope(card : @permissions.PolymorphicPermissionCard) -> @permissions.ScopeCard {
   @permissions.derive_scope([], @permissions.Bounds::new(), scope_parents=[card])
 }
 "#,

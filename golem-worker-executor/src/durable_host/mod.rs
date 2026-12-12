@@ -1695,7 +1695,6 @@ impl PrivateDurableWorkerState {
                 | HostFunctionName::GolemApiInstallCard
                 | HostFunctionName::GolemPermissionsDerivePersist
                 | HostFunctionName::GolemPermissionsRevokePersist
-                | HostFunctionName::GolemPermissionsInstallChildPersist
                 | HostFunctionName::GolemPermissionsInstallTransfer
                 | HostFunctionName::GolemPermissionsInspectDecision
                 | HostFunctionName::GolemPermissionsDeriveDecision
@@ -1746,6 +1745,16 @@ impl PrivateDurableWorkerState {
     /// [`execution_state::Invocations::owner_key`].
     pub fn attributed_owner_key(&self) -> attribution::InvocationKey {
         self.invocations.owner_key(self.attribution.resolve())
+    }
+
+    /// Whether the running host code is attributed to `invocation_key` and that invocation's
+    /// entry is still open, so that [`Self::authority_mut`] is its authority.
+    pub fn attributed_to_open_invocation(
+        &self,
+        invocation_key: golem_common::model::InvocationId,
+    ) -> bool {
+        let key = attribution::InvocationKey::Invocation(invocation_key);
+        self.attributed_key() == key && self.invocations.is_open(key)
     }
 
     /// Begins the invocation the invocation loop runs next.

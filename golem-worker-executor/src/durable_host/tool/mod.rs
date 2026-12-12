@@ -66,6 +66,7 @@ use command::validate_stream_attachments;
 use discovery::classify_tool_discovery_error;
 use discovery::get_all_tools_access;
 use discovery::get_tool_access;
+pub(crate) use discovery::get_tool_model_access;
 use endpoints::admit_tool_response_secret_holds;
 use endpoints::cleanup_failed_tool_dispatch;
 use endpoints::close_stdin;
@@ -121,7 +122,7 @@ pub use operation::{
 
 use crate::durable_host::authorization::targets::tool_target;
 use crate::durable_host::concurrent::{
-    CallReplayOutcome, Cancellable, DurableCallSession, NotCancellable,
+    Cancellable, DurableCallSession, NotCancellable,
     authorize_live_permissions_at_serialized_access,
     authorize_live_permissions_at_serialized_access_with, reserve_invocation_id_before_await,
 };

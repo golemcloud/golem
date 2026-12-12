@@ -35,6 +35,7 @@ mod derive;
 mod grants;
 mod handles;
 mod inspect;
+mod operation;
 mod revoke;
 mod transfer;
 mod wallet;
@@ -54,45 +55,35 @@ use revoke::ensure_revoke_authority;
 #[cfg(test)]
 use transfer::{installed_card_matches_request, pending_transfer_target_agent_id};
 
-use creation::persist_runtime_card;
 use creation::refused_runtime_card_parent;
 use decisions::derive_error_to_permission_error;
 use decisions::permission_error_from_serializable;
 use decisions::permission_error_to_anyhow;
 use decisions::permission_error_to_derive_error;
 use decisions::permission_error_to_serializable;
-use decisions::record_card_decision;
 use decisions::worker_error_to_permission_error;
 use grants::card_verb_name;
 use grants::card_view;
 use grants::derive_expires_at;
-use grants::normalize_tool_grants;
 #[cfg(test)]
 use grants::parse_grants;
 use grants::parse_pattern_grant;
 use grants::permission_error_from_algebra;
 use grants::permission_error_from_parse;
 use grants::wallet_permission_error_from_algebra;
-use handles::handle_card_id;
-use handles::permission_card_scope_card;
-use handles::permission_card_scope_lineage_of_child;
-use handles::permission_card_snapshot;
 use handles::refuse_cut_off_scope_card;
 pub(crate) use handles::resolve_invocation_scope_card;
-use handles::resolve_permission_card;
-use handles::resolve_permission_card_handle;
 use handles::resolve_permission_card_within_recorded_call;
 pub(crate) use handles::retire_invocation_scope_handle;
 use handles::scope_card_operation_error;
-use transfer::agent_recipient_pattern;
-use transfer::decide_install;
-use transfer::execute_source_card_transfer;
 use transfer::load_card_transfer_request;
 pub(crate) use transfer::prepare_pending_source_card_transfer_retry;
 use transfer::require_agent_install_target;
 
+use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::concurrent::{
-    CallReplayOutcome, DurableCallSession, NotCancellable, ResolvedCall,
+    AccessClaimOptions, CompletionDelivery, DeferredCallReplayOutcome, DurableCallSession,
+    InvocationIdSource, NotCancellable,
 };
 use crate::durable_host::durability::HostFailureKind;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx, InternalRetryResult};
@@ -123,13 +114,13 @@ use golem_common::model::card::{
     instantiate_polymorphic_card_for_agent, monomorphize_card_for_agent, parse_permission_fields,
     parse_polymorphic_permission_fields, permission_card_envelope, permission_class_metadata,
 };
+use golem_common::model::oplog::host_functions::WallClockNow;
 use golem_common::model::oplog::host_functions::{
     GolemPermissionsCardLiveness, GolemPermissionsDeriveDecision,
     GolemPermissionsDeriveFromWalletDecision, GolemPermissionsDerivePersist,
     GolemPermissionsDeriveScopeDecision, GolemPermissionsInspectDecision,
-    GolemPermissionsInstallChildPersist, GolemPermissionsInstallDecision,
-    GolemPermissionsInstallTransfer, GolemPermissionsRevokePersist, GolemPermissionsSelfVersion,
-    GolemPermissionsSelfWallet,
+    GolemPermissionsInstallDecision, GolemPermissionsInstallTransfer,
+    GolemPermissionsRevokePersist, GolemPermissionsSelfVersion, GolemPermissionsSelfWallet,
 };
 use golem_common::model::oplog::payload::types::{
     PermissionCardDeriveError, PermissionCardRevokeError, SerializablePermissionCardLiveness,
@@ -142,8 +133,8 @@ use golem_common::model::oplog::{
     HostRequestPermissionCardTransfer, HostResponsePermissionCardDecision,
     HostResponsePermissionCardDerived, HostResponsePermissionCardLiveness,
     HostResponsePermissionCardTransferComplete, HostResponsePermissionCardsRevoked,
-    HostResponsePermissionWallet, HostResponsePermissionWalletVersion, OplogEntry, OplogIndex,
-    QueuedCardEvent,
+    HostResponsePermissionWallet, HostResponsePermissionWalletVersion, HostResponseWallClock,
+    OplogEntry, OplogIndex, QueuedCardEvent,
 };
 use golem_common::model::{AgentId, OwnedAgentId, PendingCardEventRef, Timestamp};
 use golem_common::serialization::serialize;
@@ -153,7 +144,9 @@ use golem_schema::schema::wit::{PermissionCardHandleRep, PermissionCardResolver}
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeSet;
 use uuid::Uuid;
-use wasmtime::component::{Accessor, Resource};
+use wasmtime::component::{Accessor, HasSelf, Resource};
+use wasmtime_wasi::clocks::WasiClocksView as _;
+use wasmtime_wasi::p2::bindings::clocks::wall_clock;
 
 #[derive(Clone, Debug)]
 enum PermissionCardEntry {
@@ -218,12 +211,63 @@ enum DecidedScopeParent {
     Refused(SerializablePermissionError),
 }
 
-async fn durable_now<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-) -> anyhow::Result<jiff::Timestamp> {
-    let now =
-        <DurableWorkerCtx<Ctx> as wasmtime_wasi::p2::bindings::clocks::wall_clock::Host>::now(ctx)
-            .await?;
+/// Reads the wall clock in a recorded `WallClockNow` call, for a guest import that runs in a Store
+/// task. The call's guest completion is returned for the caller to deliver, or to settle when the
+/// operation goes on.
+async fn durable_now_access<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    invocation_id: InvocationIdSource,
+) -> anyhow::Result<(jiff::Timestamp, CompletionDelivery)>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
+    let mut handle = DurableCallSession::<WallClockNow, NotCancellable>::start_access_with_options(
+        accessor,
+        accessor.getter(),
+        DurableFunctionType::ReadLocal,
+        AccessClaimOptions {
+            invocation_id,
+            ..Default::default()
+        },
+        HostRequestNoInput {},
+    )
+    .await?;
+    let (response, delivery) = 'result: {
+        if !handle.is_live() {
+            match handle
+                .replay_access_deferred(accessor, accessor.getter())
+                .await?
+            {
+                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                    break 'result (response, delivery);
+                }
+                DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+            }
+        }
+        let now = with_import_access(accessor, |mut access| {
+            let mut view = access.get().as_wasi_view();
+            futures::executor::block_on(wall_clock::Host::now(&mut view.clocks()))
+        })
+        .map_err(|error| handle.trap(error))?;
+        handle
+            .complete_access_deferred(
+                accessor,
+                accessor.getter(),
+                HostResponseWallClock { time: now.into() },
+            )
+            .await?
+    };
+    match timestamp_from_datetime(response.time.into()) {
+        Ok(now) => Ok((now, delivery)),
+        Err(error) => {
+            delivery.suppress();
+            Err(error)
+        }
+    }
+}
+
+fn timestamp_from_datetime(now: wall_clock::Datetime) -> anyhow::Result<jiff::Timestamp> {
     let seconds = i64::try_from(now.seconds)
         .map_err(|_| anyhow!("durable wall-clock timestamp is out of range"))?;
     jiff::Timestamp::new(seconds, (now.nanoseconds) as i32)
@@ -314,6 +358,8 @@ fn ensure_install_permission_in_surface(
 struct InstallAgentTarget {
     agent_id: AgentId,
     holder: AgentPermissionMonomorphizationContext,
+    /// Whether the source card was in the owner's wallet when the install was decided.
+    source_in_wallet: bool,
 }
 
 const UNSUPPORTED_INSTALL_TARGET_ERROR: &str = "install-card currently supports only agent targets";

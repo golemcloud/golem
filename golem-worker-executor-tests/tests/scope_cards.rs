@@ -436,6 +436,18 @@ impl ScopeCardAuthority {
         self.revoke_card_count.load(Ordering::SeqCst)
     }
 
+    fn create_card_count(&self) -> usize {
+        self.create_card_count.load(Ordering::SeqCst)
+    }
+
+    /// The number of distinct cards that the card service holds besides the root card.
+    fn stored_card_count(&self) -> usize {
+        self.additional_cards
+            .read()
+            .expect("additional-card lock poisoned")
+            .len()
+    }
+
     fn gate_revoke_card(&self) -> CardServiceGateHandle {
         CardServiceGate::install(&self.revoke_card_gate)
     }
@@ -565,6 +577,12 @@ impl CardService for ScopeCardService {
             .revoke_card_count
             .fetch_add(1, Ordering::SeqCst);
         CardServiceGate::pass(&self.authority.revoke_card_gate).await;
+        // As the card service does, a card that is already revoked is reported as such.
+        if self.authority.is_revoked_card(card_id) {
+            return Ok(CardRevokeResult::AlreadyRevoked(format!(
+                "permission card {card_id} is already revoked"
+            )));
+        }
         let revoked = self.authority.revoke_subtree(card_id);
         if take_one(&self.authority.failing_revocations) {
             return Err(WorkerExecutorError::runtime(
@@ -12792,6 +12810,7 @@ mod moonbit;
 mod non_serial_imports;
 mod socket_policy;
 mod unreadable_card_replay;
+mod wallet_boundary;
 
 const CARD_LIVENESS_FUNCTION: &str = "golem::permissions::types::card-liveness";
 

@@ -8,8 +8,8 @@ use golem_rust::retry::{
 };
 use golem_rust::schema::wit::wire::InvocationOwner;
 use golem_rust::{
-    PromiseId, agent_definition, agent_implementation, await_promise, complete_promise,
-    create_promise, read_only,
+    PromiseId, agent_client, agent_definition, agent_implementation, await_promise,
+    complete_promise, create_promise, read_only,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -17,6 +17,13 @@ use std::rc::Rc;
 /// An agent with `serial = false`. Its methods take `&self` and share one agent value, which
 /// keeps its state in a `Cell` and a `RefCell`. Background work spawned with `spawn_local`
 /// updates the same value.
+/// A method-only client of `SharedTally`, whose awaited calls return RPC
+/// errors instead of trapping.
+#[agent_client]
+pub trait SharedTallyReader {
+    fn read_total(&self) -> u64;
+}
+
 #[agent_definition(serial = false)]
 pub trait SharedTally {
     fn new(name: String) -> Self;
@@ -44,8 +51,10 @@ pub trait SharedTally {
     async fn commit_oplog_with_progress(&self, cancel: Option<PromiseId>) -> bool;
 
     /// Runs the permission import named by `import` beside a sibling task that prints a line.
-    /// `card-id` and `inspect` first read the wallet and use its template card. Returns `None`
-    /// when `cancel` completes first and the import's future is dropped.
+    /// `card-id`, `inspect`, `derive` and `derive-scope` first read the wallet and use its
+    /// template card. `revoke` and `install` first derive a concrete card from the wallet and
+    /// then revoke it or install it on this agent. Returns `None` when `cancel` completes first
+    /// and the import's future is dropped.
     async fn permission_import_with_progress(
         &self,
         cancel: Option<PromiseId>,
@@ -735,9 +744,11 @@ impl SharedTally for SharedTallyImpl {
         cancel: Option<PromiseId>,
         import: String,
     ) -> Option<String> {
-        use golem_rust::permissions::{self, PermissionError, WalletCard};
+        use golem_rust::permissions::{
+            self, Bounds, Holder, PatternGrant, PermissionError, PersistentCard, WalletCard,
+        };
         let template = match import.as_str() {
-            "card-id" | "inspect" => Some(
+            "card-id" | "inspect" | "derive" | "derive-scope" => Some(
                 permissions::wallet()
                     .await
                     .into_iter()
@@ -748,6 +759,42 @@ impl SharedTally for SharedTallyImpl {
                     .expect("the wallet has a template card"),
             ),
             _ => None,
+        };
+        // An installed card must name a recipient that matches the target agent.
+        let derived_bounds = match import.as_str() {
+            "install" => Bounds {
+                lower_positive: vec![PatternGrant::new("card", "*", "*", "derive", "*")],
+                ..Bounds::default()
+            },
+            _ => Bounds::default(),
+        };
+        let wallet_card = match import.as_str() {
+            "install-wallet" | "derive-scope-revoked" => Some(
+                permissions::wallet()
+                    .await
+                    .into_iter()
+                    .find_map(|card| match card {
+                        WalletCard::Concrete(card) => Some(card),
+                        _ => None,
+                    })
+                    .expect("the wallet has a concrete card"),
+            ),
+            _ => None,
+        };
+        let derived = match import.as_str() {
+            "revoke" | "install" => {
+                match permissions::derive_from_wallet(&derived_bounds, None).await {
+                    Ok(PersistentCard::Concrete(card)) => Some(card),
+                    Ok(PersistentCard::Template(_)) => panic!("expected a concrete card"),
+                    Err(error) => panic!("derive-from-wallet failed: {error:?}"),
+                }
+            }
+            _ => None,
+        };
+        let derived_kind = |card: Result<PersistentCard, PermissionError>| match card {
+            Ok(PersistentCard::Concrete(_)) => "derived concrete".to_string(),
+            Ok(PersistentCard::Template(_)) => "derived template".to_string(),
+            Err(error) => format!("{error:?}"),
         };
         let call = async {
             let result = async {
@@ -775,6 +822,86 @@ impl SharedTally for SharedTallyImpl {
                         let version = permissions::wallet_version().await;
                         format!("{} {}", version.wallet_id_hash.len(), version.generation)
                     }
+                    "derive" => derived_kind(
+                        template
+                            .as_ref()
+                            .expect("template card")
+                            .derive(&Bounds::default(), None)
+                            .await,
+                    ),
+                    "derive-from-wallet" => derived_kind(
+                        permissions::derive_from_wallet(&Bounds::default(), None).await,
+                    ),
+                    "derive-scope" => match permissions::derive_scope(
+                        &[template.as_ref().expect("template card").into()],
+                        &Bounds::default(),
+                    )
+                    .await
+                    {
+                        Ok(_) => "scope".to_string(),
+                        Err(error) => format!("{error:?}"),
+                    },
+                    "revoke" => match derived.expect("derived card").revoke().await {
+                        Ok(revoked) => format!("revoked {revoked}"),
+                        Err(error) => format!("{error:?}"),
+                    },
+                    "install" => match derived
+                        .expect("derived card")
+                        .install(&Holder::Agent(golem_rust::agentic::get_agent_id()))
+                        .await
+                    {
+                        Ok(()) => "installed".to_string(),
+                        Err(error) => format!("{error:?}"),
+                    },
+                    "derive-scope-revoked" => {
+                        let parent = wallet_card.as_ref().expect("wallet card");
+                        match permissions::derive_scope(&[parent.into()], &Bounds::default()).await
+                        {
+                            Ok(scope) => {
+                                let as_parent = match permissions::derive_scope(
+                                    &[(&scope).into()],
+                                    &Bounds::default(),
+                                )
+                                .await
+                                {
+                                    Ok(_) => "derived".to_string(),
+                                    Err(PermissionError::NotPermitted(_)) => {
+                                        "not-permitted".to_string()
+                                    }
+                                    Err(error) => format!("{error:?}"),
+                                };
+                                let target =
+                                    SharedTallyClient::upsert("permission-lend-target".to_string())
+                                        .await
+                                        .agent_id()
+                                        .await
+                                        .expect("the lending target has an agent ID");
+                                let lent = match SharedTallyReaderClient::get_by_id(&target)
+                                    .await
+                                    .expect("bind the lending target")
+                                    .with_scope_card(&scope)
+                                    .read_total()
+                                    .await
+                                {
+                                    Ok(_) => "lent".to_string(),
+                                    Err(golem_rust::GolemReflectError::Denied(_)) => {
+                                        "denied".to_string()
+                                    }
+                                    Err(error) => format!("{error:?}"),
+                                };
+                                format!("{as_parent} {lent}")
+                            }
+                            Err(error) => format!("{error:?}"),
+                        }
+                    }
+                    "install-wallet" => match wallet_card
+                        .expect("wallet card")
+                        .install(&Holder::Agent(golem_rust::agentic::get_agent_id()))
+                        .await
+                    {
+                        Ok(()) => "installed".to_string(),
+                        Err(error) => format!("{error:?}"),
+                    },
                     _ => panic!("unknown permission import"),
                 }
             };

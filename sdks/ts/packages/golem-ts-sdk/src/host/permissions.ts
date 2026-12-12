@@ -15,10 +15,11 @@
 // Typed permission-card management over `golem:permissions@0.1.0`.
 //
 // A `PermissionCard` or `PolymorphicPermissionCard` wraps the SDK's take-once
-// `GuestPermissionCardHandle` carrier. Borrowing operations peek the handle;
-// consuming operations (`revoke`, `install`, `release`) take it before calling
-// the host, because the host drops the owned handle even when the call fails. Nothing in this module turns an
-// identifier or plain data into a card: cards only come from the host.
+// `GuestPermissionCardHandle` carrier. Borrowing operations borrow the handle
+// until their host call settles; consuming operations (`revoke`, `install`,
+// `release`) take it before calling the host, because the host drops the owned
+// handle even when the call fails. Nothing in this module turns an identifier or
+// plain data into a card: cards only come from the host.
 
 import type {
   CardId as RawCardId,
@@ -34,6 +35,7 @@ import {
   type Holder as RawHolder,
   type PatternGrant as RawPatternGrant,
   type PermissionError as RawPermissionError,
+  type PersistentCard as RawPersistentCard,
   type WalletCard as RawWalletCard,
 } from 'golem:permissions/types@0.1.0';
 import { inspectCard } from 'golem:permissions/inspect@0.1.0';
@@ -452,6 +454,10 @@ function adoptPolymorphic(raw: RawPermissionCard): PolymorphicPermissionCard {
   );
 }
 
+function adoptPersistent(card: RawPersistentCard): PermissionCard | PolymorphicPermissionCard {
+  return card.tag === 'concrete' ? adopt(card.val) : adoptPolymorphic(card.val);
+}
+
 function timestampFromRaw(
   raw: { seconds: bigint; nanoseconds: number } | undefined,
 ): Timestamp | undefined {
@@ -513,43 +519,44 @@ export abstract class PersistentCard {
    * concrete or template. Child slots name the eventual holder and are universally
    * validated. A template parent must be in this agent's wallet,
    * where the host resolves it for this agent; otherwise the host returns
-   * `not-permitted`.
+   * `not-permitted`. The card cannot move while the call is pending.
    */
-  derive(
+  async derive(
     bounds: Bounds,
     lifespan?: Lifespan,
-  ): Result<PermissionCard | PolymorphicPermissionCard, PermissionError> {
-    const raw = borrow(this);
+  ): Promise<Result<PermissionCard | PolymorphicPermissionCard, PermissionError>> {
     const duration = lifespanToRaw(lifespan);
-    return hostCall(() =>
-      rawDerive(
-        raw,
-        grantsToRaw(bounds.lowerPositive),
-        grantsToRaw(bounds.lowerNegative),
-        grantsToRaw(bounds.upperPositive),
-        grantsToRaw(bounds.upperNegative),
-        duration,
+    const lowerPositive = grantsToRaw(bounds.lowerPositive);
+    const lowerNegative = grantsToRaw(bounds.lowerNegative);
+    const upperPositive = grantsToRaw(bounds.upperPositive);
+    const upperNegative = grantsToRaw(bounds.upperNegative);
+    const result = await withBorrowed(this, (raw) =>
+      asyncHostCall(() =>
+        rawDerive(raw, lowerPositive, lowerNegative, upperPositive, upperNegative, duration),
       ),
-    ).map((card) => (card.tag === 'concrete' ? adopt(card.val) : adoptPolymorphic(card.val)));
+    );
+    return result.map(adoptPersistent);
   }
 
   /**
-   * Revoke this card and every card derived from it, returning the number of
-   * revoked cards. Moves the card, even when the host reports an error.
+   * Revoke this card and every card derived from it, resolving to the number of
+   * revoked cards. Moves the card before the call returns, even when the host
+   * reports an error; throws while a pending host call borrows the card.
    */
-  revoke(): Result<number, PermissionError> {
+  revoke(): Promise<Result<number, PermissionError>> {
     const raw = take(this);
-    return hostCall(() => revokeCard(raw));
+    return asyncHostCall(() => revokeCard(raw));
   }
 
   /**
-   * Install this card on `target`. Moves the card, even when the host reports
-   * an error. Only agent targets are supported.
+   * Install this card on `target`. Moves the card before the call returns, even
+   * when the host reports an error; throws while a pending host call borrows
+   * the card. Only agent targets are supported.
    */
-  install(target: Holder): Result<void, PermissionError> {
+  install(target: Holder): Promise<Result<void, PermissionError>> {
     const rawTarget = holderToRaw(target);
     const raw = take(this);
-    return hostCall(() => installCard(raw, rawTarget));
+    return asyncHostCall(() => installCard(raw, rawTarget));
   }
 
   /** Drop this agent's handle to the card without revoking it. Moves the card. */
@@ -670,14 +677,35 @@ async function withBorrowedScope<T>(
   }
 }
 
-function borrowParent(
-  parent: PermissionCard | PolymorphicPermissionCard | ScopeCard,
-): RawPermissionCard {
-  if (parent instanceof ScopeCard) return borrowScope(parent);
-  if (parent instanceof PersistentCard) return borrow(parent);
-  throw new TypeError(
-    'expected a PermissionCard, a PolymorphicPermissionCard or a ScopeCard as a scope parent',
-  );
+/**
+ * Run an async host call that borrows every parent's resource. Each parent is
+ * borrowed before this function returns, and none can move until the call
+ * settles.
+ */
+function withBorrowedParents<T>(
+  parents: readonly (PermissionCard | PolymorphicPermissionCard | ScopeCard)[],
+  call: (raws: RawPermissionCard[]) => Promise<T>,
+): Promise<T> {
+  for (const parent of parents) {
+    if (!(parent instanceof ScopeCard) && !(parent instanceof PersistentCard)) {
+      throw new TypeError(
+        'expected a PermissionCard, a PolymorphicPermissionCard or a ScopeCard as a scope parent',
+      );
+    }
+  }
+  const raws: RawPermissionCard[] = [];
+  const borrowFrom = (index: number): Promise<T> => {
+    if (index === parents.length) return call(raws);
+    const parent = parents[index];
+    const next = async (raw: RawPermissionCard) => {
+      raws.push(raw);
+      return borrowFrom(index + 1);
+    };
+    return parent instanceof ScopeCard
+      ? withBorrowedScope(parent, next)
+      : withBorrowed(parent, next);
+  };
+  return borrowFrom(0);
 }
 
 /**
@@ -920,12 +948,12 @@ export async function walletVersion(): Promise<WalletVersionToken> {
  * Derive a card from this agent's wallet. The lists of `bounds` are the full
  * requested lists.
  */
-export function deriveFromWallet(
+export async function deriveFromWallet(
   bounds: Bounds,
   lifespan?: Lifespan,
-): Result<PermissionCard | PolymorphicPermissionCard, PermissionError> {
+): Promise<Result<PermissionCard | PolymorphicPermissionCard, PermissionError>> {
   const duration = lifespanToRaw(lifespan);
-  return hostCall(() =>
+  const result = await asyncHostCall(() =>
     rawDeriveFromWallet(
       grantsToRaw(bounds.lowerPositive),
       grantsToRaw(bounds.lowerNegative),
@@ -933,28 +961,30 @@ export function deriveFromWallet(
       grantsToRaw(bounds.upperNegative),
       duration,
     ),
-  ).map((card) => (card.tag === 'concrete' ? adopt(card.val) : adoptPolymorphic(card.val)));
+  );
+  return result.map(adoptPersistent);
 }
 
 /**
  * Derive an invocation-local {@link ScopeCard} from one or more persistent or
- * scope parents. The parents are borrowed. The lists of `bounds` are the full
- * requested lists. Requested slots fail with `invalid-pattern`.
+ * scope parents. The parents are borrowed, so none of them can move while the
+ * call is pending. The lists of `bounds` are the full requested lists.
+ * Requested slots fail with `invalid-pattern`.
  */
-export function deriveScope(
+export async function deriveScope(
   parents: readonly (PermissionCard | PolymorphicPermissionCard | ScopeCard)[],
   bounds: Bounds,
-): Result<ScopeCard, PermissionError> {
-  const rawParents = parents.map(borrowParent);
-  return hostCall(() =>
-    rawDeriveScope(
-      rawParents,
-      grantsToRaw(bounds.lowerPositive),
-      grantsToRaw(bounds.lowerNegative),
-      grantsToRaw(bounds.upperPositive),
-      grantsToRaw(bounds.upperNegative),
+): Promise<Result<ScopeCard, PermissionError>> {
+  const lowerPositive = grantsToRaw(bounds.lowerPositive);
+  const lowerNegative = grantsToRaw(bounds.lowerNegative);
+  const upperPositive = grantsToRaw(bounds.upperPositive);
+  const upperNegative = grantsToRaw(bounds.upperNegative);
+  const result = await withBorrowedParents(parents, (rawParents) =>
+    asyncHostCall(() =>
+      rawDeriveScope(rawParents, lowerPositive, lowerNegative, upperPositive, upperNegative),
     ),
-  ).map((raw) => new ScopeCard(PERMISSION_CARD_INTERNAL, raw));
+  );
+  return result.map((raw) => new ScopeCard(PERMISSION_CARD_INTERNAL, raw));
 }
 
 /** The resource classes and verbs registered in the permission kernel. */

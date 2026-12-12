@@ -16,12 +16,13 @@ import {
 // END generated backend
 
 // BEGIN generated backend
+
 options(
   targets: {
-    "ffi.mbt": ["wasm"],
-    "ffi_gc.mbt": ["wasm-gc"],
-    "top.mbt": ["wasm"],
-    "top_gc.mbt": ["wasm-gc"],
+    "ffi.mbt": [ "wasm" ],
+    "ffi_gc.mbt": [ "wasm-gc" ],
+    "top.mbt": [ "wasm" ],
+    "top_gc.mbt": [ "wasm-gc" ],
   },
 )
 // END generated backend
