@@ -88,9 +88,6 @@
       "$ref": "#/definitions/agent.get"
     },
     {
-      "$ref": "#/definitions/agent.interrupt"
-    },
-    {
       "$ref": "#/definitions/agent.invoke"
     },
     {
@@ -2112,30 +2109,6 @@
         },
         "precise": {
           "type": "boolean"
-        }
-      },
-      "additionalProperties": false
-    },
-    "agent.interrupt": {
-      "type": "object",
-      "description": "Single structured output document emitted by `golem agent interrupt`.",
-      "x-golem-output-mode": "single",
-      "x-golem-command": "agent interrupt",
-      "required": [
-        "$type",
-        "interrupted",
-        "agentId"
-      ],
-      "properties": {
-        "$type": {
-          "const": "agent.interrupt"
-        },
-        "interrupted": {
-          "type": "boolean"
-        },
-        "agentId": {
-          "type": "string",
-          "format": "uuid"
         }
       },
       "additionalProperties": false
@@ -12609,10 +12582,6 @@
     {
       "type": "agent.get",
       "rustType": "AgentGetView"
-    },
-    {
-      "type": "agent.interrupt",
-      "rustType": "AgentInterruptResult"
     },
     {
       "type": "agent.invoke",

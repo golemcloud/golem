@@ -138,14 +138,15 @@ To update the agent to a specific component revision, use the `agent update` com
 golem agent update 'CounterAgent("my-counter")' auto 2
 ```
 
-## Interrupt and resume agents
+## Resume agents
 
-If you want to interrupt and later resume a long-running agent you can use `interrupt` and `resume` commands:
+Golem interrupts an agent on its own, for example to clean up an unfinished HTTP request. An interrupted agent continues when it is next used. To continue a suspended, interrupted, or retrying agent at once, use the `resume` command:
 
 ```shell copy
-golem agent interrupt 'CounterAgent("my-counter")'
 golem agent resume 'CounterAgent("my-counter")'
 ```
+
+A running invocation cannot be stopped from the CLI. To stop all work of an agent, delete the agent.
 
 ## Testing crash recovery
 

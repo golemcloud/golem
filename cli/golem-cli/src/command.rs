@@ -1961,13 +1961,7 @@ pub mod worker {
             #[arg(long, default_value_t = false)]
             disable_wakeup: bool,
         },
-        /// Interrupts a running agent
-        #[command(after_help = crate::command_examples::AGENT_INTERRUPT)]
-        Interrupt {
-            #[command(flatten)]
-            agent_id: AgentIdArgs,
-        },
-        /// Resume an interrupted agent
+        /// Resume a suspended, interrupted or retrying agent
         #[command(after_help = crate::command_examples::AGENT_RESUME)]
         Resume {
             #[command(flatten)]

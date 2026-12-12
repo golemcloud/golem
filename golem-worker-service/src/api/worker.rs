@@ -158,51 +158,6 @@ impl WorkerApi {
         record.result(response)
     }
 
-    /// Interrupt an agent
-    ///
-    /// Interrupts the execution of an agent.
-    /// The agent's status will be Interrupted unless the recover-immediately parameter was used, in which case it remains as it was.
-    /// An interrupted agent can be still used, and it is going to be automatically resumed the first time it is used.
-    /// For example in case of a new invocation, the previously interrupted invocation is continued before the new one gets processed.
-    #[oai(
-        path = "/:environment_id/agents/:agent_id/interrupt",
-        method = "post",
-        operation_id = "interrupt_worker"
-    )]
-    async fn interrupt_worker(
-        &self,
-        environment_id: Path<EnvironmentId>,
-        agent_id: Path<AgentId>,
-        /// if true will simulate an agent recovery. Defaults to false.
-        #[oai(name = "recovery-immediately")]
-        recover_immediately: Query<Option<bool>>,
-        #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
-        token: GolemSecurityScheme,
-    ) -> Result<Json<InterruptResponse>> {
-        let auth = self.auth_service.authenticate_token(token.secret()).await?;
-        let agent_id = OwnedAgentId::new(environment_id.0, &agent_id.0);
-        let record =
-            recorded_http_api_request!("interrupt_worker", agent_id = agent_id.to_string());
-
-        let response = async {
-            self.worker_service
-                .interrupt(
-                    &agent_id,
-                    recover_immediately.0.unwrap_or(false),
-                    expected_fingerprint.0,
-                    auth,
-                    Surface::Rest,
-                    RequestOrigin::EntryPoint,
-                )
-                .await?;
-            Ok(Json(InterruptResponse {}))
-        }
-        .instrument(record.span.clone())
-        .await;
-
-        record.result(response)
-    }
-
     /// Simulate a crash of an agent
     ///
     /// Records a simulated crash in the agent's oplog and restarts the agent from its oplog, as
@@ -255,7 +210,7 @@ impl WorkerApi {
     ///     - `Running` if the agent is currently executing
     ///     - `Idle` if the agent is waiting for an invocation
     ///     - `Suspended` if the agent was running but is now waiting to be resumed by an event (such as end of a sleep, a promise, etc)
-    ///     - `Interrupted` if the agent was interrupted by the user
+    ///     - `Interrupted` if Golem interrupted the agent, for example to clean up an unfinished HTTP request
     ///     - `Retrying` if the agent failed, and an automatic retry was scheduled for it
     ///     - `Failed` if the agent failed and there are no more retries scheduled for it
     ///     - `Exited` if the agent explicitly exited using the exit WASI function

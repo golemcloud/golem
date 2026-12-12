@@ -909,23 +909,6 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         Ok(result)
     }
 
-    async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        let client = self
-            .deps
-            .worker_service()
-            .worker_http_client(&self.token)
-            .await;
-        client
-            .interrupt_worker(
-                &agent_id.environment_id.0,
-                &agent_id.agent_id.0,
-                Some(false),
-                None,
-            )
-            .await?;
-        Ok(())
-    }
-
     async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
         let client = self
             .deps

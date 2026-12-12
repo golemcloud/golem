@@ -851,8 +851,6 @@ pub trait TestDsl {
             .unwrap_or(OplogIndex::INITIAL))
     }
 
-    async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()>;
-
     async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()>;
 
     async fn resume(&self, agent_id: &OwnedAgentId, force: bool) -> anyhow::Result<()>;

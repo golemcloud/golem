@@ -147,11 +147,6 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
     ),
     registry_entry!("AgentFilesView", "agent.files", arb_agent_files_result),
     registry_entry!("AgentGetView", "agent.get", arb_agent_get_result),
-    registry_entry!(
-        "AgentInterruptResult",
-        "agent.interrupt",
-        arb_agent_interrupt_result
-    ),
     registry_entry!("InvokeResultView", "agent.invoke", arb_agent_invoke_result),
     registry_entry!("ToolInvokeView", "tool.invoke", arb_tool_invoke_result),
     registry_entry!(
@@ -5791,17 +5786,6 @@ fn arb_agent_file_contents_result() -> OutputDocumentStrategy {
                     ),
                 }
             }),
-    )
-}
-
-fn arb_agent_interrupt_result() -> OutputDocumentStrategy {
-    serialized_output(
-        (any::<bool>(), arb_small_string()).prop_map(|(interrupted, agent)| {
-            crate::model::agent::action_result::AgentInterruptResult {
-                interrupted,
-                agent_id: generated_agent_id(&agent),
-            }
-        }),
     )
 }
 

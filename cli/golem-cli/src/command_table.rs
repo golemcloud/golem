@@ -523,25 +523,6 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: true,
     },
-    // Destructive although D9 does not list it: interrupting an ephemeral
-    // agent asks for a confirmation, which `--yes` gives. Interruption is not
-    // the cancellation of an invocation.
-    CommandRow {
-        path: &["agent", "interrupt"],
-        modes: &[only(
-            "interrupt",
-            ManagementControl,
-            C::InterruptAgent,
-            AGENT,
-        )],
-        interactive: false,
-        cli_only_args: &[],
-        cli_only_output_types: &[],
-        fixed_args: &[],
-        capped_args: &[],
-        stdin_marker_args: &[],
-        destructive: true,
-    },
     CommandRow {
         path: &["agent", "resume"],
         modes: &[only("resume", ManagementControl, C::ResumeAgent, AGENT)],

@@ -104,6 +104,12 @@ fn oplog_read_failure(
 }
 
 impl TestWorkerExecutor {
+    /// Interrupts the agent through the executor's internal interrupt, as the worker service
+    /// does to clean up an unfinished HTTP session.
+    pub async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
+        self.interrupt_with_optional_recovery(agent_id, false).await
+    }
+
     #[tracing::instrument(level = "info", skip_all, fields(%agent_id, recover_immediately))]
     async fn interrupt_with_optional_recovery(
         &self,
@@ -1085,10 +1091,6 @@ impl TestDsl for TestWorkerExecutor {
         }
 
         Ok(result)
-    }
-
-    async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        self.interrupt_with_optional_recovery(agent_id, false).await
     }
 
     async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
