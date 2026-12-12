@@ -15,7 +15,6 @@
 use super::TestWorkerExecutor;
 use crate::component_writer::CachedAnalysis;
 use anyhow::anyhow;
-use applying::Apply;
 use bytes::Bytes;
 use golem_api_grpc::proto::golem::worker::{
     AgentInvocationMode, AgentKey as ProtoAgentKey, AgentTarget as ProtoAgentTarget,
@@ -53,7 +52,9 @@ use golem_common::model::component::{
     InitialAgentFile,
 };
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::filesystem::{FileByteSelection, FileReadExtent, FileReadHead};
+use golem_common::model::filesystem::{
+    FileByteSelection, FileReadError, FileReadExtent, FileReadHead, FileReadMode, FileReadSource,
+};
 use golem_common::model::oplog::{PublicOplogEntryWithIndex, PublicOplogPageEntry};
 use golem_common::model::tool::{ToolBindingInput, ToolName};
 use golem_common::model::{AgentFilter, IdempotencyKey, InvocationRequestKey, ScanCursor};
@@ -1318,134 +1319,32 @@ impl TestDsl for TestWorkerExecutor {
     }
 
     #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path))]
-    async fn get_file_system_node(
+    async fn list_files(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Vec<AgentFileSystemNode>> {
-        let response = self
-            .client
-            .clone()
-            .get_file_system_node(GetFileSystemNodeRequest {
-                agent_id: Some(agent_id.agent_id.into()),
-                path: path.to_string(),
-                environment_id: Some(agent_id.environment_id.into()),
-                component_owner_account_id: Some(self.context.account_id.into()),
-                auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
-            })
-            .await?
-            .into_inner();
-
-        match response.result {
-            Some(workerexecutor::v1::get_file_system_node_response::Result::DirSuccess(data)) => {
-                data.nodes
-                    .into_iter()
-                    .map(|v| {
-                        let converted: ComponentFileSystemNode = v
-                            .try_into()
-                            .map_err(|_| anyhow!("Failed to convert node"))?;
-                        Ok::<_, anyhow::Error>(converted.into())
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            }
-            Some(workerexecutor::v1::get_file_system_node_response::Result::FileSuccess(data)) => {
-                let file_node = data
-                    .file
-                    .ok_or(anyhow!("Missing file data in response"))?
-                    .apply(ComponentFileSystemNode::try_from)
-                    .map_err(|_| anyhow!("Failed to convert file node"))?
-                    .into();
-                Ok(vec![file_node])
-            }
-            Some(workerexecutor::v1::get_file_system_node_response::Result::NotFound(_)) => {
-                Ok(Vec::new())
-            }
-            Some(workerexecutor::v1::get_file_system_node_response::Result::Failure(error)) => {
-                Err(anyhow!("Error getting file system node: {error:?}"))
-            }
-            None => Err(anyhow!(
-                "No response from golem-worker-executor list-directory call"
-            )),
-        }
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)> {
+        let mode = if latest {
+            FileReadMode::Latest
+        } else {
+            FileReadMode::NewestSnapshot
+        };
+        self.list_files_in_mode(agent_id, path, mode).await
     }
 
-    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path))]
-    async fn get_file_contents(
+    async fn read_file(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Bytes> {
-        let mut stream = self
-            .client
-            .clone()
-            .get_file_contents(GetFileContentsRequest {
-                target: Some(ProtoAgentTarget {
-                    target: Some(agent_target::Target::Id(agent_id.agent_id.into())),
-                }),
-                component_id: None,
-                file_path: path.to_string(),
-                environment_id: Some(agent_id.environment_id.into()),
-                component_owner_account_id: Some(self.context.account_id.into()),
-                auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
-                selection: Some(FileByteSelection::Full.into()),
-            })
-            .await?
-            .into_inner();
-
-        let mut bytes = Vec::new();
-        let mut expected = None;
-        while let Some(chunk) = stream.message().await? {
-            match chunk.result {
-                Some(workerexecutor::v1::get_file_contents_response::Result::Success(data)) => {
-                    if expected.is_none() || data.len() > 64 * 1024 {
-                        return Err(anyhow!("Invalid body before header or oversized chunk"));
-                    }
-                    bytes.extend_from_slice(&data);
-                }
-                Some(workerexecutor::v1::get_file_contents_response::Result::Header(header)) => {
-                    if expected.is_some() {
-                        return Err(anyhow!("Duplicate header from get_file_contents"));
-                    }
-                    let head = FileReadHead::try_from(header)
-                        .map_err(|error| anyhow!("Invalid file metadata: {error}"))?;
-                    match head {
-                        FileReadHead::File(metadata) => {
-                            metadata
-                                .validate_for(FileByteSelection::Full)
-                                .map_err(|error| anyhow!("Invalid file metadata: {error}"))?;
-                            expected = Some(match metadata.selection {
-                                FileReadExtent::Selected { length, .. } => length,
-                                FileReadExtent::Unsatisfiable => 0,
-                            });
-                        }
-                        other => return Err(anyhow!("Unexpected file head: {other:?}")),
-                    }
-                }
-                Some(workerexecutor::v1::get_file_contents_response::Result::Failure(err)) => {
-                    return Err(anyhow!("Error from get_file_contents: {err:?}"));
-                }
-                Some(workerexecutor::v1::get_file_contents_response::Result::ReadFailure(err)) => {
-                    let err = golem_api_grpc::proto::golem::worker::FileReadError::try_from(err)?;
-                    return Err(anyhow!(
-                        "File read error from get_file_contents: {}",
-                        err.as_str_name()
-                    ));
-                }
-                None => {
-                    return Err(anyhow!("Unexpected response from get_file_contents"));
-                }
-            }
-        }
-        let expected = expected.ok_or_else(|| anyhow!("Missing header from get_file_contents"))?;
-        if bytes.len() as u64 != expected {
-            return Err(anyhow!(
-                "Wrong file body length: expected {expected}, got {}",
-                bytes.len()
-            ));
-        }
-        Ok(Bytes::from(bytes))
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Bytes)> {
+        let mode = if latest {
+            FileReadMode::Latest
+        } else {
+            FileReadMode::NewestSnapshot
+        };
+        self.read_file_in_mode(agent_id, path, mode).await
     }
 
     #[tracing::instrument(level = "info", skip_all, fields(%source_agent_id))]
@@ -1480,6 +1379,170 @@ impl TestDsl for TestWorkerExecutor {
 }
 
 impl TestWorkerExecutor {
+    /// Reads the file at `path` of the agent in `mode` and gives where the read found it.
+    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path, ?mode))]
+    /// Lists the node at `path` of the agent in `mode`, and gives where the listing found the
+    /// files. A path that names nothing gives no nodes. A worker error of a failed listing is
+    /// typed, and a file read error, such as `FilesNotReconstructible`, is a `FileReadError`.
+    pub async fn list_files_in_mode(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        mode: FileReadMode,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)> {
+        let response = self
+            .client
+            .clone()
+            .get_file_system_node(GetFileSystemNodeRequest {
+                agent_id: Some(agent_id.agent_id.into()),
+                path: path.to_string(),
+                environment_id: Some(agent_id.environment_id.into()),
+                component_owner_account_id: Some(self.context.account_id.into()),
+                auth_ctx: Some(self.auth_ctx().into()),
+                caller: Some(Caller::anonymous().into()),
+                mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
+            })
+            .await?
+            .into_inner();
+        let source = || {
+            response
+                .source
+                .ok_or(FileReadError::InvalidResponse)
+                .and_then(FileReadSource::try_from)
+                .map_err(|error| anyhow!("Invalid listing source: {error}"))
+        };
+        let convert = |node: golem_api_grpc::proto::golem::worker::FileSystemNode| {
+            ComponentFileSystemNode::try_from(node)
+                .map(AgentFileSystemNode::from)
+                .map_err(|_| anyhow!("Failed to convert node"))
+        };
+        match response.result.clone() {
+            Some(workerexecutor::v1::get_file_system_node_response::Result::DirSuccess(data)) => {
+                let nodes = data
+                    .nodes
+                    .into_iter()
+                    .map(convert)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((source()?, nodes))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::FileSuccess(data)) => {
+                let node = convert(data.file.ok_or(anyhow!("Missing file data in response"))?)?;
+                Ok((source()?, vec![node]))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::NotFound(_)) => {
+                Ok((source()?, Vec::new()))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::Failure(error)) => {
+                let message = format!("Error getting file system node: {error:?}");
+                Err(anyhow::Error::new(
+                    WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+                )
+                .context(message))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::ReadError(error)) => {
+                Err(anyhow::Error::new(
+                    FileReadError::try_from(error).unwrap_or(FileReadError::InvalidResponse),
+                ))
+            }
+            None => Err(anyhow!(
+                "No response from golem-worker-executor list-directory call"
+            )),
+        }
+    }
+
+    pub async fn read_file_in_mode(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        mode: FileReadMode,
+    ) -> anyhow::Result<(FileReadSource, Bytes)> {
+        let mut stream = self
+            .client
+            .clone()
+            .get_file_contents(GetFileContentsRequest {
+                target: Some(ProtoAgentTarget {
+                    target: Some(agent_target::Target::Id(agent_id.agent_id.into())),
+                }),
+                component_id: None,
+                file_path: path.to_string(),
+                environment_id: Some(agent_id.environment_id.into()),
+                component_owner_account_id: Some(self.context.account_id.into()),
+                auth_ctx: Some(self.auth_ctx().into()),
+                caller: Some(Caller::anonymous().into()),
+                selection: Some(FileByteSelection::Full.into()),
+                mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
+            })
+            .await?
+            .into_inner();
+
+        let mut bytes = Vec::new();
+        let mut expected = None;
+        let mut source = None;
+        while let Some(chunk) = stream.message().await? {
+            match chunk.result {
+                Some(workerexecutor::v1::get_file_contents_response::Result::Success(data)) => {
+                    if expected.is_none() || data.len() > 64 * 1024 {
+                        return Err(anyhow!("Invalid body before header or oversized chunk"));
+                    }
+                    bytes.extend_from_slice(&data);
+                }
+                Some(workerexecutor::v1::get_file_contents_response::Result::Header(header)) => {
+                    if expected.is_some() {
+                        return Err(anyhow!("Duplicate header from get_file_contents"));
+                    }
+                    source = Some(
+                        header
+                            .source
+                            .ok_or(FileReadError::InvalidResponse)
+                            .and_then(FileReadSource::try_from)
+                            .map_err(|error| anyhow!("Invalid file read source: {error}"))?,
+                    );
+                    let head = FileReadHead::try_from(header)
+                        .map_err(|error| anyhow!("Invalid file metadata: {error}"))?;
+                    match head {
+                        FileReadHead::File(metadata) => {
+                            metadata
+                                .validate_for(FileByteSelection::Full)
+                                .map_err(|error| anyhow!("Invalid file metadata: {error}"))?;
+                            expected = Some(match metadata.selection {
+                                FileReadExtent::Selected { length, .. } => length,
+                                FileReadExtent::Unsatisfiable => 0,
+                            });
+                        }
+                        other => return Err(anyhow!("Unexpected file head: {other:?}")),
+                    }
+                }
+                Some(workerexecutor::v1::get_file_contents_response::Result::Failure(err)) => {
+                    let message = format!("Error from get_file_contents: {err:?}");
+                    return Err(anyhow::Error::new(
+                        WorkerExecutorError::try_from(err).map_err(anyhow::Error::msg)?,
+                    )
+                    .context(message));
+                }
+                Some(workerexecutor::v1::get_file_contents_response::Result::ReadFailure(err)) => {
+                    let err = golem_api_grpc::proto::golem::worker::FileReadError::try_from(err)?;
+                    return Err(anyhow!(
+                        "File read error from get_file_contents: {}",
+                        err.as_str_name()
+                    ));
+                }
+                None => {
+                    return Err(anyhow!("Unexpected response from get_file_contents"));
+                }
+            }
+        }
+        let (expected, source) = expected
+            .zip(source)
+            .ok_or_else(|| anyhow!("Missing header from get_file_contents"))?;
+        if bytes.len() as u64 != expected {
+            return Err(anyhow!(
+                "Wrong file body length: expected {expected}, got {}",
+                bytes.len()
+            ));
+        }
+        Ok((source, Bytes::from(bytes)))
+    }
+
     /// Deletes the recorded incarnation without looking up its metadata again. This also
     /// permits joining or retrying deletion after its durable state has been removed.
     pub async fn delete_worker_with_fingerprint(

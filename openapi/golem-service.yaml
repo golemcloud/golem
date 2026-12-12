@@ -130,6 +130,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -236,6 +242,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -348,6 +360,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -475,6 +493,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -581,6 +605,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -697,6 +727,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -880,6 +916,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1020,6 +1062,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1047,6 +1095,14 @@ paths:
       tags:
       - Worker
       summary: List files in an agent
+      description: |-
+        A loaded agent lists its live directory. An unloaded or failed agent lists the directory of
+        its newest filesystem snapshot, as the capture of the snapshot saved it, without a start of
+        the agent. Each listed file of a snapshot reads from the same snapshot. An unloaded agent
+        without a snapshot is loaded and lists its live directory. A failed agent without a
+        snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can run is
+        loaded and lists its live directory. The `source` field is `live`, or `snapshot` with the
+        oplog index of the snapshot.
       operationId: get_files
       parameters:
       - in: path
@@ -1081,6 +1137,13 @@ paths:
         schema:
           type: string
           format: uuid
+        explode: true
+        style: form
+      - in: query
+        name: latest
+        deprecated: false
+        schema:
+          type: boolean
         explode: true
         style: form
       responses:
@@ -1134,6 +1197,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -1251,6 +1320,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1278,6 +1353,15 @@ paths:
       tags:
       - Worker
       summary: Get contents of a file in an agent
+      description: |-
+        A loaded agent gives its live file. An unloaded or failed agent gives the file of its newest
+        filesystem snapshot, as the capture of the snapshot saved it, without a start of the agent
+        and without the initial files of the target revision of an update. An unloaded agent without
+        a snapshot is loaded and gives its live file. A failed agent
+        without a snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can
+        run is loaded and gives its live file. The `Golem-File-Source` header is `live` or
+        `snapshot`; for `snapshot`, the `Golem-File-Snapshot-Index` header is the oplog index of
+        the snapshot.
       operationId: get_file_content
       parameters:
       - in: path
@@ -1314,9 +1398,31 @@ paths:
           format: uuid
         explode: true
         style: form
+      - in: query
+        name: latest
+        deprecated: false
+        schema:
+          type: boolean
+        explode: true
+        style: form
       responses:
         '200':
           description: ''
+          headers:
+            GOLEM-FILE-SOURCE:
+              description: '`live` for the live files of the agent, `snapshot` for a filesystem snapshot.'
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+            GOLEM-FILE-SNAPSHOT-INDEX:
+              description: The oplog index of the filesystem snapshot, for a `snapshot` source.
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/octet-stream:
               schema:
@@ -1366,6 +1472,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -1493,6 +1605,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1616,6 +1734,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1729,6 +1853,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -1852,6 +1982,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1954,6 +2090,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -2117,6 +2259,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2236,6 +2384,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2340,6 +2494,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -2450,6 +2610,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -2582,6 +2748,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -2722,6 +2894,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2846,6 +3024,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2941,6 +3125,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -3043,6 +3233,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -3212,6 +3408,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -3354,6 +3556,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -3463,6 +3671,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -3565,6 +3779,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -18776,6 +18996,24 @@ components:
       enum:
       - directory
       - file
+    AgentFilesSource:
+      title: AgentFilesSource
+      description: Where a listing found the files of an agent.
+      type: object
+      properties:
+        kind:
+          $ref: '#/components/schemas/AgentFilesSourceKind'
+        oplogIndex:
+          description: The oplog index of the filesystem snapshot record, when the kind is `snapshot`.
+          type: integer
+          format: uint64
+      required:
+      - kind
+    AgentFilesSourceKind:
+      type: string
+      enum:
+      - live
+      - snapshot
     AgentFilter:
       discriminator:
         propertyName: type
@@ -21697,11 +21935,14 @@ components:
       title: GetFilesResponse
       type: object
       properties:
+        source:
+          $ref: '#/components/schemas/AgentFilesSource'
         nodes:
           type: array
           items:
             $ref: '#/components/schemas/AgentFileSystemNode'
       required:
+      - source
       - nodes
     GetOplogResponse:
       title: GetOplogResponse

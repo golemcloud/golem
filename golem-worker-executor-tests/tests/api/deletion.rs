@@ -22,6 +22,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     get_agent_wallet_response, get_file_contents_response,
 };
 use golem_common::model::agent::AgentFileSystemNodeKind;
+use golem_common::model::filesystem::FileReadMode;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::oplog::{OplogEntry, OplogPayload, PublicAgentInvocation};
 use golem_test_framework::dsl::{
@@ -261,7 +262,7 @@ async fn reads_and_management_find_no_agent_during(
     within(
         GATE_TIMEOUT,
         "a read of the agent the delete claimed",
-        assert_read_agent_not_found(&executor, &agent, "/a.txt"),
+        assert_read_agent_not_found(&executor, &agent, "/a.txt", FileReadMode::NewestSnapshot),
     )
     .await??;
     assert!(
@@ -278,7 +279,7 @@ async fn reads_and_management_find_no_agent_during(
         executor.get_worker_metadata_opt(&agent).await?.is_none(),
         "{name}: a read racing the delete recreated the agent"
     );
-    assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
+    assert_read_agent_not_found(&executor, &agent, "/a.txt", FileReadMode::NewestSnapshot).await?;
     assert!(
         executor.get_worker_metadata_opt(&agent).await?.is_none(),
         "{name}"
@@ -402,7 +403,8 @@ async fn reads_after_a_delete_failed_before_removing_state_keep_the_deletion_err
         "the failed delete leaves the agent in place"
     );
 
-    let (frame, _) = first_read_frame(&executor, &agent, "/a.txt").await?;
+    let (frame, _) =
+        first_read_frame(&executor, &agent, "/a.txt", FileReadMode::NewestSnapshot).await?;
     let Some(get_file_contents_response::Result::Failure(error)) = frame else {
         panic!("a read of an agent that still exists answered {frame:?}");
     };
@@ -415,7 +417,7 @@ async fn reads_after_a_delete_failed_before_removing_state_keep_the_deletion_err
 
     executor.delete_worker(&agent).await?;
     assert!(executor.get_worker_metadata_opt(&agent).await?.is_none());
-    assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
+    assert_read_agent_not_found(&executor, &agent, "/a.txt", FileReadMode::NewestSnapshot).await?;
     Ok(())
 }
 
@@ -494,7 +496,8 @@ async fn ephemeral_reads_after_a_delete_failed_before_removing_state_keep_the_de
         "the failed delete leaves the agent in place"
     );
 
-    let (frame, _) = first_read_frame(&executor, &agent, "/a.txt").await?;
+    let (frame, _) =
+        first_read_frame(&executor, &agent, "/a.txt", FileReadMode::NewestSnapshot).await?;
     let Some(get_file_contents_response::Result::Failure(error)) = frame else {
         panic!("a read of an agent that still exists answered {frame:?}");
     };
@@ -507,7 +510,7 @@ async fn ephemeral_reads_after_a_delete_failed_before_removing_state_keep_the_de
 
     executor.delete_worker(&agent).await?;
     assert!(executor.get_worker_metadata_opt(&agent).await?.is_none());
-    assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
+    assert_read_agent_not_found(&executor, &agent, "/a.txt", FileReadMode::NewestSnapshot).await?;
     Ok(())
 }
 
@@ -629,7 +632,7 @@ async fn a_wallet_read_waiting_behind_guest_work_when_a_delete_starts_finds_no_a
 
     executor.delete_worker(&agent).await?;
 
-    assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
+    assert_read_agent_not_found(&executor, &agent, "/a.txt", FileReadMode::NewestSnapshot).await?;
     assert!(file_system_node_is_not_found(&executor, &agent, "/").await?);
     let wallet = wallet.await??.into_inner();
     let Some(get_agent_wallet_response::Result::Failure(error)) = wallet.result else {

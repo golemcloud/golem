@@ -231,6 +231,10 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
                 errors: vec![error.to_safe_string()],
                 code: api::error_code::VALIDATION_ERROR.to_string(),
             }),
+            WorkerServiceError::FileRead(FileReadError::Busy) => Self::LimitExceeded(ErrorBody {
+                error: error.to_safe_string(),
+                code: api::error_code::AGENT_FILE_READS_BUSY.to_string(),
+            }),
             WorkerServiceError::FileRead(_) => Self::InternalError(WorkerExecutionError {
                 error: Some(GrpcError::Unknown(UnknownError {
                     details: error.to_safe_string(),
@@ -323,6 +327,18 @@ mod tests {
                 error: Some(GrpcError::Unknown(UnknownError { details })),
             }) => assert!(details.contains("audit record"), "{details}"),
             other => panic!("expected an internal error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn busy_file_reads_are_a_limit_over_grpc() {
+        let error: GrpcAgentError = WorkerServiceError::FileRead(FileReadError::Busy).into();
+
+        match error {
+            GrpcAgentError::LimitExceeded(body) => {
+                assert_eq!(body.code, api::error_code::AGENT_FILE_READS_BUSY)
+            }
+            other => panic!("expected a limit, got: {other:?}"),
         }
     }
 

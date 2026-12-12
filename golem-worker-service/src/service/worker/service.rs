@@ -80,7 +80,8 @@ use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::entity::EnvOverlay;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::filesystem::{
-    FileByteSelection, FileReadError, FileReadHead, validate_file_read_path,
+    FileByteSelection, FileReadError, FileReadHead, FileReadMode, FileReadSource,
+    validate_file_read_path,
 };
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::invocation_session_public::validate_env_overlay;
@@ -2521,14 +2522,17 @@ impl WorkerService {
             .await
     }
 
+    /// Lists the node at `path` of the agent in `mode`, and gives where the listing found the
+    /// files.
     pub async fn get_file_system_node(
         &self,
         agent_id: &OwnedAgentId,
         path: CanonicalFilePath,
+        mode: FileReadMode,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+    ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2550,6 +2554,7 @@ impl WorkerService {
             .get_file_system_node(
                 &agent_id.agent_id,
                 path,
+                mode,
                 agent_id.environment_id,
                 agent.component.account_id,
                 auth_ctx,
@@ -2679,6 +2684,7 @@ impl WorkerService {
                 &target,
                 path,
                 selection,
+                FileReadMode::Live,
                 environment_id,
                 account_id,
                 AuthCtx::System,
@@ -2693,14 +2699,20 @@ impl WorkerService {
             })
     }
 
+    /// Reads the file at `path` of the agent in `mode`, and gives where the read found it with the
+    /// bytes of the file.
     pub async fn get_file_contents(
         &self,
         agent_id: &OwnedAgentId,
         path: CanonicalFilePath,
+        mode: FileReadMode,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> WorkerResult<Pin<Box<dyn Stream<Item = WorkerResult<Bytes>> + Send + 'static>>> {
+    ) -> WorkerResult<(
+        FileReadSource,
+        Pin<Box<dyn Stream<Item = WorkerResult<Bytes>> + Send + 'static>>,
+    )> {
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2721,16 +2733,20 @@ impl WorkerService {
                 &RoutedTarget::existing(agent_id.agent_id, agent.metadata.agent_type_name.clone()),
                 path.clone(),
                 FileByteSelection::Full,
+                mode,
                 agent_id.environment_id,
                 agent.component.account_id,
                 auth_ctx,
             )
             .await?;
         match contents_stream.head {
-            FileReadHead::File(_) => Ok(Box::pin(
-                contents_stream
-                    .body
-                    .map(|item| item.map_err(WorkerServiceError::FileRead)),
+            FileReadHead::File(_) => Ok((
+                contents_stream.source,
+                Box::pin(
+                    contents_stream
+                        .body
+                        .map(|item| item.map_err(WorkerServiceError::FileRead)),
+                ),
             )),
             FileReadHead::Absent => Err(WorkerServiceError::FileNotFound(path)),
             FileReadHead::NotRegular | FileReadHead::Symlink => {
@@ -6133,7 +6149,9 @@ mod tests {
     use golem_common::model::deployment::{CurrentDeploymentRevision, DeploymentRevision};
     use golem_common::model::diff::Hash;
     use golem_common::model::environment::{EnvironmentId, EnvironmentName};
-    use golem_common::model::filesystem::{FileByteSelection, FileReadHead};
+    use golem_common::model::filesystem::{
+        FileByteSelection, FileReadHead, FileReadMode, FileReadSource,
+    };
     use golem_common::model::golem_issuer::GolemIssuer;
     use golem_common::model::invocation_session_public::{
         InvocationSelector, PublicAgentTarget, PublicConfigEntry,
@@ -7274,12 +7292,13 @@ mod tests {
             &self,
             _: &AgentId,
             _: CanonicalFilePath,
+            _: FileReadMode,
             _: EnvironmentId,
             _: AccountId,
             _: AuthCtx,
-        ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+        ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
             self.effects.lock().unwrap().push("filesystem-node");
-            Ok(Vec::new())
+            Ok((FileReadSource::Live, Vec::new()))
         }
 
         async fn get_agent_wallet(
@@ -7297,6 +7316,7 @@ mod tests {
             target: &RoutedTarget,
             _: CanonicalFilePath,
             _: FileByteSelection,
+            _: FileReadMode,
             _: EnvironmentId,
             _: AccountId,
             _: AuthCtx,
@@ -7314,6 +7334,7 @@ mod tests {
                     },
                     modified_at: None,
                 }),
+                source: FileReadSource::Live,
                 body: Box::pin(futures::stream::empty()),
             })
         }
@@ -9026,12 +9047,26 @@ mod tests {
             .unwrap();
         harness
             .worker_service
-            .get_file_system_node(&owned, path.clone(), None, auth_ctx.clone(), Surface::Rest)
+            .get_file_system_node(
+                &owned,
+                path.clone(),
+                FileReadMode::NewestSnapshot,
+                None,
+                auth_ctx.clone(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         let _contents = harness
             .worker_service
-            .get_file_contents(&owned, path, None, auth_ctx.clone(), Surface::Rest)
+            .get_file_contents(
+                &owned,
+                path,
+                FileReadMode::NewestSnapshot,
+                None,
+                auth_ctx.clone(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert!(

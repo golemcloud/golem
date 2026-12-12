@@ -59,7 +59,7 @@ use golem_common::model::component::{
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{
     FILE_READ_CHUNK_SIZE, FileByteSelection, FileReadError, FileReadExtent, FileReadHead,
-    validate_file_read_path,
+    FileReadMode, FileReadSource, validate_file_read_path,
 };
 use golem_common::model::oplog::{
     OplogCursor, OplogIndex, OplogScan, OplogScanAllowance, PublicOplogEntryWithIndex,
@@ -130,7 +130,7 @@ async fn decode_file_read_response(
     let first = first
         .ok_or(WorkerServiceError::FileRead(FileReadError::InvalidResponse))?
         .map_err(|_| WorkerServiceError::FileRead(FileReadError::Lifecycle))?;
-    let head = match first.result {
+    let (head, source) = match first.result {
         Some(Frame::Failure(error)) => {
             return Err(WorkerExecutorError::try_from(error)
                 .map_err(|_| WorkerServiceError::FileRead(FileReadError::InvalidResponse))?
@@ -140,7 +140,15 @@ async fn decode_file_read_response(
             return Err(WorkerServiceError::FileRead(decode_file_read_error(error)));
         }
         Some(Frame::Header(head)) => {
-            FileReadHead::try_from(head).map_err(WorkerServiceError::FileRead)?
+            let source = head
+                .source
+                .ok_or(FileReadError::InvalidResponse)
+                .and_then(FileReadSource::try_from)
+                .map_err(WorkerServiceError::FileRead)?;
+            (
+                FileReadHead::try_from(head).map_err(WorkerServiceError::FileRead)?,
+                source,
+            )
         }
         _ => return Err(WorkerServiceError::FileRead(FileReadError::InvalidResponse)),
     };
@@ -184,6 +192,7 @@ async fn decode_file_read_response(
     });
     Ok(FileReadResponse {
         head,
+        source,
         body: Box::pin(body),
     })
 }
@@ -806,14 +815,17 @@ pub trait WorkerClient: Send + Sync {
         auth_ctx: AuthCtx,
     ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError>;
 
+    /// Lists the node at `path` of the agent in `mode`, as a file read in that mode finds the
+    /// files, and gives where the listing found them.
     async fn get_file_system_node(
         &self,
         agent_id: &AgentId,
         path: CanonicalFilePath,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>>;
+    ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)>;
 
     async fn get_agent_wallet(
         &self,
@@ -828,6 +840,7 @@ pub trait WorkerClient: Send + Sync {
         target: &RoutedTarget,
         path: CanonicalFilePath,
         selection: FileByteSelection,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
@@ -2213,10 +2226,11 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         &self,
         agent_id: &AgentId,
         path: CanonicalFilePath,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+    ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
         let agent_id = *agent_id;
         let path_clone = path.clone();
         self.call_worker_executor(
@@ -2224,52 +2238,82 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             "get_file_system_node",
             move |worker_executor_client| {
                 let agent_id = agent_id;
-                Box::pin(
-                    worker_executor_client.get_file_system_node(workerexecutor::v1::GetFileSystemNodeRequest {
+                Box::pin(worker_executor_client.get_file_system_node(
+                    workerexecutor::v1::GetFileSystemNodeRequest {
                         agent_id: Some(agent_id.into()),
                         component_owner_account_id: Some(account_id.into()),
                         path: path_clone.to_string(),
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
                         caller: Some(Caller::anonymous().into()),
-                    }),
-                )
+                        mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
+                    },
+                ))
             },
-            |response| match response.into_inner() {
-                workerexecutor::v1::GetFileSystemNodeResponse {
-                    result: Some(golem_api_grpc::proto::golem::workerexecutor::v1::get_file_system_node_response::Result::DirSuccess(success)),
-                } => {
-                    success.nodes
-                        .into_iter()
-                        .map(|v|
-                            v
-                                .try_into()
-                                .map_err(|_| "Failed to convert node".into())
-                        )
-                        .collect::<Result<Vec<_>, _>>()
+            |response| {
+                let response = response.into_inner();
+                let source = || {
+                    response
+                        .source
+                        .ok_or(FileReadError::InvalidResponse)
+                        .and_then(FileReadSource::try_from)
+                        .map_err(WorkerServiceError::FileRead)
+                };
+                match response.result.clone() {
+                    Some(
+                        workerexecutor::v1::get_file_system_node_response::Result::DirSuccess(
+                            success,
+                        ),
+                    ) => {
+                        let nodes = success
+                            .nodes
+                            .into_iter()
+                            .map(|v| {
+                                ComponentFileSystemNode::try_from(v).map_err(|_| {
+                                    WorkerServiceError::Internal(
+                                        "Failed to convert node".to_string(),
+                                    )
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok((source()?, nodes))
+                    }
+                    Some(workerexecutor::v1::get_file_system_node_response::Result::Failure(
+                        err,
+                    )) => Err(err.into()),
+                    Some(workerexecutor::v1::get_file_system_node_response::Result::ReadError(
+                        err,
+                    )) => Err(WorkerServiceError::FileRead(
+                        FileReadError::try_from(err).unwrap_or(FileReadError::InvalidResponse),
+                    )
+                    .into()),
+                    Some(workerexecutor::v1::get_file_system_node_response::Result::NotFound(
+                        _,
+                    )) => Err(WorkerServiceError::FileNotFound(path.clone()).into()),
+                    Some(
+                        workerexecutor::v1::get_file_system_node_response::Result::FileSuccess(
+                            file_response,
+                        ),
+                    ) => {
+                        let file_node = file_response
+                            .file
+                            .ok_or(WorkerServiceError::Internal(
+                                "Missing file data in response".to_string(),
+                            ))?
+                            .try_into()
+                            .map_err(|_| {
+                                WorkerServiceError::Internal(
+                                    "Failed to convert file node".to_string(),
+                                )
+                            })?;
+                        Ok((source()?, vec![file_node]))
+                    }
+                    None => Err("Empty response".into()),
                 }
-                workerexecutor::v1::GetFileSystemNodeResponse {
-                    result: Some(workerexecutor::v1::get_file_system_node_response::Result::Failure(err)),
-                } => Err(err.into()),
-                workerexecutor::v1::GetFileSystemNodeResponse {
-                    result: Some(workerexecutor::v1::get_file_system_node_response::Result::NotFound(_)),
-                } => Err(WorkerServiceError::FileNotFound(path.clone()).into()),
-                workerexecutor::v1::GetFileSystemNodeResponse {
-                    result: Some(workerexecutor::v1::get_file_system_node_response::Result::FileSuccess(file_response)),
-                } => {
-                    let file_node = file_response.file
-                        .ok_or(WorkerServiceError::Internal("Missing file data in response".to_string()))?
-                        .try_into()
-                        .map_err(|_| WorkerServiceError::Internal("Failed to convert file node".to_string()))?;
-                    Ok(vec![file_node])
-                },
-                workerexecutor::v1::GetFileSystemNodeResponse {
-                    result: None
-                } => Err("Empty response".into()),
             },
             WorkerServiceError::InternalCallError,
         )
-            .await
+        .await
     }
 
     async fn get_agent_wallet(
@@ -2330,6 +2374,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         target: &RoutedTarget,
         path: CanonicalFilePath,
         selection: FileByteSelection,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
@@ -2353,6 +2398,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                             auth_ctx: Some(auth_ctx.clone().into()),
                             caller: Some(Caller::anonymous().into()),
                             selection: Some(selection.into()),
+                            mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
                         };
                     Box::pin(async move {
                         let mut stream = worker_executor_client.get_file_contents(request).await?.into_inner();
@@ -6513,14 +6559,15 @@ mod file_read_tests {
     }
 
     fn head(total_size: u64, offset: u64, length: u64) -> Result<Response, Status> {
-        frame(Frame::Header(
+        let mut header: golem_api_grpc::proto::golem::worker::FileReadHead =
             FileReadHead::File(FileReadMetadata {
                 total_size,
                 selection: FileReadExtent::Selected { offset, length },
                 modified_at: None,
             })
-            .into(),
-        ))
+            .into();
+        header.source = Some(FileReadSource::Live.into());
+        frame(Frame::Header(header))
     }
 
     #[test]

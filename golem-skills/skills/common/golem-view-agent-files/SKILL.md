@@ -12,10 +12,12 @@ The `<AGENT_ID>` format depends on the agent's language — refer to the languag
 ## `agent files` — List Files in an Agent's Directory
 
 ```shell
-golem agent files <AGENT_ID> [PATH]
+golem agent files <AGENT_ID> [PATH] [--latest]
 ```
 
 Lists the files and directories in the given agent's virtual filesystem. If `[PATH]` is omitted it defaults to `/` (the root directory).
+
+A loaded agent lists its live directory. An unloaded or failed agent lists the directory of its newest filesystem snapshot, without a start of the agent, and `agent file-contents` reads each listed file from the same snapshot. A snapshot listing leaves out symbolic links, and a read-only initial file that the snapshot leaves out has the modification time 0. An unloaded agent without a snapshot is loaded and lists its live directory. A failed agent without a snapshot gives the error `AGENT_FILES_NOT_RECONSTRUCTIBLE`.
 
 ### Arguments
 
@@ -23,6 +25,7 @@ Lists the files and directories in the given agent's virtual filesystem. If `[PA
 |----------|-------------|
 | `<AGENT_ID>` | The agent to inspect, e.g. `CounterAgent("c1")` |
 | `[PATH]` | Directory path to list (default: `/`) |
+| `--latest` | Load an unloaded agent and list its live directory instead of its newest snapshot. A failed agent still lists the directory of its newest snapshot. |
 
 ### Examples
 
@@ -41,13 +44,17 @@ Get output as JSON:
 golem agent files 'CounterAgent("c1")' --format json
 ```
 
+Structured output uses `$type: "agent.files"` and reports `source` and `nodes`. The `source` is `{"kind": "live"}` for the live directory, or `{"kind": "snapshot", "oplogIndex": N}` for the directory of the filesystem snapshot at oplog index `N`.
+
 ## `agent file-contents` — Download a File from an Agent
 
 ```shell
-golem agent file-contents <AGENT_ID> <PATH> [--output <LOCAL_FILE|->]
+golem agent file-contents <AGENT_ID> <PATH> [--output <LOCAL_FILE|->] [--latest]
 ```
 
 Downloads one file from the agent's virtual filesystem and saves it to the host filesystem.
+
+A loaded agent gives its live file. An unloaded or failed agent gives the file of its newest filesystem snapshot, without a start of the agent. An unloaded agent without a snapshot is loaded and gives its live file. A failed agent without a snapshot gives the error `AGENT_FILES_NOT_RECONSTRUCTIBLE`. The native macOS local server enables filesystem snapshots by default; elsewhere they are off by default, and the operator of the executor turns them on.
 
 ### Arguments
 
@@ -56,6 +63,7 @@ Downloads one file from the agent's virtual filesystem and saves it to the host 
 | `<AGENT_ID>` | The agent to inspect, e.g. `CounterAgent("c1")` |
 | `<PATH>` | Absolute file path inside the agent filesystem, e.g. `/data/log.txt` |
 | `--output <LOCAL_FILE>` | Local host path to write. Use `-` to stream raw bytes to stdout. If omitted, the file is saved in the current directory using the guest file basename, or `output.bin` if no basename is available. |
+| `--latest` | Load an unloaded agent and read its live file instead of its newest snapshot. A failed agent still gives the file of its newest snapshot. |
 
 ### Examples
 
@@ -80,4 +88,4 @@ Get machine-readable metadata about the saved file:
 golem --format json agent file-contents 'CounterAgent("c1")' /data/log.txt --output ./downloads/counter.log
 ```
 
-Structured output uses `$type: "agent.file-contents"` and reports fields such as `saved`, `outputPath`, and `bytes`. The file bytes are written to the host file, not embedded in the structured output document.
+Structured output uses `$type: "agent.file-contents"` and reports fields such as `saved`, `outputPath`, `bytes`, and `source`. The `source` is `{"kind": "live"}` for the live file, or `{"kind": "snapshot", "oplogIndex": N}` for the file of the filesystem snapshot at oplog index `N`. The file bytes are written to the host file, not embedded in the structured output document.

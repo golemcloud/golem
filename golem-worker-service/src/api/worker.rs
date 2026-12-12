@@ -27,6 +27,7 @@ use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::card::StoredCard;
 use golem_common::model::component::{CanonicalFilePath, ComponentRevision, PluginPriority};
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::filesystem::FileReadMode;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::{OplogCursor, OplogScanAllowance};
 use golem_common::model::oplog::{OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry};
@@ -498,6 +499,14 @@ impl WorkerApi {
     }
 
     /// List files in an agent
+    ///
+    /// A loaded agent lists its live directory. An unloaded or failed agent lists the directory of
+    /// its newest filesystem snapshot, as the capture of the snapshot saved it, without a start of
+    /// the agent. Each listed file of a snapshot reads from the same snapshot. An unloaded agent
+    /// without a snapshot is loaded and lists its live directory. A failed agent without a
+    /// snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can run is
+    /// loaded and lists its live directory. The `source` field is `live`, or `snapshot` with the
+    /// oplog index of the snapshot.
     #[oai(
         path = "/:environment_id/agents/:agent_id/files/:file_name",
         method = "get",
@@ -509,6 +518,7 @@ impl WorkerApi {
         agent_id: Path<AgentId>,
         file_name: Path<String>,
         #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
+        latest: Query<Option<bool>>,
         token: GolemSecurityScheme,
     ) -> Result<Json<GetFilesResponse>> {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
@@ -517,11 +527,24 @@ impl WorkerApi {
 
         let response = async {
             let path = make_component_file_path(file_name.0)?;
-            let nodes = self
+            let mode = if latest.0.unwrap_or(false) {
+                FileReadMode::Latest
+            } else {
+                FileReadMode::NewestSnapshot
+            };
+            let (source, nodes) = self
                 .worker_service
-                .get_file_system_node(&agent_id, path, expected_fingerprint.0, auth, Surface::Rest)
+                .get_file_system_node(
+                    &agent_id,
+                    path,
+                    mode,
+                    expected_fingerprint.0,
+                    auth,
+                    Surface::Rest,
+                )
                 .await?;
             Ok(Json(GetFilesResponse {
+                source: source.into(),
                 nodes: nodes.into_iter().map(|n| n.into()).collect(),
             }))
         }
@@ -562,6 +585,15 @@ impl WorkerApi {
     }
 
     /// Get contents of a file in an agent
+    ///
+    /// A loaded agent gives its live file. An unloaded or failed agent gives the file of its newest
+    /// filesystem snapshot, as the capture of the snapshot saved it, without a start of the agent
+    /// and without the initial files of the target revision of an update. An unloaded agent without
+    /// a snapshot is loaded and gives its live file. A failed agent
+    /// without a snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can
+    /// run is loaded and gives its live file. The `Golem-File-Source` header is `live` or
+    /// `snapshot`; for `snapshot`, the `Golem-File-Snapshot-Index` header is the oplog index of
+    /// the snapshot.
     #[oai(
         path = "/:environment_id/agents/:agent_id/file-contents/:file_name",
         method = "get",
@@ -573,21 +605,36 @@ impl WorkerApi {
         agent_id: Path<AgentId>,
         file_name: Path<String>,
         #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
+        latest: Query<Option<bool>>,
         token: GolemSecurityScheme,
-    ) -> Result<Binary<Body>> {
+    ) -> Result<FileContentResponse> {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
         let agent_id = OwnedAgentId::new(environment_id.0, &agent_id.0);
         let record = recorded_http_api_request!("get_files", agent_id = agent_id.to_string());
 
         let response = async {
             let path = make_component_file_path(file_name.0)?;
-            let bytes = self
+            let mode = if latest.0.unwrap_or(false) {
+                FileReadMode::Latest
+            } else {
+                FileReadMode::NewestSnapshot
+            };
+            let (source, bytes) = self
                 .worker_service
-                .get_file_contents(&agent_id, path, expected_fingerprint.0, auth, Surface::Rest)
+                .get_file_contents(
+                    &agent_id,
+                    path,
+                    mode,
+                    expected_fingerprint.0,
+                    auth,
+                    Surface::Rest,
+                )
                 .await?;
-            Ok(Binary(Body::from_bytes_stream(
+            let body = Binary(Body::from_bytes_stream(
                 bytes.map_err(|e| std::io::Error::other(e.to_string())),
-            )))
+            ));
+            let (source, index) = source.header_values();
+            Ok(FileContentResponse::Ok(body, source.to_string(), index))
         }
         .instrument(record.span.clone())
         .await;
@@ -881,4 +928,19 @@ fn oplog_range_read(
         )),
         None => Err(invalid("The 'to' parameter needs the 'from' parameter")),
     }
+}
+
+/// The bytes of an agent file, with where the read found the file.
+#[derive(ApiResponse)]
+pub enum FileContentResponse {
+    #[oai(status = 200)]
+    Ok(
+        Binary<Body>,
+        /// `live` for the live files of the agent, `snapshot` for a filesystem snapshot.
+        #[oai(header = "Golem-File-Source")]
+        String,
+        /// The oplog index of the filesystem snapshot, for a `snapshot` source.
+        #[oai(header = "Golem-File-Snapshot-Index")]
+        Option<u64>,
+    ),
 }

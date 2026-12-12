@@ -62,6 +62,60 @@ pub(crate) struct SnapshotInfo {
     pub bytes: u64,
 }
 
+/// What a path names in a saved tree, as [`FilesystemSnapshotStore::restore_file`] gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavedEntry {
+    /// A regular file, which the call wrote.
+    File,
+    /// No entry.
+    Absent,
+    /// A symlink, at the last component or above it.
+    Symlink,
+    /// A directory, or another entry that is not a regular file.
+    NotRegular,
+}
+
+/// One entry of a saved tree, as [`FilesystemSnapshotStore::list_directory`] gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedNode {
+    /// The name of the entry in its directory.
+    pub name: Box<std::ffi::OsStr>,
+    pub kind: SavedNodeKind,
+    /// The modification time of the save, when the snapshot keeps one.
+    pub modified: Option<std::time::SystemTime>,
+    /// Whether the saved permissions give no write permission.
+    pub read_only: bool,
+}
+
+/// What an entry of a saved tree is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavedNodeKind {
+    /// A regular file of `size` bytes.
+    File {
+        size: u64,
+    },
+    Directory,
+    Symlink,
+    /// Another kind of entry.
+    Other,
+}
+
+/// What a path names in a saved tree, as [`FilesystemSnapshotStore::list_directory`] gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SavedListing {
+    /// A directory, with its entries in the order of their names.
+    Directory(Box<[SavedNode]>),
+    /// A regular file.
+    File(SavedNode),
+    /// No entry.
+    Absent,
+    /// A symlink, at the last component or above it.
+    Symlink,
+    /// Another kind of entry at the last component, or an entry above it that is not a
+    /// directory.
+    NotRegular,
+}
+
 /// How a save with a parent finds the files that did not change since the parent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChangeDetection {
@@ -175,6 +229,51 @@ pub(crate) trait FilesystemSnapshotStore: Send + Sync {
         into: &Path,
         slots: &dyn RunSlots,
     ) -> Result<SnapshotInfo, RestoreFailure>;
+
+    /// Rebuilds one regular file of a saved tree in the empty directory `into`, and tells what
+    /// `path` names in the tree.
+    ///
+    /// `path` is relative to the root of the tree, and has one or more components, each a normal
+    /// name. The call walks the components and follows no symlink. When the last component names
+    /// a regular file, the call writes it as the file of the same name in `into`, with the
+    /// content, the permissions and the modification time of the save, and gives `File`. A
+    /// component that the tree does not have gives `Absent`. A symlink at a component gives
+    /// `Symlink`. A directory at the last component, a component above the last that is not a
+    /// directory or a symlink, or another kind of entry at the last component gives
+    /// `NotRegular`. These three answers write nothing.
+    ///
+    /// The errors, and what a failed call leaves in `into`, are the same as those of `restore`.
+    /// The call costs the size of the file, plus one read of each directory on the path.
+    async fn restore_file(
+        &self,
+        agent: &AgentSnapshots,
+        name: &SnapshotName,
+        path: &Path,
+        into: &Path,
+        slots: &dyn RunSlots,
+    ) -> Result<SavedEntry, RestoreFailure>;
+
+    /// Tells what `path` names in a saved tree, without a write.
+    ///
+    /// `path` is relative to the root of the tree, and each of its components is a normal name.
+    /// An empty `path` names the root. The call walks the components and follows no symlink. A
+    /// directory at the last component, or the root, gives `Directory` with each entry of the
+    /// directory. A regular file at the last component gives `File`. Each entry has its name, its
+    /// kind, the size of a regular file, the modification time and whether the saved permissions
+    /// give no write permission. Each name of a file is an entry of its own. A component that the
+    /// tree does not have gives `Absent`. A symlink at a component gives `Symlink`. A component
+    /// above the last that is not a directory or a symlink, or another kind of entry at the last
+    /// component, gives `NotRegular`.
+    ///
+    /// The errors are those of `restore`, except `Destination`. The call costs one read of each
+    /// directory on the path, and one read of the directory that it lists.
+    async fn list_directory(
+        &self,
+        agent: &AgentSnapshots,
+        name: &SnapshotName,
+        path: &Path,
+        slots: &dyn RunSlots,
+    ) -> Result<SavedListing, RestoreFailure>;
 
     /// Tells whether a name resolves to a complete snapshot, without a read of the tree.
     ///

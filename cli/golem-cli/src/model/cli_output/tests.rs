@@ -4625,8 +4625,23 @@ fn arb_path_segment() -> BoxedStrategy<golem_common::model::agent::PathSegment> 
 
 fn arb_agent_files_result() -> OutputDocumentStrategy {
     serialized_output(
-        proptest::collection::vec(arb_file_node(), 0..6)
-            .prop_map(|nodes| crate::model::agent::files::AgentFilesView { nodes }),
+        (
+            proptest::collection::vec(arb_file_node(), 0..6),
+            proptest::option::of(arb_small_u64()),
+        )
+            .prop_map(
+                |(nodes, snapshot)| crate::model::agent::files::AgentFilesView {
+                    source: snapshot.map_or(
+                        crate::model::agent::action_result::AgentFileSource::Live,
+                        |oplog_index| {
+                            crate::model::agent::action_result::AgentFileSource::Snapshot {
+                                oplog_index,
+                            }
+                        },
+                    ),
+                    nodes,
+                },
+            ),
     )
 }
 
@@ -5684,14 +5699,23 @@ fn arb_agent_file_contents_result() -> OutputDocumentStrategy {
             arb_small_string(),
             arb_small_string(),
             arb_small_u64(),
+            proptest::option::of(arb_small_u64()),
         )
-            .prop_map(|(saved, agent, path, output_path, bytes)| {
+            .prop_map(|(saved, agent, path, output_path, bytes, snapshot)| {
                 crate::model::agent::action_result::AgentFileContentsResult {
                     saved,
                     agent_id: generated_agent_id(&agent),
                     path,
                     output_path: output_path.into(),
                     bytes: bytes as usize,
+                    source: snapshot.map_or(
+                        crate::model::agent::action_result::AgentFileSource::Live,
+                        |oplog_index| {
+                            crate::model::agent::action_result::AgentFileSource::Snapshot {
+                                oplog_index,
+                            }
+                        },
+                    ),
                 }
             }),
     )

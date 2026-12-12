@@ -2031,7 +2031,8 @@
         "agentId",
         "path",
         "outputPath",
-        "bytes"
+        "bytes",
+        "source"
       ],
       "properties": {
         "$type": {
@@ -2053,6 +2054,9 @@
         "bytes": {
           "type": "integer",
           "minimum": 0
+        },
+        "source": {
+          "$ref": "#/definitions/AgentFileSource"
         }
       },
       "additionalProperties": false
@@ -2064,11 +2068,15 @@
       "x-golem-command": "agent files",
       "required": [
         "$type",
+        "source",
         "nodes"
       ],
       "properties": {
         "$type": {
           "const": "agent.files"
+        },
+        "source": {
+          "$ref": "#/definitions/AgentFileSource"
         },
         "nodes": {
           "type": "array",
@@ -7483,6 +7491,40 @@
     "AgentFilePermissions": {
       "type": "string",
       "enum": ["read-only", "read-write"]
+    },
+    "AgentFileSource": {
+      "description": "Where a file read or a file listing found the files: the live files of the agent, or the filesystem snapshot whose record is at `oplogIndex`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "live"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "oplogIndex"
+          ],
+          "properties": {
+            "kind": {
+              "const": "snapshot"
+            },
+            "oplogIndex": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
     },
     "CardId": {
       "type": "string",

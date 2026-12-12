@@ -1391,6 +1391,98 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .map(|snapshot| snapshot.index),
         }
     }
+    /// The filesystem snapshot that a start of `status` restores now, when the periodic records at
+    /// `unavailable` are unavailable to it. It selects as [`Worker::select_start`] does and plans
+    /// as [`StartFilesystem::load_and_plan`] does, and it starts nothing and writes nothing.
+    /// `unavailable` changes no exclusion of the agent. `None` when the start restores no named
+    /// snapshot, or this executor keeps no filesystem snapshots. A record that a start would
+    /// confirm first is not selected.
+    pub(crate) async fn filesystem_snapshot_of_start(
+        &self,
+        status: &AgentStatusRecord,
+        unavailable: &[OplogIndex],
+    ) -> Result<Option<SnapshotOfStart>, WorkerExecutorError> {
+        let snapshots = self.agent_filesystem_snapshots();
+        if !snapshots.is_enabled() {
+            return Ok(None);
+        }
+        let enabled = self.filesystem_snapshots_enabled();
+        let selection = self
+            .with_persisted_exclusions(status, |exclusions| {
+                let exclusions = unavailable
+                    .iter()
+                    .fold(exclusions.clone(), |exclusions, index| {
+                        exclusions.with_unavailable(*index)
+                    });
+                StartSelection::of(status, &exclusions, enabled)
+            })
+            .await?;
+        let periodic = matches!(selection.baseline, SelectedBaseline::Periodic(_));
+        let (index, manual_name) = match &selection.baseline {
+            SelectedBaseline::Periodic(snapshot)
+            | SelectedBaseline::AssistedPending { snapshot, .. } => (snapshot.index, None),
+            SelectedBaseline::AssistedPromoted { index, .. } => (*index, None),
+            SelectedBaseline::ManualPending { head, .. } => (
+                head.oplog_index,
+                self.manual_update_filesystem_snapshot(head.oplog_index)
+                    .await?,
+            ),
+            SelectedBaseline::ManualPromoted { index, .. } => (
+                *index,
+                self.manual_update_filesystem_snapshot(*index).await?,
+            ),
+            SelectedBaseline::InitialFiles => return Ok(None),
+        };
+        let Ok(plan) = plan_start(&selection.baseline, manual_name.as_ref(), true) else {
+            return Ok(None);
+        };
+        let TreeSource::Store(name) = &plan.source else {
+            return Ok(None);
+        };
+        let agent_snapshots = AgentSnapshots::agent(
+            &self.owned_agent_id,
+            self.initial_worker_metadata.fingerprint,
+        );
+        Ok(snapshots
+            .restore(&agent_snapshots, name)
+            .ok()
+            .map(|restore| SnapshotOfStart {
+                index,
+                restore,
+                periodic,
+            }))
+    }
+    /// The filesystem snapshot name of the snapshot-based manual update whose `PendingUpdate`
+    /// entry is at `index`.
+    async fn manual_update_filesystem_snapshot(
+        &self,
+        index: OplogIndex,
+    ) -> Result<Option<FilesystemSnapshotName>, WorkerExecutorError> {
+        match self.oplog.read(index).await? {
+            OplogEntry::PendingUpdate {
+                description:
+                    UpdateDescription::SnapshotBased {
+                        filesystem_snapshot,
+                        ..
+                    },
+                ..
+            } => Ok(filesystem_snapshot),
+            other => Err(WorkerExecutorError::unknown(format!(
+                "Expected a snapshot-based PendingUpdate oplog entry at index {index}, but found {other:?}"
+            ))),
+        }
+    }
+}
+
+/// The filesystem snapshot that a start restores, as [`Worker::filesystem_snapshot_of_start`]
+/// gives it.
+pub(crate) struct SnapshotOfStart {
+    /// The oplog index of the record that names the snapshot.
+    pub(crate) index: OplogIndex,
+    /// The restore of the snapshot.
+    pub(crate) restore: StoreRestore,
+    /// Whether the record is a periodic record, which a start skips when it cannot restore it.
+    pub(crate) periodic: bool,
 }
 
 impl StartFilesystem {
@@ -1420,25 +1512,10 @@ impl StartFilesystem {
                     }
                 }
             }
-            snapshot_selection::SelectedBaseline::ManualPromoted { index, .. } => {
-                match parent.oplog.read(*index).await? {
-                    OplogEntry::PendingUpdate {
-                        description:
-                            UpdateDescription::SnapshotBased {
-                                filesystem_snapshot,
-                                ..
-                            },
-                        ..
-                    } => filesystem_snapshot,
-                    other => {
-                        return Err(StartFilesystemError::Other(WorkerExecutorError::unknown(
-                            format!(
-                                "Expected a snapshot-based PendingUpdate oplog entry at index {index}, but found {other:?}"
-                            ),
-                        )));
-                    }
-                }
-            }
+            snapshot_selection::SelectedBaseline::ManualPromoted { index, .. } => parent
+                .manual_update_filesystem_snapshot(*index)
+                .await
+                .map_err(StartFilesystemError::Other)?,
             _ => None,
         };
         let snapshots = parent.agent_filesystem_snapshots();
