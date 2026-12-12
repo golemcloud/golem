@@ -25,6 +25,7 @@
 /// the host checks the card at every use of its handle. Host traps (for example
 /// an unknown handle, or a revoked or expired card, passed to `id`, `parents`
 /// or `expires_at`) are not represented here; they stop the invocation.
+#derive(Eq, Debug)
 pub(all) suberror PermissionError {
   NotPermitted(String)
   LowerBoundTooBroad(String)
@@ -38,7 +39,7 @@ pub(all) suberror PermissionError {
   InvalidVerb(String)
   InvalidOwner(String)
   InvalidRecipient(String)
-} derive(Eq, Debug)
+}
 
 ///|
 /// The WIT case name of the error, for example `"not-permitted"`.
@@ -116,13 +117,14 @@ fn[T] lift_result(
 ///|
 /// One grant pattern: a resource class, owner and recipient paths, a verb and a
 /// resource-id pattern. A grant is a request; the host validates it.
+#derive(Eq, Hash, Debug)
 pub(all) struct PatternGrant {
   class : String
   owner : String
   recipient : String
   verb : String
   resource_id : String
-} derive(Eq, Hash, Debug)
+}
 
 ///|
 fn PatternGrant::to_raw(self : PatternGrant) -> @raw.PatternGrant {
@@ -158,12 +160,13 @@ fn grants_from_raw(grants : Array[@raw.PatternGrant]) -> Array[PatternGrant] {
 
 ///|
 /// The four grant lists of a card's lattice, as returned by `inspect`.
+#derive(Eq, Debug)
 pub(all) struct CardView {
   lower_positive : Array[PatternGrant]
   lower_negative : Array[PatternGrant]
   upper_positive : Array[PatternGrant]
   upper_negative : Array[PatternGrant]
-} derive(Eq, Debug)
+}
 
 ///|
 /// The requested lattice of a derivation.
@@ -172,20 +175,21 @@ pub(all) struct CardView {
 /// to retain and the negative lists name the denials to add. For
 /// `derive_from_wallet` and `derive_scope` the four lists are the complete
 /// requested lattice.
+#derive(Eq, Debug)
 pub(all) struct Bounds {
   lower_positive : Array[PatternGrant]
   lower_negative : Array[PatternGrant]
   upper_positive : Array[PatternGrant]
   upper_negative : Array[PatternGrant]
-} derive(Eq, Debug)
+}
 
 ///|
 /// Builds a `Bounds` value; an omitted list is empty.
 pub fn Bounds::new(
-  lower_positive? : Array[PatternGrant] = [],
-  lower_negative? : Array[PatternGrant] = [],
-  upper_positive? : Array[PatternGrant] = [],
-  upper_negative? : Array[PatternGrant] = [],
+  lower_positive~ : Array[PatternGrant] = [],
+  lower_negative~ : Array[PatternGrant] = [],
+  upper_positive~ : Array[PatternGrant] = [],
+  upper_negative~ : Array[PatternGrant] = [],
 ) -> Bounds {
   { lower_positive, lower_negative, upper_positive, upper_negative, }
 }
@@ -196,9 +200,10 @@ pub fn Bounds::new(
 /// The host accepts only the `PnDTnHnMnS` form: days, hours, minutes and
 /// seconds, for example `"P1DT2H"` or `"PT30S"`. It rejects year, month and
 /// week units and malformed values with `PermissionError::InvalidPattern`.
+#derive(Eq, Debug)
 pub struct Lifespan {
   priv iso_8601 : String
-} derive(Eq, Debug)
+}
 
 ///|
 /// A lifespan from an ISO-8601 duration string. The host validates the value.
@@ -289,35 +294,39 @@ fn duration_to_iso8601(magnitude : UInt64) -> String {
 
 ///|
 /// A point in time as seconds and nanoseconds since the Unix epoch.
+#derive(Eq, Compare, Debug)
 pub(all) struct Timestamp {
   seconds : Int64
-  nanoseconds : UInt
-} derive(Eq, Compare, Debug)
+  nanoseconds : UInt32
+}
 
 ///|
 /// A token that changes whenever the set of cards in the wallet changes.
+#derive(Eq, Debug)
 pub(all) struct WalletVersionToken {
   wallet_id_hash : Bytes
   generation : UInt64
-} derive(Eq, Debug)
+}
 
 ///|
 /// A resource class known to the permission kernel, with its verbs.
+#derive(Eq, Debug)
 pub(all) struct KernelModule {
   class_name : String
   verbs : Array[String]
-} derive(Eq, Debug)
+}
 
 ///|
 /// The holder that receives an installed card.
 ///
 /// The host currently accepts only `Agent` targets. `Account` and `App`
 /// targets fail with `PermissionError::NotPermitted`.
+#derive(Eq, Debug)
 pub(all) enum Holder {
   Account(@schema.Uuid)
   App(@schema.Uuid)
   Agent(@types.AgentId)
-} derive(Eq, Debug)
+}
 
 ///|
 fn Holder::to_raw(self : Holder) -> @raw.Holder {
@@ -531,7 +540,7 @@ pub fn PermissionCard::derive_child(
 /// drops the handle in both cases.
 pub fn PermissionCard::revoke(
   self : PermissionCard,
-) -> UInt raise PermissionError {
+) -> UInt32 raise PermissionError {
   lift_result(@rawRevoke.revoke_card(take_held(self.handle)))
 }
 
@@ -653,7 +662,7 @@ pub fn PolymorphicPermissionCard::derive_child(
 /// drops the handle in both cases.
 pub fn PolymorphicPermissionCard::revoke(
   self : PolymorphicPermissionCard,
-) -> UInt raise PermissionError {
+) -> UInt32 raise PermissionError {
   lift_result(@rawRevoke.revoke_card(take_held(self.handle)))
 }
 
@@ -896,8 +905,8 @@ pub fn ScopeCard::drop(self : ScopeCard) -> Unit {
 pub fn derive_scope(
   parents : Array[PermissionCard],
   bounds : Bounds,
-  template_parents? : Array[PolymorphicPermissionCard] = [],
-  scope_parents? : Array[ScopeCard] = [],
+  template_parents~ : Array[PolymorphicPermissionCard] = [],
+  scope_parents~ : Array[ScopeCard] = [],
 ) -> ScopeCard raise PermissionError {
   let raw_parents = parents.map(PermissionCard::borrow_raw)
   for template_parent in template_parents {

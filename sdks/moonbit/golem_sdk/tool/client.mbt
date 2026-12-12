@@ -1,4 +1,5 @@
 ///|
+#derive(Eq, Debug)
 pub(all) enum RpcError {
   Protocol(String)
   Denied(String)
@@ -6,7 +7,7 @@ pub(all) enum RpcError {
   RemoteInternal(String)
   Cancelled
   ResourceExhausted(String)
-} derive(Eq, Debug)
+}
 
 ///|
 pub(all) enum ToolError[E] {
@@ -17,13 +18,14 @@ pub(all) enum ToolError[E] {
 }
 
 ///|
+#derive(Eq, Debug)
 pub(all) enum RemoteToolError {
   InvalidToolName(String)
   InvalidCommandPath(Array[String])
   InvalidInput(String)
   ConstraintViolation(String)
   InvalidResult(String)
-} derive(Eq, Debug)
+}
 
 ///|
 fn release_optional_value(

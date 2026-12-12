@@ -1,1 +1,1 @@
-warnings = "-44-unused_value-declaration_unimplemented"
+warnings = "-44-unused_value-declaration_unimplemented-deprecated_syntax"

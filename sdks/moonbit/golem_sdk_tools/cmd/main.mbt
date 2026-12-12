@@ -102,7 +102,7 @@ fn GeneratedFilePlan::preflight(self : GeneratedFilePlan) -> Unit raise {
 ///
 /// Must be called after `preflight`; without it every write is applied, which
 /// is the previous behaviour rather than a wrong result.
-fn GeneratedFilePlan::apply(self : GeneratedFilePlan) -> Int raise {
+fn GeneratedFilePlan::apply(self : GeneratedFilePlan) -> Int32 raise {
   let mut written = 0
   for write in self.writes {
     let unchanged = match write.existing {
@@ -230,7 +230,9 @@ fn run_agents(project_root : String, component_dir : String) -> Unit raise {
     let hooks_path = "\{pkg_dir}/golem_exports.mbt"
     file_plan.stage_write(
       hooks_path,
-      generated_file_banner + "\n\n" + @formatter.impls_to_string(export_hooks),
+      generated_file_banner +
+      "\n\n" +
+      fix_broken_strings(@formatter.impls_to_string(export_hooks)),
       "Generated \{hooks_path}",
     )
     if has_middlewares {
@@ -487,8 +489,8 @@ fn generate_derive_file(
   value_types : Array[@lib.ValueTypeInfo],
   multimodal_enums : Array[@lib.MultimodalEnumInfo],
   config_types : Array[@lib.ConfigTypeInfo],
-  all_config_types? : Array[@lib.ConfigTypeInfo] = [],
-  type_id_prefix? : String = "",
+  all_config_types~ : Array[@lib.ConfigTypeInfo] = [],
+  type_id_prefix~ : String = "",
 ) -> String {
   let all_impls : Array[@syntax.Impl] = []
   if value_types.length() > 0 {

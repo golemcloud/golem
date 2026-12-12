@@ -45,18 +45,15 @@ import {
 Code can then call that package through `@json_parser`.
 
 For local modules, use a `moon.work` workspace and list each module directory as a member; local
-path dependencies in the new `moon.mod` format are deprecated.
+path dependencies cannot be declared in `moon.mod`.
 
-Golem's stock MoonBit build template currently assumes a single-module artifact path. Adding
-workspace members changes Moon's output path, so an unchanged `golem build` will not find the
-component WASM. A Golem component that uses `moon.work` must override its debug and release build,
-embed-source, and `componentWasm` paths. Do not present a workspace dependency as a drop-in change
-to a generated Golem application.
+Golem's stock MoonBit build template uses the CLI-resolved `moonbitBuildPackagePath` for
+workspace-aware artifact paths.
 
-Golem-generated MoonBit bridge modules are a deliberate exception: the bridge generator currently
-emits self-contained modules with `moon.mod.json`. Do not rename or edit that generated file. Put
-the application and generated module in `moon.work`, then import the generated module by its module
-name from the application's `moon.mod` and import its packages from `moon.pkg`.
+Golem-generated MoonBit guest and external bridge modules use `moon.mod`. Guest modules also
+contain `moon.work` for local SDK overrides. Keep generated files unchanged. Put the application
+and generated module in the application's `moon.work`, then import the generated module by its
+module name from the application's `moon.mod` and import its packages from `moon.pkg`.
 
 For an ordinary registry dependency, run `moon check` and `golem build --yes`. Confirm that the
 dependency supports the component's `wasm` target; native-only and JavaScript-only packages cannot

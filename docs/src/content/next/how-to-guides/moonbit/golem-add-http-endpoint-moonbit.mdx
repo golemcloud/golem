@@ -180,18 +180,20 @@ All types used in endpoint parameters and return values must be annotated with `
 
 ```moonbit
 #derive.golem_schema
+#derive(ToJson, @json.FromJson)
 pub(all) struct Task {
   id : String
   title : String
   done : Bool
-} derive(ToJson, @json.FromJson)
+}
 
 #derive.golem_schema
+#derive(Eq, ToJson, @json.FromJson)
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq, ToJson, @json.FromJson)
+}
 ```
 
 ## Return Type to HTTP Response Mapping
@@ -251,21 +253,23 @@ Load [`golem-http-params-moonbit`](/next/how-to-guides/moonbit/golem-http-params
 ///|
 /// Priority level for tasks
 #derive.golem_schema
+#derive(Eq, ToJson, @json.FromJson)
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq, ToJson, @json.FromJson)
+}
 
 ///|
 /// A task record
 #derive.golem_schema
+#derive(ToJson, @json.FromJson)
 pub(all) struct Task {
   id : String
   title : String
   priority : Priority
   mut done : Bool
-} derive(ToJson, @json.FromJson)
+}
 
 ///|
 /// A task management agent exposed over HTTP
@@ -274,7 +278,7 @@ pub(all) struct Task {
 #derive.mount_auth(false)
 struct TaskAgent {
   name : String
-  mut tasks : Array[Task]
+  tasks : Array[Task]
 }
 
 ///|

@@ -72,7 +72,7 @@ fn multimodal(cases: Vec<(&str, SchemaType)>) -> SchemaType {
 
 /// A generated MoonBit bridge module, type-checked with `moon check --target
 /// native`. The module root is the temp dir itself (the generator writes
-/// `moon.mod.json`, `runtime/`, and `client/` directly under the target path).
+/// `moon.mod`, `runtime/`, and `client/` directly under the target path).
 struct GeneratedPackage {
     dir: TempDir,
 }
@@ -179,6 +179,7 @@ fn moon_check_wasm(path: &std::path::Path) {
         .arg("-C")
         .arg(path)
         .arg("check")
+        .arg("client")
         .arg("--target")
         .arg("wasm")
         .arg("--deny-warn")
@@ -642,18 +643,14 @@ fn explicit_external_mode_is_byte_identical_to_the_default() {
 #[test]
 fn guest_mode_generates_wasm_rpc_project_layout() {
     let guest = generate_without_check(counter_agent(), MoonBitBridgeMode::GuestWasmRpc);
-    let module: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(guest.path().join("moon.mod.json")).unwrap())
-            .unwrap();
+    let module = std::fs::read_to_string(guest.path().join("moon.mod")).unwrap();
     let sdk_path = workspace_root().unwrap().join("sdks/moonbit/golem_sdk");
 
-    assert_eq!(module["name"], "counter-agent-guest-client");
-    assert_eq!(module["preferred-target"], "wasm");
-    assert_eq!(
-        module["deps"]["golemcloud/golem_sdk"]["path"],
-        sdk_path.to_str().unwrap()
-    );
-    assert!(module["deps"].get("moonbitlang/async").is_none());
+    assert!(module.contains("name = \"counter-agent-guest-client\""));
+    assert!(module.contains("preferred_target = \"wasm\""));
+    let workspace = std::fs::read_to_string(guest.path().join("moon.work")).unwrap();
+    assert!(workspace.contains(sdk_path.to_str().unwrap()));
+    assert!(!module.contains("moonbitlang/async"));
     assert!(!guest.path().join("runtime").exists());
 
     let moon_pkg = std::fs::read_to_string(guest.path().join("client/moon.pkg")).unwrap();
@@ -679,11 +676,9 @@ fn guest_tool_mode_generates_schema_complete_buildable_consumer_module() {
     let mut generator = MoonBitToolBridgeGenerator::new(phase_eight_tool(), target, true).unwrap();
     generator.generate().unwrap();
 
-    let module: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(target.join("moon.mod.json")).unwrap())
-            .unwrap();
-    assert_eq!(module["name"], "new-tool-guest-client");
-    assert_eq!(module["preferred-target"], "wasm");
+    let module = std::fs::read_to_string(target.join("moon.mod")).unwrap();
+    assert!(module.contains("name = \"new-tool-guest-client\""));
+    assert!(module.contains("preferred_target = \"wasm\""));
     assert!(!target.join("runtime").exists());
 
     let pkg = std::fs::read_to_string(target.join("client/moon.pkg")).unwrap();
@@ -846,6 +841,7 @@ fn guest_mode_reserves_unstructured_support_type_names() {
         .arg("-C")
         .arg(guest.path())
         .arg("check")
+        .arg("client")
         .arg("--target")
         .arg("wasm")
         .arg("--deny-warn")
@@ -877,6 +873,7 @@ fn guest_mode_emits_standalone_schema_value_codecs_and_moon_checks() {
         .arg("-C")
         .arg(guest.path())
         .arg("check")
+        .arg("client")
         .arg("--target")
         .arg("wasm")
         .arg("--deny-warn")
@@ -1525,13 +1522,11 @@ fn guest_mode_accepts_numeric_agent_type_names() {
         ),
         MoonBitBridgeMode::GuestWasmRpc,
     );
-    let manifest_path = guest.path().join("moon.mod.json");
-    let mut manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
-    manifest["name"] = "numeric-agent-guest-client".into();
+    let manifest_path = guest.path().join("moon.mod");
+    let manifest = std::fs::read_to_string(&manifest_path).unwrap();
     std::fs::write(
         manifest_path,
-        serde_json::to_string_pretty(&manifest).unwrap(),
+        manifest.replace("123-guest-client", "numeric-agent-guest-client"),
     )
     .unwrap();
 
@@ -1651,16 +1646,16 @@ fn schema_graph_literal_moon_executes_and_round_trips_through_wit() {
     let sdk_path = workspace_root().unwrap().join("sdks/moonbit/golem_sdk");
     std::fs::create_dir(dir.path().join("client")).unwrap();
     std::fs::write(
-        dir.path().join("moon.mod.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "name": "schema-graph-literal-check",
-            "version": "0.0.0",
-            "preferred-target": "wasm",
-            "deps": {
-                "golemcloud/golem_sdk": { "path": sdk_path }
-            }
-        }))
-        .unwrap(),
+        dir.path().join("moon.mod"),
+        format!("name = \"schema-graph-literal-check\"\nversion = \"0.0.0\"\npreferred_target = \"wasm\"\nimport {{\n  \"golemcloud/golem_sdk@{}\",\n}}\n", golem_cli::versions::sdk::MOONBIT),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("moon.work"),
+        format!(
+            "members = {}\n",
+            serde_json::to_string(&[".", sdk_path.to_str().unwrap()]).unwrap()
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -1696,6 +1691,7 @@ fn schema_graph_literal_moon_executes_and_round_trips_through_wit() {
         .arg("-C")
         .arg(dir.path())
         .arg("test")
+        .arg("client")
         .arg("--target")
         .arg("wasm")
         .output()
@@ -1880,6 +1876,7 @@ fn guest_mode_unstructured_text_encoder_rejects_disallowed_language() {
         .arg("-C")
         .arg(guest.path())
         .arg("test")
+        .arg("client")
         .arg("--target")
         .arg("wasm")
         .output()
@@ -2040,6 +2037,7 @@ fn guest_mode_fixed_list_encoder_rejects_wrong_length() {
         .arg("-C")
         .arg(guest.path())
         .arg("test")
+        .arg("client")
         .arg("--target")
         .arg("wasm")
         .output()
@@ -2085,6 +2083,7 @@ fn guest_mode_narrow_integer_encoder_rejects_out_of_range_value() {
         .arg("-C")
         .arg(guest.path())
         .arg("test")
+        .arg("client")
         .arg("--target")
         .arg("wasm")
         .output()
@@ -2146,6 +2145,7 @@ test "u16 decoder enforces schema range" {
         .arg("-C")
         .arg(guest.path())
         .arg("test")
+        .arg("client")
         .arg("--target")
         .arg("wasm")
         .output()
@@ -2315,9 +2315,9 @@ fn kitchen_sink_compiles(#[tagged_as("kitchen_sink")] _pkg: &GeneratedPackage) {
 fn generated_project_layout_is_correct(#[tagged_as("counter_agent")] pkg: &GeneratedPackage) {
     let dir = pkg.module_dir();
 
-    let mod_json = std::fs::read_to_string(dir.join("moon.mod.json")).unwrap();
-    assert!(mod_json.contains("\"name\": \"counter-agent-client\""));
-    assert!(mod_json.contains("\"moonbitlang/async\": \"0.21.2\""));
+    let manifest = std::fs::read_to_string(dir.join("moon.mod")).unwrap();
+    assert!(manifest.contains("name = \"counter-agent-client\""));
+    assert!(manifest.contains("\"moonbitlang/async@0.22.11\""));
 
     for runtime_file in [
         "schema_value.mbt",
@@ -3080,11 +3080,13 @@ fn external_recursive_stream_client_compiles() {
         )
         .unwrap();
     }
-    let mod_path = pkg.module_dir().join("moon.mod.json");
-    let mut module: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&mod_path).unwrap()).unwrap();
-    module["deps"]["moonbitlang/x"] = serde_json::json!("0.4.39");
-    std::fs::write(&mod_path, serde_json::to_string_pretty(&module).unwrap()).unwrap();
+    let mod_path = pkg.module_dir().join("moon.mod");
+    let module = std::fs::read_to_string(&mod_path).unwrap();
+    std::fs::write(
+        &mod_path,
+        module.replacen("import {", "import {\n  \"moonbitlang/x@0.5.1\",", 1),
+    )
+    .unwrap();
     let manifest_path = pkg.module_dir().join("runtime/moon.pkg");
     let mut manifest = std::fs::read_to_string(&manifest_path).unwrap();
     manifest = manifest.replacen(
@@ -3269,7 +3271,11 @@ test "text codec directly consumes frozen canonical and malformed fixtures" {
   for vector in expect_array(get_field(malformed, "vectors")) {
     let object = expect_object(vector)
     if expect_string(get_field(object, "name")) == "invalid-json" {
-      assert_true((try? parse_strict_json(expect_string(get_field(object, "input")))) is Err(_))
+      let rejected = try {
+        ignore(parse_strict_json(expect_string(get_field(object, "input"))))
+        false
+      } catch { _ => true }
+      assert_true(rejected)
     }
   }
 }
@@ -3399,12 +3405,15 @@ async test "consumed stream cannot move into an invocation" {
   ignore(stream.next())
   let context = StreamEncodeContext::new()
   inspect(
-    (try? register_input_stream(
-      context,
-      stream,
-      async fn(value) { U8Value(value) },
-      u8_public_codec(),
-    )) is Err(_),
+    try {
+      ignore(register_input_stream(
+        context,
+        stream,
+        async fn(value) { U8Value(value) },
+        u8_public_codec(),
+      ))
+      false
+    } catch { _ => true },
     content="true",
   )
 }
@@ -3457,8 +3466,14 @@ async test "invocation-owned stream rejects application cancellation" {
     async fn(value) { U8Value(value) },
     u8_public_codec(),
   ))
-  let cancel_rejected = (try? cancel_stream.cancel()) is Err(_)
-  let drop_rejected = (try? drop_stream.drop()) is Err(_)
+  let cancel_rejected = try {
+    cancel_stream.cancel()
+    false
+  } catch { _ => true }
+  let drop_rejected = try {
+    drop_stream.drop()
+    false
+  } catch { _ => true }
   inspect([cancel_rejected, drop_rejected], content="[true, true]")
   inspect(cancellations, content="0")
 }
@@ -3551,9 +3566,9 @@ fn external_rich_kinds_round_trip_and_check_units_and_languages() {
     let pkg = GeneratedPackage::new(rich_agent());
     let client = pkg.client_source();
     for expected in [
-        "pub(all) struct UnitKg {} derive(Debug, Eq)",
+        "#derive(Debug, Eq)\npub(all) struct UnitKg {}",
         "pub impl @runtime.QuantityUnit for UnitKg with fn allowed_suffixes() {",
-        "pub(all) struct UnitM {} derive(Debug, Eq)",
+        "#derive(Debug, Eq)\npub(all) struct UnitM {}",
         "pub impl @runtime.TextSpec for TextSpec1 with fn languages() {",
         "weight : @runtime.Quantity[UnitKg]",
         "distance : @runtime.Quantity[UnitM]",
@@ -3767,6 +3782,7 @@ test "text language outside the schema is rejected on encode and decode" {
         .arg("-C")
         .arg(guest.path())
         .arg("test")
+        .arg("client")
         .arg("--target")
         .arg("wasm")
         .output()
@@ -4090,6 +4106,7 @@ test "s8 range, fixed-list length and datetime range are checked" {
         .arg("-C")
         .arg(guest.path())
         .arg("test")
+        .arg("client")
         .arg("--target")
         .arg("wasm")
         .output()

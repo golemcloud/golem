@@ -18,7 +18,7 @@
 ///|
 /// The present holders, by raw handle index. Each entry empties its holder
 /// without releasing the raw handle.
-let held : Map[Int, () -> Unit] = Map([])
+let held : Map[Int32, () -> Unit] = Map([])
 
 ///|
 fn register(raw : @types.PermissionCard, invalidate : () -> Unit) -> Unit {

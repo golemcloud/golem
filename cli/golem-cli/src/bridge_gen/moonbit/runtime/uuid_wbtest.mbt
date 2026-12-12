@@ -60,7 +60,7 @@ test "uuid ordering, hashing and randomness" {
   let a = Uuid::from_bits(1UL, 0xFFFFFFFFFFFFFFFFUL)
   let b = Uuid::from_bits(2UL, 0UL)
   assert_true(a < b)
-  let seen : Map[Uuid, Int] = Map([])
+  let seen : Map[Uuid, Int32] = Map([])
   seen[a] = 1
   seen[Uuid::from_bits(1UL, 0xFFFFFFFFFFFFFFFFUL)] = 2
   seen[b] = 3

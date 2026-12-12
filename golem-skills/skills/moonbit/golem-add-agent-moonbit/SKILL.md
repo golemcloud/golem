@@ -76,7 +76,7 @@ pub(all) enum WithdrawError {
 struct Wallet {
   owner : String
   mut balance : UInt64
-  mut closed : Bool
+  closed : Bool
 }
 
 fn Wallet::new(owner : String) -> Wallet {

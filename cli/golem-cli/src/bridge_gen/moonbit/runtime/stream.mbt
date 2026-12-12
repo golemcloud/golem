@@ -2,10 +2,11 @@
 // Licensed under the Golem Source License v1.1.
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct AgentBinary {
   bytes : Bytes
   mime_type : String?
-} derive(Debug, Eq)
+}
 
 ///|
 pub struct AgentStream[T] {
@@ -20,7 +21,7 @@ pub struct AgentStream[T] {
 ///|
 pub fn[T] AgentStream::from_next(
   next : async () -> T?,
-  on_cancel? : async (String) -> Unit = fn(_) { () },
+  on_cancel~ : async (String) -> Unit = fn(_) { () },
 ) -> AgentStream[T] {
   {
     next_impl: next,

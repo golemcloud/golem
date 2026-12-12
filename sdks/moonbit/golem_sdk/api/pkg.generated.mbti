@@ -75,14 +75,16 @@ pub fn[T] with_named_policy(NamedPolicy, () -> T) -> T raise RetryBuilderError
 pub fn[T] with_retry_policy(@retry.NamedRetryPolicy, () -> T) -> T
 
 // Errors
+#derive(Eq, @debug.Debug)
 pub suberror DurabilityError {
   ReplayMismatch(String)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub suberror LocalRetryError {
   InvalidPolicy(String)
   PredicateEvaluation(String)
-} derive(Eq, @debug.Debug)
+}
 
 pub suberror RetryBuilderError {
   RetryBuilderError(String)
@@ -96,16 +98,18 @@ pub fn AgentsPager::collect_all(Self) -> Array[@host.AgentMetadata]
 pub fn AgentsPager::drop(Self) -> Unit
 pub fn AgentsPager::next_page(Self) -> Array[@host.AgentMetadata]?
 
+#derive(Eq, @debug.Debug)
 pub(all) enum DurableFunctionType {
   ReadLocal
   WriteLocal
   ReadRemote
   WriteRemote
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub struct Duration {
   repr : DurationRepr
-} derive(Eq, @debug.Debug)
+}
 pub fn Duration::hours(UInt64) -> Self
 pub fn Duration::micros(UInt64) -> Self
 pub fn Duration::millis(UInt64) -> Self
@@ -114,22 +118,25 @@ pub fn Duration::nanos(UInt64) -> Self
 pub fn Duration::seconds(UInt64) -> Self
 pub fn Duration::to_nanos(Self) -> UInt64 raise RetryBuilderError
 
-type DurationRepr derive(Eq, @debug.Debug)
+#derive(Eq, @debug.Debug)
+type DurationRepr
 
+#derive(Eq, @debug.Debug)
 pub struct NamedPolicy {
   name : String
-  priority : UInt
+  priority : UInt32
   predicate : Predicate
   policy : Policy
-} derive(Eq, @debug.Debug)
+}
 pub fn NamedPolicy::applies_when(Self, Predicate) -> Self
 pub fn NamedPolicy::named(String, Policy) -> Self
-pub fn NamedPolicy::priority(Self, UInt) -> Self
+pub fn NamedPolicy::priority(Self, UInt32) -> Self
 pub fn NamedPolicy::to_raw(Self) -> @retry.NamedRetryPolicy raise RetryBuilderError
 
+#derive(Eq, @debug.Debug)
 pub struct Policy {
   repr : PolicyRepr
-} derive(Eq, @debug.Debug)
+}
 pub fn Policy::add_delay(Self, Duration) -> Self
 pub fn Policy::and_then(Self, Self) -> Self
 pub fn Policy::clamp(Self, Duration, Duration) -> Self
@@ -137,7 +144,7 @@ pub fn Policy::exponential(Duration, Double) -> Self
 pub fn Policy::fibonacci(Duration, Duration) -> Self
 pub fn Policy::immediate() -> Self
 pub fn Policy::intersect(Self, Self) -> Self
-pub fn Policy::max_retries(Self, UInt) -> Self
+pub fn Policy::max_retries(Self, UInt32) -> Self
 pub fn Policy::never() -> Self
 pub fn Policy::only_when(Self, Predicate) -> Self
 pub fn Policy::periodic(Duration) -> Self
@@ -146,11 +153,13 @@ pub fn Policy::union(Self, Self) -> Self
 pub fn Policy::with_jitter(Self, Double) -> Self
 pub fn Policy::within(Self, Duration) -> Self
 
-type PolicyRepr derive(Eq, @debug.Debug)
+#derive(Eq, @debug.Debug)
+type PolicyRepr
 
+#derive(Eq, @debug.Debug)
 pub struct Predicate {
   repr : PredicateRepr
-} derive(Eq, @debug.Debug)
+}
 pub fn Predicate::always() -> Self
 pub fn Predicate::and_(Self, Self) -> Self
 pub fn Predicate::contains(Props, String) -> Self
@@ -169,7 +178,8 @@ pub fn Predicate::or_(Self, Self) -> Self
 pub fn Predicate::starts_with(Props, String) -> Self
 pub fn Predicate::to_raw(Self) -> @retry.RetryPredicate raise RetryBuilderError
 
-type PredicateRepr derive(Eq, @debug.Debug)
+#derive(Eq, @debug.Debug)
+type PredicateRepr
 
 pub(all) struct PromiseResult {
   // private fields
@@ -177,9 +187,10 @@ pub(all) struct PromiseResult {
 pub fn PromiseResult::drop(Self) -> Unit
 pub async fn PromiseResult::get(Self) -> Bytes
 
+#derive(Eq, @debug.Debug)
 pub struct Props {
   key : String
-} derive(Eq, @debug.Debug)
+}
 pub fn Props::custom(String) -> Self
 pub fn Props::db_type() -> Self
 pub fn Props::error_type() -> Self
@@ -202,18 +213,20 @@ pub(all) struct RetryPolicyGuard {
 }
 pub fn RetryPolicyGuard::drop(Self) -> Unit
 
+#derive(Eq, @debug.Debug)
 pub struct Value {
   repr : ValueRepr
-} derive(Eq, @debug.Debug)
+}
 pub fn Value::boolean(Bool) -> Self
-pub fn Value::int(Int) -> Self
+pub fn Value::int(Int32) -> Self
 pub fn Value::integer(Int64) -> Self
 pub fn Value::text(String) -> Self
 pub fn Value::to_raw(Self) -> @retry.PredicateValue raise RetryBuilderError
-pub fn Value::uint(UInt) -> Self
+pub fn Value::uint(UInt32) -> Self
 pub fn Value::uint64(UInt64) -> Self
 
-type ValueRepr derive(Eq, @debug.Debug)
+#derive(Eq, @debug.Debug)
+type ValueRepr
 
 // Type aliases
 pub using @host {type AgentAllFilter}

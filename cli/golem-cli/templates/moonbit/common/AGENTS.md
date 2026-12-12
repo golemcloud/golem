@@ -113,10 +113,11 @@ Only customize when the *strategy* needs to change (different backoff, give-up c
 
 ```
 golem.yaml                        # Root application manifest
-moon.mod.json                     # Module definition (deps, preferred-target: wasm)
+moon.mod                          # Module definition (import, preferred_target = "wasm")
+moon.work                         # Workspace members, including local SDK and bridge modules
 moon.pkg                          # Root package config
 <component>/                      # Component package (each becomes a WASM component)
-  moon.pkg                        # Package config (imports, is-main, link exports)
+  moon.pkg                        # Package config (imports, foreign_library, link exports)
   counter.mbt                     # Agent definition
   golem_reexports.mbt             # Generated — re-exports WASM entry points from SDK
   golem_agents.mbt                # Generated — agent registration and RawAgent dispatch
@@ -127,8 +128,8 @@ golem-temp/                       # Build artifacts (gitignored)
 
 ## Prerequisites
 
-- MoonBit toolchain (`moon`): https://docs.moonbitlang.com
-- Golem CLI (`golem`) version 1.5.x: https://github.com/golemcloud/golem/releases
+- MoonBit 1.0 RC1 toolchain (`moon` 0.1.20261126 or newer): https://docs.moonbitlang.com
+- Golem CLI (`golem`) version 1.6.x: https://github.com/golemcloud/golem/releases
 - `wasm-tools`: https://github.com/bytecodealliance/wasm-tools
 
 ## Name Mapping
@@ -149,7 +150,7 @@ All MoonBit identifiers are used **as-is** (matching the source code) when used 
 - Do NOT manually edit generated files (`golem_reexports.mbt`, `golem_agents.mbt`, `golem_derive.mbt`, `golem_clients.mbt`)
 - Do NOT manually edit files in `wit/` directories — they are managed by the SDK
 - `golem-temp/` and `_build/` are gitignored build artifacts
-- The `fn main {}` block must exist in the main package (can be empty)
+- Component packages use `pkgtype(kind: "foreign_library")` and have no `fn main` block. This preserves initialization of the agent registry when the component is instantiated.
 - Multiple agents can coexist in the same package
 
 ## Coding Convention

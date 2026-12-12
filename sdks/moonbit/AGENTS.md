@@ -41,7 +41,7 @@ sdks/moonbit/
 ├── AGENTS.md                          # This file
 ├── release.sh                         # Release/dev mode toggle script
 ├── golem_sdk/                         # The SDK library (published as golemcloud/golem_sdk)
-│   ├── moon.mod.json                  # Module: golemcloud/golem_sdk (preferred-target: wasm)
+│   ├── moon.mod                       # Module: golemcloud/golem_sdk (preferred_target = "wasm")
 │   ├── moon.pkg                       # Root package
 │   ├── README.mbt.md                  # User-facing readme (also the published readme)
 │   ├── scripts/
@@ -113,7 +113,7 @@ sdks/moonbit/
 │   ├── filesystem/                    # Filesystem helpers
 │   └── ffi/                           # Shared FFI helpers
 ├── golem_sdk_tools/                   # Code generation tools (native CLI, not WASM)
-│   ├── moon.mod.json                  # Module: golemcloud/golem_sdk_tools (deps: moonbitlang/x, /parser, /formatter)
+│   ├── moon.mod                       # Module: golemcloud/golem_sdk_tools (deps: moonbitlang/x, /parser, /formatter)
 │   ├── lib/                           # Library package
 │   │   ├── mbti.mbt                   # Parser for .mbt source files (extracts pub fn signatures)
 │   │   ├── reexports.mbt             # AST construction: generates reexport wrapper functions
@@ -131,13 +131,13 @@ sdks/moonbit/
 │   └── cmd/
 │       └── main.mbt                   # `reexports` and `agents` subcommands
 └── golem_sdk_example1/                # Example consumer project (also the user template)
-    ├── moon.mod.json                  # Module: golemcloud/golem_sdk_example1 (deps on local golem_sdk)
+    ├── moon.mod                       # Module: golemcloud/golem_sdk_example1 (local golem_sdk via moon.work)
     ├── golem.yaml                     # Golem application manifest with the codegen+build pipeline
     ├── README.mbt.md
     ├── wit/                           # Example world (core/types@2.0.0, agent/guest@2.0.0)
     └── golem_moonbit_examples/        # The component package (8 example agents)
-        ├── moon.pkg                   # is-main, WASM export link config (auto-managed by tools)
-        ├── counter.mbt               # Counter (state, snapshotting, fn main {})
+        ├── moon.pkg                   # foreign_library, WASM export link config (auto-managed by tools)
+        ├── counter.mbt               # Counter (state, snapshotting)
         ├── task_manager.mbt          # TaskManager + Priority/TaskInfo (#derive.golem_schema)
         ├── config_agent.mbt          # ConfiguredAgent + #derive.config + @config.Secret
         ├── http_agent.mbt            # WeatherAgent (HTTP mount + endpoints)
@@ -172,6 +172,8 @@ emission changes, 64 KiB component byte-stream batching, and shared export ABI l
 for types used across exported interfaces.
 Released wit-bindgen and upstream `main` do not yet generate the async MoonBit
 exports required by this SDK.
+
+Use MoonBit 1.0.0-rc1 or newer.
 
 ```sh
 cd golem_sdk
@@ -461,11 +463,12 @@ Custom data types used in method parameters/return types need `#derive.golem_sch
 
 ```moonbit
 #derive.golem_schema
+#derive(Eq)
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq)
+}
 
 #derive.golem_schema
 pub(all) struct TaskInfo {
@@ -475,8 +478,8 @@ pub(all) struct TaskInfo {
 }
 ```
 
-An empty `fn main {}` must exist in the main package. Multiple agents can coexist in one package —
-each is registered in the single generated `fn init {}`.
+- Set `pkgtype(kind: "foreign_library")` in the component's `moon.pkg` and omit `fn main`. Executable packages emit WASI Preview 1 imports and `_start`, which fail component initialization.
+- Multiple agents can coexist in one package; each is registered in the single generated `fn init {}`.
 
 ### Permission cards (`permissions`)
 
@@ -626,9 +629,7 @@ The example's `golem.yaml` drives the same pipeline (codegen → `moon build` �
 
 ## Release Script
 
-`sdks/moonbit/release.sh` toggles `golem_sdk_example1` between **development mode** (the local SDK
-selected through `moon.work`, relative tool paths) and **release/template mode** (versioned mooncakes deps; tools run from
-`.mooncakes/`).
+`sdks/moonbit/release.sh` toggles `golem_sdk_example1` between **development mode** (the local SDK selected through `moon.work`, relative tool paths) and **release/template mode** (a versioned SDK dependency from mooncakes and versioned tools run through `moonx`).
 
 ```sh
 ./release.sh 0.1.0              # same version for SDK and tools
@@ -636,10 +637,7 @@ selected through `moon.work`, relative tool paths) and **release/template mode**
 ./release.sh --dev             # revert to the local workspace SDK for in-repo development
 ```
 
-Release mode rewrites the example's `moon.mod.json` (workspace SDK version → release version; adds `bin-deps` with
-`golemcloud/golem_sdk_tools`) and the tool/SDK paths in `golem.yaml`, producing a standalone template
-that depends only on mooncakes. Both `golemcloud/golem_sdk` and `golemcloud/golem_sdk_tools` must be
-published to mooncakes.io for the release template to work.
+Release mode updates the SDK dependency in the example's `moon.mod`. It rewrites `golem.yaml` to invoke `moonx golemcloud/golem_sdk_tools/cmd@<tools-version> --` and use the SDK under `.mooncakes/`. The CLI resolves `moonbitBuildPackagePath` for workspace and standalone builds. Release mode does not add a tool dependency to `moon.mod`. Both `golemcloud/golem_sdk` and `golemcloud/golem_sdk_tools` must be published to mooncakes.io for the release template to work.
 
 ## Coding Conventions
 
@@ -656,7 +654,7 @@ published to mooncakes.io for the release template to work.
 
 ## Important Technical Notes
 
-- The SDK library targets **WASM only** (`preferred-target: wasm` in `moon.mod.json`).
+- The SDK library targets **WASM only** (`preferred_target = "wasm"` in `moon.mod`).
 - String encoding is **UTF-16** (passed to `wasm-tools component embed --encoding utf16`).
 - Memory management uses `mbt_ffi_malloc`/`mbt_ffi_free` for WASM linear memory; MoonBit's GC manages
   MoonBit objects. `mbt_ffi_cabi_realloc` in `gen/ffi.mbt` is the Component Model canonical ABI
@@ -680,6 +678,6 @@ published to mooncakes.io for the release template to work.
 - **wasm-tools** — `component embed` (adds WIT type info) and `component new` (creates the Component
   Model WASM).
 - **moon** — MoonBit build tool.
-- **moonbitlang/parser** (0.3.18) — source parsing, AST construction, and formatting for `golem_sdk_tools`.
-- **moonbitlang/lexer** (0.3.15) — lexer primitives used by the parser integration.
+- **moonbitlang/parser** (0.4.9) — source parsing, AST construction, and formatting for `golem_sdk_tools`.
+- **moonbitlang/lexer** (0.4.5) — lexer primitives used by the parser integration.
 - **moonbitlang/x** (0.5.1) — filesystem + env args for `golem_sdk_tools`.

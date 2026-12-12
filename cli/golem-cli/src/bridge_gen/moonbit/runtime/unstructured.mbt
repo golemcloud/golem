@@ -16,27 +16,32 @@
 /// Ergonomic wrapper for the role-marked unstructured-text schema type
 /// (`variant { inline: text<restrictions>, url: url }`). A value is either
 /// inline text (with an optional language code) or a URL reference.
+#derive(Debug, Eq)
 pub(all) enum UnstructuredText {
   TextInline(String, String?)
   TextUrl(String)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Ergonomic wrapper for the role-marked unstructured-binary schema type
 /// (`variant { inline: binary<restrictions>, url: url }`). A value is either
 /// inline bytes (with an optional MIME type) or a URL reference.
+#derive(Debug, Eq)
 pub(all) enum UnstructuredBinary {
   BinaryInline(Bytes, String?)
   BinaryUrl(String)
-} derive(Debug, Eq)
+}
 
 // Variant case indices of the canonical role-marked unstructured wrappers:
 // `variant { inline, url }`.
 
 ///|
-pub fn unstructured_text_to_schema_value(input : UnstructuredText) -> SchemaValue {
+pub fn unstructured_text_to_schema_value(
+  input : UnstructuredText,
+) -> SchemaValue {
   match input {
-    TextInline(value, language) => VariantValue(0, Some(TextValue(value, language)))
+    TextInline(value, language) =>
+      VariantValue(0, Some(TextValue(value, language)))
     TextUrl(url) => VariantValue(1, Some(UrlValue(url)))
   }
 }
@@ -69,7 +74,9 @@ pub fn unstructured_text_from_schema_value(
 }
 
 ///|
-pub fn unstructured_binary_to_schema_value(input : UnstructuredBinary) -> SchemaValue {
+pub fn unstructured_binary_to_schema_value(
+  input : UnstructuredBinary,
+) -> SchemaValue {
   match input {
     BinaryInline(bytes, mime_type) =>
       VariantValue(0, Some(BinaryValue(bytes, mime_type)))

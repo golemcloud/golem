@@ -61,18 +61,20 @@ pub(open) trait MultipartSnapshottable {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum SnapshotData {
   Json(Bytes)
   Binary(Bytes)
   Multipart(MultipartSnapshot)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Indicates the serialization format used for snapshots.
+#derive(Debug, Eq)
 pub(all) enum SnapshotFormat {
   Json
   Binary
-} derive(Debug, Eq)
+}
 
 ///|
 /// Result of constructing an agent, containing the raw dispatch interface
@@ -98,7 +100,7 @@ pub(all) struct SnapshotRestoreContext {
 /// Decodes an identity field from the ambient agent ID.
 pub fn[T : @schema.FromWire] SnapshotRestoreContext::identity(
   self : SnapshotRestoreContext,
-  index : Int,
+  index : Int32,
 ) -> T raise @common.AgentError {
   decode_snapshot_identity_field(self.identity_fields, index)
 }

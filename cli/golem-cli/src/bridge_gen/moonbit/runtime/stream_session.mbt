@@ -5,25 +5,25 @@
 const STREAM_SUBPROTOCOL : String = "golem.agent-invocation.v1"
 
 ///|
-const MAX_MESSAGE_BYTES : Int = 32 * 1024 * 1024
+const MAX_MESSAGE_BYTES : Int32 = 32 * 1024 * 1024
 
 ///|
-const MAX_BINARY_METADATA_BYTES : Int = 16 * 1024
+const MAX_BINARY_METADATA_BYTES : Int32 = 16 * 1024
 
 ///|
-const MAX_PACKED_U8_BYTES : Int = 1024 * 1024
+const MAX_PACKED_U8_BYTES : Int32 = 1024 * 1024
 
 ///|
-const MAX_LOGICAL_VALUE_BYTES : Int = 16 * 1024 * 1024
+const MAX_LOGICAL_VALUE_BYTES : Int32 = 16 * 1024 * 1024
 
 ///|
-const MAX_QUEUED_OUTPUT_ITEMS : Int = 256
+const MAX_QUEUED_OUTPUT_ITEMS : Int32 = 256
 
 ///|
-const MAX_QUEUED_OUTPUT_BYTES : Int = 16 * 1024 * 1024
+const MAX_QUEUED_OUTPUT_BYTES : Int32 = 16 * 1024 * 1024
 
 ///|
-const MAX_INPUT_REPLAY_BYTES : Int = 16 * 1024 * 1024
+const MAX_INPUT_REPLAY_BYTES : Int32 = 16 * 1024 * 1024
 
 ///|
 const U64_MAX : UInt64 = 18446744073709551615UL
@@ -41,7 +41,7 @@ pub(all) struct PendingInput {
   mut start : UInt64
   mut count : UInt64
   mut payload : PendingInputPayload
-  mut bytes : Int
+  mut bytes : Int32
 }
 
 ///|
@@ -53,7 +53,7 @@ pub(all) struct InputRegistration {
   wire_kind : String
   codec : PublicValueCodec
   mut stream_token : String?
-  mut channel : UInt?
+  mut channel : UInt32?
   mut sequence : UInt64
   mut terminal : Bool
   mut source_ended : Bool
@@ -74,10 +74,10 @@ pub fn StreamEncodeContext::new() -> StreamEncodeContext {
 ///|
 priv struct OutputBatch {
   values : Array[SchemaValue]
-  mut index : Int
+  mut index : Int32
   cursor : String?
   error : String?
-  bytes : Int
+  bytes : Int32
   next_sequence : UInt64
   terminal : Bool
 }
@@ -92,11 +92,11 @@ priv struct LiveStreamSession {
   mut attempt_id : String
   idempotency_key : String
   inputs : Array[InputRegistration]
-  input_channels : Map[String, UInt]
+  input_channels : Map[String, UInt32]
   input_tokens : Map[String, InputRegistration]
-  mut next_input_index : Int
-  mut input_replay_bytes : Int
-  output_channels : Map[String, UInt]
+  mut next_input_index : Int32
+  mut input_replay_bytes : Int32
+  output_channels : Map[String, UInt32]
   output_sequences : Map[String, UInt64]
   output_queues : Map[String, @aqueue.Queue[OutputBatch]]
   output_active : Map[String, OutputBatch]
@@ -106,8 +106,8 @@ priv struct LiveStreamSession {
   output_terminals : Map[String, Bool]
   output_claimed : Map[String, Bool]
   output_cancelled : Map[String, Bool]
-  queue_bytes : Map[String, Int]
-  mut total_queue_bytes : Int
+  queue_bytes : Map[String, Int32]
+  mut total_queue_bytes : Int32
   cursors : Map[String, String]
   cursor_sequences : Map[String, UInt64]
   cursor_terminals : Map[String, Bool]
@@ -133,20 +133,20 @@ async fn connect_socket(
 }
 
 ///|
-const FIRST_RECONNECT_DELAY_MS : Int = 50
+const FIRST_RECONNECT_DELAY_MS : Int32 = 50
 
 ///|
-const MAX_RECONNECT_DELAY_MS : Int = 3000
+const MAX_RECONNECT_DELAY_MS : Int32 = 3000
 
 ///|
 /// Bounds one connection attempt: the TCP connect, the TLS handshake and the
 /// WebSocket upgrade together.
-let connect_attempt_timeout_ms : Ref[Int] = { val: 10000 }
+let connect_attempt_timeout_ms : Ref[Int32] = { val: 10000, }
 
 ///|
 /// How long a connection must stay up after the server accepted its operation
 /// for its loss to count as progress.
-let stable_connection_ms : Ref[Int] = { val: 5000 }
+let stable_connection_ms : Ref[Int32] = { val: 5000, }
 
 ///|
 /// Paces reconnects and ends them once the reconnect window passes without
@@ -160,7 +160,7 @@ priv struct ReconnectClock {
   /// When the server accepted the operation of the current connection.
   mut accepted_at : Int64?
   /// The delay before the next attempt; zero makes the next attempt at once.
-  mut delay_ms : Int
+  mut delay_ms : Int32
   mut last_cause : String
 }
 
@@ -217,7 +217,7 @@ fn ReconnectClock::failed(self : ReconnectClock, cause : String) -> Unit {
 }
 
 ///|
-fn ReconnectClock::remaining(self : ReconnectClock) -> Int? {
+fn ReconnectClock::remaining(self : ReconnectClock) -> Int32? {
   match self.policy {
     Unlimited => None
     Within(window_ms) =>
@@ -228,7 +228,7 @@ fn ReconnectClock::remaining(self : ReconnectClock) -> Int? {
 ///|
 /// Waits for the next attempt and returns how long that attempt may take;
 /// raises [BridgeError::Unreachable] once the window has passed.
-async fn ReconnectClock::next_attempt(self : ReconnectClock) -> Int {
+async fn ReconnectClock::next_attempt(self : ReconnectClock) -> Int32 {
   if self.delay_ms > 0 {
     let delay = match self.remaining() {
       None => self.delay_ms
@@ -263,7 +263,7 @@ async fn attach_attempt(
   url : String,
   headers : @http.Headers,
   descriptor : String,
-  timeout_ms : Int,
+  timeout_ms : Int32,
 ) -> Result[(@websocket.Conn, Map[String, Json]), String] {
   try {
     guard @async.with_timeout_opt(timeout_ms, () => connect_socket(url, headers))
@@ -302,9 +302,13 @@ async fn attach_attempt(
 
 ///|
 /// Replaces each provisional stream reference in `value` that `renamed` maps.
-fn replace_provisional_refs(value : Json, renamed : Map[String, String]) -> Json {
+fn replace_provisional_refs(
+  value : Json,
+  renamed : Map[String, String],
+) -> Json {
   match value {
-    Array(items) => Json::array(items.map(item => replace_provisional_refs(item, renamed)))
+    Array(items) =>
+      Json::array(items.map(item => replace_provisional_refs(item, renamed)))
     Object(fields) => {
       if fields.get("kind") is Some(String("stream")) &&
         fields.get("value") is Some(Object(reference)) &&
@@ -428,14 +432,14 @@ async fn send_session_binary(
 /// attachment revoked, or its attempt rejected with the retryable `rejection`.
 /// Losing a stable connection restarts the reconnect window; losing it sooner
 /// counts as a failed attempt.
-async fn resume_session(session : LiveStreamSession, rejection? : String) -> Unit {
+async fn resume_session(
+  session : LiveStreamSession,
+  rejection? : String,
+) -> Unit {
   let stable = session.clock.left_connection()
   match rejection {
     Some(cause) => session.clock.failed(cause)
-    None =>
-      if !stable {
-        session.clock.failed("connection closed")
-      }
+    None => if !stable { session.clock.failed("connection closed") }
   }
   guard session.session_token is Some(token) else {
     raise BridgeError("invalid-attachment-state: accepted session has no token")
@@ -454,13 +458,14 @@ async fn resume_session(session : LiveStreamSession, rejection? : String) -> Uni
   let mut socket : @websocket.Conn? = None
   while accepted is None {
     let timeout_ms = session.clock.next_attempt()
-    match attach_attempt(
-      session.clock,
-      session.url,
-      session.headers,
-      frozen_resume,
-      timeout_ms,
-    ) {
+    match
+      attach_attempt(
+        session.clock,
+        session.url,
+        session.headers,
+        frozen_resume,
+        timeout_ms,
+      ) {
       Err(cause) => session.clock.failed(cause)
       Ok((candidate, response)) =>
         match expect_string(get_field(response, "type")) {
@@ -481,10 +486,8 @@ async fn resume_session(session : LiveStreamSession, rejection? : String) -> Uni
             // A resume refused because the old attachment is still live is
             // retried once as a takeover; other retryable rejections are
             // retried as they are.
-            if !(
-                (!takeover && code == "invalid-attachment-state") ||
-                (retryable && code != "invalid-attachment-state")
-              ) {
+            if !((!takeover && code == "invalid-attachment-state") ||
+              (retryable && code != "invalid-attachment-state")) {
               raise BridgeError(message)
             }
             session.clock.failed("\{code}: \{message}")
@@ -501,7 +504,9 @@ async fn resume_session(session : LiveStreamSession, rejection? : String) -> Uni
             ])
           }
           _ =>
-            raise BridgeError("invalid-attachment-state: invalid resume response")
+            raise BridgeError(
+              "invalid-attachment-state: invalid resume response",
+            )
         }
     }
   }
@@ -570,7 +575,7 @@ pub fn[T] register_input_stream(
   stream : AgentStream[T],
   encode : async (T) -> SchemaValue,
   codec : PublicValueCodec,
-  wire_kind? : String = "json",
+  wire_kind~ : String = "json",
 ) -> SchemaValue raise {
   stream.acquire()
   let id = fresh_id()
@@ -656,7 +661,7 @@ fn find_input_by_id(
 ///|
 fn find_input_by_channel(
   inputs : Array[InputRegistration],
-  channel : UInt,
+  channel : UInt32,
 ) -> InputRegistration? {
   for input in inputs {
     if input.channel == Some(channel) {
@@ -671,7 +676,7 @@ pub fn[T] open_output_stream(
   reference : SchemaValue,
   decode : async (SchemaValue) -> T,
   codec : PublicValueCodec,
-  wire_kind? : String = "json",
+  wire_kind~ : String = "json",
 ) -> AgentStream[T] raise {
   let token = match reference {
     StreamReferenceValue(_, Some(token)) => token
@@ -865,7 +870,7 @@ fn validate_object_fields(
 }
 
 ///|
-fn channel_is_installed(session : LiveStreamSession, channel : UInt) -> Bool {
+fn channel_is_installed(session : LiveStreamSession, channel : UInt32) -> Bool {
   let mut found = false
   session.input_channels.each((_, installed) => {
     if installed == channel {
@@ -881,7 +886,7 @@ fn channel_is_installed(session : LiveStreamSession, channel : UInt) -> Bool {
 }
 
 ///|
-fn stable_mapping_count(session : LiveStreamSession) -> Int {
+fn stable_mapping_count(session : LiveStreamSession) -> Int32 {
   let mut count = 0
   session.input_tokens.each((_, _) => count += 1)
   session.output_queues.each((_, _) => count += 1)
@@ -889,7 +894,7 @@ fn stable_mapping_count(session : LiveStreamSession) -> Int {
 }
 
 ///|
-fn trim_pending_u8(pending : PendingInput, high_water : UInt64) -> Int raise {
+fn trim_pending_u8(pending : PendingInput, high_water : UInt64) -> Int32 raise {
   guard pending.payload is PendingU8(bytes) else {
     raise BridgeError("invalid-sequence: partial ACK for non-packed input")
   }
@@ -971,7 +976,7 @@ fn install_mappings(
   if mappings.length() > 4096 {
     raise BridgeError("resource-exhausted: too many stream mappings")
   }
-  let channels : Map[UInt, Bool] = Map([])
+  let channels : Map[UInt32, Bool] = Map([])
   let tokens : Map[String, Bool] = Map([])
   let provisionals : Map[String, Bool] = Map([])
   for mapping_json in mappings {
@@ -1382,7 +1387,7 @@ async fn queue_output(
 async fn charge_output(
   session : LiveStreamSession,
   token : String,
-  bytes : Int,
+  bytes : Int32,
 ) -> Unit {
   if bytes > MAX_QUEUED_OUTPUT_BYTES {
     raise BridgeError("resource-exhausted: one output exceeds queue byte limit")
@@ -1401,7 +1406,7 @@ async fn charge_output(
 fn release_output(
   session : LiveStreamSession,
   token : String,
-  bytes : Int,
+  bytes : Int32,
 ) -> Unit {
   session.queue_bytes[token] = session.queue_bytes.get(token).unwrap_or(0) -
     bytes
@@ -1579,7 +1584,7 @@ async fn receive_output(
 ///|
 fn output_token_for_channel(
   session : LiveStreamSession,
-  channel : UInt,
+  channel : UInt32,
 ) -> String raise {
   let mut token : String? = None
   session.output_channels.each((candidate, mapped) => {
@@ -1642,7 +1647,7 @@ async fn queue_output_end(
   if session.output_cancelled.contains(token) {
     return
   }
-  let bytes = message.to_json().stringify().length()
+  let bytes = ToJson::to_json(message).stringify().length()
   charge_output(session, token, bytes)
   session.output_queues[token].put({
     values: [],

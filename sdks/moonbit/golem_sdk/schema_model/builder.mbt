@@ -31,7 +31,7 @@ pub fn SchemaBuilder::new() -> SchemaBuilder {
 }
 
 ///|
-fn SchemaBuilder::index_of(self : SchemaBuilder, id : String) -> Int? {
+fn SchemaBuilder::index_of(self : SchemaBuilder, id : String) -> Int32? {
   for i, d in self.defs {
     if d.id == id {
       return Some(i)
@@ -154,10 +154,11 @@ pub fn merge_graph_defs(
 
 ///|
 /// An agent-level merged graph: a shared def registry plus the roots it backs.
+#derive(Debug, Eq)
 pub(all) struct MergedAgentGraph {
   defs : Array[SchemaTypeDef]
   roots : Array[SchemaType]
-} derive(Debug, Eq)
+}
 
 ///|
 /// Combine the per-root graphs of an agent (one per constructor / method input
