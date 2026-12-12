@@ -71,11 +71,12 @@ use grants::parse_pattern_grant;
 use grants::permission_error_from_algebra;
 use grants::permission_error_from_parse;
 use grants::wallet_permission_error_from_algebra;
+use handles::current_scope_owner;
 use handles::refuse_cut_off_scope_card;
-pub(crate) use handles::resolve_invocation_scope_card;
 use handles::resolve_permission_card_within_recorded_call;
 pub(crate) use handles::retire_invocation_scope_handle;
 use handles::scope_card_operation_error;
+pub(crate) use handles::{LentScopeHandle, decide_scope_card_lend};
 use transfer::load_card_transfer_request;
 pub(crate) use transfer::prepare_pending_source_card_transfer_retry;
 use transfer::require_agent_install_target;
@@ -255,11 +256,13 @@ where
             .complete_access_deferred(
                 accessor,
                 accessor.getter(),
-                HostResponseWallClock { time: now.into() },
+                HostResponseWallClock {
+                    time: crate::wasi_oplog::time::record_datetime(now),
+                },
             )
             .await?
     };
-    match timestamp_from_datetime(response.time.into()) {
+    match timestamp_from_datetime(crate::wasi_oplog::time::replay_datetime(response.time)) {
         Ok(now) => Ok((now, delivery)),
         Err(error) => {
             delivery.suppress();
