@@ -169,7 +169,8 @@
     "build-agent-template": "npm run build && npm run build:bundle && npm run generate-agent-template && npm run compile-agent-template && npm run copy-agent-template",
     "typecheck": "tsc --noEmit",
     "typecheck:integration": "npm --prefix integration-test run typecheck",
-    "lint": "eslint .",
+    "lint": "eslint . && npm run lint:effect",
+    "lint:effect": "effect-tsgo oxlint --deny-warnings src test",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "vitest run",
@@ -177,11 +178,12 @@
   },
   "dependencies": {
     "@noble/hashes": "^1.8.0",
-    "effect": "4.0.0",
+    "effect": "4.2.1",
     "typescript": "^5.7.2"
   },
   "devDependencies": {
-    "@effect/vitest": "4.0.0",
+    "@effect/tsgo": "0.76.2",
+    "@effect/vitest": "4.2.1",
     "@eslint/js": "^9.17.0",
     "@golemcloud/http-contract": "file:../http-contract",
     "@rollup/plugin-commonjs": "^29.0.2",
@@ -193,6 +195,8 @@
     "eslint": "^9.17.0",
     "eslint-config-prettier": "^9.1.0",
     "fast-check": "4.10.2",
+    "oxlint": "1.97.0",
+    "oxlint-tsgolint": "7.0.2009",
     "prettier": "^3.4.2",
     "rollup": "^4.60.2",
     "rollup-plugin-typescript2": "^0.37.0",

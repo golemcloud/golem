@@ -216,7 +216,7 @@ describe("tool client codec preparation", () => {
   )
 
   it.each(["owner", "waiter"] as const)(
-    "does not poison the shared cache when an in-flight %s is interrupted",
+    "keeps preparation alive for the other caller when an in-flight %s is interrupted",
     async (interrupted) => {
       const preparing = gate()
       let markWaiterStarted!: () => void
@@ -231,18 +231,26 @@ describe("tool client codec preparation", () => {
       await waiterStarted
       expect(preparation.schemas).toHaveLength(1)
       await Effect.runPromise(Fiber.interrupt(interrupted === "owner" ? owner : waiter))
-      if (interrupted === "owner") {
-        expect(Exit.hasInterrupts(await Effect.runPromise(Fiber.await(waiter)))).toBe(true)
-      }
       preparation.before = undefined
       preparing.release()
-      if (interrupted === "waiter") {
-        expect(await Effect.runPromise(Fiber.await(owner))).toEqual(Exit.succeed("accepted"))
-      }
+      const remaining = interrupted === "owner" ? waiter : owner
+      expect(await Effect.runPromise(Fiber.await(remaining))).toEqual(Exit.succeed("accepted"))
       expect(await Effect.runPromise(remote({ value: "ok" }))).toBe("accepted")
-      expect(preparation.schemas).toHaveLength(interrupted === "owner" ? 3 : 2)
+      expect(preparation.schemas).toHaveLength(2)
     },
   )
+
+  it("retries preparation after all callers abandon the in-flight run", async () => {
+    const preparing = gate()
+    preparation.before = () => preparing.effect
+    const remote = client(definition(), { transport })
+    const owner = Effect.runFork(remote({ value: "ok" }))
+    await preparing.entered
+    await Effect.runPromise(Fiber.interrupt(owner))
+    preparation.before = undefined
+    expect(await Effect.runPromise(remote({ value: "ok" }))).toBe("accepted")
+    expect(preparation.schemas).toHaveLength(3)
+  })
 
   it("uses current invocation services for validation and transforms after preparation", async () => {
     class Expected extends Context.Service<Expected, { readonly value: string }>()(

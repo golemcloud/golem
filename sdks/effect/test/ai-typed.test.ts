@@ -519,7 +519,8 @@ describe("typed Effect AI tool adapter", () => {
       typedToolkit(withDefault, [command()], { transport: { start: defaultStart } }),
     )
 
-    for (const parameters of [{}, { constructor: "explicit" }])
+    const parametersCases: ReadonlyArray<Schema.Json> = [{}, { constructor: "explicit" }]
+    for (const parameters of parametersCases)
       await Effect.runPromise(
         defaultToolkit
           .handle("constructor-default", parameters)

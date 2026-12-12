@@ -108,8 +108,7 @@ describe("websocket reconstruction", () => {
               const writer = yield* socket.writer
               yield* writer.write("initialize")
               yield* Effect.sync(() => rejectReceive!({ tag: "session-lost" }))
-              yield* Effect.never
-              yield* writer.write("must-not-forward")
+              return yield* Effect.never
             }).pipe(Effect.ensuring(Effect.sync(() => events.push("old-initialization-joined"))))
             yield* Effect.raceFirst(Fiber.join(reader), initialize)
           }),

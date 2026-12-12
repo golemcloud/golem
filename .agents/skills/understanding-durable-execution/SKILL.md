@@ -4347,7 +4347,12 @@ Unquoted PostgreSQL relation-modifier `ONLY` in SELECT/UPDATE/DELETE fails close
 explicit `unanalyzed`; supported `LOCK TABLE ONLY` retains ordinary grants. Bare built-in
 `DEFAULT CURRENT_TIMESTAMP` works with ordinary grants alongside supported `now()`, not every
 timestamp routine or form.
-Approved regclass/UUID cast placeholders require actual built-in text values. Approved regclass
+Approved `pg_catalog.to_regclass` accepts one unnamed string literal or built-in Text placeholder,
+without computed arguments or aggregate/window forms. Unqualified calls receive `pg_catalog.`.
+The lookup shares regclass namespace normalization and parameter checks. It returns a relation
+identity or NULL, not rows, and adds no table target. Table reads and writes in the same statement
+keep their ordinary checks; relation metadata and the trusted session namespace are not isolated.
+Approved regclass/UUID cast and to_regclass placeholders require actual built-in text values. Approved regclass
 string literals normalize one-part relation names offline into safely escaped `E'public.name'`
 literals; explicitly schema-qualified literals remain unchanged. Keep these casts constant to
 preserve PostgreSQL early OID binding, stored constraints after table renames and index predicate

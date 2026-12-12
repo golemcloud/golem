@@ -70,7 +70,7 @@ export class PrincipalRef {
  * @since 2.0.0
  * @category schemas
  */
-export const PrincipalRefSchema: Schema.Schema<PrincipalRef> = Schema.declare(
+export const PrincipalRefSchema = Schema.declare(
   (value): value is PrincipalRef => value instanceof PrincipalRef,
 ).pipe(Schema.annotate({ [witPrincipalRefAnnotationKey]: true }))
 

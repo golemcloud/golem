@@ -1,9 +1,9 @@
-import { Cause, Context, Effect, Exit, Fiber, Stream } from "effect"
+import { Cause, Context, Effect, Exit, Fiber, Schema, Stream } from "effect"
 import { describe, expect, it, vi } from "vitest"
 import { agentStreamFromHandle, agentStreamToHandle } from "../src/internal/agentStream.js"
 import { AbortableStreamIterable } from "../src/internal/abortableStreamIterable.js"
 import { toWitCodec } from "../src/WitCodec.js"
-import { Uint32 } from "../src/WitTypes.js"
+import { AgentStream, Uint32 } from "../src/WitTypes.js"
 
 const numbers = Effect.runSync(toWitCodec(Uint32)).codec
 
@@ -102,6 +102,10 @@ describe("native Effect agent streams", () => {
   })
 
   it("rejects non-Stream values at the schema boundary", () => {
+    const decode = Schema.decodeUnknownSync(AgentStream(Uint32))
+    expect(() => decode([1, 2])).toThrow()
+    const source = Stream.make(17, 93)
+    expect(decode(source)).toBe(source)
     expect(() => agentStreamToHandle([1, 2] as never, numbers)).toThrow(/Effect Stream/)
   })
 
