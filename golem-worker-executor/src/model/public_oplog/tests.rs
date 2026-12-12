@@ -7847,6 +7847,7 @@ async fn add_referred_result(
                             EntityCallMode::Synchronous,
                             None,
                             "input".to_string().into_typed_schema_value().unwrap(),
+                            Default::default(),
                         )))
                     }),
                     durable_function_type: DurableFunctionType::WriteRemote,
