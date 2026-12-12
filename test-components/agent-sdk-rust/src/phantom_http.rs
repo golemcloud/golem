@@ -23,7 +23,7 @@ pub trait SelectedQueryAgent {
     fn constructor(&self) -> String;
 
     #[endpoint(post = "/fork/{value}")]
-    fn fork_state(&mut self, value: u32) -> String;
+    async fn fork_state(&mut self, value: u32) -> String;
 
     #[endpoint(put = "/echo")]
     fn echo(&self, input: AgentStream<String>) -> super::durable_streams::EchoOutput;
@@ -63,8 +63,8 @@ impl SelectedQueryAgent for SelectedQueryAgentImpl {
         self.constructor.clone()
     }
 
-    fn fork_state(&mut self, value: u32) -> String {
-        let details = match fork().expect("self fork is allowed") {
+    async fn fork_state(&mut self, value: u32) -> String {
+        let details = match fork().await.expect("self fork is allowed") {
             ForkResult::Original(details) => details,
             ForkResult::Forked(details) => {
                 self.state = value;
@@ -82,7 +82,7 @@ impl SelectedQueryAgent for SelectedQueryAgentImpl {
     }
 
     async fn webhook(&mut self, callback_server: String) -> u32 {
-        let webhook = create_webhook().expect("webhook creation is allowed");
+        let webhook = create_webhook().await.expect("webhook creation is allowed");
         super::http::agent::send_json_post(
             &callback_server,
             serde_json::to_vec(&serde_json::json!({ "webhookUrl": webhook.url() })).unwrap(),

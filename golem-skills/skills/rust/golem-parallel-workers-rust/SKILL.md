@@ -50,7 +50,7 @@ impl Coordinator for CoordinatorImpl {
         let futures: Vec<_> = items.iter().enumerate().map(|(i, item)| {
             let child = WorkerClient::upsert(i as u64);
             let item = item.clone();
-            async move { child.process(item).await }
+            async move { child.await.process(item).await }
         }).collect();
 
         // Await all concurrently using futures_concurrency::Join
@@ -86,11 +86,14 @@ impl Coordinator for CoordinatorImpl {
 
     async fn dispatch_and_collect(&mut self, regions: Vec<String>) -> Vec<String> {
         // Create one promise per child
-        let promise_ids: Vec<PromiseId> = regions.iter().map(|_| create_promise()).collect();
+        let mut promise_ids = Vec::with_capacity(regions.len());
+        for _ in &regions {
+            promise_ids.push(create_promise().await);
+        }
 
         // Fire-and-forget: trigger each child with its promise ID
         for (region, pid) in regions.iter().zip(&promise_ids) {
-            let child = RegionWorkerClient::upsert(region.clone());
+            let child = RegionWorkerClient::upsert(region.clone()).await;
             // Waits until the child accepted the invocation, not until it finished.
             child.trigger_run_report(pid.clone()).await
                 .expect("failed to trigger the report");
@@ -111,7 +114,7 @@ impl Coordinator for CoordinatorImpl {
 #[agent_definition]
 pub trait RegionWorker {
     fn new(region: String) -> Self;
-    fn run_report(&mut self, promise_id: PromiseId);
+    async fn run_report(&mut self, promise_id: PromiseId);
 }
 
 struct RegionWorkerImpl { region: String }
@@ -120,9 +123,9 @@ struct RegionWorkerImpl { region: String }
 impl RegionWorker for RegionWorkerImpl {
     fn new(region: String) -> Self { Self { region } }
 
-    fn run_report(&mut self, promise_id: PromiseId) {
+    async fn run_report(&mut self, promise_id: PromiseId) {
         let report = format!("Report for {}: OK", self.region);
-        complete_promise(&promise_id, report.as_bytes());
+        complete_promise(&promise_id, report.as_bytes()).await;
     }
 }
 ```
@@ -160,7 +163,7 @@ async fn fan_out_strict(&mut self, items: Vec<String>) -> Result<Vec<String>, St
         let child = FallibleWorkerClient::upsert(i as u64);
         let item = item.clone();
         async move {
-            child.process(item).await
+            child.await.process(item).await
                 .map_err(|e| format!("Worker {i} failed: {e}"))
         }
     }).collect();
@@ -187,7 +190,7 @@ async fn fan_out_with_errors(&mut self, items: Vec<String>) -> (Vec<String>, Vec
         let item = item.clone();
         async move {
             // Collect domain errors without cancelling siblings.
-            match child.process(item.clone()).await {
+            match child.await.process(item.clone()).await {
                 Ok(v) => WorkResult::Success(v),
                 Err(e) => WorkResult::Failure(format!("Item {item} failed: {e}")),
             }
@@ -221,9 +224,9 @@ use golem_rust::{
 };
 
 async fn parallel_compute(&mut self) -> Result<String, String> {
-    let promise_id = create_promise();
+    let promise_id = create_promise().await;
 
-    Ok(match fork().map_err(|e| format!("Fork failed: {e:?}"))? {
+    Ok(match fork().await.map_err(|e| format!("Fork failed: {e:?}"))? {
         ForkResult::Original(_details) => {
             // Wait for the forked agent to complete the promise
             let bytes = await_promise(&promise_id).await;
@@ -233,7 +236,7 @@ async fn parallel_compute(&mut self) -> Result<String, String> {
         ForkResult::Forked(_details) => {
             // Do work in the forked copy
             let result = "forked-result";
-            complete_promise(&promise_id, result.as_bytes());
+            complete_promise(&promise_id, result.as_bytes()).await;
             "forked done".to_string() // Only seen by the forked agent
         }
     })
@@ -252,17 +255,20 @@ use golem_rust::{
 };
 
 async fn multi_fork(&mut self, n: u32) -> Result<Vec<String>, String> {
-    let promise_ids: Vec<PromiseId> = (0..n).map(|_| create_promise()).collect();
+    let mut promise_ids = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        promise_ids.push(create_promise().await);
+    }
 
     for i in 0..n {
-        match fork().map_err(|e| format!("Fork failed: {e:?}"))? {
+        match fork().await.map_err(|e| format!("Fork failed: {e:?}"))? {
             ForkResult::Original(_) => {
                 // Continue to next fork
             }
             ForkResult::Forked(_) => {
                 // Each forked agent does its slice of work
                 let output = format!("result-from-fork-{i}");
-                complete_promise(&promise_ids[i as usize], output.as_bytes());
+                complete_promise(&promise_ids[i as usize], output.as_bytes()).await;
                 return Ok(vec![]); // Forked agent exits here
             }
         }

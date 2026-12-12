@@ -5261,7 +5261,7 @@ async fn test_long_agent_key_rejected_in_invoke_repl_and_rpc() {
               init: ({ id }) => ({ id: id.id }),
               methods: {
                 async callTarget({ targetId }) {
-                  return await TargetAgent.client.upsert({ id: targetId }).ping();
+                  return await (await TargetAgent.client.upsert({ id: targetId })).ping();
                 },
               },
             });

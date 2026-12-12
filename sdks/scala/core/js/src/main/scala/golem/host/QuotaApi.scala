@@ -33,6 +33,7 @@ import golem.schema.wire.{ConcreteCodec, WitSchemaTypeBody, WitSchemaValueNode}
 import scala.collection.immutable.ListMap
 import scala.concurrent.{ExecutionContext, Future}
 import scala.scalajs.js
+import scala.scalajs.js.JSConverters._
 import scala.scalajs.js.annotation.JSImport
 
 /**
@@ -45,9 +46,9 @@ import scala.scalajs.js.annotation.JSImport
  * `reservation` resource:
  * {{{
  *   record failed-reservation { estimated-wait-nanos: option<u64> }
- *   resource reservation { commit: static func(this: reservation, used: u64) }
+ *   resource reservation { commit: static async func(this: reservation, used: u64) }
  *   new-token: func(resource-name: string, expected-use: u64) -> quota-token;
- *   reserve:   func(token: borrow<quota-token>, amount: u64)
+ *   reserve:   async func(token: borrow<quota-token>, amount: u64)
  *                -> result<reservation, failed-reservation>;
  *   split:     func(token: borrow<quota-token>, child-expected-use: u64) -> quota-token;
  *   merge:     func(token: borrow<quota-token>, other: quota-token);
@@ -73,7 +74,7 @@ object QuotaApi {
   /**
    * A short-lived capability representing a pending resource consumption.
    *
-   * Dropping without calling [[commit]] is equivalent to committing zero usage.
+   * Dropping without calling [[commit]] keeps the full reserved amount charged.
    */
   final class Reservation private[golem] (private[golem] val underlying: JsReservation) {
 
@@ -83,8 +84,8 @@ object QuotaApi {
      *   - `used` > reserved → excess is deducted as "debt" from the token's
      *     allocation.
      */
-    def commit(used: BigInt): Unit =
-      JsReservationStatic.commit(underlying, js.BigInt(used.toString))
+    def commit(used: BigInt): Future[Unit] =
+      JsReservationStatic.commit(underlying, js.BigInt(used.toString)).toFuture
   }
 
   // --- WIT: quota-token resource ---
@@ -101,12 +102,12 @@ object QuotaApi {
    * Typical usage:
    * {{{
    *   val token = QuotaToken("openai-tokens", BigInt(1000))
-   *   token.reserve(BigInt(500)) match {
+   *   token.reserve(BigInt(500)).flatMap {
    *     case Right(reservation) =>
    *       val used = callExternalApi()
    *       reservation.commit(used)
    *     case Left(err) =>
-   *       println(s"quota unavailable: $err")
+   *       Future.successful(println(s"quota unavailable: $err"))
    *   }
    * }}}
    */
@@ -118,7 +119,7 @@ object QuotaApi {
     /**
      * Reserve `amount` units from the local allocation.
      *
-     * Blocks internally until capacity is available or the resource's
+     * Waits asynchronously until capacity is available or the resource's
      * enforcement action fires. Returns `Right(reservation)` on success, or
      * `Left(FailedReservation)` when the enforcement policy is `reject`. For
      * `throttle` / `terminate` policies the call suspends or terminates the
@@ -126,18 +127,17 @@ object QuotaApi {
      *
      * Traps if this token has already been transferred.
      */
-    def reserve(amount: BigInt): Either[FailedReservation, Reservation] =
-      handle.withHandle { raw =>
-        try
-          Right(
-            new Reservation(QuotaModule.reserve(raw.asInstanceOf[JsQuotaTokenResource], js.BigInt(amount.toString)))
-          )
-        catch {
-          case e: js.JavaScriptException =>
+    def reserve(amount: BigInt): Future[Either[FailedReservation, Reservation]] =
+      handle.withHandleAsync { raw =>
+        QuotaModule
+          .reserve(raw.asInstanceOf[JsQuotaTokenResource], js.BigInt(amount.toString))
+          .toFuture
+          .map[Either[FailedReservation, Reservation]](raw => Right(new Reservation(raw)))
+          .recover { case e: js.JavaScriptException =>
             val rawErr        = e.exception.asInstanceOf[JsFailedReservation]
             val estimatedWait = rawErr.estimatedWaitNanos.toOption.map(bi => BigInt(bi.toString))
             Left(FailedReservation(estimatedWait))
-        }
+          }
       }
         .getOrElse(throw new IllegalStateException(TOKEN_CONSUMED))
 
@@ -320,15 +320,14 @@ object QuotaApi {
   def withReservation[T](token: QuotaToken, amount: BigInt)(
     f: Reservation => Future[(BigInt, T)]
   ): Future[Either[FailedReservation, T]] =
-    token.reserve(amount) match {
+    token.reserve(amount).flatMap {
       case Left(err)          => Future.successful(Left(err))
       case Right(reservation) =>
-        f(reservation).map { case (used, value) =>
-          reservation.commit(used)
-          Right(value)
-        }.recoverWith { case e: Throwable =>
-          reservation.commit(BigInt(0))
-          Future.failed(e)
+        Future.unit.flatMap(_ => f(reservation)).transformWith {
+          case scala.util.Success((used, value)) =>
+            reservation.commit(used).map(_ => Right(value))
+          case scala.util.Failure(e) =>
+            reservation.commit(BigInt(0)).flatMap(_ => Future.failed(e))
         }
     }
 
@@ -336,7 +335,7 @@ object QuotaApi {
   @JSImport("golem:quota/types@1.5.0", JSImport.Namespace)
   private object QuotaModule extends js.Object {
     def newToken(resourceName: String, expectedUse: js.BigInt): JsQuotaTokenResource          = js.native
-    def reserve(token: JsQuotaTokenResource, amount: js.BigInt): JsReservation                = js.native
+    def reserve(token: JsQuotaTokenResource, amount: js.BigInt): js.Promise[JsReservation]    = js.native
     def split(token: JsQuotaTokenResource, childExpectedUse: js.BigInt): JsQuotaTokenResource = js.native
     def merge(token: JsQuotaTokenResource, other: JsQuotaTokenResource): Unit                 = js.native
   }
@@ -344,6 +343,6 @@ object QuotaApi {
   @js.native
   @JSImport("golem:quota/types@1.5.0", "Reservation")
   private object JsReservationStatic extends js.Object {
-    def commit(self: JsReservation, used: js.BigInt): Unit = js.native
+    def commit(self: JsReservation, used: js.BigInt): js.Promise[Unit] = js.native
   }
 }

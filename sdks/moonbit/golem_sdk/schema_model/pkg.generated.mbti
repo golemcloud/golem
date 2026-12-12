@@ -155,10 +155,12 @@ pub fn GraphEncoder::new(Array[SchemaTypeDef]) -> Self raise SchemaModelError
 pub(all) struct GuestQuotaTokenHandle {
   // private fields
 }
+pub fn GuestQuotaTokenHandle::can_transfer(Self) -> Bool
 pub fn GuestQuotaTokenHandle::is_present(Self) -> Bool
 pub fn GuestQuotaTokenHandle::new(@types.QuotaToken) -> Self
 pub fn GuestQuotaTokenHandle::take(Self) -> @types.QuotaToken?
 pub fn[R] GuestQuotaTokenHandle::with_handle(Self, (@types.QuotaToken) -> R) -> R?
+pub async fn[R] GuestQuotaTokenHandle::with_handle_async(Self, async (@types.QuotaToken) -> R) -> R?
 
 pub(all) struct GuestSchemaValueStreamHandle {
   // private fields

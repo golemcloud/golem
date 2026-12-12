@@ -320,11 +320,11 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemAgentGetConfigValue => {
             pair::<host_functions::GolemAgentGetConfigValue>(Bare::Neither)
         }
-        HostFunctionName::GolemAgentDurableStreamReaderNew => {
-            pair::<host_functions::GolemAgentDurableStreamReaderNew>(Bare::Neither)
+        HostFunctionName::GolemAgentDurableStreamReaderOpen => {
+            pair::<host_functions::GolemAgentDurableStreamReaderOpen>(Bare::Neither)
         }
-        HostFunctionName::GolemAgentDurableStreamWriterNew => {
-            pair::<host_functions::GolemAgentDurableStreamWriterNew>(Bare::Neither)
+        HostFunctionName::GolemAgentDurableStreamWriterOpen => {
+            pair::<host_functions::GolemAgentDurableStreamWriterOpen>(Bare::Neither)
         }
         HostFunctionName::GolemAgentDurableStreamReaderRead => projected_request::<
             host_functions::GolemAgentDurableStreamReaderRead,
@@ -386,6 +386,12 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemQuotaTokenReserve => {
             pair::<host_functions::GolemQuotaTokenReserve>(Bare::Neither)
         }
+        HostFunctionName::GolemQuotaTokenSplit => {
+            pair::<host_functions::GolemQuotaTokenSplit>(Bare::Neither)
+        }
+        HostFunctionName::GolemQuotaTokenMerge => {
+            pair::<host_functions::GolemQuotaTokenMerge>(Bare::Neither)
+        }
         HostFunctionName::GolemQuotaReservationCommit => {
             pair::<host_functions::GolemQuotaReservationCommit>(Bare::Neither)
         }
@@ -422,20 +428,38 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemContextSpanSetAttributes => {
             pair::<host_functions::GolemContextSpanSetAttributes>(Bare::Neither)
         }
+        HostFunctionName::P3KeyvalueCacheGetAdmission => {
+            pair::<host_functions::P3KeyvalueCacheGetAdmission>(Bare::Neither)
+        }
         HostFunctionName::P3KeyvalueCacheGet => {
             pair::<host_functions::P3KeyvalueCacheGet>(Bare::Neither)
+        }
+        HostFunctionName::P3KeyvalueCacheExistsAdmission => {
+            pair::<host_functions::P3KeyvalueCacheExistsAdmission>(Bare::Neither)
         }
         HostFunctionName::P3KeyvalueCacheExists => {
             pair::<host_functions::P3KeyvalueCacheExists>(Bare::Neither)
         }
+        HostFunctionName::P3KeyvalueCacheSetAdmission => {
+            pair::<host_functions::P3KeyvalueCacheSetAdmission>(Bare::Neither)
+        }
         HostFunctionName::P3KeyvalueCacheSet => {
             pair::<host_functions::P3KeyvalueCacheSet>(Bare::Neither)
+        }
+        HostFunctionName::P3KeyvalueCacheGetOrSetAdmission => {
+            pair::<host_functions::P3KeyvalueCacheGetOrSetAdmission>(Bare::Neither)
         }
         HostFunctionName::P3KeyvalueCacheGetOrSet => {
             pair::<host_functions::P3KeyvalueCacheGetOrSet>(Bare::Neither)
         }
+        HostFunctionName::P3KeyvalueCacheDeleteAdmission => {
+            pair::<host_functions::P3KeyvalueCacheDeleteAdmission>(Bare::Neither)
+        }
         HostFunctionName::P3KeyvalueCacheDelete => {
             pair::<host_functions::P3KeyvalueCacheDelete>(Bare::Neither)
+        }
+        HostFunctionName::P3KeyvalueCacheVacancyFillAdmission => {
+            pair::<host_functions::P3KeyvalueCacheVacancyFillAdmission>(Bare::Neither)
         }
         HostFunctionName::P3KeyvalueCacheVacancyFill => {
             pair::<host_functions::P3KeyvalueCacheVacancyFill>(Bare::Neither)
@@ -544,9 +568,6 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         }
         HostFunctionName::GolemPermissionsCardLiveness => {
             pair::<host_functions::GolemPermissionsCardLiveness>(Bare::Neither)
-        }
-        HostFunctionName::GolemPermissionsInstallChildPersist => {
-            pair::<host_functions::GolemPermissionsInstallChildPersist>(Bare::Neither)
         }
         HostFunctionName::GolemPermissionsInstallTransfer => {
             pair::<host_functions::GolemPermissionsInstallTransfer>(Bare::Neither)

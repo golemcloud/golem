@@ -436,18 +436,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         .ok_or_else(|| WorkerExecutorError::runtime("authorization left live execution"))
     }
 
-    pub(crate) async fn with_agent_authority_at_boundary<T>(
-        &mut self,
-        capture: impl FnOnce(&mut Self) -> T,
-    ) -> Result<T, WorkerExecutorError> {
-        let _boundary_guard = self
-            .lock_synchronized_card_event_boundary_with_authority()
-            .await?;
-        let result = capture(self);
-        self.state.invalidate_authority();
-        Ok(result)
-    }
-
     pub(in crate::durable_host) async fn lock_synchronized_card_event_boundary(
         &mut self,
     ) -> Result<Arc<CardEventBoundary>, WorkerExecutorError> {
@@ -704,11 +692,21 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 interest.invalidate();
             }
         }
-        let revoked_roots = self
+        // A revoked wallet card has left the wallet snapshot by now, so the roots of pending
+        // scope-handle reservations are matched as well as the interested cards.
+        let mut revoked_roots = self
             .interested_card_ids()
             .into_iter()
+            .chain(
+                self.state
+                    .invocations
+                    .entries()
+                    .flat_map(|(_, entry)| entry.authority.reserved_root_card_ids()),
+            )
             .filter(|card_id| revoked.contains(card_id))
             .collect::<Vec<_>>();
+        revoked_roots.sort_unstable();
+        revoked_roots.dedup();
         self.clear_invocation_scope_if_roots_include(&revoked_roots);
         self.state.owner_revoked_card_ids = revoked;
         self.rederive_agent_effective_surface_from_wallet();

@@ -150,7 +150,7 @@ use golem_worker_executor::native_tool::{
     NativeFileOptions, NativeToolAdapter, NativeToolCatalog, NativeToolRegistration,
 };
 use golem_worker_executor::preview2::golem::agent::host::{
-    HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
+    HostInvocation, HostWasmRpc, Invocation, WasmRpc,
 };
 use golem_worker_executor::services::HasWorker;
 use golem_worker_executor::services::active_agents::memory_probe::FixedProbe;
@@ -1845,6 +1845,31 @@ impl TestWorkerExecutor {
             .return_non_snapshot_after_oplog_reads(*agent_id, oplog_index, reads_to_skip);
     }
 
+    /// Pauses the agent's next `Oplog::wait_for_replicas` before it waits. Dropping the release
+    /// sender also unblocks it.
+    pub fn gate_next_replica_wait(
+        &self,
+        agent_id: &AgentId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.additional_test_deps
+            .replica_wait_gates
+            .lock()
+            .unwrap()
+            .insert(
+                *agent_id,
+                OplogReadGate {
+                    entered_tx,
+                    release_rx,
+                },
+            );
+        (entered_rx, release_tx)
+    }
+
     /// Pauses one `Oplog::read` or `read_exact` starting at the given index before accessing storage.
     /// Dropping the release sender also unblocks it; `OplogService::read` is not intercepted.
     pub fn gate_next_oplog_read(
@@ -1988,6 +2013,37 @@ impl TestWorkerExecutor {
         assert!(
             previous.is_none(),
             "runtime-card audit gate is already armed"
+        );
+        (entered_rx, release_tx)
+    }
+
+    /// Pauses a live runtime-card derivation after its `CardDerived` audit is committed, before
+    /// it returns to the guest. Dropping the release sender also unblocks it.
+    pub fn gate_after_live_runtime_card_audit(
+        &self,
+        agent_id: &AgentId,
+        start: OplogIndex,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let previous = self
+            .additional_test_deps
+            .live_runtime_card_audit_gates
+            .lock()
+            .unwrap()
+            .insert(
+                (*agent_id, start),
+                OplogReadGate {
+                    entered_tx,
+                    release_rx,
+                },
+            );
+        assert!(
+            previous.is_none(),
+            "live runtime-card audit gate is already armed"
         );
         (entered_rx, release_tx)
     }
@@ -2238,6 +2294,27 @@ impl TestWorkerExecutor {
                     card,
                 )),
             ))
+            .await?;
+        Ok(())
+    }
+
+    /// Delivers the card transfer `transfer_id` of `card` to the loaded agent `agent_id`, as the
+    /// source of an `install-card` does. It waits for the agent's card-event boundary.
+    pub async fn receive_card_transfer(
+        &self,
+        agent_id: &AgentId,
+        transfer_id: Uuid,
+        source_card_id: CardId,
+        card: StoredCard,
+    ) -> anyhow::Result<()> {
+        let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
+        let worker = self
+            .additional_test_deps
+            .try_get_worker(&owned_agent_id)
+            .await
+            .ok_or_else(|| anyhow!("worker is not loaded: {owned_agent_id}"))?;
+        worker
+            .receive_card_transfer(transfer_id, source_card_id, card)
             .await?;
         Ok(())
     }
@@ -5575,30 +5652,6 @@ impl ResourceLimiterAsync for TestWorkerCtx {
 }
 
 impl HostWasmRpc for TestWorkerCtx {
-    async fn upsert(
-        &mut self,
-        agent_type_name: String,
-        constructor: golem_schema::schema::wit::wire::SchemaValueTree,
-    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx.upsert(agent_type_name, constructor).await
-    }
-
-    async fn get_by_id(
-        &mut self,
-        agent_type_name: String,
-        agent_id: golem_schema::schema::wit::wire::AgentId,
-    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx.get_by_id(agent_type_name, agent_id).await
-    }
-
-    async fn bind_self(
-        &mut self,
-    ) -> anyhow::Result<
-        Result<(golem_schema::schema::wit::wire::AgentId, Resource<WasmRpc>), RpcError>,
-    > {
-        self.durable_ctx.bind_self().await
-    }
-
     async fn drop(&mut self, rep: Resource<WasmRpc>) -> anyhow::Result<()> {
         HostWasmRpc::drop(&mut self.durable_ctx, rep).await
     }
@@ -7601,6 +7654,16 @@ impl Oplog for TestOplog {
         replicas: u8,
         timeout: Duration,
     ) -> Result<bool, golem_worker_executor::services::oplog::OplogError> {
+        let gate = self
+            .additional_test_deps
+            .replica_wait_gates
+            .lock()
+            .unwrap()
+            .remove(&self.owned_agent_id.agent_id);
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.await;
+        }
         self.oplog.wait_for_replicas(replicas, timeout).await
     }
 
@@ -8287,7 +8350,10 @@ pub struct AdditionalTestDeps {
     oplog_delete_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, AgentMode), OplogReadGate>>>,
     runtime_card_audit_gates:
         Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
+    live_runtime_card_audit_gates:
+        Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
     wallet_install_commit_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
+    replica_wait_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     prepared_instance_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     append_after_commit: Arc<std::sync::Mutex<HashMap<AgentId, OplogEntry>>>,
     rdbms_tx_failures: Arc<scc::HashMap<AgentId, scc::HashMap<String, usize>>>,
@@ -8382,7 +8448,9 @@ impl AdditionalTestDeps {
             oplog_payload_read_gates: Arc::default(),
             oplog_delete_gates: Arc::default(),
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            live_runtime_card_audit_gates: Arc::default(),
             wallet_install_commit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            replica_wait_gates: Arc::default(),
             prepared_instance_gates: Arc::default(),
             append_after_commit: Arc::new(std::sync::Mutex::new(HashMap::new())),
             rdbms_tx_failures,
@@ -8634,6 +8702,7 @@ impl AdditionalTestDeps {
             signals: self.direct_replay_wait_signals.clone(),
             http_contents_write_ready_signals: self.http_contents_write_ready_signals.clone(),
             card_audits: self.runtime_card_audit_gates.clone(),
+            live_card_audits: self.live_runtime_card_audit_gates.clone(),
         })
             as Arc<
                 dyn golem_worker_executor::workerctx::ReplayAdmissionHook,
@@ -9566,6 +9635,7 @@ struct TestReplayAdmissionHook {
     http_contents_write_ready_signals:
         Arc<std::sync::Mutex<HashMap<AgentId, tokio::sync::oneshot::Sender<()>>>>,
     card_audits: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
+    live_card_audits: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
 }
 
 #[async_trait]
@@ -9603,7 +9673,7 @@ impl golem_worker_executor::workerctx::ReplayAdmissionHook for TestReplayAdmissi
         }
     }
 
-    fn before_direct_replay_wait(&self, function: &'static str, start_index: OplogIndex) {
+    fn before_replay_wait(&self, function: &'static str, start_index: OplogIndex) {
         if let Some(gate) = self
             .card_audits
             .lock()
@@ -9611,10 +9681,7 @@ impl golem_worker_executor::workerctx::ReplayAdmissionHook for TestReplayAdmissi
             .get_mut(&(self.agent_id, start_index))
             && function == "golem::permissions::derive::persist-derived-card"
         {
-            assert!(
-                gate.issuing_task.is_none(),
-                "direct audit Start was claimed twice"
-            );
+            assert!(gate.issuing_task.is_none(), "audit Start was claimed twice");
             gate.issuing_task = Some(tokio::task::id());
         }
         self.fire_direct_replay_wait(function, start_index);
@@ -9632,6 +9699,18 @@ impl golem_worker_executor::workerctx::ReplayAdmissionHook for TestReplayAdmissi
         if let Some(gate) = gate {
             let _ = gate.pause.entered_tx.send(());
             let _ = gate.pause.release_rx.await;
+        }
+    }
+
+    async fn after_live_runtime_card_audit(&self, start_index: OplogIndex) {
+        let gate = self
+            .live_card_audits
+            .lock()
+            .unwrap()
+            .remove(&(self.agent_id, start_index));
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.await;
         }
     }
 
@@ -9748,6 +9827,7 @@ mod replay_admission_gate_tests {
             signals,
             http_contents_write_ready_signals: Default::default(),
             card_audits: Default::default(),
+            live_card_audits: Default::default(),
         };
 
         tokio::join!(
@@ -10046,6 +10126,7 @@ struct FakeOwnershipState {
     /// answers its callers directly, so it is the wrong instrument for a test
     /// aimed at the periodic ownership re-check.
     agent_moved: AtomicBool,
+    remote_once: Mutex<Option<AgentId>>,
     /// Make the next check announce itself, wait, and only then report that the
     /// agent is not ours.
     hold_next_check: AtomicBool,
@@ -10069,6 +10150,24 @@ struct FakeOwnership {
 
 impl ShardService for FakeOwnership {
     fn check_worker(&self, agent_id: &AgentId) -> Result<(), WorkerExecutorError> {
+        let remote_once = {
+            let mut target = self.state.remote_once.lock().unwrap();
+            if target.as_ref() == Some(agent_id) {
+                target.take();
+                true
+            } else {
+                false
+            }
+        };
+        if remote_once {
+            self.state
+                .agent_moved_reports
+                .fetch_add(1, Ordering::SeqCst);
+            return Err(WorkerExecutorError::invalid_shard_id(
+                ShardId::new(0),
+                HashSet::new(),
+            ));
+        }
         if self.state.assignment_missing.load(Ordering::SeqCst) {
             self.state
                 .assignment_missing_reports
@@ -10217,6 +10316,12 @@ pub struct OwnershipControls {
 }
 
 impl OwnershipControls {
+    /// Routes the next lookup of this agent through the worker service, then reports truth.
+    /// Admission is unchanged, so the emulated service can deliver back to this executor.
+    pub fn report_remote_once(&self, agent_id: AgentId) {
+        *self.state.remote_once.lock().unwrap() = Some(agent_id);
+    }
+
     /// Report every ownership check the way an executor whose shard assignment
     /// has not arrived reports it. Lasts until [`Self::stop_pretending`].
     pub fn pretend_the_assignment_is_missing(&self) {
@@ -10275,6 +10380,7 @@ pub fn fake_ownership() -> (TestExecutorOverrides, OwnershipControls) {
     let state = Arc::new(FakeOwnershipState {
         assignment_missing: AtomicBool::new(false),
         agent_moved: AtomicBool::new(false),
+        remote_once: Mutex::new(None),
         hold_next_check: AtomicBool::new(false),
         assignment_missing_reports: AtomicUsize::new(0),
         agent_moved_reports: AtomicUsize::new(0),

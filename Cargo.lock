@@ -12896,9 +12896,8 @@ dependencies = [
 
 [[package]]
 name = "wasm-rquickjs"
-version = "0.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "049d964ac8c3138995a2434be8eb69fc1d854491d421d48a4bebc9e514695d52"
+version = "0.0.0"
+source = "git+https://github.com/golemcloud/wasm-rquickjs?rev=3e709cfa3205630cfffd652fd530e1e0acda2f4d#3e709cfa3205630cfffd652fd530e1e0acda2f4d"
 dependencies = [
  "anyhow",
  "bytes",

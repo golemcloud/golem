@@ -1,13 +1,15 @@
 use golem_rust::agentic::{AgentStream, Principal, spawn_local};
 use golem_rust::durability::{Durability, DurableFunctionType};
 use golem_rust::golem_agentic::golem::agent::invocation_context;
+use golem_rust::quota::QuotaToken;
 use golem_rust::retry::{
     CountBoxConfig, NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPredicate,
     get_retry_policies, remove_retry_policy, set_retry_policy,
 };
 use golem_rust::schema::wit::wire::InvocationOwner;
 use golem_rust::{
-    PromiseId, agent_definition, agent_implementation, await_promise, create_promise, read_only,
+    PromiseId, agent_client, agent_definition, agent_implementation, await_promise,
+    complete_promise, create_promise, read_only,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -15,12 +17,293 @@ use std::rc::Rc;
 /// An agent with `serial = false`. Its methods take `&self` and share one agent value, which
 /// keeps its state in a `Cell` and a `RefCell`. Background work spawned with `spawn_local`
 /// updates the same value.
+/// A method-only client of `SharedTally`, whose awaited calls return RPC
+/// errors instead of trapping.
+#[agent_client]
+pub trait SharedTallyReader {
+    fn read_total(&self) -> u64;
+}
+
 #[agent_definition(serial = false)]
 pub trait SharedTally {
     fn new(name: String) -> Self;
 
     /// Creates a promise that the other methods can wait for.
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
+
+    async fn create_promise_with_progress(&self, cancel: Option<PromiseId>) -> Option<PromiseId>;
+
+    async fn discover_agent_types_with_progress(
+        &self,
+        cancel: Option<PromiseId>,
+        lookup: String,
+        agent_id: golem_rust::AgentId,
+    ) -> Option<Vec<String>>;
+
+    async fn create_webhook_with_progress(
+        &self,
+        promise: PromiseId,
+        cancel: Option<PromiseId>,
+    ) -> Option<String>;
+
+    /// Commits the oplog to one replica beside a sibling task that prints a line. Returns
+    /// `false` when `cancel` completes first and the commit future is dropped.
+    async fn commit_oplog_with_progress(&self, cancel: Option<PromiseId>) -> bool;
+
+    /// Runs the permission import named by `import` beside a sibling task that prints a line.
+    /// `card-id`, `inspect`, `derive` and `derive-scope` first read the wallet and use its
+    /// template card. `revoke` and `install` first derive a concrete card from the wallet and
+    /// then revoke it or install it on this agent. Returns `None` when `cancel` completes first
+    /// and the import's future is dropped.
+    async fn permission_import_with_progress(
+        &self,
+        cancel: Option<PromiseId>,
+        import: String,
+    ) -> Option<String>;
+
+    async fn complete_promise_payload(&self, promise: PromiseId, data: Vec<u8>) -> bool;
+
+    async fn promise_payload(&self, promise: PromiseId) -> Vec<u8>;
+
+    async fn drop_pending_promise_completion(
+        &self,
+        promise: PromiseId,
+        data: Vec<u8>,
+        cancel: PromiseId,
+    ) -> bool;
+
+    async fn kv_prepare(&self, bucket: String, key: String, value: Vec<u8>);
+
+    async fn kv_set(&self, bucket: String, key: String, value: Vec<u8>) -> Result<(), String>;
+
+    async fn kv_set_many(
+        &self,
+        bucket: String,
+        values: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), String>;
+
+    async fn kv_delete(&self, bucket: String, key: String) -> Result<(), String>;
+
+    async fn kv_delete_many(&self, bucket: String, keys: Vec<String>) -> Result<(), String>;
+
+    async fn drop_pending_kv_delete(&self, during_start: bool, cancel: PromiseId) -> bool;
+
+    async fn drop_pending_kv_delete_many(&self, during_start: bool, cancel: PromiseId) -> bool;
+
+    async fn drop_pending_kv_set(&self, during_start: bool, cancel: PromiseId) -> bool;
+
+    async fn drop_pending_kv_set_many(&self, during_start: bool, cancel: PromiseId) -> bool;
+
+    async fn kv_exists(&self, bucket: String, key: String) -> Result<bool, String>;
+
+    async fn drop_pending_kv_exists(&self, bucket: String, key: String, cancel: PromiseId) -> bool;
+
+    async fn kv_get(&self, bucket: String, key: String) -> Result<Option<Vec<u8>>, String>;
+
+    async fn cache_get(&self, key: String) -> Result<Option<Vec<u8>>, String>;
+
+    async fn cache_exists(&self, key: String) -> Result<bool, String>;
+
+    async fn cache_delete(&self, key: String) -> Result<(), String>;
+
+    async fn drop_cache_delete(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool;
+
+    async fn cache_get_or_set(&self, key: String) -> Result<Option<Vec<u8>>, String>;
+
+    async fn cache_fill_after_release(
+        &self,
+        key: String,
+        bytes: Vec<u8>,
+        release: PromiseId,
+    ) -> Result<(), String>;
+
+    async fn cache_fill_held(
+        &self,
+        key: String,
+        bytes: Vec<u8>,
+        release: PromiseId,
+    ) -> Result<(), String>;
+
+    async fn drop_cache_vacancy_fill(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+        repeat: Option<PromiseId>,
+    ) -> bool;
+
+    async fn drop_cache_get_or_set(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool;
+
+    async fn cache_set(
+        &self,
+        key: String,
+        bytes: Vec<u8>,
+        ttl_ms: Option<u32>,
+    ) -> Result<(), String>;
+
+    async fn cache_set_snapshot(
+        &self,
+        key: String,
+        mutate: PromiseId,
+        start: PromiseId,
+    ) -> Result<(), String>;
+
+    async fn drop_cache_set(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool;
+
+    async fn cache_sibling(&self, release: PromiseId) -> u64;
+
+    async fn websocket_connect_after_release(
+        &self,
+        url: String,
+        release: PromiseId,
+    ) -> Result<(), String>;
+
+    async fn drop_pending_websocket_connect(
+        &self,
+        url: String,
+        during_start: bool,
+        cancel: PromiseId,
+    ) -> bool;
+
+    async fn reveal_secret_after_release(
+        &self,
+        secret: golem_rust::secrets::GuestSecretHandle,
+        release: PromiseId,
+    ) -> Result<String, String>;
+
+    async fn drop_pending_secret_reveal(
+        &self,
+        secret: golem_rust::secrets::GuestSecretHandle,
+        during_start: bool,
+        cancel: PromiseId,
+    ) -> bool;
+
+    async fn reveal_nested_secret(
+        &self,
+        secret: golem_rust::secrets::GuestSecretHandle,
+    ) -> Result<bool, String>;
+
+    async fn drop_cache_get(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool;
+
+    async fn drop_cache_exists(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool;
+
+    async fn kv_get_keys(&self, bucket: String) -> Result<Vec<String>, String>;
+
+    async fn drop_pending_kv_get_keys(&self, bucket: String, cancel: PromiseId) -> bool;
+
+    async fn kv_get_many(
+        &self,
+        bucket: String,
+        keys: Vec<String>,
+    ) -> Result<Vec<Option<Vec<u8>>>, String>;
+
+    async fn drop_pending_kv_get(&self, bucket: String, key: String, cancel: PromiseId) -> bool;
+
+    async fn drop_pending_kv_get_many(
+        &self,
+        bucket: String,
+        keys: Vec<String>,
+        cancel: PromiseId,
+    ) -> bool;
+
+    async fn blob_container_exists(&self, name: String) -> bool;
+
+    async fn blob_create_container(&self, name: String) -> bool;
+
+    async fn blob_delete_container(&self, name: String) -> bool;
+
+    async fn blob_copy_object(&self, name: String) -> bool;
+
+    async fn blob_move_object(&self, name: String) -> bool;
+
+    async fn blob_prepare_container(&self, name: String);
+
+    async fn blob_get_container(&self, name: String) -> bool;
+
+    async fn blob_has_object(&self, name: String, object: String) -> bool;
+
+    async fn blob_object_info(&self, name: String, object: String) -> bool;
+
+    async fn blob_get_data(&self, name: String, object: String) -> bool;
+
+    async fn blob_check_object(&self, name: String, object: String) -> bool;
+
+    async fn blob_clear(&self, name: String) -> bool;
+
+    async fn blob_delete_object(&self, name: String) -> bool;
+
+    async fn blob_delete_objects(&self, name: String) -> bool;
+
+    async fn blob_write_data(&self, name: String) -> bool;
+
+    async fn blob_is_empty(&self, name: String) -> bool;
+
+    async fn blob_list_objects(&self, name: String) -> bool;
+
+    async fn blob_list_snapshot_checks(&self, name: String) -> bool;
+
+    async fn drop_pending_blob_call(
+        &self,
+        operation: String,
+        name: String,
+        cancel: PromiseId,
+    ) -> bool;
+
+    /// Holds one quota unit until a sibling invocation completes the promise.
+    async fn hold_quota(&self, resource: String, release: PromiseId, share_token: bool);
+
+    /// Reserves and consumes one unit, using the holder's token when no resource is supplied.
+    async fn take_quota(&self, resource: Option<String>);
+
+    /// Drops a pending reserve when the promise completes; returns whether reserve won.
+    async fn drop_pending_quota(&self, resource: String, cancel: PromiseId) -> bool;
+
+    /// Reserves two units and drops a pending commit of one when the promise completes.
+    async fn drop_pending_quota_commit(&self, resource: String, cancel: PromiseId) -> bool;
+
+    async fn commit_quota(&self, resource: String, reserved: u64, used: u64);
+
+    async fn commit_shared_quota(&self, resource: String);
+
+    fn split_shared_quota(&self) -> bool;
+
+    async fn release_quota_holder(&self, release: PromiseId) -> bool;
+
+    fn split_and_merge_quota(&self) -> (QuotaToken, QuotaToken, QuotaToken);
+
+    /// Moves equal-valued tokens through local host streams, optionally observing one RPC twice.
+    async fn local_quota_transfers(&self, source: Option<String>) -> Vec<QuotaToken>;
 
     /// Waits for `release` when it is given, then adds `amount` and returns the new total.
     async fn add_when_released(&self, release: Option<PromiseId>, amount: u64) -> u64;
@@ -146,6 +429,27 @@ pub trait SharedTally {
     async fn write_across_release(&self, release: PromiseId, name: String, n: u64) -> Vec<u64>;
 }
 
+/// Lends `scope` to the callee of one awaited call of a `SharedTally` agent: `lent` when the
+/// call ran, `denied` when the lend was refused.
+async fn lend_scope_card(scope: &golem_rust::permissions::ScopeCard) -> String {
+    let target = SharedTallyClient::upsert("permission-lend-target".to_string())
+        .await
+        .agent_id()
+        .await
+        .expect("the lending target has an agent ID");
+    match SharedTallyReaderClient::get_by_id(&target)
+        .await
+        .expect("bind the lending target")
+        .with_scope_card(scope)
+        .read_total()
+        .await
+    {
+        Ok(_) => "lent".to_string(),
+        Err(golem_rust::GolemReflectError::Denied(_)) => "denied".to_string(),
+        Err(error) => format!("{error:?}"),
+    }
+}
+
 fn filesystem_root() -> golem_rust::wasip3::filesystem::types::Descriptor {
     golem_rust::wasip3::filesystem::preopens::get_directories()
         .into_iter()
@@ -155,12 +459,14 @@ fn filesystem_root() -> golem_rust::wasip3::filesystem::types::Descriptor {
 }
 
 struct SharedTallyImpl {
+    name: String,
     total: Rc<Cell<u64>>,
     additions: Rc<RefCell<Vec<u64>>>,
     spins: Rc<Cell<u64>>,
     waiters: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
     directory_counts: RefCell<Vec<u64>>,
     file_lengths: RefCell<Vec<u64>>,
+    shared_quota_token: RefCell<Option<Rc<QuotaToken>>>,
 }
 
 impl SharedTallyImpl {
@@ -173,19 +479,1957 @@ impl SharedTallyImpl {
 
 #[agent_implementation]
 impl SharedTally for SharedTallyImpl {
-    fn new(_name: String) -> Self {
+    fn new(name: String) -> Self {
         Self {
+            name,
             total: Rc::default(),
             additions: Rc::default(),
             spins: Rc::default(),
             waiters: RefCell::default(),
             directory_counts: RefCell::default(),
             file_lengths: RefCell::default(),
+            shared_quota_token: RefCell::default(),
         }
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
+    }
+
+    async fn create_promise_with_progress(&self, cancel: Option<PromiseId>) -> Option<PromiseId> {
+        let creation = async {
+            let (promise, ()) = futures::join!(create_promise(), async {
+                println!("promise creation sibling task progressed");
+            });
+            promise
+        };
+        let cancellation = async {
+            match cancel {
+                Some(cancel) => {
+                    await_promise(&cancel).await;
+                }
+                None => futures::future::pending::<()>().await,
+            }
+        };
+        match futures::future::select(Box::pin(creation), Box::pin(cancellation)).await {
+            futures::future::Either::Left((promise, _)) => Some(promise),
+            futures::future::Either::Right(((), creation)) => {
+                drop(creation);
+                println!("promise creation future dropped");
+                None
+            }
+        }
+    }
+
+    async fn discover_agent_types_with_progress(
+        &self,
+        cancel: Option<PromiseId>,
+        lookup: String,
+        agent_id: golem_rust::AgentId,
+    ) -> Option<Vec<String>> {
+        let discovery = async {
+            let lookup = async {
+                match lookup.as_str() {
+                    "all" => golem_rust::get_all_agent_types()
+                        .await
+                        .map(|types| types.into_iter().map(|t| t.name().to_string()).collect()),
+                    "named" => golem_rust::get_agent_type("SharedTally")
+                        .await
+                        .map(|t| vec![t.name().to_string()]),
+                    "by-id" => golem_rust::get_agent_type_for(&agent_id)
+                        .await
+                        .map(|t| vec![t.name().to_string()]),
+                    "keyed" => {
+                        let input =
+                            golem_rust::encode_schema_value(&golem_rust::SchemaValue::Record {
+                                fields: vec![golem_rust::SchemaValue::String(self.name.clone())],
+                            })
+                            .expect("constructor input");
+                        let id = golem_rust::golem_agentic::golem::agent::host::lookup_agent_id(
+                            "SharedTally".to_string(),
+                            input,
+                        )
+                        .await
+                        .expect("keyed agent lookup");
+                        Ok(id
+                            .into_iter()
+                            .map(|id| golem_rust::Uuid::from(id.uuid).to_string())
+                            .collect())
+                    }
+                    "rpc-upsert" | "rpc-upsert-new" | "rpc-get-by-id" | "rpc-bind-self" => {
+                        use golem_rust::golem_agentic::golem::agent::host::WasmRpc;
+                        let rpc = match lookup.as_str() {
+                            "rpc-upsert" | "rpc-upsert-new" => {
+                                let name = if lookup == "rpc-upsert-new" {
+                                    format!("{}-new", self.name)
+                                } else {
+                                    self.name.clone()
+                                };
+                                let input = golem_rust::encode_schema_value(
+                                    &golem_rust::SchemaValue::Record {
+                                        fields: vec![golem_rust::SchemaValue::String(name)],
+                                    },
+                                )
+                                .expect("constructor input");
+                                WasmRpc::upsert("SharedTally".into(), input)
+                                    .await
+                                    .expect("upsert binding")
+                            }
+                            "rpc-get-by-id" => {
+                                WasmRpc::get_by_id("SharedTally".into(), (&agent_id).into())
+                                    .await
+                                    .expect("existing agent binding")
+                            }
+                            "rpc-bind-self" => WasmRpc::bind_self().await.expect("self binding").1,
+                            _ => unreachable!(),
+                        };
+                        let id = rpc.agent_id().await.expect("bound agent identity");
+                        Ok(vec![golem_rust::Uuid::from(id.uuid).to_string()])
+                    }
+                    "api-self-metadata" => Ok(vec![
+                        golem_rust::get_self_metadata()
+                            .await
+                            .expect("self metadata")
+                            .agent_id
+                            .uuid
+                            .to_string(),
+                    ]),
+                    "api-agent-metadata" => Ok(golem_rust::get_agent_metadata(&agent_id)
+                        .await
+                        .into_iter()
+                        .map(|metadata| metadata.agent_id.uuid.to_string())
+                        .collect()),
+                    "api-get-next" => Ok(golem_rust::GetAgents::new("SharedTally", None, false)
+                        .get_next()
+                        .await
+                        .expect("agent page")
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|metadata| metadata.agent_id.uuid.to_string())
+                        .collect()),
+                    "api-get-oplog-next" => {
+                        Ok(golem_rust::bindings::golem::api::oplog::GetOplog::new(
+                            (&agent_id).into(),
+                            1,
+                        )
+                        .get_next()
+                        .await
+                        .expect("oplog batch")
+                        .filter(|entries| !entries.is_empty())
+                        .map(|_| agent_id.uuid.to_string())
+                        .into_iter()
+                        .collect())
+                    }
+                    "api-search-oplog-next" => {
+                        Ok(golem_rust::bindings::golem::api::oplog::SearchOplog::new(
+                            (&agent_id).into(),
+                            "SharedTally",
+                        )
+                        .get_next()
+                        .await
+                        .expect("oplog search batch")
+                        .map(|_| agent_id.uuid.to_string())
+                        .into_iter()
+                        .collect())
+                    }
+                    "api-enrich-oplog" => {
+                        use golem_rust::bindings::golem::api::oplog;
+                        let metadata = golem_rust::get_self_metadata()
+                            .await
+                            .expect("self metadata");
+                        let (high_bits, low_bits) = metadata.environment_id.uuid.as_u64_pair();
+                        let environment_id = oplog::EnvironmentId {
+                            uuid: golem_rust::schema::wit::wire::Uuid {
+                                high_bits,
+                                low_bits,
+                            },
+                        };
+                        let entry = oplog::OplogEntry::Suspend(oplog::Timestamp {
+                            timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+                        });
+                        Ok(oplog::enrich_oplog_entries(
+                            environment_id,
+                            (&agent_id).into(),
+                            vec![(1, entry)],
+                            metadata.component_revision,
+                        )
+                        .await
+                        .expect("enriched oplog entries")
+                        .into_iter()
+                        .map(|_| agent_id.uuid.to_string())
+                        .collect())
+                    }
+                    "stream-reader-open" => {
+                        use golem_rust::bindings::golem::agent::durable_streams as wire;
+                        drop(
+                            wire::DurableStreamReader::open(
+                                wire::DurableStreamReaderOptions {
+                                    url: "https://streams.example/discovery".into(),
+                                    mode: wire::DurableStreamMode::Json,
+                                    timeout_ms: 30_000,
+                                },
+                                None,
+                            )
+                            .await,
+                        );
+                        Ok(vec![agent_id.uuid.to_string()])
+                    }
+                    "stream-writer-open" => {
+                        use golem_rust::bindings::golem::agent::durable_streams as wire;
+                        drop(
+                            wire::DurableStreamWriter::open(
+                                wire::DurableStreamWriterOptions {
+                                    url: "https://streams.example/discovery".into(),
+                                    content_type: "application/json".into(),
+                                    producer_id: "discovery".into(),
+                                    producer_epoch: 0,
+                                    timeout_ms: 30_000,
+                                },
+                                None,
+                            )
+                            .await,
+                        );
+                        Ok(vec![agent_id.uuid.to_string()])
+                    }
+                    "tool-all" | "tool-get" | "tool-create-stdin" | "tool-create-output" => {
+                        use golem_rust::golem_agentic::golem::tool::host;
+                        match lookup.as_str() {
+                            "tool-all" => drop(host::get_all_tools().await),
+                            "tool-get" => drop(host::get_tool("discovery-missing".into()).await),
+                            "tool-create-stdin" => drop(host::create_stdin().await),
+                            "tool-create-output" => drop(host::create_output().await),
+                            _ => unreachable!(),
+                        }
+                        Ok(vec![agent_id.uuid.to_string()])
+                    }
+                    lookup if lookup.starts_with("api-resolve-component:") => {
+                        let name = &lookup["api-resolve-component:".len()..];
+                        Ok(golem_rust::resolve_component_id(name)
+                            .await
+                            .into_iter()
+                            .map(|id| golem_rust::Uuid::from(id.uuid).to_string())
+                            .collect())
+                    }
+                    _ => panic!("unknown discovery lookup"),
+                }
+            };
+            let (types, ()) = futures::join!(lookup, async {
+                println!("agent-type discovery sibling task progressed");
+            });
+            types.expect("agent-type discovery")
+        };
+        let cancellation = async {
+            match cancel {
+                Some(cancel) => {
+                    await_promise(&cancel).await;
+                }
+                None => futures::future::pending::<()>().await,
+            }
+        };
+        match futures::future::select(Box::pin(discovery), Box::pin(cancellation)).await {
+            futures::future::Either::Left((types, _)) => Some(types),
+            futures::future::Either::Right(((), discovery)) => {
+                drop(discovery);
+                println!("agent-type discovery future dropped");
+                None
+            }
+        }
+    }
+
+    async fn commit_oplog_with_progress(&self, cancel: Option<PromiseId>) -> bool {
+        let commit = async {
+            futures::join!(golem_rust::oplog_commit(1), async {
+                println!("oplog commit sibling task progressed");
+            });
+        };
+        let cancellation = async {
+            match cancel {
+                Some(cancel) => {
+                    await_promise(&cancel).await;
+                }
+                None => futures::future::pending::<()>().await,
+            }
+        };
+        match futures::future::select(Box::pin(commit), Box::pin(cancellation)).await {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right(((), commit)) => {
+                drop(commit);
+                println!("oplog commit future dropped");
+                false
+            }
+        }
+    }
+
+    async fn permission_import_with_progress(
+        &self,
+        cancel: Option<PromiseId>,
+        import: String,
+    ) -> Option<String> {
+        use golem_rust::permissions::{
+            self, Bounds, Holder, PatternGrant, PermissionError, PersistentCard, WalletCard,
+        };
+        let template = match import.as_str() {
+            "card-id" | "inspect" | "derive" | "derive-scope" | "lend" => Some(
+                permissions::wallet()
+                    .await
+                    .into_iter()
+                    .find_map(|card| match card {
+                        WalletCard::Template(card) => Some(card),
+                        _ => None,
+                    })
+                    .expect("the wallet has a template card"),
+            ),
+            _ => None,
+        };
+        // An installed card must name a recipient that matches the target agent.
+        let derived_bounds = match import.as_str() {
+            "install" => Bounds {
+                lower_positive: vec![PatternGrant::new("card", "*", "*", "derive", "*")],
+                ..Bounds::default()
+            },
+            _ => Bounds::default(),
+        };
+        let wallet_card = match import.as_str() {
+            "install-wallet" | "derive-scope-revoked" | "lend-denied" => Some(
+                permissions::wallet()
+                    .await
+                    .into_iter()
+                    .find_map(|card| match card {
+                        WalletCard::Concrete(card) => Some(card),
+                        _ => None,
+                    })
+                    .expect("the wallet has a concrete card"),
+            ),
+            _ => None,
+        };
+        let derived = match import.as_str() {
+            "revoke" | "install" => {
+                match permissions::derive_from_wallet(&derived_bounds, None).await {
+                    Ok(PersistentCard::Concrete(card)) => Some(card),
+                    Ok(PersistentCard::Template(_)) => panic!("expected a concrete card"),
+                    Err(error) => panic!("derive-from-wallet failed: {error:?}"),
+                }
+            }
+            _ => None,
+        };
+        let derived_kind = |card: Result<PersistentCard, PermissionError>| match card {
+            Ok(PersistentCard::Concrete(_)) => "derived concrete".to_string(),
+            Ok(PersistentCard::Template(_)) => "derived template".to_string(),
+            Err(error) => format!("{error:?}"),
+        };
+        let call = async {
+            let result = async {
+                match import.as_str() {
+                    "card-id" => {
+                        template.as_ref().expect("template card").id().await;
+                        "id".to_string()
+                    }
+                    "inspect" => match template.as_ref().expect("template card").inspect().await {
+                        Ok(view) => format!("granted {}", view.lower_positive.len()),
+                        Err(PermissionError::NotPermitted(_)) => "not-permitted".to_string(),
+                        Err(error) => format!("{error:?}"),
+                    },
+                    "self-wallet" => permissions::wallet()
+                        .await
+                        .iter()
+                        .map(|card| match card {
+                            WalletCard::Concrete(_) => "concrete",
+                            WalletCard::Template(_) => "template",
+                            WalletCard::Scope(_) => "scope",
+                        })
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    "self-version" => {
+                        let version = permissions::wallet_version().await;
+                        format!("{} {}", version.wallet_id_hash.len(), version.generation)
+                    }
+                    "derive" => derived_kind(
+                        template
+                            .as_ref()
+                            .expect("template card")
+                            .derive(&Bounds::default(), None)
+                            .await,
+                    ),
+                    "derive-from-wallet" => derived_kind(
+                        permissions::derive_from_wallet(&Bounds::default(), None).await,
+                    ),
+                    "derive-scope" => match permissions::derive_scope(
+                        &[template.as_ref().expect("template card").into()],
+                        &Bounds::default(),
+                    )
+                    .await
+                    {
+                        Ok(_) => "scope".to_string(),
+                        Err(error) => format!("{error:?}"),
+                    },
+                    "revoke" => match derived.expect("derived card").revoke().await {
+                        Ok(revoked) => format!("revoked {revoked}"),
+                        Err(error) => format!("{error:?}"),
+                    },
+                    "install" => match derived
+                        .expect("derived card")
+                        .install(&Holder::Agent(golem_rust::agentic::get_agent_id()))
+                        .await
+                    {
+                        Ok(()) => "installed".to_string(),
+                        Err(error) => format!("{error:?}"),
+                    },
+                    "derive-scope-revoked" => {
+                        let parent = wallet_card.as_ref().expect("wallet card");
+                        match permissions::derive_scope(&[parent.into()], &Bounds::default()).await
+                        {
+                            Ok(scope) => {
+                                // The lend comes first, so its outcome depends on no later
+                                // boundary of this call.
+                                let lent = lend_scope_card(&scope).await;
+                                let as_parent = match permissions::derive_scope(
+                                    &[(&scope).into()],
+                                    &Bounds::default(),
+                                )
+                                .await
+                                {
+                                    Ok(_) => "derived".to_string(),
+                                    Err(PermissionError::NotPermitted(_)) => {
+                                        "not-permitted".to_string()
+                                    }
+                                    Err(error) => format!("{error:?}"),
+                                };
+                                format!("{as_parent} {lent}")
+                            }
+                            Err(error) => format!("{error:?}"),
+                        }
+                    }
+                    "lend" => match permissions::derive_scope(
+                        &[template.as_ref().expect("template card").into()],
+                        &Bounds::default(),
+                    )
+                    .await
+                    {
+                        Ok(scope) => lend_scope_card(&scope).await,
+                        Err(error) => format!("{error:?}"),
+                    },
+                    "lend-denied" => {
+                        let root = wallet_card.expect("wallet card");
+                        match permissions::derive_scope(&[(&root).into()], &Bounds::default()).await
+                        {
+                            Ok(scope) => match root.revoke().await {
+                                Ok(_) => lend_scope_card(&scope).await,
+                                Err(error) => format!("{error:?}"),
+                            },
+                            Err(error) => format!("{error:?}"),
+                        }
+                    }
+                    "install-wallet" => match wallet_card
+                        .expect("wallet card")
+                        .install(&Holder::Agent(golem_rust::agentic::get_agent_id()))
+                        .await
+                    {
+                        Ok(()) => "installed".to_string(),
+                        Err(error) => format!("{error:?}"),
+                    },
+                    _ => panic!("unknown permission import"),
+                }
+            };
+            let (result, ()) = futures::join!(result, async {
+                println!("permission import sibling task progressed");
+            });
+            result
+        };
+        let cancellation = async {
+            match cancel {
+                Some(cancel) => {
+                    await_promise(&cancel).await;
+                }
+                None => futures::future::pending::<()>().await,
+            }
+        };
+        match futures::future::select(Box::pin(call), Box::pin(cancellation)).await {
+            futures::future::Either::Left((result, _)) => Some(result),
+            futures::future::Either::Right(((), call)) => {
+                drop(call);
+                println!("permission import future dropped");
+                None
+            }
+        }
+    }
+
+    async fn create_webhook_with_progress(
+        &self,
+        promise: PromiseId,
+        cancel: Option<PromiseId>,
+    ) -> Option<String> {
+        let creation = async {
+            let (url, ()) = futures::join!(
+                golem_rust::golem_agentic::golem::agent::host::create_webhook(
+                    golem_rust::schema::wit::wire::PromiseId::from(&promise)
+                ),
+                async {
+                    println!("webhook creation sibling task progressed");
+                }
+            );
+            url.expect("webhook registration")
+        };
+        let cancellation = async {
+            match cancel {
+                Some(cancel) => {
+                    await_promise(&cancel).await;
+                }
+                None => futures::future::pending::<()>().await,
+            }
+        };
+        match futures::future::select(Box::pin(creation), Box::pin(cancellation)).await {
+            futures::future::Either::Left((url, _)) => Some(url),
+            futures::future::Either::Right(((), creation)) => {
+                drop(creation);
+                println!("webhook creation future dropped");
+                None
+            }
+        }
+    }
+
+    async fn complete_promise_payload(&self, promise: PromiseId, data: Vec<u8>) -> bool {
+        let (completed, ()) = futures::join!(complete_promise(&promise, &data), async {
+            println!("promise completion sibling task progressed");
+        });
+        completed
+    }
+
+    async fn promise_payload(&self, promise: PromiseId) -> Vec<u8> {
+        await_promise(&promise).await
+    }
+
+    async fn drop_pending_promise_completion(
+        &self,
+        promise: PromiseId,
+        data: Vec<u8>,
+        cancel: PromiseId,
+    ) -> bool {
+        match futures::future::select(
+            Box::pin(complete_promise(&promise, &data)),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left((completed, _)) => completed,
+            futures::future::Either::Right((_, completion)) => {
+                drop(completion);
+                println!("promise completion future dropped");
+                false
+            }
+        }
+    }
+
+    async fn kv_prepare(&self, bucket: String, key: String, bytes: Vec<u8>) {
+        use golem_rust::bindings::wasi::keyvalue::{eventual, types};
+        let bucket = types::Bucket::open_bucket(&bucket).unwrap();
+        let value = types::OutgoingValue::new_outgoing_value();
+        value.outgoing_value_write_body_sync(&bytes).unwrap();
+        eventual::set(&bucket, key, &value).await.unwrap();
+    }
+
+    async fn kv_set(&self, bucket: String, key: String, bytes: Vec<u8>) -> Result<(), String> {
+        use golem_rust::bindings::wasi::keyvalue::{eventual, types};
+        let bucket = types::Bucket::open_bucket(&bucket).unwrap();
+        let value = types::OutgoingValue::new_outgoing_value();
+        value.outgoing_value_write_body_sync(&bytes).unwrap();
+        eventual::set(&bucket, key, &value)
+            .await
+            .map_err(|error| error.trace())
+    }
+
+    async fn kv_set_many(
+        &self,
+        bucket: String,
+        values: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), String> {
+        use golem_rust::bindings::wasi::keyvalue::{eventual_batch, types};
+        let bucket = types::Bucket::open_bucket(&bucket).unwrap();
+        let values = values
+            .into_iter()
+            .map(|(key, bytes)| {
+                let value = types::OutgoingValue::new_outgoing_value();
+                value.outgoing_value_write_body_sync(&bytes).unwrap();
+                (key, value)
+            })
+            .collect::<Vec<_>>();
+        let references = values
+            .iter()
+            .map(|(key, value)| (key.clone(), value))
+            .collect::<Vec<_>>();
+        eventual_batch::set_many(&bucket, references)
+            .await
+            .map_err(|error| error.trace())
+    }
+
+    async fn kv_delete(&self, bucket: String, key: String) -> Result<(), String> {
+        use golem_rust::bindings::wasi::keyvalue::{eventual, types};
+        let bucket = types::Bucket::open_bucket(&bucket).unwrap();
+        eventual::delete(&bucket, key)
+            .await
+            .map_err(|error| error.trace())
+    }
+
+    async fn kv_delete_many(&self, bucket: String, keys: Vec<String>) -> Result<(), String> {
+        use golem_rust::bindings::wasi::keyvalue::{eventual_batch, types};
+        let bucket = types::Bucket::open_bucket(&bucket).unwrap();
+        eventual_batch::delete_many(&bucket, keys)
+            .await
+            .map_err(|error| error.trace())
+    }
+
+    async fn drop_pending_kv_delete(&self, during_start: bool, cancel: PromiseId) -> bool {
+        use golem_rust::bindings::wasi::keyvalue::{eventual, types};
+        let bucket = types::Bucket::open_bucket("retained-delete-store").unwrap();
+        let delete = eventual::delete(&bucket, "target".to_string());
+        if during_start {
+            assert!(futures::FutureExt::now_or_never(delete).is_none());
+            println!("keyvalue delete future dropped");
+            return false;
+        }
+        let completed =
+            match futures::future::select(Box::pin(delete), Box::pin(await_promise(&cancel))).await
+            {
+                futures::future::Either::Left(_) => true,
+                futures::future::Either::Right((_, delete)) => {
+                    drop(delete);
+                    println!("keyvalue delete future dropped");
+                    false
+                }
+            };
+        completed
+    }
+
+    async fn drop_pending_kv_delete_many(&self, during_start: bool, cancel: PromiseId) -> bool {
+        use golem_rust::bindings::wasi::keyvalue::{eventual_batch, types};
+        let bucket = types::Bucket::open_bucket("retained-delete-store").unwrap();
+        let delete = eventual_batch::delete_many(
+            &bucket,
+            vec![
+                "missing".to_string(),
+                "target".to_string(),
+                "target".to_string(),
+            ],
+        );
+        if during_start {
+            assert!(futures::FutureExt::now_or_never(delete).is_none());
+            println!("keyvalue delete future dropped");
+            return false;
+        }
+        let completed =
+            match futures::future::select(Box::pin(delete), Box::pin(await_promise(&cancel))).await
+            {
+                futures::future::Either::Left(_) => true,
+                futures::future::Either::Right((_, delete)) => {
+                    drop(delete);
+                    println!("keyvalue delete future dropped");
+                    false
+                }
+            };
+        completed
+    }
+
+    async fn drop_pending_kv_set(&self, during_start: bool, cancel: PromiseId) -> bool {
+        use golem_rust::bindings::wasi::keyvalue::{eventual, types};
+        let bucket = types::Bucket::open_bucket("retained-store").unwrap();
+        let value = types::OutgoingValue::new_outgoing_value();
+        let (mut writer, reader) = golem_rust::wit_stream::new::<u8>();
+        value.outgoing_value_write_body_async(reader).unwrap();
+        assert!(writer.write_all(vec![0, 255, 17, 3, 128]).await.is_empty());
+        let write = eventual::set(&bucket, "original".to_string(), &value);
+        if during_start {
+            assert!(futures::FutureExt::now_or_never(write).is_none());
+            assert!(writer.write_all(vec![7, 19]).await.is_empty());
+            drop(writer);
+            println!("keyvalue future dropped");
+            eventual::set(&bucket, "extended".to_string(), &value)
+                .await
+                .unwrap();
+            drop(value);
+            return false;
+        }
+        let completed = match futures::future::select(
+            Box::pin(write),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right((_, write)) => {
+                drop(write);
+                drop(writer);
+                println!("keyvalue future dropped");
+                false
+            }
+        };
+        drop(value);
+        completed
+    }
+
+    async fn drop_pending_kv_set_many(&self, during_start: bool, cancel: PromiseId) -> bool {
+        use golem_rust::bindings::wasi::keyvalue::{eventual_batch, types};
+        let bucket = types::Bucket::open_bucket("retained-store").unwrap();
+        let first = types::OutgoingValue::new_outgoing_value();
+        let second = types::OutgoingValue::new_outgoing_value();
+        let (mut first_writer, first_reader) = golem_rust::wit_stream::new::<u8>();
+        let (mut second_writer, second_reader) = golem_rust::wit_stream::new::<u8>();
+        first.outgoing_value_write_body_async(first_reader).unwrap();
+        second
+            .outgoing_value_write_body_async(second_reader)
+            .unwrap();
+        assert!(
+            first_writer
+                .write_all(vec![0, 255, 17, 3, 128])
+                .await
+                .is_empty()
+        );
+        assert!(second_writer.write_all(vec![41, 9]).await.is_empty());
+        let write = eventual_batch::set_many(
+            &bucket,
+            vec![
+                ("original".to_string(), &first),
+                ("second".to_string(), &second),
+            ],
+        );
+        let completed = if during_start {
+            assert!(futures::FutureExt::now_or_never(write).is_none());
+            false
+        } else {
+            match futures::future::select(Box::pin(write), Box::pin(await_promise(&cancel))).await {
+                futures::future::Either::Left(_) => true,
+                futures::future::Either::Right((_, write)) => {
+                    drop(write);
+                    false
+                }
+            }
+        };
+        assert!(first_writer.write_all(vec![7, 19]).await.is_empty());
+        assert!(second_writer.write_all(vec![8, 0, 211]).await.is_empty());
+        drop(first_writer);
+        drop(second_writer);
+        println!("keyvalue future dropped");
+        eventual_batch::set_many(
+            &bucket,
+            vec![
+                ("extended".to_string(), &first),
+                ("second-extended".to_string(), &second),
+            ],
+        )
+        .await
+        .unwrap();
+        completed
+    }
+
+    async fn kv_exists(&self, bucket: String, key: String) -> Result<bool, String> {
+        use golem_rust::bindings::wasi::keyvalue::{eventual, types};
+        let bucket = types::Bucket::open_bucket(&bucket).unwrap();
+        eventual::exists(&bucket, key)
+            .await
+            .map_err(|error| error.trace())
+    }
+
+    async fn drop_pending_kv_exists(&self, bucket: String, key: String, cancel: PromiseId) -> bool {
+        match futures::future::select(
+            Box::pin(self.kv_exists(bucket, key)),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right((_, read)) => {
+                drop(read);
+                false
+            }
+        }
+    }
+
+    async fn kv_get(&self, bucket: String, key: String) -> Result<Option<Vec<u8>>, String> {
+        use golem_rust::bindings::wasi::keyvalue::{eventual, types};
+        let bucket = types::Bucket::open_bucket(&bucket).unwrap();
+        eventual::get(&bucket, key)
+            .await
+            .and_then(|value| {
+                value
+                    .map(|value| value.incoming_value_consume_sync())
+                    .transpose()
+            })
+            .map_err(|error| error.trace())
+    }
+
+    async fn cache_get(&self, key: String) -> Result<Option<Vec<u8>>, String> {
+        use golem_rust::bindings::wasi::keyvalue::cache;
+        cache::get(key)
+            .await
+            .get()
+            .await
+            .and_then(|value| {
+                value
+                    .map(|value| value.incoming_value_consume_sync())
+                    .transpose()
+            })
+            .map_err(|error| error.trace())
+    }
+
+    async fn cache_exists(&self, key: String) -> Result<bool, String> {
+        use golem_rust::bindings::wasi::keyvalue::cache;
+        cache::exists(key)
+            .await
+            .get()
+            .await
+            .map_err(|error| error.trace())
+    }
+
+    async fn cache_delete(&self, key: String) -> Result<(), String> {
+        use golem_rust::bindings::wasi::keyvalue::cache;
+        cache::delete(key)
+            .await
+            .get()
+            .await
+            .map_err(|error| error.trace())
+    }
+
+    async fn drop_cache_delete(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool {
+        use golem_rust::bindings::wasi::keyvalue::cache;
+        if matches!(phase.as_str(), "admission" | "publication") {
+            return match futures::future::select(
+                Box::pin(await_promise(&cancel)),
+                Box::pin(async {
+                    await_promise(&start.expect("admission start promise")).await;
+                    cache::delete(key).await
+                }),
+            )
+            .await
+            {
+                futures::future::Either::Left((_, acquisition)) => {
+                    drop(acquisition);
+                    println!("cache acquisition dropped");
+                    false
+                }
+                futures::future::Either::Right(_) => true,
+            };
+        }
+        let resource = cache::delete(key).await;
+        if phase == "unused" {
+            println!("cache delete resource acquired without getter");
+            await_promise(&cancel).await;
+            drop(resource);
+            return false;
+        }
+        let completed = match futures::future::select(
+            Box::pin(resource.get()),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right(_) => false,
+        };
+        drop(resource);
+        completed
+    }
+
+    async fn cache_get_or_set(&self, key: String) -> Result<Option<Vec<u8>>, String> {
+        use golem_rust::bindings::wasi::keyvalue::cache;
+        match cache::get_or_set(key)
+            .await
+            .get()
+            .await
+            .map_err(|error| error.trace())?
+        {
+            cache::GetOrSetEntry::Occupied(value) => value
+                .incoming_value_consume_sync()
+                .map(Some)
+                .map_err(|error| error.trace()),
+            cache::GetOrSetEntry::Vacant(vacancy) => {
+                drop(vacancy);
+                Ok(None)
+            }
+        }
+    }
+
+    async fn cache_fill_after_release(
+        &self,
+        key: String,
+        bytes: Vec<u8>,
+        release: PromiseId,
+    ) -> Result<(), String> {
+        use golem_rust::bindings::wasi::keyvalue::cache;
+        let vacancy = match cache::get_or_set(key)
+            .await
+            .get()
+            .await
+            .map_err(|error| error.trace())?
+        {
+            cache::GetOrSetEntry::Vacant(vacancy) => vacancy,
+            cache::GetOrSetEntry::Occupied(_) => return Err("cache entry is occupied".to_string()),
+        };
+        println!("cache vacancy acquired before fill");
+        await_promise(&release).await;
+        let outgoing = vacancy.vacancy_fill(Some(73001)).await;
+        outgoing
+            .outgoing_value_write_body_sync(&bytes)
+            .map_err(|error| error.trace())?;
+        drop(outgoing);
+        Ok(())
+    }
+
+    async fn cache_fill_held(
+        &self,
+        key: String,
+        bytes: Vec<u8>,
+        release: PromiseId,
+    ) -> Result<(), String> {
+        use golem_rust::bindings::wasi::keyvalue::cache;
+        let cache::GetOrSetEntry::Vacant(vacancy) = cache::get_or_set(key)
+            .await
+            .get()
+            .await
+            .map_err(|error| error.trace())?
+        else {
+            return Err("cache entry is occupied".to_string());
+        };
+        let outgoing = vacancy.vacancy_fill(Some(73001)).await;
+        if !bytes.is_empty() {
+            outgoing
+                .outgoing_value_write_body_sync(&bytes)
+                .map_err(|error| error.trace())?;
+        }
+        println!("cache fill outgoing held");
+        await_promise(&release).await;
+        drop(outgoing);
+        Ok(())
+    }
+
+    async fn drop_cache_vacancy_fill(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+        repeat: Option<PromiseId>,
+    ) -> bool {
+        use golem_rust::bindings::wasi::keyvalue::{cache, types};
+        let cache::GetOrSetEntry::Vacant(vacancy) =
+            cache::get_or_set(key).await.get().await.unwrap()
+        else {
+            panic!("fill requires a vacant key")
+        };
+        let completed = match futures::future::select(
+            Box::pin(await_promise(&cancel)),
+            Box::pin(async {
+                await_promise(&start.expect("admission start promise")).await;
+                vacancy.vacancy_fill(Some(73001)).await
+            }),
+        )
+        .await
+        {
+            futures::future::Either::Left((_, acquisition)) => {
+                if phase == "repeat-pending" {
+                    println!("cache vacancy fill repeated");
+                    drop(vacancy.vacancy_fill(Some(73001)).await);
+                }
+                drop(acquisition);
+                if phase == "repeat-cancelled" {
+                    println!("cache acquisition dropped before repeat");
+                    await_promise(&repeat.expect("repeat release promise")).await;
+                    println!("cache vacancy fill repeated");
+                    drop(vacancy.vacancy_fill(Some(73001)).await);
+                }
+                false
+            }
+            futures::future::Either::Right(_) => true,
+        };
+        drop(vacancy);
+        let replacement = types::OutgoingValue::new_outgoing_value();
+        drop(replacement);
+        println!("cache acquisition dropped");
+        completed
+    }
+
+    async fn drop_cache_get_or_set(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool {
+        use golem_rust::bindings::wasi::keyvalue::cache;
+        if matches!(phase.as_str(), "admission" | "publication") {
+            return match futures::future::select(
+                Box::pin(await_promise(&cancel)),
+                Box::pin(async {
+                    await_promise(&start.expect("admission start promise")).await;
+                    cache::get_or_set(key).await
+                }),
+            )
+            .await
+            {
+                futures::future::Either::Left((_, acquisition)) => {
+                    drop(acquisition);
+                    println!("cache acquisition dropped");
+                    false
+                }
+                futures::future::Either::Right(_) => true,
+            };
+        }
+        let resource = cache::get_or_set(key).await;
+        if phase == "unused" {
+            println!("cache get-or-set resource acquired without getter");
+            await_promise(&cancel).await;
+            drop(resource);
+            return false;
+        }
+        let completed = match futures::future::select(
+            Box::pin(resource.get()),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right(_) => false,
+        };
+        drop(resource);
+        completed
+    }
+
+    async fn cache_set(
+        &self,
+        key: String,
+        bytes: Vec<u8>,
+        ttl_ms: Option<u32>,
+    ) -> Result<(), String> {
+        use golem_rust::bindings::wasi::keyvalue::{cache, types};
+        let value = types::OutgoingValue::new_outgoing_value();
+        value.outgoing_value_write_body_sync(&bytes).unwrap();
+        let resource = cache::set(key, &value, ttl_ms).await;
+        drop(value);
+        resource.get().await.map_err(|error| error.trace())
+    }
+
+    async fn cache_set_snapshot(
+        &self,
+        key: String,
+        mutate: PromiseId,
+        start: PromiseId,
+    ) -> Result<(), String> {
+        use golem_rust::bindings::wasi::keyvalue::{cache, types};
+        let value = types::OutgoingValue::new_outgoing_value();
+        value
+            .outgoing_value_write_body_sync(&[0, 255, 17, 128, 3])
+            .unwrap();
+        let (_, resource) = futures::join!(
+            async {
+                await_promise(&mutate).await;
+                value.outgoing_value_write_body_sync(&[91, 8, 73]).unwrap();
+                println!("cache set body extended");
+            },
+            async {
+                await_promise(&start).await;
+                cache::set(key, &value, Some(73001)).await
+            }
+        );
+        drop(value);
+        resource.get().await.map_err(|error| error.trace())
+    }
+
+    async fn drop_cache_set(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool {
+        use golem_rust::bindings::wasi::keyvalue::{cache, types};
+        let value = types::OutgoingValue::new_outgoing_value();
+        value
+            .outgoing_value_write_body_sync(&[0, 255, 17, 128, 3])
+            .unwrap();
+        if matches!(phase.as_str(), "admission" | "publication") {
+            return match futures::future::select(
+                Box::pin(await_promise(&cancel)),
+                Box::pin(async {
+                    await_promise(&start.expect("admission start promise")).await;
+                    cache::set(key, &value, Some(73001)).await
+                }),
+            )
+            .await
+            {
+                futures::future::Either::Left((_, acquisition)) => {
+                    drop(acquisition);
+                    println!("cache acquisition dropped");
+                    false
+                }
+                futures::future::Either::Right(_) => true,
+            };
+        }
+        let resource = cache::set(key, &value, Some(73001)).await;
+        drop(value);
+        if phase == "unused" {
+            println!("cache set resource acquired without getter");
+            await_promise(&cancel).await;
+            drop(resource);
+            return false;
+        }
+        let completed = match futures::future::select(
+            Box::pin(resource.get()),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right(_) => false,
+        };
+        drop(resource);
+        completed
+    }
+
+    async fn cache_sibling(&self, release: PromiseId) -> u64 {
+        await_promise(&release).await;
+        let total = Self::add(&self.total, &self.additions, 7);
+        println!("cache sibling added seven");
+        total
+    }
+
+    async fn websocket_connect_after_release(
+        &self,
+        url: String,
+        release: PromiseId,
+    ) -> Result<(), String> {
+        println!("websocket ready before connect");
+        await_promise(&release).await;
+        let connection = golem_rust::WebsocketConnection::connect(&url, None, None)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        drop(connection);
+        Ok(())
+    }
+
+    async fn drop_pending_websocket_connect(
+        &self,
+        url: String,
+        during_start: bool,
+        cancel: PromiseId,
+    ) -> bool {
+        let connect = golem_rust::WebsocketConnection::connect(&url, None, None);
+        if during_start {
+            assert!(futures::FutureExt::now_or_never(connect).is_none());
+            println!("websocket connect future dropped");
+            return false;
+        }
+        match futures::future::select(Box::pin(connect), Box::pin(await_promise(&cancel))).await {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right((_, connect)) => {
+                drop(connect);
+                println!("websocket connect future dropped");
+                false
+            }
+        }
+    }
+
+    async fn reveal_secret_after_release(
+        &self,
+        secret: golem_rust::secrets::GuestSecretHandle,
+        release: PromiseId,
+    ) -> Result<String, String> {
+        use golem_rust::{FromSchema, decode_schema_value, encode_schema_graph};
+        let graph = golem_rust::schema::try_into_schema_graph::<String>()
+            .map_err(|error| error.to_string())?;
+        let expected = encode_schema_graph(&graph).map_err(|error| error.to_string())?;
+        println!("secret handle ready before reveal");
+        await_promise(&release).await;
+        let borrowed = secret
+            .borrow_handle()
+            .ok_or_else(|| "secret handle has already been transferred".to_string())?;
+        let value = golem_rust::bindings::golem::secrets::reveal::reveal(&borrowed, expected)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let value = decode_schema_value(value).map_err(|error| error.to_string())?;
+        let value = String::from_value(&value).map_err(|error| error.to_string())?;
+        Ok(blake3::hash(value.as_bytes()).to_hex().to_string())
+    }
+
+    async fn drop_pending_secret_reveal(
+        &self,
+        secret: golem_rust::secrets::GuestSecretHandle,
+        during_start: bool,
+        cancel: PromiseId,
+    ) -> bool {
+        let graph = golem_rust::schema::try_into_schema_graph::<String>().unwrap();
+        let expected = golem_rust::encode_schema_graph(&graph).unwrap();
+        let borrowed = secret.borrow_handle().expect("received secret handle");
+        let reveal = golem_rust::bindings::golem::secrets::reveal::reveal(&borrowed, expected);
+        if during_start {
+            assert!(futures::FutureExt::now_or_never(reveal).is_none());
+            println!("secret reveal future dropped");
+            return false;
+        }
+        match futures::future::select(Box::pin(reveal), Box::pin(await_promise(&cancel))).await {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right((_, reveal)) => {
+                drop(reveal);
+                println!("secret reveal future dropped");
+                false
+            }
+        }
+    }
+
+    async fn reveal_nested_secret(
+        &self,
+        secret: golem_rust::secrets::GuestSecretHandle,
+    ) -> Result<bool, String> {
+        use golem_rust::secrets::GuestSecretHandle;
+        use golem_rust::{FromSchema, decode_schema_value, encode_schema_graph};
+        let graph = golem_rust::schema::try_into_schema_graph::<Option<GuestSecretHandle>>()
+            .map_err(|error| error.to_string())?;
+        let expected = encode_schema_graph(&graph).map_err(|error| error.to_string())?;
+        let borrowed = secret
+            .borrow_handle()
+            .expect("received outer secret handle");
+        let value = golem_rust::bindings::golem::secrets::reveal::reveal(&borrowed, expected)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let value = decode_schema_value(value).map_err(|error| error.to_string())?;
+        let nested =
+            Option::<GuestSecretHandle>::from_value(&value).map_err(|error| error.to_string())?;
+        Ok(nested.is_some_and(|secret| {
+            secret
+                .with_handle(golem_rust::bindings::golem::secrets::types::id)
+                .is_some()
+        }))
+    }
+
+    async fn drop_cache_get(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool {
+        use golem_rust::bindings::wasi::keyvalue::cache;
+        if matches!(phase.as_str(), "admission" | "publication") {
+            return match futures::future::select(
+                Box::pin(await_promise(&cancel)),
+                Box::pin(async {
+                    await_promise(&start.expect("admission start promise")).await;
+                    cache::get(key).await
+                }),
+            )
+            .await
+            {
+                futures::future::Either::Left((_, acquisition)) => {
+                    drop(acquisition);
+                    println!("cache acquisition dropped");
+                    false
+                }
+                futures::future::Either::Right(_) => true,
+            };
+        }
+        let resource = cache::get(key).await;
+        if phase == "unused" {
+            println!("cache get resource acquired without getter");
+            await_promise(&cancel).await;
+            drop(resource);
+            return false;
+        }
+        let completed = match futures::future::select(
+            Box::pin(resource.get()),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right(_) => false,
+        };
+        drop(resource);
+        completed
+    }
+
+    async fn drop_cache_exists(
+        &self,
+        key: String,
+        phase: String,
+        cancel: PromiseId,
+        start: Option<PromiseId>,
+    ) -> bool {
+        use golem_rust::bindings::wasi::keyvalue::cache;
+        if matches!(phase.as_str(), "admission" | "publication") {
+            return match futures::future::select(
+                Box::pin(await_promise(&cancel)),
+                Box::pin(async {
+                    await_promise(&start.expect("admission start promise")).await;
+                    cache::exists(key).await
+                }),
+            )
+            .await
+            {
+                futures::future::Either::Left((_, acquisition)) => {
+                    drop(acquisition);
+                    println!("cache acquisition dropped");
+                    false
+                }
+                futures::future::Either::Right(_) => true,
+            };
+        }
+        let resource = cache::exists(key).await;
+        if phase == "unused" {
+            println!("cache exists resource acquired without getter");
+            await_promise(&cancel).await;
+            drop(resource);
+            return false;
+        }
+        let completed = match futures::future::select(
+            Box::pin(resource.get()),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right(_) => false,
+        };
+        drop(resource);
+        completed
+    }
+
+    async fn kv_get_keys(&self, bucket: String) -> Result<Vec<String>, String> {
+        use golem_rust::bindings::wasi::keyvalue::{eventual_batch, types};
+        let bucket = types::Bucket::open_bucket(&bucket).unwrap();
+        eventual_batch::keys(&bucket)
+            .await
+            .map_err(|error| error.trace())
+    }
+
+    async fn drop_pending_kv_get_keys(&self, bucket: String, cancel: PromiseId) -> bool {
+        match futures::future::select(
+            Box::pin(self.kv_get_keys(bucket)),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right((_, read)) => {
+                drop(read);
+                false
+            }
+        }
+    }
+
+    async fn kv_get_many(
+        &self,
+        bucket: String,
+        keys: Vec<String>,
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        use golem_rust::bindings::wasi::keyvalue::{eventual_batch, types};
+        let bucket = types::Bucket::open_bucket(&bucket).unwrap();
+        eventual_batch::get_many(&bucket, keys)
+            .await
+            .and_then(|values| {
+                values
+                    .into_iter()
+                    .map(|value| {
+                        value
+                            .map(|value| value.incoming_value_consume_sync())
+                            .transpose()
+                    })
+                    .collect()
+            })
+            .map_err(|error| error.trace())
+    }
+
+    async fn drop_pending_kv_get(&self, bucket: String, key: String, cancel: PromiseId) -> bool {
+        match futures::future::select(
+            Box::pin(self.kv_get(bucket, key)),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right((_, read)) => {
+                drop(read);
+                false
+            }
+        }
+    }
+
+    async fn drop_pending_kv_get_many(
+        &self,
+        bucket: String,
+        keys: Vec<String>,
+        cancel: PromiseId,
+    ) -> bool {
+        match futures::future::select(
+            Box::pin(self.kv_get_many(bucket, keys)),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right((_, read)) => {
+                drop(read);
+                false
+            }
+        }
+    }
+
+    async fn blob_container_exists(&self, name: String) -> bool {
+        golem_rust::bindings::wasi::blobstore::blobstore::container_exists(name)
+            .await
+            .unwrap()
+    }
+
+    async fn blob_create_container(&self, name: String) -> bool {
+        let container =
+            golem_rust::bindings::wasi::blobstore::blobstore::create_container(name.clone())
+                .await
+                .unwrap();
+        assert_eq!(container.name().unwrap(), name);
+        assert_eq!(container.info().unwrap().name, name);
+        true
+    }
+
+    async fn blob_prepare_container(&self, name: String) {
+        let container = golem_rust::bindings::wasi::blobstore::blobstore::create_container(name)
+            .await
+            .unwrap();
+        for object in ["present-object", "second-object"] {
+            let value =
+                golem_rust::bindings::wasi::blobstore::types::OutgoingValue::new_outgoing_value();
+            let (mut writer, reader) = golem_rust::wit_stream::new::<u8>();
+            value.outgoing_value_write_body(reader).unwrap();
+            assert!(
+                writer
+                    .write_all(if object == "present-object" {
+                        vec![1, 3, 5, 7, 9, 11, 13]
+                    } else {
+                        vec![2, 4]
+                    })
+                    .await
+                    .is_empty()
+            );
+            drop(writer);
+            container
+                .write_data(object.to_string(), &value)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn blob_delete_container(&self, name: String) -> bool {
+        golem_rust::bindings::wasi::blobstore::blobstore::delete_container(name)
+            .await
+            .unwrap();
+        true
+    }
+
+    async fn blob_copy_object(&self, name: String) -> bool {
+        use golem_rust::bindings::wasi::blobstore::{blobstore, types::ObjectId};
+        blobstore::copy_object(
+            ObjectId {
+                container: name.clone(),
+                object: "present-object".to_string(),
+            },
+            ObjectId {
+                container: format!("{name}-target"),
+                object: "second-object".to_string(),
+            },
+        )
+        .await
+        .is_ok()
+    }
+
+    async fn blob_move_object(&self, name: String) -> bool {
+        use golem_rust::bindings::wasi::blobstore::{blobstore, types::ObjectId};
+        let result = blobstore::move_object(
+            ObjectId {
+                container: name.clone(),
+                object: "present-object".to_string(),
+            },
+            ObjectId {
+                container: format!("{name}-target"),
+                object: "second-object".to_string(),
+            },
+        )
+        .await;
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                assert_eq!(
+                    error,
+                    format!(
+                        "Not found: the blob storage has no blob at the path {:?}",
+                        format!("{name}/present-object")
+                    )
+                );
+                false
+            }
+        }
+    }
+
+    async fn blob_get_container(&self, name: String) -> bool {
+        let container =
+            golem_rust::bindings::wasi::blobstore::blobstore::get_container(name.clone())
+                .await
+                .unwrap();
+        assert_eq!(container.name().unwrap(), name);
+        assert_eq!(container.info().unwrap().name, name);
+        true
+    }
+
+    async fn blob_has_object(&self, name: String, object: String) -> bool {
+        let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+            .await
+            .unwrap();
+        container.has_object(object).await.unwrap()
+    }
+
+    async fn blob_object_info(&self, name: String, object: String) -> bool {
+        let container =
+            golem_rust::bindings::wasi::blobstore::blobstore::get_container(name.clone())
+                .await
+                .unwrap();
+        let metadata = match container.object_info(object.clone()).await {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                assert_eq!(object, "missing-object");
+                assert!(error.contains("Object does not exist"));
+                return false;
+            }
+        };
+        assert_eq!(metadata.container, name);
+        assert_eq!(metadata.name, object);
+        assert_eq!(metadata.size, 7);
+        assert!(metadata.created_at > 0);
+        true
+    }
+
+    async fn blob_get_data(&self, name: String, object: String) -> bool {
+        let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+            .await
+            .unwrap();
+        let data = match container.get_data(object.clone(), 1, 3).await {
+            Ok(data) => data,
+            Err(error) => {
+                assert_eq!(object, "missing-object");
+                assert!(error.contains("Object does not exist"));
+                return false;
+            }
+        };
+        assert_eq!(data.incoming_value_consume_sync().unwrap(), vec![3, 5, 7]);
+        true
+    }
+
+    async fn blob_write_data(&self, name: String) -> bool {
+        let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+            .await
+            .unwrap();
+        let value =
+            golem_rust::bindings::wasi::blobstore::types::OutgoingValue::new_outgoing_value();
+        let (mut writer, reader) = golem_rust::wit_stream::new::<u8>();
+        value.outgoing_value_write_body(reader).unwrap();
+        assert!(
+            writer
+                .write_all(vec![1, 3, 5, 7, 9, 11, 13])
+                .await
+                .is_empty()
+        );
+        drop(writer);
+        container
+            .write_data("written-object".to_string(), &value)
+            .await
+            .unwrap();
+        true
+    }
+
+    async fn blob_clear(&self, name: String) -> bool {
+        let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+            .await
+            .unwrap();
+        container.clear().await.unwrap();
+        true
+    }
+
+    async fn blob_delete_object(&self, name: String) -> bool {
+        let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+            .await
+            .unwrap();
+        container
+            .delete_object("present-object".to_string())
+            .await
+            .is_ok()
+    }
+
+    async fn blob_delete_objects(&self, name: String) -> bool {
+        let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+            .await
+            .unwrap();
+        container
+            .delete_objects(
+                [
+                    "second-object",
+                    "present-object",
+                    "second-object",
+                    "missing-object",
+                ]
+                .map(String::from)
+                .to_vec(),
+            )
+            .await
+            .unwrap();
+        true
+    }
+
+    async fn blob_is_empty(&self, name: String) -> bool {
+        let container =
+            golem_rust::bindings::wasi::blobstore::blobstore::get_container(name.clone())
+                .await
+                .unwrap();
+        assert_eq!(container.name().unwrap(), name);
+        assert_eq!(container.info().unwrap().name, name);
+        container
+            .list_objects()
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .is_empty()
+    }
+
+    async fn blob_list_objects(&self, name: String) -> bool {
+        let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+            .await
+            .unwrap();
+        let mut objects = container.list_objects().await.unwrap().collect().await;
+        objects.sort();
+        assert_eq!(
+            objects,
+            vec!["present-object".to_string(), "second-object".to_string()]
+        );
+        true
+    }
+
+    async fn blob_check_object(&self, name: String, object: String) -> bool {
+        let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+            .await
+            .unwrap();
+        assert_eq!(container.object_info(object.clone()).await.unwrap().size, 7);
+        let data = container.get_data(object, 0, 6).await.unwrap();
+        assert_eq!(
+            data.incoming_value_consume_sync().unwrap(),
+            vec![1, 3, 5, 7, 9, 11, 13]
+        );
+        true
+    }
+
+    async fn blob_list_snapshot_checks(&self, name: String) -> bool {
+        let container =
+            golem_rust::bindings::wasi::blobstore::blobstore::get_container(name.clone())
+                .await
+                .unwrap();
+        let mut partial = container.list_objects().await.unwrap();
+        let first = partial.next().await.unwrap();
+        assert!(first == "present-object" || first == "second-object");
+        drop(partial);
+        assert!(self.blob_list_objects(name.clone()).await);
+        let empty = golem_rust::bindings::wasi::blobstore::blobstore::create_container(format!(
+            "{name}-empty"
+        ))
+        .await
+        .unwrap();
+        assert!(
+            empty
+                .list_objects()
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .is_empty()
+        );
+        true
+    }
+
+    async fn drop_pending_blob_call(
+        &self,
+        operation: String,
+        name: String,
+        cancel: PromiseId,
+    ) -> bool {
+        if operation == "drop_initiating_create" {
+            assert!(futures::FutureExt::now_or_never(self.blob_create_container(name)).is_none());
+            println!("blobstore future dropped");
+            return false;
+        }
+        if operation == "drop_initiating_delete" {
+            assert!(futures::FutureExt::now_or_never(self.blob_delete_container(name)).is_none());
+            println!("blobstore future dropped");
+            return false;
+        }
+        if operation == "drop_initiating_copy" {
+            assert!(futures::FutureExt::now_or_never(self.blob_copy_object(name)).is_none());
+            println!("blobstore future dropped");
+            return false;
+        }
+        if operation == "drop_initiating_move" {
+            assert!(futures::FutureExt::now_or_never(self.blob_move_object(name)).is_none());
+            println!("blobstore future dropped");
+            return false;
+        }
+        if operation == "drop_initiating_write_data" {
+            let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+                .await
+                .unwrap();
+            let value =
+                golem_rust::bindings::wasi::blobstore::types::OutgoingValue::new_outgoing_value();
+            let (mut writer, reader) = golem_rust::wit_stream::new::<u8>();
+            value.outgoing_value_write_body(reader).unwrap();
+            assert!(
+                writer
+                    .write_all(vec![1, 3, 5, 7, 9, 11, 13])
+                    .await
+                    .is_empty()
+            );
+            assert!(
+                futures::FutureExt::now_or_never(
+                    container.write_data("written-object".to_string(), &value)
+                )
+                .is_none()
+            );
+            // The retained write owns its initial bytes, not this still-writable stream.
+            assert!(writer.write_all(vec![17, 19]).await.is_empty());
+            drop(writer);
+            println!("blobstore future dropped");
+            container
+                .write_data("suffix-object".to_string(), &value)
+                .await
+                .unwrap();
+            drop(value);
+            assert_eq!(
+                container
+                    .object_info("suffix-object".to_string())
+                    .await
+                    .unwrap()
+                    .size,
+                9
+            );
+            assert_eq!(
+                container
+                    .get_data("suffix-object".to_string(), 0, 8)
+                    .await
+                    .unwrap()
+                    .incoming_value_consume_sync()
+                    .unwrap(),
+                vec![1, 3, 5, 7, 9, 11, 13, 17, 19]
+            );
+            return false;
+        }
+        if operation == "drop_initiating_clear" {
+            let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+                .await
+                .unwrap();
+            assert!(futures::FutureExt::now_or_never(container.clear()).is_none());
+            println!("blobstore future dropped");
+            return false;
+        }
+        if operation == "drop_initiating_delete_object" {
+            let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+                .await
+                .unwrap();
+            assert!(
+                futures::FutureExt::now_or_never(
+                    container.delete_object("present-object".to_string())
+                )
+                .is_none()
+            );
+            println!("blobstore future dropped");
+            return false;
+        }
+        if operation == "drop_initiating_delete_objects" {
+            let container = golem_rust::bindings::wasi::blobstore::blobstore::get_container(name)
+                .await
+                .unwrap();
+            assert!(
+                futures::FutureExt::now_or_never(
+                    container.delete_objects(
+                        [
+                            "second-object",
+                            "present-object",
+                            "second-object",
+                            "missing-object"
+                        ]
+                        .map(String::from)
+                        .to_vec()
+                    )
+                )
+                .is_none()
+            );
+            println!("blobstore future dropped");
+            return false;
+        }
+        match futures::future::select(
+            Box::pin(async {
+                match operation.as_str() {
+                    "create_container" => self.blob_create_container(name).await,
+                    "delete_container" => self.blob_delete_container(name).await,
+                    "copy_object" => self.blob_copy_object(name).await,
+                    "move_object" => self.blob_move_object(name).await,
+                    "clear" => self.blob_clear(name).await,
+                    "delete_object" => self.blob_delete_object(name).await,
+                    "delete_objects" => self.blob_delete_objects(name).await,
+                    "write_data" => self.blob_write_data(name).await,
+                    "container_exists" => self.blob_container_exists(name).await,
+                    "get_data" => self.blob_get_data(name, "present-object".to_string()).await,
+                    "list_objects" => self.blob_list_objects(name).await,
+                    _ => panic!("unknown blobstore operation"),
+                }
+            }),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right((_, read)) => {
+                drop(read);
+                println!("blobstore future dropped");
+                false
+            }
+        }
+    }
+
+    async fn hold_quota(&self, resource: String, release: PromiseId, share_token: bool) {
+        let token = Rc::new(QuotaToken::new(&resource, 1));
+        let reservation = token
+            .reserve(1)
+            .await
+            .expect("holder failed to reserve one unit");
+        if share_token {
+            self.shared_quota_token.replace(Some(token.clone()));
+        }
+        println!("quota holder reserved its unit");
+        await_promise(&release).await;
+        reservation.commit(0).await;
+    }
+
+    async fn take_quota(&self, resource: Option<String>) {
+        let token = match resource {
+            Some(resource) => Rc::new(QuotaToken::new(&resource, 1)),
+            None => self
+                .shared_quota_token
+                .borrow()
+                .clone()
+                .expect("holder has not shared its token"),
+        };
+        let reservation = token
+            .reserve(1)
+            .await
+            .expect("waiter failed to reserve one unit");
+        reservation.commit(1).await;
+    }
+
+    async fn release_quota_holder(&self, release: PromiseId) -> bool {
+        complete_promise(&release, &[]).await
+    }
+
+    async fn drop_pending_quota(&self, resource: String, cancel: PromiseId) -> bool {
+        let token = QuotaToken::new(&resource, 1);
+        match futures::future::select(Box::pin(token.reserve(1)), Box::pin(await_promise(&cancel)))
+            .await
+        {
+            futures::future::Either::Left((reservation, _)) => {
+                reservation.unwrap().commit(0).await;
+                true
+            }
+            futures::future::Either::Right((_, reserve)) => {
+                drop(reserve);
+                println!("quota reserve future dropped");
+                false
+            }
+        }
+    }
+
+    async fn commit_quota(&self, resource: String, reserved: u64, used: u64) {
+        let token = QuotaToken::new(&resource, reserved);
+        token.reserve(reserved).await.unwrap().commit(used).await;
+    }
+
+    async fn commit_shared_quota(&self, resource: String) {
+        let token = QuotaToken::new(&resource, 2);
+        let reservation = token.reserve(2).await.unwrap();
+        self.shared_quota_token.replace(Some(Rc::new(token)));
+        reservation.commit(1).await;
+    }
+
+    fn split_shared_quota(&self) -> bool {
+        let mut shared = self.shared_quota_token.borrow_mut();
+        let token = Rc::get_mut(shared.as_mut().expect("a shared quota token"))
+            .expect("the reservation does not borrow its token");
+        drop(token.split(1));
+        true
+    }
+
+    async fn drop_pending_quota_commit(&self, resource: String, cancel: PromiseId) -> bool {
+        let token = QuotaToken::new(&resource, 2);
+        let reservation = token.reserve(2).await.expect("reserve two units");
+        match futures::future::select(
+            Box::pin(reservation.commit(1)),
+            Box::pin(await_promise(&cancel)),
+        )
+        .await
+        {
+            futures::future::Either::Left(((), _)) => true,
+            futures::future::Either::Right((_, commit)) => {
+                drop(commit);
+                drop(token);
+                println!("quota commit future and token dropped");
+                false
+            }
+        }
+    }
+
+    fn split_and_merge_quota(&self) -> (QuotaToken, QuotaToken, QuotaToken) {
+        let mut parent = QuotaToken::new("replayed-quota", 71);
+        let child = parent.split(19);
+        parent.merge(QuotaToken::new("replayed-quota", 11));
+        (parent, child, QuotaToken::new("replayed-quota", 7))
+    }
+
+    async fn local_quota_transfers(&self, source: Option<String>) -> Vec<QuotaToken> {
+        use golem_rust::{FromSchema, IntoSchema, decode_schema_value, encode_schema_value_async};
+
+        let mut tokens = match source {
+            Some(source) => {
+                let mut client = SharedTallyClient::upsert(source).await;
+                let invocation = client.trigger_split_and_merge_quota().await.unwrap();
+                let (first, _, _) = invocation.await_result().await.unwrap();
+                let (second, _, _) = invocation.await_result().await.unwrap();
+                vec![first, second]
+            }
+            None => vec![
+                QuotaToken::new("local-quota", 13),
+                QuotaToken::new("local-quota", 13),
+            ],
+        };
+        for _ in 0..3 {
+            let (mut writer, stream) = AgentStream::<QuotaToken>::new();
+            let wire = encode_schema_value_async(&stream.to_value()).await.unwrap();
+            let value = decode_schema_value(wire).unwrap();
+            let mut stream = AgentStream::<QuotaToken>::from_value(&value).unwrap();
+            spawn_local(async move {
+                for token in tokens {
+                    writer.write_one(token).await.unwrap();
+                }
+                writer.close().await.unwrap();
+            });
+            tokens = Vec::new();
+            while let Some(token) = stream.next().await {
+                let token = token.unwrap();
+                token.reserve(0).await.unwrap().commit(0).await;
+                tokens.push(token);
+            }
+        }
+        tokens
     }
 
     async fn add_when_released(&self, release: Option<PromiseId>, amount: u64) -> u64 {
@@ -316,7 +2560,7 @@ impl SharedTally for SharedTallyImpl {
             golem_rust::wasip3::clocks::monotonic_clock::wait_for(millis.saturating_mul(1_000_000))
                 .await;
             Self::add(&total, &additions, amount);
-            golem_rust::oplog_commit(1);
+            golem_rust::oplog_commit(1).await;
         });
         "returned".to_string()
     }
@@ -364,7 +2608,7 @@ impl SharedTally for SharedTallyImpl {
                 other => panic!("unknown action {other}"),
             }
             Self::add(&total, &additions, 1);
-            golem_rust::oplog_commit(1);
+            golem_rust::oplog_commit(1).await;
         });
         "returned".to_string()
     }
@@ -684,7 +2928,7 @@ pub trait SharedTallyStreamCaller {
     fn new(name: String) -> Self;
 
     /// Creates a promise that `add_stream` can wait for.
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// Calls `add_stream` on `SharedTally(tally)` with an input stream that sends `first`, waits
     /// for `release`, then sends `rest` and closes. Returns the tally's result.
@@ -708,8 +2952,8 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
         Self
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn add_stream(
@@ -732,11 +2976,15 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
                 .expect("the input stream accepts the other items");
             writer.close().await.expect("the input stream closes");
         });
-        SharedTallyClient::upsert(tally).add_stream(input).await
+        SharedTallyClient::upsert(tally)
+            .await
+            .add_stream(input)
+            .await
     }
 
     async fn collect_count(&self, tally: String, release: Option<PromiseId>, n: u64) -> Vec<u64> {
         SharedTallyClient::upsert(tally)
+            .await
             .count_to(release, n)
             .await
             .collect()
@@ -764,6 +3012,7 @@ impl SharedTallyCaller for SharedTallyCallerImpl {
 
     async fn add_when_released(&self, tally: String, release: PromiseId, amount: u64) -> u64 {
         SharedTallyClient::upsert(tally)
+            .await
             .add_when_released(Some(release), amount)
             .await
     }
@@ -786,7 +3035,7 @@ struct GatedSharedTallyImpl {
 #[agent_implementation]
 impl GatedSharedTally for GatedSharedTallyImpl {
     async fn new(_name: String) -> Self {
-        await_promise(&create_promise()).await;
+        await_promise(&create_promise().await).await;
         Self { constructed: true }
     }
 

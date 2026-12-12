@@ -312,17 +312,23 @@ pub fn[Client] ToolClientDefinition::client_for(
 }
 
 ///|
-pub fn get_all_tool_types() -> Array[ToolType] raise ReflectError {
+pub async fn get_all_tool_types() -> Array[ToolType] raise ReflectError {
+  let registered_tools = @toolHost.get_all_tools() catch {
+    error => raise Discovery("tool discovery failed: \{error}")
+  }
   let result : Array[ToolType] = []
-  for registered in @toolHost.get_all_tools() {
+  for registered in registered_tools {
     result.push(ToolType::from_registered(registered))
   }
   result
 }
 
 ///|
-pub fn get_tool_type(name : String) -> ToolType raise ReflectError {
-  match @toolHost.get_tool(name) {
+pub async fn get_tool_type(name : String) -> ToolType raise ReflectError {
+  let found = @toolHost.get_tool(name) catch {
+    error => raise Discovery("tool discovery failed: \{error}")
+  }
+  match found {
     Some(registered) => ToolType::from_registered(registered)
     None => raise Discovery("tool '" + name + "' was not found")
   }
@@ -901,7 +907,7 @@ fn ToolCommand::decode_error(
 }
 
 ///|
-pub fn ToolCommand::start_value(
+pub async fn ToolCommand::start_value(
   self : ToolCommand,
   input : @model.SchemaValue,
   stdin~ : @async-core.Stream[Byte]? = None,
@@ -1040,7 +1046,7 @@ pub async fn ToolCommand::invoke_json(
 }
 
 ///|
-pub fn ToolCommand::trigger_value(
+pub async fn ToolCommand::trigger_value(
   self : ToolCommand,
   input : @model.SchemaValue,
   stdin~ : @async-core.Stream[Byte]? = None,
@@ -1083,7 +1089,7 @@ pub fn ToolCommand::trigger_value(
 }
 
 ///|
-pub fn ToolCommand::trigger_json(
+pub async fn ToolCommand::trigger_json(
   self : ToolCommand,
   input : Json,
   stdin~ : @async-core.Stream[Byte]? = None,
@@ -1169,7 +1175,7 @@ pub async fn DynamicToolClient::invoke_value(
 }
 
 ///|
-pub fn DynamicToolClient::start_value(
+pub async fn DynamicToolClient::start_value(
   self : DynamicToolClient,
   path : Array[String],
   input : @model.TypedSchemaValue,
@@ -1216,7 +1222,7 @@ pub fn DynamicToolClient::start_value(
 }
 
 ///|
-pub fn DynamicToolClient::trigger_value(
+pub async fn DynamicToolClient::trigger_value(
   self : DynamicToolClient,
   path : Array[String],
   input : @model.TypedSchemaValue,

@@ -1,9 +1,13 @@
 import { describe, expect, it } from "@effect/vitest"
-import { Effect, Option, Schema } from "effect"
+import { Deferred, Effect, Fiber, Option, Schema } from "effect"
 import type * as Scope from "effect/Scope"
+import { vi } from "vitest"
+import * as KvBatch from "wasi:keyvalue/eventual-batch@0.1.0"
+import * as KvEventual from "wasi:keyvalue/eventual@0.1.0"
 import * as KeyValue from "../src/KeyValue.js"
-import { KeyValueClient } from "../src/host/KeyValueClient.js"
+import { KeyValueClient, KeyValueLive } from "../src/host/KeyValueClient.js"
 import * as KvFake from "./host/KeyValueFake.js"
+import { __takeDroppedImports } from "./mocks/wasm-rquickjs-import-abort.js"
 
 /**
  * Layer-based test fake for the `KeyValueClient` host service. The
@@ -23,6 +27,334 @@ const withFake = <A, E>(
       return yield* body(fake).pipe(Effect.provide(fake.layer))
     }),
   )
+
+for (const operation of ["set", "delete"] as const) {
+  describe(`KeyValue Live ${operation}`, () => {
+    it.effect("waits for asynchronous refusal without losing its trace", () =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>()
+        let refuse!: (error: unknown) => void
+        const pending = vi
+          .spyOn(KvEventual, operation === "set" ? "set" : "delete_")
+          .mockImplementation(() => {
+            const result = new Promise<void>((_, reject) => {
+              refuse = reject
+            })
+            Effect.runSync(Deferred.succeed(entered, undefined))
+            return result
+          })
+        yield* Effect.gen(function* () {
+          const bucket = yield* KeyValue.openBucket(`live-${operation}-refusal`)
+          const fiber = yield* Effect.forkChild(
+            Effect.flip(
+              operation === "set" ? bucket.set("held", u8("value")) : bucket.delete("held"),
+            ),
+          )
+          yield* Deferred.await(entered)
+          refuse({ trace: () => "key-value permission denied: write" })
+          const error = yield* Fiber.join(fiber)
+          expect(error).toBeInstanceOf(KeyValue.KeyValueHostError)
+          expect(error.operation).toBe(`eventual.${operation}`)
+          expect(error.trace).toBe("key-value permission denied: write")
+        }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+      }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+    )
+
+    it.effect("interrupting a Live write aborts observation of the host import", () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>()
+        const pending = vi
+          .spyOn(KvEventual, operation === "set" ? "set" : "delete_")
+          .mockImplementation(() => {
+            Effect.runSync(Deferred.succeed(started, undefined))
+            return new Promise<never>(() => {})
+          })
+        __takeDroppedImports()
+        yield* Effect.gen(function* () {
+          const bucket = yield* KeyValue.openBucket(`live-${operation}-cancel`)
+          const fiber = yield* Effect.forkChild(
+            operation === "set" ? bucket.set("held", u8("value")) : bucket.delete("held"),
+          )
+          yield* Deferred.await(started)
+          expect(__takeDroppedImports()).toBe(0)
+          yield* Fiber.interrupt(fiber)
+          expect(__takeDroppedImports()).toBe(1)
+        }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+      }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+    )
+  })
+}
+
+for (const operation of ["setMany", "deleteMany"] as const) {
+  describe(`KeyValue Live ${operation}`, () => {
+    const hostOperation = operation === "setMany" ? "set-many" : "delete-many"
+    it.effect("waits for asynchronous refusal from a schema batch mutation", () =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>()
+        let refuse!: (error: unknown) => void
+        const pending = vi.spyOn(KvBatch, operation).mockImplementation(() => {
+          const result = new Promise<void>((_, reject) => {
+            refuse = reject
+          })
+          Effect.runSync(Deferred.succeed(entered, undefined))
+          return result
+        })
+        yield* Effect.gen(function* () {
+          const bucket = yield* KeyValue.openBucket(`live-${hostOperation}-refusal`)
+          const view = bucket.forSchema(Schema.String)
+          const fiber = yield* Effect.forkChild(
+            Effect.flip(
+              operation === "setMany"
+                ? view.setMany([
+                    ["beta", "asymmetric"],
+                    ["empty", ""],
+                  ])
+                : view.deleteMany(["missing", "beta", "beta", "a"]),
+            ),
+          )
+          yield* Deferred.await(entered)
+          refuse({ trace: () => "key-value permission denied: write" })
+          const error = yield* Fiber.join(fiber)
+          expect(error).toBeInstanceOf(KeyValue.KeyValueHostError)
+          expect(error).toMatchObject({
+            operation: `eventual-batch.${hostOperation}`,
+            trace: "key-value permission denied: write",
+          })
+        }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+      }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+    )
+    it.effect("interrupting a batch mutation aborts host observation", () =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>()
+        const pending = vi.spyOn(KvBatch, operation).mockImplementation(() => {
+          Effect.runSync(Deferred.succeed(entered, undefined))
+          return new Promise<never>(() => {})
+        })
+        __takeDroppedImports()
+        yield* Effect.gen(function* () {
+          const bucket = yield* KeyValue.openBucket(`live-${hostOperation}-cancel`)
+          const fiber = yield* Effect.forkChild(
+            operation === "setMany"
+              ? bucket.setMany([["beta", u8("value")]])
+              : bucket.deleteMany(["missing", "beta", "beta", "a"]),
+          )
+          yield* Deferred.await(entered)
+          expect(__takeDroppedImports()).toBe(0)
+          yield* Fiber.interrupt(fiber)
+          expect(__takeDroppedImports()).toBe(1)
+        }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+      }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+    )
+  })
+}
+
+describe("KeyValue Live keys", () => {
+  it.effect("stays lazy and preserves the host vector and asynchronous refusal", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>()
+      let refuse!: (error: unknown) => void
+      const pending = vi.spyOn(KvBatch, "keys").mockResolvedValueOnce(["zzz", "a", "beta"])
+      yield* Effect.gen(function* () {
+        const bucket = yield* KeyValue.openBucket("live-keys")
+        const listing = bucket.keys
+        expect(pending).not.toHaveBeenCalled()
+        expect(yield* listing).toEqual(["zzz", "a", "beta"])
+        pending.mockResolvedValueOnce([])
+        expect(yield* bucket.keys).toEqual([])
+        pending.mockImplementationOnce(() => {
+          const result = new Promise<never>((_, reject) => {
+            refuse = reject
+          })
+          Effect.runSync(Deferred.succeed(entered, undefined))
+          return result
+        })
+        const fiber = yield* Effect.forkChild(Effect.flip(bucket.keys))
+        yield* Deferred.await(entered)
+        refuse({ trace: () => "key-value permission denied: list" })
+        const error = yield* Fiber.join(fiber)
+        expect(error.operation).toBe("eventual-batch.keys")
+        expect(error.trace).toBe("key-value permission denied: list")
+      }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+    }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+  )
+
+  it.effect("interrupting the lazy listing aborts the pending host import", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>()
+      const pending = vi.spyOn(KvBatch, "keys").mockImplementation(() => {
+        Effect.runSync(Deferred.succeed(entered, undefined))
+        return new Promise<never>(() => {})
+      })
+      __takeDroppedImports()
+      yield* Effect.gen(function* () {
+        const bucket = yield* KeyValue.openBucket("live-keys-cancel")
+        const fiber = yield* Effect.forkChild(bucket.keys)
+        yield* Deferred.await(entered)
+        expect(__takeDroppedImports()).toBe(0)
+        yield* Fiber.interrupt(fiber)
+        expect(__takeDroppedImports()).toBe(1)
+      }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+    }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+  )
+})
+
+describe("KeyValue Live get-many", () => {
+  it.effect("preserves positional duplicates, missing and empty values and an empty batch", () =>
+    Effect.gen(function* () {
+      const bucket = yield* KeyValue.openBucket("live-get-many")
+      const bytes = new Uint8Array([0, 255, 7, 128, 3])
+      yield* bucket.set("a", bytes)
+      yield* bucket.set("b", new Uint8Array([19, 2]))
+      yield* bucket.set("empty", new Uint8Array(0))
+      expect(yield* bucket.getMany(["a", "missing", "empty", "b", "a"])).toEqual([
+        Option.some(bytes),
+        Option.none(),
+        Option.some(new Uint8Array(0)),
+        Option.some(new Uint8Array([19, 2])),
+        Option.some(bytes),
+      ])
+      expect(yield* bucket.getMany([])).toEqual([])
+    }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+  )
+
+  it.effect("waits for asynchronous refusal without losing its trace", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>()
+      let refuse!: (error: unknown) => void
+      const pending = vi.spyOn(KvBatch, "getMany").mockImplementation(() => {
+        const result = new Promise<never>((_, reject) => {
+          refuse = reject
+        })
+        Effect.runSync(Deferred.succeed(entered, undefined))
+        return result
+      })
+      yield* Effect.gen(function* () {
+        const bucket = yield* KeyValue.openBucket("live-get-many-refusal")
+        const fiber = yield* Effect.forkChild(
+          Effect.flip(bucket.getMany(["allowed", "denied", "allowed"])),
+        )
+        yield* Deferred.await(entered)
+        refuse({ trace: () => "key-value permission denied: read" })
+        const error = yield* Fiber.join(fiber)
+        expect(error).toBeInstanceOf(KeyValue.KeyValueHostError)
+        expect(error.operation).toBe("eventual-batch.get-many")
+        expect(error.trace).toBe("key-value permission denied: read")
+      }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+    }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+  )
+
+  it.effect("interrupting a Live batch aborts observation of the host import", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>()
+      const pending = vi.spyOn(KvBatch, "getMany").mockImplementation(() => {
+        Effect.runSync(Deferred.succeed(entered, undefined))
+        return new Promise<never>(() => {})
+      })
+      __takeDroppedImports()
+      yield* Effect.gen(function* () {
+        const bucket = yield* KeyValue.openBucket("live-get-many-cancel")
+        const fiber = yield* Effect.forkChild(bucket.getMany(["a", "missing", "a"]))
+        yield* Deferred.await(entered)
+        expect(__takeDroppedImports()).toBe(0)
+        yield* Fiber.interrupt(fiber)
+        expect(__takeDroppedImports()).toBe(1)
+      }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+    }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+  )
+})
+
+describe("KeyValue Live get", () => {
+  it.effect("preserves exact bytes and distinguishes empty from missing", () =>
+    Effect.gen(function* () {
+      const bucket = yield* KeyValue.openBucket("live-get")
+      const bytes = new Uint8Array([0, 255, 7, 128, 3])
+      yield* bucket.set("present", bytes)
+      yield* bucket.set("empty", new Uint8Array(0))
+      expect(yield* bucket.get("present")).toEqual(Option.some(bytes))
+      expect(yield* bucket.get("empty")).toEqual(Option.some(new Uint8Array(0)))
+      expect(yield* bucket.get("missing")).toEqual(Option.none())
+    }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+  )
+
+  it.effect("preserves an asynchronous refusal trace", () =>
+    Effect.gen(function* () {
+      const refusal = vi
+        .spyOn(KvEventual, "get")
+        .mockRejectedValue({ trace: () => "key-value permission denied: read" })
+      yield* Effect.gen(function* () {
+        const bucket = yield* KeyValue.openBucket("live-get-refusal")
+        const error = yield* Effect.flip(bucket.get("held"))
+        expect(error).toBeInstanceOf(KeyValue.KeyValueHostError)
+        expect(error.operation).toBe("eventual.get")
+        expect(error.trace).toBe("key-value permission denied: read")
+      }).pipe(Effect.ensuring(Effect.sync(() => refusal.mockRestore())))
+    }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+  )
+
+  it.effect("interrupting the Live get aborts the pending host import", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>()
+      const pending = vi.spyOn(KvEventual, "get").mockImplementation(() => {
+        Effect.runSync(Deferred.succeed(started, undefined))
+        return new Promise<never>(() => {})
+      })
+      __takeDroppedImports()
+      yield* Effect.gen(function* () {
+        const bucket = yield* KeyValue.openBucket("live-get-cancel")
+        const fiber = yield* Effect.forkChild(bucket.get("held"))
+        yield* Deferred.await(started)
+        expect(__takeDroppedImports()).toBe(0)
+        yield* Fiber.interrupt(fiber)
+        expect(__takeDroppedImports()).toBe(1)
+      }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+    }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+  )
+})
+
+describe("KeyValue Live exists", () => {
+  it.effect("awaits present and missing results", () =>
+    Effect.gen(function* () {
+      const bucket = yield* KeyValue.openBucket("live-exists")
+      yield* bucket.set("present", u8("value"))
+      expect(yield* bucket.exists("present")).toBe(true)
+      expect(yield* bucket.exists("missing")).toBe(false)
+    }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+  )
+
+  it.effect("maps an asynchronous refusal and its error trace", () =>
+    Effect.gen(function* () {
+      const refusal = vi
+        .spyOn(KvEventual, "exists")
+        .mockRejectedValue({ trace: () => "key-value permission denied: read" })
+      yield* Effect.gen(function* () {
+        const bucket = yield* KeyValue.openBucket("live-refusal")
+        const error = yield* Effect.flip(bucket.exists("held"))
+        expect(error).toBeInstanceOf(KeyValue.KeyValueHostError)
+        expect(error.operation).toBe("eventual.exists")
+        expect(error.trace).toBe("key-value permission denied: read")
+      }).pipe(Effect.ensuring(Effect.sync(() => refusal.mockRestore())))
+    }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+  )
+
+  it.effect("interrupting the Live read aborts the pending host import", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>()
+      const pending = vi.spyOn(KvEventual, "exists").mockImplementation(() => {
+        Effect.runSync(Deferred.succeed(started, undefined))
+        return new Promise<never>(() => {})
+      })
+      __takeDroppedImports()
+      yield* Effect.gen(function* () {
+        const bucket = yield* KeyValue.openBucket("live-cancel")
+        const fiber = yield* Effect.forkChild(bucket.exists("held"))
+        yield* Deferred.await(started)
+        expect(__takeDroppedImports()).toBe(0)
+        yield* Fiber.interrupt(fiber)
+        expect(__takeDroppedImports()).toBe(1)
+      }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+    }).pipe(Effect.scoped, Effect.provide(KeyValueLive)),
+  )
+})
 
 describe("KeyValue.openBucket", () => {
   it.effect("opens a bucket and returns a Bucket handle", () =>

@@ -1210,8 +1210,9 @@ impl RustBridgeGenerator {
                 /// Connects to the existing agent with the ID. It never creates the agent: an
                 /// unknown ID, or the ID of an agent of another type, fails with
                 /// [`golem_rust::GolemReflectError::RemoteNotFound`].
-                pub fn #get_by_id_method_name(agent_id: &golem_rust::AgentId) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
+                pub async fn #get_by_id_method_name(agent_id: &golem_rust::AgentId) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
                     let wasm_rpc = golem_rust::agentic::__get_agent_by_id(#agent_type_name, agent_id)
+                        .await
                         .map_err(crate::__golem_bridge_runtime::ClientError::from)?;
                     Ok(#new_client)
                 }
@@ -1253,9 +1254,10 @@ impl RustBridgeGenerator {
 
             impl #client_struct_name {
                 #[doc = #upsert_doc]
-                pub fn #upsert_method_name(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
+                pub async fn #upsert_method_name(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
                     let constructor_value = #constructor_params_value;
                     let wasm_rpc = golem_rust::agentic::__upsert_agent(#agent_type_name, constructor_value)
+                        .await
                         .map_err(crate::__golem_bridge_runtime::ClientError::from)?;
                     Ok(#new_client)
                 }

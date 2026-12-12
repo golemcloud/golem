@@ -24,9 +24,11 @@ use crate::durable_host::stream_transport::{
     LiveInputProducer, LiveStreamEndpoint, accounted_output_stream_pair, relay_stream_pair,
 };
 use crate::workerctx::WorkerCtx;
+use golem_common::model::OplogIndex;
 use golem_common::model::durable_stream::{
-    StreamError, StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
+    LocalStreamReaderId, StreamError, StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
 };
+use golem_common::model::oplog::payload::QuotaTokenId;
 use golem_schema::schema::schema_value::{
     PermissionCardValuePayload, QuotaTokenValuePayload, SecretValuePayload,
 };
@@ -216,10 +218,10 @@ impl ProjectionStreamHandler for ExecutorProjectionStreams {
                     };
                     let (publication, terminal): (Pin<Box<dyn Future<Output = _> + Send>>, bool) =
                         match event {
-                            Ok(Some(DurableInputEvent::Item(value))) => {
+                            Ok(Some(DurableInputEvent::Item(value, reader, ordinal))) => {
                                 let mut context = item_context.clone();
                                 match apply_projection(&item_plan, value, &mut context) {
-                                    Ok(value) => (Box::pin(publisher.publish_item(value)), false),
+                                    Ok(value) => (Box::pin(publisher.publish_projected_item(value, Some((reader, ordinal)))), false),
                                     Err(error) => (
                                         Box::pin(publisher.publish_terminal(
                                             StreamTerminalAuthor::Protocol,
@@ -312,7 +314,10 @@ impl ProjectionStreamHandler for ExecutorProjectionStreams {
                                 match apply_projection(&item_plan, value, &mut context) {
                                     Ok(value) => {
                                         terminal = false;
-                                        Box::pin(publisher.publish_item(value))
+                                        Box::pin(publisher.publish_projected_item(
+                                            value,
+                                            event.durable_item_position,
+                                        ))
                                     }
                                     Err(error) => Box::pin(publisher.publish_terminal(
                                         StreamTerminalAuthor::Protocol,
@@ -372,147 +377,210 @@ impl ProjectionStreamHandler for ExecutorProjectionStreams {
     }
 }
 
-pub struct StoreValueResolver<'a, 'store, Ctx: WorkerCtx> {
-    store: &'a mut StoreContextMut<'store, Ctx>,
+pub struct StoreValueResolver<'a, Ctx: WorkerCtx> {
+    ctx: &'a mut DurableWorkerCtx<Ctx>,
+    quota_origin: Option<QuotaOrigin>,
+    quota_ordinal: u64,
 }
 
-impl<'a, 'store, Ctx: WorkerCtx> StoreValueResolver<'a, 'store, Ctx> {
-    pub fn new(store: &'a mut StoreContextMut<'store, Ctx>) -> Self {
-        Self { store }
+enum QuotaOrigin {
+    InvocationInput(OplogIndex),
+    RpcReply(OplogIndex),
+    ToolReply(OplogIndex, u64),
+    EntityInput(OplogIndex),
+    MiddlewareParameters(OplogIndex),
+    StreamItem(LocalStreamReaderId, u64),
+}
+
+impl<'a, Ctx: WorkerCtx> StoreValueResolver<'a, Ctx> {
+    pub fn new(store: &'a mut StoreContextMut<'_, Ctx>) -> Self {
+        Self {
+            ctx: store.data_mut().durable_ctx_mut(),
+            quota_origin: None,
+            quota_ordinal: 0,
+        }
+    }
+
+    pub(crate) fn for_invocation_input(store: &'a mut StoreContextMut<'_, Ctx>) -> Self {
+        let mut resolver = Self::new(store);
+        resolver.quota_origin = resolver
+            .ctx
+            .state
+            .loop_invocation_state()
+            .start_index
+            .map(QuotaOrigin::InvocationInput);
+        resolver
+    }
+
+    pub(super) fn for_rpc_reply(
+        ctx: &'a mut DurableWorkerCtx<Ctx>,
+        start: Option<OplogIndex>,
+    ) -> Self {
+        Self {
+            ctx,
+            quota_origin: start.map(QuotaOrigin::RpcReply),
+            quota_ordinal: 0,
+        }
+    }
+
+    pub(super) fn for_tool_reply(
+        ctx: &'a mut DurableWorkerCtx<Ctx>,
+        start: Option<OplogIndex>,
+        slot: u64,
+    ) -> Self {
+        Self {
+            ctx,
+            quota_origin: start.map(|start| QuotaOrigin::ToolReply(start, slot)),
+            quota_ordinal: 0,
+        }
+    }
+
+    pub(super) fn for_entity_input(
+        store: &'a mut StoreContextMut<'_, Ctx>,
+        start: Option<OplogIndex>,
+    ) -> Self {
+        let mut resolver = Self::new(store);
+        resolver.quota_origin = start.map(QuotaOrigin::EntityInput);
+        resolver
+    }
+
+    pub(super) fn for_middleware_parameters(
+        store: &'a mut StoreContextMut<'_, Ctx>,
+        start: Option<OplogIndex>,
+    ) -> Self {
+        let mut resolver = Self::new(store);
+        resolver.quota_origin = start.map(QuotaOrigin::MiddlewareParameters);
+        resolver
+    }
+
+    pub(super) fn for_stream_item(
+        store: &'a mut StoreContextMut<'_, Ctx>,
+        reader: LocalStreamReaderId,
+        read_ordinal: u64,
+    ) -> Self {
+        let mut resolver = Self::new(store);
+        resolver.quota_origin = Some(QuotaOrigin::StreamItem(reader, read_ordinal));
+        resolver
     }
 }
 
-impl<Ctx: WorkerCtx> QuotaTokenResolver for StoreValueResolver<'_, '_, Ctx> {
+impl<Ctx: WorkerCtx> QuotaTokenResolver for StoreValueResolver<'_, Ctx> {
     type Error = WorkerExecutorError;
 
     fn snapshot_handle(
         &mut self,
         handle: Resource<QuotaTokenHandleRep>,
     ) -> Result<QuotaTokenValuePayload, Self::Error> {
-        self.store
-            .data_mut()
-            .durable_ctx_mut()
-            .snapshot_handle(handle)
+        self.ctx.snapshot_handle(handle)
     }
 
     fn handle_from_snapshot(
         &mut self,
         snapshot: &QuotaTokenValuePayload,
     ) -> Result<Resource<QuotaTokenHandleRep>, Self::Error> {
-        self.store
-            .data_mut()
-            .durable_ctx_mut()
-            .handle_from_snapshot(snapshot)
+        let id = self.quota_origin.as_ref().map(|origin| {
+            let ordinal = self.quota_ordinal;
+            self.quota_ordinal += 1;
+            match origin {
+                QuotaOrigin::InvocationInput(start) => QuotaTokenId::InvocationInput {
+                    invocation_start: *start,
+                    ordinal,
+                },
+                QuotaOrigin::RpcReply(start) => QuotaTokenId::RpcReply {
+                    call_start: *start,
+                    ordinal,
+                },
+                QuotaOrigin::ToolReply(start, slot) => QuotaTokenId::ToolReply {
+                    call_start: *start,
+                    response_slot: *slot,
+                    ordinal,
+                },
+                QuotaOrigin::EntityInput(start) => QuotaTokenId::EntityInput {
+                    entity_start: *start,
+                    ordinal,
+                },
+                QuotaOrigin::MiddlewareParameters(start) => QuotaTokenId::MiddlewareParameters {
+                    entity_start: *start,
+                    ordinal,
+                },
+                QuotaOrigin::StreamItem(reader, read_ordinal) => QuotaTokenId::StreamItem {
+                    reader: *reader,
+                    read_ordinal: *read_ordinal,
+                    ordinal,
+                },
+            }
+        });
+        self.ctx.restore_quota_token(snapshot, id)
     }
 
     fn drop_handle(&mut self, handle: Resource<QuotaTokenHandleRep>) {
-        self.store.data_mut().durable_ctx_mut().drop_handle(handle)
+        self.ctx.drop_handle(handle)
     }
 }
 
-impl<Ctx: WorkerCtx> SecretResolver for StoreValueResolver<'_, '_, Ctx> {
+impl<Ctx: WorkerCtx> SecretResolver for StoreValueResolver<'_, Ctx> {
     type Error = WorkerExecutorError;
 
     fn snapshot_secret_handle(
         &mut self,
         handle: Resource<SecretHandleRep>,
     ) -> Result<SecretValuePayload, Self::Error> {
-        self.store
-            .data_mut()
-            .durable_ctx_mut()
-            .snapshot_secret_handle(handle)
+        self.ctx.snapshot_secret_handle(handle)
     }
 
     fn secret_handle_from_snapshot(
         &mut self,
         snapshot: &SecretValuePayload,
     ) -> Result<Resource<SecretHandleRep>, Self::Error> {
-        self.store
-            .data_mut()
-            .durable_ctx_mut()
-            .secret_handle_from_snapshot(snapshot)
+        self.ctx.secret_handle_from_snapshot(snapshot)
     }
 
     fn drop_secret_handle(&mut self, handle: Resource<SecretHandleRep>) {
-        self.store
-            .data_mut()
-            .durable_ctx_mut()
-            .drop_secret_handle(handle)
+        self.ctx.drop_secret_handle(handle)
     }
 }
 
-impl<Ctx: WorkerCtx> PermissionCardResolver for StoreValueResolver<'_, '_, Ctx> {
+impl<Ctx: WorkerCtx> PermissionCardResolver for StoreValueResolver<'_, Ctx> {
     type Error = WorkerExecutorError;
 
     fn snapshot_permission_card_handle(
         &mut self,
         handle: Resource<PermissionCardHandleRep>,
     ) -> Result<PermissionCardValuePayload, Self::Error> {
-        self.store
-            .data_mut()
-            .durable_ctx_mut()
-            .snapshot_permission_card_handle(handle)
+        self.ctx.snapshot_permission_card_handle(handle)
     }
 
     fn permission_card_handle_from_snapshot(
         &mut self,
         snapshot: &PermissionCardValuePayload,
     ) -> Result<Resource<PermissionCardHandleRep>, Self::Error> {
-        self.store
-            .data_mut()
-            .durable_ctx_mut()
-            .permission_card_handle_from_snapshot(snapshot)
+        self.ctx.permission_card_handle_from_snapshot(snapshot)
     }
 
     fn drop_permission_card_handle(&mut self, handle: Resource<PermissionCardHandleRep>) {
-        self.store
-            .data_mut()
-            .durable_ctx_mut()
-            .drop_permission_card_handle(handle)
+        self.ctx.drop_permission_card_handle(handle)
     }
 }
 
-impl<Ctx: WorkerCtx> SchemaValueStreamResolver for StoreValueResolver<'_, '_, Ctx> {
+impl<Ctx: WorkerCtx> SchemaValueStreamResolver for StoreValueResolver<'_, Ctx> {
     type Error = WorkerExecutorError;
 
     fn handle_from_stream(
         &mut self,
         stream: SchemaValueStream,
     ) -> Result<Resource<SchemaValueStreamHandleRep>, Self::Error> {
-        self.store
-            .data_mut()
-            .durable_ctx_mut()
-            .table()
-            .push(SchemaValueStreamHandleRep::new(stream))
-            .map_err(|error| {
-                WorkerExecutorError::runtime(format!(
-                    "failed to create schema-value-stream handle: {error}"
-                ))
-            })
+        self.ctx.handle_from_stream(stream)
     }
 
     fn stream_from_handle(
         &mut self,
         handle: Resource<SchemaValueStreamHandleRep>,
     ) -> Result<SchemaValueStream, Self::Error> {
-        let stream = self
-            .store
-            .data_mut()
-            .durable_ctx_mut()
-            .table()
-            .delete(handle)
-            .map_err(|error| {
-                WorkerExecutorError::runtime(format!("invalid schema-value-stream handle: {error}"))
-            })?
-            .into_stream();
-        Ok(stream)
+        self.ctx.stream_from_handle(handle)
     }
 
     fn drop_stream_handle(&mut self, handle: Resource<SchemaValueStreamHandleRep>) {
-        self.store
-            .data_mut()
-            .durable_ctx_mut()
-            .drop_stream_handle(handle)
+        self.ctx.drop_stream_handle(handle)
     }
 }
 

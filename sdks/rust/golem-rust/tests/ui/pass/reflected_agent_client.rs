@@ -43,6 +43,7 @@ fn definition_is_caller_owned() -> MethodOnlyAgentClientDefinition {
 
 async fn full_clients(agent_id: &golem_rust::AgentId) {
     let complete = CompleteSearchApiClient::upsert("default".to_string())
+        .await
         .expect("fallible full client creation");
     let _status = complete.status();
     let _: Result<golem_rust::Invocation<String>, golem_rust::GolemReflectError> =
@@ -63,13 +64,16 @@ async fn full_clients(agent_id: &golem_rust::AgentId) {
     let _ = CompleteSearchApiClient::create("default".to_string(), Default::default())
         .await
         .expect("fallible creation");
-    let _ = CompleteSearchApiClient::get_by_id(agent_id).expect("fallible lookup by id");
+    let _ = CompleteSearchApiClient::get_by_id(agent_id)
+        .await
+        .expect("fallible lookup by id");
     let ephemeral = EphemeralSearchApiClient::upsert("default".to_string())
+        .await
         .expect("fallible ephemeral creation");
     let _status = ephemeral.status();
     let _: Result<golem_rust::Invocation<String>, golem_rust::GolemReflectError> =
         ephemeral.trigger_status().await;
-    let method_only = SearchApiClient::get_by_id(agent_id).expect("method-only client");
+    let method_only = SearchApiClient::get_by_id(agent_id).await.expect("method-only client");
     let _: Result<golem_rust::AgentId, golem_rust::GolemReflectError> =
         method_only.agent_id().await;
 }
@@ -98,8 +102,13 @@ fn main() {
             text: "query".to_string(),
         };
         let agent_id = golem_rust::AgentId::new(golem_rust::Uuid::nil());
-        let client = durable.get_by_id(&agent_id).expect("durable get by id");
-        let _ = client.agent_id();
+        let _ = async {
+            let client = durable
+                .get_by_id(&agent_id)
+                .await
+                .expect("durable get by id");
+            let _ = client.agent_id();
+        };
         let _ = durable.upsert(&constructor);
         let _ = durable.create(&constructor, golem_rust::CreateOptions::default());
         let _ = ephemeral.upsert(&constructor);

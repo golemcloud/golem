@@ -1,11 +1,54 @@
 import { describe, expect, it } from "@effect/vitest"
-import { Effect, Fiber } from "effect"
+import { Deferred, Effect, Fiber } from "effect"
 import { Socket } from "effect/socket"
 import * as Websocket from "../src/Websocket.js"
 import * as WsFake from "./host/WsFake.js"
 import * as WsMock from "./mocks/golem-websocket-client.js"
 
 describe("Websocket.connect — error mapping", () => {
+  it.effect("releases a late connection when acquisition is interrupted", () =>
+    Effect.gen(function* () {
+      const fake = yield* WsFake.make
+      const entered = yield* Deferred.make<void>()
+      const interrupting = yield* Deferred.make<void>()
+      const connection = new WsMock.WebsocketConnection("wss://test", undefined)
+      let release!: (connection: WsMock.WebsocketConnection) => void
+      let closes = 0
+      let used = false
+      connection.close = async () => {
+        closes++
+      }
+      yield* fake.setResponder(() => {
+        Effect.runSync(Deferred.succeed(entered, undefined))
+        return new Promise((resolve) => {
+          release = resolve
+        })
+      })
+      const fiber = yield* Effect.forkChild(
+        Effect.scoped(
+          Websocket.connect("wss://test").pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                used = true
+              }),
+            ),
+          ),
+        ).pipe(Effect.provide(fake.layer)),
+      )
+      yield* Deferred.await(entered)
+      const interrupter = yield* Effect.forkChild(
+        Deferred.succeed(interrupting, undefined).pipe(Effect.andThen(Fiber.interrupt(fiber))),
+      )
+      yield* Deferred.await(interrupting)
+      yield* Effect.yieldNow
+      expect(closes).toBe(0)
+      release(connection)
+      yield* Fiber.join(interrupter)
+      expect(closes).toBe(1)
+      expect(used).toBe(false)
+    }),
+  )
+
   it.effect("maps `connection-failure` to SocketError(SocketOpenError)", () =>
     Effect.gen(function* () {
       const fake = yield* WsFake.make
@@ -156,6 +199,80 @@ describe("Websocket — runString receives inbound text frames", () => {
 })
 
 describe("Websocket — writer sends text/binary/close", () => {
+  it.effect("a write stays pending until the host send settles", () =>
+    Effect.gen(function* () {
+      const fake = yield* WsFake.make
+      const conn = new WsMock.WebsocketConnection("wss://test", undefined)
+      const entered = yield* Deferred.make<void>()
+      let release!: () => void
+      let completed = false
+      conn.send = () => {
+        Effect.runSync(Deferred.succeed(entered, undefined))
+        return new Promise<void>((resolve) => {
+          release = resolve
+        })
+      }
+      yield* fake.setResponder(() => conn)
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const sock = yield* Websocket.connect("wss://test")
+          const reader = yield* Effect.forkChild(sock.runString(() => Effect.void))
+          const write = yield* sock.writer
+          const writer = yield* Effect.forkChild(
+            write("held").pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  completed = true
+                }),
+              ),
+            ),
+          )
+          yield* Deferred.await(entered)
+          yield* Effect.yieldNow
+          expect(completed).toBe(false)
+          release()
+          yield* Fiber.join(writer)
+          expect(completed).toBe(true)
+          WsMock.__signalClosed(conn, { code: 1000, reason: "" })
+          yield* Effect.exit(Fiber.join(reader))
+        }),
+      ).pipe(Effect.provide(fake.layer))
+    }),
+  )
+
+  it.effect("scope release waits for the host close to settle", () =>
+    Effect.gen(function* () {
+      const fake = yield* WsFake.make
+      const conn = new WsMock.WebsocketConnection("wss://test", undefined)
+      const entered = yield* Deferred.make<void>()
+      let release!: () => void
+      let completed = false
+      conn.close = () => {
+        Effect.runSync(Deferred.succeed(entered, undefined))
+        return new Promise<void>((resolve) => {
+          release = resolve
+        })
+      }
+      yield* fake.setResponder(() => conn)
+      const fiber = yield* Effect.forkChild(
+        Effect.scoped(Websocket.connect("wss://test")).pipe(
+          Effect.provide(fake.layer),
+          Effect.andThen(
+            Effect.sync(() => {
+              completed = true
+            }),
+          ),
+        ),
+      )
+      yield* Deferred.await(entered)
+      yield* Effect.yieldNow
+      expect(completed).toBe(false)
+      release()
+      yield* Fiber.join(fiber)
+      expect(completed).toBe(true)
+    }),
+  )
+
   it.effect("text payloads round-trip through the writer", () =>
     Effect.gen(function* () {
       const fake = yield* WsFake.make
@@ -478,7 +595,7 @@ describe("Websocket — local CloseEvent signals local termination", () => {
       // error onto the inbound queue: this simulates a host that is
       // silent on local close. The SDK must still terminate runRaw
       // promptly because we explicitly fail the read fiber's deferred.
-      conn.close = function (
+      conn.close = async function (
         this: WsMock.WebsocketConnection,
         code: number | undefined,
         reason: string | undefined,

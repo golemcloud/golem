@@ -71,7 +71,7 @@ fn initializer_environment_size() -> u32 {
 trait SnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
-    fn create_promise(&self) -> golem_rust::PromiseId;
+    async fn create_promise(&self) -> golem_rust::PromiseId;
     async fn increment_after_promise(&mut self, promise: golem_rust::PromiseId) -> u32;
     fn get(&self) -> u32;
     /// Differs between agent-counters and agent-counters-v2, so a replay across
@@ -103,8 +103,8 @@ impl SnapshotCounter for SnapshotCounterImpl {
         self.count
     }
 
-    fn create_promise(&self) -> golem_rust::PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> golem_rust::PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn increment_after_promise(&mut self, promise: golem_rust::PromiseId) -> u32 {
@@ -293,7 +293,7 @@ trait JsonSnapshotCounter {
     fn peek(&self) -> u32;
     /// Creates a promise and gives the count. When the storage refuses the promise, the call
     /// fails with an error that the executor retries.
-    fn create_promise(&mut self) -> u32;
+    async fn create_promise(&mut self) -> u32;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -326,8 +326,8 @@ impl JsonSnapshotCounter for JsonSnapshotCounterImpl {
         self.count
     }
 
-    fn create_promise(&mut self) -> u32 {
-        let _promise = golem_rust::create_promise();
+    async fn create_promise(&mut self) -> u32 {
+        let _promise = golem_rust::create_promise().await;
         self.count
     }
 }

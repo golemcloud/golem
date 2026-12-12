@@ -3,7 +3,7 @@ use golem_rust::{agent_definition, agent_implementation};
 #[agent_definition]
 trait Reflection {
     fn new() -> Self;
-    fn has_agent_type(&self, name: String) -> bool;
+    async fn has_agent_type(&self, name: String) -> bool;
 }
 
 struct ReflectionImpl;
@@ -15,7 +15,7 @@ impl Reflection for ReflectionImpl {
     }
 
     #[inline(never)]
-    fn has_agent_type(&self, name: String) -> bool {
-        golem_rust::golem_agentic::golem::agent::host::get_agent_type(&name).is_some()
+    async fn has_agent_type(&self, name: String) -> bool {
+        golem_rust::golem_agentic::golem::agent::host::get_agent_type(name).await.is_some()
     }
 }

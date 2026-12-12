@@ -17,7 +17,7 @@
 // returned. Each observation reads the invocation context and the `SCOPE_ENV` variable from the
 // host, so it shows which invocation the host attributed the work to.
 
-import { z } from 'zod';
+import { z } from "zod";
 import {
   AgentId,
   awaitPromise,
@@ -28,12 +28,13 @@ import {
   method,
   s,
   Uuid,
-} from '@golemcloud/golem-ts-sdk';
-import type { PromiseId } from 'golem:api/host@1.5.0';
-import { invocationId } from 'golem:agent/invocation-context@2.0.0';
-import { getEnvironment } from 'wasi:cli/environment@0.3.0';
+} from "@golemcloud/golem-ts-sdk";
+import type { PromiseId } from "golem:api/host@1.5.0";
+import { invocationId } from "golem:agent/invocation-context@2.0.0";
+import { getEnvironment } from "wasi:cli/environment@0.3.0";
+import { newToken, reserve, split, Reservation } from "golem:quota/types@1.5.0";
 
-export const OVERLAP_SCOPE_ENV = 'SCOPE_ENV';
+export const OVERLAP_SCOPE_ENV = "SCOPE_ENV";
 
 export const PromiseIdSchema = z.object({
   agentId: z.object({ uuid: s.uuid() }),
@@ -58,8 +59,8 @@ export const TimerObservationSchema = z.object({
 /** The running invocation as `<agent-id>.<uuid>`, as the host reports it. */
 function currentInvocation(): string {
   const id = invocationId();
-  if (id === undefined) return 'none';
-  return id.owner.tag === 'agent'
+  if (id === undefined) return "none";
+  return id.owner.tag === "agent"
     ? new InvocationId(AgentId.fromWit(id.owner.val), id.id).toString()
     : `tool:${id.owner.val}`;
 }
@@ -67,14 +68,18 @@ function currentInvocation(): string {
 /** The immediate caller of the invocation that `ctx` belongs to, as the SDK reports it. */
 function callerOf(ctx: InvocationContext): string {
   const immediate = ctx.caller.immediate;
-  return immediate.kind === 'agent' ? `agent:${immediate.agentType}` : immediate.kind;
+  return immediate.kind === "agent"
+    ? `agent:${immediate.agentType}`
+    : immediate.kind;
 }
 
 function observe(ctx: InvocationContext): Observation {
   return {
     invocationId: currentInvocation(),
     caller: callerOf(ctx),
-    env: getEnvironment().find(([key]) => key === OVERLAP_SCOPE_ENV)?.[1] ?? '<absent>',
+    env:
+      getEnvironment().find(([key]) => key === OVERLAP_SCOPE_ENV)?.[1] ??
+      "<absent>",
   };
 }
 
@@ -83,12 +88,23 @@ function yieldToHost(): Promise<void> {
 }
 
 export const TsOverlap = defineAgent({
-  name: 'TsOverlap',
+  name: "TsOverlap",
   id: { name: z.string() },
   serial: false,
   methods: {
     createRelease: method({ input: {}, returns: PromiseIdSchema }),
-    armTimer: method({ input: { release: PromiseIdSchema }, returns: z.string() }),
+    overlapQuota: method({
+      input: { resource: z.string(), release: PromiseIdSchema },
+      returns: z.boolean(),
+    }),
+    overlapQuotaSplit: method({
+      input: { resource: z.string(), release: PromiseIdSchema },
+      returns: z.object({ parent: s.quotaToken(), child: s.quotaToken() }),
+    }),
+    armTimer: method({
+      input: { release: PromiseIdSchema },
+      returns: z.string(),
+    }),
     armAndAwaitTimer: method({
       input: { release: PromiseIdSchema },
       returns: TimerObservationSchema,
@@ -102,15 +118,41 @@ export const TsOverlap = defineAgent({
 });
 
 export const TsOverlapImpl = TsOverlap.implement({
-  init: () => ({ observations: [] as Observation[], shared: 0, log: [] as string[] }),
+  init: () => ({
+    observations: [] as Observation[],
+    shared: 0,
+    log: [] as string[],
+  }),
   methods: {
-    createRelease() {
-      const release = createPromise();
+    async createRelease() {
+      const release = await createPromise();
       return {
         ...release,
         agentId: { ...release.agentId, uuid: Uuid.from(release.agentId.uuid) },
         fingerprint: Uuid.from(release.fingerprint),
       };
+    },
+
+    async overlapQuota({ resource, release }) {
+      const token = newToken(resource, 1n);
+      const held = await reserve(token, 1n);
+      const waiter = reserve(token, 1n).then(async (reservation) => {
+        await Reservation.commit(reservation, 1n);
+      });
+      const holder = awaitPromise(release as unknown as PromiseId).then(async () => {
+        await Reservation.commit(held, 0n);
+      });
+      await Promise.all([waiter, holder]);
+      return true;
+    },
+
+    async overlapQuotaSplit({ resource, release }) {
+      const token = newToken(resource, 3n);
+      const pending = reserve(token, 2n);
+      const child = awaitPromise(release as unknown as PromiseId).then(() => split(token, 1n));
+      const [reservation, splitToken] = await Promise.all([pending, child]);
+      await Reservation.commit(reservation, 0n);
+      return { parent: token, child: splitToken };
     },
 
     // Arms a timer and returns at once. The timer callback waits for `release`, then observes.

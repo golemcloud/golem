@@ -367,11 +367,11 @@ async fn quiet_durable_source_stop_preserves_journal_and_same_key_continuation()
     );
     assert!(matches!(
         resumed.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(17)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(17), ..))
     ));
     assert!(matches!(
         resumed.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(255)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(255), ..))
     ));
     assert_eq!(resumed.input.consumer_read_ordinal, 2);
     assert!(matches!(
@@ -497,7 +497,7 @@ async fn source_selected_item_finishes_consumer_commit_before_later_stop() {
     journal.release.add_permits(1);
     assert!(matches!(
         input.finish_receive(receive.await).unwrap(),
-        DurableInputEvent::Item(SchemaValue::U8(17))
+        DurableInputEvent::Item(SchemaValue::U8(17), ..)
     ));
     assert_eq!(live_calls.load(Ordering::Acquire), 0);
     assert_eq!(input.input.consumer_read_ordinal, 1);
@@ -534,11 +534,11 @@ async fn source_selected_item_finishes_consumer_commit_before_later_stop() {
     assert_eq!(read.event.as_ref().unwrap().offset, first_offset);
     assert!(matches!(
         resumed.finish_receive(Ok(read)).unwrap(),
-        DurableInputEvent::Item(SchemaValue::U8(17))
+        DurableInputEvent::Item(SchemaValue::U8(17), ..)
     ));
     assert!(matches!(
         resumed.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(255)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(255), ..))
     ));
     assert_eq!(resumed.input.consumer_read_ordinal, 2);
 }
@@ -6071,7 +6071,7 @@ async fn producer_cancel_observed_at_the_end_of_input(
     .with_producer_cancel_observer(observed.clone());
     assert!(matches!(
         consumer.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(1)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(1), ..))
     ));
     assert_eq!(observed.get(), None);
     // Tools receive the error from the observer, not as a trap in the byte source.
@@ -6139,7 +6139,7 @@ async fn ordinary_input_propagates_producer_failure_instead_of_eof() {
         );
         assert!(matches!(
             consumer.receive_value(None).await.unwrap(),
-            Some(DurableInputEvent::Item(SchemaValue::U8(1)))
+            Some(DurableInputEvent::Item(SchemaValue::U8(1), ..))
         ));
         assert!(matches!(
             consumer.receive_value(None).await.unwrap(),
@@ -7318,7 +7318,8 @@ async fn consumer_value_is_committed_before_delivery_and_replay_is_a_no_op() {
         .take_host_endpoint::<LiveStreamEndpoint>()
         .unwrap();
     let mut first = first.activate();
-    assert!(matches!(first.recv().await.unwrap().payload,
+    let first_item = first.recv().await.unwrap();
+    assert!(matches!(first_item.payload,
         LiveStreamEventPayload::Item(SchemaValue::Record { fields })
             if fields == vec![SchemaValue::String("seven".into()), SchemaValue::U64(7)]));
     assert_eq!(commits.load(Ordering::Relaxed), 1);
@@ -7329,6 +7330,8 @@ async fn consumer_value_is_committed_before_delivery_and_replay_is_a_no_op() {
         .endpoint(handle, 0, SessionStreamRole::Input)
         .await
         .unwrap();
+    let item_position = Some((replay_input.reader_id.clone().await.unwrap(), 0));
+    assert_eq!(first_item.durable_item_position, item_position);
     assert!(
         replay_input.reader.is_none(),
         "a recorded nonterminal prefix must not eagerly reopen its source"
@@ -7347,7 +7350,9 @@ async fn consumer_value_is_committed_before_delivery_and_replay_is_a_no_op() {
     assert_eq!(request.ordinal, 0);
     let (guard, live_calls) = receive_guard_counts();
     assert!(request.result.send(Ok(guard)).is_ok());
-    assert!(matches!(replay.recv().await.unwrap().payload,
+    let replay_item = replay.recv().await.unwrap();
+    assert_eq!(replay_item.durable_item_position, item_position);
+    assert!(matches!(replay_item.payload,
         LiveStreamEventPayload::Item(SchemaValue::Record { fields })
             if fields == vec![SchemaValue::String("seven".into()), SchemaValue::U64(7)]));
     assert_eq!(live_calls.load(Ordering::Acquire), 0);
@@ -16923,12 +16928,12 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     assert_eq!(resumed.input.reader_id.clone().await.unwrap(), reader_id);
     assert!(matches!(
         resumed.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(17)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(17), id, 0)) if id == reader_id
     ));
     assert_eq!(resumed.input.consumer_read_ordinal, 1);
     assert!(matches!(
         resumed.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(255)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(255), id, 1)) if id == reader_id
     ));
     assert_eq!(resumed.input.consumer_read_ordinal, 2);
     assert!(matches!(
@@ -17035,7 +17040,7 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     journal.release.add_permits(1);
     assert!(matches!(
         input.finish_receive(receive.await).unwrap(),
-        DurableInputEvent::Item(SchemaValue::U8(17))
+        DurableInputEvent::Item(SchemaValue::U8(17), ..)
     ));
     assert_eq!(input.input.consumer_read_ordinal, 1);
     assert_eq!(live_calls.load(Ordering::Acquire), 0);

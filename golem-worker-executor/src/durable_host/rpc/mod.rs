@@ -47,6 +47,89 @@ pub struct WasmRpcEntry {
     payload: Box<WasmRpcEntryPayload>,
 }
 
+/// Resident ownership of a binding that the guest has not consumed yet.
+#[derive(Clone, Debug)]
+pub struct RpcBindingCleanup {
+    invocation: Option<crate::durable_host::attribution::InvocationKey>,
+    span_id: SpanId,
+    rep: Option<u32>,
+}
+
+impl RpcBindingCleanup {
+    pub(crate) fn finish<Ctx: WorkerCtx>(
+        &self,
+        ctx: &mut crate::durable_host::DurableWorkerCtx<Ctx>,
+    ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
+        if let Some(rep) = self.rep {
+            let resource = wasmtime::component::Resource::<WasmRpcEntry>::new_borrow(rep);
+            let table = ctx.table();
+            // A disposed table can reuse the rep before this event is drained.
+            if table
+                .get(&resource)
+                .is_ok_and(|entry| entry.payload.span_id == self.span_id)
+            {
+                table
+                    .delete(wasmtime::component::Resource::<WasmRpcEntry>::new_own(rep))
+                    .map_err(|error| {
+                        golem_service_base::error::worker_executor::WorkerExecutorError::runtime(
+                            error.to_string(),
+                        )
+                    })?;
+            }
+        }
+        if let Some(state) = ctx.state.invocations.own_mut(self.invocation) {
+            crate::durable_host::concurrent::finish_invocation_span_in_memory(
+                state,
+                &self.span_id,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+struct UndeliveredRpcBinding {
+    cleanup: Option<RpcBindingCleanup>,
+    rep: Arc<std::sync::Mutex<Option<u32>>>,
+    sink: tokio::sync::mpsc::UnboundedSender<crate::durable_host::concurrent::DropEvent>,
+}
+
+impl UndeliveredRpcBinding {
+    fn new<Ctx: WorkerCtx>(
+        ctx: &crate::durable_host::DurableWorkerCtx<Ctx>,
+        span_id: SpanId,
+    ) -> Self {
+        Self {
+            cleanup: Some(RpcBindingCleanup {
+                invocation: Some(ctx.state.invocations.key(ctx.attribution.resolve())),
+                span_id,
+                rep: None,
+            }),
+            rep: Arc::new(std::sync::Mutex::new(None)),
+            sink: ctx
+                .state
+                .dropped_call_event_sender()
+                .expect("worker cleanup queue"),
+        }
+    }
+
+    fn transferred(mut self) {
+        self.cleanup.take();
+    }
+}
+
+impl Drop for UndeliveredRpcBinding {
+    fn drop(&mut self) {
+        if let Some(mut cleanup) = self.cleanup.take() {
+            cleanup.rep = *self.rep.lock().unwrap();
+            let _ = self.sink.send(
+                crate::durable_host::concurrent::DropEvent::DiscardRpcBinding {
+                    cleanup: Box::new(cleanup),
+                },
+            );
+        }
+    }
+}
+
 /// Host-side resource table entry backing the `golem:agent/host.invocation` resource: the
 /// handle of an accepted invocation, addressed by its ID only.
 pub struct InvocationEntry {
@@ -191,12 +274,12 @@ mod values;
 use call::*;
 use ephemeral::*;
 use execution::*;
+pub(crate) use host::lookup_keyed_agent_id_access;
 use remote_call::*;
 use spans::*;
 use target::*;
 use values::*;
 
-pub use target::construct_wasm_rpc_resource;
 #[cfg(test)]
 mod tests;
 

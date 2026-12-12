@@ -53,6 +53,10 @@ pub struct InvocationAuthority {
     /// The wallet handles the guest holds for cards of the scope, with the root cards each
     /// handle's card depends on. A handle whose roots stay live outlives a removed scope card.
     handles: HashMap<u32, Vec<CardId>>,
+    /// The scope-card handles that `derive-scope` calls of the invocation reserved when the
+    /// import was called, by reservation number, with the root cards each new card depends on.
+    reservations: HashMap<u64, ReservedScopeHandle>,
+    next_reservation: u64,
     /// The Store's interest in card events for the scope's roots.
     interest: Option<Arc<CardInterestContribution>>,
     /// The surface that authorizes the invocation's host calls.
@@ -64,6 +68,27 @@ pub struct InvocationAuthority {
     synchronization: Synchronization,
     /// The earliest expiry among the cards `surface` was derived from.
     next_expiration: Option<jiff::Timestamp>,
+}
+
+/// A scope-card handle that a `derive-scope` call reserved in its invocation's authority. The
+/// reservation stays while the call runs, so that the handle is held at delivery only if no root
+/// of the new card was revoked and the scope was not cleared or replaced in between. Dropping it
+/// drops the reservation, as when the guest discards the call's result.
+pub struct ScopeHandleReservation {
+    number: u64,
+    _alive: Arc<()>,
+}
+
+#[derive(Clone)]
+struct ReservedScopeHandle {
+    root_card_ids: Vec<CardId>,
+    alive: std::sync::Weak<()>,
+}
+
+impl ReservedScopeHandle {
+    fn stands(&self) -> bool {
+        self.alive.strong_count() > 0
+    }
 }
 
 /// Whether the scope card the invocation was admitted with bounds its calls.
@@ -338,6 +363,7 @@ impl InvocationAuthority {
             self.admitted_surface = None;
         }
         self.interest = None;
+        self.reservations.clear();
         ScopeRemoval {
             card_removed,
             handles: std::mem::take(&mut self.handles).into_keys().collect(),
@@ -368,6 +394,13 @@ impl InvocationAuthority {
             .map(|(rep, _)| *rep)
             .collect::<HashSet<_>>();
         self.handles.retain(|rep, _| !handles.contains(rep));
+        self.reservations.retain(|_, reserved| {
+            reserved.stands()
+                && !reserved
+                    .root_card_ids
+                    .iter()
+                    .any(|root_id| revoked_card_ids.contains(root_id))
+        });
         ScopeRemoval {
             card_removed,
             handles,
@@ -387,6 +420,41 @@ impl InvocationAuthority {
     /// Records a wallet handle the guest holds for a card that depends on `root_card_ids`.
     pub fn hold_scope_handle(&mut self, rep: u32, root_card_ids: Vec<CardId>) {
         self.handles.insert(rep, root_card_ids);
+    }
+
+    /// Reserves the handle of a scope card that a `derive-scope` call derives from parents that
+    /// depend on `root_card_ids`. A revocation of one of the roots, and a cleared or replaced
+    /// scope, withdraw the reservation.
+    pub fn reserve_scope_handle(&mut self, root_card_ids: Vec<CardId>) -> ScopeHandleReservation {
+        self.reservations.retain(|_, reserved| reserved.stands());
+        let number = self.next_reservation;
+        self.next_reservation += 1;
+        let alive = Arc::new(());
+        self.reservations.insert(
+            number,
+            ReservedScopeHandle {
+                root_card_ids,
+                alive: Arc::downgrade(&alive),
+            },
+        );
+        ScopeHandleReservation {
+            number,
+            _alive: alive,
+        }
+    }
+
+    /// The root cards that the standing scope-handle reservations depend on.
+    pub fn reserved_root_card_ids(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.reservations
+            .values()
+            .filter(|reserved| reserved.stands())
+            .flat_map(|reserved| reserved.root_card_ids.iter().copied())
+    }
+
+    /// Takes the reservation of a scope-card handle at its delivery. Returns whether it still
+    /// stands, so that the handle is held.
+    pub fn take_scope_handle_reservation(&mut self, reservation: ScopeHandleReservation) -> bool {
+        self.reservations.remove(&reservation.number).is_some()
     }
 
     /// Forgets a wallet handle the guest dropped or the host took back.
@@ -1206,5 +1274,88 @@ mod tests {
         assert_eq!(removal.handles, HashSet::from([7, 11]));
         assert!(authority.admitted_scope_card().is_none());
         assert!(authority.handles.is_empty());
+    }
+
+    #[test]
+    fn a_scope_handle_reservation_stands_until_its_delivery_takes_it() {
+        let root = CardId(uuid::Uuid::from_u128(1));
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let reservation = authority.reserve_scope_handle(vec![root]);
+        let number = reservation.number;
+        assert_eq!(
+            authority.reserved_root_card_ids().collect::<Vec<_>>(),
+            vec![root],
+            "a standing reservation's roots are matched against revocations"
+        );
+
+        let removal = authority.remove_scope_for_revoked_roots(&[CardId(uuid::Uuid::from_u128(2))]);
+        assert!(!removal.card_removed);
+        assert!(
+            authority.take_scope_handle_reservation(reservation),
+            "an unrelated revocation keeps the reservation"
+        );
+        assert!(
+            !authority.reservations.contains_key(&number),
+            "the delivery takes the reservation"
+        );
+    }
+
+    #[test]
+    fn a_revoked_root_withdraws_only_the_reservations_that_depend_on_it() {
+        let revoked_root = CardId(uuid::Uuid::from_u128(1));
+        let unrelated_root = CardId(uuid::Uuid::from_u128(2));
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(scope_card(vec![revoked_root])), Vec::new(), None);
+        let dependent = authority.reserve_scope_handle(vec![revoked_root, unrelated_root]);
+        let independent = authority.reserve_scope_handle(vec![unrelated_root]);
+
+        let _ = authority.remove_scope_for_revoked_roots(&[revoked_root]);
+        assert!(
+            !authority.take_scope_handle_reservation(dependent),
+            "a reservation whose card depends on a revoked root is withdrawn"
+        );
+        assert!(
+            authority.take_scope_handle_reservation(independent),
+            "a reservation whose roots stay live stands"
+        );
+    }
+
+    #[test]
+    fn a_cleared_or_replaced_scope_withdraws_every_reservation() {
+        let root = CardId(uuid::Uuid::from_u128(1));
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let cleared = authority.reserve_scope_handle(vec![root]);
+        let _ = authority.clear_scope();
+        assert!(!authority.take_scope_handle_reservation(cleared));
+
+        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let replaced = authority.reserve_scope_handle(vec![root]);
+        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        assert!(!authority.take_scope_handle_reservation(replaced));
+    }
+
+    #[test]
+    fn a_dropped_reservation_is_removed_and_never_taken() {
+        let root = CardId(uuid::Uuid::from_u128(1));
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let dropped = authority.reserve_scope_handle(vec![root]);
+        let number = dropped.number;
+        drop(dropped);
+        assert_eq!(
+            authority.reserved_root_card_ids().count(),
+            0,
+            "a dropped reservation's roots are not matched"
+        );
+
+        let kept = authority.reserve_scope_handle(vec![root]);
+        assert!(
+            !authority.reservations.contains_key(&number),
+            "the next reservation removes a dropped one"
+        );
+        assert_ne!(kept.number, number, "a reservation number is never reused");
+        assert!(authority.take_scope_handle_reservation(kept));
     }
 }

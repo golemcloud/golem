@@ -542,7 +542,7 @@ export class ToolCommand {
             ),
           )
         : undefined
-      yield* Effect.try({
+      yield* Effect.tryPromise({
         try: () =>
           rpc.invoke(
             [...command.path],
@@ -772,7 +772,7 @@ export class DynamicToolClient {
             Stream.map(stdin, (value) => ({ tag: "ok" as const, val: value })),
           )
         : undefined
-      yield* Effect.try({
+      yield* Effect.tryPromise({
         try: () =>
           rpc.invoke([...path], input, source ? host.createStdinFromStream(source) : undefined),
         catch: (cause) =>
@@ -792,8 +792,8 @@ export const getAllToolTypes = (): Effect.Effect<
 > =>
   Effect.gen(function* () {
     const host = yield* ToolClient
-    return yield* Effect.try({
-      try: () => host.getAllTools().map((registered) => new ToolType(registered)),
+    return yield* Effect.tryPromise({
+      try: async () => (await host.getAllTools()).map((registered) => new ToolType(registered)),
       catch: (cause) => new ToolReflectionError("discovery", cause),
     })
   })
@@ -804,9 +804,9 @@ export const getToolType = (
 ): Effect.Effect<ToolType | undefined, ToolReflectionError, ToolClient> =>
   Effect.gen(function* () {
     const host = yield* ToolClient
-    return yield* Effect.try({
-      try: () => {
-        const registered = host.getTool(name)
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const registered = await host.getTool(name)
         return registered ? new ToolType(registered) : undefined
       },
       catch: (cause) => new ToolReflectionError("discovery", cause),

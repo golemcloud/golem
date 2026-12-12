@@ -364,14 +364,14 @@ export class ToolCommand {
   }
 
   /** Admit a fire-and-forget invocation without output attachments. */
-  triggerValue(input: SchemaValue, stdin?: ToolInputStream): void {
+  async triggerValue(input: SchemaValue, stdin?: ToolInputStream): Promise<void> {
     if (this.stdout?.required || this.stderr?.required)
       throw new TypeError('Command requires caller-readable output');
     if (this.stdin?.required && !stdin) throw new TypeError('Command requires stdin');
     const encoded = typedSchemaValueToWit(this.inputValue(input));
     try {
       const rpc = ToolRpc.create(this.toolName);
-      rpc.invoke(
+      await rpc.invoke(
         [...this.path],
         encoded,
         stdin ? createStdinFromStream(byteItems(stdin)) : undefined,
@@ -382,8 +382,8 @@ export class ToolCommand {
   }
 
   /** Admit a fire-and-forget invocation from canonical JSON. */
-  triggerJson(input: JsonValue, stdin?: ToolInputStream): void {
-    this.triggerValue(this.packJson(input), stdin);
+  async triggerJson(input: JsonValue, stdin?: ToolInputStream): Promise<void> {
+    return this.triggerValue(this.packJson(input), stdin);
   }
 
   private mapFailure(error: unknown): unknown {
@@ -526,13 +526,13 @@ export interface ReflectedToolClient {
 }
 
 /** List the current accessible tools. */
-export function getAllToolTypes(): ToolType[] {
-  return getAllTools().map((registered) => new ToolType(registered));
+export async function getAllToolTypes(): Promise<ToolType[]> {
+  return (await getAllTools()).map((registered) => new ToolType(registered));
 }
 
 /** Look up one accessible tool; missing and inaccessible are indistinguishable. */
-export function getToolType(name: string): ToolType | undefined {
-  const tool = getTool(name);
+export async function getToolType(name: string): Promise<ToolType | undefined> {
+  const tool = await getTool(name);
   return tool === undefined ? undefined : new ToolType(tool);
 }
 
@@ -567,10 +567,18 @@ export class DynamicToolClient {
     return started.result;
   }
 
-  trigger(path: readonly string[], input: TypedSchemaValue, stdin?: ToolInputStream): void {
+  async trigger(
+    path: readonly string[],
+    input: TypedSchemaValue,
+    stdin?: ToolInputStream,
+  ): Promise<void> {
     const encoded = typedSchemaValueToWit(input);
     const rpc = ToolRpc.create(this.name);
-    rpc.invoke([...path], encoded, stdin ? createStdinFromStream(byteItems(stdin)) : undefined);
+    await rpc.invoke(
+      [...path],
+      encoded,
+      stdin ? createStdinFromStream(byteItems(stdin)) : undefined,
+    );
   }
 }
 

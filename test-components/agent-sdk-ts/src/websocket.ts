@@ -39,13 +39,13 @@ export const WebSocketTestImpl = WebSocketTest.implement({
         async replaceLost({ url }) {
             const old = this.connection;
             if (!old) throw new Error('connection not initialized');
-            try { old.send('must-not-send'); throw new Error('expected session loss'); }
+            try { await old.send('must-not-send'); throw new Error('expected session loss'); }
             catch (error) {
                 if (!(error instanceof WebsocketError) || error.tag !== 'session-lost') throw error;
             }
             const connection = await connectWebsocket(url, { reconstructionPolicy: 'report-connection-loss' });
             this.connection = connection;
-            connection.send('initialize-new');
+            await connection.send('initialize-new');
             const message = await connection.receive();
             if (message.tag !== 'text') throw new Error('expected text greeting');
             return message.val;

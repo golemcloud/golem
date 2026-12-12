@@ -16,9 +16,7 @@ use uuid::Uuid;
 
 use golem_common::model::InvocationId;
 
-use crate::durable_host::blobstore::{
-    BlobProviderOperation, await_blob_provider, classify_blob_store_error,
-};
+use crate::durable_host::blobstore::classify_blob_store_error;
 use crate::durable_host::durability::HostFailureKind;
 use crate::services::blob_store::{
     BlobMutationFailure, BlobMutationFailureCause, BlobStoreError, BlobStoreMutation,
@@ -29,7 +27,6 @@ use crate::worker::entity_invocation::{RetainedEntityStore, await_component_enti
 use crate::worker::entity_slot::{EntitySlot, EntitySlotRegistration};
 use anyhow::Error;
 use async_trait::async_trait;
-use golem_common::model::InterruptKind;
 use golem_common::model::component::ComponentId;
 use golem_common::model::entity::{
     EntityActivation, EntityActivationPolicy, EntityInvocationId, EntityInvocationScope,
@@ -2457,183 +2454,6 @@ async fn lost_write_task_retains_owned_health_and_notifies_admission() {
 #[test_r::timeout("30s")]
 async fn lost_copy_task_retains_owned_health_and_notifies_admission() {
     lost_mutation_task_retains_health(true).await;
-}
-
-async fn entered_mutation_settles_after_stop(copy: bool, fail: bool) {
-    let storage = Arc::new(FailingPutBlobStorage::new());
-    let blob_store = DefaultBlobStoreService::new(storage.clone());
-    let environment_id = EnvironmentId::new();
-    let limits = unlimited_limits();
-    limits.set_available_blob_storage_bytes(10);
-    blob_store
-        .create_container(environment_id, "container".to_string())
-        .await
-        .unwrap();
-    blob_store
-        .write_data(
-            limits.clone(),
-            environment_id,
-            "container",
-            "source",
-            &[1, 3, 5, 7],
-        )
-        .await
-        .unwrap();
-    blob_store
-        .write_data(
-            limits.clone(),
-            environment_id,
-            "container",
-            "destination",
-            &[9],
-        )
-        .await
-        .unwrap();
-    assert_eq!(limits.blob_storage_delta_for_test(), 5);
-
-    if copy {
-        storage.block_next_copy.store(true, Ordering::Release);
-        storage.fail_next_copy.store(fail, Ordering::Release);
-    } else {
-        storage.block_next_put();
-        storage.fail_next_put.store(fail, Ordering::Release);
-    }
-    let provider = async {
-        if copy {
-            blob_store
-                .copy_object(
-                    limits.clone(),
-                    environment_id,
-                    "container".to_string(),
-                    "source".to_string(),
-                    "container".to_string(),
-                    "destination".to_string(),
-                )
-                .await
-        } else {
-            blob_store
-                .write_data(
-                    limits.clone(),
-                    environment_id,
-                    "container",
-                    "destination",
-                    &[1, 3, 5, 7],
-                )
-                .await
-        }
-    };
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let mut mutation = std::pin::pin!(await_blob_provider(
-        BlobProviderOperation::Mutation,
-        async { stopped.await.unwrap() },
-        provider,
-    ));
-    assert!(futures::poll!(&mut mutation).is_pending());
-    // put/copy is now Pending, after the production service reserved the growth.
-    storage.wait_for_blocked_put().await;
-    assert_eq!(limits.blob_storage_delta_for_test(), 8);
-    let mut competing = std::pin::pin!(blob_store.write_data(
-        limits.clone(),
-        environment_id,
-        "container",
-        "competing",
-        &[2, 4, 6],
-    ));
-    assert!(futures::poll!(&mut competing).is_pending());
-
-    stop.send(InterruptKind::Suspend(
-        golem_common::model::Timestamp::now_utc(),
-    ))
-    .unwrap();
-    assert!(
-        futures::poll!(&mut mutation).is_pending(),
-        "interruption dropped an entered {} with three reserved bytes while the backend was still Pending",
-        if copy { "copy" } else { "write" },
-    );
-    assert!(
-        futures::poll!(&mut competing).is_pending(),
-        "the environment lock must survive stop"
-    );
-    assert_eq!(limits.blob_storage_delta_for_test(), 8);
-    assert_eq!(
-        blob_store
-            .get_data(
-                environment_id,
-                "container".to_string(),
-                "destination".to_string(),
-                0,
-                0
-            )
-            .await
-            .unwrap(),
-        [9]
-    );
-
-    storage.release_blocked_put();
-    let settled = mutation.await.unwrap();
-    if fail {
-        assert!(matches!(settled, Err(BlobStoreError::TransientBackend(_))));
-        assert_eq!(limits.blob_storage_delta_for_test(), 5);
-        assert_eq!(competing.await.unwrap().bytes_delta, 3);
-        assert_eq!(
-            blob_store
-                .get_data(
-                    environment_id,
-                    "container".to_string(),
-                    "destination".to_string(),
-                    0,
-                    0
-                )
-                .await
-                .unwrap(),
-            [9]
-        );
-    } else {
-        assert_eq!(settled.unwrap().bytes_delta, 3);
-        assert_eq!(limits.blob_storage_delta_for_test(), 8);
-        assert!(matches!(
-            competing.await,
-            Err(BlobStoreError::LimitExceeded(_))
-        ));
-        assert_eq!(
-            blob_store
-                .get_data(
-                    environment_id,
-                    "container".to_string(),
-                    "destination".to_string(),
-                    0,
-                    3
-                )
-                .await
-                .unwrap(),
-            [1, 3, 5, 7]
-        );
-    }
-    assert_eq!(limits.blob_storage_delta_for_test(), 8);
-}
-
-#[test]
-#[test_r::timeout("30s")]
-async fn entered_write_settles_after_stop() {
-    entered_mutation_settles_after_stop(false, false).await;
-}
-
-#[test]
-#[test_r::timeout("30s")]
-async fn entered_write_failure_refunds_after_stop() {
-    entered_mutation_settles_after_stop(false, true).await;
-}
-
-#[test]
-#[test_r::timeout("30s")]
-async fn entered_copy_settles_after_stop() {
-    entered_mutation_settles_after_stop(true, false).await;
-}
-
-#[test]
-#[test_r::timeout("30s")]
-async fn entered_copy_failure_refunds_after_stop() {
-    entered_mutation_settles_after_stop(true, true).await;
 }
 
 #[test]

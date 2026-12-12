@@ -46,7 +46,7 @@ remote tool failures.
 ```rust,ignore
 use golem_rust::agentic::reflection::get_tool_type;
 
-let command = get_tool_type("weather")?.command(&["forecast"])?;
+let command = get_tool_type("weather").await?.command(&["forecast"])?;
 let result = command
     .invoke_json(&serde_json::json!({ "city": "Budapest" }))
     .await?;

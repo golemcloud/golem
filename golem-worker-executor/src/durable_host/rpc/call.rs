@@ -30,7 +30,7 @@ use crate::durable_host::concurrent::{
     DeferredCallReplayOutcome, DurableCallSession, HostInternalCallOwner,
     reserve_invocation_id_before_await,
 };
-use crate::durable_host::permissions::resolve_invocation_scope_card;
+use crate::durable_host::permissions::LentScopeHandle;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::services::rpc::RpcError as InternalRpcError;
@@ -130,7 +130,7 @@ struct RpcCallRequest<SpanBuilder> {
     target: golem_common::model::card::PermissionTarget,
     span_started: SpanBuilder,
     call_target: RpcCallTarget,
-    scope_card: Option<ScopeCard>,
+    lent: Option<LentScopeHandle>,
     streaming_origin: Option<StreamInvocationId>,
 }
 
@@ -148,6 +148,9 @@ where
     Pair: HostPayloadPair<Req = HostRequestGolemRpcInvoke>,
 {
     reserve_invocation_id_before_await(accessor, accessor.getter())?;
+    accessor
+        .with(|mut access| access.get().await_quota_snapshots(&input))
+        .await;
     let request = accessor.with(|mut access| {
         rpc_call_request(access.get(), this, kind, method_name, input, scope_card)
     })?;
@@ -160,11 +163,15 @@ where
         target,
         span_started,
         call_target,
-        scope_card,
+        lent,
         streaming_origin,
     } = request;
 
+    // A live call that lends a scope card decides the lend with its target permission, and its
+    // `Start` records the outcome: a refusal as the denial, an allowed lend as the lent card.
+    let scope_card = lent.as_ref().map(|lent| lent.card().clone());
     let (permission_check, decision) = AccessPermissionCheck::new(Ok(vec![target]));
+    let permission_check = permission_check.lending(lent);
     // A tool body that returned before this call finished parks the call's replay; its recorded
     // preparation child is then claimed as an abandoned subtree.
     let parks_incomplete_replay = prepared.is_ephemeral()
@@ -240,7 +247,8 @@ where
 }
 
 /// Validates the request and captures what the call needs after its first await. An invalid
-/// request is the guest's error; the call then has no `Start`.
+/// request is the guest's error; the call then has no `Start`. A handle that names no scope card
+/// is invalid; whether the scope card may be lent is decided when the call starts.
 fn rpc_call_request<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     this: &Resource<WasmRpcEntry>,
@@ -260,9 +268,9 @@ fn rpc_call_request<Ctx: WorkerCtx>(
         RpcError,
     >,
 > {
-    let scope_card = match scope_card {
-        Some(handle) => match resolve_invocation_scope_card(ctx, &handle) {
-            Ok(card) => Some(card),
+    let lent = match scope_card {
+        Some(handle) => match LentScopeHandle::capture(ctx, &handle) {
+            Ok(lent) => Some(lent),
             Err(details) => {
                 discard_owned_rpc_input(input, ctx);
                 return Ok(Err(RpcError::Denied(details)));
@@ -301,7 +309,7 @@ fn rpc_call_request<Ctx: WorkerCtx>(
         target,
         span_started,
         call_target,
-        scope_card,
+        lent,
         streaming_origin,
     }))
 }

@@ -896,8 +896,7 @@ use crate::model::entity::{EntityCallMode, ToolInputDecodeFailure};
 use crate::model::environment::EnvironmentId;
 use crate::model::invocation_context::{AttributeValue, SpanId};
 use crate::model::oplog::host_functions::{
-    GolemPermissionsDerivePersist, GolemPermissionsInstallChildPersist,
-    GolemPermissionsInstallTransfer, HostFunctionName,
+    GolemPermissionsDerivePersist, GolemPermissionsInstallTransfer, HostFunctionName,
 };
 use crate::model::oplog::payload::types::{
     SerializableDiscoveredTools, SerializableMcpImportDiscovery, SerializableToolDiscoverySnapshot,
@@ -927,7 +926,7 @@ use crate::model::oplog::{
     HostRequestMonotonicClockDuration, HostRequestMonotonicClockTimestamp, HostRequestNoInput,
     HostRequestP3HttpClientRequestBodyFrame, HostRequestP3HttpClientSend,
     HostRequestP3SocketsConnect, HostRequestP3SocketsUdpSend, HostRequestRandomBytes,
-    HostRequestSocketsTcpConnectPermissionCheck, HostResponse,
+    HostRequestSocketsTcpConnectPermissionCheck, HostResponse, HostResponseCacheAdmissionUnit,
     HostResponseCliEnvironmentGetEnvironment, HostResponseEntityInvocation,
     HostResponseGolemAgentAgentType, HostResponseGolemApiOplogChunk,
     HostResponseGolemApiOplogEntries, HostResponseGolemApiUnit,
@@ -966,26 +965,6 @@ use wasmtime_wasi::p2::bindings::sockets::network::IpAddress;
 use wasmtime_wasi_http::p2::bindings::http::types::{
     DnsErrorPayload, ErrorCode, FieldSizePayload, TlsAlertReceivedPayload,
 };
-
-#[test]
-fn installed_child_persistence_has_a_distinct_host_function_name() {
-    let function_name = HostFunctionName::GolemPermissionsInstallChildPersist;
-    assert_eq!(
-        GolemPermissionsInstallChildPersist::FQFN,
-        "golem::permissions::wallet::persist-installed-child-card"
-    );
-    assert_ne!(
-        GolemPermissionsInstallChildPersist::FQFN,
-        GolemPermissionsDerivePersist::FQFN
-    );
-    assert_eq!(
-        HostFunctionName::from(GolemPermissionsInstallChildPersist::FQFN),
-        function_name
-    );
-    let bytes = desert_rust::serialize_to_byte_vec(&function_name).unwrap();
-    let decoded: HostFunctionName = desert_rust::deserialize(&bytes).unwrap();
-    assert_eq!(decoded, function_name);
-}
 
 #[test]
 fn http_request_write_acknowledgements_roundtrip() {
@@ -1064,7 +1043,7 @@ fn card_transfer_has_a_distinct_host_function_name() {
     );
     assert_ne!(
         GolemPermissionsInstallTransfer::FQFN,
-        GolemPermissionsInstallChildPersist::FQFN
+        GolemPermissionsDerivePersist::FQFN
     );
     assert_eq!(
         HostFunctionName::from(GolemPermissionsInstallTransfer::FQFN),
@@ -1975,6 +1954,26 @@ fn p3_http_request_body_frame_host_request_roundtrips() {
 
 #[test]
 fn p3_keyvalue_cache_host_payload_pairs_roundtrip() {
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheGetAdmission>(
+        HostRequestKVCacheKey {
+            key: "cache-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheExistsAdmission>(
+        HostRequestKVCacheKey {
+            key: "exists-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheSetAdmission>(
+        HostRequestKVCacheKeyValueAndTtl {
+            key: "set-admission-key".to_string(),
+            length: 17,
+            ttl_ms: Some(73001),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueTypesIncomingValueConsumeAsync>(
         HostRequestNoInput {},
         HostResponseP3KeyvalueIncomingValueStream {
@@ -2009,17 +2008,36 @@ fn p3_keyvalue_cache_host_payload_pairs_roundtrip() {
         },
         HostResponseKVUnit { result: Ok(()) },
     );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheGetOrSetAdmission>(
+        HostRequestKVCacheKey {
+            key: "get-or-set-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheGetOrSet>(
         HostRequestKVCacheKey {
             key: "cache-key".to_string(),
         },
         HostResponseKVGet { result: Ok(None) },
     );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheDeleteAdmission>(
+        HostRequestKVCacheKey {
+            key: "delete-admission-key".to_string(),
+        },
+        HostResponseCacheAdmissionUnit {},
+    );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheDelete>(
         HostRequestKVCacheKey {
             key: "cache-key".to_string(),
         },
         HostResponseKVUnit { result: Ok(()) },
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheVacancyFillAdmission>(
+        HostRequestKVCacheKeyAndTtl {
+            key: "fill-admission-key".to_string(),
+            ttl_ms: Some(73_001),
+        },
+        HostResponseCacheAdmissionUnit {},
     );
     assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheVacancyFill>(
         HostRequestKVCacheKeyAndTtl {
@@ -2372,7 +2390,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
     use super::external_durable_stream::*;
     use super::{
         HostRequestDurableStreamAppend, HostRequestDurableStreamRead,
-        HostRequestDurableStreamReaderNew, HostRequestDurableStreamWriterNew,
+        HostRequestDurableStreamReaderOpen, HostRequestDurableStreamWriterOpen,
         HostResponseDurableStreamAppend, HostResponseDurableStreamRead,
         HostResponseDurableStreamResource,
     };
@@ -2389,7 +2407,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         },
         revision: Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL),
     });
-    let reader = HostRequestDurableStreamReaderNew {
+    let reader = HostRequestDurableStreamReaderOpen {
         options: DurableStreamReaderOptions {
             url: "https://streams.example/data".to_string(),
             mode: DurableStreamMode::Bytes,
@@ -2398,7 +2416,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         auth: auth.clone(),
     };
     let reader_id = reader.options.resource_id(reader.auth.as_ref()).unwrap();
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderNew>(
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderOpen>(
         reader.clone(),
         HostResponseDurableStreamResource {
             resource_id: reader_id.clone(),
@@ -2419,7 +2437,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         .resource_id(refused_reader.auth.as_ref())
         .unwrap();
     assert_ne!(refused_id, reader_id);
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderNew>(
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderOpen>(
         refused_reader,
         HostResponseDurableStreamResource {
             resource_id: refused_id,
@@ -2457,7 +2475,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         read, response,
     );
 
-    let writer = HostRequestDurableStreamWriterNew {
+    let writer = HostRequestDurableStreamWriterOpen {
         options: DurableStreamWriterOptions {
             url: "https://streams.example/data".to_string(),
             content_type: "application/json".to_string(),
@@ -2468,7 +2486,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         auth,
     };
     let writer_id = writer.options.resource_id(writer.auth.as_ref()).unwrap();
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamWriterNew>(
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamWriterOpen>(
         writer.clone(),
         HostResponseDurableStreamResource {
             resource_id: writer_id.clone(),

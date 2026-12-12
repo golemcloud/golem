@@ -78,51 +78,59 @@ fn counter_input() -> @types.SchemaValueTree {
 
 ///|
 test "upsert connects through the host upsert" {
-  fresh_rpc_host()
-  let client = AgentClient::upsert("Counter", counter_input())
-  assert_eq(client.agent_type_name, "Counter")
-  inspect(rpc_host_calls(), content="upsert Counter nodes=2 root=1")
-  client.drop()
-  assert_eq(rpc_host_drops(), 1)
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    let client = AgentClient::upsert("Counter", counter_input())
+    assert_eq(client.agent_type_name, "Counter")
+    inspect(rpc_host_calls(), content="upsert Counter nodes=2 root=1")
+    client.drop()
+    assert_eq(rpc_host_drops(), 1)
+  })
 }
 
 ///|
 test "upsert raises the typed host error" {
-  fresh_rpc_host()
-  set_rpc_host_error(DENIED)
-  try AgentClient::upsert("Counter", counter_input()) catch {
-    @agentHost.RpcError::Denied(message) =>
-      inspect(message, content="denied by the host")
-    error => fail("expected denied, got \{Repr(error)}")
-  } noraise {
-    _ => fail("expected the upsert to fail")
-  }
-  assert_eq(rpc_host_drops(), 0)
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    set_rpc_host_error(DENIED)
+    try AgentClient::upsert("Counter", counter_input()) catch {
+      @agentHost.RpcError::Denied(message) =>
+        inspect(message, content="denied by the host")
+      error => fail("expected denied, got \{Repr(error)}")
+    } noraise {
+      _ => fail("expected the upsert to fail")
+    }
+    assert_eq(rpc_host_drops(), 0)
+  })
 }
 
 ///|
 test "get_by_id passes the typed agent ID to the host" {
-  fresh_rpc_host()
-  let client = AgentClient::get_by_id("Counter", host_agent_id)
-  inspect(
-    rpc_host_calls(),
-    content="get-by-id Counter 00000000-0000-002a-0000-000000000011",
-  )
-  client.drop()
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    let client = AgentClient::get_by_id("Counter", host_agent_id)
+    inspect(
+      rpc_host_calls(),
+      content="get-by-id Counter 00000000-0000-002a-0000-000000000011",
+    )
+    client.drop()
+  })
 }
 
 ///|
 test "get_by_id of an unknown or wrong-type ID raises not-found" {
-  fresh_rpc_host()
-  set_rpc_host_error(NOT_FOUND)
-  try AgentClient::get_by_id("Counter", host_agent_id) catch {
-    @agentHost.RpcError::NotFound(message) =>
-      inspect(message, content="no agent of the type has the ID")
-    error => fail("expected not-found, got \{Repr(error)}")
-  } noraise {
-    _ => fail("expected the lookup to fail")
-  }
-  assert_eq(rpc_host_drops(), 0)
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    set_rpc_host_error(NOT_FOUND)
+    try AgentClient::get_by_id("Counter", host_agent_id) catch {
+      @agentHost.RpcError::NotFound(message) =>
+        inspect(message, content="no agent of the type has the ID")
+      error => fail("expected not-found, got \{Repr(error)}")
+    } noraise {
+      _ => fail("expected the lookup to fail")
+    }
+    assert_eq(rpc_host_drops(), 0)
+  })
 }
 
 ///|
@@ -184,75 +192,81 @@ test "keyed create of a current key raises the typed conflict" {
 
 ///|
 test "agent_id calls the host agent-id method and returns the typed ID" {
-  fresh_rpc_host()
-  let client = AgentClient::upsert("Counter", counter_input())
-  let mut id = None
-  @test_support.run_async(async fn() { id = Some(client.agent_id()) })
-  assert_eq(id, Some(host_agent_id))
-  inspect(
-    rpc_host_calls(),
-    content=(
-      #|upsert Counter nodes=2 root=1
-      #|agent-id
-    ),
-  )
-  client.drop()
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    let client = AgentClient::upsert("Counter", counter_input())
+    assert_eq(client.agent_id(), host_agent_id)
+    inspect(
+      rpc_host_calls(),
+      content=(
+        #|upsert Counter nodes=2 root=1
+        #|agent-id
+      ),
+    )
+    client.drop()
+  })
 }
 
 ///|
 test "self binding checks the type of the bound ID without creation" {
-  fresh_rpc_host()
-  let client = AgentClient::bind_self("Counter")
-  assert_eq(client.agent_type_name, "Counter")
-  inspect(
-    rpc_host_calls(),
-    content=(
-      #|bind-self
-      #|get-agent-type-by-agent-id 00000000-0000-002a-0000-000000000011
-    ),
-  )
-  assert_eq(rpc_host_drops(), 0)
-  client.drop()
-  assert_eq(rpc_host_drops(), 1)
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    let client = AgentClient::bind_self("Counter")
+    assert_eq(client.agent_type_name, "Counter")
+    inspect(
+      rpc_host_calls(),
+      content=(
+        #|bind-self
+        #|get-agent-type-by-agent-id 00000000-0000-002a-0000-000000000011
+      ),
+    )
+    assert_eq(rpc_host_drops(), 0)
+    client.drop()
+    assert_eq(rpc_host_drops(), 1)
+  })
 }
 
 ///|
 test "self binding refuses wrong types and releases the resource" {
-  fresh_rpc_host()
-  try AgentClient::bind_self("Other") catch {
-    @common.AgentError::InvalidType(message) =>
-      assert_eq(message, "self binding expects Other, identity is Counter")
-    _ => fail("expected invalid-type")
-  } noraise {
-    _ => fail("expected refusal")
-  }
-  assert_eq(rpc_host_drops(), 1)
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    try AgentClient::bind_self("Other") catch {
+      @common.AgentError::InvalidType(message) =>
+        assert_eq(message, "self binding expects Other, identity is Counter")
+      _ => fail("expected invalid-type")
+    } noraise {
+      _ => fail("expected refusal")
+    }
+    assert_eq(rpc_host_drops(), 1)
+  })
 }
 
 ///|
 test "self binding propagates an unknown type and host refusal without leaking" {
-  fresh_rpc_host()
-  set_rpc_host_unknown_self_type()
-  try AgentClient::bind_self("Counter") catch {
-    @common.AgentError::InvalidAgentId(message) =>
-      assert_eq(
-        message, "self binding returned an agent ID of no deployed agent type: 00000000-0000-002a-0000-000000000011",
-      )
-    _ => fail("expected invalid-agent-id")
-  } noraise {
-    _ => fail("expected refusal")
-  }
-  assert_eq(rpc_host_drops(), 1)
-  fresh_rpc_host()
-  set_rpc_host_error(DENIED)
-  try AgentClient::bind_self("Counter") catch {
-    @agentHost.RpcError::Denied(message) =>
-      assert_eq(message, "denied by the host")
-    _ => fail("expected denied")
-  } noraise {
-    _ => fail("expected refusal")
-  }
-  assert_eq(rpc_host_drops(), 0)
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    set_rpc_host_unknown_self_type()
+    try AgentClient::bind_self("Counter") catch {
+      @common.AgentError::InvalidAgentId(message) =>
+        assert_eq(
+          message, "self binding returned an agent ID of no deployed agent type: 00000000-0000-002a-0000-000000000011",
+        )
+      _ => fail("expected invalid-agent-id")
+    } noraise {
+      _ => fail("expected refusal")
+    }
+    assert_eq(rpc_host_drops(), 1)
+    fresh_rpc_host()
+    set_rpc_host_error(DENIED)
+    try AgentClient::bind_self("Counter") catch {
+      @agentHost.RpcError::Denied(message) =>
+        assert_eq(message, "denied by the host")
+      _ => fail("expected denied")
+    } noraise {
+      _ => fail("expected refusal")
+    }
+    assert_eq(rpc_host_drops(), 0)
+  })
 }
 
 ///|

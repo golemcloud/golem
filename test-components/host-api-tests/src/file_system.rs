@@ -111,7 +111,7 @@ pub trait FileSystem {
     fn remove_directory(&self, path: String) -> Result<(), String>;
     fn remove_file(&self, path: String) -> Result<(), String>;
     fn rename_file(&self, source: String, destination: String) -> Result<(), String>;
-    fn create_release_promise(&self) -> PromiseId;
+    async fn create_release_promise(&self) -> PromiseId;
     fn write_after_promise(
         &self,
         path: String,
@@ -310,8 +310,8 @@ impl FileSystem for FileSystemImpl {
         fs::rename(source, destination).map_err(|err| err.to_string())
     }
 
-    fn create_release_promise(&self) -> PromiseId {
-        create_promise()
+    async fn create_release_promise(&self) -> PromiseId {
+        create_promise().await
     }
 
     fn write_after_promise(

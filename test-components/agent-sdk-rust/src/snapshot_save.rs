@@ -41,13 +41,14 @@ impl SnapshotSaveProbe for SnapshotSaveProbeImpl {
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         match self.mode.as_str() {
             "write" => {
-                let _ = create_promise();
+                let _ = create_promise().await;
             }
             "http" => {
                 let _ = wasi_fetch::Client::new().get(&self.peer).send().await;
             }
             "rpc" => {
                 let _ = ReadonlyAgentClient::upsert(self.peer.clone())
+                    .await
                     .increment()
                     .await;
             }

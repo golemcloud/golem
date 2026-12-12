@@ -50,8 +50,8 @@ use crate::durable_host::durability::{
     ClassifiedHostError, CustomBeginLifecycle, CustomInvocationScope, DurabilityHost,
     DurableCallTrapContext, DurableCallTrapError, DurableExecutionState, GuestTaskContext,
     HostFailureKind, InFunctionRetryController, InFunctionRetryHost, InternalRetryResult,
-    SemanticTrapRetryOverride, TaskRetryContext, TerminalCallError, mark_durable_call_trap_context,
-    semantic_trap_retry_override_error, try_trigger_host_trap_retry,
+    TaskRetryContext, TerminalCallError, mark_durable_call_trap_context,
+    try_trigger_host_trap_retry,
 };
 use crate::durable_host::durable_session::DroppedDurableInput;
 use crate::durable_host::replay_state::{ReplayState, ReplayToLiveRole};
@@ -97,6 +97,9 @@ pub(crate) use demand_stream::*;
 pub(super) use drop_events::tests::{cleanup_recorder, cleanup_recorder_for_store};
 pub use drop_events::*;
 pub use replay::*;
+
+#[cfg(test)]
+pub(super) use tests::{InMemoryOplog, live_delivery_token};
 
 #[cfg(test)]
 mod tests;

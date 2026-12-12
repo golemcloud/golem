@@ -1191,8 +1191,8 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
 
 /// Runs `matrix_parallel_permission_issuance` under `first`. While both issuer bodies hold
 /// their derivation in the card service, the card is queued for install; the body that
-/// derives second records its derivation and is held at its completion until the other
-/// derivation is recorded too.
+/// derives second records its derivation and audit and is held before its derivation returns
+/// to the guest until the other derivation is recorded too.
 async fn issue_while_installing(
     executor: &TestWorkerExecutor,
     cards: &CountingCards,
@@ -1256,13 +1256,14 @@ async fn issue_while_installing(
         assert_eq!(starts.len(), 2);
         assert_eq!(starts[0], first_start);
         let second_start = starts[1];
-        // Hold the terminal of the body that derives second until the other derivation is
-        // recorded. Otherwise the caller can observe this body's result before the other
-        // derivation ends, and replay then cannot end that derivation while the restart below
-        // holds this body at its audit lookup. The other body waits in the card service, so only
-        // this body can complete first.
-        let mut second_completion = executor
-            .gate_next_live_entity_body_completion(&worker.agent_id, PERMISSION_ISSUER_TOOL);
+        // Hold the body that derives second after its audit, before its derivation returns to
+        // the guest, until the other derivation is recorded. The body's first guest-observed
+        // delivery after its audit must follow the other derivation: otherwise that delivery is
+        // recorded before the other derivation ends, and replay then cannot end that derivation
+        // while the restart below holds this body at its audit lookup. The other body waits in
+        // the card service, so only this body can reach its audit first.
+        let (second_audited, release_second_audited) =
+            executor.gate_after_live_runtime_card_audit(&worker.agent_id, second_start);
         cards.release[1].add_permits(1);
         let agent_id = &worker.agent_id;
         poll_until(
@@ -1286,10 +1287,10 @@ async fn issue_while_installing(
         .await?;
         within(
             CALL_TIMEOUT,
-            "the completion of the second issuer body",
-            second_completion.entered(),
+            "the audited second card derivation",
+            second_audited,
         )
-        .await?;
+        .await??;
         cards.release[0].add_permits(1);
         poll_until(
             CALL_TIMEOUT,
@@ -1308,7 +1309,7 @@ async fn issue_while_installing(
             },
         )
         .await?;
-        second_completion.release();
+        release_second_audited.send(()).unwrap();
         anyhow::Ok(IssuedDerivations {
             first_derive_start: first_start,
             second_derive_start: second_start,

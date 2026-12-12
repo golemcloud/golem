@@ -135,13 +135,13 @@ fn compile_guest_durable_agent() {
     std::fs::write(
         package_dir.join("bigint-fixture.ts"),
         r#"import { GuestAgent } from './guest-agent-guest-client';
-const client = GuestAgent.upsert('example', ['label'], undefined, new Map(), { seconds: 1767225600n, nanoseconds: 0 }, 18446744073709551615n);
+const client = await GuestAgent.upsert('example', ['label'], undefined, new Map(), { seconds: 1767225600n, nanoseconds: 0 }, 18446744073709551615n);
 const output: Promise<bigint> = client.read();
 const id = client.agentId();
 async function created(): Promise<void> {
   const keyed: GuestAgent = await GuestAgent.create('example', [], undefined, new Map(), { seconds: 0n, nanoseconds: 0 }, 1n, { keyed: true, config: { limits: { maximum: 5n } }, env: { MODE: 'test' } });
   const fresh: GuestAgent = await GuestAgent.create('example', [], undefined, new Map(), { seconds: 0n, nanoseconds: 0 }, 1n);
-  const found: GuestAgent = GuestAgent.getById(await keyed.agentId());
+  const found: GuestAgent = await GuestAgent.getById(await keyed.agentId());
   // @ts-expect-error config values are typed by the config path
   await GuestAgent.create('example', [], undefined, new Map(), { seconds: 0n, nanoseconds: 0 }, 1n, { config: { limits: { maximum: 'x' } } });
   void [fresh, found];
@@ -225,7 +225,7 @@ fn guest_native_streams_compile() {
 import { guest as base } from '@golemcloud/golem-ts-sdk';
 import { GuestStreamingAgent } from './guest-streaming-agent-guest-client';
 async function exercise() {
-  const client = GuestStreamingAgent.upsert('native');
+  const client = await GuestStreamingAgent.upsert('native');
   const items = base.AgentStream.from([{ label: 'root', children: [] }]);
   const nested = await client.nested(base.AgentStream.from([items]));
   await client.nested(nested); // unread direct forwarding
@@ -317,9 +317,9 @@ fn guest_trailing_optional_parameters_and_sdk_results_compile() {
 import { bridge as base } from '@golemcloud/golem-ts-sdk';
 import { OptionalAgent } from './optional-agent-guest-client';
 async function exercise() {
-  const client = OptionalAgent.upsert('name');
-  OptionalAgent.upsert('name', 'nick');
-  OptionalAgent.upsert('name', undefined, 3);
+  const client = await OptionalAgent.upsert('name');
+  await OptionalAgent.upsert('name', 'nick');
+  await OptionalAgent.upsert('name', undefined, 3);
   const found: base.Result<bigint, string> = await client.lookup(undefined, 1);
   if (found.tag === 'ok') { const value: bigint = found.val; void value; }
   const isOk: boolean = found.isOk();
@@ -409,7 +409,7 @@ fn guest_named_nested_and_unit_results_compile() {
 import { bridge as base } from '@golemcloud/golem-ts-sdk';
 import { OutcomeAgent } from './outcome-agent-guest-client';
 async function exercise() {
-  const client = OutcomeAgent.upsert('name');
+  const client = await OutcomeAgent.upsert('name');
   const named: base.Result<number, string> = await client.named(base.Result.ok(1));
   const nested = await client.nested();
   if (nested !== undefined && nested.tag === 'done') {
@@ -479,7 +479,7 @@ export const bridge = {{
                 r#"import assert from 'node:assert/strict';
 import { JsonAgent } from './json-agent-guest-client.js';
 import { setResponse } from './guest-runtime.mjs';
-const client = JsonAgent.upsert({ initial: true });
+const client = await JsonAgent.upsert({ initial: true });
 for (const value of [{ b: [1, null, { x: 'y' }], a: 1.5 }, [null, false], null, 'text', 3.5, true]) {
   assert.deepEqual(await client.echo(value), value);
   const nested = { payload: value, maybe: value, items: [value] };
@@ -549,7 +549,7 @@ import { bridge as base } from '@golemcloud/golem-ts-sdk';
 import { UuidAgent } from './uuid-agent-guest-client';
 async function exercise() {
   const id: base.Uuid = base.Uuid.parse('dd00721b-3329-4621-a01d-c71f02cd78c6');
-  const client = UuidAgent.upsert(id);
+  const client = await UuidAgent.upsert(id);
   const echoed: base.Uuid = await client.echo(id);
   const nested = await client.nested({ id, maybe: undefined, ids: [id] });
   const nestedId: base.Uuid = nested.id;
@@ -1038,21 +1038,18 @@ fn guest_durable_generation_uses_sdk_runtime_surface() {
     assert!(!package.contains("@golemcloud/golem-ts-bridge"));
     assert!(!source.contains("configure("));
     assert!(!source.contains("base.createAgent"));
-    assert!(source.contains("static upsert("));
+    assert!(source.contains("static async upsert("));
     assert!(source.contains("static async create("));
-    assert!(source.contains("static getById("));
-    assert!(!source.contains("static async getById("));
-    assert!(
-        source.contains(
-            "const resolved = base.upsertRemoteAgent(\"GuestAgent\", constructorPayload);"
-        )
-    );
+    assert!(source.contains("static async getById("));
+    assert!(source.contains(
+        "return new GuestAgent(await base.getRemoteAgentById(\"GuestAgent\", agentId));"
+    ));
+    assert!(source.contains(
+        "const resolved = await base.upsertRemoteAgent(\"GuestAgent\", constructorPayload);"
+    ));
     assert!(source.contains(
         "const resolved = await base.createRemoteAgent(\"GuestAgent\", constructorPayload, { keyed: options?.keyed ?? false, config: agentConfig, env: Object.entries(options?.env ?? {}) });"
     ));
-    assert!(
-        source.contains("return new GuestAgent(base.getRemoteAgentById(\"GuestAgent\", agentId));")
-    );
     assert!(source.contains(
         "Connects to the keyed agent of the constructor parameters, and creates it when it is missing."
     ));
@@ -1403,7 +1400,7 @@ export async function cardKindUsage(
   concrete: sdkBridge.PermissionCard,
   template: sdkBridge.PolymorphicPermissionCard,
 ): Promise<void> {
-  const client = CardAgentClient.upsert();
+  const client = await CardAgentClient.upsert();
   const returned: sdkBridge.PolymorphicPermissionCard = await client.delegate(concrete, template);
   const back: sdkBridge.PermissionCard = await client.concreteBack();
   // @ts-expect-error a concrete card is not a template card
@@ -1482,7 +1479,7 @@ export async function scopeCardUsage(
   scope: sdkBridge.ScopeCard,
   card: sdkBridge.PermissionCard,
 ): Promise<void> {
-  const client = ScopedAgentClient.upsert().withScopeCard(scope);
+  const client = (await ScopedAgentClient.upsert()).withScopeCard(scope);
   const viaDefault: string = await client.run('x');
   const withoutScope: string = await client.run.withScopeCard(null, 'x');
   const withScope: string = await client.run.withScopeCard(scope, 'x');
@@ -1522,7 +1519,7 @@ fn guest_ephemeral_generation_uses_metadata_runtime_calls() {
     .unwrap();
     generator.generate().unwrap();
     let source = std::fs::read_to_string(target.join("ephemeral-guest-guest-client.ts")).unwrap();
-    assert!(source.contains("static upsert("));
+    assert!(source.contains("static async upsert("));
     assert!(!source.contains("static async create("));
     assert!(!source.contains("static async getById("));
     assert!(!source.contains("agentId("));
@@ -1533,7 +1530,7 @@ fn guest_ephemeral_generation_uses_metadata_runtime_calls() {
     assert!(!source.contains("scheduleWithMetadata("));
     assert!(!source.contains("scheduleCancelable"));
     assert!(source.contains(
-        "const resolved = base.upsertRemoteAgent(\"EphemeralGuest\", constructorPayload);"
+        "const resolved = await base.upsertRemoteAgent(\"EphemeralGuest\", constructorPayload);"
     ));
     assert!(
         source.contains(
@@ -2493,7 +2490,7 @@ fn guest_quantity_text_binary_and_bytes_compile() {
         r#"import { RichGuestAgent } from './rich-guest-agent-guest-client';
 import type { bridge as sdkBridge } from '@golemcloud/golem-ts-sdk';
 export async function usage(): Promise<void> {
-  const client = RichGuestAgent.upsert();
+  const client = await RichGuestAgent.upsert();
   const amount: sdkBridge.QuantityValue = await client.echo_quantity({ mantissa: 15n, scale: 1, unit: 'g' });
   const text: { text: string; language?: string } = await client.echo_text({ text: 'hallo', language: 'de' });
   const binary: { bytes: Uint8Array; mimeType?: string } = await client.echo_binary({ bytes: new Uint8Array([1]) });
@@ -2913,7 +2910,7 @@ fn guest_datetime_duration_path_and_url_use_sdk_types_and_compile() {
 import { Datetime, bridge as sdkBridge } from '@golemcloud/golem-ts-sdk';
 export async function usage(): Promise<void> {
   const since: Datetime = Datetime.parse('2024-02-29T12:34:56.12+02:00');
-  const client = TimeGuestAgent.upsert(since);
+  const client = await TimeGuestAgent.upsert(since);
   const at: sdkBridge.Datetime = await client.echo_datetime(Datetime.fromDate(new Date()));
   const date: Date = Datetime.toDate(at);
   const text: string = Datetime.toISOString(at);

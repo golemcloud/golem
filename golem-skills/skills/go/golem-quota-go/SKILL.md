@@ -79,6 +79,8 @@ resp := callLLM(prompt)
 r.Commit(resp.TokensUsed)
 ```
 
+`Reserve` and `Commit` wait through async host imports. They park the calling goroutine, not other guest goroutines.
+
 `FailedReservation.EstimatedWait` says when to retry, when the resource knows.
 
 ## 3. Hand a Share to Another Agent

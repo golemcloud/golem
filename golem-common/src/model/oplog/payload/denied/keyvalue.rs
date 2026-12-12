@@ -19,3 +19,35 @@ super::denied_with_message! {
     kv_get_many => HostResponseKVGetMany,
     kv_keys => HostResponseKVKeys,
 }
+
+pub fn eventual_get<R>(request: &R, message: &str) -> super::super::HostResponseKVGet {
+    kv_get(request, &format!("key-value permission denied: {message}"))
+}
+
+pub fn eventual_get_many<R>(request: &R, message: &str) -> super::super::HostResponseKVGetMany {
+    kv_get_many(request, &format!("key-value permission denied: {message}"))
+}
+
+pub fn eventual_get_keys<R>(request: &R, message: &str) -> super::super::HostResponseKVKeys {
+    kv_keys(request, &format!("key-value permission denied: {message}"))
+}
+
+pub fn eventual_set<R>(request: &R, message: &str) -> super::super::HostResponseKVUnit {
+    kv_unit(request, &format!("key-value permission denied: {message}"))
+}
+
+pub fn eventual_set_many<R>(request: &R, message: &str) -> super::super::HostResponseKVUnit {
+    kv_unit(request, &format!("key-value permission denied: {message}"))
+}
+
+pub fn eventual_delete_many<R>(request: &R, message: &str) -> super::super::HostResponseKVUnit {
+    kv_unit(request, &format!("key-value permission denied: {message}"))
+}
+
+pub fn eventual_delete<R>(request: &R, message: &str) -> super::super::HostResponseKVUnit {
+    kv_unit(request, &format!("key-value permission denied: {message}"))
+}
+
+pub fn eventual_exists<R>(request: &R, message: &str) -> super::super::HostResponseKVDelete {
+    kv_delete(request, &format!("key-value permission denied: {message}"))
+}

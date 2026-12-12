@@ -33,18 +33,19 @@ each card as a `WalletCard`, labelled with its kind:
 | `WalletCard::Scope` | `ScopeCard` | the scope card lent to the current invocation, listed only if the agent holds `card:inspect` |
 
 ```rust
-for card in permissions::wallet() {
+for card in permissions::wallet().await {
     match card {
         WalletCard::Concrete(card) => { /* PermissionCard */ }
         WalletCard::Template(card) => { /* PolymorphicPermissionCard */ }
         WalletCard::Scope(card) => { /* ScopeCard */ }
     }
 }
-let version = permissions::wallet_version(); // changes when the wallet changes
+let version = permissions::wallet_version().await; // changes when the wallet changes
 ```
 
 The SDK offers no conversion between the three card types. `WalletCard::id` returns the id of any
-case.
+case. `wallet`, `wallet_version`, `derive_from_wallet`, `derive_scope` and every card operation are
+`async`; await them inside an async agent method.
 Each returned card is an owned handle. Drop the cards you do not keep; dropping a card releases the
 handle only, it does not revoke the card or remove it from the wallet.
 
@@ -63,14 +64,16 @@ let grant = PatternGrant::new("card", "*", "*", "inspect", "*");
 let card = permissions::derive_from_wallet(
     &Bounds { lower_positive: vec![grant.clone()], ..Bounds::default() },
     None,
-)?;
+)
+.await?;
 
 // From a card: the positive lists select parent grants to retain,
 // the negative lists add denials.
 let child = card.derive(
     &Bounds { lower_positive: vec![grant], ..Bounds::default() },
     Some(&Lifespan::iso8601("PT1H")?),
-)?;
+)
+.await?;
 ```
 
 Persistent derivation returns `PersistentCard::Concrete(PermissionCard)` or
@@ -97,16 +100,21 @@ rejects years, months and weeks. `Lifespan::try_from(duration)` converts a posit
 ## Inspecting cards
 
 ```rust
-let view = card.inspect()?;          // the four grant lists, needs card:inspect
-let id = card.id();                  // opaque CardId: equality and hashing only
-let is_child = child.parents().contains(&id);
-let expiry = child.expires_at();     // Option<Timestamp>
+let view = card.inspect().await?;          // the four grant lists, needs card:inspect
+let id = card.id().await;                  // opaque CardId: equality and hashing only
+let is_child = child.parents().await.contains(&id);
+let expiry = child.expires_at().await;     // Option<Timestamp>
 ```
 
 `id`, `parents` and `expires_at` need no verb, but the host traps (fails the invocation) if the
 handle is unknown or its card is revoked or expired. `inspect`, `derive`, `derive_scope` and
 `install` on a handle whose card is revoked or expired return `PermissionError::CardRevoked` or
 `PermissionError::CardExpired`; use `inspect` to detect revocation.
+
+Every card operation is async. While a borrowing call on a card (`id`, `parents`, `expires_at`,
+`inspect`, `derive`, or `derive_scope` with the card as a parent) is pending, `revoke` and `install`
+on the same card panic when first polled, and sending the card in a call fails without moving it.
+Await the call first.
 
 ## Lending authority for one call: scope cards
 
@@ -118,13 +126,13 @@ The parents are cards in the agent's wallet (concrete or template) or scope card
 invocation. A `&WalletCard` converts into a parent.
 
 ```rust
-let wallet = permissions::wallet();
-let scope: ScopeCard = permissions::derive_scope(&[(&wallet[0]).into()], &bounds)?;
+let wallet = permissions::wallet().await;
+let scope: ScopeCard = permissions::derive_scope(&[(&wallet[0]).into()], &bounds).await?;
 
-let client = ReceiverClient::upsert("target".to_string());
+let client = ReceiverClient::upsert("target".to_string()).await;
 client.with_scope_card(&scope).process(input).await;    // one call
 
-let mut client = ReceiverClient::upsert("target".to_string());
+let mut client = ReceiverClient::upsert("target".to_string()).await;
 client.set_default_scope_card(&scope);                  // every awaited call
 client.process(input).await;
 client.clear_default_scope_card();
@@ -148,11 +156,11 @@ passed as a method argument.
 
 ## Installing and revoking
 
-Both consume the card, even when the host refuses the operation.
+Both consume the card when first polled, even when the host refuses the operation.
 
 ```rust
-child.install(&Holder::Agent(target_agent_id))?;  // only agent targets are supported
-let revoked: u32 = card.revoke()?;                // revokes the card and every card derived from it
+child.install(&Holder::Agent(target_agent_id)).await?; // only agent targets are supported
+let revoked: u32 = card.revoke().await?;               // revokes the card and every card derived from it
 ```
 
 `install` fails with `PermissionError::InstallRecipientMismatch` when the target does not match the
@@ -166,7 +174,7 @@ Sending a card moves it to the receiver:
 
 ```rust
 async fn forward(card: PermissionCard) -> PermissionCard {
-    ReceiverClient::upsert("target".to_string()).accept(card).await
+    ReceiverClient::upsert("target".to_string()).await.accept(card).await
 }
 ```
 
@@ -183,7 +191,8 @@ not match the declared kind.
   a `CardId`, a UUID, or a grant list into a card.
 - `CardId` supports only equality and hashing; printing it shows a redacted placeholder. It has no
   constructor and cannot be an agent method parameter or result. Compare ids within the agent, for
-  example `permissions::wallet().into_iter().find(|card| card.id() == wanted)`. Ids grant nothing.
+  example by awaiting `card.id()` for each card of `permissions::wallet().await` and comparing it
+  with `wanted`. Ids grant nothing.
 - `PermissionCard`, `PolymorphicPermissionCard` and `ScopeCard` are distinct types, and the SDK
   offers no conversion between them. A card value that goes through the schema-value codec takes
   the type that the decoder declares; the host keeps the real kind.

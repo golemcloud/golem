@@ -51,10 +51,13 @@ impl RustPeer for RustPeerImpl {
     }
     async fn reflected_ts_agent(&self) -> String {
         let result = async {
-            let agent_type = get_agent_type("TsPeer")?;
-            let client = agent_type.client().upsert_json(
-                &serde_json::json!({ "name": format!("rust-reflected-{}", self.name) }),
-            )?;
+            let agent_type = get_agent_type("TsPeer").await?;
+            let client = agent_type
+                .client()
+                .upsert_json(
+                    &serde_json::json!({ "name": format!("rust-reflected-{}", self.name) }),
+                )
+                .await?;
             let count = client.method("scheduledCount")?;
             let mark = client.method("markScheduled")?;
             let empty = SchemaValue::Record { fields: vec![] };
@@ -62,15 +65,16 @@ impl RustPeer for RustPeerImpl {
             let before_native = count.invoke_value(empty.clone()).await?;
             mark.invoke_value(empty.clone()).await?;
             let after_json = count.invoke_json(&serde_json::json!({})).await?;
-            let discovered = get_agent_type_for(&before_json.metadata.agent_id)?;
+            let discovered = get_agent_type_for(&before_json.metadata.agent_id).await?;
             let rebound = discovered
                 .client()
-                .get_by_id(&before_json.metadata.agent_id)?;
+                .get_by_id(&before_json.metadata.agent_id)
+                .await?;
             let rebound_count = rebound
                 .method("scheduledCount")?
                 .invoke_value(empty.clone())
                 .await?;
-            let dynamic = DynamicAgentClient::from_agent_id(&before_json.metadata.agent_id)?;
+            let dynamic = DynamicAgentClient::from_agent_id(&before_json.metadata.agent_id).await?;
             let dynamic_count = dynamic.method("scheduledCount").invoke_value(empty).await?;
             Ok::<_, GolemReflectError>(format!(
                 "{}|{}|{}|{:?}|{}|{:?}|{:?}",
@@ -94,11 +98,14 @@ impl RustPeer for RustPeerImpl {
         let result: Result<String, GolemReflectError> = async {
             let tenant = format!("principal-rust-{}", self.name);
             let owner = PrincipalRef::new("https://cross-sdk.example", "rust");
-            let agent_type = get_agent_type("TsPrincipalPeer")?;
-            let reflected = agent_type.client().upsert_json(&serde_json::json!({
-                "tenant": tenant,
-                "owner": { "issuer": owner.issuer(), "subject": owner.subject() },
-            }))?;
+            let agent_type = get_agent_type("TsPrincipalPeer").await?;
+            let reflected = agent_type
+                .client()
+                .upsert_json(&serde_json::json!({
+                    "tenant": tenant,
+                    "owner": { "issuer": owner.issuer(), "subject": owner.subject() },
+                }))
+                .await?;
             let first = reflected
                 .method("value")?
                 .invoke_json(&serde_json::json!({}))
@@ -116,19 +123,22 @@ impl RustPeer for RustPeerImpl {
                 .upsert(&PrincipalPeerId {
                     tenant: tenant.clone(),
                     owner,
-                })?
+                })
+                .await?
                 .agent_id()
                 .await?;
             if local_id != host_id {
                 return Ok("identity-mismatch".to_string());
             }
             let full_call = full
-                .get_by_id(&host_id)?
+                .get_by_id(&host_id)
+                .await?
                 .method::<EmptyAgentInput, String>("value")?
                 .invoke(&EmptyAgentInput {})
                 .await?;
             let method_call = method_only
-                .get_by_id(&host_id)?
+                .get_by_id(&host_id)
+                .await?
                 .method::<EmptyAgentInput, String>("value")?
                 .invoke(&EmptyAgentInput {})
                 .await?;
@@ -147,7 +157,7 @@ impl RustPeer for RustPeerImpl {
     }
     async fn reflected_ts_tool(&self, label: String) -> String {
         let result = async {
-            let tool = get_tool_type("ts-cross-plain")?;
+            let tool = get_tool_type("ts-cross-plain").await?;
             let command = tool.command(&[])?;
             let value = SchemaValue::Record {
                 fields: vec![SchemaValue::String(label.clone())],
@@ -192,7 +202,7 @@ impl RustPeer for RustPeerImpl {
     }
     async fn reflected_optional_tool(&self) -> String {
         let result = async {
-            let tool = get_tool_type("ts-optional-reflection")?;
+            let tool = get_tool_type("ts-optional-reflection").await?;
             let command = tool.command(&[])?;
             let omitted_json = command
                 .invoke_json(&serde_json::json!({ "maybe": null }))
@@ -314,7 +324,9 @@ impl RustPeer for RustPeerImpl {
             }
         });
 
-        let client = EffectFixture::upsert(tenant).expect("generated Effect client");
+        let client = EffectFixture::upsert(tenant)
+            .await
+            .expect("generated Effect client");
         let mut output = client
             .transform_stream(TransformStreamInRequest {
                 prefix: "rusty".into(),
@@ -346,19 +358,22 @@ impl RustPeer for RustPeerImpl {
     async fn permission_card_through_effect(&self, tenant: String) -> String {
         let permissions::PersistentCard::Concrete(card) =
             permissions::derive_from_wallet(&Default::default(), None)
+                .await
                 .expect("derive permission card")
         else {
             panic!("expected a concrete card");
         };
-        let expected = card.id();
+        let expected = card.id().await;
         let alias = GuestPermissionCardHandle::from_value(&card.to_value())
             .expect("permission card lowers to a card handle");
-        let client = EffectFixture::upsert(tenant).expect("generated Effect client");
+        let client = EffectFixture::upsert(tenant)
+            .await
+            .expect("generated Effect client");
         let returned = client
             .echo_permission_card(card)
             .await
             .expect("Effect permission card echo");
-        let returned_id = returned.id();
+        let returned_id = returned.id().await;
         let old_consumed = !alias.is_present();
         format!(
             "same:{}:old-consumed:{}",

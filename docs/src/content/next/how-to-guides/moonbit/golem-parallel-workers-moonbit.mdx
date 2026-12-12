@@ -71,7 +71,7 @@ struct Worker {
 fn Worker::new(id : UInt64) -> Worker { { id, } }
 
 /// Process data and complete the promise with the result
-pub fn Worker::process(
+pub async fn Worker::process(
   self : Self,
   data : String,
   agent_high : UInt64,

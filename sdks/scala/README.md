@@ -22,17 +22,19 @@ automatically derive all the serialization, RPC bindings, and metadata generatio
 
 ## Metadata permissions
 
-`AgentHostApi.getSelfMetadata()` requires view permission on the running agent.
-The `BaseAgent` identity getters (`agentId` and `agentType`) use this
-operation and therefore require the same permission. Snapshot loading also reads
-self metadata unconditionally. Ordinary agent initialization does not read self
-metadata unless application code calls an identity getter or a metadata operation.
-`AgentHostApi.getAgentMetadata(agentId)` requires view permission on the target agent.
+`HostApi.getSelfMetadata()` returns a `Future` and requires view permission on the
+running agent. Snapshot loading and the `BaseAgent` identity getters (`agentId` and
+`agentType`) read the `GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE` environment variables
+instead, so they require the permission card to allow
+`env(?agent) @ ?agent : read : GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE`, not self-view.
+Ordinary agent initialization does not read self metadata unless application code
+calls a metadata operation. `HostApi.getAgentMetadata(agentId)` returns a `Future`
+and requires view permission on the target agent.
 
 If metadata access is denied, check the effective permission card and the
 `initialCard` upper bound. The effective card must grant the required view permission;
-it cannot exceed that upper bound. The SDK propagates the original host exception
-without replacing its tagged payload or retrying with broader permissions.
+it cannot exceed that upper bound. The returned `Future` fails with the original host
+exception, without replacing its tagged payload or retrying with broader permissions.
 
 **Self-view is not identity-only.** Metadata returns the stored environment and
 configuration without the per-key WASI environment or configuration filters.
@@ -42,8 +44,8 @@ considering this broader access.
 
 ## Runtime tool reflection
 
-`golem.reflection.Reflection.getToolType(name)` and `getAllToolTypes()` discover tools visible to
-the calling component. `ToolType.command(path)` resolves aliases to a canonical command path and
+`golem.reflection.Reflection.getToolType(name)` and `getAllToolTypes()` return `Future`s that
+discover tools visible to the calling component. `ToolType.command(path)` resolves aliases to a canonical command path and
 returns the selected arguments, input schema, result schema, and declared errors in an `Either`.
 Use `ToolCommand.invokeJson` for canonical JSON or `invokeValue` for schema-native values. Both
 validate inputs before opening RPC and check declared results after invocation.
@@ -126,23 +128,24 @@ agent, get a client of a remote agent:
 
 ```scala
 import golem.AgentId
+import golem.concurrent.Implicits.global
 import scala.concurrent.Future
 
 // The keyed agent of the constructor parameters. The host creates it when it is missing.
-// Throws `AgentRpcException` when the host rejects the client.
-val counter: CounterAgentRemote = CounterAgentClient.upsert("shard-id")
+// Fails with `AgentRpcException` when the host rejects the client.
+val counter: Future[CounterAgentRemote] = CounterAgentClient.upsert("shard-id")
 
 // A new agent. Without `keyed`, the agent has no key and gets a new ID. With `keyed = true`, it
 // is the keyed agent, and an existing one fails with `AgentRpcError.Conflict`. Config
 // overrides are optional named parameters, and `env` is added to the manifest environment.
 val created: Future[CounterAgentRemote] = CounterAgentClient.create("shard-id", env = Map("MODE" -> "test"))
 
-// The existing agent with the given ID. Never creates the agent; an unknown ID throws
+// The existing agent with the given ID. Never creates the agent; an unknown ID fails with
 // `AgentRpcException` with `AgentRpcError.NotFound`.
-def byId(id: AgentId): CounterAgentRemote = CounterAgentClient.getById(id)
+def byId(id: AgentId): Future[CounterAgentRemote] = CounterAgentClient.getById(id)
 
 // The host-assigned ID of the agent behind a client.
-val id: Future[AgentId] = counter.agentId()
+val id: Future[AgentId] = counter.flatMap(_.agentId())
 ```
 
 `AgentId` is a UUID. It does not hold the agent type or the constructor parameters, so the SDK
@@ -151,27 +154,29 @@ only have `upsert`; every invocation runs on a new one-shot instance.
 
 ### Remote invocation variants (await/trigger/schedule)
 
-All agent methods support three invocation styles. Use the `trigger` / `schedule` members on the
-client:
+All agent methods support three invocation styles. Use the `trigger` / `scheduleAt` members of a
+client method:
 
 ```scala
 import golem.Datetime
+import golem.concurrent.Implicits.global
+import scala.concurrent.Future
 
-val agent = CounterAgentClient.upsert("shard-id")
+val agent: Future[CounterAgentRemote] = CounterAgentClient.upsert("shard-id")
 
 // Await (normal method call)
-agent.increment()
+agent.flatMap(_.increment())
 
 // Fire-and-forget trigger
-agent.trigger.increment()
+agent.flatMap(_.increment.trigger())
 
 // Schedule (run 5 seconds later)
-agent.schedule.increment(Datetime.afterSeconds(5))
+agent.flatMap(_.increment.scheduleAt(Datetime.afterSeconds(5)))
 ```
 
 Notes:
 
-- `trigger.*` / `schedule.*` always return `Future[Unit]` by design.
+- `trigger` and `scheduleAt` return `Future[Invocation[Out]]`: the handle of the accepted invocation.
 
 ### Custom data types (Schemas)
 
@@ -318,19 +323,25 @@ Example:
 import golem.HostApi
 
 // ... do work ...
-HostApi.oplogCommit(1)
+HostApi.oplogCommit(1) // Future[Unit]: completes once the oplog reaches one replica
 ```
 
 ## Permission card derivation
 
 `PermissionsApi.deriveFromWallet` and both persistent card types' `derive` methods
-return `Either[PermissionError, PersistentCard]`. Match `PersistentCard.Concrete(card)`
+return `Future[Either[PermissionError, PersistentCard]]`. Match `PersistentCard.Concrete(card)`
 for a `PermissionCard`, or `PersistentCard.Template(card)` for a
 `PolymorphicPermissionCard`. The host selects the case. The SDK never infers the
 kind from request strings and does not call `inspect` to discover it.
 
 The result provides the common card operations directly: `id`, `parents`,
 `expiresAt`, `inspect`, `derive`, `revoke`, `install`, `isPresent`, and `release`.
+Every card operation except `isPresent` and `release` is an asynchronous host call
+and returns a `Future`, as do `PermissionsApi.wallet()`, `walletVersion()`,
+`deriveFromWallet` and `deriveScope`. A card cannot move while `id`, `parents`,
+`expiresAt`, `inspect`, `derive` or `deriveScope` borrows it: `release`, `revoke`,
+`install` and sending it throw until the `Future` completes. `revoke` and `install`
+move the card when they are called, also when the host returns an error.
 It can also be a parent of `deriveScope`. Its schema codecs preserve the sum and
 the owned payload. Sending, installing, revoking, or releasing the payload also
 moves the result; wrapping it does not duplicate authority.

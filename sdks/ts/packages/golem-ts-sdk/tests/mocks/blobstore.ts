@@ -58,49 +58,49 @@ export class Container {
     return { name: this.cname, createdAt: 1000n };
   }
 
-  getData(name: string, start: bigint, end: bigint): IncomingValue {
+  async getData(name: string, start: bigint, end: bigint): Promise<IncomingValue> {
     const data = this.objects.get(name);
     if (data === undefined) throw new Error('no such object');
     return new IncomingValue(data.subarray(Number(start), Number(end) + 1));
   }
 
-  writeData(name: string, value: OutgoingValue): void {
+  async writeData(name: string, value: OutgoingValue): Promise<void> {
     this.objects.set(name, value.bytes);
   }
 
-  listObjects(): StreamObjectNames {
+  async listObjects(): Promise<StreamObjectNames> {
     return new StreamObjectNames(Array.from(this.objects.keys()));
   }
 
-  deleteObject(name: string): void {
+  async deleteObject(name: string): Promise<void> {
     this.objects.delete(name);
   }
 
-  deleteObjects(names: string[]): void {
+  async deleteObjects(names: string[]): Promise<void> {
     for (const name of names) this.objects.delete(name);
   }
 
-  hasObject(name: string): boolean {
+  async hasObject(name: string): Promise<boolean> {
     return this.objects.has(name);
   }
 
-  objectInfo(name: string): {
+  async objectInfo(name: string): Promise<{
     name: string;
     container: string;
     createdAt: bigint;
     size: bigint;
-  } {
+  }> {
     const data = this.objects.get(name);
     if (data === undefined) throw new Error('no such object');
     return { name, container: this.cname, createdAt: 2000n, size: BigInt(data.length) };
   }
 
-  clear(): void {
+  async clear(): Promise<void> {
     this.objects.clear();
   }
 }
 
-export function createContainer(name: string): Container {
+export async function createContainer(name: string): Promise<Container> {
   const existing = __blobTestState.containers.get(name);
   if (existing !== undefined) return existing;
   const container = new Container(name);
@@ -108,20 +108,20 @@ export function createContainer(name: string): Container {
   return container;
 }
 
-export function getContainer(name: string): Container {
+export async function getContainer(name: string): Promise<Container> {
   const container = __blobTestState.containers.get(name);
   if (container === undefined) throw new Error('no such container');
   return container;
 }
 
-export function deleteContainer(name: string): void {
+export async function deleteContainer(name: string): Promise<void> {
   __blobTestState.containers.delete(name);
 }
 
-export function containerExists(name: string): boolean {
+export async function containerExists(name: string): Promise<boolean> {
   return __blobTestState.containers.has(name);
 }
 
-export function copyObject(): void {}
+export async function copyObject(): Promise<void> {}
 
-export function moveObject(): void {}
+export async function moveObject(): Promise<void> {}

@@ -29,7 +29,7 @@ pub(all) struct WebhookRequestPayload {
 /// **Constraints:**
 /// - The agent type must be deployed via an HTTP API mount.
 /// - Only the agent type that created the promise may register a webhook for it.
-pub fn create() -> WebhookHandler {
+pub async fn create() -> WebhookHandler {
   let promise_id = @api.create_promise()
   let url = match @agent_host.create_webhook(promise_id) {
     Ok(url) => url

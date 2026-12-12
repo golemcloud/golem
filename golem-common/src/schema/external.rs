@@ -1298,6 +1298,7 @@ mod tests {
             expected_use: 100,
             last_credit: 100,
             last_credit_at: JiffTimestamp::new(0, 0).unwrap(),
+            transfer_id: None,
         })
     }
 

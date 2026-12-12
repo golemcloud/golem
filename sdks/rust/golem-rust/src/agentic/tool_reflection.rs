@@ -392,16 +392,19 @@ impl ToolNode {
     }
 }
 
-pub fn get_all_tool_types() -> Result<Vec<ToolType>, ToolReflectionError> {
+pub async fn get_all_tool_types() -> Result<Vec<ToolType>, ToolReflectionError> {
     host::get_all_tools()
+        .await
         .into_iter()
         .map(ToolType::from_registered)
         .collect()
 }
 
-pub fn get_tool_type(name: &str) -> Result<ToolType, ToolReflectionError> {
+pub async fn get_tool_type(name: &str) -> Result<ToolType, ToolReflectionError> {
     ToolType::from_registered(
-        host::get_tool(name).ok_or_else(|| ToolReflectionError::NotFound(name.to_string()))?,
+        host::get_tool(name.to_string())
+            .await
+            .ok_or_else(|| ToolReflectionError::NotFound(name.to_string()))?,
     )
 }
 
@@ -666,7 +669,7 @@ impl ToolCommand {
         .await
         .map_err(ToolReflectionError::Tool)
     }
-    pub fn trigger_value(
+    pub async fn trigger_value(
         &self,
         value: SchemaValue,
         stdin: Option<InputStream>,
@@ -709,10 +712,15 @@ impl ToolCommand {
                 Ok::<Option<ReflectedToolCustomError>, String>(None)
             }))
         })?;
-        rpc.invoke(&self.path, encoded, stdin.map(tool_client::pump_tool_stdin))
-            .map_err(|error| {
-                ToolReflectionError::Tool(tool_client::map_rpc_error(error, &self.error_decoder()))
-            })
+        rpc.invoke(
+            self.path.clone(),
+            encoded,
+            stdin.map(tool_client::pump_tool_stdin),
+        )
+        .await
+        .map_err(|error| {
+            ToolReflectionError::Tool(tool_client::map_rpc_error(error, &self.error_decoder()))
+        })
     }
     fn decode_result(
         &self,
@@ -1183,7 +1191,7 @@ impl DynamicToolClient {
         .await
     }
 
-    pub fn trigger(
+    pub async fn trigger(
         &self,
         path: &[String],
         input: &TypedSchemaValue,
@@ -1199,12 +1207,17 @@ impl DynamicToolClient {
                 Ok::<Option<ReflectedToolCustomError>, String>(None)
             })
         })?;
-        rpc.invoke(path, encoded, stdin.map(tool_client::pump_tool_stdin))
-            .map_err(|error| {
-                tool_client::map_rpc_error(error, &|name, payload| {
-                    Ok(Some(ReflectedToolCustomError { name, payload }))
-                })
+        rpc.invoke(
+            path.to_vec(),
+            encoded,
+            stdin.map(tool_client::pump_tool_stdin),
+        )
+        .await
+        .map_err(|error| {
+            tool_client::map_rpc_error(error, &|name, payload| {
+                Ok(Some(ReflectedToolCustomError { name, payload }))
             })
+        })
     }
 }
 
@@ -1340,7 +1353,11 @@ mod tests {
                 format!("invalid tool input: invalid input: {expected}")
             );
             assert_eq!(
-                command.trigger_value(input, None).unwrap_err().to_string(),
+                command
+                    .trigger_value(input, None)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
                 format!("invalid tool input: invalid input: {expected}")
             );
             assert_eq!(

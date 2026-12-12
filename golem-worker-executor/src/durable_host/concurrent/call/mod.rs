@@ -57,6 +57,7 @@ pub use state::{CallRecording, ResolvingReplay, SessionState};
 use terminal::encode_response;
 pub(crate) use terminal::end_durable_function_access;
 pub(crate) use terminal::end_durable_function_initiation;
+pub(crate) use terminal::finish_invocation_span_in_memory;
 pub(crate) use terminal::finish_span_in_memory;
 pub(crate) use terminal::record_released_resource_span;
 #[cfg(test)]
@@ -418,25 +419,58 @@ pub struct AccessClaimOptions {
     pub(crate) permission_check: Option<AccessPermissionCheck>,
 }
 
+/// The permission targets of a call. A denial in place of the targets is recorded as it is.
+pub(crate) enum PermissionTargets {
+    Ready(Result<Vec<PermissionTarget>, String>),
+    /// Targets that need a lookup, such as the owner of another agent. They are resolved only when
+    /// a claim resolves to new work, so a replayed or repaired call never looks them up. The
+    /// mutex makes the targets `Sync`, as statements that hold their claim options across an
+    /// await need; only the call's initiation takes the lookup out.
+    Deferred(std::sync::Mutex<DeferredPermissionTargets>),
+}
+
+type DeferredPermissionTargets =
+    BoxFuture<'static, Result<Result<Vec<PermissionTarget>, String>, WorkerExecutorError>>;
+
+impl PermissionTargets {
+    pub(crate) fn deferred(
+        lookup: impl Future<Output = Result<Result<Vec<PermissionTarget>, String>, WorkerExecutorError>>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::Deferred(std::sync::Mutex::new(Box::pin(lookup)))
+    }
+}
+
+/// The decision of an [`AccessPermissionCheck`]: `None` when the call claimed a recorded `Start`,
+/// which keeps its recorded decision.
+pub(crate) type PermissionDecision =
+    oneshot::Receiver<Option<Result<LiveAuthorizationPermit, String>>>;
+
 /// Authorization owned by call initiation, evaluated only after a claim resolves to new work.
 pub(crate) struct AccessPermissionCheck {
-    targets: Result<Vec<PermissionTarget>, String>,
+    targets: PermissionTargets,
     describe_denial: Option<Box<dyn FnOnce(String) -> String + Send + Sync>>,
+    /// The scope card that the call lends. A live call decides the lend at a synchronized
+    /// card-event boundary before it authorizes its targets, and records a refusal as its denial.
+    lend: Option<crate::durable_host::permissions::LentScopeHandle>,
     decision: oneshot::Sender<Option<Result<LiveAuthorizationPermit, String>>>,
 }
 
 impl AccessPermissionCheck {
     pub(crate) fn new(
         targets: Result<Vec<PermissionTarget>, String>,
-    ) -> (
-        Self,
-        oneshot::Receiver<Option<Result<LiveAuthorizationPermit, String>>>,
-    ) {
+    ) -> (Self, PermissionDecision) {
+        Self::with_targets(PermissionTargets::Ready(targets))
+    }
+
+    pub(crate) fn with_targets(targets: PermissionTargets) -> (Self, PermissionDecision) {
         let (decision, receive) = oneshot::channel();
         (
             Self {
                 targets,
                 describe_denial: None,
+                lend: None,
                 decision,
             },
             receive,
@@ -450,6 +484,16 @@ impl AccessPermissionCheck {
         describe: impl FnOnce(String) -> String + Send + Sync + 'static,
     ) -> Self {
         self.describe_denial = Some(Box::new(describe));
+        self
+    }
+
+    /// Makes the live decision also decide the lend of `lent`; see
+    /// [`crate::durable_host::permissions::decide_scope_card_lend`].
+    pub(crate) fn lending(
+        mut self,
+        lent: Option<crate::durable_host::permissions::LentScopeHandle>,
+    ) -> Self {
+        self.lend = lent;
         self
     }
 }
@@ -488,6 +532,11 @@ pub(crate) enum InvocationIdSource {
     /// [`access_invocation_id`] or [`import_invocation_id`] and passed to the task that makes the
     /// call. `None` means the import is not identified by an invocation id.
     Reserved(Option<DurableInvocationId>),
+    /// The issuing guest import ran inside the custom durable invocation whose `Start` is at this
+    /// index. The call records no id and records this index as its observational owner. A task
+    /// that the import spawns cannot read the guest's custom-invocation context, so the import
+    /// captures the owner when it is called.
+    Observed(OplogIndex),
     /// The call is made by a host task that no single guest import issued. It records no id, and
     /// replay claims it in oplog order.
     HostTask,
@@ -498,7 +547,15 @@ impl InvocationIdSource {
     pub(crate) fn reserved(self) -> Option<DurableInvocationId> {
         match self {
             Self::Reserved(invocation_id) => invocation_id,
-            Self::GuestImport | Self::HostTask => None,
+            Self::GuestImport | Self::Observed(_) | Self::HostTask => None,
+        }
+    }
+
+    /// The custom durable invocation that the issuing guest import ran inside, if it captured one.
+    pub(crate) fn observational_owner(self) -> Option<OplogIndex> {
+        match self {
+            Self::Observed(owner) => Some(owner),
+            Self::GuestImport | Self::Reserved(_) | Self::HostTask => None,
         }
     }
 }

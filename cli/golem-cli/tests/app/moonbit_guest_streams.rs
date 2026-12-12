@@ -106,8 +106,8 @@ async fn moonbit_guest_streams_context() -> TestContext {
             fn forward(&self, bundle: StreamBundle) -> StreamBundle { bundle }
             fn nested(&self, input: AgentStream<AgentStream<StreamItem>>) -> AgentStream<AgentStream<StreamItem>> { input }
             async fn malformed(&self) -> AgentStream<u32> {
-                let gate = golem_rust::create_promise();
-                StreamGateClient::upsert(self.name.clone()).arm(gate.clone()).await;
+                let gate = golem_rust::create_promise().await;
+                StreamGateClient::upsert(self.name.clone()).await.arm(gate.clone()).await;
                 let (mut writer, stream) = golem_rust::schema::wit::new_schema_value_stream();
                 let (completion, outcome) = golem_rust::schema::wit::new_schema_stream_outcome();
                 spawn_local(async move {
@@ -137,15 +137,15 @@ async fn moonbit_guest_streams_context() -> TestContext {
         pub trait StreamGate {
             fn new(name: String) -> Self;
             fn arm(&mut self, promise: golem_rust::PromiseId);
-            fn release(&mut self) -> bool;
+            async fn release(&mut self) -> bool;
         }
         struct StreamGateImpl { promise: Option<golem_rust::PromiseId> }
         #[agent_implementation]
         impl StreamGate for StreamGateImpl {
             fn new(_name: String) -> Self { Self { promise: None } }
             fn arm(&mut self, promise: golem_rust::PromiseId) { self.promise = Some(promise); }
-            fn release(&mut self) -> bool {
-                golem_rust::complete_promise(&self.promise.take().expect("armed gate"), &[])
+            async fn release(&mut self) -> bool {
+                golem_rust::complete_promise(&self.promise.take().expect("armed gate"), &[]).await
             }
         }
     "#}).unwrap();

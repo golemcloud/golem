@@ -313,10 +313,10 @@ New in the 7 + 7 + 7 round:
   `ToolMiddlewareImplementation.registerTransparent[RefundTool,
   RefundToolUnderlying, RefundToolMiddleware, RefundPolicy]`
   (`sdks/scala/core/js/src/main/scala-3/golem/runtime/autowire/ToolMiddlewareImplementation.scala:36`).
-- **Promises** (tools/middleware): `HostApi.createPromise(): PromiseId` and
+- **Promises** (tools/middleware): `HostApi.createPromise(): Future[PromiseId]` and
   `HostApi.awaitPromise(id): Future[Array[Byte]]`
-  (`sdks/scala/core/js/src/main/scala/golem/HostApi.scala:299,315`; docs
-  `docs/src/content/v1.6/develop/promises.mdx:54-60`).
+  (`sdks/scala/core/js/src/main/scala/golem/HostApi.scala:294,310`; docs
+  `docs/src/content/next/develop/promises.mdx:52-60`).
 - **Raw HTTP router** (artifacts/routers): `@httpRouter(typeName, mount)`
   and `@httpHandler`
   (`sdks/scala/model/src/main/scala/golem/runtime/annotations/HttpRouter.scala:11,21`)

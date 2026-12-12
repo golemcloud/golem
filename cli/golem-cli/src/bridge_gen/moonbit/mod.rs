@@ -1360,7 +1360,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
         writer.doc(upsert_doc(self.agent_type.mode));
         writer.line("#warnings(\"-unused_try\")");
         writer.line(format!(
-            "pub fn {client}::upsert({param_decls}) -> {client} raise {{"
+            "pub async fn {client}::upsert({param_decls}) -> {client} raise {{"
         ));
         writer.indent();
         self.write_guest_invocation_input(writer, &input, "constructor_input", "constructor")?;
@@ -1378,7 +1378,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
 
         writer.doc(GET_BY_ID_DOC);
         writer.line(format!(
-            "pub fn {client}::get_by_id(agent_id : @schema.AgentId) -> {client} raise {{"
+            "pub async fn {client}::get_by_id(agent_id : @schema.AgentId) -> {client} raise {{"
         ));
         writer.indent();
         writer.line(format!(

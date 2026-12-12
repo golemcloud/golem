@@ -77,7 +77,7 @@ async function remoteClientTypeChecks(): Promise<void> {
     },
   });
   const factory = def.client;
-  const client = factory.upsert({ name: 'counter' });
+  const client = await factory.upsert({ name: 'counter' });
   const agentId: AgentId = await client.agentId();
   const controller = new AbortController();
   void client.ping({ signal: controller.signal });
@@ -95,7 +95,7 @@ async function remoteClientTypeChecks(): Promise<void> {
   void created.ping();
   const keyed = await factory.create({ name: 'counter' }, { keyed: true, env: { A: 'b' } });
   void keyed.agentId();
-  const byId = factory.getById(agentId);
+  const byId = await factory.getById(agentId);
   void byId.ping();
   // @ts-expect-error upsert takes no configuration overrides
   factory.upsert({ name: 'counter' }, { greeting: 'hello' });
@@ -117,7 +117,7 @@ async function remoteClientTypeChecks(): Promise<void> {
     methods: { ping: method({ input: {}, returns: z.string() }) },
   });
   const ephemeralFactory = ephemeralDef.client;
-  const ephemeral = ephemeralFactory.upsert({ name: 'counter' });
+  const ephemeral = await ephemeralFactory.upsert({ name: 'counter' });
   void ephemeral.ping().then(({ metadata, value }) => ({ metadata, value }));
   const ephemeralTriggered: Invocation<string> = await ephemeral.ping.trigger();
   const ephemeralScheduled: Invocation<string> = await ephemeral.ping.schedule(at);
@@ -140,7 +140,7 @@ async function remoteClientTypeChecks(): Promise<void> {
     id: { name: z.string() },
     methods: { ping: method({ input: {}, returns: z.string() }) },
   });
-  const fullEphemeralClient = fullEphemeralDefinition.client.upsert({ name: 'counter' });
+  const fullEphemeralClient = await fullEphemeralDefinition.client.upsert({ name: 'counter' });
   void fullEphemeralClient.ping().then(({ metadata, value }) => ({
     agentId: metadata.agentId,
     invocationId: metadata.invocationId,
@@ -150,8 +150,8 @@ async function remoteClientTypeChecks(): Promise<void> {
   const methodDefinition = defineAgentClient({
     methods: { ping: method({ input: {}, returns: z.string() }) },
   });
-  void methodDefinition.getById(agentId).ping();
-  void DynamicAgentClient.getById(agentId).method('ping');
+  void methodDefinition.getById(agentId).then((client) => client.ping());
+  void DynamicAgentClient.getById(agentId).then((client) => client.method('ping'));
   // @ts-expect-error method-only clients cannot declare a name without an ID shape
   defineAgentClient({ name: 'Named', methods: methodDefinition.methods });
   // @ts-expect-error lifecycle mode belongs to full constructor definitions, not ID bindings
@@ -726,8 +726,8 @@ describe('RPC client', () => {
     },
   });
 
-  const latestRpc = () =>
-    vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+  const latestRpc = async () =>
+    (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       invokeAndAwait: ReturnType<typeof vi.fn>;
       trigger: ReturnType<typeof vi.fn>;
       schedule: ReturnType<typeof vi.fn>;
@@ -736,18 +736,18 @@ describe('RPC client', () => {
   const remoteAgentId = AgentId.parse('00000007-0000-8000-8000-000000000004');
   const createdRpc = () =>
     vi.mocked(WasmRpc.create).mock.results.at(-1)!.value as Promise<{
-      client: ReturnType<typeof latestRpc> & { agentId: ReturnType<typeof vi.fn> };
+      client: Awaited<ReturnType<typeof latestRpc>> & { agentId: ReturnType<typeof vi.fn> };
     }>;
 
-  it('exposes a cached client factory on authored agent definitions', () => {
+  it('exposes a cached client factory on authored agent definitions', async () => {
     expect(clientDef.client).toBe(clientDef.client);
-    const client = clientDef.client.upsert({ name: 'counter' });
+    const client = await clientDef.client.upsert({ name: 'counter' });
 
     expect(client.ping).toBeTypeOf('function');
   });
 
-  it('maps upsert to the host upsert with the encoded constructor parameters and no overrides', () => {
-    clientDef.client.upsert({ name: 'counter' });
+  it('maps upsert to the host upsert with the encoded constructor parameters and no overrides', async () => {
+    await clientDef.client.upsert({ name: 'counter' });
     expect(WasmRpc.upsert).toHaveBeenLastCalledWith(
       'ClientTestAgent',
       schemaValueToWit(v.record([v.string('counter')])),
@@ -756,8 +756,8 @@ describe('RPC client', () => {
   });
 
   it('asks the host for the ID of an upsert client and returns a typed AgentId', async () => {
-    const client = clientDef.client.upsert({ name: 'counter' });
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const client = await clientDef.client.upsert({ name: 'counter' });
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       agentId: ReturnType<typeof vi.fn>;
     };
     const agentId = await client.agentId();
@@ -835,7 +835,7 @@ describe('RPC client', () => {
   });
 
   it('maps getById to the host get-by-id with the agent type and the typed ID', async () => {
-    const client = clientDef.client.getById(remoteAgentId);
+    const client = await clientDef.client.getById(remoteAgentId);
     expect(WasmRpc.getById).toHaveBeenLastCalledWith(
       'ClientTestAgent',
       AgentId.toWit(remoteAgentId),
@@ -843,13 +843,14 @@ describe('RPC client', () => {
     expect(client.ping).toBeTypeOf('function');
   });
 
-  it('throws on getById of an unknown or wrong-type ID with a typed not-found error', () => {
-    vi.mocked(WasmRpc.getById).mockImplementationOnce(() => {
-      throw { tag: 'not-found', val: 'no ClientTestAgent has this ID' };
+  it('rejects getById of an unknown or wrong-type ID with a typed not-found error', async () => {
+    vi.mocked(WasmRpc.getById).mockRejectedValueOnce({
+      tag: 'not-found',
+      val: 'no ClientTestAgent has this ID',
     });
     const upserts = vi.mocked(WasmRpc.upsert).mock.calls.length;
     const creates = vi.mocked(WasmRpc.create).mock.calls.length;
-    const error = thrownBy(() => clientDef.client.getById(remoteAgentId));
+    const error = await clientDef.client.getById(remoteAgentId).catch((thrown: unknown) => thrown);
     expect(error).toBeInstanceOf(RemoteCallError);
     expect(error).toMatchObject({
       cause: { tag: 'not-found', details: 'no ClientTestAgent has this ID' },
@@ -858,21 +859,19 @@ describe('RPC client', () => {
     expect(WasmRpc.create).toHaveBeenCalledTimes(creates);
   });
 
-  it('throws a typed error when the host rejects an upsert', () => {
-    vi.mocked(WasmRpc.upsert).mockImplementationOnce(() => {
-      throw { tag: 'denied', val: 'no create permission' };
-    });
-    expect(() => clientDef.client.upsert({ name: 'counter' })).toThrow(RemoteCallError);
+  it('throws a typed error when the host rejects an upsert', async () => {
+    vi.mocked(WasmRpc.upsert).mockRejectedValueOnce({ tag: 'denied', val: 'no create permission' });
+    await expect(clientDef.client.upsert({ name: 'counter' })).rejects.toThrow(RemoteCallError);
   });
 
-  it('addresses an ephemeral type by upsert only', () => {
+  it('addresses an ephemeral type by upsert only', async () => {
     const def = defineAgent({
       name: 'EphemeralFactoryAgent',
       mode: 'ephemeral',
       id: {},
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    const client = def.client.upsert({});
+    const client = await def.client.upsert({});
     expect(WasmRpc.upsert).toHaveBeenLastCalledWith(
       'EphemeralFactoryAgent',
       schemaValueToWit(v.record([])),
@@ -881,13 +880,13 @@ describe('RPC client', () => {
     expect('agentId' in client).toBe(false);
   });
 
-  it('rejects a durable client whose agent type declares a method named agentId', () => {
+  it('rejects a durable client whose agent type declares a method named agentId', async () => {
     const def = defineAgentClient({
       name: 'ClientIdentityAgent',
       id: {},
       methods: { agentId: method({ input: {}, returns: z.string() }) },
     });
-    expect(() => def.client.upsert({})).toThrow(/cannot have a method named 'agentId'/);
+    await expect(def.client.upsert({})).rejects.toThrow(/cannot have a method named 'agentId'/);
   });
 
   it('borrows the client default or per-call scope card for awaited calls only', async () => {
@@ -901,8 +900,8 @@ describe('RPC client', () => {
     });
     const defaultCard = scopeCardFromRaw({ id: 'default-scope' });
     const callCard = scopeCardFromRaw({ id: 'call-scope' });
-    const client = def.client.upsert({ name: 'scoped' }, { scopeCard: defaultCard });
-    const rpc = latestRpc();
+    const client = await def.client.upsert({ name: 'scoped' }, { scopeCard: defaultCard });
+    const rpc = await latestRpc();
     const scopeOfLastAwait = () => rpc.invokeAndAwait.mock.calls.at(-1)![2];
     rpc.trigger.mockResolvedValue(fakeHostInvocation());
     rpc.invokeAndAwait.mockResolvedValue(
@@ -927,7 +926,7 @@ describe('RPC client', () => {
     expect(rpc.invokeAndAwait.mock.calls.length).toBe(awaited);
   });
 
-  it('builds a client-only definition from Standard Schema libraries without registration', () => {
+  it('builds a client-only definition from Standard Schema libraries without registration', async () => {
     const name = 'RuntimeBuiltClientOnlyAgent';
     const before = AgentTypeRegistry.getRegisteredAgents().length;
     const definition = defineAgentClient({
@@ -935,7 +934,7 @@ describe('RPC client', () => {
       id: { name: z.string() },
       methods: { ping: method({ input: { message: z.string() }, returns: z.string() }) },
     });
-    const client = definition.client.upsert({ name: 'counter' });
+    const client = await definition.client.upsert({ name: 'counter' });
 
     expect(client.ping).toBeTypeOf('function');
     expect(AgentTypeRegistry.getRegisteredAgents()).toHaveLength(before);
@@ -946,37 +945,37 @@ describe('RPC client', () => {
     const definition = defineAgentClient({
       methods: { ping: method({ input: { message: z.string() }, returns: z.string() }) },
     });
-    vi.mocked(getAgentTypeByAgentId).mockReturnValueOnce({
+    vi.mocked(getAgentTypeByAgentId).mockResolvedValueOnce({
       agentType: { typeName: 'FirstAgent', mode: 'durable' },
     } as never);
-    const client = definition.getById(remoteAgentId);
+    const client = await definition.getById(remoteAgentId);
     expect(getAgentTypeByAgentId).toHaveBeenLastCalledWith(AgentId.toWit(remoteAgentId));
     expect(WasmRpc.getById).toHaveBeenLastCalledWith('FirstAgent', AgentId.toWit(remoteAgentId));
     expect(client.ping).toBeTypeOf('function');
   });
 
-  it('throws on a method-only getById whose ID tag names no deployed agent type', () => {
+  it('rejects a method-only getById whose ID tag names no deployed agent type', async () => {
     const definition = defineAgentClient({
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    vi.mocked(getAgentTypeByAgentId).mockReturnValueOnce(undefined);
+    vi.mocked(getAgentTypeByAgentId).mockResolvedValueOnce(undefined);
     const byIds = vi.mocked(WasmRpc.getById).mock.calls.length;
-    expect(thrownBy(() => definition.getById(remoteAgentId))).toMatchObject({
+    await expect(definition.getById(remoteAgentId)).rejects.toMatchObject({
       name: 'RemoteCallError',
       cause: { tag: 'not-found' },
     });
     expect(WasmRpc.getById).toHaveBeenCalledTimes(byIds);
   });
 
-  it('throws on a method-only getById of an ephemeral agent type', () => {
+  it('rejects a method-only getById of an ephemeral agent type', async () => {
     const definition = defineAgentClient({
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    vi.mocked(getAgentTypeByAgentId).mockReturnValueOnce({
+    vi.mocked(getAgentTypeByAgentId).mockResolvedValueOnce({
       agentType: { typeName: 'EphemeralAgent', mode: 'ephemeral' },
     } as never);
     const byIds = vi.mocked(WasmRpc.getById).mock.calls.length;
-    expect(thrownBy(() => definition.getById(remoteAgentId))).toMatchObject({
+    await expect(definition.getById(remoteAgentId)).rejects.toMatchObject({
       name: 'RemoteCallError',
       cause: { tag: 'not-found', details: expect.stringMatching(/ephemeral agent type/) },
     });
@@ -1009,11 +1008,11 @@ describe('RPC client', () => {
     const definition = defineAgentClient({
       methods: { analyze: method({ input: { topic: z.string() }, returns: z.string() }) },
     });
-    vi.mocked(getAgentTypeByAgentId).mockReturnValueOnce({
+    vi.mocked(getAgentTypeByAgentId).mockResolvedValueOnce({
       agentType: { typeName: 'ReportArchive', mode: 'durable' },
     } as never);
-    const client = definition.getById(remoteAgentId);
-    const rpc = vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
+    const client = await definition.getById(remoteAgentId);
+    const rpc = await vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
     rpc.invokeAndAwait.mockRejectedValue({
       tag: 'remote-agent-error',
       val: { tag: 'invalid-method', val: 'analyze is not defined' },
@@ -1028,8 +1027,8 @@ describe('RPC client', () => {
   });
 
   it('returns typed invocation handles from trigger and schedule', async () => {
-    const client = clientDef.client.upsert({ name: 'counter' });
-    const rpc = latestRpc();
+    const client = await clientDef.client.upsert({ name: 'counter' });
+    const rpc = await latestRpc();
     const triggered = fakeHostInvocation();
     triggered.status.mockResolvedValue('running');
     triggered.await_.mockResolvedValue({ valueNodes: [{ tag: 'f64-value', val: 3 }], root: 0 });
@@ -1109,7 +1108,7 @@ describe('RPC client', () => {
     });
     const raw = { id: 'client-capability' } as never;
     const capability = compileSchema(s.secret(z.string()));
-    const client = def.client.upsert({});
+    const client = await def.client.upsert({});
 
     await expect(
       client.send.trigger({
@@ -1129,8 +1128,8 @@ describe('RPC client', () => {
       id: { name: z.string() },
       methods: { ping: method({ input: {}, returns: z.void() }) },
     });
-    const client = ephemeralDef.client.upsert({ name: 'counter' });
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await ephemeralDef.client.upsert({ name: 'counter' });
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     const metadata = hostInvocationMetadata();
     let completeInvocation!: (value: ReturnType<typeof hostInvocationResult>) => void;
     rpc.invokeAndAwait.mockReturnValue(
@@ -1163,8 +1162,8 @@ describe('RPC client', () => {
       id: { id: s.u64() },
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    const client = def.client.getById(remoteAgentId);
-    const rpc = vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
+    const client = await def.client.getById(remoteAgentId);
+    const rpc = await vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
     rpc.invokeAndAwait.mockResolvedValue(hostInvocationResult());
 
     await expect(client.ping()).rejects.toThrow(
@@ -1178,8 +1177,8 @@ describe('RPC client', () => {
       id: {},
       methods: { ping: method({ input: {}, returns: z.void() }) },
     });
-    const client = def.client.upsert({});
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await def.client.upsert({});
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     rpc.invokeAndAwait.mockResolvedValueOnce(
       hostInvocationResult(schemaValueToWit(v.string('unexpected'))),
     );
@@ -1192,8 +1191,8 @@ describe('RPC client', () => {
       id: {},
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    const client = def.client.upsert({});
-    const rpc = latestRpc();
+    const client = await def.client.upsert({});
+    const rpc = await latestRpc();
     rpc.invokeAndAwait.mockResolvedValue(
       hostInvocationResult(schemaValueToWit(compileSchema(z.number()).toValue(42))),
     );
@@ -1207,8 +1206,8 @@ describe('RPC client', () => {
       id: {},
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    const client = def.client.upsert({});
-    const rpc = latestRpc();
+    const client = await def.client.upsert({});
+    const rpc = await latestRpc();
     const errorCodec = compileSchema(s.u64());
     rpc.invokeAndAwait.mockRejectedValue({
       tag: 'remote-agent-error',
@@ -1243,8 +1242,8 @@ describe('RPC client', () => {
       id: {},
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    const client = def.client.upsert({});
-    const rpc = latestRpc();
+    const client = await def.client.upsert({});
+    const rpc = await latestRpc();
     rpc.invokeAndAwait.mockRejectedValue({ tag: 'denied', val: 'scope card rejected' });
 
     const error = await client.ping().then(
@@ -1266,7 +1265,7 @@ describe('RPC client', () => {
     expect(isRemoteCallError(new Error('not remote'))).toBe(false);
   });
 
-  it('sends every id field in RPC constructor input, a PrincipalRef included', () => {
+  it('sends every id field in RPC constructor input, a PrincipalRef included', async () => {
     const def = defineAgent({
       name: 'PrincipalIdClientAgent',
       id: { tenant: z.string(), owner: s.principalRef() },
@@ -1275,7 +1274,7 @@ describe('RPC client', () => {
     const factory = def.client;
     const owner = new PrincipalRef('https://login.example', 'u-1');
 
-    expect(() => factory.upsert({ tenant: 'acme', owner })).not.toThrow();
+    await expect(factory.upsert({ tenant: 'acme', owner })).resolves.toBeDefined();
     const constructorTree = vi.mocked(WasmRpc.upsert).mock.calls.at(-1)![1];
     expect(schemaValueFromWit(constructorTree)).toEqual({
       tag: 'record',
@@ -1388,8 +1387,8 @@ describe('RPC client', () => {
   });
 
   it('accepts cancellation options on input and zero-input calls', async () => {
-    const client = clientDef.client.upsert({ name: 'counter' });
-    const rpc = latestRpc();
+    const client = await clientDef.client.upsert({ name: 'counter' });
+    const rpc = await latestRpc();
     const controller = new AbortController();
     controller.abort('cancelled');
 
@@ -1398,12 +1397,3 @@ describe('RPC client', () => {
     expect(rpc.invokeAndAwait).not.toHaveBeenCalled();
   });
 });
-
-function thrownBy(operation: () => unknown): unknown {
-  try {
-    operation();
-  } catch (error) {
-    return error;
-  }
-  throw new Error('the operation did not throw');
-}

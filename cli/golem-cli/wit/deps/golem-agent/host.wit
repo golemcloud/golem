@@ -6,14 +6,14 @@ interface host {
     use common.{agent-error, agent-type, registered-agent-type, typed-agent-config-value};
 
     /// Gets all the registered agent types
-    get-all-agent-types: func() -> list<registered-agent-type>;
+    get-all-agent-types: async func() -> list<registered-agent-type>;
 
     /// Get a specific registered agent type by name
-    get-agent-type: func(agent-type-name: string) -> option<registered-agent-type>;
+    get-agent-type: async func(agent-type-name: string) -> option<registered-agent-type>;
 
     /// Gets the deployed agent type that the type tag of an agent ID names. Returns `none`
     /// when no deployed agent type has that tag.
-    get-agent-type-by-agent-id: func(agent-id: agent-id) -> option<registered-agent-type>;
+    get-agent-type-by-agent-id: async func(agent-id: agent-id) -> option<registered-agent-type>;
 
     /// Creates a webhook that can be used to integrate with webhook driven apis.
     /// When the created url is called with a post request, the provided promise-id is completed with the body of the post request.
@@ -27,7 +27,7 @@ interface host {
       internal-error(string),
     }
 
-    create-webhook: func(promise-id: promise-id) -> result<string, webhook-error>;
+    create-webhook: async func(promise-id: promise-id) -> result<string, webhook-error>;
 
     /// Possible failures of an RPC call
     variant rpc-error {
@@ -54,7 +54,7 @@ interface host {
     /// `none` when no such agent exists. Never creates the agent.
     ///
     /// `input` is a value tree whose root encodes the constructor's parameter list.
-    lookup-agent-id: func(agent-type-name: string, input: schema-value-tree) -> result<option<agent-id>, rpc-error>;
+    lookup-agent-id: async func(agent-type-name: string, input: schema-value-tree) -> result<option<agent-id>, rpc-error>;
 
     /// Options of `wasm-rpc.create`
     record create-options {
@@ -122,11 +122,11 @@ interface host {
       ///
       /// `constructor` is a value tree whose root encodes the target agent
       /// constructor's parameter list.
-      upsert: static func(agent-type-name: string, %constructor: schema-value-tree) -> result<wasm-rpc, rpc-error>;
+      upsert: static async func(agent-type-name: string, %constructor: schema-value-tree) -> result<wasm-rpc, rpc-error>;
 
       /// Creates an RPC client connecting to the existing agent with the given ID. Never
       /// creates the agent. Fails with `not-found` when no agent of the given type has the ID.
-      get-by-id: static func(agent-type-name: string, agent-id: agent-id) -> result<wasm-rpc, rpc-error>;
+      get-by-id: static async func(agent-type-name: string, agent-id: agent-id) -> result<wasm-rpc, rpc-error>;
 
       /// Creates a durable agent of the given type, and returns after its successful
       /// initialization. The creation is durable: replay returns the same agent.
@@ -152,7 +152,7 @@ interface host {
       /// after construction finishes. Method calls still require method authority.
       /// Typed clients must validate the returned agent type. The returned ID and
       /// connection preserve the recorded incarnation during replay.
-      bind-self: static func() -> result<tuple<agent-id, wasm-rpc>, rpc-error>;
+      bind-self: static async func() -> result<tuple<agent-id, wasm-rpc>, rpc-error>;
 
       /// Invokes a remote method with the given parameters, and awaits the result.
       ///

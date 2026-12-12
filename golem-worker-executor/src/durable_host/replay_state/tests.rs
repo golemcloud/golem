@@ -12541,6 +12541,7 @@ async fn wallet_replay_batches_share_membership_and_release_retained_prefixes() 
             if delayed_entity {
                 entries.push(rejected_tool_reconstruction_start(parent));
             }
+            let mut audits = Vec::with_capacity(count);
             for generation in 1..=count {
                 entries.push(OplogEntry::card_installed(
                     delayed_entity.then_some(start),
@@ -12548,10 +12549,12 @@ async fn wallet_replay_batches_share_membership_and_release_retained_prefixes() 
                     Box::new(stored_test_card(CardId::new())),
                     generation as u64,
                 ));
+                let audit = stored_test_card(CardId::new());
+                audits.push(audit.clone());
                 entries.push(OplogEntry::CardDerived {
                     timestamp: Timestamp::now_utc(),
                     entity_parent_start_index: delayed_entity.then_some(start),
-                    card: Box::new(stored_test_card(CardId::new())),
+                    card: Box::new(audit),
                     wallet_generation: generation as u64,
                     transfer_id: None,
                 });
@@ -12643,8 +12646,9 @@ async fn wallet_replay_batches_share_membership_and_release_retained_prefixes() 
             let weak = projections.iter().map(Arc::downgrade).collect::<Vec<_>>();
             drop(projections);
             drop(events);
-            // Audits retain their prefix independently of Store delivery, then retire with
-            // their invocation/body. Only the latest projection should survive settlement.
+            // Audits retain their prefix independently of Store delivery. A body's audits retire
+            // with the body; a parent-less audit retires at the first close after its
+            // consumption. Only the latest projection should survive settlement.
             if delayed_entity {
                 let mut handle = claim_rejected_tool_reconstruction(&rs, parent).await;
                 let mut reconstruction = handle.take_historical_reconstruction().unwrap();
@@ -12657,6 +12661,27 @@ async fn wallet_replay_batches_share_membership_and_release_retained_prefixes() 
                 assert!(wallet.entity_replay_wallet(start).is_err());
             } else {
                 wallet.finish_replayed_invocation();
+                assert!(
+                    weak.iter()
+                        .skip(1)
+                        .step_by(2)
+                        .all(|weak| weak.upgrade().is_some()),
+                    "a close released the prefix of an unconsumed audit"
+                );
+                for audit in &audits {
+                    assert!(
+                        wallet
+                            .recorded_derivation(parent, None, audit)
+                            .await
+                            .unwrap()
+                    );
+                }
+                wallet.finish_replayed_invocation();
+                assert!(
+                    audits
+                        .iter()
+                        .all(|audit| !wallet.has_recorded_derivation(audit.card_id()))
+                );
             }
             drop(rs.take_new_replay_events());
             assert!(
@@ -12899,7 +12924,7 @@ async fn card_audit_wait_drains_unclaimed_same_store_accessor_without_rescan() {
         .unwrap();
     assert!(!wallet.has_recorded_derivation(card.card_id()));
     assert!(!rs.has_unclaimed_retained_starts());
-    rs.await_card_derivation(card.card_id(), None)
+    rs.await_card_derivation(card.card_id(), OplogIndex::from_u64(4), None)
         .await
         .unwrap();
     assert!(rs.has_unclaimed_retained_starts());
@@ -12909,7 +12934,7 @@ async fn card_audit_wait_drains_unclaimed_same_store_accessor_without_rescan() {
         Resolution::Completed { end_idx, .. } if end_idx == OplogIndex::from_u64(3)
     ));
     let reads = oplog.reads.lock().unwrap().clone();
-    rs.await_card_derivation(card.card_id(), None)
+    rs.await_card_derivation(card.card_id(), OplogIndex::from_u64(4), None)
         .await
         .unwrap();
     assert!(
@@ -12933,6 +12958,59 @@ async fn card_audit_wait_drains_unclaimed_same_store_accessor_without_rescan() {
         Resolution::Completed { end_idx, .. } if end_idx == OplogIndex::from_u64(5)
     ));
     assert!(!rs.has_unclaimed_retained_starts());
+}
+
+/// A retained task commits the audit of a runtime card after the persist `End`, so another
+/// invocation can start and finish between them. The audit wait leaves those records to the
+/// replay driver and waits for the audit, instead of reporting a missing audit.
+#[test]
+#[test_r::timeout("10s")]
+async fn card_audit_wait_leaves_another_invocations_records_between_end_and_audit() {
+    let card = stored_test_card(CardId::new());
+    let (rs, wallet, _oplog, _interest_index) = wallet_replay_fixture(
+        vec![
+            remove_retry_policy(),
+            start_now(),
+            end_for(2, 42),
+            unpinned_invocation_started(),
+            invocation_finished(),
+            OplogEntry::CardDerived {
+                timestamp: Timestamp::now_utc(),
+                entity_parent_start_index: None,
+                card: Box::new(card.clone()),
+                wallet_generation: 0,
+                transfer_id: None,
+            },
+            remove_retry_policy(),
+        ],
+        7,
+        Arc::new(tokio::sync::Mutex::new(())),
+    )
+    .await;
+    let persist = rs
+        .claim_concurrent_start(
+            &HostFunctionName::MonotonicClockNow,
+            &DurableFunctionType::ReadLocal,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rs.await_resolution(persist).await.unwrap(),
+        Resolution::Completed { end_idx, .. } if end_idx == OplogIndex::from_u64(3)
+    ));
+    let audit = rs.await_card_derivation(card.card_id(), OplogIndex::from_u64(2), None);
+    tokio::pin!(audit);
+    tokio::select! {
+        result = &mut audit => panic!(
+            "the audit wait ended while the other invocation's records were at the head: {result:?}"
+        ),
+        () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+    }
+    assert!(!wallet.has_recorded_derivation(card.card_id()));
+    enter_invocation(&rs).await;
+    assert!(read_invocation_finished(&rs).await.unwrap().is_some());
+    audit.await.unwrap();
+    assert!(wallet.has_recorded_derivation(card.card_id()));
 }
 
 #[test]
@@ -15938,12 +16016,18 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
                 .await
                 .unwrap()
         );
-        assert!(
-            !wallet
+        // The end of an entity body removes all its audits. A close keeps a parent-less audit
+        // that was not consumed; it is consumed once and the next close removes it.
+        let second_kept = parent.is_none() && conflict <= -2;
+        assert_eq!(
+            wallet
                 .recorded_derivation(OplogIndex::from_u64(17), None, &second)
                 .await
-                .unwrap()
+                .unwrap(),
+            second_kept
         );
+        wallet.finish_replayed_invocation();
+        assert!(!wallet.has_recorded_derivation(second.card_id()));
     }
 }
 
@@ -16942,6 +17026,209 @@ async fn overlapping_invocations_read_their_own_terminals_and_settlements() {
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(7))
     );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_runtime_card_audit_survives_the_close_of_an_overlapping_invocation() {
+    use crate::worker::owner_wallet::{OwnerWallet, WalletBaseline};
+    use crate::worker::tasks::{RuntimeAppendTasks, WorkerTasks};
+    use golem_common::model::agent::ResolvedOwnerContext;
+
+    let metadata = wallet_test_component(ComponentId::new(), EnvironmentId::new());
+    let owner_id = OwnedAgentId::new(metadata.environment_id, &AgentId::random_reserved());
+    let wallet_pin = InvocationWalletPin {
+        wallet_token: WalletVersionToken {
+            wallet_id_hash: CardHolder::Agent(AgentCardHolder {
+                environment_id: owner_id.environment_id,
+                agent_id: owner_id.agent_id,
+            })
+            .wallet_id_hash(),
+            generation: 0,
+        },
+        pinned_card_ids: Vec::new(),
+        scope_card_id: None,
+    };
+    let card = stored_test_card(CardId::new());
+    // A starts at 2 and B at 3. The parent-less audit at 4 belongs to A's runtime-card
+    // creation, B ends and settles before A consumes it, then A ends and settles.
+    let oplog = Arc::new(InMemoryOplog::new());
+    for entry in [
+        OplogEntry::recovery_succeeded(),
+        invocation_started(wallet_pin.clone()),
+        invocation_started_for(other_invocation_id(), wallet_pin),
+        OplogEntry::CardDerived {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            card: Box::new(card.clone()),
+            wallet_generation: 0,
+            transfer_id: None,
+        },
+        invocation_finished_for(other_invocation_id()),
+        invocation_settled_for(other_invocation_id()),
+        invocation_finished(),
+        invocation_settled_for(replayed_invocation_id()),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    let baseline = WalletBaseline::new(
+        owner_id.clone(),
+        ResolvedOwnerContext::OplogProcessor,
+        Arc::new(WalletComponentService {
+            metadata: metadata.clone(),
+            revisions: Default::default(),
+        }),
+        &metadata,
+        oplog.as_ref(),
+        None,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
+    let wallet = OwnerWallet::new(
+        baseline,
+        Arc::new(RuntimeAppendTasks::default()),
+        WorkerTasks::default(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        interest_index.clone(),
+    )
+    .await
+    .unwrap();
+    wallet.activate_interest().await;
+    let rs = ReplayState::new_for_owner(
+        owner_id,
+        oplog.clone(),
+        DeletedRegions::default(),
+        None,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        OplogIndex::from_u64(8),
+        Some(wallet.clone()),
+        false,
+        ReplayOverlap::new(InvocationOverlap::Overlapping, BTreeMap::new()),
+    )
+    .await
+    .unwrap();
+
+    let anchor_a = start_open_invocation(&rs).await;
+    let anchor_b = start_open_invocation(&rs).await;
+    assert!(wallet.has_recorded_derivation(card.card_id()));
+    read_open_anchor_terminal(&rs, other_invocation_id())
+        .await
+        .unwrap()
+        .expect("B's terminal is recorded");
+    assert_eq!(
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+            .await
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(6))
+    );
+    assert!(
+        wallet.has_recorded_derivation(card.card_id()),
+        "the close of B removed the unconsumed audit of A"
+    );
+    assert!(
+        wallet
+            .recorded_derivation(OplogIndex::from_u64(3), None, &card)
+            .await
+            .unwrap()
+    );
+
+    read_open_anchor_terminal(&rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .expect("A's terminal is recorded");
+    assert!(
+        wallet
+            .recorded_derivation(OplogIndex::from_u64(3), None, &card)
+            .await
+            .is_err(),
+        "a consumed audit refuses a second consumption until the next close"
+    );
+    assert_eq!(
+        rs.close_invocation_anchor(anchor_a, &replayed_invocation_id())
+            .await
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(8))
+    );
+    assert!(!wallet.has_recorded_derivation(card.card_id()));
+    drop(interest_index);
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_settlement_walk_drains_retained_calls_after_another_invocation_settles() {
+    for prefetched in [false, true] {
+        let rs = overlapping_replay_state_over(vec![
+            OplogEntry::recovery_succeeded(),
+            unpinned_invocation_started(),
+            anchored_start(2, 0),
+            invocation_finished(),
+            invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+            invocation_finished_for(other_invocation_id()),
+            invocation_settled_for(other_invocation_id()),
+            end_for(3, 41),
+            discarded_for(3),
+            invocation_settled_for(replayed_invocation_id()),
+        ])
+        .await;
+        let anchor_a = start_open_invocation(&rs).await;
+        if prefetched {
+            let call = claim_anchored(&rs, 2, 0).await;
+            assert!(matches!(
+                rs.await_resolution(call).await.unwrap(),
+                Resolution::CompletedButDiscarded { end_idx, marker_idx, .. }
+                    if end_idx == OplogIndex::from_u64(8)
+                        && marker_idx == OplogIndex::from_u64(9)
+            ));
+            assert_eq!(rs.last_replayed_index(), OplogIndex::from_u64(3));
+        }
+        read_open_anchor_terminal(&rs, replayed_invocation_id())
+            .await
+            .unwrap()
+            .unwrap();
+        let anchor_b = start_open_invocation(&rs).await;
+        read_open_anchor_terminal(&rs, other_invocation_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+                .await
+                .unwrap(),
+            SettledAt::Recorded(OplogIndex::from_u64(7))
+        );
+        assert_eq!(
+            rs.close_invocation_anchor(anchor_a, &replayed_invocation_id())
+                .await
+                .unwrap(),
+            SettledAt::Recorded(OplogIndex::from_u64(10))
+        );
+        assert!(!rs.has_unclaimed_retained_starts());
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_serial_settlement_walk_rejects_a_passed_foreign_settlement() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_finished(),
+        invocation_settled_for(other_invocation_id()),
+        invocation_settled_for(replayed_invocation_id()),
+    ])
+    .await;
+    let anchor = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id()).await,
+        Err(WorkerExecutorError::UnexpectedOplogEntry { divergence })
+            if divergence.oplog_index == OplogIndex::from_u64(4)
+    ));
 }
 
 #[test]
@@ -19632,4 +19919,102 @@ async fn a_scan_that_ends_at_index_0_reads_nothing() {
         reads,
         "a scan with no index before its end reads no entry"
     );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn quota_credit_follows_retained_end_order_before_and_after_materialization() {
+    use crate::durable_host::quota::types::QuotaTokenEntry;
+    use golem_common::model::oplog::payload::{
+        HostRequestQuotaReserveRequest, HostResponseQuotaReserveResult, QuotaTokenId,
+    };
+    use golem_common::model::quota::{Reservation, ReserveResult, ResourceName};
+
+    for late in [false, true] {
+        let id = QuotaTokenId::CreatedAt(OplogIndex::from_u64(91));
+        let start = |amount| OplogEntry::Start {
+            timestamp: Timestamp::now_utc(),
+            parent_start_index: None,
+            function_name: HostFunctionName::GolemQuotaTokenReserve,
+            invocation_id: None,
+            observational_owner: None,
+            request: Some(OplogPayload::Inline(Box::new(
+                HostRequest::QuotaReserveRequest(HostRequestQuotaReserveRequest {
+                    token: Some(id),
+                    amount,
+                }),
+            ))),
+            durable_function_type: DurableFunctionType::WriteRemote,
+            span_started: None,
+            denial: None,
+        };
+        let end = |start_index, credit_after, seconds| OplogEntry::End {
+            timestamp: Timestamp::now_utc(),
+            start_index: OplogIndex::from_u64(start_index),
+            response: Some(OplogPayload::Inline(Box::new(
+                HostResponse::QuotaReserveResult(HostResponseQuotaReserveResult {
+                    result: ReserveResult::Ok(Reservation::Unlimited),
+                    credit_after,
+                    credit_at_seconds: seconds,
+                    credit_at_nanos: 0,
+                }),
+            ))),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        };
+        let rs = replay_state_over(vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            start_now(),
+            start(3),
+            start(5),
+            end(4, 29, 9),
+            end(3, 7, 8),
+            end_for(2, 42),
+        ])
+        .await;
+        let token = Arc::new(std::sync::Mutex::new(QuotaTokenEntry::pending(
+            EnvironmentId::new(),
+            ResourceName("calls".into()),
+            71,
+            0,
+            jiff::Timestamp::UNIX_EPOCH,
+        )));
+        if !late {
+            rs.register_quota_token(id, &token).unwrap();
+        }
+        let clock = rs
+            .claim_concurrent_start(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+            )
+            .await
+            .unwrap();
+        rs.await_resolution(clock).await.unwrap();
+        if late {
+            rs.register_quota_token(id, &token).unwrap();
+        }
+        assert_eq!(token.lock().unwrap().last_credit(), 7);
+        assert_eq!(
+            *token.lock().unwrap().last_credit_at(),
+            jiff::Timestamp::from_second(8).unwrap()
+        );
+        for _ in 0..2 {
+            let reserve = rs
+                .claim_concurrent_start(
+                    &HostFunctionName::GolemQuotaTokenReserve,
+                    &DurableFunctionType::WriteRemote,
+                )
+                .await
+                .unwrap();
+            rs.await_resolution(reserve).await.unwrap();
+            assert_eq!(
+                token.lock().unwrap().last_credit(),
+                7,
+                "late adoption must not apply the End twice"
+            );
+        }
+    }
 }

@@ -22,7 +22,7 @@ fn is_inspect_grant(grant : @permissions.PatternGrant) -> Bool {
 ///|
 /// The agent type's initial template card from the wallet, if the wallet still
 /// holds it. The other wallet cards are released.
-fn template_root() -> @permissions.PolymorphicPermissionCard? {
+async fn template_root() -> @permissions.PolymorphicPermissionCard? {
   let mut root : @permissions.PolymorphicPermissionCard? = None
   for card in @permissions.wallet() {
     match (root, card) {
@@ -34,7 +34,7 @@ fn template_root() -> @permissions.PolymorphicPermissionCard? {
 }
 
 ///|
-fn require_template_root() -> @permissions.PolymorphicPermissionCard {
+async fn require_template_root() -> @permissions.PolymorphicPermissionCard {
   match template_root() {
     Some(card) => card
     None => abort("the wallet has no template card")
@@ -42,13 +42,38 @@ fn require_template_root() -> @permissions.PolymorphicPermissionCard {
 }
 
 ///|
-fn inspect_grant(
+async fn inspect_grant(
   card : @permissions.PolymorphicPermissionCard,
-) -> @permissions.PatternGrant raise @permissions.PermissionError {
+) -> @permissions.PatternGrant {
   match card.inspect().lower_positive.iter().find_first(is_inspect_grant) {
     Some(grant) => grant
     None => abort("the card does not grant card inspection")
   }
+}
+
+///|
+/// The WIT case name of a permission error that an asynchronous permission
+/// call raised.
+fn error_kind(error : Error) -> String {
+  let permission_error : @permissions.PermissionError = match error {
+    @permissions.PermissionError::NotPermitted(m) => NotPermitted(m)
+    @permissions.PermissionError::LowerBoundTooBroad(m) => LowerBoundTooBroad(m)
+    @permissions.PermissionError::UpperBoundTooBroad(m) => UpperBoundTooBroad(m)
+    @permissions.PermissionError::WalletMultiSourceRequired(m) =>
+      WalletMultiSourceRequired(m)
+    @permissions.PermissionError::CardRevoked(m) => CardRevoked(m)
+    @permissions.PermissionError::CardExpired(m) => CardExpired(m)
+    @permissions.PermissionError::InstallRecipientMismatch(m) =>
+      InstallRecipientMismatch(m)
+    @permissions.PermissionError::UnknownResourceClass(m) =>
+      UnknownResourceClass(m)
+    @permissions.PermissionError::InvalidPattern(m) => InvalidPattern(m)
+    @permissions.PermissionError::InvalidVerb(m) => InvalidVerb(m)
+    @permissions.PermissionError::InvalidOwner(m) => InvalidOwner(m)
+    @permissions.PermissionError::InvalidRecipient(m) => InvalidRecipient(m)
+    other => return other.to_string()
+  }
+  permission_error.kind()
 }
 
 ///|
@@ -58,7 +83,7 @@ fn inspect_bounds(grant : @permissions.PatternGrant) -> @permissions.Bounds {
 
 ///|
 /// The text form of this agent's ID.
-fn self_agent_id_text() -> String {
+async fn self_agent_id_text() -> String {
   @schema.AgentId::from_wit(@api.get_self_metadata().agent_id).to_string()
 }
 
@@ -75,7 +100,7 @@ fn self_holder(agent_id : String) -> @permissions.Holder {
 /// Steps 1 to 3: derives a card from the wallet, inspects it, and derives
 /// children with a lifespan from the derived card and from the template root.
 /// Returns one `name=value` observation per check.
-pub fn MoonBitPermissionAgent::derive_chain(
+pub async fn MoonBitPermissionAgent::derive_chain(
   self : Self,
 ) -> Result[Array[String], String] {
   ignore(self)
@@ -126,7 +151,7 @@ pub fn MoonBitPermissionAgent::derive_chain(
       }
       "accepted"
     } catch {
-      error => error.kind()
+      error => error_kind(error)
     }
     observations.push("derived-scope-parent=\{derived_parent}")
     let root_child = root.derive_child(
@@ -151,7 +176,7 @@ pub fn MoonBitPermissionAgent::derive_chain(
       .drop()
       observations.push("calendar-lifespan=accepted")
     } catch {
-      error => observations.push("calendar-lifespan=\{error.kind()}")
+      error => observations.push("calendar-lifespan=\{error_kind(error)}")
     }
     try {
       ignore(@permissions.Lifespan::from_duration(@schema.Duration::new(0L)))
@@ -168,7 +193,7 @@ pub fn MoonBitPermissionAgent::derive_chain(
 ///|
 /// Step 7: an install whose card does not cover the recipient, an account
 /// target, and an invalid grant. Returns the error kind of each case.
-pub fn MoonBitPermissionAgent::negative_cases(
+pub async fn MoonBitPermissionAgent::negative_cases(
   self : Self,
   target_agent_id : String,
 ) -> Result[Array[String], String] {
@@ -185,7 +210,7 @@ pub fn MoonBitPermissionAgent::negative_cases(
       narrow.install(self_holder(target_agent_id))
       observations.push("recipient-mismatch=accepted")
     } catch {
-      error => observations.push("recipient-mismatch=\{error.kind()}")
+      error => observations.push("recipient-mismatch=\{error_kind(error)}")
     }
     observations.push("mismatched-card-moved=\{narrow.is_moved()}")
     let account = @permissions.derive_from_wallet(inspect_bounds(grant))
@@ -193,7 +218,7 @@ pub fn MoonBitPermissionAgent::negative_cases(
       account.install(Account(@schema.Uuid::from_bits(0, 0)))
       observations.push("account-target=accepted")
     } catch {
-      error => observations.push("account-target=\{error.kind()}")
+      error => observations.push("account-target=\{error_kind(error)}")
     }
     try {
       @permissions.validate_grant({ ..grant, verb: "fly", })
@@ -210,7 +235,7 @@ pub fn MoonBitPermissionAgent::negative_cases(
 ///|
 /// Step 7: requests a card for every card verb with any owner, which the wallet
 /// does not cover. Returns the error kind, or `derived`.
-pub fn MoonBitPermissionAgent::derive_beyond_wallet(self : Self) -> String {
+pub async fn MoonBitPermissionAgent::derive_beyond_wallet(self : Self) -> String {
   ignore(self)
   let grant : @permissions.PatternGrant = {
     class: "card",
@@ -223,7 +248,7 @@ pub fn MoonBitPermissionAgent::derive_beyond_wallet(self : Self) -> String {
     @permissions.derive_from_wallet(inspect_bounds(grant)).drop()
     "derived"
   } catch {
-    error => error.kind()
+    error => error_kind(error)
   }
 }
 
@@ -231,7 +256,7 @@ pub fn MoonBitPermissionAgent::derive_beyond_wallet(self : Self) -> String {
 /// Reads the template root's identifier. With `drop_first` the card is moved by
 /// `drop` before the read, which aborts the invocation; without it the read
 /// succeeds and returns `root-present`.
-pub fn MoonBitPermissionAgent::use_after_move(
+pub async fn MoonBitPermissionAgent::use_after_move(
   self : Self,
   drop_first : Bool,
 ) -> String {
@@ -253,9 +278,9 @@ fn is_oplog_grant(grant : @permissions.PatternGrant) -> Bool {
 ///|
 /// The template root's oplog grant, as `inspect` returns it. Its owner is the
 /// `?agent` slot.
-fn template_oplog_grant(
+async fn template_oplog_grant(
   root : @permissions.PolymorphicPermissionCard,
-) -> @permissions.PatternGrant raise @permissions.PermissionError {
+) -> @permissions.PatternGrant {
   match root.inspect().lower_positive.iter().find_first(is_oplog_grant) {
     Some(grant) => grant
     None => abort("the template root does not grant oplog access")
@@ -266,10 +291,10 @@ fn template_oplog_grant(
 /// A concrete grant to read the oplog of the agent with the owner path
 /// `owner` (`account/application/environment/component/agent`). A requested
 /// scope grant must be concrete: the host rejects a slot such as `?agent`.
-fn oplog_read_grant(
+async fn oplog_read_grant(
   root : @permissions.PolymorphicPermissionCard,
   owner : String,
-) -> @permissions.PatternGrant raise @permissions.PermissionError {
+) -> @permissions.PatternGrant {
   { ..template_oplog_grant(root), owner, verb: "read", resource_id: "*", }
 }
 
@@ -290,14 +315,15 @@ pub async fn MoonBitPermissionAgent::scope_rpc(
   let root = require_template_root()
   defer root.drop()
   let caller = self_agent_id_text()
+  let oplog_grant = template_oplog_grant(root) catch {
+    error => return Err(error.to_string())
+  }
   let template_grant = try {
-    let bounds = @permissions.Bounds::new(lower_positive=[
-      template_oplog_grant(root),
-    ])
+    let bounds = @permissions.Bounds::new(lower_positive=[oplog_grant])
     @permissions.derive_scope([], bounds, template_parents=[root]).drop()
     "accepted"
   } catch {
-    error => error.kind()
+    error => error_kind(error)
   }
   let scope = try {
     let bounds = @permissions.Bounds::new(lower_positive=[
@@ -333,7 +359,7 @@ pub async fn MoonBitPermissionAgent::scope_rpc(
 /// `present/<parent is the root>/<lower-positive grant count>`, or `absent`,
 /// followed by `/readable` when this agent can read the oplog of the agent
 /// whose ID has the text form `viewed`, and `/denied` otherwise.
-pub fn MoonBitPermissionAgent::scope_report(
+pub async fn MoonBitPermissionAgent::scope_report(
   self : Self,
   viewed : String,
 ) -> String {
@@ -360,7 +386,7 @@ pub fn MoonBitPermissionAgent::scope_report(
 
 ///|
 /// The number of cards in this agent's wallet.
-pub fn MoonBitPermissionAgent::wallet_card_count(self : Self) -> UInt32 {
+pub async fn MoonBitPermissionAgent::wallet_card_count(self : Self) -> UInt32 {
   ignore(self)
   let cards = @permissions.wallet()
   @permissions.drop_all(cards)
@@ -372,7 +398,7 @@ pub fn MoonBitPermissionAgent::wallet_card_count(self : Self) -> UInt32 {
 /// oplog from the wallet, and installs it on the agent whose ID has the text form
 /// `target_agent_id`. `owner` is this agent's owner path. Returns whether installing
 /// moved the card.
-pub fn MoonBitPermissionAgent::install_on(
+pub async fn MoonBitPermissionAgent::install_on(
   self : Self,
   target_agent_id : String,
   owner : String,
@@ -397,7 +423,7 @@ pub fn MoonBitPermissionAgent::install_on(
 ///|
 /// Step 6: revokes the template root from the wallet and returns the number of
 /// revoked cards.
-pub fn MoonBitPermissionAgent::revoke_root(
+pub async fn MoonBitPermissionAgent::revoke_root(
   self : Self,
 ) -> Result[UInt32, String] {
   ignore(self)
@@ -414,7 +440,7 @@ pub fn MoonBitPermissionAgent::revoke_root(
 ///|
 /// Step 6: revokes the card that `install_on` installed in this agent's
 /// wallet. Returns the revoked-card count and whether revoking moved the card.
-pub fn MoonBitPermissionAgent::revoke_installed_card(
+pub async fn MoonBitPermissionAgent::revoke_installed_card(
   self : Self,
 ) -> Result[Array[String], String] {
   ignore(self)
@@ -436,7 +462,7 @@ pub fn MoonBitPermissionAgent::revoke_installed_card(
 /// Whether this agent can read the oplog of the agent whose ID has the text form
 /// `viewed`. The read starts past the end of the oplog, so it checks the
 /// authority without projecting any entry.
-pub fn MoonBitPermissionAgent::can_read_oplog(
+pub async fn MoonBitPermissionAgent::can_read_oplog(
   self : Self,
   viewed : String,
 ) -> Bool {
@@ -450,7 +476,7 @@ pub fn MoonBitPermissionAgent::can_read_oplog(
 ///|
 /// Derives an inspection card from the wallet's template root. The host denies
 /// the derivation when the wallet lost its derive authority.
-pub fn MoonBitPermissionAgent::derive_from_wallet_kind(self : Self) -> String {
+pub async fn MoonBitPermissionAgent::derive_from_wallet_kind(self : Self) -> String {
   ignore(self)
   let grant : @permissions.PatternGrant = {
     class: "card",
@@ -463,6 +489,6 @@ pub fn MoonBitPermissionAgent::derive_from_wallet_kind(self : Self) -> String {
     @permissions.derive_from_wallet(inspect_bounds(grant)).drop()
     "derived"
   } catch {
-    error => error.kind()
+    error => error_kind(error)
   }
 }

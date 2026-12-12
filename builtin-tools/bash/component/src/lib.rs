@@ -157,8 +157,9 @@ pub async fn run_script(
         }
     })?;
     #[cfg(target_arch = "wasm32")]
-    let shadowed =
-        adapter::install(&mut session).map_err(|reason| BashError::Internal { reason })?;
+    let shadowed = adapter::install(&mut session)
+        .await
+        .map_err(|reason| BashError::Internal { reason })?;
     #[cfg(not(target_arch = "wasm32"))]
     let shadowed: Vec<String> = vec![];
     // Each call is a new process with its own `$$`, so two calls writing `/tmp/out.$$` at the

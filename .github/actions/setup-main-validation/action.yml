@@ -14,7 +14,7 @@ runs:
     - uses: ./.validation-control/.github/actions/setup-js-wasm-tools
       with:
         node-version: '24'
-        wasm-rquickjs-version: '0.5.7'
+        wasm-rquickjs-version: '3e709cfa3205630cfffd652fd530e1e0acda2f4d'
         install-cargo-component: 'true'
     - uses: oven-sh/setup-bun@v2
     - name: Install validation tooling for selected and control sources

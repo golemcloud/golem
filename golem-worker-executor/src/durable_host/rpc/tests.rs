@@ -859,3 +859,238 @@ fn deferred_ephemeral_target_never_requests_replay_activation() {
         vec![("KEY".to_string(), "value".to_string())]
     );
 }
+
+#[test]
+#[test_r::timeout("15s")]
+async fn cancelling_a_returned_binding_keeps_ownership_with_the_guest() -> anyhow::Result<()> {
+    use crate::durable_host::concurrent::{
+        DropEvent, InMemoryOplog, MarkerReceipt, await_marker_receipt, live_delivery_token,
+    };
+    use crate::services::oplog::Oplog;
+    use golem_common::model::OplogIndex;
+    use golem_common::model::oplog::OplogEntry;
+    use std::sync::atomic::AtomicUsize;
+    use wasmtime::component::{Component, Linker, ResourceType};
+
+    struct State {
+        table: ResourceTable,
+        constructed: bool,
+        cleanup: tokio::sync::mpsc::UnboundedReceiver<DropEvent>,
+        markers: Vec<MarkerReceipt>,
+        pool: Arc<tokio::sync::Semaphore>,
+        first_rep: Option<u32>,
+        drops: usize,
+    }
+
+    fn drain(state: &mut State) -> anyhow::Result<()> {
+        while let Ok(event) = state.cleanup.try_recv() {
+            match event {
+                DropEvent::AwaitCompletionMarker {
+                    receipt: Some(receipt),
+                    ..
+                } => {
+                    state.markers.push(receipt);
+                }
+                DropEvent::DiscardRpcBinding { cleanup } => {
+                    if let Some(rep) = cleanup.rep {
+                        drop(
+                            state.table.delete(
+                                Resource::<tokio::sync::OwnedSemaphorePermit>::new_own(rep),
+                            )?,
+                        );
+                    }
+                }
+                event => anyhow::bail!("unexpected cleanup: {event:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    let mut config = wasmtime::Config::new();
+    config.concurrency_support(true);
+    let engine = wasmtime::Engine::new(&config)?;
+    let component = Component::new(
+        &engine,
+        r#"(component
+            (import "connection" (type $connection (sub resource)))
+            (import "connect" (func $connect async (result (own $connection))))
+            (import "constructed" (func $constructed (result bool)))
+            (import "drain" (func $drain))
+            (import "replacement" (func $replacement (result (own $connection))))
+            (core module $memory (memory (export "memory") 1))
+            (core instance $memory (instantiate $memory))
+            (core module $guest
+                (import "" "memory" (memory 1))
+                (import "" "connect" (func $connect (param i32) (result i32)))
+                (import "" "constructed" (func $constructed (result i32)))
+                (import "" "drain" (func $drain))
+                (import "" "replacement" (func $replacement (result i32)))
+                (import "" "cancel" (func $cancel (param i32) (result i32)))
+                (import "" "subtask-drop" (func $subtask-drop (param i32)))
+                (import "" "resource-drop" (func $resource-drop (param i32)))
+                (import "" "yield" (func $yield (result i32)))
+                (func (export "run") (param $delayed i32) (local $task i32)
+                    (local.set $task (call $connect (i32.const 0)))
+                    (if (i32.ne (i32.and (local.get $task) (i32.const 15)) (i32.const 1))
+                        (then unreachable))
+                    (local.set $task (i32.shr_u (local.get $task) (i32.const 4)))
+                    (block $ready (loop $wait
+                        (br_if $ready (call $constructed))
+                        (drop (call $yield))
+                        (br $wait)))
+                    (if (i32.ne (call $cancel (local.get $task)) (i32.const 2))
+                        (then unreachable))
+                    (call $subtask-drop (local.get $task))
+                    (if (local.get $delayed) (then (call $drain)))
+                    (call $resource-drop (i32.load (i32.const 0)))
+                    (i32.store (i32.const 0) (call $replacement))
+                    (call $drain)
+                    (call $resource-drop (i32.load (i32.const 0)))))
+            (core func $connect (canon lower (func $connect) async
+                (memory (core memory $memory "memory"))))
+            (core func $constructed (canon lower (func $constructed)))
+            (core func $drain (canon lower (func $drain)))
+            (core func $replacement (canon lower (func $replacement)))
+            (core func $cancel (canon subtask.cancel))
+            (core func $subtask-drop (canon subtask.drop))
+            (core func $resource-drop (canon resource.drop $connection))
+            (core func $yield (canon thread.yield))
+            (core instance $guest (instantiate $guest (with "" (instance
+                (export "memory" (memory $memory "memory"))
+                (export "connect" (func $connect))
+                (export "constructed" (func $constructed))
+                (export "drain" (func $drain))
+                (export "replacement" (func $replacement))
+                (export "cancel" (func $cancel))
+                (export "subtask-drop" (func $subtask-drop))
+                (export "resource-drop" (func $resource-drop))
+                (export "yield" (func $yield))))))
+            (func (export "run") async (param "delayed" bool)
+                (canon lift (core func $guest "run"))))"#,
+    )?;
+
+    for (delayed, persisted) in [(false, true), (true, true), (true, false)] {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let oplog = Arc::new(InMemoryOplog::new());
+        let delivery = if persisted {
+            live_delivery_token(oplog.clone(), counter.clone(), tx.clone()).await
+        } else {
+            crate::durable_host::concurrent::CompletionDelivery::unarmed()
+        };
+        let delivery = Arc::new(Mutex::new(Some(delivery)));
+        let mut linker = Linker::<State>::new(&engine);
+        linker.root().resource(
+            "connection",
+            ResourceType::host::<tokio::sync::OwnedSemaphorePermit>(),
+            |mut store, rep| {
+                drop(
+                    store
+                        .data_mut()
+                        .table
+                        .delete(Resource::<tokio::sync::OwnedSemaphorePermit>::new_own(rep))?,
+                );
+                store.data_mut().drops += 1;
+                Ok(())
+            },
+        )?;
+        linker.root().func_wrap(
+            "constructed",
+            |store: wasmtime::StoreContextMut<'_, State>, (): ()| Ok((store.data().constructed,)),
+        )?;
+        linker.root().func_wrap(
+            "drain",
+            |mut store: wasmtime::StoreContextMut<'_, State>, (): ()| {
+                drain(store.data_mut()).map_err(wasmtime::Error::from_anyhow)?;
+                assert_eq!(
+                    store.data().pool.available_permits(),
+                    0,
+                    "the guest still owns the resource"
+                );
+                Ok(())
+            },
+        )?;
+        linker.root().func_wrap(
+            "replacement",
+            |mut store: wasmtime::StoreContextMut<'_, State>, (): ()| {
+                let state = store.data_mut();
+                let resource = state.table.push(state.pool.clone().try_acquire_owned()?)?;
+                assert_eq!(Some(resource.rep()), state.first_rep, "exercise rep reuse");
+                Ok((resource,))
+            },
+        )?;
+        linker
+            .root()
+            .func_wrap_concurrent("connect", move |accessor, (): ()| {
+                let sink = tx.clone();
+                let delivery = delivery.lock().unwrap().take().unwrap();
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    let ownership = UndeliveredRpcBinding {
+                        cleanup: Some(RpcBindingCleanup {
+                            invocation: None,
+                            span_id: SpanId::generate(),
+                            rep: None,
+                        }),
+                        rep: Arc::new(Mutex::new(None)),
+                        sink,
+                    };
+                    let rep = ownership.rep.clone();
+                    delivery
+                        .deliver_at_accessor_terminal_with_owned_result(
+                            accessor,
+                            || {
+                                accessor.with(|mut access| {
+                                    let state = access.get();
+                                    let resource = state
+                                        .table
+                                        .push(state.pool.clone().try_acquire_owned()?)?;
+                                    *rep.lock().unwrap() = Some(resource.rep());
+                                    state.first_rep = Some(resource.rep());
+                                    state.constructed = true;
+                                    Ok::<_, anyhow::Error>((resource,))
+                                })
+                            },
+                            Box::new(|_| {}),
+                            Some(Box::new(move || ownership.transferred())),
+                        )
+                        .await
+                        .map_err(wasmtime::Error::from_anyhow)
+                })
+            })?;
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut store = wasmtime::Store::new(
+            &engine,
+            State {
+                table: ResourceTable::new(),
+                constructed: false,
+                cleanup: rx,
+                markers: Vec::new(),
+                pool: pool.clone(),
+                first_rep: None,
+                drops: 0,
+            },
+        );
+        let instance = linker.instantiate_async(&mut store, &component).await?;
+        let run = instance.get_typed_func::<(bool,), ()>(&mut store, "run")?;
+        store
+            .run_concurrent(async |accessor| run.call_concurrent(accessor, (delayed,)).await)
+            .await??;
+        assert_eq!(store.data().drops, 2);
+        assert_eq!(pool.available_permits(), 1);
+        drain(store.data_mut())?;
+        assert_eq!(store.data().markers.len(), usize::from(persisted));
+        for mut receipt in std::mem::take(&mut store.data_mut().markers) {
+            await_marker_receipt(&mut receipt).await?;
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        assert_eq!(oplog.length().await?, u64::from(persisted));
+        if persisted {
+            assert!(matches!(
+                oplog.read(OplogIndex::INITIAL).await?,
+                OplogEntry::CompletionDiscarded { .. }
+            ));
+        }
+    }
+    Ok(())
+}

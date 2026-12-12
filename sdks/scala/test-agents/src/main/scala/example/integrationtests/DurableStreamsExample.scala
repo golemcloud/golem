@@ -34,10 +34,10 @@ final class DurableStreamsExampleImpl(url: String, producerId: String) extends D
   private lazy val byteWriter               = DurableStreams.byteWriter(url, producer = DurableStreamProducer(producerId))
 
   override def readJson(offset: String): Future[AgentStream[Long]] =
-    Future.successful(DurableStreams.json[Long](url, DurableStreamReadOptions(DurableStreamCheckpoint(offset))))
+    DurableStreams.json[Long](url, DurableStreamReadOptions(DurableStreamCheckpoint(offset)))
 
   override def readBytes(offset: String): Future[AgentStream[Byte]] =
-    Future.successful(DurableStreams.bytes(url, DurableStreamReadOptions(DurableStreamCheckpoint(offset))))
+    DurableStreams.bytes(url, DurableStreamReadOptions(DurableStreamCheckpoint(offset)))
 
   override def nested(offset: String): Future[AgentStream[AgentStream[Long]]] = readJson(offset).map { inner =>
     AgentStream.fromStream(Stream.succeed(inner))
@@ -52,13 +52,15 @@ final class DurableStreamsExampleImpl(url: String, producerId: String) extends D
   }
 
   override def forward(targetUrl: String, targetProducer: String, offset: String): Future[Vector[Long]] =
-    readJson(offset).flatMap(stream => DurableStreamsExampleClient.upsert(targetUrl, targetProducer).consume(stream))
+    readJson(offset).flatMap(stream =>
+      DurableStreamsExampleClient.upsert(targetUrl, targetProducer).flatMap(_.consume(stream))
+    )
 
   override def appendJson(values: Vector[Long], close: Boolean): Future[Option[String]] =
-    jsonWriter.append(values, close).map(_.nextOffset)
+    jsonWriter.flatMap(_.append(values, close)).map(_.nextOffset)
 
   override def appendBytes(values: Vector[Byte], close: Boolean): Future[Option[String]] =
-    byteWriter.append(values, close).map(_.nextOffset)
+    byteWriter.flatMap(_.append(values, close)).map(_.nextOffset)
 
-  override def retryJson(): Future[Option[String]] = jsonWriter.retryPending().map(_.nextOffset)
+  override def retryJson(): Future[Option[String]] = jsonWriter.flatMap(_.retryPending()).map(_.nextOffset)
 }

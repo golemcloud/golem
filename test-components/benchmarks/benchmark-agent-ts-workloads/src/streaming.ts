@@ -85,8 +85,8 @@ Target.implement({
         produce_binary_chunks: ({ chunk_count, chunk_size }) => AgentStream.from((async function* () {
             for (let i = 0; i < chunk_count; i++) yield new Uint8Array(chunk_size).fill(i % 251);
         })()),
-        create_output_gate() {
-            const gate = createPromise();
+        async create_output_gate() {
+            const gate = await createPromise();
             return {
                 agentId: { uuid: Uuid.from(gate.agentId.uuid) },
                 fingerprint: Uuid.from(gate.fingerprint),
@@ -108,11 +108,11 @@ defineAgent({
 }).implement({
     init: ({ id }) => id,
     methods: {
-        call_stream_free() { return Target.client.upsert({ name: this.name }).increment(); },
+        async call_stream_free() { return (await Target.client.upsert({ name: this.name })).increment(); },
         async benchmark_producer({ chunk_count, chunk_size }) {
             if (chunk_count === 0) throw new Error('chunk count must be positive');
             const started = hrtime.bigint();
-            const stream = await Target.client.upsert({ name: this.name }).produce_binary_chunks({ chunk_count, chunk_size });
+            const stream = await (await Target.client.upsert({ name: this.name })).produce_binary_chunks({ chunk_count, chunk_size });
             let count = 0;
             let first = 0n;
             for await (const bytes of stream) {

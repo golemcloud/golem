@@ -50,11 +50,13 @@ pub(crate) fn encode_config(
         .collect()
 }
 
-pub(crate) fn upsert(
+pub(crate) async fn upsert(
     type_name: &str,
     constructor: &SchemaValue,
 ) -> Result<host::WasmRpc, GolemReflectError> {
-    host::WasmRpc::upsert(type_name, encode_constructor(constructor)?).map_err(rpc_error_to_reflect)
+    host::WasmRpc::upsert(type_name.to_string(), encode_constructor(constructor)?)
+        .await
+        .map_err(rpc_error_to_reflect)
 }
 
 fn host_create_options(
@@ -82,11 +84,13 @@ pub(crate) async fn create(
     Ok(created.client)
 }
 
-pub(crate) fn get_by_id(
+pub(crate) async fn get_by_id(
     type_name: &str,
     agent_id: &AgentId,
 ) -> Result<host::WasmRpc, GolemReflectError> {
-    host::WasmRpc::get_by_id(type_name, agent_id.into()).map_err(rpc_error_to_reflect)
+    host::WasmRpc::get_by_id(type_name.to_string(), agent_id.into())
+        .await
+        .map_err(rpc_error_to_reflect)
 }
 
 pub(crate) async fn agent_id(rpc: &host::WasmRpc) -> Result<AgentId, GolemReflectError> {
@@ -96,11 +100,12 @@ pub(crate) async fn agent_id(rpc: &host::WasmRpc) -> Result<AgentId, GolemReflec
         .map_err(rpc_error_to_reflect)
 }
 
-pub(crate) fn lookup(
+pub(crate) async fn lookup(
     type_name: &str,
     constructor: &SchemaValue,
 ) -> Result<Option<AgentId>, GolemReflectError> {
-    host::lookup_agent_id(type_name, encode_constructor(constructor)?)
+    host::lookup_agent_id(type_name.to_string(), encode_constructor(constructor)?)
+        .await
         .map(|agent_id| agent_id.map(Into::into))
         .map_err(rpc_error_to_reflect)
 }
@@ -113,7 +118,7 @@ pub(crate) fn current_agent_type() -> Option<String> {
 }
 
 #[doc(hidden)]
-pub fn __bind_self(type_name: &str) -> Result<agentic_host::WasmRpc, GolemReflectError> {
+pub async fn __bind_self(type_name: &str) -> Result<agentic_host::WasmRpc, GolemReflectError> {
     let bound_type_name = current_agent_type().ok_or_else(|| {
         GolemReflectError::InvalidType("the running agent has no agent type".to_string())
     })?;
@@ -122,24 +127,29 @@ pub fn __bind_self(type_name: &str) -> Result<agentic_host::WasmRpc, GolemReflec
             "full client expects `{type_name}`, identity is `{bound_type_name}`"
         )));
     }
-    let (_, rpc) = agentic_host::WasmRpc::bind_self().map_err(agentic_rpc_error_to_reflect)?;
+    let (_, rpc) = agentic_host::WasmRpc::bind_self()
+        .await
+        .map_err(agentic_rpc_error_to_reflect)?;
     Ok(rpc)
 }
 
 #[doc(hidden)]
-pub fn __upsert_agent(
+pub async fn __upsert_agent(
     type_name: &str,
     constructor: SchemaValueTree,
 ) -> Result<agentic_host::WasmRpc, GolemReflectError> {
-    agentic_host::WasmRpc::upsert(type_name, constructor).map_err(agentic_rpc_error_to_reflect)
+    agentic_host::WasmRpc::upsert(type_name.to_string(), constructor)
+        .await
+        .map_err(agentic_rpc_error_to_reflect)
 }
 
 #[doc(hidden)]
-pub fn __upsert_agent_or_panic(
+pub async fn __upsert_agent_or_panic(
     type_name: &str,
     constructor: SchemaValueTree,
 ) -> agentic_host::WasmRpc {
-    agentic_host::WasmRpc::upsert(type_name, constructor)
+    agentic_host::WasmRpc::upsert(type_name.to_string(), constructor)
+        .await
         .unwrap_or_else(|error| panic!("Internal Error: Failed to connect to agent: {error:?}"))
 }
 
@@ -170,11 +180,12 @@ pub async fn __create_agent(
 }
 
 #[doc(hidden)]
-pub fn __get_agent_by_id(
+pub async fn __get_agent_by_id(
     type_name: &str,
     agent_id: &AgentId,
 ) -> Result<agentic_host::WasmRpc, GolemReflectError> {
-    agentic_host::WasmRpc::get_by_id(type_name, agent_id.into())
+    agentic_host::WasmRpc::get_by_id(type_name.to_string(), agent_id.into())
+        .await
         .map_err(agentic_rpc_error_to_reflect)
 }
 

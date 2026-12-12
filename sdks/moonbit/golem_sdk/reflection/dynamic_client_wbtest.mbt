@@ -101,28 +101,30 @@ test "dynamic keyed create of a current key raises the typed conflict" {
 
 ///|
 test "dynamic upsert and get_by_id map to the host functions" {
-  fresh_rpc_host()
-  let upserted = DynamicAgentClient::upsert(
-    "Counter",
-    @model.SchemaValue::Record([String("a")]),
-  )
-  upserted.drop()
-  let id = @schema.AgentId::from_uuid(@schema.Uuid::from_bits(42, 17))
-  let bound = DynamicAgentClient::get_by_id("Counter", id)
-  bound.drop()
-  inspect(
-    rpc_host_calls(),
-    content=(
-      #|upsert Counter nodes=2 root=1
-      #|get-by-id Counter 00000000-0000-002a-0000-000000000011
-    ),
-  )
-  set_rpc_host_error(2)
-  try DynamicAgentClient::get_by_id("Counter", id) catch {
-    Remote(NotFound(message)) =>
-      inspect(message, content="no agent of the type has the ID")
-    error => fail("expected not-found, got \{repr(error)}")
-  } noraise {
-    _ => fail("expected the lookup to fail")
-  }
+  @test_support.run_async(async fn() {
+    fresh_rpc_host()
+    let upserted = DynamicAgentClient::upsert(
+      "Counter",
+      @model.SchemaValue::Record([String("a")]),
+    )
+    upserted.drop()
+    let id = @schema.AgentId::from_uuid(@schema.Uuid::from_bits(42, 17))
+    let bound = DynamicAgentClient::get_by_id("Counter", id)
+    bound.drop()
+    inspect(
+      rpc_host_calls(),
+      content=(
+        #|upsert Counter nodes=2 root=1
+        #|get-by-id Counter 00000000-0000-002a-0000-000000000011
+      ),
+    )
+    set_rpc_host_error(2)
+    try DynamicAgentClient::get_by_id("Counter", id) catch {
+      Remote(NotFound(message)) =>
+        inspect(message, content="no agent of the type has the ID")
+      error => fail("expected not-found, got \{repr(error)}")
+    } noraise {
+      _ => fail("expected the lookup to fail")
+    }
+  })
 }

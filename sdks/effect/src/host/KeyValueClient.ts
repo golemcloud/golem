@@ -24,6 +24,7 @@ import { KeyValueHostError } from "../KeyValue.js"
 import * as KvBatch from "wasi:keyvalue/eventual-batch@0.1.0"
 import * as KvEventual from "wasi:keyvalue/eventual@0.1.0"
 import * as KvTypes from "wasi:keyvalue/types@0.1.0"
+import { withSignal } from "wasm-rquickjs:import-abort"
 
 /**
  * Per-bucket surface. Mirrors the eventual + eventual-batch host
@@ -87,8 +88,8 @@ const consumeIncoming = (iv: KvTypes.IncomingValue): Effect.Effect<Uint8Array, K
 const makeHostBucket = (name: string, handle: KvTypes.Bucket): HostBucket => {
   const get: HostBucket["get"] = (key) =>
     Effect.gen(function* () {
-      const iv = yield* Effect.try({
-        try: () => KvEventual.get(handle, key),
+      const iv = yield* Effect.tryPromise({
+        try: (signal) => withSignal(signal, () => KvEventual.get(handle, key)),
         catch: (cause) => new KeyValueHostError(cause, "eventual.get"),
       })
       if (iv === undefined || iv === null) return Option.none<Uint8Array>()
@@ -99,29 +100,28 @@ const makeHostBucket = (name: string, handle: KvTypes.Bucket): HostBucket => {
   const set: HostBucket["set"] = (key, value) =>
     Effect.gen(function* () {
       const ov = yield* writeOutgoing(value)
-      yield* Effect.try({
-        try: () => KvEventual.set(handle, key, ov),
+      yield* Effect.tryPromise({
+        try: (signal) => withSignal(signal, () => KvEventual.set(handle, key, ov)),
         catch: (cause) => new KeyValueHostError(cause, "eventual.set"),
       })
     })
 
   const del: HostBucket["delete"] = (key) =>
-    Effect.try({
-      try: () => KvEventual.delete_(handle, key),
+    Effect.tryPromise({
+      try: (signal) => withSignal(signal, () => KvEventual.delete_(handle, key)),
       catch: (cause) => new KeyValueHostError(cause, "eventual.delete"),
     })
 
   const exists: HostBucket["exists"] = (key) =>
-    Effect.try({
-      try: () => KvEventual.exists(handle, key),
+    Effect.tryPromise({
+      try: (signal) => withSignal(signal, () => KvEventual.exists(handle, key)),
       catch: (cause) => new KeyValueHostError(cause, "eventual.exists"),
     })
 
   const getMany: HostBucket["getMany"] = (keys) =>
     Effect.gen(function* () {
-      const raw = yield* Effect.try({
-        try: () =>
-          KvBatch.getMany(handle, [...keys]) as ReadonlyArray<KvTypes.IncomingValue | undefined>,
+      const raw = yield* Effect.tryPromise({
+        try: (signal) => withSignal(signal, () => KvBatch.getMany(handle, [...keys])),
         catch: (cause) => new KeyValueHostError(cause, "eventual-batch.get-many"),
       })
       const out: Array<Option.Option<Uint8Array>> = []
@@ -143,15 +143,15 @@ const makeHostBucket = (name: string, handle: KvTypes.Bucket): HostBucket => {
         const ov = yield* writeOutgoing(v)
         pairs.push([k, ov])
       }
-      yield* Effect.try({
-        try: () => KvBatch.setMany(handle, pairs),
+      yield* Effect.tryPromise({
+        try: (signal) => withSignal(signal, () => KvBatch.setMany(handle, pairs)),
         catch: (cause) => new KeyValueHostError(cause, "eventual-batch.set-many"),
       })
     })
 
   const deleteMany: HostBucket["deleteMany"] = (keys) =>
-    Effect.try({
-      try: () => KvBatch.deleteMany(handle, [...keys]),
+    Effect.tryPromise({
+      try: (signal) => withSignal(signal, () => KvBatch.deleteMany(handle, [...keys])),
       catch: (cause) => new KeyValueHostError(cause, "eventual-batch.delete-many"),
     })
 
@@ -165,8 +165,8 @@ const makeHostBucket = (name: string, handle: KvTypes.Bucket): HostBucket => {
     setMany,
     deleteMany,
     get keys() {
-      return Effect.try({
-        try: () => KvBatch.keys(handle),
+      return Effect.tryPromise({
+        try: (signal) => withSignal(signal, () => KvBatch.keys(handle)),
         catch: (cause) => new KeyValueHostError(cause, "eventual-batch.keys"),
       })
     },

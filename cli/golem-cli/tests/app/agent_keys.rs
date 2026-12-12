@@ -139,7 +139,7 @@ async fn deploy_app(ctx: &mut TestContext) {
 
                 async fn describe_counter(&self, id: String) -> String {
                     let id = golem_rust::AgentId::new(id.parse().unwrap());
-                    CounterAgentClient::get_by_id(&id).expect("existing counter")
+                    CounterAgentClient::get_by_id(&id).await.expect("existing counter")
                         .describe().await
                 }
             }

@@ -21,14 +21,16 @@ object Workload {
     for (i <- 0 until n; j <- 0 until n) result ^= c(i)(j)
     UInt(result.toLong & 0xffffffffL)
   }
-  def oplog(length: UInt, commit: Boolean): UInt = {
+  def oplog(length: UInt, commit: Boolean): Future[UInt] = {
     val random = new java.security.SecureRandom()
-    var result = 0
-    for (_ <- 0L until length.value) {
-      result ^= random.nextInt()
-      if (commit) HostApi.oplogCommit(1)
-    }
-    UInt(result.toLong & 0xffffffffL)
+    (0L until length.value)
+      .foldLeft(Future.successful(0)) { (previous, _) =>
+        previous.flatMap { result =>
+          val next = result ^ random.nextInt()
+          if (commit) HostApi.oplogCommit(1).map(_ => next) else Future.successful(next)
+        }
+      }
+      .map(result => UInt(result.toLong & 0xffffffffL))
   }
 }
 
@@ -41,7 +43,7 @@ trait ScalaBenchmarkAgent extends BaseAgent {
   def largeInput(input: Array[UByte]): UInt
   @endpoint(method = "POST", path = "/cpu-intensive")
   def cpuIntensive(length: Double): UInt
-  def oplogHeavy(length: UInt, commit: Boolean): UInt
+  def oplogHeavy(length: UInt, commit: Boolean): Future[UInt]
   def sleep(millis: ULong): Future[Boolean]
 }
 
@@ -50,7 +52,7 @@ final class ScalaBenchmarkAgentImpl(name: String) extends ScalaBenchmarkAgent {
   def echo(message: String): String = message
   def largeInput(input: Array[UByte]): UInt = UInt(input.length.toLong)
   def cpuIntensive(length: Double): UInt = Workload.cpu(length)
-  def oplogHeavy(length: UInt, commit: Boolean): UInt = Workload.oplog(length, commit)
+  def oplogHeavy(length: UInt, commit: Boolean): Future[UInt] = Workload.oplog(length, commit)
   def sleep(millis: ULong): Future[Boolean] = {
     val result = Promise[Boolean]()
     setTimeout(millis.value.toDouble) { result.success(true) }
@@ -61,12 +63,12 @@ final class ScalaBenchmarkAgentImpl(name: String) extends ScalaBenchmarkAgent {
 @agentDefinition(mode = DurabilityMode.Ephemeral)
 trait ScalaEphemeralBenchmarkAgent extends BaseAgent {
   class Id(val name: String)
-  def oplogHeavy(length: UInt, commit: Boolean): UInt
+  def oplogHeavy(length: UInt, commit: Boolean): Future[UInt]
 }
 
 @agentImplementation()
 final class ScalaEphemeralBenchmarkAgentImpl(name: String) extends ScalaEphemeralBenchmarkAgent {
-  def oplogHeavy(length: UInt, commit: Boolean): UInt = Workload.oplog(length, commit)
+  def oplogHeavy(length: UInt, commit: Boolean): Future[UInt] = Workload.oplog(length, commit)
 }
 
 @agentDefinition()
@@ -80,8 +82,8 @@ trait ScalaRpcBenchmarkAgent extends BaseAgent {
 
 @agentImplementation()
 final class ScalaRpcBenchmarkAgentImpl(name: String) extends ScalaRpcBenchmarkAgent {
-  def echo(message: String): Future[String] = ScalaBenchmarkAgentClient.upsert(name).echo(message)
-  def largeInput(input: Array[UByte]): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).largeInput(input)
-  def cpuIntensive(length: Double): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).cpuIntensive(length)
-  def oplogHeavy(length: UInt, commit: Boolean): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).oplogHeavy(length, commit)
+  def echo(message: String): Future[String] = ScalaBenchmarkAgentClient.upsert(name).flatMap(_.echo(message))
+  def largeInput(input: Array[UByte]): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).flatMap(_.largeInput(input))
+  def cpuIntensive(length: Double): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).flatMap(_.cpuIntensive(length))
+  def oplogHeavy(length: UInt, commit: Boolean): Future[UInt] = ScalaBenchmarkAgentClient.upsert(name).flatMap(_.oplogHeavy(length, commit))
 }

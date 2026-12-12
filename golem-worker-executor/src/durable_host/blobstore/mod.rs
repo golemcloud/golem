@@ -20,24 +20,26 @@ use golem_common::model::oplog::{
     HostResponseBlobStoreContains, HostResponseBlobStoreOptionalTimestamp,
     HostResponseBlobStoreTimestamp, HostResponseBlobStoreUnit,
 };
-use wasmtime::component::Resource;
+use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime_wasi::IoView;
 
 use crate::durable_host::DurabilityHost;
-use crate::durable_host::LiveAuthorizationPermit;
+use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::targets::{blob_container_target, blob_target};
 use crate::durable_host::blobstore::types::ContainerEntry;
 use crate::durable_host::concurrent::{
-    CallReplayOutcome, DurableCallSession, NotCancellable, ResolvedCall,
+    AccessClaimOptions, Cancellable, DeferredCallReplayOutcome, DurableCallSession, NotCancellable,
+    access_invocation_id, reserve_invocation_id_before_await,
 };
 use crate::durable_host::durability::HostFailureKind;
 use crate::durable_host::{DurableWorkerCtx, InternalRetryResult};
 use crate::metrics::storage::{STORAGE_TYPE_BLOB_STORE, record_storage_objects_deleted};
 use crate::preview2::wasi::blobstore::blobstore::{
-    Container, ContainerName, Error, Host, ObjectId,
+    Container, ContainerName, Error, Host, HostWithStore, ObjectId,
 };
 use crate::services::blob_store::{BlobStoreError, require_known_blob_result};
 use crate::workerctx::WorkerCtx;
+use golem_common::model::RetryProperties;
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{BlobVerb, PermissionTarget};
 use golem_common::model::oplog::host_functions;
@@ -71,15 +73,6 @@ pub(crate) fn container_target<Ctx: WorkerCtx>(
     blob_container_target(environment_owner(ctx), verb, container).map_err(|err| err.to_string())
 }
 
-pub(crate) async fn authorize_targets<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    targets: &[PermissionTarget],
-) -> Result<Result<LiveAuthorizationPermit, String>, WorkerExecutorError> {
-    ctx.authorize_live_permissions(targets)
-        .await
-        .map(|result| result.map_err(|err| err.to_string()))
-}
-
 pub(crate) fn classify_blob_store_error(err: &BlobStoreError) -> HostFailureKind {
     match err {
         BlobStoreError::NotFound(_)
@@ -94,528 +87,699 @@ pub(crate) fn classify_blob_store_error(err: &BlobStoreError) -> HostFailureKind
     }
 }
 
-impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
-    async fn create_container(
-        &mut self,
-        name: ContainerName,
-    ) -> anyhow::Result<Result<Resource<Container>, Error>> {
-        let environment_id = self.state.owned_agent_id.environment_id();
-        let begun = DurableCallSession::<
-            host_functions::BlobstoreBlobstoreCreateContainer,
-            NotCancellable,
-        >::begin(self, DurableFunctionType::WriteRemote)
-        .await?;
-        let result = 'resp: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let denied = match container_target(self, BlobVerb::Write, &name) {
-                        Ok(target) => authorize_targets(self, &[target]).await?.err(),
-                        Err(err) => Some(err),
-                    };
-                    let request = HostRequestBlobStoreContainer {
-                        container: name.clone(),
-                    };
-                    if let Some(denial) = denied {
-                        break 'resp begun.start_live_denied(self, request, denial).await?;
-                    }
-                    begun.start_live(self, request).await?
-                }
-                ResolvedCall::Replay(mut handle) => {
-                    match handle.replay(self).await? {
-                        CallReplayOutcome::Replayed(response) => break 'resp response,
-                        CallReplayOutcome::Incomplete(live) => handle = live,
-                    }
-                    handle
-                }
-            };
+impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {}
 
-            let svc = self.state.blob_store_service.clone();
-            let result = loop {
-                // Creation reads the container back because the guest receives its timestamp.
-                // A missing container after successful creation is a permanent NotFound error.
-                let result = await_blob_provider(
-                    BlobProviderOperation::Mutation,
-                    self.create_interrupt_signal(),
-                    svc.create_container(environment_id, name.clone()),
-                )
-                .await
-                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
-                let result = require_known_blob_result(result)
-                    .map_err(|failure| handle.trap(anyhow::Error::new(failure)))?;
-                let result = match result {
-                    Ok(_) => await_blob_provider(
-                        BlobProviderOperation::Mutation,
-                        self.create_interrupt_signal(),
-                        svc.get_container(environment_id, name.clone()),
-                    )
-                    .await
-                    .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?
-                    .and_then(|created_at| {
-                        created_at.ok_or_else(|| {
-                            BlobStoreError::NotFound(format!(
-                                "the container {name:?} was created, and the storage holds no container at that name"
-                            ))
-                        })
-                    }),
-                    Err(err) => Err(err),
-                };
-                match handle
-                    .try_trigger_retry_or_loop(self, &result, classify_blob_store_error)
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            handle
-                .complete(
-                    self,
-                    HostResponseBlobStoreTimestamp {
-                        result: result.map_err(|err| err.to_string()),
-                    },
-                )
-                .await?
-        };
-
-        match result.result {
-            Ok(created_at) => {
-                let container = self
-                    .as_wasi_view()
-                    .table()
-                    .push(ContainerEntry::new(name, created_at))?;
-                Ok(Ok(container))
-            }
-            Err(err) => Ok(Err(err)),
-        }
-    }
-
-    async fn get_container(
-        &mut self,
-        name: ContainerName,
-    ) -> anyhow::Result<Result<Resource<Container>, Error>> {
-        let environment_id = self.state.owned_agent_id.environment_id();
-        let begun = DurableCallSession::<
-            host_functions::BlobstoreBlobstoreGetContainer,
-            NotCancellable,
-        >::begin(self, DurableFunctionType::ReadRemote)
-        .await?;
-        let result = 'resp: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let denied = match container_target(self, BlobVerb::Read, &name) {
-                        Ok(target) => authorize_targets(self, &[target]).await?.err(),
-                        Err(err) => Some(err),
-                    };
-                    let request = HostRequestBlobStoreContainer {
-                        container: name.clone(),
-                    };
-                    if let Some(denial) = denied {
-                        break 'resp begun.start_live_denied(self, request, denial).await?;
-                    }
-                    begun.start_live(self, request).await?
-                }
-                ResolvedCall::Replay(mut handle) => {
-                    match handle.replay(self).await? {
-                        CallReplayOutcome::Replayed(response) => break 'resp response,
-                        CallReplayOutcome::Incomplete(live) => handle = live,
-                    }
-                    handle
-                }
-            };
-
-            let result = loop {
-                let result = await_blob_provider(
-                    BlobProviderOperation::Read,
-                    self.create_interrupt_signal(),
-                    self.state
-                        .blob_store_service
-                        .get_container(environment_id, name.clone()),
-                )
-                .await
-                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
-                match handle
-                    .try_trigger_retry_or_loop(self, &result, classify_blob_store_error)
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            handle
-                .complete(
-                    self,
-                    HostResponseBlobStoreOptionalTimestamp {
-                        result: result.map_err(|err| err.to_string()),
-                    },
-                )
-                .await?
-        };
-
-        match result.result {
-            Ok(Some(created_at)) => {
-                let container = self
-                    .as_wasi_view()
-                    .table()
-                    .push(ContainerEntry::new(name, created_at))?;
-                Ok(Ok(container))
-            }
-            Ok(None) => Ok(Err("Container not found".to_string())),
-            Err(err) => Ok(Err(err)),
-        }
-    }
-
-    async fn delete_container(&mut self, name: ContainerName) -> anyhow::Result<Result<(), Error>> {
-        let environment_id = self.state.owned_agent_id.environment_id();
-        let begun = DurableCallSession::<
-            host_functions::BlobstoreBlobstoreDeleteContainer,
-            NotCancellable,
-        >::begin(self, DurableFunctionType::WriteRemote)
-        .await?;
-        let result = 'resp: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let denied = match container_target(self, BlobVerb::Delete, &name) {
-                        Ok(target) => authorize_targets(self, &[target]).await?.err(),
-                        Err(err) => Some(err),
-                    };
-                    let request = HostRequestBlobStoreContainer {
-                        container: name.clone(),
-                    };
-                    if let Some(denial) = denied {
-                        break 'resp begun.start_live_denied(self, request, denial).await?;
-                    }
-                    begun.start_live(self, request).await?
-                }
-                ResolvedCall::Replay(mut handle) => {
-                    match handle.replay(self).await? {
-                        CallReplayOutcome::Replayed(response) => break 'resp response,
-                        CallReplayOutcome::Incomplete(live) => handle = live,
-                    }
-                    handle
-                }
-            };
-
-            let result = loop {
-                let result = await_blob_provider(
-                    BlobProviderOperation::Mutation,
-                    self.create_interrupt_signal(),
-                    self.state.blob_store_service.delete_container(
-                        self.account_resource_limits(),
-                        environment_id,
-                        name.clone(),
-                    ),
-                )
-                .await
-                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
-                let result = require_known_blob_result(result)
-                    .map_err(|failure| handle.trap(anyhow::Error::new(failure)))?;
-                match handle
-                    .try_trigger_retry_or_loop(self, &result, classify_blob_store_error)
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            if result.is_ok() {
-                record_storage_objects_deleted(
-                    STORAGE_TYPE_BLOB_STORE,
-                    result
-                        .as_ref()
-                        .map_or(0, |mutation| mutation.objects_deleted),
-                );
-            }
-            handle
-                .complete(
-                    self,
-                    HostResponseBlobStoreUnit {
-                        result: result.map(|_| ()).map_err(|err| err.to_string()),
-                    },
-                )
-                .await?
-        };
-
-        Ok(result.result)
-    }
-
-    async fn container_exists(
-        &mut self,
-        name: ContainerName,
-    ) -> anyhow::Result<Result<bool, Error>> {
-        let environment_id = self.state.owned_agent_id.environment_id();
-        let begun = DurableCallSession::<
-            host_functions::BlobstoreBlobstoreContainerExists,
-            NotCancellable,
-        >::begin(self, DurableFunctionType::ReadRemote)
-        .await?;
-        let result = 'resp: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let denied = match container_target(self, BlobVerb::Read, &name) {
-                        Ok(target) => authorize_targets(self, &[target]).await?.err(),
-                        Err(err) => Some(err),
-                    };
-                    let request = HostRequestBlobStoreContainer {
-                        container: name.clone(),
-                    };
-                    if let Some(denial) = denied {
-                        break 'resp begun.start_live_denied(self, request, denial).await?;
-                    }
-                    begun.start_live(self, request).await?
-                }
-                ResolvedCall::Replay(mut handle) => {
-                    match handle.replay(self).await? {
-                        CallReplayOutcome::Replayed(response) => break 'resp response,
-                        CallReplayOutcome::Incomplete(live) => handle = live,
-                    }
-                    handle
-                }
-            };
-
-            let result = loop {
-                let result = await_blob_provider(
-                    BlobProviderOperation::Read,
-                    self.create_interrupt_signal(),
-                    self.state
-                        .blob_store_service
-                        .container_exists(environment_id, name.clone()),
-                )
-                .await
-                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
-                match handle
-                    .try_trigger_retry_or_loop(self, &result, classify_blob_store_error)
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            handle
-                .complete(
-                    self,
-                    HostResponseBlobStoreContains {
-                        result: result.map_err(|err| err.to_string()),
-                    },
-                )
-                .await?
-        };
-
-        Ok(result.result)
-    }
-
+impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWorkerCtx<Ctx>> {
     async fn copy_object(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         src: ObjectId,
         dest: ObjectId,
     ) -> anyhow::Result<Result<(), Error>> {
-        let environment_id = self.state.owned_agent_id.environment_id();
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
         let input = HostRequestBlobStoreCopyOrMove {
             source_container: src.container,
             source_object: src.object,
             target_container: dest.container,
             target_object: dest.object,
         };
-        let begun = DurableCallSession::<
-            host_functions::BlobstoreBlobstoreCopyObject,
-            NotCancellable,
-        >::begin(self, DurableFunctionType::WriteRemote)
-        .await?;
-        let result = 'resp: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let targets = [
+        let (environment_id, service, limits, targets, captured, activity) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                (
+                    ctx.state.owned_agent_id.environment_id(),
+                    ctx.state.blob_store_service.clone(),
+                    ctx.account_resource_limits(),
+                    [
                         object_target(
-                            self,
+                            ctx,
                             BlobVerb::Read,
                             &input.source_container,
                             &input.source_object,
                         ),
                         object_target(
-                            self,
+                            ctx,
                             BlobVerb::Write,
                             &input.target_container,
                             &input.target_object,
                         ),
-                    ];
-                    let denied = match targets.into_iter().collect::<Result<Vec<_>, _>>() {
-                        Ok(targets) => authorize_targets(self, &targets).await?.err(),
-                        Err(err) => Some(err),
-                    };
-                    if let Some(denial) = denied {
-                        break 'resp begun.start_live_denied(self, input, denial).await?;
-                    }
-                    begun.start_live(self, input.clone()).await?
-                }
-                ResolvedCall::Replay(mut handle) => {
-                    match handle.replay(self).await? {
-                        CallReplayOutcome::Replayed(response) => break 'resp response,
-                        CallReplayOutcome::Incomplete(live) => handle = live,
-                    }
-                    handle
-                }
-            };
-
-            let result = loop {
-                let result = await_blob_provider(
-                    BlobProviderOperation::Mutation,
-                    self.create_interrupt_signal(),
-                    self.state.blob_store_service.copy_object(
-                        self.account_resource_limits(),
-                        environment_id,
-                        input.source_container.clone(),
-                        input.source_object.clone(),
-                        input.target_container.clone(),
-                        input.target_object.clone(),
-                    ),
+                    ]
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>(),
+                    ctx.attribution.capture(),
+                    ctx.tail_work_tracker().activity(),
                 )
+            });
+        let (send, receive) = tokio::sync::oneshot::channel();
+        accessor.spawn(async move |accessor| {
+            captured
+                .run(async move {
+                    let _activity = activity;
+                    let result = async {
+                        let (mut call, decision) = DurableCallSession::<
+                            host_functions::BlobstoreBlobstoreCopyObject,
+                            NotCancellable,
+                        >::start_authorized_access(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::WriteRemote,
+                            AccessClaimOptions {
+                                invocation_id,
+                                ..Default::default()
+                            },
+                            input.clone(),
+                            targets,
+                        )
+                        .await?;
+                        if !call.is_live() {
+                            match call
+                                .replay_access_deferred(accessor, accessor.getter())
+                                .await?
+                            {
+                                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                    return Ok((response, delivery));
+                                }
+                                DeferredCallReplayOutcome::Incomplete(live) => call = live,
+                            }
+                        }
+                        let result = match decision.and_then(Result::err) {
+                            Some(denial) => Err(denial),
+                            None => loop {
+                                let result = service
+                                    .copy_object(
+                                        limits.clone(),
+                                        environment_id,
+                                        input.source_container.clone(),
+                                        input.source_object.clone(),
+                                        input.target_container.clone(),
+                                        input.target_object.clone(),
+                                    )
+                                    .await;
+                                let result = require_known_blob_result(result)
+                                    .map_err(|failure| call.trap(anyhow::Error::new(failure)))?;
+                                match call
+                                    .try_trigger_retry_or_loop_context(
+                                        accessor,
+                                        accessor.getter(),
+                                        &result,
+                                        classify_blob_store_error,
+                                        RetryProperties::new(),
+                                    )
+                                    .await?
+                                {
+                                    InternalRetryResult::Persist => {
+                                        break result
+                                            .map(|_| ())
+                                            .map_err(|error| error.to_string());
+                                    }
+                                    InternalRetryResult::RetryInternally => continue,
+                                }
+                            },
+                        };
+                        call.complete_access_deferred(
+                            accessor,
+                            accessor.getter(),
+                            HostResponseBlobStoreUnit { result },
+                        )
+                        .await
+                        .map_err(anyhow::Error::from)
+                    }
+                    .await;
+                    match send.send(result) {
+                        Ok(()) | Err(Ok(_)) => Ok(()),
+                        Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                    }
+                })
                 .await
-                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
-                let result = require_known_blob_result(result)
-                    .map_err(|failure| handle.trap(anyhow::Error::new(failure)))?;
-                match handle
-                    .try_trigger_retry_or_loop(self, &result, classify_blob_store_error)
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            handle
-                .complete(
-                    self,
-                    HostResponseBlobStoreUnit {
-                        result: result.map(|_| ()).map_err(|err| err.to_string()),
-                    },
-                )
-                .await?
-        };
-
-        Ok(result.result)
+        })?;
+        let (response, delivery) = receive.await.map_err(|_| {
+            WorkerExecutorError::runtime("copy-object continuation ended without a result")
+        })??;
+        delivery.deliver_at_accessor_terminal(accessor).await?;
+        Ok(response.result)
     }
 
     async fn move_object(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         src: ObjectId,
         dest: ObjectId,
     ) -> anyhow::Result<Result<(), Error>> {
-        let environment_id = self.state.owned_agent_id.environment_id();
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
         let input = HostRequestBlobStoreCopyOrMove {
             source_container: src.container,
             source_object: src.object,
             target_container: dest.container,
             target_object: dest.object,
         };
-        let begun = DurableCallSession::<
-            host_functions::BlobstoreBlobstoreMoveObject,
-            NotCancellable,
-        >::begin(self, DurableFunctionType::WriteRemote)
-        .await?;
-        let result = 'resp: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let targets = [
+        let (environment_id, service, limits, targets, captured, activity) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                (
+                    ctx.state.owned_agent_id.environment_id(),
+                    ctx.state.blob_store_service.clone(),
+                    ctx.account_resource_limits(),
+                    [
                         object_target(
-                            self,
+                            ctx,
                             BlobVerb::Read,
                             &input.source_container,
                             &input.source_object,
                         ),
                         object_target(
-                            self,
+                            ctx,
                             BlobVerb::Delete,
                             &input.source_container,
                             &input.source_object,
                         ),
                         object_target(
-                            self,
+                            ctx,
                             BlobVerb::Write,
                             &input.target_container,
                             &input.target_object,
                         ),
-                    ];
-                    let denied = match targets.into_iter().collect::<Result<Vec<_>, _>>() {
-                        Ok(targets) => authorize_targets(self, &targets).await?.err(),
-                        Err(err) => Some(err),
-                    };
-                    if let Some(denial) = denied {
-                        break 'resp begun.start_live_denied(self, input, denial).await?;
-                    }
-                    begun.start_live(self, input.clone()).await?
-                }
-                ResolvedCall::Replay(mut handle) => {
-                    match handle.replay(self).await? {
-                        CallReplayOutcome::Replayed(response) => break 'resp response,
-                        CallReplayOutcome::Incomplete(live) => handle = live,
-                    }
-                    handle
-                }
-            };
-
-            let result = loop {
-                let result = await_blob_provider(
-                    BlobProviderOperation::Mutation,
-                    self.create_interrupt_signal(),
-                    self.state.blob_store_service.move_object(
-                        self.account_resource_limits(),
-                        environment_id,
-                        input.source_container.clone(),
-                        input.source_object.clone(),
-                        input.target_container.clone(),
-                        input.target_object.clone(),
-                    ),
+                    ]
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>(),
+                    ctx.attribution.capture(),
+                    ctx.tail_work_tracker().activity(),
                 )
+            });
+        let (send, receive) = tokio::sync::oneshot::channel();
+        accessor.spawn(async move |accessor| {
+            captured
+                .run(async move {
+                    let _activity = activity;
+                    let result = async {
+                        let (mut call, decision) = DurableCallSession::<
+                            host_functions::BlobstoreBlobstoreMoveObject,
+                            NotCancellable,
+                        >::start_authorized_access(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::WriteRemote,
+                            AccessClaimOptions {
+                                invocation_id,
+                                ..Default::default()
+                            },
+                            input.clone(),
+                            targets,
+                        )
+                        .await?;
+                        if !call.is_live() {
+                            match call
+                                .replay_access_deferred(accessor, accessor.getter())
+                                .await?
+                            {
+                                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                    return Ok((response, delivery));
+                                }
+                                DeferredCallReplayOutcome::Incomplete(live) => call = live,
+                            }
+                        }
+                        let result = match decision.and_then(Result::err) {
+                            Some(denial) => Err(denial),
+                            None => loop {
+                                let result = service
+                                    .move_object(
+                                        limits.clone(),
+                                        environment_id,
+                                        input.source_container.clone(),
+                                        input.source_object.clone(),
+                                        input.target_container.clone(),
+                                        input.target_object.clone(),
+                                    )
+                                    .await;
+                                let result = require_known_blob_result(result)
+                                    .map_err(|failure| call.trap(anyhow::Error::new(failure)))?;
+                                match call
+                                    .try_trigger_retry_or_loop_context(
+                                        accessor,
+                                        accessor.getter(),
+                                        &result,
+                                        classify_blob_store_error,
+                                        RetryProperties::new(),
+                                    )
+                                    .await?
+                                {
+                                    InternalRetryResult::Persist => {
+                                        break result
+                                            .map(|_| ())
+                                            .map_err(|error| error.to_string());
+                                    }
+                                    InternalRetryResult::RetryInternally => continue,
+                                }
+                            },
+                        };
+                        call.complete_access_deferred(
+                            accessor,
+                            accessor.getter(),
+                            HostResponseBlobStoreUnit { result },
+                        )
+                        .await
+                        .map_err(anyhow::Error::from)
+                    }
+                    .await;
+                    match send.send(result) {
+                        Ok(()) | Err(Ok(_)) => Ok(()),
+                        Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                    }
+                })
                 .await
-                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
-                let result = require_known_blob_result(result)
-                    .map_err(|failure| handle.trap(anyhow::Error::new(failure)))?;
-                match handle
-                    .try_trigger_retry_or_loop(self, &result, classify_blob_store_error)
+        })?;
+        let (response, delivery) = receive.await.map_err(|_| {
+            WorkerExecutorError::runtime("move-object continuation ended without a result")
+        })??;
+        delivery.deliver_at_accessor_terminal(accessor).await?;
+        Ok(response.result)
+    }
+
+    async fn delete_container(
+        accessor: &Accessor<U, Self>,
+        name: ContainerName,
+    ) -> anyhow::Result<Result<(), Error>> {
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (environment_id, service, limits, targets, captured, activity) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                (
+                    ctx.state.owned_agent_id.environment_id(),
+                    ctx.state.blob_store_service.clone(),
+                    ctx.account_resource_limits(),
+                    container_target(ctx, BlobVerb::Delete, &name).map(|target| vec![target]),
+                    ctx.attribution.capture(),
+                    ctx.tail_work_tracker().activity(),
+                )
+            });
+        let request = HostRequestBlobStoreContainer { container: name };
+        let (send, receive) = tokio::sync::oneshot::channel();
+        accessor.spawn(async move |accessor| {
+            captured
+                .run(async move {
+                    let _activity = activity;
+                    let result = async {
+                        let (mut call, decision) = DurableCallSession::<
+                            host_functions::BlobstoreBlobstoreDeleteContainer,
+                            NotCancellable,
+                        >::start_authorized_access(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::WriteRemote,
+                            AccessClaimOptions {
+                                invocation_id,
+                                ..Default::default()
+                            },
+                            request.clone(),
+                            targets,
+                        )
+                        .await?;
+                        if !call.is_live() {
+                            match call
+                                .replay_access_deferred(accessor, accessor.getter())
+                                .await?
+                            {
+                                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                    return Ok((response, delivery));
+                                }
+                                DeferredCallReplayOutcome::Incomplete(live) => call = live,
+                            }
+                        }
+                        let result = match decision.and_then(Result::err) {
+                            Some(denial) => Err(denial),
+                            None => loop {
+                                let result = service
+                                    .delete_container(
+                                        limits.clone(),
+                                        environment_id,
+                                        request.container.clone(),
+                                    )
+                                    .await;
+                                let result = require_known_blob_result(result)
+                                    .map_err(|failure| call.trap(anyhow::Error::new(failure)))?;
+                                match call
+                                    .try_trigger_retry_or_loop_context(
+                                        accessor,
+                                        accessor.getter(),
+                                        &result,
+                                        classify_blob_store_error,
+                                        RetryProperties::new(),
+                                    )
+                                    .await?
+                                {
+                                    InternalRetryResult::Persist => {
+                                        if let Ok(mutation) = &result {
+                                            record_storage_objects_deleted(
+                                                STORAGE_TYPE_BLOB_STORE,
+                                                mutation.objects_deleted,
+                                            );
+                                        }
+                                        break result
+                                            .map(|_| ())
+                                            .map_err(|error| error.to_string());
+                                    }
+                                    InternalRetryResult::RetryInternally => continue,
+                                }
+                            },
+                        };
+                        call.complete_access_deferred(
+                            accessor,
+                            accessor.getter(),
+                            HostResponseBlobStoreUnit { result },
+                        )
+                        .await
+                        .map_err(anyhow::Error::from)
+                    }
+                    .await;
+                    match send.send(result) {
+                        Ok(()) | Err(Ok(_)) => Ok(()),
+                        Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                    }
+                })
+                .await
+        })?;
+        let (response, delivery) = receive.await.map_err(|_| {
+            WorkerExecutorError::runtime("delete-container continuation ended without a result")
+        })??;
+        delivery.deliver_at_accessor_terminal(accessor).await?;
+        Ok(response.result)
+    }
+
+    async fn create_container(
+        accessor: &Accessor<U, Self>,
+        name: ContainerName,
+    ) -> anyhow::Result<Result<Resource<Container>, Error>> {
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (environment_id, service, targets, captured, activity) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                (
+                    ctx.state.owned_agent_id.environment_id(),
+                    ctx.state.blob_store_service.clone(),
+                    container_target(ctx, BlobVerb::Write, &name).map(|target| vec![target]),
+                    ctx.attribution.capture(),
+                    ctx.tail_work_tracker().activity(),
+                )
+            });
+        let request = HostRequestBlobStoreContainer {
+            container: name.clone(),
+        };
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // Ownership starts before authorization and Start admission: dropping the guest waiter
+        // must not strand an accepted non-cancellable call, even before provider entry.
+        accessor.spawn(async move |accessor| {
+            captured
+                .run(async move {
+                    let _activity = activity;
+                    let result = async {
+                        let (mut call, decision) = DurableCallSession::<
+                            host_functions::BlobstoreBlobstoreCreateContainer,
+                            NotCancellable,
+                        >::start_authorized_access(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::WriteRemote,
+                            AccessClaimOptions {
+                                invocation_id,
+                                ..Default::default()
+                            },
+                            request.clone(),
+                            targets,
+                        )
+                        .await?;
+                        if !call.is_live() {
+                            match call
+                                .replay_access_deferred(accessor, accessor.getter())
+                                .await?
+                            {
+                                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                    return Ok((response, delivery));
+                                }
+                                DeferredCallReplayOutcome::Incomplete(live) => call = live,
+                            }
+                        }
+                        let result = match decision.and_then(Result::err) {
+                            Some(denial) => Err(denial),
+                            None => loop {
+                                let result = service
+                                    .create_container(environment_id, request.container.clone())
+                                    .await;
+                                let result = require_known_blob_result(result)
+                                    .map_err(|failure| call.trap(anyhow::Error::new(failure)))?;
+                                // Readback belongs to the retained mutation too: the guest
+                                // receives this timestamp, not merely an acknowledgement.
+                                let result = match result {
+                                    Ok(_) => service
+                                        .get_container(environment_id, request.container.clone())
+                                        .await
+                                        .and_then(|created_at| {
+                                            created_at.ok_or_else(|| {
+                                                BlobStoreError::NotFound(format!(
+                                                    "the container {:?} was created, and the storage holds no container at that name",
+                                                    request.container
+                                                ))
+                                            })
+                                        }),
+                                    Err(err) => Err(err),
+                                };
+                                match call
+                                    .try_trigger_retry_or_loop_context(
+                                        accessor,
+                                        accessor.getter(),
+                                        &result,
+                                        classify_blob_store_error,
+                                        RetryProperties::new(),
+                                    )
+                                    .await?
+                                {
+                                    InternalRetryResult::Persist => {
+                                        break result.map_err(|error| error.to_string());
+                                    }
+                                    InternalRetryResult::RetryInternally => continue,
+                                }
+                            },
+                        };
+                        call.complete_access_deferred(
+                            accessor,
+                            accessor.getter(),
+                            HostResponseBlobStoreTimestamp { result },
+                        )
+                        .await
+                        .map_err(anyhow::Error::from)
+                    }
+                    .await;
+                    match send.send(result) {
+                        Ok(()) | Err(Ok(_)) => Ok(()),
+                        Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                    }
+                })
+                .await
+        })?;
+        let (response, delivery) = receive.await.map_err(|_| {
+            WorkerExecutorError::runtime("create-container continuation ended without a result")
+        })??;
+        delivery
+            .deliver_at_accessor_terminal_with_result(
+                accessor,
+                || match response.result {
+                    Ok(created_at) => with_import_access(accessor, |mut access| {
+                        let container = access
+                            .get()
+                            .as_wasi_view()
+                            .table()
+                            .push(ContainerEntry::new(name, created_at))?;
+                        Ok(Ok(container))
+                    }),
+                    Err(error) => Ok(Err(error)),
+                },
+                Box::new(|_| {}),
+            )
+            .await
+    }
+
+    async fn get_container(
+        accessor: &Accessor<U, Self>,
+        name: ContainerName,
+    ) -> anyhow::Result<Result<Resource<Container>, Error>> {
+        reserve_invocation_id_before_await(accessor, accessor.getter())?;
+        let (environment_id, service, targets) = accessor.with(|mut access| {
+            let ctx = access.get();
+            (
+                ctx.state.owned_agent_id.environment_id(),
+                ctx.state.blob_store_service.clone(),
+                container_target(ctx, BlobVerb::Read, &name).map(|target| vec![target]),
+            )
+        });
+        let (mut call, decision) = DurableCallSession::<
+            host_functions::BlobstoreBlobstoreGetContainer,
+            Cancellable,
+        >::start_authorized_access(
+            accessor,
+            accessor.getter(),
+            DurableFunctionType::ReadRemote,
+            AccessClaimOptions::default(),
+            HostRequestBlobStoreContainer {
+                container: name.clone(),
+            },
+            targets,
+        )
+        .await?;
+        let (response, delivery) = 'response: {
+            if !call.is_live() {
+                match call
+                    .replay_access_deferred(accessor, accessor.getter())
                     .await?
                 {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
+                    DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                        break 'response (response, delivery);
+                    }
+                    DeferredCallReplayOutcome::Incomplete(live) => call = live,
                 }
+            }
+            let result = match decision.and_then(Result::err) {
+                Some(denial) => Err(denial),
+                None => loop {
+                    let interrupt = with_import_access(accessor, |mut access| {
+                        access.get().create_interrupt_signal()
+                    });
+                    let result = await_blob_provider(
+                        interrupt,
+                        service.get_container(environment_id, name.clone()),
+                    )
+                    .await
+                    .map_err(|kind| call.trap(anyhow::Error::new(kind)))?;
+                    match call
+                        .try_trigger_retry_or_loop_context(
+                            accessor,
+                            accessor.getter(),
+                            &result,
+                            classify_blob_store_error,
+                            RetryProperties::new(),
+                        )
+                        .await?
+                    {
+                        InternalRetryResult::Persist => {
+                            break result.map_err(|error| error.to_string());
+                        }
+                        InternalRetryResult::RetryInternally => continue,
+                    }
+                },
             };
-            handle
-                .complete(
-                    self,
-                    HostResponseBlobStoreUnit {
-                        result: result.map(|_| ()).map_err(|err| err.to_string()),
-                    },
-                )
-                .await?
+            call.complete_access_deferred(
+                accessor,
+                accessor.getter(),
+                HostResponseBlobStoreOptionalTimestamp { result },
+            )
+            .await?
         };
-
-        Ok(result.result)
+        delivery
+            .deliver_at_accessor_terminal_with_result(
+                accessor,
+                || match response.result {
+                    Ok(Some(created_at)) => with_import_access(accessor, |mut access| {
+                        let container = access
+                            .get()
+                            .as_wasi_view()
+                            .table()
+                            .push(ContainerEntry::new(name, created_at))?;
+                        Ok(Ok(container))
+                    }),
+                    Ok(None) => Ok(Err("Container not found".to_string())),
+                    Err(error) => Ok(Err(error)),
+                },
+                Box::new(|_| {}),
+            )
+            .await
     }
-}
 
-pub(crate) enum BlobProviderOperation {
-    Read,
-    Mutation,
+    async fn container_exists(
+        accessor: &Accessor<U, Self>,
+        name: ContainerName,
+    ) -> anyhow::Result<Result<bool, Error>> {
+        reserve_invocation_id_before_await(accessor, accessor.getter())?;
+        let (environment_id, service, targets) = accessor.with(|mut access| {
+            let ctx = access.get();
+            (
+                ctx.state.owned_agent_id.environment_id(),
+                ctx.state.blob_store_service.clone(),
+                container_target(ctx, BlobVerb::Read, &name).map(|target| vec![target]),
+            )
+        });
+        let (mut call, decision) = DurableCallSession::<
+            host_functions::BlobstoreBlobstoreContainerExists,
+            Cancellable,
+        >::start_authorized_access(
+            accessor,
+            accessor.getter(),
+            DurableFunctionType::ReadRemote,
+            AccessClaimOptions::default(),
+            HostRequestBlobStoreContainer {
+                container: name.clone(),
+            },
+            targets,
+        )
+        .await?;
+
+        let (response, delivery) = 'response: {
+            if !call.is_live() {
+                match call
+                    .replay_access_deferred(accessor, accessor.getter())
+                    .await?
+                {
+                    DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                        break 'response (response, delivery);
+                    }
+                    DeferredCallReplayOutcome::Incomplete(live) => call = live,
+                }
+            }
+            let result = match decision.and_then(Result::err) {
+                Some(denial) => Err(denial),
+                None => loop {
+                    let interrupt = with_import_access(accessor, |mut access| {
+                        access.get().create_interrupt_signal()
+                    });
+                    let result = await_blob_provider(
+                        interrupt,
+                        service.container_exists(environment_id, name.clone()),
+                    )
+                    .await
+                    .map_err(|kind| call.trap(anyhow::Error::new(kind)))?;
+                    match call
+                        .try_trigger_retry_or_loop_context(
+                            accessor,
+                            accessor.getter(),
+                            &result,
+                            classify_blob_store_error,
+                            RetryProperties::new(),
+                        )
+                        .await?
+                    {
+                        InternalRetryResult::Persist => {
+                            break result.map_err(|error| error.to_string());
+                        }
+                        InternalRetryResult::RetryInternally => continue,
+                    }
+                },
+            };
+            call.complete_access_deferred(
+                accessor,
+                accessor.getter(),
+                HostResponseBlobStoreContains { result },
+            )
+            .await?
+        };
+        delivery.deliver_at_accessor_terminal(accessor).await?;
+        Ok(response.result)
+    }
 }
 
 pub(crate) async fn await_blob_provider<T>(
-    operation: BlobProviderOperation,
     interrupt: impl std::future::Future<Output = golem_common::model::InterruptKind>,
     provider: impl std::future::Future<Output = T>,
 ) -> Result<T, golem_common::model::InterruptKind> {
-    match operation {
-        // The host call retains mutation work, its lock and quota settlement, and then
-        // completes its durable response before guest execution observes interruption.
-        BlobProviderOperation::Mutation => Ok(provider.await),
-        BlobProviderOperation::Read => {
-            tokio::select! { biased; result = provider => Ok(result), kind = interrupt => Err(kind) }
-        }
-    }
+    tokio::select! { biased; result = provider => Ok(result), kind = interrupt => Err(kind) }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        BlobProviderOperation, BlobStoreError, HostFailureKind, await_blob_provider,
-        classify_blob_store_error,
-    };
+    use super::{BlobStoreError, HostFailureKind, await_blob_provider, classify_blob_store_error};
     use golem_common::model::InterruptKind;
     use test_r::test;
 
@@ -623,12 +787,7 @@ mod tests {
     async fn provider_completion_wins_before_stop() {
         let kind = InterruptKind::Interrupt(golem_common::model::Timestamp::now_utc());
         assert_eq!(
-            await_blob_provider(
-                BlobProviderOperation::Read,
-                std::future::ready(kind),
-                std::future::ready(17)
-            )
-            .await,
+            await_blob_provider(std::future::ready(kind), std::future::ready(17)).await,
             Ok(17)
         );
     }
@@ -638,12 +797,7 @@ mod tests {
     async fn pending_provider_preserves_typed_stop() {
         let kind = InterruptKind::Suspend(golem_common::model::Timestamp::now_utc());
         assert_eq!(
-            await_blob_provider(
-                BlobProviderOperation::Read,
-                std::future::ready(kind),
-                std::future::pending::<()>()
-            )
-            .await,
+            await_blob_provider(std::future::ready(kind), std::future::pending::<()>()).await,
             Err(kind)
         );
     }

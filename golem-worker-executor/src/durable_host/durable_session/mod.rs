@@ -776,6 +776,7 @@ struct AttachedDurableCatchUpReader {
 
 struct DurableInputRead {
     reader: Option<DurableStreamReader>,
+    reader_id: LocalStreamReaderId,
     event: Option<CommittedProducerStreamEvent>,
     endpoints: HashMap<u64, DurableInputEndpoint>,
     guest_bytes: Option<bytes::Bytes>,
@@ -906,7 +907,7 @@ struct DurableInputLiveAdmission<Ctx> {
 
 #[derive(Debug)]
 pub(crate) enum DurableInputEvent {
-    Item(SchemaValue),
+    Item(SchemaValue, LocalStreamReaderId, u64),
     Terminal {
         authored_by: StreamTerminalAuthor,
         terminal: StreamTerminal,
@@ -936,7 +937,7 @@ struct DurableInputDropTask {
 }
 
 enum DurableInputItem {
-    Value(SchemaValue),
+    Value(SchemaValue, LocalStreamReaderId, u64),
     Bytes(bytes::Bytes),
     Terminal(StreamResult),
 }

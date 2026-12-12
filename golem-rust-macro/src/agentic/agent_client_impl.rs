@@ -466,11 +466,11 @@ fn expand(
 
             /// Connects to the existing agent with the given ID, whatever its type. Never
             /// creates the agent.
-            pub fn get_by_id(agent_id: &#golem_rust::AgentId)
+            pub async fn get_by_id(agent_id: &#golem_rust::AgentId)
                 -> Result<Self, #golem_rust::GolemReflectError>
             {
                 Ok(Self {
-                    inner: Self::client_definition()?.get_by_id(agent_id)?,
+                    inner: Self::client_definition()?.get_by_id(agent_id).await?,
                     __golem_default_scope_card: ::core::default::Default::default(),
                 })
             }

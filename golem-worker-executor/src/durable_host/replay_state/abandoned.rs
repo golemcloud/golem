@@ -42,7 +42,14 @@ impl AbandonedStarts {
     /// `Start`/`End` commit is side-effect-free, so draining them is inert. Any new
     /// function-specific commit effect added to `apply_commit_effects` must be excluded here too.
     pub(super) fn can_drain(function_name: &HostFunctionName) -> bool {
-        !matches!(function_name, HostFunctionName::GolemApiFork)
+        !matches!(
+            function_name,
+            HostFunctionName::GolemApiFork
+                | HostFunctionName::GolemQuotaTokenReserve
+                | HostFunctionName::GolemQuotaReservationCommit
+                | HostFunctionName::GolemQuotaTokenSplit
+                | HostFunctionName::GolemQuotaTokenMerge
+        )
     }
 
     pub(super) fn record_start(

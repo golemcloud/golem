@@ -46,7 +46,7 @@ class PollerAgentImpl(name: String) extends PollerAgent {
 
     // 2. Schedule the next run (60 seconds from now)
     val self = PollerAgentClient.upsert(name)
-    self.poll.scheduleAt(Datetime.afterSeconds(60)).map(_ => ())
+    self.flatMap(_.poll.scheduleAt(Datetime.afterSeconds(60))).map(_ => ())
   }
 }
 ```
@@ -78,7 +78,7 @@ class PollerAgentImpl(name: String) extends PollerAgent {
     }
 
     val self = PollerAgentClient.upsert(name)
-    self.poll.scheduleAt(Datetime.afterSeconds(delay)).map(_ => ())
+    self.flatMap(_.poll.scheduleAt(Datetime.afterSeconds(delay))).map(_ => ())
   }
 }
 ```
@@ -110,8 +110,8 @@ class PollerAgentImpl(name: String) extends PollerAgent {
     if (cancelled) Future.successful(())
     else {
       println(s"Polling $name")
-      PollerAgentClient.upsert(name).poll
-        .scheduleAt(Datetime.afterSeconds(60))
+      PollerAgentClient.upsert(name)
+        .flatMap(_.poll.scheduleAt(Datetime.afterSeconds(60)))
         .map { invocation => pending = Some(invocation.id) }
     }
 
@@ -206,7 +206,7 @@ Extract the scheduling logic into a helper to keep methods clean:
 ```scala
 private def scheduleNext(delaySecs: Int): Future[Unit] = {
   val self = PollerAgentClient.upsert(name)
-  self.poll.scheduleAt(Datetime.afterSeconds(delaySecs)).map(_ => ())
+  self.flatMap(_.poll.scheduleAt(Datetime.afterSeconds(delaySecs))).map(_ => ())
 }
 ```
 

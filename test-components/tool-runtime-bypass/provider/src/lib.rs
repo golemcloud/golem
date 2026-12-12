@@ -63,7 +63,7 @@ impl ChainProbe for ChainProbeImpl {
         observed_principal: String,
     ) -> Result<ChainEvidence, ProbeError> {
         announce_effect(&format!("chain/{mode}")).await;
-        Ok(evidence(claimed_principal, observed_principal, mode))
+        Ok(evidence(claimed_principal, observed_principal, mode).await)
     }
 }
 
@@ -92,7 +92,7 @@ impl ValidationProbe for ValidationProbeImpl {
                 },
             })
         } else {
-            Ok(evidence(mode.clone(), "validation".to_string(), mode))
+            Ok(evidence(mode.clone(), "validation".to_string(), mode).await)
         }
     }
 }
@@ -104,7 +104,7 @@ impl PermissionProbe for PermissionProbeImpl {
     async fn read(&self, path: String) -> Result<String, ProbeError> {
         announce_effect(&format!("permission/read{path}")).await;
         if path.starts_with("/held") {
-            let promise = golem_rust::create_promise();
+            let promise = golem_rust::create_promise().await;
             announce_effect(&format!("held-ready/{}", promise.oplog_idx)).await;
             golem_rust::await_promise(&promise).await;
         }
@@ -117,16 +117,23 @@ impl PermissionProbe for PermissionProbeImpl {
     }
 }
 
-fn evidence(claimed_principal: String, actual_principal: String, label: String) -> ChainEvidence {
+async fn evidence(
+    claimed_principal: String,
+    actual_principal: String,
+    label: String,
+) -> ChainEvidence {
     let owner_config = std::env::var("OWNER_MARKER").unwrap_or_else(|_| "missing".to_string());
     let owner_secret = Secret::<String>::new(vec!["contextSecret".to_string()])
         .get()
+        .await
         .unwrap_or_else(|error| format!("secret-error:{error:?}"));
     let quota = QuotaToken::new("context-quota", 7);
     quota
         .reserve(3)
+        .await
         .expect("calling owner quota reservation")
-        .commit(2);
+        .commit(2)
+        .await;
     ChainEvidence {
         claimed_principal,
         actual_principal,

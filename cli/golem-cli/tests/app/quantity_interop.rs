@@ -146,7 +146,7 @@ fn write_rust_caller(ctx: &TestContext) {
                         length(i64::MIN, i32::MIN, "m"),
                         length(i64::MAX, i32::MAX, "cm"),
                     ];
-                    let target = $agent::upsert("hub".to_string()).unwrap();
+                    let target = $agent::upsert("hub".to_string()).await.unwrap();
                     for value in &values {
                         assert_eq!(&target.echo(value.clone()).await.unwrap(), value);
                     }
@@ -273,7 +273,7 @@ fn write_ts(ctx: &TestContext) {
                   const min: Length = { mantissa: -(2n ** 63n), scale: -(2 ** 31), unit: 'm' };
                   const max: Length = { mantissa: 2n ** 63n - 1n, scale: 2 ** 31 - 1, unit: 'cm' };
                   const values = [km, min, max];
-                  const target = RustQuantityTarget.upsert(this.name);
+                  const target = await RustQuantityTarget.upsert(this.name);
                   for (const value of values) {
                     check(text(await target.echo(value)) === text(value), `echo ${text(value)}`);
                   }
@@ -492,8 +492,8 @@ fn write_scala(ctx: &TestContext) {
                   Quantity[UnitM](Long.MinValue, Int.MinValue, "m"),
                   Quantity[UnitM](Long.MaxValue, Int.MaxValue, "cm")
                 )
-                val target = RustQuantityTargetClient.upsert(name)
                 for {
+                  target <- RustQuantityTargetClient.upsert(name)
                   echoed <- Future.sequence(values.map(v => target.echo(v)))
                   withSome <- target.nested(RustHolder(values.head, Some(values(2)), values))
                   withNone <- target.nested(RustHolder(values.head, None, values))
@@ -550,8 +550,8 @@ fn write_scala_caller(ctx: &TestContext) {
                   Quantity[UnitM](Long.MinValue, Int.MinValue, "m"),
                   Quantity[UnitM](Long.MaxValue, Int.MaxValue, "cm")
                 )
-                val target = ScalaQuantityTargetClient.upsert(name)
                 for {
+                  target <- ScalaQuantityTargetClient.upsert(name)
                   echoed <- Future.sequence(values.map(v => target.echo(v)))
                   withSome <- target.nested(QuantityHolder(values.head, Some(values(2)), values))
                   withNone <- target.nested(QuantityHolder(values.head, None, values))

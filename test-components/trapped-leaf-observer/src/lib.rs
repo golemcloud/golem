@@ -46,11 +46,12 @@ impl TrappedLeafObserver for TrappedLeafObserverImpl {
         ToolRpc::create("middleware-probe")
             .expect("create middleware tool")
             .invoke(
-                &["apply".to_string()],
+                vec!["apply".to_string()],
                 golem_rust::encode_typed_schema_value(&input)
                     .expect("encode middleware wire input"),
                 None,
             )
+            .await
             .expect("admit detached middleware invocation");
 
         let (mut bytes, received) = socket.receive();

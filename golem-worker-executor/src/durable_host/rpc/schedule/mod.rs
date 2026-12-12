@@ -69,6 +69,9 @@ pub async fn schedule<U: Send + 'static, Ctx: WorkerCtx>(
     input: core_wire::SchemaValueTree,
 ) -> anyhow::Result<Result<Resource<InvocationEntry>, RpcError>> {
     reserve_invocation_id_before_await(accessor, accessor.getter())?;
+    accessor
+        .with(|mut access| access.get().await_quota_snapshots(&input))
+        .await;
     let request = accessor
         .with(|mut access| prepare_schedule(access.get(), &this, datetime, method_name, input))?;
     let (prepared, target, call_target) = match request {

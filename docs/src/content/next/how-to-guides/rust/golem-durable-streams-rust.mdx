@@ -84,7 +84,7 @@ use golem_rust::durable_streams::{
 };
 
 async fn copy(source: String, target: String) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let mut reader = ExternalDurableStream::<String>::json(source, ReadOptions::default());
+    let mut reader = ExternalDurableStream::<String>::json(source, ReadOptions::default()).await;
     let mut values = Vec::new();
     while let Some(value) = reader.next().await? {
         values.push(value);
@@ -94,7 +94,8 @@ async fn copy(source: String, target: String) -> Result<Vec<String>, Box<dyn std
         target,
         "application/json",
         WriteOptions::default(),
-    )?;
+    )
+    .await?;
     writer.append_json(&values, true).await?;
     Ok(values)
 }

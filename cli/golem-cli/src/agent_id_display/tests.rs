@@ -791,6 +791,7 @@ fn capability_values_render_as_redacted_in_every_language() {
         expected_use: 1,
         last_credit: 0,
         last_credit_at: jiff::Timestamp::now(),
+        transfer_id: None,
     });
     let quota_graph = SchemaGraph::anonymous(quota_ty.clone());
 

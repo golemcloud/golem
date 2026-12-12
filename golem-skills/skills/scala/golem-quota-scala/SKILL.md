@@ -103,13 +103,16 @@ val result = withReservation(llmToken, BigInt(4000)) { reservation =>
 
 For finer control, use `reserve` and `commit` directly:
 
+`reserve` returns a `Future[Either[FailedReservation, Reservation]]` and `commit` returns a `Future[Unit]`. Compose both futures instead of blocking on them. Token creation, split, and merge remain synchronous.
+
 ```scala
-token.reserve(BigInt(100)) match {
+token.reserve(BigInt(100)).flatMap {
   case Right(reservation) =>
     val result = doWork()
     reservation.commit(BigInt(result.actualUsage))
   case Left(failed) =>
     println(s"Quota unavailable: $failed")
+    Future.successful(())
 }
 ```
 

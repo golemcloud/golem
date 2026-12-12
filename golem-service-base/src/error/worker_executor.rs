@@ -1652,6 +1652,7 @@ pub enum GolemSpecificWasmTrap {
         environment_id: EnvironmentId,
         resource_name: ResourceName,
         timestamp: Timestamp,
+        retry_at: Option<jiff::Timestamp>,
     },
     /// A read-only agent method attempted to perform a side effect (outgoing HTTP or RPC)
     /// while the worker context's invocation strictness mode was set to `ReadOnly`.

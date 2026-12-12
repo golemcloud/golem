@@ -104,35 +104,35 @@ fn[T : @schema.WireSchema] Secret::load_handle(
 
 ///|
 /// Borrow a fresh opaque capability for this secret. The capability is dropped
-/// after `action` returns and the plaintext is never revealed.
-pub fn[T : @schema.WireSchema, R] Secret::with_handle(
+/// after `action` returns or is cancelled, and the plaintext is never revealed.
+pub async fn[T : @schema.WireSchema, R] Secret::with_handle(
   self : Secret[T],
-  action : (@types.Secret) -> R raise,
-) -> R raise {
+  action : async (@types.Secret) -> R,
+) -> R {
   let raw_handle = self.load_handle()
   with_owned_handle(raw_handle, action)
 }
 
 ///|
-fn[R] with_owned_handle(
+async fn[R] with_owned_handle(
   raw_handle : @types.Secret,
-  action : (@types.Secret) -> R raise,
-) -> R raise {
+  action : async (@types.Secret) -> R,
+) -> R {
   defer raw_handle.drop()
   action(raw_handle)
 }
 
 ///|
 /// Read the secret value, building its schema graph from `T`.
-pub fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(
+pub async fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(
   self : Secret[T],
-) -> T raise @common.AgentError {
+) -> T {
   let inner_wire_graph = @schema.wire_schema(
     (@schema.TypeTag::{ } : @schema.TypeTag[T]),
   )
   let raw_handle = self.load_handle()
+  defer raw_handle.drop()
   let reveal_result = @reveal.reveal(raw_handle, inner_wire_graph)
-  raw_handle.drop()
   let revealed_wire_value = match reveal_result {
     Ok(v) => v
     Err(e) => {

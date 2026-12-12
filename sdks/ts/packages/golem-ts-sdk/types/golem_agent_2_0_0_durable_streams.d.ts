@@ -1,11 +1,14 @@
 /**
- * External Durable Streams descriptors are recorded when resources are created.
+ * External Durable Streams descriptors are recorded when resources are opened.
  * Callers own checkpoints, buffered items, producer progress and retries.
  */
 declare module 'golem:agent/durable-streams@2.0.0' {
   import * as golemCore200Types from 'golem:core/types@2.0.0';
   export class DurableStreamReader {
-    constructor(options: DurableStreamReaderOptions, auth: Secret | undefined);
+    /**
+     * Selects the pinned secret revision when the reader opens, not at its first read.
+     */
+    static open(options: DurableStreamReaderOptions, auth: Secret | undefined): Promise<DurableStreamReader>;
     /**
      * One protocol attempt. Replay returns the recorded batch without HTTP.
      * @throws DurableStreamError
@@ -13,7 +16,10 @@ declare module 'golem:agent/durable-streams@2.0.0' {
     read(request: DurableStreamReadRequest): Promise<DurableStreamBatch>;
   }
   export class DurableStreamWriter {
-    constructor(options: DurableStreamWriterOptions, auth: Secret | undefined);
+    /**
+     * Selects the pinned secret revision when the writer opens, not at its first append.
+     */
+    static open(options: DurableStreamWriterOptions, auth: Secret | undefined): Promise<DurableStreamWriter>;
     /**
      * One protocol-idempotent attempt. Retry the identical sequence, body and close flag.
      * @throws DurableStreamError

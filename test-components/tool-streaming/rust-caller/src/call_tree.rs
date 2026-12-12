@@ -21,7 +21,10 @@ impl TraceChat for TraceChatImpl {
     }
 
     async fn ask(&self, billing: String, receipt: String) -> String {
-        TraceBillingClient::upsert(billing).charge(receipt).await
+        TraceBillingClient::upsert(billing)
+            .await
+            .charge(receipt)
+            .await
     }
 }
 
@@ -46,6 +49,7 @@ impl TraceBilling for TraceBillingImpl {
             .expect("call the streaming tool");
         let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + Duration::from_millis(200);
         TraceReceiptClient::upsert(receipt)
+            .await
             .schedule_send(
                 charged.clone(),
                 Datetime {

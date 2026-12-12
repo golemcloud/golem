@@ -170,10 +170,10 @@ async fn deployed_scala_streams_context() -> TestContext {
               case Some(value) => collect(input).map(value :: _)
             }
           def run(): Future[String] = {
-            val first = StreamProviderClient.upsert(name + "-first")
-            val second = StreamProviderClient.upsert(name + "-second")
             val item = Item("root", List(Item("child", Nil)))
             for {
+              first <- StreamProviderClient.upsert(name + "-first")
+              second <- StreamProviderClient.upsert(name + "-second")
               echoed <- first.exchange(stream(List(item)))
               forwarded <- second.exchange(echoed)
               values <- collect(forwarded)
@@ -194,9 +194,9 @@ async fn deployed_scala_streams_context() -> TestContext {
             }
           }
           def nested(): Future[String] = {
-            val provider = StreamProviderClient.upsert(name + "-nested")
             val item = Item("nested", List(Item("child", Nil)))
             for {
+              provider <- StreamProviderClient.upsert(name + "-nested")
               outer <- provider.nested(stream(List(stream(List(item)))))
               inner <- outer.pull().map(_.get)
               values <- collect(inner)
@@ -209,8 +209,8 @@ async fn deployed_scala_streams_context() -> TestContext {
             }
           }
           def recoverable(): Future[String] = {
-            val provider = StreamProviderClient.upsert(name + "-recoverable")
             for {
+              provider <- StreamProviderClient.upsert(name + "-recoverable")
               input <- provider.applicationError()
               values <- collect(input)
               ready <- provider.status()
@@ -221,8 +221,8 @@ async fn deployed_scala_streams_context() -> TestContext {
             }
           }
           def fatal(): Future[String] = {
-            val provider = StreamProviderClient.upsert(name + "-fatal")
             for {
+              provider <- StreamProviderClient.upsert(name + "-fatal")
               sibling <- provider.produce()
               input <- provider.declaredFailure()
               first <- input.pull()

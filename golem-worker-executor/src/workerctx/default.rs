@@ -21,7 +21,7 @@ use crate::durable_host::{
 use crate::metrics::wasm::record_allocated_memory;
 use crate::model::{AgentConfig, ExecutionStatus, HydratedUpdate, LastError, TrapType};
 use crate::preview2::golem::agent::host::{
-    Host as AgentHost, HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
+    Host as AgentHost, HostInvocation, HostWasmRpc, Invocation, WasmRpc,
 };
 use crate::services::active_agents::ActiveAgents;
 use crate::services::agent_types::AgentTypesService;
@@ -903,30 +903,6 @@ impl UpdateManagement for Context {
 }
 
 impl HostWasmRpc for Context {
-    async fn upsert(
-        &mut self,
-        agent_type_name: String,
-        constructor: golem_schema::schema::wit::wire::SchemaValueTree,
-    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx.upsert(agent_type_name, constructor).await
-    }
-
-    async fn get_by_id(
-        &mut self,
-        agent_type_name: String,
-        agent_id: golem_schema::schema::wit::wire::AgentId,
-    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx.get_by_id(agent_type_name, agent_id).await
-    }
-
-    async fn bind_self(
-        &mut self,
-    ) -> anyhow::Result<
-        Result<(golem_schema::schema::wit::wire::AgentId, Resource<WasmRpc>), RpcError>,
-    > {
-        self.durable_ctx.bind_self().await
-    }
-
     async fn drop(&mut self, rep: Resource<WasmRpc>) -> anyhow::Result<()> {
         HostWasmRpc::drop(&mut self.durable_ctx, rep).await
     }
@@ -953,47 +929,6 @@ impl HostInvocation for Context {
 }
 
 impl AgentHost for Context {
-    async fn get_all_agent_types(
-        &mut self,
-    ) -> anyhow::Result<
-        Vec<golem_common::schema::agent::bindings::golem::agent::common::RegisteredAgentType>,
-    > {
-        AgentHost::get_all_agent_types(&mut self.durable_ctx).await
-    }
-
-    async fn get_agent_type(
-        &mut self,
-        agent_type_name: String,
-    ) -> anyhow::Result<
-        Option<golem_common::schema::agent::bindings::golem::agent::common::RegisteredAgentType>,
-    > {
-        AgentHost::get_agent_type(&mut self.durable_ctx, agent_type_name).await
-    }
-
-    async fn get_agent_type_by_agent_id(
-        &mut self,
-        agent_id: golem_schema::schema::wit::wire::AgentId,
-    ) -> anyhow::Result<
-        Option<golem_common::schema::agent::bindings::golem::agent::common::RegisteredAgentType>,
-    > {
-        AgentHost::get_agent_type_by_agent_id(&mut self.durable_ctx, agent_id).await
-    }
-
-    async fn lookup_agent_id(
-        &mut self,
-        agent_type_name: String,
-        input: golem_schema::schema::wit::wire::SchemaValueTree,
-    ) -> anyhow::Result<Result<Option<golem_schema::schema::wit::wire::AgentId>, RpcError>> {
-        AgentHost::lookup_agent_id(&mut self.durable_ctx, agent_type_name, input).await
-    }
-
-    async fn create_webhook(
-        &mut self,
-        promise_id: golem_schema::schema::wit::wire::PromiseId,
-    ) -> anyhow::Result<Result<String, crate::preview2::golem::agent::host::WebhookError>> {
-        AgentHost::create_webhook(&mut self.durable_ctx, promise_id).await
-    }
-
     async fn get_config_value(
         &mut self,
         key: Vec<String>,

@@ -120,6 +120,8 @@ A new attempt to revoke an already or concurrently revoked card returns `card-re
 
 Persistent derivation, installation, and revocation participate in Golem's durable execution protocol: mutation results and audit events are written to the operation log. During replay, Golem reproduces the recorded result instead of performing the external mutation again, and verifies that the replayed card and wallet generation match the recorded event. Ordinary handle transfer travels in the surrounding durable call's value; it is not a separate audited card mutation.
 
+Every `golem:permissions` function except the `kernel-introspection` functions is an asynchronous host function: while one waits, the other tasks of a non-serial agent keep running. A persistent derivation, installation, or revocation that has started completes and keeps its effect even when the guest drops the call; the guest then does not receive the new card handle or the result.
+
 Permission operations return typed failures for conditions such as invalid grants or recipients, a missing `card:derive` permission, insufficient parent authority, a missing or changed wallet parent, unsupported installation targets, recipient mismatch (`install-recipient-mismatch`), and expired, missing, or revoked cards. A failed installation does not partially add a card to the target wallet. Runtime and infrastructure failures can still fail the invocation according to the normal [durability and retry model](/next/concepts/durable-execution).
 
 ## Administration

@@ -21,12 +21,13 @@ method-only, discovered, or fully dynamic client with `getById`.
 
 ```scala
 import golem.reflection.Reflection
+import golem.concurrent.Implicits.global
 
-val target = Reflection.getAgentType("CounterAgent").flatMap(
-  _.toRight(golem.reflection.GolemReflectError.Discovery("CounterAgent is unavailable"))
+val target = Reflection.getAgentType("CounterAgent").map(
+  _.flatMap(_.toRight(golem.reflection.GolemReflectError.Discovery("CounterAgent is unavailable")))
 )
-val method = target.flatMap(
-  _.method("add").toRight(golem.reflection.GolemReflectError.Discovery("add is unavailable"))
+val method = target.map(
+  _.flatMap(_.method("add").toRight(golem.reflection.GolemReflectError.Discovery("add is unavailable")))
 )
 ```
 
@@ -45,8 +46,8 @@ as decimal strings. These
 strings reject `+`, leading zeroes, `-0`, and overflow. Capabilities, futures,
 and streams cannot be packed or unpacked as reflected JSON and project to an
 unsatisfiable reflection JSON Schema.
-`getAgentType` returns `Right(None)` for a missing type and reserves `Left` for
-discovery or decoding failures. The returned schemas are an immutable snapshot;
+`getAgentType` returns a `Future` with `Right(None)` for a missing type and reserves
+`Left` for discovery or decoding failures. The returned schemas are an immutable snapshot;
 call discovery again when a newer deployment must be observed.
 
 ## Use discovered clients
@@ -72,7 +73,7 @@ and manually construct the positional record:
 import golem.reflection.DynamicAgentClient
 import golem.schema.SchemaValue
 
-val call = DynamicAgentClient.getById(agentId) match {
+val call = DynamicAgentClient.getById(agentId).flatMap {
   case Left(error)   => Future.successful(Left(error))
   case Right(client) =>
     client.method("add").invokeValue(
@@ -102,33 +103,34 @@ def invokeDiscoveredToolDynamically(
   toolName: String,
   path: List[String],
   json: Json
-)(using ExecutionContext): Future[Either[String, Option[Json]]] = {
-  val prepared = for {
-    tool    <- Reflection.getToolType(toolName).left.map(_.toString)
-    command <- tool.command(path).left.map(_.toString)
-    input   <- command.packJson(json).left.map(_.toString)
-  } yield (tool, command, TypedSchemaValue(command.inputSchema.graph, input))
+)(using ExecutionContext): Future[Either[String, Option[Json]]] =
+  Reflection.getToolType(toolName).flatMap { found =>
+    val prepared = for {
+      tool    <- found.left.map(_.toString)
+      command <- tool.command(path).left.map(_.toString)
+      input   <- command.packJson(json).left.map(_.toString)
+    } yield (tool, command, TypedSchemaValue(command.inputSchema.graph, input))
 
-  prepared match {
-    case Left(error) => Future.successful(Left(error))
-    case Right((tool, command, input)) =>
-      new DynamicToolClient(tool.lookupName).invoke(command.path, input).map {
-        case Left(error) => Left(error.toString)
-        case Right(raw)  =>
-          (command.result, raw.result) match {
-            case (None, None) => Right(None)
-            case (Some(schema), Some(output)) =>
-              schema
-                .validateValue(output.value)
-                .left
-                .map(_.map(_.message).mkString("; "))
-                .flatMap(_ => schema.unpackJson(output.value).left.map(_.message))
-                .map(Some(_))
-            case _ => Left("missing or unexpected tool result")
-          }
-      }
+    prepared match {
+      case Left(error) => Future.successful(Left(error))
+      case Right((tool, command, input)) =>
+        new DynamicToolClient(tool.lookupName).invoke(command.path, input).map {
+          case Left(error) => Left(error.toString)
+          case Right(raw)  =>
+            (command.result, raw.result) match {
+              case (None, None) => Right(None)
+              case (Some(schema), Some(output)) =>
+                schema
+                  .validateValue(output.value)
+                  .left
+                  .map(_.map(_.message).mkString("; "))
+                  .flatMap(_ => schema.unpackJson(output.value).left.map(_.message))
+                  .map(Some(_))
+              case _ => Left("missing or unexpected tool result")
+            }
+        }
+    }
   }
-}
 ```
 
 Moving `tool.lookupName`, `command.path`, and schema values into
@@ -137,7 +139,7 @@ This non-streaming recipe owns no stream handles. For dynamic streaming calls,
 drain or close transferred streams and cancel a started invocation when it is
 abandoned.
 
-The reflected factory is `agentType.client`. `upsert(json)` and `upsertValue(value)` return a client of the keyed agent of the constructor parameters, which the host creates when it is missing. `create(json, keyed, config, env)` and `createValue(value, keyed, overrides, env)` create a durable agent and return a `Future`: without `keyed` the new agent has no key and a new agent ID; with `keyed = true` it is the keyed agent, and an existing one gives `GolemReflectError.Remote(AgentRpcError.Conflict(...))`. Their creation-time overrides are canonical JSON entries (`ReflectedConfigJson(path, value)`) or schema-native `ConfigOverride` entries, respectively; the reflected type checks declared paths, secret fields, and values before constructing RPC. `getById(agentId)` (also on `AgentType`) returns an `Either` with a client of the existing agent at once; an unknown ID, or the ID of an agent of another type, gives `AgentRpcError.NotFound`. Every client has `agentId(): Future[Either[GolemReflectError, AgentId]]`.
+The reflected factory is `agentType.client`. `upsert(json)` and `upsertValue(value)` return a `Future[Either[GolemReflectError, ReflectedAgentClient]]` of the keyed agent, which the host creates when it is missing. `create(json, keyed, config, env)` and `createValue(value, keyed, overrides, env)` create a durable agent and return a `Future`: without `keyed` the new agent has no key and a new agent ID; with `keyed = true` it is the keyed agent, and an existing one gives `GolemReflectError.Remote(AgentRpcError.Conflict(...))`. Their creation-time overrides are canonical JSON entries (`ReflectedConfigJson(path, value)`) or schema-native `ConfigOverride` entries, respectively; the reflected type checks declared paths, secret fields, and values before constructing RPC. `getById(agentId)` (also on `AgentType`) returns a `Future[Either[GolemReflectError, ReflectedAgentClient]]` of the existing agent; an unknown ID, or the ID of an agent of another type, gives `AgentRpcError.NotFound`. Every client has `agentId(): Future[Either[GolemReflectError, AgentId]]`.
 
 All reflected and direct methods support awaited, trigger, and scheduled calls
 through `invokeValue`, `triggerValue`, and `scheduleValue`. Awaited calls give a
@@ -175,8 +177,8 @@ val add = methods.method(
   OutputCodec.single[Int]
 )
 
-val counter = methods.getById(existingId) // Either[GolemReflectError, CallerCodecAgentClient]
-val result = counter match {
+val counter = methods.getById(existingId) // Future[Either[GolemReflectError, CallerCodecAgentClient]]
+val result = counter.flatMap {
   case Left(error)   => Future.successful(Left(error))
   case Right(client) => client.method(add).invoke(5)
 }
@@ -194,10 +196,10 @@ val counter = AgentClientDefinition.full(
   constructor = InputRecordCodec.single[String]("name")
 )
 
-val keyed = counter.client.upsert("main")                 // the keyed agent
+val keyed = counter.client.upsert("main")                 // Future: the keyed agent
 val fresh = counter.client.create("main")                 // Future: a new agent without a key
 val keyedNew = counter.client.create("main", keyed = true) // Future: fails with a conflict when it exists
-val bound = counter.client.getById(existingId)            // Either: the existing agent
+val bound = counter.client.getById(existingId)            // Future: the existing agent
 val id = fresh.flatMap {
   case Left(error)   => Future.successful(Left(error))
   case Right(client) => client.agentId()

@@ -94,60 +94,64 @@ fn sample_tool() -> ToolType raise {
 
 ///|
 test "reflected tool resolves aliases and rejects input before RPC" {
-  let command = sample_tool().command(["r"])
-  assert_eq(command.path, ["run"])
-  assert_eq(command.arguments[0].name, "message")
-  let invalid = @model.SchemaValue::Record([@model.SchemaValue::S32(1)])
-  match command.start_value(invalid) {
-    Err(@tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(_))) =>
-      ()
-    _ => fail("expected local tool input rejection")
-  }
+  run_reflection_tool_async(async fn() {
+    let command = sample_tool().command(["r"])
+    assert_eq(command.path, ["run"])
+    assert_eq(command.arguments[0].name, "message")
+    let invalid = @model.SchemaValue::Record([@model.SchemaValue::S32(1)])
+    match command.start_value(invalid) {
+      Err(@tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(_))) =>
+        ()
+      _ => fail("expected local tool input rejection")
+    }
+  })
 }
 
 ///|
 test "reflected trigger rejects each required output before RPC" {
-  let base = sample_tool()
-  let nodes = base.definition.commands.nodes
-  let command = nodes[1]
-  let body = command.body.unwrap()
-  let required : @toolCommon.StreamSpec = {
-    doc: { summary: "", description: "", examples: [], },
-    mime: [],
-    required: true,
-  }
-  let input = @model.SchemaValue::Record([
-    @model.SchemaValue::String("hello"),
-    @model.SchemaValue::Option(None),
-    @model.SchemaValue::Option(None),
-  ])
-  for
-    output_case in [
-      (Some(required), None, "command requires caller-readable stdout"),
-      (None, Some(required), "command requires caller-readable stderr"),
-    ] {
-    let (stdout, stderr, expected) = output_case
-    let tool : ToolType = {
-      ..base,
-      definition: {
-        ..base.definition,
-        commands: {
-          nodes: [
-            nodes[0],
-            { ..command, body: Some({ ..body, stdout, stderr, }), },
-          ],
+  run_reflection_tool_async(async fn() {
+    let base = sample_tool()
+    let nodes = base.definition.commands.nodes
+    let command = nodes[1]
+    let body = command.body.unwrap()
+    let required : @toolCommon.StreamSpec = {
+      doc: { summary: "", description: "", examples: [], },
+      mime: [],
+      required: true,
+    }
+    let input = @model.SchemaValue::Record([
+      @model.SchemaValue::String("hello"),
+      @model.SchemaValue::Option(None),
+      @model.SchemaValue::Option(None),
+    ])
+    for
+      output_case in [
+        (Some(required), None, "command requires caller-readable stdout"),
+        (None, Some(required), "command requires caller-readable stderr"),
+      ] {
+      let (stdout, stderr, expected) = output_case
+      let tool : ToolType = {
+        ..base,
+        definition: {
+          ..base.definition,
+          commands: {
+            nodes: [
+              nodes[0],
+              { ..command, body: Some({ ..body, stdout, stderr, }), },
+            ],
+          },
         },
-      },
+      }
+      match tool.command(["run"]).trigger_value(input) {
+        Err(
+          @tool.ToolError::RemoteTool(
+            @tool.RemoteToolError::InvalidInput(message),
+          ),
+        ) => assert_eq(message, expected)
+        _ => fail("expected required output to be rejected before RPC")
+      }
     }
-    match tool.command(["run"]).trigger_value(input) {
-      Err(
-        @tool.ToolError::RemoteTool(
-          @tool.RemoteToolError::InvalidInput(message),
-        ),
-      ) => assert_eq(message, expected)
-      _ => fail("expected required output to be rejected before RPC")
-    }
-  }
+  })
 }
 
 ///|
@@ -207,15 +211,19 @@ test "reflected input definitions follow canonical argument order" {
 
 ///|
 test "namespace-only commands expose metadata and reject invocation locally" {
-  let metadata = sample_tool().command([])
-  assert_true(metadata.body is None)
-  assert_eq(metadata.subcommands, ["run"])
-  match metadata.start_value(@model.SchemaValue::Record([])) {
-    Err(
-      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message)),
-    ) => assert_true(message.contains("namespace"))
-    _ => fail("expected namespace invocation to fail locally")
-  }
+  run_reflection_tool_async(async fn() {
+    let metadata = sample_tool().command([])
+    assert_true(metadata.body is None)
+    assert_eq(metadata.subcommands, ["run"])
+    match metadata.start_value(@model.SchemaValue::Record([])) {
+      Err(
+        @tool.ToolError::RemoteTool(
+          @tool.RemoteToolError::InvalidInput(message),
+        ),
+      ) => assert_true(message.contains("namespace"))
+      _ => fail("expected namespace invocation to fail locally")
+    }
+  })
 }
 
 ///|

@@ -4,32 +4,30 @@
 ///
 #warnings("-unused_try")
 pub impl @tool.ToolErrorSchema for CanonicalGrepError with fn error_cases() {
-  try Ok(
-    [
-      {
-        name: "invalid-pattern",
-        doc: {
-          summary: "The supplied pattern is not a valid regular expression.",
-          description: "",
-          examples: [],
-        },
-        kind: @toolCommon.ErrorKind::USAGE_ERROR,
-        exit_code: 2,
-        payload: Some(
-          @schema.into_schema_graph(
-            (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-          ),
+  Ok([
+    {
+      name: "invalid-pattern",
+      doc: {
+        summary: "The supplied pattern is not a valid regular expression.",
+        description: "",
+        examples: [],
+      },
+      kind: @toolCommon.ErrorKind::USAGE_ERROR,
+      exit_code: 2,
+      payload: Some(
+        @schema.into_schema_graph(
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
         ),
-      },
-      {
-        name: "no-match",
-        doc: { summary: "No line matched.", description: "", examples: [] },
-        kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
-        exit_code: 1,
-        payload: None,
-      },
-    ],
-  ) catch {
+      ),
+    },
+    {
+      name: "no-match",
+      doc: { summary: "No line matched.", description: "", examples: [], },
+      kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+      exit_code: 1,
+      payload: None,
+    },
+  ]) catch {
     __golem_error =>
       Err(@tool.ToolBuildError::schema_model(__golem_error.to_string()))
   }
@@ -41,16 +39,14 @@ pub impl @tool.ToolErrorSchema for CanonicalGrepError with fn to_error_payload_v
   self,
 ) {
   match self {
-    InvalidPattern(reason~) => {
-      try Ok(("invalid-pattern", @schema.try_into_typed_schema_value(reason))) catch {
+    InvalidPattern(reason~) =>
+      Ok(("invalid-pattern", @schema.try_into_typed_schema_value(reason))) catch {
         __golem_error => Err(__golem_error.to_string())
       }
-    }
-    NoMatch => {
-      try Ok(("no-match", @schema.try_into_typed_schema_value(()))) catch {
+    NoMatch =>
+      Ok(("no-match", @schema.try_into_typed_schema_value(()))) catch {
         __golem_error => Err(__golem_error.to_string())
       }
-    }
   }
 }
 
@@ -62,7 +58,7 @@ pub impl @tool.ToolErrorSchema for CanonicalGrepError with fn from_error_payload
 ) {
   match __golem_name {
     "invalid-pattern" => {
-      let __golem_decoded :String? = try Some(
+      let __golem_decoded : String? = Some(
         @schema.from_value_as(__golem_value.value),
       ) catch {
         _ => None
@@ -73,7 +69,7 @@ pub impl @tool.ToolErrorSchema for CanonicalGrepError with fn from_error_payload
       Err("remote tool error payload is malformed for case `invalid-pattern`")
     }
     "no-match" => {
-      let __golem_decoded :Unit? = try Some(
+      let __golem_decoded : Unit? = Some(
         @schema.from_value_as(__golem_value.value),
       ) catch {
         _ => None
@@ -98,35 +94,33 @@ extend CanonicalGrepError with @tool.ToolErrorSchema::{
 ///
 #warnings("-unused_try")
 pub impl @tool.ToolErrorSchema for CanonicalCommitError with fn error_cases() {
-  try Ok(
-    [
-      {
-        name: "nothing-staged",
-        doc: { summary: "", description: "", examples: [] },
-        kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
-        exit_code: 1,
-        payload: None,
-      },
-      {
-        name: "dirty-merge",
-        doc: { summary: "", description: "", examples: [] },
-        kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
-        exit_code: 128,
-        payload: None,
-      },
-      {
-        name: "bad-author-format",
-        doc: { summary: "", description: "", examples: [] },
-        kind: @toolCommon.ErrorKind::USAGE_ERROR,
-        exit_code: 129,
-        payload: Some(
-          @schema.into_schema_graph(
-            (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-          ),
+  Ok([
+    {
+      name: "nothing-staged",
+      doc: { summary: "", description: "", examples: [], },
+      kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+      exit_code: 1,
+      payload: None,
+    },
+    {
+      name: "dirty-merge",
+      doc: { summary: "", description: "", examples: [], },
+      kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+      exit_code: 128,
+      payload: None,
+    },
+    {
+      name: "bad-author-format",
+      doc: { summary: "", description: "", examples: [], },
+      kind: @toolCommon.ErrorKind::USAGE_ERROR,
+      exit_code: 129,
+      payload: Some(
+        @schema.into_schema_graph(
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
         ),
-      },
-    ],
-  ) catch {
+      ),
+    },
+  ]) catch {
     __golem_error =>
       Err(@tool.ToolBuildError::schema_model(__golem_error.to_string()))
   }
@@ -138,21 +132,18 @@ pub impl @tool.ToolErrorSchema for CanonicalCommitError with fn to_error_payload
   self,
 ) {
   match self {
-    NothingStaged => {
-      try Ok(("nothing-staged", @schema.try_into_typed_schema_value(()))) catch {
+    NothingStaged =>
+      Ok(("nothing-staged", @schema.try_into_typed_schema_value(()))) catch {
         __golem_error => Err(__golem_error.to_string())
       }
-    }
-    DirtyMerge => {
-      try Ok(("dirty-merge", @schema.try_into_typed_schema_value(()))) catch {
+    DirtyMerge =>
+      Ok(("dirty-merge", @schema.try_into_typed_schema_value(()))) catch {
         __golem_error => Err(__golem_error.to_string())
       }
-    }
-    BadAuthorFormat(author~) => {
-      try Ok(("bad-author-format", @schema.try_into_typed_schema_value(author))) catch {
+    BadAuthorFormat(author~) =>
+      Ok(("bad-author-format", @schema.try_into_typed_schema_value(author))) catch {
         __golem_error => Err(__golem_error.to_string())
       }
-    }
   }
 }
 
@@ -164,7 +155,7 @@ pub impl @tool.ToolErrorSchema for CanonicalCommitError with fn from_error_paylo
 ) {
   match __golem_name {
     "nothing-staged" => {
-      let __golem_decoded :Unit? = try Some(
+      let __golem_decoded : Unit? = Some(
         @schema.from_value_as(__golem_value.value),
       ) catch {
         _ => None
@@ -175,7 +166,7 @@ pub impl @tool.ToolErrorSchema for CanonicalCommitError with fn from_error_paylo
       Err("remote tool error payload is malformed for case `nothing-staged`")
     }
     "dirty-merge" => {
-      let __golem_decoded :Unit? = try Some(
+      let __golem_decoded : Unit? = Some(
         @schema.from_value_as(__golem_value.value),
       ) catch {
         _ => None
@@ -186,7 +177,7 @@ pub impl @tool.ToolErrorSchema for CanonicalCommitError with fn from_error_paylo
       Err("remote tool error payload is malformed for case `dirty-merge`")
     }
     "bad-author-format" => {
-      let __golem_decoded :String? = try Some(
+      let __golem_decoded : String? = Some(
         @schema.from_value_as(__golem_value.value),
       ) catch {
         _ => None
@@ -211,24 +202,22 @@ extend CanonicalCommitError with @tool.ToolErrorSchema::{
 ///
 #warnings("-unused_try")
 pub impl @tool.ToolErrorSchema for CanonicalLogError with fn error_cases() {
-  try Ok(
-    [
-      {
-        name: "bad-revision",
-        doc: { summary: "", description: "", examples: [] },
-        kind: @toolCommon.ErrorKind::USAGE_ERROR,
-        exit_code: 128,
-        payload: None,
-      },
-      {
-        name: "not-a-repository",
-        doc: { summary: "", description: "", examples: [] },
-        kind: @toolCommon.ErrorKind::USAGE_ERROR,
-        exit_code: 129,
-        payload: None,
-      },
-    ],
-  ) catch {
+  Ok([
+    {
+      name: "bad-revision",
+      doc: { summary: "", description: "", examples: [], },
+      kind: @toolCommon.ErrorKind::USAGE_ERROR,
+      exit_code: 128,
+      payload: None,
+    },
+    {
+      name: "not-a-repository",
+      doc: { summary: "", description: "", examples: [], },
+      kind: @toolCommon.ErrorKind::USAGE_ERROR,
+      exit_code: 129,
+      payload: None,
+    },
+  ]) catch {
     __golem_error =>
       Err(@tool.ToolBuildError::schema_model(__golem_error.to_string()))
   }
@@ -240,16 +229,14 @@ pub impl @tool.ToolErrorSchema for CanonicalLogError with fn to_error_payload_va
   self,
 ) {
   match self {
-    BadRevision => {
-      try Ok(("bad-revision", @schema.try_into_typed_schema_value(()))) catch {
+    BadRevision =>
+      Ok(("bad-revision", @schema.try_into_typed_schema_value(()))) catch {
         __golem_error => Err(__golem_error.to_string())
       }
-    }
-    NotARepository => {
-      try Ok(("not-a-repository", @schema.try_into_typed_schema_value(()))) catch {
+    NotARepository =>
+      Ok(("not-a-repository", @schema.try_into_typed_schema_value(()))) catch {
         __golem_error => Err(__golem_error.to_string())
       }
-    }
   }
 }
 
@@ -261,7 +248,7 @@ pub impl @tool.ToolErrorSchema for CanonicalLogError with fn from_error_payload_
 ) {
   match __golem_name {
     "bad-revision" => {
-      let __golem_decoded :Unit? = try Some(
+      let __golem_decoded : Unit? = Some(
         @schema.from_value_as(__golem_value.value),
       ) catch {
         _ => None
@@ -272,7 +259,7 @@ pub impl @tool.ToolErrorSchema for CanonicalLogError with fn from_error_payload_
       Err("remote tool error payload is malformed for case `bad-revision`")
     }
     "not-a-repository" => {
-      let __golem_decoded :Unit? = try Some(
+      let __golem_decoded : Unit? = Some(
         @schema.from_value_as(__golem_value.value),
       ) catch {
         _ => None
@@ -297,21 +284,19 @@ extend CanonicalLogError with @tool.ToolErrorSchema::{
 ///
 #warnings("-unused_try")
 pub impl @tool.ToolErrorSchema for CanonicalRemoteError with fn error_cases() {
-  try Ok(
-    [
-      {
-        name: "no-such-remote",
-        doc: { summary: "", description: "", examples: [] },
-        kind: @toolCommon.ErrorKind::USAGE_ERROR,
-        exit_code: 128,
-        payload: Some(
-          @schema.into_schema_graph(
-            (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-          ),
+  Ok([
+    {
+      name: "no-such-remote",
+      doc: { summary: "", description: "", examples: [], },
+      kind: @toolCommon.ErrorKind::USAGE_ERROR,
+      exit_code: 128,
+      payload: Some(
+        @schema.into_schema_graph(
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
         ),
-      },
-    ],
-  ) catch {
+      ),
+    },
+  ]) catch {
     __golem_error =>
       Err(@tool.ToolBuildError::schema_model(__golem_error.to_string()))
   }
@@ -323,11 +308,10 @@ pub impl @tool.ToolErrorSchema for CanonicalRemoteError with fn to_error_payload
   self,
 ) {
   match self {
-    NoSuchRemote(name~) => {
-      try Ok(("no-such-remote", @schema.try_into_typed_schema_value(name))) catch {
+    NoSuchRemote(name~) =>
+      Ok(("no-such-remote", @schema.try_into_typed_schema_value(name))) catch {
         __golem_error => Err(__golem_error.to_string())
       }
-    }
   }
 }
 
@@ -339,7 +323,7 @@ pub impl @tool.ToolErrorSchema for CanonicalRemoteError with fn from_error_paylo
 ) {
   match __golem_name {
     "no-such-remote" => {
-      let __golem_decoded :String? = try Some(
+      let __golem_decoded : String? = Some(
         @schema.from_value_as(__golem_value.value),
       ) catch {
         _ => None
@@ -364,21 +348,19 @@ extend CanonicalRemoteError with @tool.ToolErrorSchema::{
 ///
 #warnings("-unused_try")
 pub impl @tool.ToolErrorSchema for CanonicalSetUrlError with fn error_cases() {
-  try Ok(
-    [
-      {
-        name: "failed",
-        doc: { summary: "", description: "", examples: [] },
-        kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
-        exit_code: 1,
-        payload: Some(
-          @schema.into_schema_graph(
-            (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-          ),
+  Ok([
+    {
+      name: "failed",
+      doc: { summary: "", description: "", examples: [], },
+      kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+      exit_code: 1,
+      payload: Some(
+        @schema.into_schema_graph(
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
         ),
-      },
-    ],
-  ) catch {
+      ),
+    },
+  ]) catch {
     __golem_error =>
       Err(@tool.ToolBuildError::schema_model(__golem_error.to_string()))
   }
@@ -390,11 +372,10 @@ pub impl @tool.ToolErrorSchema for CanonicalSetUrlError with fn to_error_payload
   self,
 ) {
   match self {
-    Failed(__golem_payload) => {
-      try Ok(("failed", @schema.try_into_typed_schema_value(__golem_payload))) catch {
+    Failed(__golem_payload) =>
+      Ok(("failed", @schema.try_into_typed_schema_value(__golem_payload))) catch {
         __golem_error => Err(__golem_error.to_string())
       }
-    }
   }
 }
 
@@ -406,7 +387,7 @@ pub impl @tool.ToolErrorSchema for CanonicalSetUrlError with fn from_error_paylo
 ) {
   match __golem_name {
     "failed" => {
-      let __golem_decoded :String? = try Some(
+      let __golem_decoded : String? = Some(
         @schema.from_value_as(__golem_value.value),
       ) catch {
         _ => None
@@ -431,21 +412,19 @@ extend CanonicalSetUrlError with @tool.ToolErrorSchema::{
 ///
 #warnings("-unused_try")
 pub impl @tool.ToolErrorSchema for CanonicalStashError with fn error_cases() {
-  try Ok(
-    [
-      {
-        name: "no-such-stash",
-        doc: { summary: "", description: "", examples: [] },
-        kind: @toolCommon.ErrorKind::USAGE_ERROR,
-        exit_code: 128,
-        payload: Some(
-          @schema.into_schema_graph(
-            (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-          ),
+  Ok([
+    {
+      name: "no-such-stash",
+      doc: { summary: "", description: "", examples: [], },
+      kind: @toolCommon.ErrorKind::USAGE_ERROR,
+      exit_code: 128,
+      payload: Some(
+        @schema.into_schema_graph(
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
         ),
-      },
-    ],
-  ) catch {
+      ),
+    },
+  ]) catch {
     __golem_error =>
       Err(@tool.ToolBuildError::schema_model(__golem_error.to_string()))
   }
@@ -457,11 +436,10 @@ pub impl @tool.ToolErrorSchema for CanonicalStashError with fn to_error_payload_
   self,
 ) {
   match self {
-    NoSuchStash(name~) => {
-      try Ok(("no-such-stash", @schema.try_into_typed_schema_value(name))) catch {
+    NoSuchStash(name~) =>
+      Ok(("no-such-stash", @schema.try_into_typed_schema_value(name))) catch {
         __golem_error => Err(__golem_error.to_string())
       }
-    }
   }
 }
 
@@ -473,7 +451,7 @@ pub impl @tool.ToolErrorSchema for CanonicalStashError with fn from_error_payloa
 ) {
   match __golem_name {
     "no-such-stash" => {
-      let __golem_decoded :String? = try Some(
+      let __golem_decoded : String? = Some(
         @schema.from_value_as(__golem_value.value),
       ) catch {
         _ => None
@@ -518,7 +496,10 @@ fn __golem_tool_concat_globals(
 
 ///|
 ///
-fn __golem_tool_rebase_node(node : @tool.CommandNodeDef, offset : Int) -> @tool.CommandNodeDef {
+fn __golem_tool_rebase_node(
+  node : @tool.CommandNodeDef,
+  offset : Int32,
+) -> @tool.CommandNodeDef {
   {
     name: node.name,
     aliases: node.aliases,
@@ -543,11 +524,14 @@ fn __golem_tool_extract_prepared(def : @tool.ToolDef) -> @tool.ToolDef {
 
 ///|
 ///
-fn __golem_tool_append_prepared(def : @tool.ToolDef, child : @tool.ToolDef) -> @tool.ToolDef {
+fn __golem_tool_append_prepared(
+  def : @tool.ToolDef,
+  child : @tool.ToolDef,
+) -> @tool.ToolDef {
   let offset = def.commands.length()
   let commands = def.commands.copy()
   let root = commands[0]
-  commands[0] =  {
+  commands[0] = {
     name: root.name,
     aliases: root.aliases,
     doc: root.doc,
@@ -571,7 +555,7 @@ fn __golem_tool_append_prepared(def : @tool.ToolDef, child : @tool.ToolDef) -> @
 ///
 fn __golem_tool_def_raw_MoonBitStreaming() -> @tool.ToolDef {
   try {
-    let def :@tool.ToolDef = {
+    let def : @tool.ToolDef = {
       version: "1.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -579,8 +563,8 @@ fn __golem_tool_def_raw_MoonBitStreaming() -> @tool.ToolDef {
         {
           name: "moonbit-streaming",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
-          globals: { options: [], flags: [] },
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
           subcommands: [1],
           body: None,
           http: None,
@@ -588,71 +572,61 @@ fn __golem_tool_def_raw_MoonBitStreaming() -> @tool.ToolDef {
         {
           name: "stream",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
-          globals: { options: [], flags: [] },
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
           subcommands: [],
-          body: Some(
-            {
-              positionals: {
-                fixed: [
-                  {
-                    name: "mode",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                ],
-                tail: None,
-              },
-              options: [],
-              flags: [],
-              constraints: [],
-              stdin: Some(
+          body: Some({
+            positionals: {
+              fixed: [
                 {
-                  doc: { summary: "", description: "", examples: [] },
-                  mime: [],
-                  required: true,
-                },
-              ),
-              stdout: Some(
-                {
-                  doc: { summary: "", description: "", examples: [] },
-                  mime: [],
-                  required: true,
-                },
-              ),
-              stderr: None,
-              result: Some(
-                {
+                  name: "mode",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
                   type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                   ),
-                  doc: { summary: "", description: "", examples: [] },
-                  formatters: [
-                    {
-                      name: "default",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                  ],
-                  default_formatter: "default",
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
-              ),
-              errors: [],
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
-                },
-              ),
+              ],
+              tail: None,
             },
-          ),
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: Some({
+              doc: { summary: "", description: "", examples: [], },
+              mime: [],
+              required: true,
+            }),
+            stdout: Some({
+              doc: { summary: "", description: "", examples: [], },
+              mime: [],
+              required: true,
+            }),
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[UInt64]),
+              ),
+              doc: { summary: "", description: "", examples: [], },
+              formatters: [
+                {
+                  name: "default",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+              ],
+              default_formatter: "default",
+            }),
+            errors: [],
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
       ],
@@ -674,7 +648,7 @@ fn __golem_tool_def_prepare_MoonBitStreaming(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier :@tool.ToolDef = {
+    let carrier : @tool.ToolDef = {
       version: "1.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -682,7 +656,7 @@ fn __golem_tool_def_prepare_MoonBitStreaming(
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
+          doc: { summary: "", description: "", examples: [], },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -711,9 +685,9 @@ fn __golem_tool_def_prepare_MoonBitStreaming(
 ///|
 ///
 fn __golem_tool_def_MoonBitStreaming() -> @tool.ToolDef {
-  try __golem_tool_def_prepare_MoonBitStreaming(
-    { options: [], flags: [] },
-    { options: [], flags: [] },
+  __golem_tool_def_prepare_MoonBitStreaming(
+    { options: [], flags: [], },
+    { options: [], flags: [], },
     None,
     None,
     None,
@@ -734,9 +708,8 @@ async fn __golem_tool_invoke_MoonBitStreaming(
   __golem_stderr : @tool.ProviderOutput?,
   __golem_context : @tool.InvocationContext,
 ) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
-  if __golem_command_path.length() == 1 && ["stream"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["stream"].contains(__golem_command_path[0]) {
     if __golem_stdin is None {
       return @tool.reject_wire_invocation(
         __golem_input,
@@ -777,7 +750,7 @@ async fn __golem_tool_invoke_MoonBitStreaming(
         ),
       )
     }
-    let mode :String = @schema.FromWire::read_wire(
+    let mode : String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -786,49 +759,44 @@ async fn __golem_tool_invoke_MoonBitStreaming(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-streaming command stream: failed decoding `mode`: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-streaming command stream: failed decoding `mode`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool moonbit-streaming command stream: " + repr(__golem_error),
           ),
         )
-      }
     }
     let stdin = match __golem_stdin {
       Some(__golem_stream) => __golem_stream
-      None => {
+      None =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput("required stdin stream is missing"),
         )
-      }
     }
     let stdout = match __golem_stdout {
       Some(__golem_output) => __golem_output
-      None => {
+      None =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput("required stdout stream is missing"),
         )
-      }
     }
     return {
       let __golem_value = MoonBitStreaming::stream(mode, stdin, stdout)
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) => {
+          @types.ToolError::InvalidResult(message) =>
             return Err(@types.ToolError::InvalidResult(message))
-          }
-          error => raise  error
+          error => raise error
         },
       )
     }
@@ -844,7 +812,7 @@ async fn __golem_tool_invoke_MoonBitStreaming(
 ///
 fn __golem_tool_def_raw_CanonicalGrep() -> @tool.ToolDef {
   try {
-    let def :@tool.ToolDef = {
+    let def : @tool.ToolDef = {
       version: "2.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -872,18 +840,16 @@ fn __golem_tool_def_raw_CanonicalGrep() -> @tool.ToolDef {
                 shape: @tool.OptionShapeDef::Scalar(
                   @schema.into_schema_graph(
                     (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[CanonicalGrepColorMode]
-                    ),
+                      @schema.TypeTag::{ } :
+                      @schema.TypeTag[CanonicalGrepColorMode]),
                   ),
                 ),
                 default: Some(
                   @tool.literal_to_schema_value(
                     @schema.into_schema_graph(
                       (
-                        @schema.TypeTag::{  }
-                        : @schema.TypeTag[CanonicalGrepColorMode]
-                      ),
+                        @schema.TypeTag::{ } :
+                        @schema.TypeTag[CanonicalGrepColorMode]),
                     ),
                     @tool.ToolLiteral::Scalar("Auto"),
                   ),
@@ -902,165 +868,149 @@ fn __golem_tool_def_raw_CanonicalGrep() -> @tool.ToolDef {
                   description: "",
                   examples: [],
                 },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
                 env_var: None,
               },
             ],
           },
           subcommands: [1],
-          body: Some(
-            {
-              positionals: {
-                fixed: [
-                  {
-                    name: "pattern",
-                    doc: {
-                      summary: "regular expression",
-                      description: "",
-                      examples: [],
-                    },
-                    value_name: None,
-                    type_: @tool.refine_text(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                      ),
-                      Some("^.+$"),
-                      None,
-                      None,
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                ],
-                tail: Some(
-                  {
-                    name: "files",
-                    doc: {
-                      summary: "files to search",
-                      description: "",
-                      examples: [],
-                    },
-                    value_name: None,
-                    item_type: @tool.refine_path(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
-                      ),
-                      Some(@types.PathDirection::INPUT),
-                      Some(@types.PathKind::FILE),
-                      None,
-                      extensions=None,
-                    ),
-                    min: 0U,
-                    max: None,
-                    separator: None,
-                    verbatim: false,
-                    accepts_stdio: true,
-                  },
-                ),
-              },
-              options: [
+          body: Some({
+            positionals: {
+              fixed: [
                 {
-                  long: "extra-patterns",
-                  short: Some('\u{65}'),
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::RepeatableList(
-                    {
-                      repetition: @toolCommon.Repetition::Either('\u{2c}'),
-                      item_type: @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                      ),
-                    },
-                  ),
-                  default: Some(
-                    @tool.literal_to_schema_value(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),
-                      ),
-                      @tool.ToolLiteral::List([]),
-                    ),
-                  ),
-                  required: false,
-                  env_var: None,
-                },
-                {
-                  long: "max-count",
-                  short: Some('\u{6e}'),
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
-                    @tool.refine_numeric(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[UInt32]),
-                      ),
-                      Some("1"),
-                      None,
-                      None,
-                    ),
-                  ),
-                  default: None,
-                  required: false,
-                  env_var: None,
-                },
-              ],
-              flags: [],
-              constraints: [],
-              stdin: Some(
-                {
-                  doc: { summary: "", description: "", examples: [] },
-                  mime: [],
-                  required: true,
-                },
-              ),
-              stdout: Some(
-                {
-                  doc: { summary: "", description: "", examples: [] },
-                  mime: [],
-                  required: true,
-                },
-              ),
-              stderr: None,
-              result: Some(
-                {
-                  type_: @schema.into_schema_graph(
-                    (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[Array[CanonicalGrepHit]]
-                    ),
-                  ),
+                  name: "pattern",
                   doc: {
-                    summary: "Search files for a regular expression. Bare `canonical-grep` runs this body.",
+                    summary: "regular expression",
                     description: "",
                     examples: [],
                   },
-                  formatters: [
-                    {
-                      name: "default",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                  ],
-                  default_formatter: "default",
+                  value_name: None,
+                  type_: @tool.refine_text(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                    ),
+                    Some("^.+$"),
+                    None,
+                    None,
+                  ),
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
-              ),
-              errors: match CanonicalGrepError::error_cases() {
-                Ok(__golem_errors) => __golem_errors
-                Err(__golem_error) => raise  __golem_error
-              },
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
+              ],
+              tail: Some({
+                name: "files",
+                doc: {
+                  summary: "files to search",
+                  description: "",
+                  examples: [],
                 },
-              ),
+                value_name: None,
+                item_type: @tool.refine_path(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
+                  ),
+                  Some(@types.PathDirection::INPUT),
+                  Some(@types.PathKind::FILE),
+                  None,
+                  extensions=None,
+                ),
+                min: 0U,
+                max: None,
+                separator: None,
+                verbatim: false,
+                accepts_stdio: true,
+              }),
             },
-          ),
+            options: [
+              {
+                long: "extra-patterns",
+                short: Some('\u{65}'),
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::RepeatableList({
+                  repetition: @toolCommon.Repetition::Either('\u{2c}'),
+                  item_type: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                }),
+                default: Some(
+                  @tool.literal_to_schema_value(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[Array[String]]),
+                    ),
+                    @tool.ToolLiteral::List([]),
+                  ),
+                ),
+                required: false,
+                env_var: None,
+              },
+              {
+                long: "max-count",
+                short: Some('\u{6e}'),
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @tool.refine_numeric(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[UInt32]),
+                    ),
+                    Some("1"),
+                    None,
+                    None,
+                  ),
+                ),
+                default: None,
+                required: false,
+                env_var: None,
+              },
+            ],
+            flags: [],
+            constraints: [],
+            stdin: Some({
+              doc: { summary: "", description: "", examples: [], },
+              mime: [],
+              required: true,
+            }),
+            stdout: Some({
+              doc: { summary: "", description: "", examples: [], },
+              mime: [],
+              required: true,
+            }),
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[Array[CanonicalGrepHit]]),
+              ),
+              doc: {
+                summary: "Search files for a regular expression. Bare `canonical-grep` runs this body.",
+                description: "",
+                examples: [],
+              },
+              formatters: [
+                {
+                  name: "default",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+              ],
+              default_formatter: "default",
+            }),
+            errors: match CanonicalGrepError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
+            },
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
         {
@@ -1077,23 +1027,21 @@ fn __golem_tool_def_raw_CanonicalGrep() -> @tool.ToolDef {
                 long: "color",
                 short: None,
                 aliases: [],
-                doc: { summary: "", description: "", examples: [] },
+                doc: { summary: "", description: "", examples: [], },
                 value_name: None,
                 shape: @tool.OptionShapeDef::Scalar(
                   @schema.into_schema_graph(
                     (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[CanonicalGrepColorMode]
-                    ),
+                      @schema.TypeTag::{ } :
+                      @schema.TypeTag[CanonicalGrepColorMode]),
                   ),
                 ),
                 default: Some(
                   @tool.literal_to_schema_value(
                     @schema.into_schema_graph(
                       (
-                        @schema.TypeTag::{  }
-                        : @schema.TypeTag[CanonicalGrepColorMode]
-                      ),
+                        @schema.TypeTag::{ } :
+                        @schema.TypeTag[CanonicalGrepColorMode]),
                     ),
                     @tool.ToolLiteral::Scalar("Auto"),
                   ),
@@ -1107,103 +1055,96 @@ fn __golem_tool_def_raw_CanonicalGrep() -> @tool.ToolDef {
                 long: "case-sensitive",
                 short: Some('\u{69}'),
                 aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
                 env_var: None,
               },
             ],
           },
           subcommands: [],
-          body: Some(
-            {
-              positionals: {
-                fixed: [
-                  {
-                    name: "pattern",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                  {
-                    name: "replacement",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                ],
-                tail: Some(
-                  {
-                    name: "files",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    item_type: @tool.refine_path(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
-                      ),
-                      Some(@types.PathDirection::IN_OUT),
-                      Some(@types.PathKind::FILE),
-                      None,
-                      extensions=None,
-                    ),
-                    min: 0U,
-                    max: None,
-                    separator: None,
-                    verbatim: false,
-                    accepts_stdio: false,
-                  },
-                ),
-              },
-              options: [],
-              flags: [],
-              constraints: [],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: Some(
+          body: Some({
+            positionals: {
+              fixed: [
                 {
+                  name: "pattern",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
                   type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                   ),
-                  doc: {
-                    summary: "Replace matching text in place.",
-                    description: "",
-                    examples: [],
-                  },
-                  formatters: [
-                    {
-                      name: "default",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                  ],
-                  default_formatter: "default",
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
-              ),
-              errors: match CanonicalGrepError::error_cases() {
-                Ok(__golem_errors) => __golem_errors
-                Err(__golem_error) => raise  __golem_error
-              },
-              annotations: Some(
                 {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
+                  name: "replacement",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
+                  type_: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
-              ),
+              ],
+              tail: Some({
+                name: "files",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                item_type: @tool.refine_path(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
+                  ),
+                  Some(@types.PathDirection::IN_OUT),
+                  Some(@types.PathKind::FILE),
+                  None,
+                  extensions=None,
+                ),
+                min: 0U,
+                max: None,
+                separator: None,
+                verbatim: false,
+                accepts_stdio: false,
+              }),
             },
-          ),
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[UInt64]),
+              ),
+              doc: {
+                summary: "Replace matching text in place.",
+                description: "",
+                examples: [],
+              },
+              formatters: [
+                {
+                  name: "default",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+              ],
+              default_formatter: "default",
+            }),
+            errors: match CanonicalGrepError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
+            },
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
       ],
@@ -1225,7 +1166,7 @@ fn __golem_tool_def_prepare_CanonicalGrep(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier :@tool.ToolDef = {
+    let carrier : @tool.ToolDef = {
       version: "2.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -1233,7 +1174,7 @@ fn __golem_tool_def_prepare_CanonicalGrep(
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
+          doc: { summary: "", description: "", examples: [], },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -1262,9 +1203,9 @@ fn __golem_tool_def_prepare_CanonicalGrep(
 ///|
 ///
 fn __golem_tool_def_CanonicalGrep() -> @tool.ToolDef {
-  try __golem_tool_def_prepare_CanonicalGrep(
-    { options: [], flags: [] },
-    { options: [], flags: [] },
+  __golem_tool_def_prepare_CanonicalGrep(
+    { options: [], flags: [], },
+    { options: [], flags: [], },
     None,
     None,
     None,
@@ -1326,7 +1267,7 @@ async fn __golem_tool_invoke_CanonicalGrep(
         ),
       )
     }
-    let case_sensitive :Bool = @schema.FromWire::read_wire(
+    let case_sensitive : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -1335,14 +1276,13 @@ async fn __golem_tool_invoke_CanonicalGrep(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-grep command canonical-grep: failed decoding `case-sensitive`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-grep command canonical-grep: failed decoding `case-sensitive`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let color :CanonicalGrepColorMode = @schema.FromWire::read_wire(
+    let color : CanonicalGrepColorMode = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -1351,32 +1291,30 @@ async fn __golem_tool_invoke_CanonicalGrep(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-grep command canonical-grep: failed decoding `color`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-grep command canonical-grep: failed decoding `color`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let pattern :String = (
+    let pattern : String = try {
       match @schema.wire_node(__golem_reader, __golem_fields[2]) {
         @types.SchemaValueNode::TextValue(value) => value.text
-        _ => raise  @schema.WireError::Invalid("expected text value")
+        _ => raise @schema.WireError::Invalid("expected text value")
       }
-    ) catch {
+    } catch {
       __golem_error => {
         __golem_reader.abort()
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-grep command canonical-grep: failed decoding `pattern`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-grep command canonical-grep: failed decoding `pattern`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let extra_patterns :Array[String] = @schema.FromWire::read_wire(
+    let extra_patterns : Array[String] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[4],
     ) catch {
@@ -1385,14 +1323,13 @@ async fn __golem_tool_invoke_CanonicalGrep(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-grep command canonical-grep: failed decoding `extra-patterns`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-grep command canonical-grep: failed decoding `extra-patterns`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let max_count :UInt32? = @schema.FromWire::read_wire(
+    let max_count : UInt32? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[5],
     ) catch {
@@ -1401,14 +1338,13 @@ async fn __golem_tool_invoke_CanonicalGrep(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-grep command canonical-grep: failed decoding `max-count`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-grep command canonical-grep: failed decoding `max-count`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let files :Array[@schema.Path] = @schema.FromWire::read_wire(
+    let files : Array[@schema.Path] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -1417,92 +1353,78 @@ async fn __golem_tool_invoke_CanonicalGrep(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-grep command canonical-grep: failed decoding `files`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-grep command canonical-grep: failed decoding `files`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool canonical-grep command canonical-grep: " + repr(__golem_error),
           ),
         )
-      }
     }
     let stdin = match __golem_stdin {
       Some(__golem_stream) => __golem_stream
-      None => {
+      None =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput("required stdin stream is missing"),
         )
-      }
     }
     let stdout = match __golem_stdout {
       Some(__golem_output) => __golem_output
-      None => {
+      None =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput("required stdout stream is missing"),
         )
-      }
     }
-    return match CanonicalGrep::canonical_grep(
-      case_sensitive,
-      color,
-      pattern,
-      extra_patterns,
-      max_count,
-      files,
-      stdin,
-      stdout,
-    ) {
-      Ok(__golem_value) => {
+    return match
+      CanonicalGrep::canonical_grep(
+        case_sensitive, color, pattern, extra_patterns, max_count, files, stdin,
+        stdout,
+      ) {
+      Ok(__golem_value) =>
         Ok(
           @tool.invocation_result_wire(__golem_value) catch {
-            @types.ToolError::InvalidResult(message) => {
+            @types.ToolError::InvalidResult(message) =>
               return Err(@types.ToolError::InvalidResult(message))
-            }
-            error => raise  error
+            error => raise error
           },
         )
-      }
-      Err(error) => {
+      Err(error) =>
         match error {
           InvalidPattern(reason~) => {
             let payload = @tool.encode_wire_result(reason) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError(
-                { name: "invalid-pattern", payload }
-              ),
+              @types.ToolError::CustomError({
+                name: "invalid-pattern",
+                payload,
+              }),
             )
           }
           NoMatch => {
             let payload = @tool.encode_wire_result(()) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
-            Err(@types.ToolError::CustomError({ name: "no-match", payload }))
+            Err(@types.ToolError::CustomError({ name: "no-match", payload, }))
           }
         }
-      }
     }
   }
-  if __golem_command_path.length() == 1 && ["replace"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["replace"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -1545,7 +1467,7 @@ async fn __golem_tool_invoke_CanonicalGrep(
         ),
       )
     }
-    let case_sensitive :Bool = @schema.FromWire::read_wire(
+    let case_sensitive : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -1554,14 +1476,13 @@ async fn __golem_tool_invoke_CanonicalGrep(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-grep command replace: failed decoding `case-sensitive`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-grep command replace: failed decoding `case-sensitive`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let color :CanonicalGrepColorMode = @schema.FromWire::read_wire(
+    let color : CanonicalGrepColorMode = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -1570,14 +1491,13 @@ async fn __golem_tool_invoke_CanonicalGrep(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-grep command replace: failed decoding `color`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-grep command replace: failed decoding `color`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let pattern :String = @schema.FromWire::read_wire(
+    let pattern : String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -1586,14 +1506,13 @@ async fn __golem_tool_invoke_CanonicalGrep(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-grep command replace: failed decoding `pattern`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-grep command replace: failed decoding `pattern`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let replacement :String = @schema.FromWire::read_wire(
+    let replacement : String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -1602,14 +1521,13 @@ async fn __golem_tool_invoke_CanonicalGrep(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-grep command replace: failed decoding `replacement`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-grep command replace: failed decoding `replacement`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let files :Array[@schema.Path] = @schema.FromWire::read_wire(
+    let files : Array[@schema.Path] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[4],
     ) catch {
@@ -1618,66 +1536,55 @@ async fn __golem_tool_invoke_CanonicalGrep(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-grep command replace: failed decoding `files`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-grep command replace: failed decoding `files`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool canonical-grep command replace: " + repr(__golem_error),
           ),
         )
-      }
     }
-    return match CanonicalGrep::replace(
-      case_sensitive,
-      color,
-      pattern,
-      replacement,
-      files,
-    ) {
-      Ok(__golem_value) => {
+    return match
+      CanonicalGrep::replace(case_sensitive, color, pattern, replacement, files) {
+      Ok(__golem_value) =>
         Ok(
           @tool.invocation_result_wire(__golem_value) catch {
-            @types.ToolError::InvalidResult(message) => {
+            @types.ToolError::InvalidResult(message) =>
               return Err(@types.ToolError::InvalidResult(message))
-            }
-            error => raise  error
+            error => raise error
           },
         )
-      }
-      Err(error) => {
+      Err(error) =>
         match error {
           InvalidPattern(reason~) => {
             let payload = @tool.encode_wire_result(reason) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError(
-                { name: "invalid-pattern", payload }
-              ),
+              @types.ToolError::CustomError({
+                name: "invalid-pattern",
+                payload,
+              }),
             )
           }
           NoMatch => {
             let payload = @tool.encode_wire_result(()) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
-            Err(@types.ToolError::CustomError({ name: "no-match", payload }))
+            Err(@types.ToolError::CustomError({ name: "no-match", payload, }))
           }
         }
-      }
     }
   }
   @tool.reject_wire_invocation(
@@ -1691,7 +1598,7 @@ async fn __golem_tool_invoke_CanonicalGrep(
 ///
 fn __golem_tool_def_raw_CanonicalGit() -> @tool.ToolDef {
   try {
-    let def :@tool.ToolDef = {
+    let def : @tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -1704,7 +1611,7 @@ fn __golem_tool_def_raw_CanonicalGit() -> @tool.ToolDef {
             description: "",
             examples: [],
           },
-          globals: { options: [], flags: [] },
+          globals: { options: [], flags: [], },
           subcommands: [1, 2],
           body: None,
           http: None,
@@ -1723,12 +1630,12 @@ fn __golem_tool_def_raw_CanonicalGit() -> @tool.ToolDef {
                 long: "git-dir",
                 short: None,
                 aliases: [],
-                doc: { summary: "", description: "", examples: [] },
+                doc: { summary: "", description: "", examples: [], },
                 value_name: None,
                 shape: @tool.OptionShapeDef::Scalar(
                   @tool.refine_path(
                     @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                      (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                     ),
                     None,
                     Some(@types.PathKind::DIRECTORY),
@@ -1740,7 +1647,7 @@ fn __golem_tool_def_raw_CanonicalGit() -> @tool.ToolDef {
                   @tool.literal_to_schema_value(
                     @tool.refine_path(
                       @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                        (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                       ),
                       None,
                       Some(@types.PathKind::DIRECTORY),
@@ -1757,27 +1664,21 @@ fn __golem_tool_def_raw_CanonicalGit() -> @tool.ToolDef {
                 long: "config",
                 short: Some('\u{63}'),
                 aliases: [],
-                doc: { summary: "", description: "", examples: [] },
+                doc: { summary: "", description: "", examples: [], },
                 value_name: None,
-                shape: @tool.OptionShapeDef::RepeatableMap(
-                  {
-                    repetition: @toolCommon.Repetition::Repeated,
-                    map_type: @schema.into_schema_graph(
-                      (
-                        @schema.TypeTag::{  }
-                        : @schema.TypeTag[Map[String, String]]
-                      ),
-                    ),
-                    duplicate_key_policy: @toolCommon.DuplicateKeyPolicy::REJECT,
-                  },
-                ),
+                shape: @tool.OptionShapeDef::RepeatableMap({
+                  repetition: @toolCommon.Repetition::Repeated,
+                  map_type: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Map[String, String]]),
+                  ),
+                  duplicate_key_policy: @toolCommon.DuplicateKeyPolicy::REJECT,
+                }),
                 default: Some(
                   @tool.literal_to_schema_value(
                     @schema.into_schema_graph(
                       (
-                        @schema.TypeTag::{  }
-                        : @schema.TypeTag[Map[String, String]]
-                      ),
+                        @schema.TypeTag::{ } :
+                        @schema.TypeTag[Map[String, String]]),
                     ),
                     @tool.ToolLiteral::Map([]),
                   ),
@@ -1791,7 +1692,7 @@ fn __golem_tool_def_raw_CanonicalGit() -> @tool.ToolDef {
                 long: "verbose",
                 short: Some('\u{76}'),
                 aliases: [],
-                doc: { summary: "", description: "", examples: [] },
+                doc: { summary: "", description: "", examples: [], },
                 shape: @toolCommon.FlagShape::CountFlag(Some(3U)),
                 env_var: None,
               },
@@ -1799,427 +1700,397 @@ fn __golem_tool_def_raw_CanonicalGit() -> @tool.ToolDef {
                 long: "paginate",
                 short: None,
                 aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: true, negatable: true }
-                ),
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: true,
+                  negatable: true,
+                }),
                 env_var: None,
               },
             ],
           },
           subcommands: [],
-          body: Some(
-            {
-              positionals: { fixed: [], tail: None },
-              options: [
-                {
-                  long: "message",
-                  short: Some('\u{6d}'),
-                  aliases: ["msg"],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
+          body: Some({
+            positionals: { fixed: [], tail: None, },
+            options: [
+              {
+                long: "message",
+                short: Some('\u{6d}'),
+                aliases: ["msg"],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                ),
+                default: None,
+                required: true,
+                env_var: None,
+              },
+              {
+                long: "author",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @tool.refine_text(
                     @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                      (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                     ),
+                    Some("^.+ <.+@.+>$"),
+                    None,
+                    None,
                   ),
-                  default: None,
-                  required: true,
-                  env_var: None,
-                },
-                {
-                  long: "author",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
-                    @tool.refine_text(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                      ),
-                      Some("^.+ <.+@.+>$"),
-                      None,
-                      None,
-                    ),
+                ),
+                default: None,
+                required: false,
+                env_var: Some("GIT_AUTHOR_NAME"),
+              },
+              {
+                long: "output",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (
+                      @schema.TypeTag::{ } :
+                      @schema.TypeTag[CanonicalGitOutputMode]),
                   ),
-                  default: None,
-                  required: false,
-                  env_var: Some("GIT_AUTHOR_NAME"),
-                },
-                {
-                  long: "output",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
+                ),
+                default: Some(
+                  @tool.literal_to_schema_value(
                     @schema.into_schema_graph(
                       (
-                        @schema.TypeTag::{  }
-                        : @schema.TypeTag[CanonicalGitOutputMode]
-                      ),
+                        @schema.TypeTag::{ } :
+                        @schema.TypeTag[CanonicalGitOutputMode]),
                     ),
+                    @tool.ToolLiteral::Scalar("Human"),
                   ),
-                  default: Some(
-                    @tool.literal_to_schema_value(
-                      @schema.into_schema_graph(
-                        (
-                          @schema.TypeTag::{  }
-                          : @schema.TypeTag[CanonicalGitOutputMode]
-                        ),
-                      ),
-                      @tool.ToolLiteral::Scalar("Human"),
-                    ),
-                  ),
-                  required: false,
-                  env_var: None,
-                },
-              ],
-              flags: [
-                {
-                  long: "amend",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: true }
-                  ),
-                  env_var: None,
-                },
-                {
-                  long: "signoff",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: true }
-                  ),
-                  env_var: None,
-                },
-                {
-                  long: "reset-author",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: false }
-                  ),
-                  env_var: None,
-                },
-              ],
-              constraints: [
-                @tool.ConstraintDef::Implies(
-                  {
-                    lhs_quant: @toolCommon.Quantifier::ALL,
-                    lhs: [@tool.RefDef::Present("reset-author")],
-                    rhs_quant: @toolCommon.Quantifier::ALL,
-                    rhs: [@tool.RefDef::Present("amend")],
-                  },
                 ),
-                @tool.ConstraintDef::RequiresAll(
-                  [
-                    @tool.RefDef::ValueIs(
-                      {
-                        name: "output",
-                        value: @tool.ValueIsLiteralDef::Deferred(
-                          @tool.ToolLiteral::Scalar("Json"),
-                        ),
-                      },
-                    ),
-                  ],
-                ),
-              ],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: Some(
-                {
-                  type_: @schema.into_schema_graph(
-                    (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[CanonicalCommitResult]
-                    ),
-                  ),
-                  doc: {
-                    summary: "Record changes to the repository.",
-                    description: "",
-                    examples: [],
-                  },
-                  formatters: [
-                    {
-                      name: "human",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                    {
-                      name: "porcelain",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                    {
-                      name: "json",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                  ],
-                  default_formatter: "human",
-                },
-              ),
-              errors: match CanonicalCommitError::error_cases() {
-                Ok(__golem_errors) => __golem_errors
-                Err(__golem_error) => raise  __golem_error
+                required: false,
+                env_var: None,
               },
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
-                },
+            ],
+            flags: [
+              {
+                long: "amend",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: true,
+                }),
+                env_var: None,
+              },
+              {
+                long: "signoff",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: true,
+                }),
+                env_var: None,
+              },
+              {
+                long: "reset-author",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: None,
+              },
+            ],
+            constraints: [
+              @tool.ConstraintDef::Implies({
+                lhs_quant: @toolCommon.Quantifier::ALL,
+                lhs: [@tool.RefDef::Present("reset-author")],
+                rhs_quant: @toolCommon.Quantifier::ALL,
+                rhs: [@tool.RefDef::Present("amend")],
+              }),
+              @tool.ConstraintDef::RequiresAll([
+                @tool.RefDef::ValueIs({
+                  name: "output",
+                  value: @tool.ValueIsLiteralDef::Deferred(
+                    @tool.ToolLiteral::Scalar("Json"),
+                  ),
+                }),
+              ]),
+            ],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[CanonicalCommitResult]),
               ),
+              doc: {
+                summary: "Record changes to the repository.",
+                description: "",
+                examples: [],
+              },
+              formatters: [
+                {
+                  name: "human",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+                {
+                  name: "porcelain",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+                {
+                  name: "json",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+              ],
+              default_formatter: "human",
+            }),
+            errors: match CanonicalCommitError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
             },
-          ),
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
         {
           name: "log",
           aliases: [],
-          doc: { summary: "Show commit logs.", description: "", examples: [] },
-          globals: { options: [], flags: [] },
+          doc: { summary: "Show commit logs.", description: "", examples: [], },
+          globals: { options: [], flags: [], },
           subcommands: [],
-          body: Some(
-            {
-              positionals: {
-                fixed: [],
-                tail: Some(
-                  {
-                    name: "paths",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    item_type: @tool.refine_path(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
-                      ),
-                      Some(@types.PathDirection::INPUT),
-                      Some(@types.PathKind::FILE),
-                      None,
-                      extensions=None,
-                    ),
-                    min: 0U,
-                    max: None,
-                    separator: Some("--"),
-                    verbatim: false,
-                    accepts_stdio: false,
-                  },
+          body: Some({
+            positionals: {
+              fixed: [],
+              tail: Some({
+                name: "paths",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                item_type: @tool.refine_path(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
+                  ),
+                  Some(@types.PathDirection::INPUT),
+                  Some(@types.PathKind::FILE),
+                  None,
+                  extensions=None,
                 ),
-              },
-              options: [
-                {
-                  long: "max-count",
-                  short: Some('\u{6e}'),
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
-                    @tool.refine_numeric(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[Int64]),
-                      ),
-                      Some("0"),
-                      Some("9223372036854775807"),
-                      None,
-                    ),
-                  ),
-                  default: None,
-                  required: false,
-                  env_var: None,
-                },
-                {
-                  long: "since",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
-                    @schema.into_schema_graph(
-                      (
-                        @schema.TypeTag::{  }
-                        : @schema.TypeTag[@schema.Datetime]
-                      ),
-                    ),
-                  ),
-                  default: None,
-                  required: false,
-                  env_var: None,
-                },
-                {
-                  long: "until",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
-                    @schema.into_schema_graph(
-                      (
-                        @schema.TypeTag::{  }
-                        : @schema.TypeTag[@schema.Datetime]
-                      ),
-                    ),
-                  ),
-                  default: None,
-                  required: false,
-                  env_var: None,
-                },
-                {
-                  long: "author",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::RepeatableList(
-                    {
-                      repetition: @toolCommon.Repetition::Delimited('\u{2c}'),
-                      item_type: @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                      ),
-                    },
-                  ),
-                  default: Some(
-                    @tool.literal_to_schema_value(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),
-                      ),
-                      @tool.ToolLiteral::List([]),
-                    ),
-                  ),
-                  required: false,
-                  env_var: None,
-                },
-                {
-                  long: "grep",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::RepeatableList(
-                    {
-                      repetition: @toolCommon.Repetition::Either('\u{2c}'),
-                      item_type: @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                      ),
-                    },
-                  ),
-                  default: Some(
-                    @tool.literal_to_schema_value(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),
-                      ),
-                      @tool.ToolLiteral::List([]),
-                    ),
-                  ),
-                  required: false,
-                  env_var: None,
-                },
-              ],
-              flags: [
-                {
-                  long: "all-match",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: false }
-                  ),
-                  env_var: None,
-                },
-                {
-                  long: "invert-grep",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: false }
-                  ),
-                  env_var: None,
-                },
-                {
-                  long: "oneline",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: false }
-                  ),
-                  env_var: None,
-                },
-                {
-                  long: "graph",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: false }
-                  ),
-                  env_var: None,
-                },
-              ],
-              constraints: [
-                @tool.ConstraintDef::AllOrNone(
-                  [
-                    @tool.RefDef::Present("all-match"),
-                    @tool.RefDef::Present("grep"),
-                  ],
-                ),
-              ],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: Some(
-                {
-                  type_: @schema.into_schema_graph(
-                    (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[Array[CanonicalLogEntry]]
-                    ),
-                  ),
-                  doc: {
-                    summary: "Show commit logs.",
-                    description: "",
-                    examples: [],
-                  },
-                  formatters: [
-                    {
-                      name: "oneline",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                    {
-                      name: "short",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                    {
-                      name: "medium",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                    {
-                      name: "full",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                  ],
-                  default_formatter: "medium",
-                },
-              ),
-              errors: match CanonicalLogError::error_cases() {
-                Ok(__golem_errors) => __golem_errors
-                Err(__golem_error) => raise  __golem_error
-              },
-              annotations: Some(
-                {
-                  read_only: true,
-                  destructive: true,
-                  idempotent: true,
-                  open_world: true,
-                },
-              ),
+                min: 0U,
+                max: None,
+                separator: Some("--"),
+                verbatim: false,
+                accepts_stdio: false,
+              }),
             },
-          ),
+            options: [
+              {
+                long: "max-count",
+                short: Some('\u{6e}'),
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @tool.refine_numeric(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[Int64]),
+                    ),
+                    Some("0"),
+                    Some("9223372036854775807"),
+                    None,
+                  ),
+                ),
+                default: None,
+                required: false,
+                env_var: None,
+              },
+              {
+                long: "since",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Datetime]),
+                  ),
+                ),
+                default: None,
+                required: false,
+                env_var: None,
+              },
+              {
+                long: "until",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Datetime]),
+                  ),
+                ),
+                default: None,
+                required: false,
+                env_var: None,
+              },
+              {
+                long: "author",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::RepeatableList({
+                  repetition: @toolCommon.Repetition::Delimited('\u{2c}'),
+                  item_type: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                }),
+                default: Some(
+                  @tool.literal_to_schema_value(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[Array[String]]),
+                    ),
+                    @tool.ToolLiteral::List([]),
+                  ),
+                ),
+                required: false,
+                env_var: None,
+              },
+              {
+                long: "grep",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::RepeatableList({
+                  repetition: @toolCommon.Repetition::Either('\u{2c}'),
+                  item_type: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                }),
+                default: Some(
+                  @tool.literal_to_schema_value(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[Array[String]]),
+                    ),
+                    @tool.ToolLiteral::List([]),
+                  ),
+                ),
+                required: false,
+                env_var: None,
+              },
+            ],
+            flags: [
+              {
+                long: "all-match",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: None,
+              },
+              {
+                long: "invert-grep",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: None,
+              },
+              {
+                long: "oneline",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: None,
+              },
+              {
+                long: "graph",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: None,
+              },
+            ],
+            constraints: [
+              @tool.ConstraintDef::AllOrNone([
+                @tool.RefDef::Present("all-match"),
+                @tool.RefDef::Present("grep"),
+              ]),
+            ],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (
+                  @schema.TypeTag::{ } :
+                  @schema.TypeTag[Array[CanonicalLogEntry]]),
+              ),
+              doc: {
+                summary: "Show commit logs.",
+                description: "",
+                examples: [],
+              },
+              formatters: [
+                {
+                  name: "oneline",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+                {
+                  name: "short",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+                {
+                  name: "medium",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+                {
+                  name: "full",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+              ],
+              default_formatter: "medium",
+            }),
+            errors: match CanonicalLogError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
+            },
+            annotations: Some({
+              read_only: true,
+              destructive: true,
+              idempotent: true,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
       ],
@@ -2241,7 +2112,7 @@ fn __golem_tool_def_prepare_CanonicalGit(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier :@tool.ToolDef = {
+    let carrier : @tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -2249,7 +2120,7 @@ fn __golem_tool_def_prepare_CanonicalGit(
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
+          doc: { summary: "", description: "", examples: [], },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -2281,12 +2152,12 @@ fn __golem_tool_def_prepare_CanonicalGit(
             long: "git-dir",
             short: None,
             aliases: [],
-            doc: { summary: "", description: "", examples: [] },
+            doc: { summary: "", description: "", examples: [], },
             value_name: None,
             shape: @tool.OptionShapeDef::Scalar(
               @tool.refine_path(
                 @schema.into_schema_graph(
-                  (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                  (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                 ),
                 None,
                 Some(@types.PathKind::DIRECTORY),
@@ -2298,7 +2169,7 @@ fn __golem_tool_def_prepare_CanonicalGit(
               @tool.literal_to_schema_value(
                 @tool.refine_path(
                   @schema.into_schema_graph(
-                    (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                   ),
                   None,
                   Some(@types.PathKind::DIRECTORY),
@@ -2315,21 +2186,19 @@ fn __golem_tool_def_prepare_CanonicalGit(
             long: "config",
             short: Some('\u{63}'),
             aliases: [],
-            doc: { summary: "", description: "", examples: [] },
+            doc: { summary: "", description: "", examples: [], },
             value_name: None,
-            shape: @tool.OptionShapeDef::RepeatableMap(
-              {
-                repetition: @toolCommon.Repetition::Repeated,
-                map_type: @schema.into_schema_graph(
-                  (@schema.TypeTag::{  } : @schema.TypeTag[Map[String, String]]),
-                ),
-                duplicate_key_policy: @toolCommon.DuplicateKeyPolicy::REJECT,
-              },
-            ),
+            shape: @tool.OptionShapeDef::RepeatableMap({
+              repetition: @toolCommon.Repetition::Repeated,
+              map_type: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[Map[String, String]]),
+              ),
+              duplicate_key_policy: @toolCommon.DuplicateKeyPolicy::REJECT,
+            }),
             default: Some(
               @tool.literal_to_schema_value(
                 @schema.into_schema_graph(
-                  (@schema.TypeTag::{  } : @schema.TypeTag[Map[String, String]]),
+                  (@schema.TypeTag::{ } : @schema.TypeTag[Map[String, String]]),
                 ),
                 @tool.ToolLiteral::Map([]),
               ),
@@ -2343,7 +2212,7 @@ fn __golem_tool_def_prepare_CanonicalGit(
             long: "verbose",
             short: Some('\u{76}'),
             aliases: [],
-            doc: { summary: "", description: "", examples: [] },
+            doc: { summary: "", description: "", examples: [], },
             shape: @toolCommon.FlagShape::CountFlag(Some(3U)),
             env_var: None,
           },
@@ -2351,22 +2220,21 @@ fn __golem_tool_def_prepare_CanonicalGit(
             long: "paginate",
             short: None,
             aliases: [],
-            doc: { summary: "", description: "", examples: [] },
-            shape: @toolCommon.FlagShape::BoolFlag(
-              { default: true, negatable: true }
-            ),
+            doc: { summary: "", description: "", examples: [], },
+            shape: @toolCommon.FlagShape::BoolFlag({
+              default: true,
+              negatable: true,
+            }),
             env_var: None,
           },
         ],
       },
       None,
-      Some(
-        {
-          summary: "Manage the set of tracked repositories.",
-          description: "",
-          examples: [],
-        },
-      ),
+      Some({
+        summary: "Manage the set of tracked repositories.",
+        description: "",
+        examples: [],
+      }),
       Some(["rmt"]),
       None,
     )
@@ -2379,12 +2247,12 @@ fn __golem_tool_def_prepare_CanonicalGit(
             long: "git-dir",
             short: None,
             aliases: [],
-            doc: { summary: "", description: "", examples: [] },
+            doc: { summary: "", description: "", examples: [], },
             value_name: None,
             shape: @tool.OptionShapeDef::Scalar(
               @tool.refine_path(
                 @schema.into_schema_graph(
-                  (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                  (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                 ),
                 None,
                 Some(@types.PathKind::DIRECTORY),
@@ -2396,7 +2264,7 @@ fn __golem_tool_def_prepare_CanonicalGit(
               @tool.literal_to_schema_value(
                 @tool.refine_path(
                   @schema.into_schema_graph(
-                    (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                   ),
                   None,
                   Some(@types.PathKind::DIRECTORY),
@@ -2415,20 +2283,18 @@ fn __golem_tool_def_prepare_CanonicalGit(
             long: "verbose",
             short: Some('\u{76}'),
             aliases: [],
-            doc: { summary: "", description: "", examples: [] },
+            doc: { summary: "", description: "", examples: [], },
             shape: @toolCommon.FlagShape::CountFlag(Some(3U)),
             env_var: None,
           },
         ],
       },
       None,
-      Some(
-        {
-          summary: "Stash changes in a dirty working directory.",
-          description: "",
-          examples: [],
-        },
-      ),
+      Some({
+        summary: "Stash changes in a dirty working directory.",
+        description: "",
+        examples: [],
+      }),
       None,
       None,
     )
@@ -2442,9 +2308,9 @@ fn __golem_tool_def_prepare_CanonicalGit(
 ///|
 ///
 fn __golem_tool_def_CanonicalGit() -> @tool.ToolDef {
-  try __golem_tool_def_prepare_CanonicalGit(
-    { options: [], flags: [] },
-    { options: [], flags: [] },
+  __golem_tool_def_prepare_CanonicalGit(
+    { options: [], flags: [], },
+    { options: [], flags: [], },
     None,
     None,
     None,
@@ -2465,9 +2331,8 @@ async fn __golem_tool_invoke_CanonicalGit(
   __golem_stderr : @tool.ProviderOutput?,
   __golem_context : @tool.InvocationContext,
 ) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
-  if __golem_command_path.length() > 0 && ["remote", "rmt"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() > 0 &&
+    ["remote", "rmt"].contains(__golem_command_path[0]) {
     return __golem_tool_invoke_CanonicalGit_subtree_1(
       __golem_command_path[1:].to_owned(),
       __golem_input,
@@ -2477,9 +2342,8 @@ async fn __golem_tool_invoke_CanonicalGit(
       __golem_context,
     )
   }
-  if __golem_command_path.length() > 0 && ["stash"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() > 0 &&
+    ["stash"].contains(__golem_command_path[0]) {
     return __golem_tool_invoke_CanonicalGit_subtree_2(
       __golem_command_path[1:].to_owned(),
       __golem_input,
@@ -2489,9 +2353,8 @@ async fn __golem_tool_invoke_CanonicalGit(
       __golem_context,
     )
   }
-  if __golem_command_path.length() == 1 && ["commit", "ci"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["commit", "ci"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -2534,7 +2397,7 @@ async fn __golem_tool_invoke_CanonicalGit(
         ),
       )
     }
-    let verbose :UInt32 = @schema.FromWire::read_wire(
+    let verbose : UInt32 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -2543,14 +2406,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command commit: failed decoding `verbose`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command commit: failed decoding `verbose`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let git_dir :@schema.Path = @schema.FromWire::read_wire(
+    let git_dir : @schema.Path = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -2559,14 +2421,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command commit: failed decoding `git-dir`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command commit: failed decoding `git-dir`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let paginate :Bool = @schema.FromWire::read_wire(
+    let paginate : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -2575,14 +2436,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command commit: failed decoding `paginate`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command commit: failed decoding `paginate`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let config :Map[String, String] = @schema.FromWire::read_wire(
+    let config : Map[String, String] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -2591,14 +2451,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command commit: failed decoding `config`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command commit: failed decoding `config`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let message :String = @schema.FromWire::read_wire(
+    let message : String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[4],
     ) catch {
@@ -2607,40 +2466,37 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command commit: failed decoding `message`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command commit: failed decoding `message`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let author :String? = (
+    let author : String? = try {
       match @schema.wire_node(__golem_reader, __golem_fields[5]) {
         @types.SchemaValueNode::OptionValue(None) => None
-        @types.SchemaValueNode::OptionValue(Some(__golem_child)) => {
+        @types.SchemaValueNode::OptionValue(Some(__golem_child)) =>
           Some(
             match @schema.wire_node(__golem_reader, __golem_child) {
               @types.SchemaValueNode::TextValue(value) => value.text
-              _ => raise  @schema.WireError::Invalid("expected text value")
+              _ => raise @schema.WireError::Invalid("expected text value")
             },
           )
-        }
-        _ => raise  @schema.WireError::Invalid("expected option value")
+        _ => raise @schema.WireError::Invalid("expected option value")
       }
-    ) catch {
+    } catch {
       __golem_error => {
         __golem_reader.abort()
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command commit: failed decoding `author`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command commit: failed decoding `author`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let amend :Bool = @schema.FromWire::read_wire(
+    let amend : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[7],
     ) catch {
@@ -2649,14 +2505,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command commit: failed decoding `amend`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command commit: failed decoding `amend`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let signoff :Bool = @schema.FromWire::read_wire(
+    let signoff : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[8],
     ) catch {
@@ -2665,14 +2520,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command commit: failed decoding `signoff`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command commit: failed decoding `signoff`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let reset_author :Bool = @schema.FromWire::read_wire(
+    let reset_author : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[9],
     ) catch {
@@ -2681,14 +2535,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command commit: failed decoding `reset-author`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command commit: failed decoding `reset-author`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let output :CanonicalGitOutputMode = @schema.FromWire::read_wire(
+    let output : CanonicalGitOutputMode = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[6],
     ) catch {
@@ -2697,87 +2550,74 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command commit: failed decoding `output`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command commit: failed decoding `output`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool canonical-git command commit: " + repr(__golem_error),
           ),
         )
-      }
     }
-    return match CanonicalGit::commit(
-      verbose,
-      git_dir,
-      paginate,
-      config,
-      message,
-      author,
-      amend,
-      signoff,
-      reset_author,
-      output,
-    ) {
-      Ok(__golem_value) => {
+    return match
+      CanonicalGit::commit(
+        verbose, git_dir, paginate, config, message, author, amend, signoff, reset_author,
+        output,
+      ) {
+      Ok(__golem_value) =>
         Ok(
           @tool.invocation_result_wire(__golem_value) catch {
-            @types.ToolError::InvalidResult(message) => {
+            @types.ToolError::InvalidResult(message) =>
               return Err(@types.ToolError::InvalidResult(message))
-            }
-            error => raise  error
+            error => raise error
           },
         )
-      }
-      Err(error) => {
+      Err(error) =>
         match error {
           NothingStaged => {
             let payload = @tool.encode_wire_result(()) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "nothing-staged", payload }),
+              @types.ToolError::CustomError({ name: "nothing-staged", payload, }),
             )
           }
           DirtyMerge => {
             let payload = @tool.encode_wire_result(()) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
-            Err(@types.ToolError::CustomError({ name: "dirty-merge", payload }))
+            Err(
+              @types.ToolError::CustomError({ name: "dirty-merge", payload, }),
+            )
           }
           BadAuthorFormat(author~) => {
             let payload = @tool.encode_wire_result(author) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError(
-                { name: "bad-author-format", payload }
-              ),
+              @types.ToolError::CustomError({
+                name: "bad-author-format",
+                payload,
+              }),
             )
           }
         }
-      }
     }
   }
-  if __golem_command_path.length() == 1 && ["log"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["log"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -2820,7 +2660,7 @@ async fn __golem_tool_invoke_CanonicalGit(
         ),
       )
     }
-    let max_count :Int64? = @schema.FromWire::read_wire(
+    let max_count : Int64? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -2829,14 +2669,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command log: failed decoding `max-count`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command log: failed decoding `max-count`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let since :@schema.Datetime? = @schema.FromWire::read_wire(
+    let since : @schema.Datetime? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -2845,14 +2684,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command log: failed decoding `since`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command log: failed decoding `since`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let until :@schema.Datetime? = @schema.FromWire::read_wire(
+    let until : @schema.Datetime? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -2861,14 +2699,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command log: failed decoding `until`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command log: failed decoding `until`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let author :Array[String] = @schema.FromWire::read_wire(
+    let author : Array[String] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[4],
     ) catch {
@@ -2877,14 +2714,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command log: failed decoding `author`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command log: failed decoding `author`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let grep :Array[String] = @schema.FromWire::read_wire(
+    let grep : Array[String] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[5],
     ) catch {
@@ -2893,14 +2729,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command log: failed decoding `grep`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command log: failed decoding `grep`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let all_match :Bool = @schema.FromWire::read_wire(
+    let all_match : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[6],
     ) catch {
@@ -2909,14 +2744,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command log: failed decoding `all-match`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command log: failed decoding `all-match`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let invert_grep :Bool = @schema.FromWire::read_wire(
+    let invert_grep : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[7],
     ) catch {
@@ -2925,14 +2759,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command log: failed decoding `invert-grep`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command log: failed decoding `invert-grep`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let oneline :Bool = @schema.FromWire::read_wire(
+    let oneline : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[8],
     ) catch {
@@ -2941,14 +2774,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command log: failed decoding `oneline`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command log: failed decoding `oneline`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let graph :Bool = @schema.FromWire::read_wire(
+    let graph : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[9],
     ) catch {
@@ -2957,14 +2789,13 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command log: failed decoding `graph`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command log: failed decoding `graph`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let paths :Array[@schema.Path] = @schema.FromWire::read_wire(
+    let paths : Array[@schema.Path] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -2973,73 +2804,60 @@ async fn __golem_tool_invoke_CanonicalGit(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-git command log: failed decoding `paths`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-git command log: failed decoding `paths`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool canonical-git command log: " + repr(__golem_error),
           ),
         )
-      }
     }
-    return match CanonicalGit::log(
-      max_count,
-      since,
-      until,
-      author,
-      grep,
-      all_match,
-      invert_grep,
-      oneline,
-      graph,
-      paths,
-    ) {
-      Ok(__golem_value) => {
+    return match
+      CanonicalGit::log(
+        max_count, since, until, author, grep, all_match, invert_grep, oneline, graph,
+        paths,
+      ) {
+      Ok(__golem_value) =>
         Ok(
           @tool.invocation_result_wire(__golem_value) catch {
-            @types.ToolError::InvalidResult(message) => {
+            @types.ToolError::InvalidResult(message) =>
               return Err(@types.ToolError::InvalidResult(message))
-            }
-            error => raise  error
+            error => raise error
           },
         )
-      }
-      Err(error) => {
+      Err(error) =>
         match error {
           BadRevision => {
             let payload = @tool.encode_wire_result(()) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "bad-revision", payload }),
+              @types.ToolError::CustomError({ name: "bad-revision", payload, }),
             )
           }
           NotARepository => {
             let payload = @tool.encode_wire_result(()) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError(
-                { name: "not-a-repository", payload }
-              ),
+              @types.ToolError::CustomError({
+                name: "not-a-repository",
+                payload,
+              }),
             )
           }
         }
-      }
     }
   }
   @tool.reject_wire_invocation(
@@ -3060,9 +2878,8 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
   __golem_stderr : @tool.ProviderOutput?,
   __golem_context : @tool.InvocationContext,
 ) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
-  if __golem_command_path.length() == 1 && ["add"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["add"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -3105,7 +2922,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         ),
       )
     }
-    let verbose :UInt32 = @schema.FromWire::read_wire(
+    let verbose : UInt32 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -3114,32 +2931,30 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `verbose`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `verbose`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let name :String = (
+    let name : String = try {
       match @schema.wire_node(__golem_reader, __golem_fields[4]) {
         @types.SchemaValueNode::TextValue(value) => value.text
-        _ => raise  @schema.WireError::Invalid("expected text value")
+        _ => raise @schema.WireError::Invalid("expected text value")
       }
-    ) catch {
+    } catch {
       __golem_error => {
         __golem_reader.abort()
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `name`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `name`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let url :@schema.Url = @schema.FromWire::read_wire(
+    let url : @schema.Url = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[5],
     ) catch {
@@ -3148,14 +2963,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `url`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `url`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let track :Array[String] = @schema.FromWire::read_wire(
+    let track : Array[String] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[6],
     ) catch {
@@ -3164,14 +2978,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `track`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `track`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let master :String? = @schema.FromWire::read_wire(
+    let master : String? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[7],
     ) catch {
@@ -3180,14 +2993,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `master`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `master`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let tags :Bool = @schema.FromWire::read_wire(
+    let tags : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[8],
     ) catch {
@@ -3196,14 +3008,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `tags`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `tags`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let fetch :Bool = @schema.FromWire::read_wire(
+    let fetch : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[9],
     ) catch {
@@ -3212,14 +3023,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `fetch`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `fetch`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let __golem_unused_0 :@schema.Path = @schema.FromWire::read_wire(
+    let __golem_unused_0 : @schema.Path = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -3231,7 +3041,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         )
       }
     }
-    let __golem_unused_1 :Map[String, String] = @schema.FromWire::read_wire(
+    let __golem_unused_1 : Map[String, String] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -3243,7 +3053,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         )
       }
     }
-    let __golem_unused_3 :Bool = @schema.FromWire::read_wire(
+    let __golem_unused_3 : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -3256,48 +3066,37 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool remote command add: " + repr(__golem_error),
           ),
         )
-      }
     }
     @schema.release_wire(__golem_unused_0)
     @schema.release_wire(__golem_unused_1)
     @schema.release_wire(__golem_unused_3)
-    return match CanonicalRemote::add(
-      verbose,
-      name,
-      url,
-      track,
-      master,
-      tags,
-      fetch,
-    ) {
+    return match
+      CanonicalRemote::add(verbose, name, url, track, master, tags, fetch) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           NoSuchRemote(name~) => {
             let payload = @tool.encode_wire_result(name) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "no-such-remote", payload }),
+              @types.ToolError::CustomError({ name: "no-such-remote", payload, }),
             )
           }
         }
-      }
     }
   }
-  if __golem_command_path.length() == 1 && ["remove", "rm"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["remove", "rm"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -3340,25 +3139,24 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         ),
       )
     }
-    let name :String = (
+    let name : String = try {
       match @schema.wire_node(__golem_reader, __golem_fields[4]) {
         @types.SchemaValueNode::TextValue(value) => value.text
-        _ => raise  @schema.WireError::Invalid("expected text value")
+        _ => raise @schema.WireError::Invalid("expected text value")
       }
-    ) catch {
+    } catch {
       __golem_error => {
         __golem_reader.abort()
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command remove: failed decoding `name`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command remove: failed decoding `name`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let __golem_unused_0 :@schema.Path = @schema.FromWire::read_wire(
+    let __golem_unused_0 : @schema.Path = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -3370,7 +3168,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         )
       }
     }
-    let __golem_unused_1 :Map[String, String] = @schema.FromWire::read_wire(
+    let __golem_unused_1 : Map[String, String] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -3382,7 +3180,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         )
       }
     }
-    let __golem_unused_2 :UInt32 = @schema.FromWire::read_wire(
+    let __golem_unused_2 : UInt32 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -3394,7 +3192,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         )
       }
     }
-    let __golem_unused_3 :Bool = @schema.FromWire::read_wire(
+    let __golem_unused_3 : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -3407,14 +3205,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool remote command remove: " + repr(__golem_error),
           ),
         )
-      }
     }
     @schema.release_wire(__golem_unused_0)
     @schema.release_wire(__golem_unused_1)
@@ -3422,26 +3219,23 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
     @schema.release_wire(__golem_unused_3)
     return match CanonicalRemote::remove(name) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           NoSuchRemote(name~) => {
             let payload = @tool.encode_wire_result(name) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "no-such-remote", payload }),
+              @types.ToolError::CustomError({ name: "no-such-remote", payload, }),
             )
           }
         }
-      }
     }
   }
-  if __golem_command_path.length() == 1 && ["set-url"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["set-url"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -3484,7 +3278,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         ),
       )
     }
-    let name :String = @schema.FromWire::read_wire(
+    let name : String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[4],
     ) catch {
@@ -3493,14 +3287,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `name`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `name`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let newurl :@schema.Url = @schema.FromWire::read_wire(
+    let newurl : @schema.Url = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[5],
     ) catch {
@@ -3509,14 +3302,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `newurl`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `newurl`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let oldurl :@schema.Url? = @schema.FromWire::read_wire(
+    let oldurl : @schema.Url? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[6],
     ) catch {
@@ -3525,14 +3317,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `oldurl`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `oldurl`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let push :Bool = @schema.FromWire::read_wire(
+    let push : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[7],
     ) catch {
@@ -3541,14 +3332,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `push`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `push`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let add :Bool = @schema.FromWire::read_wire(
+    let add : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[8],
     ) catch {
@@ -3557,14 +3347,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `add`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `add`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let delete :Bool = @schema.FromWire::read_wire(
+    let delete : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[9],
     ) catch {
@@ -3573,14 +3362,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `delete`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `delete`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let __golem_unused_0 :@schema.Path = @schema.FromWire::read_wire(
+    let __golem_unused_0 : @schema.Path = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -3592,7 +3380,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         )
       }
     }
-    let __golem_unused_1 :Map[String, String] = @schema.FromWire::read_wire(
+    let __golem_unused_1 : Map[String, String] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -3604,7 +3392,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         )
       }
     }
-    let __golem_unused_2 :UInt32 = @schema.FromWire::read_wire(
+    let __golem_unused_2 : UInt32 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -3616,7 +3404,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
         )
       }
     }
-    let __golem_unused_3 :Bool = @schema.FromWire::read_wire(
+    let __golem_unused_3 : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -3629,41 +3417,32 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_1(
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool remote command set-url: " + repr(__golem_error),
           ),
         )
-      }
     }
     @schema.release_wire(__golem_unused_0)
     @schema.release_wire(__golem_unused_1)
     @schema.release_wire(__golem_unused_2)
     @schema.release_wire(__golem_unused_3)
-    return match CanonicalRemote::set_url(
-      name,
-      newurl,
-      oldurl,
-      push,
-      add,
-      delete,
-    ) {
+    return match
+      CanonicalRemote::set_url(name, newurl, oldurl, push, add, delete) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           Failed(__golem_payload) => {
             let payload = @tool.encode_wire_result(__golem_payload) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
-            Err(@types.ToolError::CustomError({ name: "failed", payload }))
+            Err(@types.ToolError::CustomError({ name: "failed", payload, }))
           }
         }
-      }
     }
   }
   @tool.reject_wire_invocation(
@@ -3727,7 +3506,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         ),
       )
     }
-    let verbose :UInt32 = @schema.FromWire::read_wire(
+    let verbose : UInt32 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -3736,14 +3515,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command stash: failed decoding `verbose`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command stash: failed decoding `verbose`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let message :String = @schema.FromWire::read_wire(
+    let message : String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -3752,14 +3530,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command stash: failed decoding `message`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command stash: failed decoding `message`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let keep_index :Bool = @schema.FromWire::read_wire(
+    let keep_index : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -3768,14 +3545,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command stash: failed decoding `keep-index`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command stash: failed decoding `keep-index`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let __golem_unused_0 :@schema.Path = @schema.FromWire::read_wire(
+    let __golem_unused_0 : @schema.Path = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -3788,38 +3564,34 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool stash command stash: " + repr(__golem_error),
           ),
         )
-      }
     }
     @schema.release_wire(__golem_unused_0)
     return match CanonicalStash::stash(verbose, message, keep_index) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           NoSuchStash(name~) => {
             let payload = @tool.encode_wire_result(name) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "no-such-stash", payload }),
+              @types.ToolError::CustomError({ name: "no-such-stash", payload, }),
             )
           }
         }
-      }
     }
   }
-  if __golem_command_path.length() == 1 && ["pop"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["pop"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -3862,7 +3634,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         ),
       )
     }
-    let name :String? = @schema.FromWire::read_wire(
+    let name : String? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -3871,14 +3643,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command pop: failed decoding `name`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command pop: failed decoding `name`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let index :UInt32? = @schema.FromWire::read_wire(
+    let index : UInt32? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -3887,14 +3658,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command pop: failed decoding `index`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command pop: failed decoding `index`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let __golem_unused_0 :@schema.Path = @schema.FromWire::read_wire(
+    let __golem_unused_0 : @schema.Path = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -3906,7 +3676,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         )
       }
     }
-    let __golem_unused_1 :UInt32 = @schema.FromWire::read_wire(
+    let __golem_unused_1 : UInt32 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -3919,39 +3689,35 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool stash command pop: " + repr(__golem_error),
           ),
         )
-      }
     }
     @schema.release_wire(__golem_unused_0)
     @schema.release_wire(__golem_unused_1)
     return match CanonicalStash::pop(name, index) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           NoSuchStash(name~) => {
             let payload = @tool.encode_wire_result(name) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "no-such-stash", payload }),
+              @types.ToolError::CustomError({ name: "no-such-stash", payload, }),
             )
           }
         }
-      }
     }
   }
-  if __golem_command_path.length() == 1 && ["apply"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["apply"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -3994,7 +3760,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         ),
       )
     }
-    let name :String? = @schema.FromWire::read_wire(
+    let name : String? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -4003,14 +3769,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command apply: failed decoding `name`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command apply: failed decoding `name`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let index :UInt32? = @schema.FromWire::read_wire(
+    let index : UInt32? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -4019,14 +3784,13 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command apply: failed decoding `index`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command apply: failed decoding `index`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let __golem_unused_0 :@schema.Path = @schema.FromWire::read_wire(
+    let __golem_unused_0 : @schema.Path = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -4038,7 +3802,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
         )
       }
     }
-    let __golem_unused_1 :UInt32 = @schema.FromWire::read_wire(
+    let __golem_unused_1 : UInt32 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -4051,34 +3815,31 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool stash command apply: " + repr(__golem_error),
           ),
         )
-      }
     }
     @schema.release_wire(__golem_unused_0)
     @schema.release_wire(__golem_unused_1)
     return match CanonicalStash::apply(name, index) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           NoSuchStash(name~) => {
             let payload = @tool.encode_wire_result(name) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "no-such-stash", payload }),
+              @types.ToolError::CustomError({ name: "no-such-stash", payload, }),
             )
           }
         }
-      }
     }
   }
   @tool.reject_wire_invocation(
@@ -4092,7 +3853,7 @@ async fn __golem_tool_invoke_CanonicalGit_subtree_2(
 ///
 fn __golem_tool_def_raw_CanonicalRemote() -> @tool.ToolDef {
   try {
-    let def :@tool.ToolDef = {
+    let def : @tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -4105,7 +3866,7 @@ fn __golem_tool_def_raw_CanonicalRemote() -> @tool.ToolDef {
             description: "",
             examples: [],
           },
-          globals: { options: [], flags: [] },
+          globals: { options: [], flags: [], },
           subcommands: [1, 2, 3],
           body: None,
           http: None,
@@ -4113,7 +3874,7 @@ fn __golem_tool_def_raw_CanonicalRemote() -> @tool.ToolDef {
         {
           name: "add",
           aliases: [],
-          doc: { summary: "Add a remote.", description: "", examples: [] },
+          doc: { summary: "Add a remote.", description: "", examples: [], },
           globals: {
             options: [],
             flags: [
@@ -4121,185 +3882,177 @@ fn __golem_tool_def_raw_CanonicalRemote() -> @tool.ToolDef {
                 long: "verbose",
                 short: None,
                 aliases: [],
-                doc: { summary: "", description: "", examples: [] },
+                doc: { summary: "", description: "", examples: [], },
                 shape: @toolCommon.FlagShape::CountFlag(Some(3U)),
                 env_var: None,
               },
             ],
           },
           subcommands: [],
-          body: Some(
-            {
-              positionals: {
-                fixed: [
-                  {
-                    name: "name",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @tool.refine_text(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                      ),
-                      Some("^[a-zA-Z][a-zA-Z0-9_-]*$"),
-                      None,
-                      None,
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                  {
-                    name: "url",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @tool.refine_url(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Url]),
-                      ),
-                      Some(["https"]),
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                ],
-                tail: None,
-              },
-              options: [
+          body: Some({
+            positionals: {
+              fixed: [
                 {
-                  long: "track",
-                  short: Some('\u{74}'),
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
+                  name: "name",
+                  doc: { summary: "", description: "", examples: [], },
                   value_name: None,
-                  shape: @tool.OptionShapeDef::RepeatableList(
-                    {
-                      repetition: @toolCommon.Repetition::Repeated,
-                      item_type: @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                      ),
-                    },
-                  ),
-                  default: Some(
-                    @tool.literal_to_schema_value(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),
-                      ),
-                      @tool.ToolLiteral::List([]),
-                    ),
-                  ),
-                  required: false,
-                  env_var: None,
-                },
-                {
-                  long: "master",
-                  short: Some('\u{6d}'),
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
+                  type_: @tool.refine_text(
                     @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                      (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                     ),
+                    Some("^[a-zA-Z][a-zA-Z0-9_-]*$"),
+                    None,
+                    None,
                   ),
                   default: None,
-                  required: false,
-                  env_var: None,
+                  required: true,
+                  accepts_stdio: false,
+                },
+                {
+                  name: "url",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
+                  type_: @tool.refine_url(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Url]),
+                    ),
+                    Some(["https"]),
+                  ),
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
               ],
-              flags: [
-                {
-                  long: "tags",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: true, negatable: true }
-                  ),
-                  env_var: None,
-                },
-                {
-                  long: "fetch",
-                  short: Some('\u{66}'),
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: false }
-                  ),
-                  env_var: None,
-                },
-              ],
-              constraints: [],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: None,
-              errors: match CanonicalRemoteError::error_cases() {
-                Ok(__golem_errors) => __golem_errors
-                Err(__golem_error) => raise  __golem_error
-              },
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: false,
-                  idempotent: false,
-                  open_world: true,
-                },
-              ),
+              tail: None,
             },
-          ),
+            options: [
+              {
+                long: "track",
+                short: Some('\u{74}'),
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::RepeatableList({
+                  repetition: @toolCommon.Repetition::Repeated,
+                  item_type: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                }),
+                default: Some(
+                  @tool.literal_to_schema_value(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[Array[String]]),
+                    ),
+                    @tool.ToolLiteral::List([]),
+                  ),
+                ),
+                required: false,
+                env_var: None,
+              },
+              {
+                long: "master",
+                short: Some('\u{6d}'),
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                ),
+                default: None,
+                required: false,
+                env_var: None,
+              },
+            ],
+            flags: [
+              {
+                long: "tags",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: true,
+                  negatable: true,
+                }),
+                env_var: None,
+              },
+              {
+                long: "fetch",
+                short: Some('\u{66}'),
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: None,
+              },
+            ],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: match CanonicalRemoteError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
+            },
+            annotations: Some({
+              read_only: false,
+              destructive: false,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
         {
           name: "remove",
           aliases: ["rm"],
-          doc: { summary: "Remove a remote.", description: "", examples: [] },
-          globals: { options: [], flags: [] },
+          doc: { summary: "Remove a remote.", description: "", examples: [], },
+          globals: { options: [], flags: [], },
           subcommands: [],
-          body: Some(
-            {
-              positionals: {
-                fixed: [
-                  {
-                    name: "name",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @tool.refine_text(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                      ),
-                      Some("^[a-zA-Z][a-zA-Z0-9_-]*$"),
-                      None,
-                      None,
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                ],
-                tail: None,
-              },
-              options: [],
-              flags: [],
-              constraints: [],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: None,
-              errors: match CanonicalRemoteError::error_cases() {
-                Ok(__golem_errors) => __golem_errors
-                Err(__golem_error) => raise  __golem_error
-              },
-              annotations: Some(
+          body: Some({
+            positionals: {
+              fixed: [
                 {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: true,
-                  open_world: true,
+                  name: "name",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
+                  type_: @tool.refine_text(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                    ),
+                    Some("^[a-zA-Z][a-zA-Z0-9_-]*$"),
+                    None,
+                    None,
+                  ),
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
-              ),
+              ],
+              tail: None,
             },
-          ),
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: match CanonicalRemoteError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
+            },
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: true,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
         {
@@ -4310,113 +4063,110 @@ fn __golem_tool_def_raw_CanonicalRemote() -> @tool.ToolDef {
             description: "",
             examples: [],
           },
-          globals: { options: [], flags: [] },
+          globals: { options: [], flags: [], },
           subcommands: [],
-          body: Some(
-            {
-              positionals: {
-                fixed: [
-                  {
-                    name: "name",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                  {
-                    name: "newurl",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @tool.refine_url(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Url]),
-                      ),
-                      Some(["https"]),
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                  {
-                    name: "oldurl",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @tool.refine_url(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Url]),
-                      ),
-                      Some(["https"]),
-                    ),
-                    default: None,
-                    required: false,
-                    accepts_stdio: false,
-                  },
-                ],
-                tail: None,
-              },
-              options: [],
-              flags: [
+          body: Some({
+            positionals: {
+              fixed: [
                 {
-                  long: "push",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: false }
+                  name: "name",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
+                  type_: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                   ),
-                  env_var: None,
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
                 {
-                  long: "add",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: false }
+                  name: "newurl",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
+                  type_: @tool.refine_url(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Url]),
+                    ),
+                    Some(["https"]),
                   ),
-                  env_var: None,
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
                 {
-                  long: "delete",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: false }
+                  name: "oldurl",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
+                  type_: @tool.refine_url(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Url]),
+                    ),
+                    Some(["https"]),
                   ),
-                  env_var: None,
+                  default: None,
+                  required: false,
+                  accepts_stdio: false,
                 },
               ],
-              constraints: [
-                @tool.ConstraintDef::MutexGroups(
-                  [
-                    { refs: [@tool.RefDef::Present("add")], },
-                    { refs: [@tool.RefDef::Present("delete")], },
-                  ],
-                ),
-              ],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: None,
-              errors: match CanonicalSetUrlError::error_cases() {
-                Ok(__golem_errors) => __golem_errors
-                Err(__golem_error) => raise  __golem_error
-              },
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
-                },
-              ),
+              tail: None,
             },
-          ),
+            options: [],
+            flags: [
+              {
+                long: "push",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: None,
+              },
+              {
+                long: "add",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: None,
+              },
+              {
+                long: "delete",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: None,
+              },
+            ],
+            constraints: [
+              @tool.ConstraintDef::MutexGroups([
+                { refs: [@tool.RefDef::Present("add")], },
+                { refs: [@tool.RefDef::Present("delete")], },
+              ]),
+            ],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: match CanonicalSetUrlError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
+            },
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
       ],
@@ -4438,7 +4188,7 @@ fn __golem_tool_def_prepare_CanonicalRemote(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier :@tool.ToolDef = {
+    let carrier : @tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -4446,7 +4196,7 @@ fn __golem_tool_def_prepare_CanonicalRemote(
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
+          doc: { summary: "", description: "", examples: [], },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -4475,9 +4225,9 @@ fn __golem_tool_def_prepare_CanonicalRemote(
 ///|
 ///
 fn __golem_tool_def_CanonicalRemote() -> @tool.ToolDef {
-  try __golem_tool_def_prepare_CanonicalRemote(
-    { options: [], flags: [] },
-    { options: [], flags: [] },
+  __golem_tool_def_prepare_CanonicalRemote(
+    { options: [], flags: [], },
+    { options: [], flags: [], },
     None,
     None,
     None,
@@ -4498,9 +4248,8 @@ async fn __golem_tool_invoke_CanonicalRemote(
   __golem_stderr : @tool.ProviderOutput?,
   __golem_context : @tool.InvocationContext,
 ) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
-  if __golem_command_path.length() == 1 && ["add"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["add"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -4543,7 +4292,7 @@ async fn __golem_tool_invoke_CanonicalRemote(
         ),
       )
     }
-    let verbose :UInt32 = @schema.FromWire::read_wire(
+    let verbose : UInt32 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -4552,32 +4301,30 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `verbose`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `verbose`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let name :String = (
+    let name : String = try {
       match @schema.wire_node(__golem_reader, __golem_fields[1]) {
         @types.SchemaValueNode::TextValue(value) => value.text
-        _ => raise  @schema.WireError::Invalid("expected text value")
+        _ => raise @schema.WireError::Invalid("expected text value")
       }
-    ) catch {
+    } catch {
       __golem_error => {
         __golem_reader.abort()
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `name`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `name`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let url :@schema.Url = @schema.FromWire::read_wire(
+    let url : @schema.Url = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -4586,14 +4333,13 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `url`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `url`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let track :Array[String] = @schema.FromWire::read_wire(
+    let track : Array[String] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -4602,14 +4348,13 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `track`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `track`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let master :String? = @schema.FromWire::read_wire(
+    let master : String? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[4],
     ) catch {
@@ -4618,14 +4363,13 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `master`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `master`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let tags :Bool = @schema.FromWire::read_wire(
+    let tags : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[5],
     ) catch {
@@ -4634,14 +4378,13 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `tags`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `tags`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let fetch :Bool = @schema.FromWire::read_wire(
+    let fetch : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[6],
     ) catch {
@@ -4650,53 +4393,41 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command add: failed decoding `fetch`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command add: failed decoding `fetch`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool remote command add: " + repr(__golem_error),
           ),
         )
-      }
     }
-    return match CanonicalRemote::add(
-      verbose,
-      name,
-      url,
-      track,
-      master,
-      tags,
-      fetch,
-    ) {
+    return match
+      CanonicalRemote::add(verbose, name, url, track, master, tags, fetch) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           NoSuchRemote(name~) => {
             let payload = @tool.encode_wire_result(name) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "no-such-remote", payload }),
+              @types.ToolError::CustomError({ name: "no-such-remote", payload, }),
             )
           }
         }
-      }
     }
   }
-  if __golem_command_path.length() == 1 && ["remove", "rm"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["remove", "rm"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -4739,56 +4470,51 @@ async fn __golem_tool_invoke_CanonicalRemote(
         ),
       )
     }
-    let name :String = (
+    let name : String = try {
       match @schema.wire_node(__golem_reader, __golem_fields[0]) {
         @types.SchemaValueNode::TextValue(value) => value.text
-        _ => raise  @schema.WireError::Invalid("expected text value")
+        _ => raise @schema.WireError::Invalid("expected text value")
       }
-    ) catch {
+    } catch {
       __golem_error => {
         __golem_reader.abort()
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command remove: failed decoding `name`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command remove: failed decoding `name`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool remote command remove: " + repr(__golem_error),
           ),
         )
-      }
     }
     return match CanonicalRemote::remove(name) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           NoSuchRemote(name~) => {
             let payload = @tool.encode_wire_result(name) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "no-such-remote", payload }),
+              @types.ToolError::CustomError({ name: "no-such-remote", payload, }),
             )
           }
         }
-      }
     }
   }
-  if __golem_command_path.length() == 1 && ["set-url"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["set-url"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -4831,7 +4557,7 @@ async fn __golem_tool_invoke_CanonicalRemote(
         ),
       )
     }
-    let name :String = @schema.FromWire::read_wire(
+    let name : String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -4840,14 +4566,13 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `name`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `name`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let newurl :@schema.Url = @schema.FromWire::read_wire(
+    let newurl : @schema.Url = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -4856,14 +4581,13 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `newurl`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `newurl`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let oldurl :@schema.Url? = @schema.FromWire::read_wire(
+    let oldurl : @schema.Url? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -4872,14 +4596,13 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `oldurl`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `oldurl`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let push :Bool = @schema.FromWire::read_wire(
+    let push : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -4888,14 +4611,13 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `push`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `push`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let add :Bool = @schema.FromWire::read_wire(
+    let add : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[4],
     ) catch {
@@ -4904,14 +4626,13 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `add`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `add`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let delete :Bool = @schema.FromWire::read_wire(
+    let delete : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[5],
     ) catch {
@@ -4920,45 +4641,35 @@ async fn __golem_tool_invoke_CanonicalRemote(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool remote command set-url: failed decoding `delete`: " + repr(
-              __golem_error,
-            ),
+            "tool remote command set-url: failed decoding `delete`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool remote command set-url: " + repr(__golem_error),
           ),
         )
-      }
     }
-    return match CanonicalRemote::set_url(
-      name,
-      newurl,
-      oldurl,
-      push,
-      add,
-      delete,
-    ) {
+    return match
+      CanonicalRemote::set_url(name, newurl, oldurl, push, add, delete) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           Failed(__golem_payload) => {
             let payload = @tool.encode_wire_result(__golem_payload) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
-            Err(@types.ToolError::CustomError({ name: "failed", payload }))
+            Err(@types.ToolError::CustomError({ name: "failed", payload, }))
           }
         }
-      }
     }
   }
   @tool.reject_wire_invocation(
@@ -4972,7 +4683,7 @@ async fn __golem_tool_invoke_CanonicalRemote(
 ///
 fn __golem_tool_def_raw_CanonicalStash() -> @tool.ToolDef {
   try {
-    let def :@tool.ToolDef = {
+    let def : @tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -4992,64 +4703,61 @@ fn __golem_tool_def_raw_CanonicalStash() -> @tool.ToolDef {
                 long: "verbose",
                 short: None,
                 aliases: [],
-                doc: { summary: "", description: "", examples: [] },
+                doc: { summary: "", description: "", examples: [], },
                 shape: @toolCommon.FlagShape::CountFlag(Some(3U)),
                 env_var: None,
               },
             ],
           },
           subcommands: [1, 2],
-          body: Some(
-            {
-              positionals: { fixed: [], tail: None },
-              options: [
-                {
-                  long: "message",
-                  short: Some('\u{6d}'),
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
-                    @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
+          body: Some({
+            positionals: { fixed: [], tail: None, },
+            options: [
+              {
+                long: "message",
+                short: Some('\u{6d}'),
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                   ),
-                  default: None,
-                  required: true,
-                  env_var: None,
-                },
-              ],
-              flags: [
-                {
-                  long: "keep-index",
-                  short: Some('\u{6b}'),
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  shape: @toolCommon.FlagShape::BoolFlag(
-                    { default: false, negatable: false }
-                  ),
-                  env_var: None,
-                },
-              ],
-              constraints: [],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: None,
-              errors: match CanonicalStashError::error_cases() {
-                Ok(__golem_errors) => __golem_errors
-                Err(__golem_error) => raise  __golem_error
+                ),
+                default: None,
+                required: true,
+                env_var: None,
               },
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
-                },
-              ),
+            ],
+            flags: [
+              {
+                long: "keep-index",
+                short: Some('\u{6b}'),
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: None,
+              },
+            ],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: match CanonicalStashError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
             },
-          ),
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
         {
@@ -5060,63 +4768,59 @@ fn __golem_tool_def_raw_CanonicalStash() -> @tool.ToolDef {
             description: "",
             examples: [],
           },
-          globals: { options: [], flags: [] },
+          globals: { options: [], flags: [], },
           subcommands: [],
-          body: Some(
-            {
-              positionals: {
-                fixed: [
-                  {
-                    name: "name",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
-                    default: None,
-                    required: false,
-                    accepts_stdio: false,
-                  },
-                ],
-                tail: None,
-              },
-              options: [
+          body: Some({
+            positionals: {
+              fixed: [
                 {
-                  long: "index",
-                  short: Some('\u{69}'),
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
+                  name: "name",
+                  doc: { summary: "", description: "", examples: [], },
                   value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
-                    @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[UInt32]),
-                    ),
+                  type_: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                   ),
                   default: None,
                   required: false,
-                  env_var: None,
+                  accepts_stdio: false,
                 },
               ],
-              flags: [],
-              constraints: [],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: None,
-              errors: match CanonicalStashError::error_cases() {
-                Ok(__golem_errors) => __golem_errors
-                Err(__golem_error) => raise  __golem_error
-              },
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
-                },
-              ),
+              tail: None,
             },
-          ),
+            options: [
+              {
+                long: "index",
+                short: Some('\u{69}'),
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[UInt32]),
+                  ),
+                ),
+                default: None,
+                required: false,
+                env_var: None,
+              },
+            ],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: match CanonicalStashError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
+            },
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
         {
@@ -5127,63 +4831,59 @@ fn __golem_tool_def_raw_CanonicalStash() -> @tool.ToolDef {
             description: "",
             examples: [],
           },
-          globals: { options: [], flags: [] },
+          globals: { options: [], flags: [], },
           subcommands: [],
-          body: Some(
-            {
-              positionals: {
-                fixed: [
-                  {
-                    name: "name",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
-                    default: None,
-                    required: false,
-                    accepts_stdio: false,
-                  },
-                ],
-                tail: None,
-              },
-              options: [
+          body: Some({
+            positionals: {
+              fixed: [
                 {
-                  long: "index",
-                  short: Some('\u{69}'),
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
+                  name: "name",
+                  doc: { summary: "", description: "", examples: [], },
                   value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
-                    @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[UInt32]),
-                    ),
+                  type_: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                   ),
                   default: None,
                   required: false,
-                  env_var: None,
+                  accepts_stdio: false,
                 },
               ],
-              flags: [],
-              constraints: [],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: None,
-              errors: match CanonicalStashError::error_cases() {
-                Ok(__golem_errors) => __golem_errors
-                Err(__golem_error) => raise  __golem_error
-              },
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
-                },
-              ),
+              tail: None,
             },
-          ),
+            options: [
+              {
+                long: "index",
+                short: Some('\u{69}'),
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[UInt32]),
+                  ),
+                ),
+                default: None,
+                required: false,
+                env_var: None,
+              },
+            ],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: match CanonicalStashError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
+            },
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
       ],
@@ -5205,7 +4905,7 @@ fn __golem_tool_def_prepare_CanonicalStash(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier :@tool.ToolDef = {
+    let carrier : @tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -5213,7 +4913,7 @@ fn __golem_tool_def_prepare_CanonicalStash(
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
+          doc: { summary: "", description: "", examples: [], },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -5242,9 +4942,9 @@ fn __golem_tool_def_prepare_CanonicalStash(
 ///|
 ///
 fn __golem_tool_def_CanonicalStash() -> @tool.ToolDef {
-  try __golem_tool_def_prepare_CanonicalStash(
-    { options: [], flags: [] },
-    { options: [], flags: [] },
+  __golem_tool_def_prepare_CanonicalStash(
+    { options: [], flags: [], },
+    { options: [], flags: [], },
     None,
     None,
     None,
@@ -5308,7 +5008,7 @@ async fn __golem_tool_invoke_CanonicalStash(
         ),
       )
     }
-    let verbose :UInt32 = @schema.FromWire::read_wire(
+    let verbose : UInt32 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -5317,14 +5017,13 @@ async fn __golem_tool_invoke_CanonicalStash(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command stash: failed decoding `verbose`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command stash: failed decoding `verbose`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let message :String = @schema.FromWire::read_wire(
+    let message : String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -5333,14 +5032,13 @@ async fn __golem_tool_invoke_CanonicalStash(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command stash: failed decoding `message`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command stash: failed decoding `message`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let keep_index :Bool = @schema.FromWire::read_wire(
+    let keep_index : Bool = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -5349,45 +5047,40 @@ async fn __golem_tool_invoke_CanonicalStash(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command stash: failed decoding `keep-index`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command stash: failed decoding `keep-index`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool stash command stash: " + repr(__golem_error),
           ),
         )
-      }
     }
     return match CanonicalStash::stash(verbose, message, keep_index) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           NoSuchStash(name~) => {
             let payload = @tool.encode_wire_result(name) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "no-such-stash", payload }),
+              @types.ToolError::CustomError({ name: "no-such-stash", payload, }),
             )
           }
         }
-      }
     }
   }
-  if __golem_command_path.length() == 1 && ["pop"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["pop"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -5430,7 +5123,7 @@ async fn __golem_tool_invoke_CanonicalStash(
         ),
       )
     }
-    let name :String? = @schema.FromWire::read_wire(
+    let name : String? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -5439,14 +5132,13 @@ async fn __golem_tool_invoke_CanonicalStash(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command pop: failed decoding `name`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command pop: failed decoding `name`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let index :UInt32? = @schema.FromWire::read_wire(
+    let index : UInt32? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -5455,14 +5147,13 @@ async fn __golem_tool_invoke_CanonicalStash(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command pop: failed decoding `index`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command pop: failed decoding `index`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let __golem_unused_0 :UInt32 = @schema.FromWire::read_wire(
+    let __golem_unused_0 : UInt32 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -5475,38 +5166,34 @@ async fn __golem_tool_invoke_CanonicalStash(
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool stash command pop: " + repr(__golem_error),
           ),
         )
-      }
     }
     @schema.release_wire(__golem_unused_0)
     return match CanonicalStash::pop(name, index) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           NoSuchStash(name~) => {
             let payload = @tool.encode_wire_result(name) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "no-such-stash", payload }),
+              @types.ToolError::CustomError({ name: "no-such-stash", payload, }),
             )
           }
         }
-      }
     }
   }
-  if __golem_command_path.length() == 1 && ["apply"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["apply"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -5549,7 +5236,7 @@ async fn __golem_tool_invoke_CanonicalStash(
         ),
       )
     }
-    let name :String? = @schema.FromWire::read_wire(
+    let name : String? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -5558,14 +5245,13 @@ async fn __golem_tool_invoke_CanonicalStash(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command apply: failed decoding `name`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command apply: failed decoding `name`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let index :UInt32? = @schema.FromWire::read_wire(
+    let index : UInt32? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -5574,14 +5260,13 @@ async fn __golem_tool_invoke_CanonicalStash(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool stash command apply: failed decoding `index`: " + repr(
-              __golem_error,
-            ),
+            "tool stash command apply: failed decoding `index`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let __golem_unused_0 :UInt32 = @schema.FromWire::read_wire(
+    let __golem_unused_0 : UInt32 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -5594,33 +5279,30 @@ async fn __golem_tool_invoke_CanonicalStash(
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool stash command apply: " + repr(__golem_error),
           ),
         )
-      }
     }
     @schema.release_wire(__golem_unused_0)
     return match CanonicalStash::apply(name, index) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           NoSuchStash(name~) => {
             let payload = @tool.encode_wire_result(name) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError({ name: "no-such-stash", payload }),
+              @types.ToolError::CustomError({ name: "no-such-stash", payload, }),
             )
           }
         }
-      }
     }
   }
   @tool.reject_wire_invocation(
@@ -5634,7 +5316,7 @@ async fn __golem_tool_invoke_CanonicalStash(
 ///
 fn __golem_tool_def_raw_CanonicalBigBound() -> @tool.ToolDef {
   try {
-    let def :@tool.ToolDef = {
+    let def : @tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -5647,53 +5329,49 @@ fn __golem_tool_def_raw_CanonicalBigBound() -> @tool.ToolDef {
             description: "",
             examples: [],
           },
-          globals: { options: [], flags: [] },
+          globals: { options: [], flags: [], },
           subcommands: [],
-          body: Some(
-            {
-              positionals: { fixed: [], tail: None },
-              options: [
-                {
-                  long: "count",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
-                    @tool.refine_numeric(
-                      @schema.into_schema_graph(
-                        (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),
-                      ),
-                      Some("0"),
-                      Some("18446744073709551615"),
-                      None,
+          body: Some({
+            positionals: { fixed: [], tail: None, },
+            options: [
+              {
+                long: "count",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @tool.refine_numeric(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[UInt64]),
                     ),
+                    Some("0"),
+                    Some("18446744073709551615"),
+                    None,
                   ),
-                  default: None,
-                  required: false,
-                  env_var: None,
-                },
-              ],
-              flags: [],
-              constraints: [],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: None,
-              errors: match CanonicalGrepError::error_cases() {
-                Ok(__golem_errors) => __golem_errors
-                Err(__golem_error) => raise  __golem_error
+                ),
+                default: None,
+                required: false,
+                env_var: None,
               },
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
-                },
-              ),
+            ],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: match CanonicalGrepError::error_cases() {
+              Ok(__golem_errors) => __golem_errors
+              Err(__golem_error) => raise __golem_error
             },
-          ),
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
       ],
@@ -5715,7 +5393,7 @@ fn __golem_tool_def_prepare_CanonicalBigBound(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier :@tool.ToolDef = {
+    let carrier : @tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -5723,7 +5401,7 @@ fn __golem_tool_def_prepare_CanonicalBigBound(
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
+          doc: { summary: "", description: "", examples: [], },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -5752,9 +5430,9 @@ fn __golem_tool_def_prepare_CanonicalBigBound(
 ///|
 ///
 fn __golem_tool_def_CanonicalBigBound() -> @tool.ToolDef {
-  try __golem_tool_def_prepare_CanonicalBigBound(
-    { options: [], flags: [] },
-    { options: [], flags: [] },
+  __golem_tool_def_prepare_CanonicalBigBound(
+    { options: [], flags: [], },
+    { options: [], flags: [], },
     None,
     None,
     None,
@@ -5788,9 +5466,8 @@ async fn __golem_tool_invoke_CanonicalBigBound(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-big-bound command canonical-big-bound: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-big-bound command canonical-big-bound: " +
+            repr(__golem_error),
           ),
         )
       }
@@ -5820,7 +5497,7 @@ async fn __golem_tool_invoke_CanonicalBigBound(
         ),
       )
     }
-    let count :UInt64? = @schema.FromWire::read_wire(
+    let count : UInt64? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -5829,53 +5506,48 @@ async fn __golem_tool_invoke_CanonicalBigBound(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-big-bound command canonical-big-bound: failed decoding `count`: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-big-bound command canonical-big-bound: failed decoding `count`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool canonical-big-bound command canonical-big-bound: " + repr(
-              __golem_error,
-            ),
+            "tool canonical-big-bound command canonical-big-bound: " +
+            repr(__golem_error),
           ),
         )
-      }
     }
     return match CanonicalBigBound::canonical_big_bound(count) {
       Ok(__golem_value) => Ok(@tool.invocation_result_empty())
-      Err(error) => {
+      Err(error) =>
         match error {
           InvalidPattern(reason~) => {
             let payload = @tool.encode_wire_result(reason) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
             Err(
-              @types.ToolError::CustomError(
-                { name: "invalid-pattern", payload }
-              ),
+              @types.ToolError::CustomError({
+                name: "invalid-pattern",
+                payload,
+              }),
             )
           }
           NoMatch => {
             let payload = @tool.encode_wire_result(()) catch {
-              @types.ToolError::InvalidResult(message) => {
+              @types.ToolError::InvalidResult(message) =>
                 return Err(@types.ToolError::InvalidResult(message))
-              }
-              error => raise  error
+              error => raise error
             }
-            Err(@types.ToolError::CustomError({ name: "no-match", payload }))
+            Err(@types.ToolError::CustomError({ name: "no-match", payload, }))
           }
         }
-      }
     }
   }
   @tool.reject_wire_invocation(
@@ -5889,7 +5561,7 @@ async fn __golem_tool_invoke_CanonicalBigBound(
 ///
 fn __golem_tool_def_raw_MoonBitReflectionTest() -> @tool.ToolDef {
   try {
-    let def :@tool.ToolDef = {
+    let def : @tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: true,
       http_mount: None,
@@ -5897,8 +5569,8 @@ fn __golem_tool_def_raw_MoonBitReflectionTest() -> @tool.ToolDef {
         {
           name: "moonbit-reflection-test",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
-          globals: { options: [], flags: [] },
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
           subcommands: [1, 2, 3],
           body: None,
           http: None,
@@ -5906,231 +5578,209 @@ fn __golem_tool_def_raw_MoonBitReflectionTest() -> @tool.ToolDef {
         {
           name: "echo",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
-          globals: { options: [], flags: [] },
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
           subcommands: [],
-          body: Some(
-            {
-              positionals: {
-                fixed: [
-                  {
-                    name: "label",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                ],
-                tail: None,
-              },
-              options: [],
-              flags: [],
-              constraints: [],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: Some(
+          body: Some({
+            positionals: {
+              fixed: [
                 {
+                  name: "label",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
                   type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                   ),
-                  doc: { summary: "", description: "", examples: [] },
-                  formatters: [
-                    {
-                      name: "default",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                  ],
-                  default_formatter: "default",
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
-              ),
-              errors: [],
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
-                },
-              ),
+              ],
+              tail: None,
             },
-          ),
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+              ),
+              doc: { summary: "", description: "", examples: [], },
+              formatters: [
+                {
+                  name: "default",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+              ],
+              default_formatter: "default",
+            }),
+            errors: [],
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
         {
           name: "optional",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
-          globals: { options: [], flags: [] },
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
           subcommands: [],
-          body: Some(
-            {
-              positionals: { fixed: [], tail: None },
-              options: [
-                {
-                  long: "maybe",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
-                    @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
+          body: Some({
+            positionals: { fixed: [], tail: None, },
+            options: [
+              {
+                long: "maybe",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                   ),
-                  default: None,
-                  required: false,
-                  env_var: None,
+                ),
+                default: None,
+                required: false,
+                env_var: None,
+              },
+            ],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+              ),
+              doc: { summary: "", description: "", examples: [], },
+              formatters: [
+                {
+                  name: "default",
+                  doc: { summary: "", description: "", examples: [], },
                 },
               ],
-              flags: [],
-              constraints: [],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: Some(
-                {
-                  type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ),
-                  doc: { summary: "", description: "", examples: [] },
-                  formatters: [
-                    {
-                      name: "default",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                  ],
-                  default_formatter: "default",
-                },
-              ),
-              errors: [],
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
-                },
-              ),
-            },
-          ),
+              default_formatter: "default",
+            }),
+            errors: [],
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
         {
           name: "canonical-values",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
-          globals: { options: [], flags: [] },
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
           subcommands: [],
-          body: Some(
-            {
-              positionals: {
-                fixed: [
-                  {
-                    name: "signed",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[Int64]),
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                  {
-                    name: "unsigned",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                  {
-                    name: "duration",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @schema.into_schema_graph(
-                      (
-                        @schema.TypeTag::{  }
-                        : @schema.TypeTag[@schema.Duration]
-                      ),
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                  {
-                    name: "quantity",
-                    doc: { summary: "", description: "", examples: [] },
-                    value_name: None,
-                    type_: @schema.into_schema_graph(
-                      (
-                        @schema.TypeTag::{  }
-                        : @schema.TypeTag[@schema.Quantity[ReflectionMeters]]
-                      ),
-                    ),
-                    default: None,
-                    required: true,
-                    accepts_stdio: false,
-                  },
-                ],
-                tail: None,
-              },
-              options: [
+          body: Some({
+            positionals: {
+              fixed: [
                 {
-                  long: "maybe",
-                  short: None,
-                  aliases: [],
-                  doc: { summary: "", description: "", examples: [] },
+                  name: "signed",
+                  doc: { summary: "", description: "", examples: [], },
                   value_name: None,
-                  shape: @tool.OptionShapeDef::Scalar(
-                    @schema.into_schema_graph(
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
+                  type_: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Int64]),
                   ),
                   default: None,
-                  required: false,
-                  env_var: None,
+                  required: true,
+                  accepts_stdio: false,
+                },
+                {
+                  name: "unsigned",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
+                  type_: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[UInt64]),
+                  ),
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
+                },
+                {
+                  name: "duration",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
+                  type_: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Duration]),
+                  ),
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
+                },
+                {
+                  name: "quantity",
+                  doc: { summary: "", description: "", examples: [], },
+                  value_name: None,
+                  type_: @schema.into_schema_graph(
+                    (
+                      @schema.TypeTag::{ } :
+                      @schema.TypeTag[@schema.Quantity[ReflectionMeters]]),
+                  ),
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
                 },
               ],
-              flags: [],
-              constraints: [],
-              stdin: None,
-              stdout: None,
-              stderr: None,
-              result: Some(
-                {
-                  type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ),
-                  doc: { summary: "", description: "", examples: [] },
-                  formatters: [
-                    {
-                      name: "default",
-                      doc: { summary: "", description: "", examples: [] },
-                    },
-                  ],
-                  default_formatter: "default",
-                },
-              ),
-              errors: [],
-              annotations: Some(
-                {
-                  read_only: false,
-                  destructive: true,
-                  idempotent: false,
-                  open_world: true,
-                },
-              ),
+              tail: None,
             },
-          ),
+            options: [
+              {
+                long: "maybe",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                ),
+                default: None,
+                required: false,
+                env_var: None,
+              },
+            ],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some({
+              type_: @schema.into_schema_graph(
+                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+              ),
+              doc: { summary: "", description: "", examples: [], },
+              formatters: [
+                {
+                  name: "default",
+                  doc: { summary: "", description: "", examples: [], },
+                },
+              ],
+              default_formatter: "default",
+            }),
+            errors: [],
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+          }),
           http: None,
         },
       ],
@@ -6152,7 +5802,7 @@ fn __golem_tool_def_prepare_MoonBitReflectionTest(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier :@tool.ToolDef = {
+    let carrier : @tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: true,
       http_mount: None,
@@ -6160,7 +5810,7 @@ fn __golem_tool_def_prepare_MoonBitReflectionTest(
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [] },
+          doc: { summary: "", description: "", examples: [], },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -6189,9 +5839,9 @@ fn __golem_tool_def_prepare_MoonBitReflectionTest(
 ///|
 ///
 fn __golem_tool_def_MoonBitReflectionTest() -> @tool.ToolDef {
-  try __golem_tool_def_prepare_MoonBitReflectionTest(
-    { options: [], flags: [] },
-    { options: [], flags: [] },
+  __golem_tool_def_prepare_MoonBitReflectionTest(
+    { options: [], flags: [], },
+    { options: [], flags: [], },
     None,
     None,
     None,
@@ -6212,9 +5862,8 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
   __golem_stderr : @tool.ProviderOutput?,
   __golem_context : @tool.InvocationContext,
 ) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
-  if __golem_command_path.length() == 1 && ["echo"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["echo"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -6257,7 +5906,7 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         ),
       )
     }
-    let label :String = @schema.FromWire::read_wire(
+    let label : String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -6266,38 +5915,34 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-reflection-test command echo: failed decoding `label`: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-reflection-test command echo: failed decoding `label`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool moonbit-reflection-test command echo: " + repr(__golem_error),
           ),
         )
-      }
     }
     return {
       let __golem_value = MoonBitReflectionTest::echo(label)
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) => {
+          @types.ToolError::InvalidResult(message) =>
             return Err(@types.ToolError::InvalidResult(message))
-          }
-          error => raise  error
+          error => raise error
         },
       )
     }
   }
-  if __golem_command_path.length() == 1 && ["optional"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["optional"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -6310,9 +5955,8 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-reflection-test command optional: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-reflection-test command optional: " +
+            repr(__golem_error),
           ),
         )
       }
@@ -6342,7 +5986,7 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         ),
       )
     }
-    let maybe :String? = @schema.FromWire::read_wire(
+    let maybe : String? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -6351,40 +5995,35 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-reflection-test command optional: failed decoding `maybe`: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-reflection-test command optional: failed decoding `maybe`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-reflection-test command optional: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-reflection-test command optional: " +
+            repr(__golem_error),
           ),
         )
-      }
     }
     return {
       let __golem_value = MoonBitReflectionTest::optional(maybe)
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) => {
+          @types.ToolError::InvalidResult(message) =>
             return Err(@types.ToolError::InvalidResult(message))
-          }
-          error => raise  error
+          error => raise error
         },
       )
     }
   }
-  if __golem_command_path.length() == 1 && ["canonical-values"].contains(
-    __golem_command_path[0],
-  ) {
+  if __golem_command_path.length() == 1 &&
+    ["canonical-values"].contains(__golem_command_path[0]) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -6397,9 +6036,8 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-reflection-test command canonical-values: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-reflection-test command canonical-values: " +
+            repr(__golem_error),
           ),
         )
       }
@@ -6429,7 +6067,7 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         ),
       )
     }
-    let signed :Int64 = @schema.FromWire::read_wire(
+    let signed : Int64 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -6438,14 +6076,13 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-reflection-test command canonical-values: failed decoding `signed`: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-reflection-test command canonical-values: failed decoding `signed`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let unsigned :UInt64 = @schema.FromWire::read_wire(
+    let unsigned : UInt64 = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[1],
     ) catch {
@@ -6454,14 +6091,13 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-reflection-test command canonical-values: failed decoding `unsigned`: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-reflection-test command canonical-values: failed decoding `unsigned`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let duration :@schema.Duration = @schema.FromWire::read_wire(
+    let duration : @schema.Duration = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[2],
     ) catch {
@@ -6470,14 +6106,13 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-reflection-test command canonical-values: failed decoding `duration`: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-reflection-test command canonical-values: failed decoding `duration`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let quantity :@schema.Quantity[ReflectionMeters] = @schema.FromWire::read_wire(
+    let quantity : @schema.Quantity[ReflectionMeters] = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[3],
     ) catch {
@@ -6486,14 +6121,13 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-reflection-test command canonical-values: failed decoding `quantity`: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-reflection-test command canonical-values: failed decoding `quantity`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
-    let maybe :String? = @schema.FromWire::read_wire(
+    let maybe : String? = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[4],
     ) catch {
@@ -6502,39 +6136,31 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-reflection-test command canonical-values: failed decoding `maybe`: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-reflection-test command canonical-values: failed decoding `maybe`: " +
+            repr(__golem_error),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error => {
+      __golem_error =>
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool moonbit-reflection-test command canonical-values: " + repr(
-              __golem_error,
-            ),
+            "tool moonbit-reflection-test command canonical-values: " +
+            repr(__golem_error),
           ),
         )
-      }
     }
     return {
       let __golem_value = MoonBitReflectionTest::canonical_values(
-        signed,
-        unsigned,
-        duration,
-        quantity,
-        maybe,
+        signed, unsigned, duration, quantity, maybe,
       )
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) => {
+          @types.ToolError::InvalidResult(message) =>
             return Err(@types.ToolError::InvalidResult(message))
-          }
-          error => raise  error
+          error => raise error
         },
       )
     }
@@ -6551,12 +6177,12 @@ async fn __golem_tool_invoke_MoonBitReflectionTest(
 fn __golem_tool_wire_MoonBitStreaming() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
-    let nodes :Array[@toolCommon.CommandNode] = [
+    let nodes : Array[@toolCommon.CommandNode] = [
       {
         name: "moonbit-streaming",
         aliases: [],
-        doc: { summary: "", description: "", examples: [] },
-        globals: { options: [], flags: [] },
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
         subcommands: [1],
         body: None,
         http: None,
@@ -6564,73 +6190,63 @@ fn __golem_tool_wire_MoonBitStreaming() -> @toolCommon.Tool {
       {
         name: "stream",
         aliases: [],
-        doc: { summary: "", description: "", examples: [] },
-        globals: { options: [], flags: [] },
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: {
-              fixed: [
-                {
-                  name: "mode",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-              ],
-              tail: None,
-            },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: Some(
+        body: Some({
+          positionals: {
+            fixed: [
               {
-                doc: { summary: "", description: "", examples: [] },
-                mime: [],
-                required: true,
-              },
-            ),
-            stdout: Some(
-              {
-                doc: { summary: "", description: "", examples: [] },
-                mime: [],
-                required: true,
-              },
-            ),
-            stderr: None,
-            result: Some(
-              {
+                name: "mode",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
                 type_: @tool.wire_tool_type(
                   __golem_schema,
-                  (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                 ).index,
-                doc: { summary: "", description: "", examples: [] },
-                formatters: [
-                  {
-                    name: "default",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                ],
-                default_formatter: "default",
+                default: None,
+                required: true,
+                accepts_stdio: false,
               },
-            ),
-            errors: [],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-              },
-            ),
+            ],
+            tail: None,
           },
-        ),
+          options: [],
+          flags: [],
+          constraints: [],
+          stdin: Some({
+            doc: { summary: "", description: "", examples: [], },
+            mime: [],
+            required: true,
+          }),
+          stdout: Some({
+            doc: { summary: "", description: "", examples: [], },
+            mime: [],
+            required: true,
+          }),
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[UInt64]),
+            ).index,
+            doc: { summary: "", description: "", examples: [], },
+            formatters: [
+              {
+                name: "default",
+                doc: { summary: "", description: "", examples: [], },
+              },
+            ],
+            default_formatter: "default",
+          }),
+          errors: [],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
     ]
@@ -6656,7 +6272,7 @@ fn __golem_tool_wire_MoonBitStreaming() -> @toolCommon.Tool {
 fn __golem_tool_wire_CanonicalGrep() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
-    let nodes :Array[@toolCommon.CommandNode] = [
+    let nodes : Array[@toolCommon.CommandNode] = [
       {
         name: "canonical-grep",
         aliases: [],
@@ -6681,9 +6297,8 @@ fn __golem_tool_wire_CanonicalGrep() -> @toolCommon.Tool {
                 @tool.wire_tool_type(
                   __golem_schema,
                   (
-                    @schema.TypeTag::{  }
-                    : @schema.TypeTag[CanonicalGrepColorMode]
-                  ),
+                    @schema.TypeTag::{ } :
+                    @schema.TypeTag[CanonicalGrepColorMode]),
                 ).index,
               ),
               default: Some(
@@ -6691,9 +6306,8 @@ fn __golem_tool_wire_CanonicalGrep() -> @toolCommon.Tool {
                   @tool.wire_tool_type(
                     __golem_schema,
                     (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[CanonicalGrepColorMode]
-                    ),
+                      @schema.TypeTag::{ } :
+                      @schema.TypeTag[CanonicalGrepColorMode]),
                   ),
                   @tool.ToolLiteral::Scalar("Auto"),
                 ),
@@ -6712,196 +6326,180 @@ fn __golem_tool_wire_CanonicalGrep() -> @toolCommon.Tool {
                 description: "",
                 examples: [],
               },
-              shape: @toolCommon.FlagShape::BoolFlag(
-                { default: false, negatable: false }
-              ),
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
               env_var: None,
             },
           ],
         },
         subcommands: [1],
-        body: Some(
-          {
-            positionals: {
-              fixed: [
-                {
-                  name: "pattern",
-                  doc: {
-                    summary: "regular expression",
-                    description: "",
-                    examples: [],
-                  },
-                  value_name: None,
-                  type_: @tool.wire_refine_text(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
-                    Some("^.+$"),
-                    None,
-                    None,
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-              ],
-              tail: Some(
-                {
-                  name: "files",
-                  doc: {
-                    summary: "files to search",
-                    description: "",
-                    examples: [],
-                  },
-                  value_name: None,
-                  item_type: @tool.wire_refine_path(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
-                    ),
-                    Some(@types.PathDirection::INPUT),
-                    Some(@types.PathKind::FILE),
-                    None,
-                    extensions=None,
-                  ).index,
-                  min: 0U,
-                  max: None,
-                  separator: None,
-                  verbatim: false,
-                  accepts_stdio: true,
-                },
-              ),
-            },
-            options: [
+        body: Some({
+          positionals: {
+            fixed: [
               {
-                long: "extra-patterns",
-                short: Some('\u{65}'),
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::RepeatableList(
-                  {
-                    repetition: @toolCommon.Repetition::Either('\u{2c}'),
-                    item_type: @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ).index,
-                  },
-                ),
-                default: Some(
-                  @tool.wire_tool_literal(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),
-                    ),
-                    @tool.ToolLiteral::List([]),
-                  ),
-                ),
-                required: false,
-                env_var: None,
-              },
-              {
-                long: "max-count",
-                short: Some('\u{6e}'),
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_refine_numeric(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[UInt32]),
-                    ),
-                    Some("1"),
-                    None,
-                    None,
-                  ).index,
-                ),
-                default: None,
-                required: false,
-                env_var: None,
-              },
-            ],
-            flags: [],
-            constraints: [],
-            stdin: Some(
-              {
-                doc: { summary: "", description: "", examples: [] },
-                mime: [],
-                required: true,
-              },
-            ),
-            stdout: Some(
-              {
-                doc: { summary: "", description: "", examples: [] },
-                mime: [],
-                required: true,
-              },
-            ),
-            stderr: None,
-            result: Some(
-              {
-                type_: @tool.wire_tool_type(
-                  __golem_schema,
-                  (
-                    @schema.TypeTag::{  }
-                    : @schema.TypeTag[Array[CanonicalGrepHit]]
-                  ),
-                ).index,
+                name: "pattern",
                 doc: {
-                  summary: "Search files for a regular expression. Bare `canonical-grep` runs this body.",
+                  summary: "regular expression",
                   description: "",
                   examples: [],
                 },
-                formatters: [
-                  {
-                    name: "default",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                ],
-                default_formatter: "default",
-              },
-            ),
-            errors: [
-              {
-                name: "invalid-pattern",
-                doc: {
-                  summary: "The supplied pattern is not a valid regular expression.",
-                  description: "",
-                  examples: [],
-                },
-                kind: @toolCommon.ErrorKind::USAGE_ERROR,
-                exit_code: 2,
-                payload: Some(
+                value_name: None,
+                type_: @tool.wire_refine_text(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
-              },
-              {
-                name: "no-match",
-                doc: {
-                  summary: "No line matched.",
-                  description: "",
-                  examples: [],
-                },
-                kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
-                exit_code: 1,
-                payload: None,
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                  Some("^.+$"),
+                  None,
+                  None,
+                ).index,
+                default: None,
+                required: true,
+                accepts_stdio: false,
               },
             ],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
+            tail: Some({
+              name: "files",
+              doc: {
+                summary: "files to search",
+                description: "",
+                examples: [],
               },
-            ),
+              value_name: None,
+              item_type: @tool.wire_refine_path(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
+                ),
+                Some(@types.PathDirection::INPUT),
+                Some(@types.PathKind::FILE),
+                None,
+                extensions=None,
+              ).index,
+              min: 0U,
+              max: None,
+              separator: None,
+              verbatim: false,
+              accepts_stdio: true,
+            }),
           },
-        ),
+          options: [
+            {
+              long: "extra-patterns",
+              short: Some('\u{65}'),
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::RepeatableList({
+                repetition: @toolCommon.Repetition::Either('\u{2c}'),
+                item_type: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              }),
+              default: Some(
+                @tool.wire_tool_literal(
+                  @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Array[String]]),
+                  ),
+                  @tool.ToolLiteral::List([]),
+                ),
+              ),
+              required: false,
+              env_var: None,
+            },
+            {
+              long: "max-count",
+              short: Some('\u{6e}'),
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_refine_numeric(
+                  @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{ } : @schema.TypeTag[UInt32]),
+                  ),
+                  Some("1"),
+                  None,
+                  None,
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: None,
+            },
+          ],
+          flags: [],
+          constraints: [],
+          stdin: Some({
+            doc: { summary: "", description: "", examples: [], },
+            mime: [],
+            required: true,
+          }),
+          stdout: Some({
+            doc: { summary: "", description: "", examples: [], },
+            mime: [],
+            required: true,
+          }),
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[Array[CanonicalGrepHit]]),
+            ).index,
+            doc: {
+              summary: "Search files for a regular expression. Bare `canonical-grep` runs this body.",
+              description: "",
+              examples: [],
+            },
+            formatters: [
+              {
+                name: "default",
+                doc: { summary: "", description: "", examples: [], },
+              },
+            ],
+            default_formatter: "default",
+          }),
+          errors: [
+            {
+              name: "invalid-pattern",
+              doc: {
+                summary: "The supplied pattern is not a valid regular expression.",
+                description: "",
+                examples: [],
+              },
+              kind: @toolCommon.ErrorKind::USAGE_ERROR,
+              exit_code: 2,
+              payload: Some(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+            },
+            {
+              name: "no-match",
+              doc: {
+                summary: "No line matched.",
+                description: "",
+                examples: [],
+              },
+              kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+              exit_code: 1,
+              payload: None,
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
       {
@@ -6912,125 +6510,117 @@ fn __golem_tool_wire_CanonicalGrep() -> @toolCommon.Tool {
           description: "",
           examples: [],
         },
-        globals: { options: [], flags: [] },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: {
-              fixed: [
-                {
-                  name: "pattern",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-                {
-                  name: "replacement",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-              ],
-              tail: Some(
-                {
-                  name: "files",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  item_type: @tool.wire_refine_path(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
-                    ),
-                    Some(@types.PathDirection::IN_OUT),
-                    Some(@types.PathKind::FILE),
-                    None,
-                    extensions=None,
-                  ).index,
-                  min: 0U,
-                  max: None,
-                  separator: None,
-                  verbatim: false,
-                  accepts_stdio: false,
-                },
-              ),
-            },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some(
+        body: Some({
+          positionals: {
+            fixed: [
               {
+                name: "pattern",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
                 type_: @tool.wire_tool_type(
                   __golem_schema,
-                  (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                 ).index,
-                doc: {
-                  summary: "Replace matching text in place.",
-                  description: "",
-                  examples: [],
-                },
-                formatters: [
-                  {
-                    name: "default",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                ],
-                default_formatter: "default",
-              },
-            ),
-            errors: [
-              {
-                name: "invalid-pattern",
-                doc: {
-                  summary: "The supplied pattern is not a valid regular expression.",
-                  description: "",
-                  examples: [],
-                },
-                kind: @toolCommon.ErrorKind::USAGE_ERROR,
-                exit_code: 2,
-                payload: Some(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
+                default: None,
+                required: true,
+                accepts_stdio: false,
               },
               {
-                name: "no-match",
-                doc: {
-                  summary: "No line matched.",
-                  description: "",
-                  examples: [],
-                },
-                kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
-                exit_code: 1,
-                payload: None,
+                name: "replacement",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                type_: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+                default: None,
+                required: true,
+                accepts_stdio: false,
               },
             ],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-              },
-            ),
+            tail: Some({
+              name: "files",
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              item_type: @tool.wire_refine_path(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
+                ),
+                Some(@types.PathDirection::IN_OUT),
+                Some(@types.PathKind::FILE),
+                None,
+                extensions=None,
+              ).index,
+              min: 0U,
+              max: None,
+              separator: None,
+              verbatim: false,
+              accepts_stdio: false,
+            }),
           },
-        ),
+          options: [],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[UInt64]),
+            ).index,
+            doc: {
+              summary: "Replace matching text in place.",
+              description: "",
+              examples: [],
+            },
+            formatters: [
+              {
+                name: "default",
+                doc: { summary: "", description: "", examples: [], },
+              },
+            ],
+            default_formatter: "default",
+          }),
+          errors: [
+            {
+              name: "invalid-pattern",
+              doc: {
+                summary: "The supplied pattern is not a valid regular expression.",
+                description: "",
+                examples: [],
+              },
+              kind: @toolCommon.ErrorKind::USAGE_ERROR,
+              exit_code: 2,
+              payload: Some(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+            },
+            {
+              name: "no-match",
+              doc: {
+                summary: "No line matched.",
+                description: "",
+                examples: [],
+              },
+              kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+              exit_code: 1,
+              payload: None,
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
     ]
@@ -7056,7 +6646,7 @@ fn __golem_tool_wire_CanonicalGrep() -> @toolCommon.Tool {
 fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
-    let nodes :Array[@toolCommon.CommandNode] = [
+    let nodes : Array[@toolCommon.CommandNode] = [
       {
         name: "canonical-git",
         aliases: [],
@@ -7065,7 +6655,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
           description: "",
           examples: [],
         },
-        globals: { options: [], flags: [] },
+        globals: { options: [], flags: [], },
         subcommands: [1, 2, 6, 9],
         body: None,
         http: None,
@@ -7084,13 +6674,13 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
               long: "git-dir",
               short: None,
               aliases: [],
-              doc: { summary: "", description: "", examples: [] },
+              doc: { summary: "", description: "", examples: [], },
               value_name: None,
               shape: @toolCommon.OptionShape::Scalar(
                 @tool.wire_refine_path(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                   ),
                   None,
                   Some(@types.PathKind::DIRECTORY),
@@ -7103,7 +6693,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
                   @tool.wire_refine_path(
                     @tool.wire_tool_type(
                       __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                      (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                     ),
                     None,
                     Some(@types.PathKind::DIRECTORY),
@@ -7120,29 +6710,21 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
               long: "config",
               short: Some('\u{63}'),
               aliases: [],
-              doc: { summary: "", description: "", examples: [] },
+              doc: { summary: "", description: "", examples: [], },
               value_name: None,
-              shape: @toolCommon.OptionShape::RepeatableMap(
-                {
-                  repetition: @toolCommon.Repetition::Repeated,
-                  map_type: @tool.wire_tool_type(
-                    __golem_schema,
-                    (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[Map[String, String]]
-                    ),
-                  ).index,
-                  duplicate_key_policy: @toolCommon.DuplicateKeyPolicy::REJECT,
-                },
-              ),
+              shape: @toolCommon.OptionShape::RepeatableMap({
+                repetition: @toolCommon.Repetition::Repeated,
+                map_type: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[Map[String, String]]),
+                ).index,
+                duplicate_key_policy: @toolCommon.DuplicateKeyPolicy::REJECT,
+              }),
               default: Some(
                 @tool.wire_tool_literal(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[Map[String, String]]
-                    ),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Map[String, String]]),
                   ),
                   @tool.ToolLiteral::Map([]),
                 ),
@@ -7156,7 +6738,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
               long: "verbose",
               short: Some('\u{76}'),
               aliases: [],
-              doc: { summary: "", description: "", examples: [] },
+              doc: { summary: "", description: "", examples: [], },
               shape: @toolCommon.FlagShape::CountFlag(Some(3U)),
               env_var: None,
             },
@@ -7164,220 +6746,206 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
               long: "paginate",
               short: None,
               aliases: [],
-              doc: { summary: "", description: "", examples: [] },
-              shape: @toolCommon.FlagShape::BoolFlag(
-                { default: true, negatable: true }
-              ),
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: true,
+                negatable: true,
+              }),
               env_var: None,
             },
           ],
         },
         subcommands: [],
-        body: Some(
-          {
-            positionals: { fixed: [], tail: None },
-            options: [
-              {
-                long: "message",
-                short: Some('\u{6d}'),
-                aliases: ["msg"],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
+        body: Some({
+          positionals: { fixed: [], tail: None, },
+          options: [
+            {
+              long: "message",
+              short: Some('\u{6d}'),
+              aliases: ["msg"],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+              default: None,
+              required: true,
+              env_var: None,
+            },
+            {
+              long: "author",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_refine_text(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
-                default: None,
-                required: true,
-                env_var: None,
-              },
-              {
-                long: "author",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_refine_text(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
-                    Some("^.+ <.+@.+>$"),
-                    None,
-                    None,
-                  ).index,
-                ),
-                default: None,
-                required: false,
-                env_var: Some("GIT_AUTHOR_NAME"),
-              },
-              {
-                long: "output",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                  Some("^.+ <.+@.+>$"),
+                  None,
+                  None,
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: Some("GIT_AUTHOR_NAME"),
+            },
+            {
+              long: "output",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (
+                    @schema.TypeTag::{ } :
+                    @schema.TypeTag[CanonicalGitOutputMode]),
+                ).index,
+              ),
+              default: Some(
+                @tool.wire_tool_literal(
                   @tool.wire_tool_type(
                     __golem_schema,
                     (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[CanonicalGitOutputMode]
-                    ),
-                  ).index,
-                ),
-                default: Some(
-                  @tool.wire_tool_literal(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (
-                        @schema.TypeTag::{  }
-                        : @schema.TypeTag[CanonicalGitOutputMode]
-                      ),
-                    ),
-                    @tool.ToolLiteral::Scalar("Human"),
+                      @schema.TypeTag::{ } :
+                      @schema.TypeTag[CanonicalGitOutputMode]),
                   ),
+                  @tool.ToolLiteral::Scalar("Human"),
                 ),
-                required: false,
-                env_var: None,
-              },
-            ],
-            flags: [
-              {
-                long: "amend",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: true }
-                ),
-                env_var: None,
-              },
-              {
-                long: "signoff",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: true }
-                ),
-                env_var: None,
-              },
-              {
-                long: "reset-author",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
-                env_var: None,
-              },
-            ],
-            constraints: [
-              @toolCommon.Constraint::Implies(
-                {
-                  lhs_quant: @toolCommon.Quantifier::ALL,
-                  lhs: [@toolCommon.Ref::Present("reset-author")],
-                  rhs_quant: @toolCommon.Quantifier::ALL,
-                  rhs: [@toolCommon.Ref::Present("amend")],
-                },
               ),
-              @toolCommon.Constraint::RequiresAll(
-                [
-                  @toolCommon.Ref::ValueIs(
-                    {
-                      name: "output",
-                      value: @tool.wire_value_is_literal(
-                        @tool.wire_tool_type(
-                          __golem_schema,
-                          (
-                            @schema.TypeTag::{  }
-                            : @schema.TypeTag[CanonicalGitOutputMode]
-                          ),
-                        ),
-                        @tool.ToolLiteral::Scalar("Json"),
-                      ),
-                    },
-                  ),
-                ],
-              ),
-            ],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some(
-              {
-                type_: @tool.wire_tool_type(
-                  __golem_schema,
-                  (
-                    @schema.TypeTag::{  }
-                    : @schema.TypeTag[CanonicalCommitResult]
-                  ),
-                ).index,
-                doc: {
-                  summary: "Record changes to the repository.",
-                  description: "",
-                  examples: [],
-                },
-                formatters: [
-                  {
-                    name: "human",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                  {
-                    name: "porcelain",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                  {
-                    name: "json",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                ],
-                default_formatter: "human",
-              },
-            ),
-            errors: [
-              {
-                name: "nothing-staged",
-                doc: { summary: "", description: "", examples: [] },
-                kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
-                exit_code: 1,
-                payload: None,
-              },
-              {
-                name: "dirty-merge",
-                doc: { summary: "", description: "", examples: [] },
-                kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
-                exit_code: 128,
-                payload: None,
-              },
-              {
-                name: "bad-author-format",
-                doc: { summary: "", description: "", examples: [] },
-                kind: @toolCommon.ErrorKind::USAGE_ERROR,
-                exit_code: 129,
-                payload: Some(
+              required: false,
+              env_var: None,
+            },
+          ],
+          flags: [
+            {
+              long: "amend",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: true,
+              }),
+              env_var: None,
+            },
+            {
+              long: "signoff",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: true,
+              }),
+              env_var: None,
+            },
+            {
+              long: "reset-author",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: None,
+            },
+          ],
+          constraints: [
+            @toolCommon.Constraint::Implies({
+              lhs_quant: @toolCommon.Quantifier::ALL,
+              lhs: [@toolCommon.Ref::Present("reset-author")],
+              rhs_quant: @toolCommon.Quantifier::ALL,
+              rhs: [@toolCommon.Ref::Present("amend")],
+            }),
+            @toolCommon.Constraint::RequiresAll([
+              @toolCommon.Ref::ValueIs({
+                name: "output",
+                value: @tool.wire_value_is_literal(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
+                    (
+                      @schema.TypeTag::{ } :
+                      @schema.TypeTag[CanonicalGitOutputMode]),
+                  ),
+                  @tool.ToolLiteral::Scalar("Json"),
                 ),
+              }),
+            ]),
+          ],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[CanonicalCommitResult]),
+            ).index,
+            doc: {
+              summary: "Record changes to the repository.",
+              description: "",
+              examples: [],
+            },
+            formatters: [
+              {
+                name: "human",
+                doc: { summary: "", description: "", examples: [], },
+              },
+              {
+                name: "porcelain",
+                doc: { summary: "", description: "", examples: [], },
+              },
+              {
+                name: "json",
+                doc: { summary: "", description: "", examples: [], },
               },
             ],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-              },
-            ),
-          },
-        ),
+            default_formatter: "human",
+          }),
+          errors: [
+            {
+              name: "nothing-staged",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+              exit_code: 1,
+              payload: None,
+            },
+            {
+              name: "dirty-merge",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+              exit_code: 128,
+              payload: None,
+            },
+            {
+              name: "bad-author-format",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::USAGE_ERROR,
+              exit_code: 129,
+              payload: Some(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
       {
@@ -7394,13 +6962,13 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
               long: "git-dir",
               short: None,
               aliases: [],
-              doc: { summary: "", description: "", examples: [] },
+              doc: { summary: "", description: "", examples: [], },
               value_name: None,
               shape: @toolCommon.OptionShape::Scalar(
                 @tool.wire_refine_path(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                   ),
                   None,
                   Some(@types.PathKind::DIRECTORY),
@@ -7413,7 +6981,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
                   @tool.wire_refine_path(
                     @tool.wire_tool_type(
                       __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                      (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                     ),
                     None,
                     Some(@types.PathKind::DIRECTORY),
@@ -7430,29 +6998,21 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
               long: "config",
               short: Some('\u{63}'),
               aliases: [],
-              doc: { summary: "", description: "", examples: [] },
+              doc: { summary: "", description: "", examples: [], },
               value_name: None,
-              shape: @toolCommon.OptionShape::RepeatableMap(
-                {
-                  repetition: @toolCommon.Repetition::Repeated,
-                  map_type: @tool.wire_tool_type(
-                    __golem_schema,
-                    (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[Map[String, String]]
-                    ),
-                  ).index,
-                  duplicate_key_policy: @toolCommon.DuplicateKeyPolicy::REJECT,
-                },
-              ),
+              shape: @toolCommon.OptionShape::RepeatableMap({
+                repetition: @toolCommon.Repetition::Repeated,
+                map_type: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[Map[String, String]]),
+                ).index,
+                duplicate_key_policy: @toolCommon.DuplicateKeyPolicy::REJECT,
+              }),
               default: Some(
                 @tool.wire_tool_literal(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[Map[String, String]]
-                    ),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Map[String, String]]),
                   ),
                   @tool.ToolLiteral::Map([]),
                 ),
@@ -7466,7 +7026,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
               long: "verbose",
               short: Some('\u{76}'),
               aliases: [],
-              doc: { summary: "", description: "", examples: [] },
+              doc: { summary: "", description: "", examples: [], },
               shape: @toolCommon.FlagShape::CountFlag(Some(3U)),
               env_var: None,
             },
@@ -7474,10 +7034,11 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
               long: "paginate",
               short: None,
               aliases: [],
-              doc: { summary: "", description: "", examples: [] },
-              shape: @toolCommon.FlagShape::BoolFlag(
-                { default: true, negatable: true }
-              ),
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: true,
+                negatable: true,
+              }),
               env_var: None,
             },
           ],
@@ -7489,333 +7050,322 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
       {
         name: "add",
         aliases: [],
-        doc: { summary: "Add a remote.", description: "", examples: [] },
-        globals: { options: [], flags: [] },
+        doc: { summary: "Add a remote.", description: "", examples: [], },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: {
-              fixed: [
-                {
-                  name: "name",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_refine_text(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
-                    Some("^[a-zA-Z][a-zA-Z0-9_-]*$"),
-                    None,
-                    None,
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-                {
-                  name: "url",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_refine_url(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Url]),
-                    ),
-                    Some(["https"]),
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-              ],
-              tail: None,
-            },
-            options: [
+        body: Some({
+          positionals: {
+            fixed: [
               {
-                long: "track",
-                short: Some('\u{74}'),
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
+                name: "name",
+                doc: { summary: "", description: "", examples: [], },
                 value_name: None,
-                shape: @toolCommon.OptionShape::RepeatableList(
-                  {
-                    repetition: @toolCommon.Repetition::Repeated,
-                    item_type: @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ).index,
-                  },
-                ),
-                default: Some(
-                  @tool.wire_tool_literal(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),
-                    ),
-                    @tool.ToolLiteral::List([]),
+                type_: @tool.wire_refine_text(
+                  @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                   ),
-                ),
-                required: false,
-                env_var: None,
-              },
-              {
-                long: "master",
-                short: Some('\u{6d}'),
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
+                  Some("^[a-zA-Z][a-zA-Z0-9_-]*$"),
+                  None,
+                  None,
+                ).index,
                 default: None,
-                required: false,
-                env_var: None,
-              },
-            ],
-            flags: [
-              {
-                long: "tags",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: true, negatable: true }
-                ),
-                env_var: None,
+                required: true,
+                accepts_stdio: false,
               },
               {
-                long: "fetch",
-                short: Some('\u{66}'),
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
-                env_var: None,
-              },
-            ],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: [
-              {
-                name: "no-such-remote",
-                doc: { summary: "", description: "", examples: [] },
-                kind: @toolCommon.ErrorKind::USAGE_ERROR,
-                exit_code: 128,
-                payload: Some(
+                name: "url",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                type_: @tool.wire_refine_url(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Url]),
+                  ),
+                  Some(["https"]),
+                ).index,
+                default: None,
+                required: true,
+                accepts_stdio: false,
               },
             ],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: false,
-                idempotent: false,
-                open_world: true,
-              },
-            ),
+            tail: None,
           },
-        ),
+          options: [
+            {
+              long: "track",
+              short: Some('\u{74}'),
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::RepeatableList({
+                repetition: @toolCommon.Repetition::Repeated,
+                item_type: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              }),
+              default: Some(
+                @tool.wire_tool_literal(
+                  @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Array[String]]),
+                  ),
+                  @tool.ToolLiteral::List([]),
+                ),
+              ),
+              required: false,
+              env_var: None,
+            },
+            {
+              long: "master",
+              short: Some('\u{6d}'),
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: None,
+            },
+          ],
+          flags: [
+            {
+              long: "tags",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: true,
+                negatable: true,
+              }),
+              env_var: None,
+            },
+            {
+              long: "fetch",
+              short: Some('\u{66}'),
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: None,
+            },
+          ],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: None,
+          errors: [
+            {
+              name: "no-such-remote",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::USAGE_ERROR,
+              exit_code: 128,
+              payload: Some(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
       {
         name: "remove",
         aliases: ["rm"],
-        doc: { summary: "Remove a remote.", description: "", examples: [] },
-        globals: { options: [], flags: [] },
+        doc: { summary: "Remove a remote.", description: "", examples: [], },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: {
-              fixed: [
-                {
-                  name: "name",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_refine_text(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ),
-                    Some("^[a-zA-Z][a-zA-Z0-9_-]*$"),
-                    None,
-                    None,
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-              ],
-              tail: None,
-            },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: [
+        body: Some({
+          positionals: {
+            fixed: [
               {
-                name: "no-such-remote",
-                doc: { summary: "", description: "", examples: [] },
-                kind: @toolCommon.ErrorKind::USAGE_ERROR,
-                exit_code: 128,
-                payload: Some(
+                name: "name",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                type_: @tool.wire_refine_text(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                  Some("^[a-zA-Z][a-zA-Z0-9_-]*$"),
+                  None,
+                  None,
+                ).index,
+                default: None,
+                required: true,
+                accepts_stdio: false,
               },
             ],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: true,
-                open_world: true,
-              },
-            ),
+            tail: None,
           },
-        ),
+          options: [],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: None,
+          errors: [
+            {
+              name: "no-such-remote",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::USAGE_ERROR,
+              exit_code: 128,
+              payload: Some(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: true,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
       {
         name: "set-url",
         aliases: [],
-        doc: { summary: "Change a remote URL.", description: "", examples: [] },
-        globals: { options: [], flags: [] },
+        doc: { summary: "Change a remote URL.", description: "", examples: [], },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: {
-              fixed: [
-                {
-                  name: "name",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-                {
-                  name: "newurl",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_refine_url(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Url]),
-                    ),
-                    Some(["https"]),
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-                {
-                  name: "oldurl",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_refine_url(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Url]),
-                    ),
-                    Some(["https"]),
-                  ).index,
-                  default: None,
-                  required: false,
-                  accepts_stdio: false,
-                },
-              ],
-              tail: None,
-            },
-            options: [],
-            flags: [
+        body: Some({
+          positionals: {
+            fixed: [
               {
-                long: "push",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
-                env_var: None,
+                name: "name",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                type_: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+                default: None,
+                required: true,
+                accepts_stdio: false,
               },
               {
-                long: "add",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
-                env_var: None,
-              },
-              {
-                long: "delete",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
-                env_var: None,
-              },
-            ],
-            constraints: [
-              @toolCommon.Constraint::MutexGroups(
-                [
-                  { refs: [@toolCommon.Ref::Present("add")], },
-                  { refs: [@toolCommon.Ref::Present("delete")], },
-                ],
-              ),
-            ],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: [
-              {
-                name: "failed",
-                doc: { summary: "", description: "", examples: [] },
-                kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
-                exit_code: 1,
-                payload: Some(
+                name: "newurl",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                type_: @tool.wire_refine_url(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Url]),
+                  ),
+                  Some(["https"]),
+                ).index,
+                default: None,
+                required: true,
+                accepts_stdio: false,
+              },
+              {
+                name: "oldurl",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                type_: @tool.wire_refine_url(
+                  @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Url]),
+                  ),
+                  Some(["https"]),
+                ).index,
+                default: None,
+                required: false,
+                accepts_stdio: false,
               },
             ],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-              },
-            ),
+            tail: None,
           },
-        ),
+          options: [],
+          flags: [
+            {
+              long: "push",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: None,
+            },
+            {
+              long: "add",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: None,
+            },
+            {
+              long: "delete",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: None,
+            },
+          ],
+          constraints: [
+            @toolCommon.Constraint::MutexGroups([
+              { refs: [@toolCommon.Ref::Present("add")], },
+              { refs: [@toolCommon.Ref::Present("delete")], },
+            ]),
+          ],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: None,
+          errors: [
+            {
+              name: "failed",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+              exit_code: 1,
+              payload: Some(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
       {
@@ -7832,13 +7382,13 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
               long: "git-dir",
               short: None,
               aliases: [],
-              doc: { summary: "", description: "", examples: [] },
+              doc: { summary: "", description: "", examples: [], },
               value_name: None,
               shape: @toolCommon.OptionShape::Scalar(
                 @tool.wire_refine_path(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                   ),
                   None,
                   Some(@types.PathKind::DIRECTORY),
@@ -7851,7 +7401,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
                   @tool.wire_refine_path(
                     @tool.wire_tool_type(
                       __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
+                      (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
                     ),
                     None,
                     Some(@types.PathKind::DIRECTORY),
@@ -7870,75 +7420,72 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
               long: "verbose",
               short: Some('\u{76}'),
               aliases: [],
-              doc: { summary: "", description: "", examples: [] },
+              doc: { summary: "", description: "", examples: [], },
               shape: @toolCommon.FlagShape::CountFlag(Some(3U)),
               env_var: None,
             },
           ],
         },
         subcommands: [7, 8],
-        body: Some(
-          {
-            positionals: { fixed: [], tail: None },
-            options: [
-              {
-                long: "message",
-                short: Some('\u{6d}'),
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
-                default: None,
-                required: true,
-                env_var: None,
-              },
-            ],
-            flags: [
-              {
-                long: "keep-index",
-                short: Some('\u{6b}'),
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
-                env_var: None,
-              },
-            ],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: [
-              {
-                name: "no-such-stash",
-                doc: { summary: "", description: "", examples: [] },
-                kind: @toolCommon.ErrorKind::USAGE_ERROR,
-                exit_code: 128,
-                payload: Some(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
-              },
-            ],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-              },
-            ),
-          },
-        ),
+        body: Some({
+          positionals: { fixed: [], tail: None, },
+          options: [
+            {
+              long: "message",
+              short: Some('\u{6d}'),
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+              default: None,
+              required: true,
+              env_var: None,
+            },
+          ],
+          flags: [
+            {
+              long: "keep-index",
+              short: Some('\u{6b}'),
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: None,
+            },
+          ],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: None,
+          errors: [
+            {
+              name: "no-such-stash",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::USAGE_ERROR,
+              exit_code: 128,
+              payload: Some(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
       {
@@ -7949,75 +7496,71 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
           description: "",
           examples: [],
         },
-        globals: { options: [], flags: [] },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: {
-              fixed: [
-                {
-                  name: "name",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                  default: None,
-                  required: false,
-                  accepts_stdio: false,
-                },
-              ],
-              tail: None,
-            },
-            options: [
+        body: Some({
+          positionals: {
+            fixed: [
               {
-                long: "index",
-                short: Some('\u{69}'),
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
+                name: "name",
+                doc: { summary: "", description: "", examples: [], },
                 value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[UInt32]),
-                  ).index,
-                ),
+                type_: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
                 default: None,
                 required: false,
-                env_var: None,
+                accepts_stdio: false,
               },
             ],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: [
-              {
-                name: "no-such-stash",
-                doc: { summary: "", description: "", examples: [] },
-                kind: @toolCommon.ErrorKind::USAGE_ERROR,
-                exit_code: 128,
-                payload: Some(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
-              },
-            ],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-              },
-            ),
+            tail: None,
           },
-        ),
+          options: [
+            {
+              long: "index",
+              short: Some('\u{69}'),
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[UInt32]),
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: None,
+            },
+          ],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: None,
+          errors: [
+            {
+              name: "no-such-stash",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::USAGE_ERROR,
+              exit_code: 128,
+              payload: Some(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
       {
@@ -8028,333 +7571,316 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
           description: "",
           examples: [],
         },
-        globals: { options: [], flags: [] },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: {
-              fixed: [
-                {
-                  name: "name",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                  default: None,
-                  required: false,
-                  accepts_stdio: false,
-                },
-              ],
-              tail: None,
-            },
-            options: [
+        body: Some({
+          positionals: {
+            fixed: [
               {
-                long: "index",
-                short: Some('\u{69}'),
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
+                name: "name",
+                doc: { summary: "", description: "", examples: [], },
                 value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[UInt32]),
-                  ).index,
-                ),
+                type_: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
                 default: None,
                 required: false,
-                env_var: None,
+                accepts_stdio: false,
               },
             ],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: [
-              {
-                name: "no-such-stash",
-                doc: { summary: "", description: "", examples: [] },
-                kind: @toolCommon.ErrorKind::USAGE_ERROR,
-                exit_code: 128,
-                payload: Some(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
-              },
-            ],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-              },
-            ),
+            tail: None,
           },
-        ),
+          options: [
+            {
+              long: "index",
+              short: Some('\u{69}'),
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[UInt32]),
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: None,
+            },
+          ],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: None,
+          errors: [
+            {
+              name: "no-such-stash",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::USAGE_ERROR,
+              exit_code: 128,
+              payload: Some(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
       {
         name: "log",
         aliases: [],
-        doc: { summary: "Show commit logs.", description: "", examples: [] },
-        globals: { options: [], flags: [] },
+        doc: { summary: "Show commit logs.", description: "", examples: [], },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: {
-              fixed: [],
-              tail: Some(
-                {
-                  name: "paths",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  item_type: @tool.wire_refine_path(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Path]),
-                    ),
-                    Some(@types.PathDirection::INPUT),
-                    Some(@types.PathKind::FILE),
-                    None,
-                    extensions=None,
-                  ).index,
-                  min: 0U,
-                  max: None,
-                  separator: Some("--"),
-                  verbatim: false,
-                  accepts_stdio: false,
-                },
-              ),
-            },
-            options: [
-              {
-                long: "max-count",
-                short: Some('\u{6e}'),
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_refine_numeric(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[Int64]),
-                    ),
-                    Some("0"),
-                    Some("9223372036854775807"),
-                    None,
-                  ).index,
-                ),
-                default: None,
-                required: false,
-                env_var: None,
-              },
-              {
-                long: "since",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Datetime]),
-                  ).index,
-                ),
-                default: None,
-                required: false,
-                env_var: None,
-              },
-              {
-                long: "until",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Datetime]),
-                  ).index,
-                ),
-                default: None,
-                required: false,
-                env_var: None,
-              },
-              {
-                long: "author",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::RepeatableList(
-                  {
-                    repetition: @toolCommon.Repetition::Delimited('\u{2c}'),
-                    item_type: @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ).index,
-                  },
-                ),
-                default: Some(
-                  @tool.wire_tool_literal(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),
-                    ),
-                    @tool.ToolLiteral::List([]),
-                  ),
-                ),
-                required: false,
-                env_var: None,
-              },
-              {
-                long: "grep",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::RepeatableList(
-                  {
-                    repetition: @toolCommon.Repetition::Either('\u{2c}'),
-                    item_type: @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                    ).index,
-                  },
-                ),
-                default: Some(
-                  @tool.wire_tool_literal(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),
-                    ),
-                    @tool.ToolLiteral::List([]),
-                  ),
-                ),
-                required: false,
-                env_var: None,
-              },
-            ],
-            flags: [
-              {
-                long: "all-match",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
-                env_var: None,
-              },
-              {
-                long: "invert-grep",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
-                env_var: None,
-              },
-              {
-                long: "oneline",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
-                env_var: None,
-              },
-              {
-                long: "graph",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                shape: @toolCommon.FlagShape::BoolFlag(
-                  { default: false, negatable: false }
-                ),
-                env_var: None,
-              },
-            ],
-            constraints: [
-              @toolCommon.Constraint::AllOrNone(
-                [
-                  @toolCommon.Ref::Present("all-match"),
-                  @toolCommon.Ref::Present("grep"),
-                ],
-              ),
-            ],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some(
-              {
-                type_: @tool.wire_tool_type(
+        body: Some({
+          positionals: {
+            fixed: [],
+            tail: Some({
+              name: "paths",
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              item_type: @tool.wire_refine_path(
+                @tool.wire_tool_type(
                   __golem_schema,
-                  (
-                    @schema.TypeTag::{  }
-                    : @schema.TypeTag[Array[CanonicalLogEntry]]
+                  (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Path]),
+                ),
+                Some(@types.PathDirection::INPUT),
+                Some(@types.PathKind::FILE),
+                None,
+                extensions=None,
+              ).index,
+              min: 0U,
+              max: None,
+              separator: Some("--"),
+              verbatim: false,
+              accepts_stdio: false,
+            }),
+          },
+          options: [
+            {
+              long: "max-count",
+              short: Some('\u{6e}'),
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_refine_numeric(
+                  @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Int64]),
                   ),
+                  Some("0"),
+                  Some("9223372036854775807"),
+                  None,
                 ).index,
-                doc: {
-                  summary: "Show commit logs.",
-                  description: "",
-                  examples: [],
-                },
-                formatters: [
-                  {
-                    name: "oneline",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                  {
-                    name: "short",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                  {
-                    name: "medium",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                  {
-                    name: "full",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                ],
-                default_formatter: "medium",
-              },
-            ),
-            errors: [
+              ),
+              default: None,
+              required: false,
+              env_var: None,
+            },
+            {
+              long: "since",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Datetime]),
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: None,
+            },
+            {
+              long: "until",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Datetime]),
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: None,
+            },
+            {
+              long: "author",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::RepeatableList({
+                repetition: @toolCommon.Repetition::Delimited('\u{2c}'),
+                item_type: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              }),
+              default: Some(
+                @tool.wire_tool_literal(
+                  @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Array[String]]),
+                  ),
+                  @tool.ToolLiteral::List([]),
+                ),
+              ),
+              required: false,
+              env_var: None,
+            },
+            {
+              long: "grep",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::RepeatableList({
+                repetition: @toolCommon.Repetition::Either('\u{2c}'),
+                item_type: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              }),
+              default: Some(
+                @tool.wire_tool_literal(
+                  @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Array[String]]),
+                  ),
+                  @tool.ToolLiteral::List([]),
+                ),
+              ),
+              required: false,
+              env_var: None,
+            },
+          ],
+          flags: [
+            {
+              long: "all-match",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: None,
+            },
+            {
+              long: "invert-grep",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: None,
+            },
+            {
+              long: "oneline",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: None,
+            },
+            {
+              long: "graph",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: None,
+            },
+          ],
+          constraints: [
+            @toolCommon.Constraint::AllOrNone([
+              @toolCommon.Ref::Present("all-match"),
+              @toolCommon.Ref::Present("grep"),
+            ]),
+          ],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[Array[CanonicalLogEntry]]),
+            ).index,
+            doc: {
+              summary: "Show commit logs.",
+              description: "",
+              examples: [],
+            },
+            formatters: [
               {
-                name: "bad-revision",
-                doc: { summary: "", description: "", examples: [] },
-                kind: @toolCommon.ErrorKind::USAGE_ERROR,
-                exit_code: 128,
-                payload: None,
+                name: "oneline",
+                doc: { summary: "", description: "", examples: [], },
               },
               {
-                name: "not-a-repository",
-                doc: { summary: "", description: "", examples: [] },
-                kind: @toolCommon.ErrorKind::USAGE_ERROR,
-                exit_code: 129,
-                payload: None,
+                name: "short",
+                doc: { summary: "", description: "", examples: [], },
+              },
+              {
+                name: "medium",
+                doc: { summary: "", description: "", examples: [], },
+              },
+              {
+                name: "full",
+                doc: { summary: "", description: "", examples: [], },
               },
             ],
-            annotations: Some(
-              {
-                read_only: true,
-                destructive: true,
-                idempotent: true,
-                open_world: true,
-              },
-            ),
-          },
-        ),
+            default_formatter: "medium",
+          }),
+          errors: [
+            {
+              name: "bad-revision",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::USAGE_ERROR,
+              exit_code: 128,
+              payload: None,
+            },
+            {
+              name: "not-a-repository",
+              doc: { summary: "", description: "", examples: [], },
+              kind: @toolCommon.ErrorKind::USAGE_ERROR,
+              exit_code: 129,
+              payload: None,
+            },
+          ],
+          annotations: Some({
+            read_only: true,
+            destructive: true,
+            idempotent: true,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
     ]
@@ -8380,7 +7906,7 @@ fn __golem_tool_wire_CanonicalGit() -> @toolCommon.Tool {
 fn __golem_tool_wire_CanonicalBigBound() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
-    let nodes :Array[@toolCommon.CommandNode] = [
+    let nodes : Array[@toolCommon.CommandNode] = [
       {
         name: "canonical-big-bound",
         aliases: [],
@@ -8389,79 +7915,75 @@ fn __golem_tool_wire_CanonicalBigBound() -> @toolCommon.Tool {
           description: "",
           examples: [],
         },
-        globals: { options: [], flags: [] },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: { fixed: [], tail: None },
-            options: [
-              {
-                long: "count",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_refine_numeric(
-                    @tool.wire_tool_type(
-                      __golem_schema,
-                      (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),
-                    ),
-                    Some("0"),
-                    Some("18446744073709551615"),
-                    None,
-                  ).index,
-                ),
-                default: None,
-                required: false,
-                env_var: None,
-              },
-            ],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: [
-              {
-                name: "invalid-pattern",
-                doc: {
-                  summary: "The supplied pattern is not a valid regular expression.",
-                  description: "",
-                  examples: [],
-                },
-                kind: @toolCommon.ErrorKind::USAGE_ERROR,
-                exit_code: 2,
-                payload: Some(
+        body: Some({
+          positionals: { fixed: [], tail: None, },
+          options: [
+            {
+              long: "count",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_refine_numeric(
                   @tool.wire_tool_type(
                     __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
+                    (@schema.TypeTag::{ } : @schema.TypeTag[UInt64]),
+                  ),
+                  Some("0"),
+                  Some("18446744073709551615"),
+                  None,
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: None,
+            },
+          ],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: None,
+          errors: [
+            {
+              name: "invalid-pattern",
+              doc: {
+                summary: "The supplied pattern is not a valid regular expression.",
+                description: "",
+                examples: [],
               },
-              {
-                name: "no-match",
-                doc: {
-                  summary: "No line matched.",
-                  description: "",
-                  examples: [],
-                },
-                kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
-                exit_code: 1,
-                payload: None,
+              kind: @toolCommon.ErrorKind::USAGE_ERROR,
+              exit_code: 2,
+              payload: Some(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+            },
+            {
+              name: "no-match",
+              doc: {
+                summary: "No line matched.",
+                description: "",
+                examples: [],
               },
-            ],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-              },
-            ),
-          },
-        ),
+              kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
+              exit_code: 1,
+              payload: None,
+            },
+          ],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
     ]
@@ -8487,12 +8009,12 @@ fn __golem_tool_wire_CanonicalBigBound() -> @toolCommon.Tool {
 fn __golem_tool_wire_MoonBitReflectionTest() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
-    let nodes :Array[@toolCommon.CommandNode] = [
+    let nodes : Array[@toolCommon.CommandNode] = [
       {
         name: "moonbit-reflection-test",
         aliases: [],
-        doc: { summary: "", description: "", examples: [] },
-        globals: { options: [], flags: [] },
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
         subcommands: [1, 2, 3],
         body: None,
         http: None,
@@ -8500,238 +8022,219 @@ fn __golem_tool_wire_MoonBitReflectionTest() -> @toolCommon.Tool {
       {
         name: "echo",
         aliases: [],
-        doc: { summary: "", description: "", examples: [] },
-        globals: { options: [], flags: [] },
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: {
-              fixed: [
-                {
-                  name: "label",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-              ],
-              tail: None,
-            },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some(
+        body: Some({
+          positionals: {
+            fixed: [
               {
+                name: "label",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
                 type_: @tool.wire_tool_type(
                   __golem_schema,
-                  (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
                 ).index,
-                doc: { summary: "", description: "", examples: [] },
-                formatters: [
-                  {
-                    name: "default",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                ],
-                default_formatter: "default",
+                default: None,
+                required: true,
+                accepts_stdio: false,
               },
-            ),
-            errors: [],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-              },
-            ),
+            ],
+            tail: None,
           },
-        ),
+          options: [],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+            ).index,
+            doc: { summary: "", description: "", examples: [], },
+            formatters: [
+              {
+                name: "default",
+                doc: { summary: "", description: "", examples: [], },
+              },
+            ],
+            default_formatter: "default",
+          }),
+          errors: [],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
       {
         name: "optional",
         aliases: [],
-        doc: { summary: "", description: "", examples: [] },
-        globals: { options: [], flags: [] },
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: { fixed: [], tail: None },
-            options: [
+        body: Some({
+          positionals: { fixed: [], tail: None, },
+          options: [
+            {
+              long: "maybe",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: None,
+            },
+          ],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+            ).index,
+            doc: { summary: "", description: "", examples: [], },
+            formatters: [
               {
-                long: "maybe",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
-                value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
-                default: None,
-                required: false,
-                env_var: None,
+                name: "default",
+                doc: { summary: "", description: "", examples: [], },
               },
             ],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some(
-              {
-                type_: @tool.wire_tool_type(
-                  __golem_schema,
-                  (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                ).index,
-                doc: { summary: "", description: "", examples: [] },
-                formatters: [
-                  {
-                    name: "default",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                ],
-                default_formatter: "default",
-              },
-            ),
-            errors: [],
-            annotations: Some(
-              {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-              },
-            ),
-          },
-        ),
+            default_formatter: "default",
+          }),
+          errors: [],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
       {
         name: "canonical-values",
         aliases: [],
-        doc: { summary: "", description: "", examples: [] },
-        globals: { options: [], flags: [] },
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
         subcommands: [],
-        body: Some(
-          {
-            positionals: {
-              fixed: [
-                {
-                  name: "signed",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[Int64]),
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-                {
-                  name: "unsigned",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-                {
-                  name: "duration",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[@schema.Duration]),
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-                {
-                  name: "quantity",
-                  doc: { summary: "", description: "", examples: [] },
-                  value_name: None,
-                  type_: @tool.wire_tool_type(
-                    __golem_schema,
-                    (
-                      @schema.TypeTag::{  }
-                      : @schema.TypeTag[@schema.Quantity[ReflectionMeters]]
-                    ),
-                  ).index,
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
-                },
-              ],
-              tail: None,
-            },
-            options: [
+        body: Some({
+          positionals: {
+            fixed: [
               {
-                long: "maybe",
-                short: None,
-                aliases: [],
-                doc: { summary: "", description: "", examples: [] },
+                name: "signed",
+                doc: { summary: "", description: "", examples: [], },
                 value_name: None,
-                shape: @toolCommon.OptionShape::Scalar(
-                  @tool.wire_tool_type(
-                    __golem_schema,
-                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-                  ).index,
-                ),
-                default: None,
-                required: false,
-                env_var: None,
-              },
-            ],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some(
-              {
                 type_: @tool.wire_tool_type(
                   __golem_schema,
-                  (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                  (@schema.TypeTag::{ } : @schema.TypeTag[Int64]),
                 ).index,
-                doc: { summary: "", description: "", examples: [] },
-                formatters: [
-                  {
-                    name: "default",
-                    doc: { summary: "", description: "", examples: [] },
-                  },
-                ],
-                default_formatter: "default",
+                default: None,
+                required: true,
+                accepts_stdio: false,
               },
-            ),
-            errors: [],
-            annotations: Some(
               {
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
+                name: "unsigned",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                type_: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[UInt64]),
+                ).index,
+                default: None,
+                required: true,
+                accepts_stdio: false,
               },
-            ),
+              {
+                name: "duration",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                type_: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[@schema.Duration]),
+                ).index,
+                default: None,
+                required: true,
+                accepts_stdio: false,
+              },
+              {
+                name: "quantity",
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                type_: @tool.wire_tool_type(
+                  __golem_schema,
+                  (
+                    @schema.TypeTag::{ } :
+                    @schema.TypeTag[@schema.Quantity[ReflectionMeters]]),
+                ).index,
+                default: None,
+                required: true,
+                accepts_stdio: false,
+              },
+            ],
+            tail: None,
           },
-        ),
+          options: [
+            {
+              long: "maybe",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: None,
+            },
+          ],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: Some({
+            type_: @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+            ).index,
+            doc: { summary: "", description: "", examples: [], },
+            formatters: [
+              {
+                name: "default",
+                doc: { summary: "", description: "", examples: [], },
+              },
+            ],
+            default_formatter: "default",
+          }),
+          errors: [],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+        }),
         http: None,
       },
     ]

@@ -12,11 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::operation::OperationDelivery;
 use super::{
     CardAlgebraError, CardParseError, CardVerb, DurableWorkerCtx, PermissionPattern,
     PolymorphicPermissionPattern, RenderedPermissionFields, ResolvedPermissionCard, StoredCard,
     WorkerCtx, parse_permission_fields, parse_polymorphic_permission_fields, permissions_types,
 };
+use crate::durable_host::attribution::with_import_access;
+use crate::durable_host::concurrent::InvocationIdSource;
+use crate::durable_host::tool::get_tool_model_access;
+use wasmtime::component::{Accessor, HasSelf};
 
 impl From<jiff::Timestamp> for permissions_types::Timestamp {
     fn from(timestamp: jiff::Timestamp) -> Self {
@@ -34,13 +39,31 @@ pub(super) fn parse_pattern_grant(
         .map_err(permission_error_from_parse)
 }
 
-pub(super) async fn normalize_tool_grants<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
+/// Resolves the tool aliases in the `tool` grants of a derivation against recorded `get-tool`
+/// calls. `invocation_id` identifies the import's durable calls. Each `get-tool` call keeps its
+/// guest completion in `delivery`, so the call whose result ends the operation delivers it.
+pub(super) async fn normalize_tool_grants_access<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    invocation_id: InvocationIdSource,
+    delivery: &mut OperationDelivery,
     sets: [&mut Vec<permissions_types::PatternGrant>; 4],
-) -> anyhow::Result<Result<(), permissions_types::PermissionError>> {
+) -> anyhow::Result<Result<(), permissions_types::PermissionError>>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
     use golem_common::model::card::ToolResourcePattern;
     use golem_common::model::card::owner::ToolOwnerPattern;
 
+    let owner = with_import_access(accessor, |mut access| {
+        let metadata = access.get().owner_component_metadata();
+        (
+            metadata.account_email.clone(),
+            metadata.application_name.clone(),
+            metadata.environment_name.clone(),
+            metadata.component_name.clone(),
+        )
+    });
     let mut definitions = std::collections::BTreeMap::new();
     for grant in sets.into_iter().flatten() {
         if grant.class != "tool" {
@@ -66,10 +89,10 @@ pub(super) async fn normalize_tool_grants<Ctx: WorkerCtx>(
                     component,
                     tool,
                 },
-            ) if account == &ctx.owner_component_metadata().account_email
-                && application == &ctx.owner_component_metadata().application_name
-                && environment == &ctx.owner_component_metadata().environment_name
-                && component == &ctx.owner_component_metadata().component_name =>
+            ) if account == &owner.0
+                && application == &owner.1
+                && environment == &owner.2
+                && component == &owner.3 =>
             {
                 Some(tool.clone())
             }
@@ -81,7 +104,11 @@ pub(super) async fn normalize_tool_grants<Ctx: WorkerCtx>(
         let definition = match tool_name {
             Some(name) if grant.resource_id != "*" => {
                 if !definitions.contains_key(&name) {
-                    definitions.insert(name.clone(), ctx.get_tool_model(name.clone()).await?);
+                    delivery.settle()?;
+                    let (tool, call_delivery) =
+                        get_tool_model_access(accessor, invocation_id, name.clone()).await?;
+                    delivery.keep(call_delivery)?;
+                    definitions.insert(name.clone(), tool);
                 }
                 definitions[&name].as_ref()
             }

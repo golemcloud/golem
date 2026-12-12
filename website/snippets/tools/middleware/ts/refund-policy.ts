@@ -11,7 +11,7 @@ export const refundPolicy = refund.middleware({ //@
       await checkRateLimit(caller.original) //@
       if (args.amount > 10_000) {
         // the durable caller can wait for a person across restarts:
-        const approval = createPromise() //@
+        const approval = await createPromise() //@
         await askFinance(approval, args.charge, args.amount)
         const verdict = await awaitPromise(approval) //@
         if (!approved(verdict)) throw refuse('declined') //@

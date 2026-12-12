@@ -18,7 +18,7 @@ pub struct Writer[T] {
 }
 
 ///|
-fn[T] make_writer(
+async fn[T] make_writer(
   url : String,
   content_type : String,
   encode : (Array[T]) -> @durable-streams.DurableStreamAppendPayload raise,
@@ -27,7 +27,7 @@ fn[T] make_writer(
   auth : @types.Secret?,
   timeout_ms : UInt64,
   max_retries : Int32,
-) -> Writer[T] raise {
+) -> Writer[T] {
   check_timeout(timeout_ms)
   guard epoch <= 9007199254740991 else {
     raise DurableStreamError::InvalidState("producer epoch exceeds 2^53-1")
@@ -40,7 +40,7 @@ fn[T] make_writer(
   guard !id.is_empty() else {
     raise DurableStreamError::InvalidState("producer ID must not be empty")
   }
-  let resource = @durable-streams.DurableStreamWriter::durable_stream_writer(
+  let resource = @durable-streams.DurableStreamWriter::open(
     { url, content_type, producer_id: id, producer_epoch: epoch, timeout_ms, },
     auth,
   )
@@ -60,14 +60,14 @@ fn[T] make_writer(
 
 ///|
 /// Uses MoonBit's ToJson convention, including string-encoded 64-bit integers.
-pub fn[T : ToJson] json_writer(
+pub async fn[T : ToJson] json_writer(
   url : String,
   producer_id? : String,
   epoch~ : UInt64 = 0,
   auth? : @types.Secret,
   timeout_ms~ : UInt64 = 30000,
   max_retries~ : Int32 = 8,
-) -> Writer[T] raise {
+) -> Writer[T] {
   json_writer_with_codec(
     url,
     value => value.to_json().stringify(),
@@ -82,7 +82,7 @@ pub fn[T : ToJson] json_writer(
 ///|
 /// Encode each logical message separately. A codec returning an array encodes
 /// one array-valued message; only the host adds the outer array framing.
-pub fn[T] json_writer_with_codec(
+pub async fn[T] json_writer_with_codec(
   url : String,
   encode : (T) -> String raise,
   producer_id? : String,
@@ -90,7 +90,7 @@ pub fn[T] json_writer_with_codec(
   auth? : @types.Secret,
   timeout_ms~ : UInt64 = 30000,
   max_retries~ : Int32 = 8,
-) -> Writer[T] raise {
+) -> Writer[T] {
   make_writer(
     url,
     "application/json",
@@ -112,7 +112,7 @@ pub fn[T] json_writer_with_codec(
 }
 
 ///|
-pub fn byte_writer(
+pub async fn byte_writer(
   url : String,
   content_type~ : String = "application/octet-stream",
   producer_id? : String,
@@ -120,7 +120,7 @@ pub fn byte_writer(
   auth? : @types.Secret,
   timeout_ms~ : UInt64 = 30000,
   max_retries~ : Int32 = 8,
-) -> Writer[Byte] raise {
+) -> Writer[Byte] {
   make_writer(
     url,
     content_type,

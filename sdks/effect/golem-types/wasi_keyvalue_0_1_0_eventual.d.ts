@@ -26,7 +26,7 @@ declare module 'wasi:keyvalue/eventual@0.1.0' {
    * If any other error occurs, it returns an `Err(error)`.
    * @throws Error
    */
-  export function get(bucket: Bucket, key: Key): IncomingValue | undefined;
+  export function get(bucket: Bucket, key: Key): Promise<IncomingValue | undefined>;
   /**
    * Set the value associated with the key in the bucket. If the key already
    * exists in the bucket, it overwrites the value.
@@ -34,14 +34,14 @@ declare module 'wasi:keyvalue/eventual@0.1.0' {
    * If any other error occurs, it returns an `Err(error)`.
    * @throws Error
    */
-  export function set(bucket: Bucket, key: Key, outgoingValue: OutgoingValue): void;
+  export function set(bucket: Bucket, key: Key, outgoingValue: OutgoingValue): Promise<void>;
   /**
    * Delete the key-value pair associated with the key in the bucket.
    * If the key does not exist in the bucket, it does nothing.
    * If any other error occurs, it returns an `Err(error)`.
    * @throws Error
    */
-  export function delete_(bucket: Bucket, key: Key): void;
+  export function delete_(bucket: Bucket, key: Key): Promise<void>;
   /**
    * Check if the key exists in the bucket.
    * If the key exists in the bucket, it returns `Ok(true)`. If the key does
@@ -49,7 +49,7 @@ declare module 'wasi:keyvalue/eventual@0.1.0' {
    * If any other error occurs, it returns an `Err(error)`.
    * @throws Error
    */
-  export function exists(bucket: Bucket, key: Key): boolean;
+  export function exists(bucket: Bucket, key: Key): Promise<boolean>;
   export type Bucket = wasiKeyvalue010Types.Bucket;
   export type Error = wasiKeyvalue010Types.Error;
   export type IncomingValue = wasiKeyvalue010Types.IncomingValue;

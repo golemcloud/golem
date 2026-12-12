@@ -15,14 +15,14 @@ export const MultipartIndex = defineAgent({
     inspect: method({ input: {}, returns: z.string() }),
   },
 }).implement({
-  init: (): State => ({ revision: 0, index: Uint8Array.from({ length: 256 }, (_, i) => i), restored: false, promiseId: createPromise() }),
+  init: async (): Promise<State> => ({ revision: 0, index: Uint8Array.from({ length: 256 }, (_, i) => i), restored: false, promiseId: await createPromise() }),
   methods: {
     append({ byte }) {
       this.revision++;
       this.index = new Uint8Array([...this.index, byte]);
     },
     async inspect() {
-      completePromise(this.promiseId, new Uint8Array([42]));
+      await completePromise(this.promiseId, new Uint8Array([42]));
       if ((await awaitPromise(this.promiseId))[0] !== 42) throw new Error('promise payload mismatch');
       return `${marker}|${this.revision}|${this.restored}|${Array.from(this.index).join(',')}`;
     },

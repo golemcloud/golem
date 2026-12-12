@@ -2039,7 +2039,7 @@ class CodegenPipelineSpec extends munit.FunSuite {
       content
     )
     assert(content.contains("def apply(id: UUID): _root_.scala.concurrent.Future[Option[UUID]]"), content)
-    assert(content.contains("def upsert(tenant: UUID): UsersRemote"), content)
+    assert(content.contains("def upsert(tenant: UUID): _root_.scala.concurrent.Future[UsersRemote]"), content)
     assert(content.contains("_root_.golem.AgentCompanionBase[_root_.example.Users]"), content)
   }
 

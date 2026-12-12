@@ -168,6 +168,7 @@ struct CreateOplogConstructor {
 struct PrimaryOplog {
     jobs: tokio::sync::mpsc::UnboundedSender<OplogJob>,
     closed: OplogCloseCompletion,
+    settled: OplogCloseCompletion,
     tasks: super::WorkerTasks,
     retired: AtomicBool,
     key: String,

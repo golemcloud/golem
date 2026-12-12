@@ -39,6 +39,8 @@ The examples below use a durable `CounterAgent` with constructor field `name: st
 
 List the visible types or look up one by name. A discovered type exposes its name, description, lifecycle mode, whether it is serial (`serial`; see [serial and overlapping invocations](/next/develop/defining-components#serial-and-overlapping-invocations)), source language, implementing component, constructor schema, methods, and configuration declarations. Each method exposes its name, description, input schema, and optional output schema. Input schemas contain caller-supplied fields only; the invocation context and configuration are not inputs.
 
+Agent-type enumeration is asynchronous. Individual-type lookup and metadata inspection remain synchronous.
+
 Discovered calls validate inputs before RPC and validate declared outputs after the call. A unit-returning method has no output schema or returned value; invocation metadata is still available.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
@@ -51,8 +53,8 @@ import {
 } from "@golemcloud/golem-ts-sdk"
 
 export async function inspectAndCallCounter() {
-  const available = getAllAgentTypes()
-  const counterType = getReflectedAgentType("CounterAgent")
+  const available = await getAllAgentTypes()
+  const counterType = await getReflectedAgentType("CounterAgent")
   if (!counterType || counterType.mode !== "durable") {
     throw new Error("CounterAgent unavailable or not durable")
   }
@@ -63,7 +65,7 @@ export async function inspectAndCallCounter() {
   if (!checked.success) throw new Error(JSON.stringify(checked.issues))
   console.log(available.map(type => type.name), add.input.toJsonSchema())
 
-  const client = counterType.client.upsert({ name: "main" })
+  const client = await counterType.client.upsert({ name: "main" })
   const result = await client.method("add").invoke(args)
   console.log(result.value, result.metadata.agentId)
   return result
@@ -107,15 +109,15 @@ Inside an async function returning `Result<_, GolemReflectError>`:
 use golem_rust::{get_agent_type, get_all_agent_types, GolemReflectError};
 use golem_rust::serde_json::json;
 
-let available = get_all_agent_types()?;
-let counter_type = get_agent_type("CounterAgent")?;
+let available = get_all_agent_types().await?;
+let counter_type = get_agent_type("CounterAgent").await?;
 let add = counter_type.method("add")?;
 let args = json!({ "by": 5 });
 let input_schema = add.input().to_json_schema(true)?;
 let output_schema = add.output().map(|schema| schema.to_json_schema(true)).transpose()?;
 let constructor_schema = counter_type.constructor_input().to_json_schema(true)?;
 
-let client = counter_type.client().upsert_json(&json!({ "name": "main" }))?;
+let client = counter_type.client().upsert_json(&json!({ "name": "main" })).await?;
 let result = client.method("add")?.invoke_json(&args).await?;
 println!("{:?}: {:?}", result.metadata, result.value);
 ```
@@ -135,26 +137,26 @@ import zio.blocks.schema.json.Json
 val constructor = Json.Object("name" -> Json.String("main"))
 val args = Json.Object("by" -> Json.Number(BigDecimal(5)))
 val available = Reflection.getAllAgentTypes()
-val prepared = for {
-  counterType <- Reflection.getAgentType("CounterAgent").flatMap(
+val prepared = Reflection.getAgentType("CounterAgent").map(_.flatMap(
     _.toRight(GolemReflectError.Discovery("CounterAgent unavailable"))
-  )
-  add <- counterType.method("add").toRight(
-    GolemReflectError.Discovery("add unavailable")
-  )
-} yield (counterType, add)
+  ).flatMap { counterType =>
+    counterType.method("add")
+      .toRight(GolemReflectError.Discovery("add unavailable"))
+      .map(add => (counterType, add))
+  })
 
-val call = for {
-  pair <- prepared
-  client <- pair._1.client.upsert(constructor)
-  method <- client.method("add")
-} yield {
-  println(pair._2.input.toJsonSchema())
-  method.invokeJson(args)
+val call = prepared.flatMap {
+  case Left(error) => scala.concurrent.Future.successful(Left(error))
+  case Right((counterType, add)) =>
+    println(add.input.toJsonSchema())
+    counterType.client.upsert(constructor).flatMap(_.flatMap(_.method("add")) match {
+      case Left(error) => scala.concurrent.Future.successful(Left(error))
+      case Right(method) => method.invokeJson(args)
+    })
 }
 ```
 
-Discovery returns `Either[GolemReflectError, Option[AgentType]]`. Metadata method lookup returns `Option`. `call` is an `Either` containing a `Future[Either[...]]`: await the future in your agent method and handle both error boundaries. Inspect `constructorInput`, `methods`, `config`, `mode`, and `implementedBy`.
+Discovery returns `Future[Either[GolemReflectError, Option[AgentType]]]`. Metadata method lookup returns `Option`. `call` is a `Future[Either[...]]`: await it in your agent method and handle its error boundary. Inspect `constructorInput`, `methods`, `config`, `mode`, and `implementedBy`.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -246,9 +248,9 @@ export const Counter = defineAgentClient({
 export const CounterMethods = defineAgentClient({ methods: Counter.methods })
 
 export async function callCounter() {
-  const full = Counter.client.upsert({ name: "main" })
+  const full = await Counter.client.upsert({ name: "main" })
   const agentId = await full.agentId()
-  const methodOnly = CounterMethods.getById(agentId)
+  const methodOnly = await CounterMethods.getById(agentId)
   return [await full.add({ by: 5 }), await methodOnly.add({ by: 5 })]
 }
 ```
@@ -293,9 +295,9 @@ trait CounterMethods {
 }
 
 // Inside an async function returning Result:
-let full = CounterApiClient::upsert("main".to_string())?;
+let full = CounterApiClient::upsert("main".to_string()).await?;
 let total = full.add(5).await?;
-let methods = CounterMethodsClient::get_by_id(&existing_id)?;
+let methods = CounterMethodsClient::get_by_id(&existing_id).await?;
 let other = methods.add(5).await?;
 ```
 
@@ -319,11 +321,14 @@ val methods = AgentClientDefinition.methodOnly
 val methodAdd = methods.method(
   "add", InputRecordCodec.single[Int]("by"), OutputCodec.single[Int]
 )
-val fullCall = full.client.upsert("main").map(_.method(fullAdd).invoke(5))
+val fullCall = full.client.upsert("main").flatMap {
+  case Left(error) => scala.concurrent.Future.successful(Left(error))
+  case Right(client) => client.method(fullAdd).invoke(5)
+}
 val methodClient = methods.getById(existingId)
 ```
 
-`existingId` is a `golem.AgentId`. `fullCall` is an `Either` containing a `Future`; a successful invocation contains the typed `value`. `getById` returns an `Either` with the method-only client at once.
+`existingId` is a `golem.AgentId`. `fullCall` is a `Future[Either[...]]`; a successful invocation contains the typed `value`. Method-only `getById` returns a `Future[Either[...]]` with the client.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -388,7 +393,7 @@ Use the SDK's patched Go toolchain, which supports generic methods.
 
 ## Get, parse, and bind agent IDs
 
-An agent ID is a UUID that Golem issues when it creates the agent. It carries a tag of the agent type, but not the constructor values, so the SDK cannot compute it offline: ask a client for the ID of its agent, or parse a saved ID. On a client of `upsert`, asking for the ID creates the keyed agent when it is missing. Looking up the agent type of an ID reads its type tag and does not check that the agent exists. Binding by ID (`getById`) never creates an agent: an unknown ID, or the ID of an agent of another type, fails with a not-found error.
+An agent ID is a UUID that Golem issues when it creates the agent. It carries a tag of the agent type, but not the constructor values, so the SDK cannot compute it offline: ask a client for the ID of its agent, or parse a saved ID. Awaiting `upsert` creates and initializes the keyed agent when it is missing. Looking up the agent type of an ID reads its type tag and does not check that the agent exists. Binding by ID (`getById`) never creates an agent: an unknown ID, or the ID of an agent of another type, fails with a not-found error.
 
 A full or discovered client checks the type name and constructor of the agents it creates; a method-only or fully dynamic client has no such local schema authority.
 
@@ -398,14 +403,15 @@ A full or discovered client checks the type name and constructor of the agents i
 ```typescript
 import { AgentId, getAgentTypeByAgentId } from "@golemcloud/golem-ts-sdk"
 
-const id = await counterType.client.upsert({ name: "main" }).agentId()
+const client = await counterType.client.upsert({ name: "main" })
+const id = await client.agentId()
 const saved: string = id
 const parsed = AgentId.parse(saved)
-const currentType = getAgentTypeByAgentId(parsed)
+const currentType = await getAgentTypeByAgentId(parsed)
 if (!currentType || currentType.mode !== "durable") {
   throw new Error("Agent type unavailable or not durable")
 }
-const rebound = currentType.client.getById(parsed)
+const rebound = await currentType.client.getById(parsed)
 ```
 
 `AgentId.parse` checks only the UUID text form.
@@ -433,30 +439,31 @@ const rebound = yield* currentType.client.getById(parsed)
 ```rust
 use golem_rust::get_agent_type_for;
 
-let client = counter_type.client().upsert_json(&json!({ "name": "main" }))?;
+let client = counter_type.client().upsert_json(&json!({ "name": "main" })).await?;
 let id = client.agent_id().await?;
-let current_type = get_agent_type_for(&id)?;
-let rebound = current_type.client().get_by_id(&id)?;
+let current_type = get_agent_type_for(&id).await?;
+let rebound = current_type.client().get_by_id(&id).await?;
 ```
 
-`golem_rust::AgentId::new(uuid)` wraps a saved `golem_rust::Uuid`. `counter_type.lookup_agent_id_json(&constructor)` returns the ID of an existing keyed agent, or `None`, and never creates it.
+`golem_rust::AgentId::new(uuid)` wraps a saved `golem_rust::Uuid`. `counter_type.lookup_agent_id_json(&constructor).await` returns the ID of an existing keyed agent, or `None`, and never creates it.
   </Tabs.Tab>
   <Tabs.Tab>
 
 With an implicit `ExecutionContext`:
 
 ```scala
-val rebound = prepared.flatMap { case (counterType, _) =>
-  counterType.client.upsert(constructor)
-}.map { client =>
-  client.agentId().map {
-    case Left(error) => Left(error)
-    case Right(id) =>
-      Reflection.getAgentTypeFor(id) match {
+val rebound = prepared.flatMap {
+  case Left(error) => scala.concurrent.Future.successful(Left(error))
+  case Right((counterType, _)) => counterType.client.upsert(constructor).flatMap {
+    case Left(error) => scala.concurrent.Future.successful(Left(error))
+    case Right(client) => client.agentId().flatMap {
+      case Left(error) => scala.concurrent.Future.successful(Left(error))
+      case Right(id) => Reflection.getAgentTypeFor(id).flatMap {
         case Right(Some(currentType)) => currentType.getById(id)
-        case Right(None) => Left(GolemReflectError.Discovery("Agent type unavailable"))
-        case Left(error) => Left(error)
+        case Right(None) => scala.concurrent.Future.successful(Left(GolemReflectError.Discovery("Agent type unavailable")))
+        case Left(error) => scala.concurrent.Future.successful(Left(error))
       }
+    }
   }
 }
 ```
@@ -508,18 +515,18 @@ An ephemeral agent type offers only `upsert` (in MoonBit reflection, `ephemeral_
 ```typescript
 const fresh = await counterType.client.create({ name: "main" })
 const id = await fresh.agentId()
-const known = counterType.client.getById(id)
+const known = await counterType.client.getById(id)
 const result = await known.method("add").invoke({ by: 5 })
 ```
 
 For an ephemeral discovered type, use `upsert`. For example:
 
 ```typescript
-const requestType = getReflectedAgentType("RequestAgent")
+const requestType = await getReflectedAgentType("RequestAgent")
 if (!requestType || requestType.mode !== "ephemeral") {
   throw new Error("RequestAgent unavailable or not ephemeral")
 }
-const request = requestType.client.upsert({ route: "summarize" })
+const request = await requestType.client.upsert({ route: "summarize" })
 const result = await request.method("run").invoke({ text: "hello" })
 console.log(result.metadata.agentId, result.metadata.invocationId)
 ```
@@ -557,7 +564,7 @@ let fresh = counter_type
     .create_json(&json!({ "name": "main" }), Default::default())
     .await?;
 let id = fresh.agent_id().await?;
-let known = counter_type.client().get_by_id(&id)?;
+let known = counter_type.client().get_by_id(&id).await?;
 let result = known.method("add")?.invoke_json(&args).await?;
 ```
 
@@ -568,14 +575,14 @@ For an ephemeral type, use `upsert_json`; `create_json` and `get_by_id` fail.
 With an implicit `ExecutionContext`:
 
 ```scala
-val known = prepared match {
+val known = prepared.flatMap {
   case Left(error) => Future.successful(Left(error))
   case Right((counterType, _)) =>
     counterType.client.create(constructor).flatMap {
       case Left(error) => Future.successful(Left(error))
       case Right(fresh) =>
-        fresh.agentId().map {
-          case Left(error) => Left(error)
+        fresh.agentId().flatMap {
+          case Left(error) => Future.successful(Left(error))
           case Right(id)   => counterType.client.getById(id)
         }
     }
@@ -751,17 +758,23 @@ let again = method.invocation(scheduled.id()); // rebuilds the handle; no remote
   <Tabs.Tab>
 
 ```scala
-val method = for {
-  pair <- prepared
-  client <- pair._1.client.upsert(constructor)
-  add <- client.method("add")
-} yield add
+val method = prepared.flatMap {
+  case Left(error) => Future.successful(Left(error))
+  case Right((counterType, _)) => counterType.client.upsert(constructor)
+    .map(_.flatMap(_.method("add")))
+}
 
-val triggered = method.map(_.triggerJson(args))
-val withdrawn = method.map(_.scheduleJson(at, args).flatMap {
-  case Right(scheduled) => scheduled.cancel()
-  case Left(error)      => Future.failed(new RuntimeException(error.message))
-})
+val triggered = method.flatMap {
+  case Left(error) => Future.successful(Left(error))
+  case Right(add) => add.triggerJson(args)
+}
+val withdrawn = method.flatMap {
+  case Left(error) => Future.successful(Left(error))
+  case Right(add) => add.scheduleJson(at, args).flatMap {
+    case Right(scheduled) => scheduled.cancel()
+    case Left(error) => Future.successful(Left(error))
+  }
+}
 ```
 
 `at` is `golem.Datetime`. Awaited reflected agent calls return a `Future`, with no public pending-call cancellation handle. Trigger and schedule complete with a `golem.runtime.rpc.Invocation` handle once the target has durably accepted the invocation; `cancel()` withdraws an invocation that has not started.
@@ -824,11 +837,10 @@ let result = client.method("add")?
   <Tabs.Tab>
 
 ```scala
-val lentCall = for {
-  pair <- prepared
-  client <- pair._1.client.upsert(constructor)
-  method <- client.method("add")
-} yield method.invokeJson(args, Some(scopeCard))
+val lentCall = method.flatMap {
+  case Left(error) => Future.successful(Left(error))
+  case Right(add) => add.invokeJson(args, Some(scopeCard))
+}
 ```
   </Tabs.Tab>
   <Tabs.Tab>
@@ -861,9 +873,10 @@ These examples pack `add`'s JSON input, invoke dynamically, and validate and dec
 With `DynamicAgentClient` imported from the SDK:
 
 ```typescript
-const id = await counterType.client.upsert({ name: "main" }).agentId()
+const client = await counterType.client.upsert({ name: "main" })
+const id = await client.agentId()
 const input = add.input.packJson({ by: 5 })
-const dynamic = DynamicAgentClient.getById(id)
+const dynamic = await DynamicAgentClient.getById(id)
 const result = await dynamic.method("add").invokeValue(input)
 if (!add.output || result.value === undefined) {
   throw new Error("add must return a value")
@@ -897,9 +910,10 @@ Dynamic methods also expose `trigger` and `schedule`, both taking native values.
   <Tabs.Tab>
 
 ```rust
-let id = counter_type.client().upsert_json(&json!({ "name": "main" }))?.agent_id().await?;
+let client = counter_type.client().upsert_json(&json!({ "name": "main" })).await?;
+let id = client.agent_id().await?;
 let input = add.input().pack_json(&args)?;
-let dynamic = golem_rust::DynamicAgentClient::from_agent_id(&id)?;
+let dynamic = golem_rust::DynamicAgentClient::from_agent_id(&id).await?;
 let result = dynamic.method("add").invoke_value(input).await?;
 let output = add.output().ok_or_else(|| {
     GolemReflectError::MalformedRemoteOutput("add declares unit output".into())
@@ -915,26 +929,28 @@ Dynamic methods also expose `trigger_value` and `schedule_value`, which return a
   </Tabs.Tab>
   <Tabs.Tab>
 
-With an implicit `ExecutionContext` and an agent ID `id`, for example from a client's `agentId()`, the outer `Either` prepares a `Future`:
+With an implicit `ExecutionContext` and an agent ID `id`, for example from a client's `agentId()`, compose discovery, binding and invocation as futures:
 
 ```scala
-val dynamicCall = for {
-  pair <- prepared.left.map(_.message)
-  input <- pair._2.input.packJson(args).left.map(_.message)
-} yield DynamicAgentClient.getById(id) match {
+val dynamicCall = prepared.flatMap {
   case Left(error) => Future.successful(Left(error.message))
-  case Right(dynamic) =>
-    dynamic.method("add").invokeValue(input).map {
-      _.left.map(_.message).flatMap { result =>
-        for {
-          output <- pair._2.output.toRight("add declares unit output")
-          value <- result.value.toRight("add returned no value")
-          _ <- output.validateValue(value)
-            .left.map(_.map(_.message).mkString("; "))
-          total <- output.unpackJson(value).left.map(_.message)
-        } yield total
+  case Right(pair) => pair._2.input.packJson(args) match {
+    case Left(error) => Future.successful(Left(error.message))
+    case Right(input) => DynamicAgentClient.getById(id).flatMap {
+      case Left(error) => Future.successful(Left(error.message))
+      case Right(dynamic) => dynamic.method("add").invokeValue(input).map {
+        _.left.map(_.message).flatMap { result =>
+          for {
+            output <- pair._2.output.toRight("add declares unit output")
+            value <- result.value.toRight("add returned no value")
+            _ <- output.validateValue(value)
+              .left.map(_.map(_.message).mkString("; "))
+            total <- output.unpackJson(value).left.map(_.message)
+          } yield total
+        }
       }
     }
+  }
 }
 ```
 
@@ -1003,7 +1019,7 @@ These examples assume a visible tool named `reports` with a callable `summary` c
 ```typescript
 import { getReflectedToolType } from "@golemcloud/golem-ts-sdk"
 
-const reports = getReflectedToolType("reports")
+const reports = await getReflectedToolType("reports")
 const summary = reports?.command(["summary"])
 if (!summary?.inputSchema) throw new Error("summary command unavailable")
 console.log(summary.inputSchema.toJsonSchema())
@@ -1030,7 +1046,7 @@ const result = yield* summary.invokeJson({ name: "main" })
 Inside an async function whose error type can contain tool reflection errors:
 
 ```rust
-let reports = golem_rust::get_tool_type("reports")?;
+let reports = golem_rust::get_tool_type("reports").await?;
 let summary = reports.command(&["summary"])?;
 let input_schema = summary.input_schema().to_json_schema(true)?;
 let result = summary.invoke_json(&json!({ "name": "main" })).await?;
@@ -1041,10 +1057,12 @@ let result = summary.invoke_json(&json!({ "name": "main" })).await?;
   <Tabs.Tab>
 
 ```scala
-val toolCall = for {
-  reports <- Reflection.getToolType("reports")
-  summary <- reports.command(List("summary"))
-} yield summary.invokeJson(Json.Object("name" -> Json.String("main")))
+val toolCall = Reflection.getToolType("reports").map { found =>
+  for {
+    reports <- found
+    summary <- reports.command(List("summary"))
+  } yield summary.invokeJson(Json.Object("name" -> Json.String("main")))
+}
 ```
 
 `Reflection.getAllToolTypes()` lists visible tools. Check that a selected node has a command body before invocation. Started calls expose output streams and cancellation; see [Calling tools](/next/how-to-guides/scala/golem-call-tool-scala).

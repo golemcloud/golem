@@ -147,7 +147,7 @@ pub fn StreamingRpcTarget::produce_binary_chunks(
 }
 
 ///|
-pub fn StreamingRpcTarget::create_output_gate(_self : Self) -> Gate {
+pub async fn StreamingRpcTarget::create_output_gate(_self : Self) -> Gate {
   Gate::from_host(@api.create_promise())
 }
 

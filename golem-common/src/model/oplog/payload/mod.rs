@@ -31,7 +31,7 @@ use crate::model::agent::{ResolvedRevert, RevertWorkerTarget};
 use crate::model::agent_secret::AgentSecretRevision;
 use crate::model::card::ScopeCard;
 use crate::model::component::ComponentRevision;
-use crate::model::durable_stream::StreamInvocationId;
+use crate::model::durable_stream::{LocalStreamReaderId, StreamInvocationId};
 use crate::model::entity::{EntityCallMode, ToolInputDecodeFailure};
 use crate::model::environment::EnvironmentId;
 use crate::model::oplog::payload::external_durable_stream::{
@@ -109,6 +109,65 @@ impl From<&crate::model::agent::RegisteredAgentType> for RpcAgentTypeReference {
     }
 }
 
+/// Identifies a quota token in the oplog of the worker that holds it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+pub enum QuotaTokenId {
+    CreatedAt(OplogIndex),
+    LocalTransfer(uuid::Uuid),
+    InvocationInput {
+        invocation_start: OplogIndex,
+        ordinal: u64,
+    },
+    RpcReply {
+        call_start: OplogIndex,
+        ordinal: u64,
+    },
+    ToolReply {
+        call_start: OplogIndex,
+        response_slot: u64,
+        ordinal: u64,
+    },
+    EntityInput {
+        entity_start: OplogIndex,
+        ordinal: u64,
+    },
+    MiddlewareParameters {
+        entity_start: OplogIndex,
+        ordinal: u64,
+    },
+    StreamItem {
+        reader: LocalStreamReaderId,
+        read_ordinal: u64,
+        ordinal: u64,
+    },
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+pub struct QuotaSplitCredit {
+    pub parent_expected_use: u64,
+    pub parent_credit: i64,
+    pub child_credit: i64,
+    pub credit_at_seconds: i64,
+    pub credit_at_nanos: i32,
+}
+
 oplog_payload! {
     HostRequest => {
         NoInput {},
@@ -174,11 +233,11 @@ oplog_payload! {
             path: Vec<String>,
             expected_type: SchemaGraph
         },
-        DurableStreamReaderNew {
+        DurableStreamReaderOpen {
             options: DurableStreamReaderOptions,
             auth: Option<DurableStreamAuth>,
         },
-        DurableStreamWriterNew {
+        DurableStreamWriterOpen {
             options: DurableStreamWriterOptions,
             auth: Option<DurableStreamAuth>,
         },
@@ -299,10 +358,21 @@ oplog_payload! {
             expected_use: u64,
         },
         QuotaReserveRequest {
+            token: Option<QuotaTokenId>,
             amount: u64,
         },
         QuotaCommitRequest {
+            token: Option<QuotaTokenId>,
+            reserve_start: OplogIndex,
             used: u64,
+        },
+        QuotaSplitRequest {
+            parent: Option<QuotaTokenId>,
+            child_expected_use: u64,
+        },
+        QuotaMergeRequest {
+            survivor: Option<QuotaTokenId>,
+            other: Option<QuotaTokenId>,
         },
         PermissionCardDerive {
             card: Vec<u8>,
@@ -662,6 +732,7 @@ oplog_payload! {
         KVUnit {
             result: Result<(), String>
         },
+        CacheAdmissionUnit {},
         PollReady {
             result: Result<bool, String>
         },
@@ -710,8 +781,8 @@ oplog_payload! {
         /// Credit value is always 0 on a fresh acquire, but the timestamp is the
         /// starting point for credit accrual and must be restored on replay.
         QuotaTokenAcquired {
-            /// Unix timestamp in milliseconds at which the acquire took place.
-            credit_at_ms: i64,
+            credit_at_seconds: i64,
+            credit_at_nanos: i32,
         },
         /// Persisted when reserve is called.
         QuotaReserveResult {
@@ -719,15 +790,24 @@ oplog_payload! {
             result: crate::model::quota::ReserveResult,
             /// Credit value on the LeaseInterest after this reserve (for replay).
             credit_after: i64,
-            /// Unix timestamp in milliseconds when credit_after was recorded.
-            credit_after_at_ms: i64,
+            credit_at_seconds: i64,
+            credit_at_nanos: i32,
         },
         /// Persisted when commit is called.
         QuotaCommitResult {
             /// Credit value on the LeaseInterest after this commit (for replay).
             credit_after: i64,
-            /// Unix timestamp in milliseconds when credit_after was recorded.
-            credit_after_at_ms: i64,
+            credit_at_seconds: i64,
+            credit_at_nanos: i32,
+        },
+        QuotaSplitResult {
+            result: Result<QuotaSplitCredit, u64>,
+        },
+        QuotaMergeResult {
+            expected_use: u64,
+            credit: i64,
+            credit_at_seconds: i64,
+            credit_at_nanos: i32,
         },
         PermissionCardDerived {
             result: Result<Vec<u8>, PermissionCardDeriveError>,
@@ -1046,14 +1126,14 @@ pub mod host_functions {
         (RdbmsIgnite2DbTransactionQuery => "rdbms::ignite2::db-transaction", "query", GolemRdbmsRequest, GolemRdbmsResult, denied = denied::rdbms::result),
         (RdbmsIgnite2DbTransactionExecute => "rdbms::ignite2::db-transaction", "execute", GolemRdbmsRequest, GolemRdbmsRowCount, denied = denied::rdbms::row_count),
         (RdbmsIgnite2DbTransactionQueryStream => "rdbms::ignite2::db-transaction", "query-stream", NoInput, GolemRdbmsRequest, denied = denied::rdbms::request),
-        (KeyvalueEventualGet => "keyvalue::eventual", "get", KVBucketAndKey, KVGet, denied = denied::keyvalue::kv_get),
-        (KeyvalueEventualSet => "keyvalue::eventual", "set", KVBucketKeyAndSize, KVUnit, denied = denied::keyvalue::kv_unit),
-        (KeyvalueEventualDelete => "keyvalue::eventual", "delete", KVBucketAndKey, KVUnit, denied = denied::keyvalue::kv_unit),
-        (KeyvalueEventualExists => "keyvalue::eventual", "exists", KVBucketAndKey, KVDelete, denied = denied::keyvalue::kv_delete),
-        (KeyvalueEventualBatchGetMany => "keyvalue::eventual_batch", "get_many", KVBucketAndKeys, KVGetMany, denied = denied::keyvalue::kv_get_many),
-        (KeyvalueEventualBatchGetKeys => "keyvalue::eventual_batch", "get_keys", KVBucket, KVKeys, denied = denied::keyvalue::kv_keys),
-        (KeyvalueEventualBatchSetMany => "keyvalue::eventual_batch", "set_many", KVBucketAndKeySizePairs, KVUnit, denied = denied::keyvalue::kv_unit),
-        (KeyvalueEventualBatchDeleteMany => "keyvalue::eventual_batch", "delete_many", KVBucketAndKeys, KVUnit, denied = denied::keyvalue::kv_unit),
+        (KeyvalueEventualGet => "keyvalue::eventual", "get", KVBucketAndKey, KVGet, denied = denied::keyvalue::eventual_get),
+        (KeyvalueEventualSet => "keyvalue::eventual", "set", KVBucketKeyAndSize, KVUnit, denied = denied::keyvalue::eventual_set),
+        (KeyvalueEventualDelete => "keyvalue::eventual", "delete", KVBucketAndKey, KVUnit, denied = denied::keyvalue::eventual_delete),
+        (KeyvalueEventualExists => "keyvalue::eventual", "exists", KVBucketAndKey, KVDelete, denied = denied::keyvalue::eventual_exists),
+        (KeyvalueEventualBatchGetMany => "keyvalue::eventual_batch", "get_many", KVBucketAndKeys, KVGetMany, denied = denied::keyvalue::eventual_get_many),
+        (KeyvalueEventualBatchGetKeys => "keyvalue::eventual_batch", "get_keys", KVBucket, KVKeys, denied = denied::keyvalue::eventual_get_keys),
+        (KeyvalueEventualBatchSetMany => "keyvalue::eventual_batch", "set_many", KVBucketAndKeySizePairs, KVUnit, denied = denied::keyvalue::eventual_set_many),
+        (KeyvalueEventualBatchDeleteMany => "keyvalue::eventual_batch", "delete_many", KVBucketAndKeys, KVUnit, denied = denied::keyvalue::eventual_delete_many),
         (RandomInsecureSeedInsecureSeed => "random::insecure_seed", "insecure_seed", NoInput, RandomSeed),
         (RandomInsecureGetInsecureRandomBytes => "random::insecure", "get_insecure_random_bytes", RandomBytes, RandomBytes),
         (RandomInsecureGetInsecureRandomU64 => "random::insecure", "get_insecure_random_u64", NoInput, RandomU64),
@@ -1097,8 +1177,8 @@ pub mod host_functions {
         (GolemAgentGetAgentType => "golem::agent", "get_agent_type", GolemAgentGetAgentType, GolemAgentAgentType),
         (GolemAgentCreateWebhook => "golem::agent", "create_webhook", GolemApiPromiseId, GolemAgentWebhookUrl, denied = denied::golem_api::webhook_url),
         (GolemAgentGetConfigValue => "golem::agent", "get_config_value", GolemAgentGetConfigValue, GolemAgentGetConfigValue),
-        (GolemAgentDurableStreamReaderNew => "golem::agent::durable-streams::durable-stream-reader", "new", DurableStreamReaderNew, DurableStreamResource),
-        (GolemAgentDurableStreamWriterNew => "golem::agent::durable-streams::durable-stream-writer", "new", DurableStreamWriterNew, DurableStreamResource),
+        (GolemAgentDurableStreamReaderOpen => "golem::agent::durable-streams::durable-stream-reader", "open", DurableStreamReaderOpen, DurableStreamResource),
+        (GolemAgentDurableStreamWriterOpen => "golem::agent::durable-streams::durable-stream-writer", "open", DurableStreamWriterOpen, DurableStreamResource),
         (GolemAgentDurableStreamReaderRead => "golem::agent::durable-streams::durable-stream-reader", "read", DurableStreamRead, DurableStreamRead),
         (GolemAgentDurableStreamWriterAppend => "golem::agent::durable-streams::durable-stream-writer", "append", DurableStreamAppend, DurableStreamAppend),
         (GolemApiCreatePromise => "golem::api", "create_promise", NoInput, GolemApiPromiseId),
@@ -1120,6 +1200,8 @@ pub mod host_functions {
         (GolemQuotaTokenNew => "golem::quota::quota-token", "[constructor]quota-token", QuotaTokenRequest, QuotaTokenAcquired),
         (GolemQuotaTokenReserve => "golem::quota::quota-token", "reserve", QuotaReserveRequest, QuotaReserveResult),
         (GolemQuotaReservationCommit => "golem::quota::reservation", "commit", QuotaCommitRequest, QuotaCommitResult),
+        (GolemQuotaTokenSplit => "golem::quota::quota-token", "split", QuotaSplitRequest, QuotaSplitResult),
+        (GolemQuotaTokenMerge => "golem::quota::quota-token", "merge", QuotaMergeRequest, QuotaMergeResult),
         (GolemApiRetryGetRetryPolicies => "golem::api::retry", "get_retry_policies", NoInput, GolemRetryPolicies),
         (GolemApiRetryGetRetryPolicyByName => "golem::api::retry", "get_retry_policy_by_name", GolemRetryPolicyByName, GolemRetryNamedPolicy),
         (GolemApiRetryResolveRetryPolicy => "golem::api::retry", "resolve_retry_policy", GolemRetryResolvePolicy, GolemRetryResolvedPolicy),
@@ -1131,11 +1213,17 @@ pub mod host_functions {
         (GolemContextStartSpan => "golem::api::context", "start-span", NoInput, GolemApiUnit),
         (GolemContextSpanFinish => "golem::api::context::span", "finish", GolemContextSpanResource, GolemApiUnit),
         (GolemContextSpanSetAttributes => "golem::api::context::span", "set-attributes", GolemContextSpanAttributes, GolemApiUnit),
+        (P3KeyvalueCacheGetAdmission => "keyvalue::cache", "get-admission", KVCacheKey, CacheAdmissionUnit),
         (P3KeyvalueCacheGet => "keyvalue::cache", "get", KVCacheKey, KVGet, denied = denied::keyvalue::kv_get),
+        (P3KeyvalueCacheExistsAdmission => "keyvalue::cache", "exists-admission", KVCacheKey, CacheAdmissionUnit),
         (P3KeyvalueCacheExists => "keyvalue::cache", "exists", KVCacheKey, KVDelete, denied = denied::keyvalue::kv_delete),
+        (P3KeyvalueCacheSetAdmission => "keyvalue::cache", "set-admission", KVCacheKeyValueAndTtl, CacheAdmissionUnit),
         (P3KeyvalueCacheSet => "keyvalue::cache", "set", KVCacheKeyValueAndTtl, KVUnit, denied = denied::keyvalue::kv_unit),
+        (P3KeyvalueCacheGetOrSetAdmission => "keyvalue::cache", "get-or-set-admission", KVCacheKey, CacheAdmissionUnit),
         (P3KeyvalueCacheGetOrSet => "keyvalue::cache", "get-or-set", KVCacheKey, KVGet, denied = denied::keyvalue::kv_get),
+        (P3KeyvalueCacheDeleteAdmission => "keyvalue::cache", "delete-admission", KVCacheKey, CacheAdmissionUnit),
         (P3KeyvalueCacheDelete => "keyvalue::cache", "delete", KVCacheKey, KVUnit, denied = denied::keyvalue::kv_unit),
+        (P3KeyvalueCacheVacancyFillAdmission => "keyvalue::cache::vacancy", "vacancy-fill-admission", KVCacheKeyAndTtl, CacheAdmissionUnit),
         (P3KeyvalueCacheVacancyFill => "keyvalue::cache::vacancy", "vacancy-fill", KVCacheKeyAndTtl, KVUnit),
         (P3KeyvalueTypesIncomingValueConsumeAsync => "keyvalue::types::incoming_value", "incoming_value_consume_async", NoInput, P3KeyvalueIncomingValueStream),
         (P3BlobstoreTypesIncomingValueConsumeAsync => "blobstore::types::incoming_value", "incoming_value_consume_async", NoInput, P3BlobstoreIncomingValueStream),
@@ -1172,7 +1260,6 @@ pub mod host_functions {
         (GolemPermissionsDerivePersist => "golem::permissions::derive", "persist-derived-card", PermissionCardDerive, PermissionCardDerived),
         (GolemPermissionsRevokePersist => "golem::permissions::revoke", "persist-revoked-cards", PermissionCardRevoke, PermissionCardsRevoked),
         (GolemPermissionsCardLiveness => "golem::permissions::types", "card-liveness", PermissionCardLiveness, PermissionCardLiveness),
-        (GolemPermissionsInstallChildPersist => "golem::permissions::wallet", "persist-installed-child-card", PermissionCardDerive, PermissionCardDerived),
         (GolemPermissionsInstallTransfer => "golem::permissions::wallet", "install-card-transfer", PermissionCardTransfer, PermissionCardTransferComplete),
         (GolemPermissionsInspectDecision => "golem::permissions::inspect", "inspect-card-decision", PermissionCardDecision, PermissionCardDecision),
         (GolemPermissionsDeriveDecision => "golem::permissions::derive", "derive-decision", PermissionCardDecision, PermissionCardDecision),

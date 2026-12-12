@@ -17,6 +17,7 @@
 package example.integrationtests
 
 import golem.HostApi
+import golem.concurrent.Implicits.global
 import golem.host.OplogApi
 import golem.runtime.annotations.agentImplementation
 import golem.schema.TypedSchemaValue
@@ -27,43 +28,45 @@ import scala.concurrent.Future
 @agentImplementation()
 final class OplogInspectorImpl(@unused private val name: String) extends OplogInspector {
 
-  override def inspectRecent(): Future[String] = Future.successful {
+  override def inspectRecent(): Future[String] = HostApi.getSelfMetadata().flatMap { meta =>
     val sb       = new StringBuilder
-    val meta     = HostApi.getSelfMetadata()
     val startIdx = BigInt(0)
 
     sb.append(s"=== Oplog Inspector (agent=${meta.agentId}) ===\n")
     sb.append(s"Reading from index $startIdx\n\n")
 
-    val oplog = OplogApi.GetOplog(meta.agentId, startIdx)
-    oplog.getNext() match {
+    OplogApi.GetOplog(meta.agentId, startIdx).getNext().map {
       case None =>
-        sb.append("No entries found.\n")
+        sb.append("No entries found.\n").toString()
       case Some(entries) =>
         entries.zipWithIndex.foreach { case (entry, i) =>
           sb.append(s"[$i] ${describeAttribution(entry.attribution)} ${describeEntry(entry.entry)}\n")
         }
+        sb.toString()
     }
-    sb.toString()
   }
 
-  override def searchOplog(text: String): Future[String] = Future.successful {
-    val sb   = new StringBuilder
-    val meta = HostApi.getSelfMetadata()
+  override def searchOplog(text: String): Future[String] = HostApi.getSelfMetadata().flatMap { meta =>
+    val sb = new StringBuilder
     sb.append(s"=== Searching oplog for '$text' ===\n")
 
     val search = OplogApi.SearchOplog(meta.agentId, text)
     // A page is empty when the search stops at its scan budget before a match, so read on until
     // a page has results or the search ends.
-    Iterator.continually(search.getNext()).find(_.forall(_.nonEmpty)).flatten match {
+    def firstResults(): Future[Option[List[(OplogApi.OplogIndex, OplogApi.AttributedOplogEntry)]]] =
+      search.getNext().flatMap {
+        case Some(results) if results.isEmpty => firstResults()
+        case page                             => Future.successful(page)
+      }
+    firstResults().map {
       case None =>
-        sb.append("No matching entries.\n")
+        sb.append("No matching entries.\n").toString()
       case Some(results) =>
         results.foreach { case (idx, entry) =>
           sb.append(s"  [oplog#$idx] ${describeAttribution(entry.attribution)} ${describeEntry(entry.entry)}\n")
         }
+        sb.toString()
     }
-    sb.toString()
   }
 
   private def describeAttribution(attribution: OplogApi.Attribution): String =

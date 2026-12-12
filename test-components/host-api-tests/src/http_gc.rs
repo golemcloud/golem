@@ -8,7 +8,7 @@ use golem_rust::{PromiseId, agent_definition, agent_implementation};
 pub trait HttpGc {
     fn new(name: String) -> Self;
     fn configure(&mut self, live: u8, restored: u8);
-    fn create_promise(&self) -> PromiseId;
+    async fn create_promise(&self) -> PromiseId;
     async fn run(&mut self, promise: PromiseId, partial_body: bool) -> u16;
     fn inspect(&self) -> (bool, u16);
     fn release(&mut self);
@@ -39,8 +39,8 @@ impl HttpGc for HttpGcImpl {
         self.after_restore = restored;
     }
 
-    fn create_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn run(&mut self, promise: PromiseId, partial_body: bool) -> u16 {

@@ -23,24 +23,28 @@ import golem.schema.{FromSchema, GuestSecretHandle, IntoSchema}
 
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
+import scala.concurrent.Future
+import golem.concurrent.Implicits.global
 
 object SecretApi {
 
   /** Reveal an owned secret by borrowing its handle. */
-  def reveal[A](handle: GuestSecretHandle)(implicit into: IntoSchema[A], from: FromSchema[A]): A =
-    SchemaPayload.decode[A](reveal(handle, SchemaPayload.graph[A])) match {
-      case Right(value) => value
-      case Left(error)  => throw new IllegalArgumentException(s"Failed to decode revealed secret: $error")
+  def reveal[A](handle: GuestSecretHandle)(implicit into: IntoSchema[A], from: FromSchema[A]): Future[A] =
+    reveal(handle, SchemaPayload.graph[A]).map { tree =>
+      SchemaPayload.decode[A](tree) match {
+        case Right(value) => value
+        case Left(error)  => throw new IllegalArgumentException(s"Failed to decode revealed secret: $error")
+      }
     }
 
-  private[golem] def reveal(handle: GuestSecretHandle, expected: JsSchemaGraph): JsSchemaValueTree =
+  private[golem] def reveal(handle: GuestSecretHandle, expected: JsSchemaGraph): Future[JsSchemaValueTree] =
     handle
-      .withHandle(raw => RevealModule.reveal(raw.asInstanceOf[JsSecretResource], expected))
+      .withHandleAsync(raw => RevealModule.reveal(raw.asInstanceOf[JsSecretResource], expected).toFuture)
       .getOrElse(throw new IllegalStateException("secret handle was already transferred"))
 
   @js.native
   @JSImport("golem:secrets/reveal@0.1.0", JSImport.Namespace)
   private object RevealModule extends js.Object {
-    def reveal(secret: JsSecretResource, expected: JsSchemaGraph): JsSchemaValueTree = js.native
+    def reveal(secret: JsSecretResource, expected: JsSchemaGraph): js.Promise[JsSchemaValueTree] = js.native
   }
 }

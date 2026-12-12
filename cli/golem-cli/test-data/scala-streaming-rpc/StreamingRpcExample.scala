@@ -224,9 +224,8 @@ final class ScalaStreamingCallerImpl(private val name: String) extends ScalaStre
   import StreamingFixture._
 
   override def run(): Future[String] = {
-    val target = ScalaStreamingTargetClient.upsert(name)
-
     for {
+      target          <- ScalaStreamingTargetClient.upsert(name)
       inputOnly       <- target.consume(streamOf(List(1, 2, 3)))
       outputStream    <- target.produce(List(4, 5, 6))
       outputOnly      <- collect(outputStream)
@@ -265,8 +264,8 @@ final class ScalaStreamingCallerImpl(private val name: String) extends ScalaStre
   }
 
   override def callProducerError(): Future[List[Int]] =
-    ScalaStreamingTargetClient.upsert(name).produceError().flatMap(collect)
+    ScalaStreamingTargetClient.upsert(name).flatMap(_.produceError()).flatMap(collect)
 
   override def callStreamFree(): Future[Int] =
-    ScalaStreamingTargetClient.upsert(name).incrementScalar()
+    ScalaStreamingTargetClient.upsert(name).flatMap(_.incrementScalar())
 }

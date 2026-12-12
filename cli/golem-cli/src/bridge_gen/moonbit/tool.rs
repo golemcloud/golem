@@ -346,8 +346,7 @@ impl MoonBitToolBridgeGenerator {
         writer.line("///|");
         writer.line("#warnings(\"-unused_try\")");
         writer.line(format!(
-            "pub {}fn {}::{}(self : {}{}) -> Result[{}, @tool.ToolError[{}]] {{",
-            if has_output { "" } else { "async " },
+            "pub async fn {}::{}(self : {}{}) -> Result[{}, @tool.ToolError[{}]] {{",
             client.struct_name,
             method_name,
             client.struct_name,
@@ -1217,9 +1216,9 @@ mod tests {
             "pub(all) struct SearchClient",
             "pub(all) struct SearchAdminClient",
             "pub(all) enum SearchError",
-            "pub fn SearchClient::search(",
+            "pub async fn SearchClient::search(",
             "pub fn SearchClient::admin(",
-            "pub fn SearchAdminClient::reset(",
+            "pub async fn SearchAdminClient::reset(",
             "self.client.start([],",
             "self.client.start([\"admin\", \"reset\"],",
             "self.client.start([\"required-pair\"],",
@@ -1251,9 +1250,9 @@ mod tests {
         let source = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
         for expected in [
             "pub(all) struct SearchClient",
-            "pub fn SearchClient::search(",
+            "pub async fn SearchClient::search(",
             "pub fn SearchClient::admin(",
-            "pub fn SearchAdminClient::reset(",
+            "pub async fn SearchAdminClient::reset(",
             "pub(all) enum SearchError",
             "@tool.build_canonical_input(model, values)",
             "@tool.CanonicalInputModel::{ fields:",

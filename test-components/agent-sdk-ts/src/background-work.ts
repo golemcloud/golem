@@ -27,10 +27,10 @@ defineAgent({
 }).implement({
   init: () => ({}),
   methods: {
-    returnBeforeRelease() {
-      const release = createPromise();
-      void awaitPromise(release).then(() => {
-        createPromise();
+    async returnBeforeRelease() {
+      const release = await createPromise();
+      void awaitPromise(release).then(async () => {
+        await createPromise();
       });
       return toSchema(release);
     },

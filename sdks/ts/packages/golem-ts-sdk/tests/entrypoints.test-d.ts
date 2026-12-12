@@ -31,11 +31,11 @@ import { v, type StandardSchemaV1 } from '../dist/schema.mjs';
 import * as durableStreams from 'golem:agent/durable-streams@2.0.0';
 import * as agentHost from 'golem:agent/host@2.0.0';
 
-const reader = new durableStreams.DurableStreamReader(
+const reader = await durableStreams.DurableStreamReader.open(
   { url: 'https://streams.example', mode: 'json', timeoutMs: 30000n },
   undefined,
 );
-const writer = new durableStreams.DurableStreamWriter(
+const writer = await durableStreams.DurableStreamWriter.open(
   {
     url: 'https://streams.example',
     contentType: 'application/json',
@@ -72,22 +72,20 @@ agentId.client;
 // @ts-expect-error agent IDs do not expose their constructor parameters
 agentId.parts;
 // @ts-expect-error reflected agent types no longer name the implementing component
-getAgentType('ExampleAgent')!.implementedBy;
-// @ts-expect-error getById returns the client at once
-getAgentType('ExampleAgent')!.client.getById(agentId) satisfies Promise<unknown>;
-getAgentType('ExampleAgent')!
-  .client.upsert({ name: 'example' })
-  .agentId() satisfies Promise<AgentId>;
+(await getAgentType('ExampleAgent'))!.implementedBy;
+(await getAgentType('ExampleAgent'))!.client.getById(agentId) satisfies Promise<unknown>;
+(
+  await (await getAgentType('ExampleAgent'))!.client.upsert({ name: 'example' })
+).agentId() satisfies Promise<AgentId>;
 
 const definition = defineAgentClient({
   methods: { ping: method({ input: { message: z.string() }, returns: z.string() }) },
 });
-definition.getById(agentId).ping({ message: 'hello' });
-// @ts-expect-error getById returns the client at once
+(await definition.getById(agentId)).ping({ message: 'hello' });
 definition.getById(agentId) satisfies Promise<unknown>;
 // @ts-expect-error method-only clients address agents by ID only
 definition.upsert;
-DynamicAgentClient.getById(agentId).method('ping').invokeValue(v.record([]));
+(await DynamicAgentClient.getById(agentId)).method('ping').invokeValue(v.record([]));
 // @ts-expect-error dynamic clients are only connected through getById
 new DynamicAgentClient(agentId);
 
@@ -96,14 +94,13 @@ const fullDefinition = defineAgentClient({
   id: { name: z.string() },
   methods: { ping: method({ input: { message: z.string() }, returns: z.string() }) },
 });
-const upserted = fullDefinition.client.upsert({ name: 'example' });
+const upserted = await fullDefinition.client.upsert({ name: 'example' });
 upserted.ping({ message: 'upsert' });
 upserted.agentId() satisfies Promise<AgentId>;
 fullDefinition.client
   .create({ name: 'example' }, { keyed: true, env: { MODE: 'test' } })
   .then((client) => client.ping({ message: 'create' }));
-fullDefinition.client.getById(agentId).agentId() satisfies Promise<AgentId>;
-// @ts-expect-error getById returns the client at once
+(await fullDefinition.client.getById(agentId)).agentId() satisfies Promise<AgentId>;
 fullDefinition.client.getById(agentId) satisfies Promise<unknown>;
 // @ts-expect-error upsert takes no configuration overrides
 fullDefinition.client.upsert({ name: 'example' }, { config: {} });
@@ -127,7 +124,7 @@ const ephemeralDefinition = defineAgentClient({
 ephemeralDefinition.client.create;
 // @ts-expect-error ephemeral types cannot be addressed by ID
 ephemeralDefinition.client.getById;
-const ephemeralClient = ephemeralDefinition.client.upsert({ name: 'example' });
+const ephemeralClient = await ephemeralDefinition.client.upsert({ name: 'example' });
 // @ts-expect-error ephemeral clients have no stable agent ID
 ephemeralClient.agentId;
 ephemeralClient.ping().then(({ metadata, value }) => {

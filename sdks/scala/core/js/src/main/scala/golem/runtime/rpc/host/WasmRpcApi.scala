@@ -53,14 +53,12 @@ sealed trait JsRpcErrorRemoteAgent extends JsRpcError {
 private[golem] object WasmRpcApi {
 
   /** A client of the keyed agent of the constructor parameters (`upsert`). */
-  def upsert(agentTypeName: String, constructorPayload: JsSchemaValueTree): Either[RpcError, WasmRpcClient] =
-    try Right(new WasmRpcClient(RawWasmRpc.upsert(agentTypeName, constructorPayload)))
-    catch { case js.JavaScriptException(error) => Left(decodeRpcError(error)) }
+  def upsert(agentTypeName: String, constructorPayload: JsSchemaValueTree): Future[Either[RpcError, WasmRpcClient]] =
+    rpcFuture(RawWasmRpc.upsert(agentTypeName, constructorPayload)).map(_.map(new WasmRpcClient(_)))
 
   /** A client of the existing agent with the given ID (`get-by-id`). */
-  def getById(agentTypeName: String, agentId: JsAgentId): Either[RpcError, WasmRpcClient] =
-    try Right(new WasmRpcClient(RawWasmRpc.getById(agentTypeName, agentId)))
-    catch { case js.JavaScriptException(error) => Left(decodeRpcError(error)) }
+  def getById(agentTypeName: String, agentId: JsAgentId): Future[Either[RpcError, WasmRpcClient]] =
+    rpcFuture(RawWasmRpc.getById(agentTypeName, agentId)).map(_.map(new WasmRpcClient(_)))
 
   /** Creates a durable agent and returns its ID and a client (`create`). */
   def create(
@@ -81,11 +79,9 @@ private[golem] object WasmRpcApi {
       .map(_.map(created => (created.agentId, new WasmRpcClient(created.client))))
   }
 
-  def bindSelf(): Either[RpcError, (JsAgentId, WasmRpcClient)] =
-    try {
-      val bound = RawWasmRpc.bindSelf()
-      Right((bound._1, new WasmRpcClient(bound._2)))
-    } catch { case js.JavaScriptException(error) => Left(decodeRpcError(error)) }
+  def bindSelf(): Future[Either[RpcError, (JsAgentId, WasmRpcClient)]] =
+    rpcFuture(RawWasmRpc.bindSelf())
+      .map(_.map(bound => (bound._1, new WasmRpcClient(bound._2))))
 
   /**
    * Awaits a host promise whose rejection is an `rpc-error`. A synchronous
@@ -316,13 +312,13 @@ private[golem] object WasmRpcApi {
   @js.native
   @JSImport("golem:agent/host@2.0.0", "WasmRpc")
   private object RawWasmRpc extends js.Object {
-    def upsert(agentTypeName: String, constructorPayload: JsSchemaValueTree): RawWasmRpc = js.native
-    def getById(agentTypeName: String, agentId: JsAgentId): RawWasmRpc                   = js.native
+    def upsert(agentTypeName: String, constructorPayload: JsSchemaValueTree): js.Promise[RawWasmRpc] = js.native
+    def getById(agentTypeName: String, agentId: JsAgentId): js.Promise[RawWasmRpc]                   = js.native
     def create(
       agentTypeName: String,
       constructorPayload: JsSchemaValueTree,
       options: RawCreateOptions
-    ): js.Promise[RawCreated]                        = js.native
-    def bindSelf(): js.Tuple2[JsAgentId, RawWasmRpc] = js.native
+    ): js.Promise[RawCreated]                                    = js.native
+    def bindSelf(): js.Promise[js.Tuple2[JsAgentId, RawWasmRpc]] = js.native
   }
 }

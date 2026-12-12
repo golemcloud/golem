@@ -80,7 +80,7 @@ import { z } from 'zod';
 
 async function copy(source: string, target: string): Promise<string[]> {
   const values: string[] = [];
-  const reader = readDurableJsonStream(z.string(), { url: source });
+  const reader = await readDurableJsonStream(z.string(), { url: source });
   try {
     for await (const value of reader) {
       values.push(value);
@@ -88,7 +88,7 @@ async function copy(source: string, target: string): Promise<string[]> {
   } finally {
     await reader.return();
   }
-  const writer = createDurableJsonWriter(z.string(), { url: target });
+  const writer = await createDurableJsonWriter(z.string(), { url: target });
   await writer.append(values, { close: true });
   return values;
 }
@@ -96,8 +96,8 @@ async function copy(source: string, target: string): Promise<string[]> {
 
 Use `readDurableByteStream` and `createDurableByteWriter` for bytes; readers yield individual byte
 numbers and append chunk boundaries disappear. Reader options include opaque `offset`/`cursor`,
-`live: 'long-poll' | 'sse'`, deadlines, idle delay, and bounded retries. The returned value is an
-ordinary affine `AgentStream`; consume once and call `return()` when abandoning it.
+`live: 'long-poll' | 'sse'`, deadlines, idle delay, and bounded retries. The returned Promise
+resolves to an ordinary affine `AgentStream`; consume once and call `return()` when abandoning it.
 
 Writers serialize operations and retain one uncertain producer tuple, exact encoded body, and
 close flag. `retryPending()` must resolve it before different data is assigned. Acknowledgement

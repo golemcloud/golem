@@ -33,8 +33,8 @@ import '../src/schema/zod';
 
 const read = vi.fn<DurableStreamReader['read']>();
 const append = vi.fn<DurableStreamWriter['append']>();
-const readers = vi.mocked(DurableStreamReader);
-const writers = vi.mocked(DurableStreamWriter);
+const readers = vi.mocked(DurableStreamReader.open);
+const writers = vi.mocked(DurableStreamWriter.open);
 const readerHandles: (DurableStreamReader & { [Symbol.dispose]: ReturnType<typeof vi.fn> })[] = [];
 const writerHandles: (DurableStreamWriter & { [Symbol.dispose]: ReturnType<typeof vi.fn> })[] = [];
 const url = 'https://streams.example/events';
@@ -79,12 +79,12 @@ beforeEach(() => {
   vi.resetAllMocks();
   readerHandles.length = 0;
   writerHandles.length = 0;
-  readers.mockImplementation(function () {
+  readers.mockImplementation(async function () {
     const handle = { read, [Symbol.dispose]: vi.fn() };
     readerHandles.push(handle);
     return handle;
   });
-  writers.mockImplementation(function () {
+  writers.mockImplementation(async function () {
     const handle = { append, [Symbol.dispose]: vi.fn() };
     writerHandles.push(handle);
     return handle;
@@ -99,7 +99,7 @@ describe('external Durable Stream readers', () => {
   it('borrows auth from config without revealing plaintext and releases the owned capability', async () => {
     const dispose = vi.fn();
     const handle = { [Symbol.dispose]: dispose } as unknown as SecretHandle;
-    readers.mockImplementationOnce(function (_options, borrowed) {
+    readers.mockImplementationOnce(async function (_options, borrowed) {
       expect(borrowed).toBe(handle);
       expect(dispose).not.toHaveBeenCalled();
       const reader = { read, [Symbol.dispose]: vi.fn() };
@@ -107,7 +107,7 @@ describe('external Durable Stream readers', () => {
       return reader;
     });
 
-    const stream = readDurableByteStream({ url, auth: auth(handle) });
+    const stream = await readDurableByteStream({ url, auth: auth(handle) });
 
     expect(readers).toHaveBeenCalledExactlyOnceWith(
       { url, mode: 'bytes', timeoutMs: 30000n },
@@ -127,12 +127,14 @@ describe('external Durable Stream readers', () => {
     const failed = { [Symbol.dispose]: failedDispose } as unknown as SecretHandle;
     const secret = auth(first, second, failed);
 
-    const firstStream = readDurableByteStream({ url, auth: secret });
-    const secondStream = readDurableByteStream({ url, auth: secret });
-    readers.mockImplementationOnce(function () {
+    const firstStream = await readDurableByteStream({ url, auth: secret });
+    const secondStream = await readDurableByteStream({ url, auth: secret });
+    readers.mockImplementationOnce(async function () {
       throw new Error('constructor failed');
     });
-    expect(() => readDurableByteStream({ url, auth: secret })).toThrow('constructor failed');
+    await expect(readDurableByteStream({ url, auth: secret })).rejects.toThrow(
+      'constructor failed',
+    );
 
     expect(vi.mocked(getConfigValue)).toHaveBeenCalledTimes(3);
     expect(firstDispose).toHaveBeenCalledTimes(1);
@@ -143,7 +145,9 @@ describe('external Durable Stream readers', () => {
 
     const attacker = vi.fn();
     const forged = { [SECRET_INTERNAL]: attacker } as unknown as Secret<string>;
-    expect(() => readDurableByteStream({ url, auth: forged })).toThrow('Invalid config Secret');
+    await expect(readDurableByteStream({ url, auth: forged })).rejects.toThrow(
+      'Invalid config Secret',
+    );
     expect(attacker).not.toHaveBeenCalled();
     expect(vi.mocked(getConfigValue)).toHaveBeenCalledTimes(3);
 
@@ -155,10 +159,10 @@ describe('external Durable Stream readers', () => {
     const firstAuth = rawSecret();
     const secondAuth = rawSecret();
     const options = { url, auth: auth(firstAuth, secondAuth), timeoutMs: 1739 };
-    const first = readDurableByteStream(options);
+    const first = await readDurableByteStream(options);
     options.url = 'https://other.example/bytes';
     options.timeoutMs = 23;
-    const second = readDurableByteStream(options);
+    const second = await readDurableByteStream(options);
     expect(readers.mock.calls).toEqual([
       [{ url, mode: 'bytes', timeoutMs: 1739n }, firstAuth],
       [{ url: options.url, mode: 'bytes', timeoutMs: 23n }, secondAuth],
@@ -182,7 +186,7 @@ describe('external Durable Stream readers', () => {
       requests.push(structuredClone(request));
       return requests.length === 1 ? batch('[11,23,47]') : batch('[83]', { closed: true });
     });
-    const stream = readDurableJsonStream(s.u32(), { url });
+    const stream = await readDurableJsonStream(s.u32(), { url });
     expect(read).not.toHaveBeenCalled();
     expect(readers).toHaveBeenCalledExactlyOnceWith(
       { url, mode: 'json', timeoutMs: 30000n },
@@ -214,7 +218,7 @@ describe('external Durable Stream readers', () => {
           return batch('[]', { upToDate: true, next: { offset: 'opaque:19', cursor: 'cursor:3' } });
         return batch('[71]', { closed: true });
       });
-      const stream = readDurableJsonStream(s.u32(), { url, offset: 'now', live });
+      const stream = await readDurableJsonStream(s.u32(), { url, offset: 'now', live });
       const next = stream.next();
       await vi.runAllTimersAsync();
       expect(await next).toEqual({ done: false, value: 71 });
@@ -239,17 +243,17 @@ describe('external Durable Stream readers', () => {
 
   it('preserves nested JSON framing, escaping and exact large integer decoder input', async () => {
     read.mockResolvedValueOnce(batch('[[1,7],[3,9]]', { closed: true }));
-    const arrays = readDurableJsonStream(z.array(z.number().int()), { url });
+    const arrays = await readDurableJsonStream(z.array(z.number().int()), { url });
     expect((await arrays.next()).value).toEqual([1, 7]);
     expect((await arrays.next()).value).toEqual([3, 9]);
     const text = '["a,]\\\"b", "c\\\\d"]';
     read.mockResolvedValueOnce(batch(text, { closed: true }));
-    const strings = readDurableJsonStream(z.string(), { url });
+    const strings = await readDurableJsonStream(z.string(), { url });
     expect((await strings.next()).value).toBe('a,]"b');
     expect((await strings.next()).value).toBe('c\\d');
     const decode = vi.fn((json: string) => BigInt(json));
     read.mockResolvedValueOnce(batch('[9007199254740993,18446744073709551615]', { closed: true }));
-    const integers = readDurableJsonStream(s.u64(), { url, decode });
+    const integers = await readDurableJsonStream(s.u64(), { url, decode });
     expect((await integers.next()).value).toBe(9007199254740993n);
     expect((await integers.next()).value).toBe(18446744073709551615n);
     expect(decode.mock.calls).toEqual([['9007199254740993'], ['18446744073709551615']]);
@@ -257,13 +261,13 @@ describe('external Durable Stream readers', () => {
 
   it('retains the failed item or malformed batch without another read', async () => {
     read.mockResolvedValueOnce(batch('["17",9007199254740993,"29"]'));
-    const stream = readDurableJsonStream(s.u64(), { url });
+    const stream = await readDurableJsonStream(s.u64(), { url });
     expect((await stream.next()).value).toBe(17n);
     await expect(stream.next()).rejects.toThrow();
     await expect(stream.next()).rejects.toThrow();
     expect(read).toHaveBeenCalledTimes(1);
     read.mockResolvedValueOnce(batch('[broken]'));
-    const malformed = readDurableJsonStream(s.u32(), { url });
+    const malformed = await readDurableJsonStream(s.u32(), { url });
     await expect(malformed.next()).rejects.toThrow();
     await expect(malformed.next()).rejects.toThrow();
     expect(read).toHaveBeenCalledTimes(2);
@@ -271,7 +275,7 @@ describe('external Durable Stream readers', () => {
 
   it('forwards a partly consumed byte stream through the existing native adapter', async () => {
     read.mockResolvedValueOnce(batch([5, 251, 19], { closed: true }));
-    const stream = readDurableByteStream({ url });
+    const stream = await readDurableByteStream({ url });
     expect((await stream.next()).value).toBe(5);
     const itemCodec = compileSchema(s.u8());
     const forwarded = agentStreamFromHandle<number>(
@@ -293,7 +297,7 @@ describe('external Durable Stream readers', () => {
           finish = resolve;
         }),
     );
-    const stream = readDurableByteStream({ url });
+    const stream = await readDurableByteStream({ url });
     const next = stream.next();
     await expect(stream.next()).rejects.toThrow('already in progress');
     await expect(stream.return()).rejects.toThrow('already in progress');
@@ -304,7 +308,9 @@ describe('external Durable Stream readers', () => {
     expect(readerHandles[0][Symbol.dispose]).toHaveBeenCalledTimes(1);
     expect(read).toHaveBeenCalledTimes(1);
     read.mockRejectedValueOnce(failure('gone'));
-    await expect(readDurableByteStream({ url }).next()).rejects.toMatchObject({ kind: 'gone' });
+    await expect((await readDurableByteStream({ url })).next()).rejects.toMatchObject({
+      kind: 'gone',
+    });
     expect(vi.getTimerCount()).toBe(0);
   });
 });
@@ -316,7 +322,7 @@ describe('external Durable Stream writers', () => {
     const success = { [Symbol.dispose]: successDispose } as unknown as SecretHandle;
     const failed = { [Symbol.dispose]: failedDispose } as unknown as SecretHandle;
     const secret = auth(success, failed);
-    writers.mockImplementationOnce(function (_options, borrowed) {
+    writers.mockImplementationOnce(async function (_options, borrowed) {
       expect(borrowed).toBe(success);
       expect(successDispose).not.toHaveBeenCalled();
       const writer = { append, [Symbol.dispose]: vi.fn() };
@@ -324,13 +330,13 @@ describe('external Durable Stream writers', () => {
       return writer;
     });
 
-    const writer = createDurableByteWriter({ url, auth: secret });
+    const writer = await createDurableByteWriter({ url, auth: secret });
     expect(successDispose).toHaveBeenCalledTimes(1);
 
-    writers.mockImplementationOnce(function () {
+    writers.mockImplementationOnce(async function () {
       throw new Error('writer construction failed');
     });
-    expect(() => createDurableByteWriter({ url, auth: secret })).toThrow(
+    await expect(createDurableByteWriter({ url, auth: secret })).rejects.toThrow(
       'writer construction failed',
     );
     expect(failedDispose).toHaveBeenCalledTimes(1);
@@ -339,7 +345,7 @@ describe('external Durable Stream writers', () => {
   });
 
   it('resolves uncertain data before disposal and retains the handle if resolution fails', async () => {
-    const writer = createDurableByteWriter({ url, producerId: 'dispose', maxRetries: 0 });
+    const writer = await createDurableByteWriter({ url, producerId: 'dispose', maxRetries: 0 });
     append.mockRejectedValueOnce(failure('transport')).mockRejectedValueOnce(failure('transport'));
     await expect(writer.append(new Uint8Array([19, 53]))).rejects.toMatchObject({
       kind: 'transport',
@@ -372,7 +378,7 @@ describe('external Durable Stream writers', () => {
           finish = resolve;
         }),
     );
-    const writer = createDurableByteWriter({ url });
+    const writer = await createDurableByteWriter({ url });
     const writing = writer.append(new Uint8Array([71]));
     const disposing = writer.dispose();
     await vi.advanceTimersByTimeAsync(0);
@@ -386,7 +392,7 @@ describe('external Durable Stream writers', () => {
   });
 
   it('rejects encoding failures asynchronously without assigning a tuple', async () => {
-    const writer = createDurableJsonWriter(s.u64(), { url });
+    const writer = await createDurableJsonWriter(s.u64(), { url });
     const result = writer.append([18446744073709551616n]);
     expect(result).toBeInstanceOf(Promise);
     await expect(result).rejects.toThrow();
@@ -396,13 +402,19 @@ describe('external Durable Stream writers', () => {
 
   it('hands the host complete JSON messages, not a preframed or flattened batch', async () => {
     append.mockResolvedValue(receipt());
-    const writer = createDurableJsonWriter(z.array(z.number().int()), { url, producerId: 'json' });
+    const writer = await createDurableJsonWriter(z.array(z.number().int()), {
+      url,
+      producerId: 'json',
+    });
     await writer.append([
       [2, 11],
       [7, 19],
     ]);
     expect(append.mock.calls[0][0].payload).toEqual({ tag: 'json', val: ['[2,11]', '[7,19]'] });
-    const exact = createDurableJsonWriter(s.u64(), { url, encode: (value) => value.toString() });
+    const exact = await createDurableJsonWriter(s.u64(), {
+      url,
+      encode: (value) => value.toString(),
+    });
     await exact.append([18446744073709551615n]);
     expect(append.mock.calls[1][0].payload).toEqual({ tag: 'json', val: ['18446744073709551615'] });
   });
@@ -413,7 +425,7 @@ describe('external Durable Stream writers', () => {
       .mockResolvedValueOnce(receipt({ nextOffset: undefined, closed: true }));
     const handle = rawSecret();
     const options = { url, producerId: 'stable', auth: auth(handle) };
-    const writer = createDurableByteWriter(options);
+    const writer = await createDurableByteWriter(options);
     const data = new Uint8Array([3, 241, 27]);
     const operation = writer.append(data, { close: true });
     data.fill(0);
@@ -459,7 +471,7 @@ describe('external Durable Stream writers', () => {
       .mockRejectedValueOnce(cancelled)
       .mockResolvedValueOnce(receipt({ nextOffset: undefined }))
       .mockResolvedValueOnce(receipt({ sequence: 1n }));
-    const writer = createDurableByteWriter({ url, producerId: 'one' });
+    const writer = await createDurableByteWriter({ url, producerId: 'one' });
     await expect(writer.append(new Uint8Array([17, 41]))).rejects.toBe(cancelled);
     expect((await writer.append(new Uint8Array([89]))).nextOffset).toBe('opaque:18');
     expect(append.mock.calls.map(([r]) => [r.sequence, [...r.payload.val]])).toEqual([
@@ -477,7 +489,7 @@ describe('external Durable Stream writers', () => {
     append
       .mockRejectedValueOnce(cancelled)
       .mockResolvedValueOnce({ epoch: 0n, sequence: 0n, closed: false });
-    const writer = createDurableByteWriter({ url, producerId: 'retry' });
+    const writer = await createDurableByteWriter({ url, producerId: 'retry' });
     await expect(writer.append(new Uint8Array([19]))).rejects.toBe(cancelled);
     const acknowledged = await writer.retryPending();
     expect(acknowledged).toEqual({ epoch: 0n, sequence: 0n, closed: false });
@@ -491,7 +503,7 @@ describe('external Durable Stream writers', () => {
     'preserves fresh close-only offset %s without inferring duplication',
     async (nextOffset) => {
       append.mockResolvedValueOnce(receipt({ nextOffset, closed: true }));
-      const writer = createDurableByteWriter({ url, producerId: 'close-only' });
+      const writer = await createDurableByteWriter({ url, producerId: 'close-only' });
       expect(await writer.close()).toEqual({ nextOffset, epoch: 0n, sequence: 0n, closed: true });
       expect(writer.nextSequence).toBe(1n);
       expect(append.mock.calls[0][0]).toMatchObject({
@@ -514,8 +526,8 @@ describe('external Durable Stream writers', () => {
           active.push({ request, resolve });
         }),
     );
-    const first = createDurableByteWriter({ url, producerId: 'first' });
-    const second = createDurableByteWriter({ url, producerId: 'second' });
+    const first = await createDurableByteWriter({ url, producerId: 'first' });
+    const second = await createDurableByteWriter({ url, producerId: 'second' });
     const a = first.append(new Uint8Array([13]));
     const b = first.append(new Uint8Array([31]));
     const c = second.append(new Uint8Array([79]));
@@ -542,14 +554,14 @@ describe('external Durable Stream writers', () => {
     ['closed', 'closed'],
   ] as const)('does not retry or renumber %s', async (kind, expected) => {
     append.mockRejectedValue(failure(kind));
-    const writer = createDurableByteWriter({ url, producerId: 'conflict' });
+    const writer = await createDurableByteWriter({ url, producerId: 'conflict' });
     await expect(writer.append(new Uint8Array([5]))).rejects.toMatchObject({ kind: expected });
     expect(writer.nextSequence).toBe(0n);
     expect(append).toHaveBeenCalledTimes(1);
   });
 
   it('surfaces diverged/invalid acknowledgements and retains the submitted tuple', async () => {
-    const writer = createDurableByteWriter({ url, producerId: 'tuple', epoch: 7n });
+    const writer = await createDurableByteWriter({ url, producerId: 'tuple', epoch: 7n });
     append
       .mockResolvedValueOnce(receipt({ epoch: 7n, sequence: 4n }))
       .mockResolvedValueOnce(receipt({ epoch: 8n }))
@@ -566,7 +578,7 @@ describe('external Durable Stream writers', () => {
 
   it('bounds automatic retries and rejects empty appends but sequences close-only', async () => {
     append.mockRejectedValue(failure('unavailable'));
-    const writer = createDurableByteWriter({ url, producerId: 'bounded', maxRetries: 2 });
+    const writer = await createDurableByteWriter({ url, producerId: 'bounded', maxRetries: 2 });
     const failed = expect(writer.append(new Uint8Array([7]))).rejects.toMatchObject({
       kind: 'unavailable',
     });

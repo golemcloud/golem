@@ -3022,8 +3022,7 @@ fn emit_tool_client_method(
     success
   }
   buf.write_string(
-    "///|\npub " +
-    (if has_output { "fn " } else { "async fn " }) +
+    "///|\npub async fn " +
     receiver +
     "::" +
     command.source_name +

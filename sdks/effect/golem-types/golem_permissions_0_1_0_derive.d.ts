@@ -22,19 +22,19 @@ declare module 'golem:permissions/derive@0.1.0' {
    * Only its grants addressed to the caller can be retained.
    * @throws PermissionError
    */
-  export function derive(parent: PermissionCard, lowerPositiveToRetain: PatternGrant[], lowerNegativeToAdd: PatternGrant[], upperPositiveToRetain: PatternGrant[], upperNegativeToAdd: PatternGrant[], lifespan: Duration | undefined): PersistentCard;
+  export function derive(parent: PermissionCard, lowerPositiveToRetain: PatternGrant[], lowerNegativeToAdd: PatternGrant[], upperPositiveToRetain: PatternGrant[], upperNegativeToAdd: PatternGrant[], lifespan: Duration | undefined): Promise<PersistentCard>;
   /**
    * Derive a card directly from the caller's wallet.
    * @throws PermissionError
    */
-  export function deriveFromWallet(lowerPositive: PatternGrant[], lowerNegative: PatternGrant[], upperPositive: PatternGrant[], upperNegative: PatternGrant[], lifespan: Duration | undefined): PersistentCard;
+  export function deriveFromWallet(lowerPositive: PatternGrant[], lowerNegative: PatternGrant[], upperPositive: PatternGrant[], upperNegative: PatternGrant[], lifespan: Duration | undefined): Promise<PersistentCard>;
   /**
    * Derive an invocation-local card from one or more persistent or scope
    * parents. Scope cards are attenuated in-memory and are never persisted.
    * Requested grants must be concrete; slots return `invalid-pattern`.
    * @throws PermissionError
    */
-  export function deriveScope(parents: PermissionCard[], lowerPositive: PatternGrant[], lowerNegative: PatternGrant[], upperPositive: PatternGrant[], upperNegative: PatternGrant[]): PermissionCard;
+  export function deriveScope(parents: PermissionCard[], lowerPositive: PatternGrant[], lowerNegative: PatternGrant[], upperPositive: PatternGrant[], upperNegative: PatternGrant[]): Promise<PermissionCard>;
   export type PermissionCard = golemCore200Types.PermissionCard;
   export type PatternGrant = golemPermissions010Types.PatternGrant;
   export type PermissionError = golemPermissions010Types.PermissionError;

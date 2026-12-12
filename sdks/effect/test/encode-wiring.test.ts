@@ -61,11 +61,16 @@ const layers = (calls: Array<string>) => {
   const metadata: AgentHost.InvocationMetadata = hostInvocationMetadata("reader")
   let serial = 0
   const permissions: Partial<PermissionsClientShape> = {
-    deriveFromWallet: () => ({
+    deriveFromWallet: async () => ({
       tag: "concrete",
       val: { serial: ++serial } as unknown as CoreTypes.PermissionCard,
     }),
-    inspect: () => ({ lowerPositive: [], lowerNegative: [], upperPositive: [], upperNegative: [] }),
+    inspect: async () => ({
+      lowerPositive: [],
+      lowerNegative: [],
+      upperPositive: [],
+      upperNegative: [],
+    }),
   }
   const connection = {
     invokeAndAwait: (name: string) => {
@@ -83,7 +88,9 @@ const layers = (calls: Array<string>) => {
     Layer.succeed(
       AgentHostClient,
       AgentHostClient.of({
-        getAgentTypeByAgentId: () => ({ agentType: { typeName: "WiringReader", mode: "durable" } }),
+        getAgentTypeByAgentId: async () => ({
+          agentType: { typeName: "WiringReader", mode: "durable" },
+        }),
       } as never),
     ),
   )

@@ -7,7 +7,7 @@ declare module 'golem:api/host@1.5.0' {
   /**
    * Create a new promise
    */
-  export function createPromise(): PromiseId;
+  export function createPromise(): Promise<PromiseId>;
   /**
    * Gets a handle to the result of the promise. Can only be called in the same agent that orignally created the promise.
    */
@@ -16,12 +16,12 @@ declare module 'golem:api/host@1.5.0' {
    * Completes the given promise with the given payload. Returns true if the promise was completed, false
    * if the promise was already completed. The payload is passed to the agent that is awaiting the promise.
    */
-  export function completePromise(promiseId: PromiseId, data: Uint8Array): boolean;
+  export function completePromise(promiseId: PromiseId, data: Uint8Array): Promise<boolean>;
   /**
    * Blocks the execution until the oplog has been written to at least the specified number of replicas,
    * or the maximum number of replicas if the requested number is higher.
    */
-  export function oplogCommit(replicas: number): void;
+  export function oplogCommit(replicas: number): Promise<void>;
   /**
    * Unconditionally traps the current invocation with the given reason.
    * This call never returns: it surfaces as an uncatchable wasm trap on the host side
@@ -39,27 +39,27 @@ declare module 'golem:api/host@1.5.0' {
    * not waiting for the agent to get updated.
    * @throws AgentOperationError
    */
-  export function updateAgent(agentId: AgentId, targetRevision: ComponentRevision, mode: UpdateMode): void;
+  export function updateAgent(agentId: AgentId, targetRevision: ComponentRevision, mode: UpdateMode): Promise<void>;
   /**
    * Get the current agent's metadata
    * @throws AgentOperationError
    */
-  export function getSelfMetadata(): AgentMetadata;
+  export function getSelfMetadata(): Promise<AgentMetadata>;
   /**
    * Get agent metadata
    */
-  export function getAgentMetadata(agentId: AgentId): AgentMetadata | undefined;
+  export function getAgentMetadata(agentId: AgentId): Promise<AgentMetadata | undefined>;
   /**
    * Forks an agent at a given oplog index into a new agent of the same type, and returns
    * the ID that Golem issued for the new agent. The new agent has no key.
    * @throws AgentOperationError
    */
-  export function forkAgent(sourceAgentId: AgentId, oplogIdxCutOff: OplogIndex): AgentId;
+  export function forkAgent(sourceAgentId: AgentId, oplogIdxCutOff: OplogIndex): Promise<AgentId>;
   /**
    * Revert an agent to a previous state
    * @throws AgentOperationError
    */
-  export function revertAgent(agentId: AgentId, revertTarget: RevertAgentTarget): void;
+  export function revertAgent(agentId: AgentId, revertTarget: RevertAgentTarget): Promise<void>;
   /**
    * Get the component-id for a given component reference.
    * Returns none when no component with the specified reference exists.
@@ -70,7 +70,7 @@ declare module 'golem:api/host@1.5.0' {
    *     2: "{project_name}/{component_name}" -> will resolve in current account
    *     3: "{account_id}/{project_name}/{component_name}"
    */
-  export function resolveComponentId(componentReference: string): ComponentId | undefined;
+  export function resolveComponentId(componentReference: string): Promise<ComponentId | undefined>;
   /**
    * Forks the current agent at the current execution point. The new agent has the same type, a new
    * ID that Golem issues and no key. The ID of the forked agent is returned in `fork-result` on
@@ -78,7 +78,7 @@ declare module 'golem:api/host@1.5.0' {
    * going to be different in this agent and the forked agent.
    * @throws AgentOperationError
    */
-  export function fork(): ForkResult;
+  export function fork(): Promise<ForkResult>;
   export class GetAgents {
     /**
      * Creates an agent enumeration request. It is going to enumerate the agents of `agent-type-name`
@@ -91,7 +91,7 @@ declare module 'golem:api/host@1.5.0' {
      * Retrieves the next batch of agent metadata.
      * @throws AgentOperationError
      */
-    getNext(): AgentMetadata[] | undefined;
+    getNext(): Promise<AgentMetadata[] | undefined>;
   }
   export class GetPromiseResult {
     /**

@@ -10,5 +10,5 @@ interface inspect {
     use types.{card-view, permission-error};
 
     /// Return the card's complete grant lattice.
-    inspect-card: func(c: borrow<permission-card>) -> result<card-view, permission-error>;
+    inspect-card: async func(c: borrow<permission-card>) -> result<card-view, permission-error>;
 }

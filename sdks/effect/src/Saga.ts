@@ -564,9 +564,9 @@ export const infallibleTransaction = <A, E, R>(
             if (Option.isSome(compensationFailure)) {
               return yield* Effect.fail(new SagaRetryFailure(exit.cause, compensationFailure.value))
             }
-            const decision = yield* Effect.try({
-              try: () => {
-                const self = host.getSelfMetadata()
+            const decision = yield* Effect.tryPromise({
+              try: async () => {
+                const self = await host.getSelfMetadata()
                 const noun = `urn:agent:${uuidToString(self.environmentId.uuid)}/${uuidToString(self.agentId.uuid)}`
                 const kind = exit.cause.reasons.some(Cause.isInterruptReason)
                   ? "interrupted"

@@ -87,12 +87,12 @@ interface types {
     // bare in core (matching secret/quota-token).
 
     /// Stable identifier of this card.
-    id: func(c: borrow<permission-card>) -> card-id;
+    id: async func(c: borrow<permission-card>) -> card-id;
 
     /// Parent card identifiers in the derivation DAG.
-    parents: func(c: borrow<permission-card>) -> list<card-id>;
+    parents: async func(c: borrow<permission-card>) -> list<card-id>;
 
     /// Expiry timestamp, if the card has a bounded lifespan. For a scope card,
     /// the earliest expiry of its root cards.
-    expires-at: func(c: borrow<permission-card>) -> option<timestamp>;
+    expires-at: async func(c: borrow<permission-card>) -> option<timestamp>;
 }

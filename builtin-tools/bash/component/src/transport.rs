@@ -42,7 +42,7 @@ pub(super) async fn invoke(call: &Invocation, stdin: Option<Vec<u8>>) -> Command
                 log::warn!("{}: stdin attachment limit exceeded", call.path.join(" "));
                 return failure(1, "stdin attachment limit exceeded");
             }
-            let (writer, source, watcher) = host::create_stdin();
+            let (writer, source, watcher) = host::create_stdin().await;
             // No native read is outstanding: the finite pump owns the bytes.
             drop(watcher);
             (Some((writer, bytes)), Some(source))
@@ -50,14 +50,14 @@ pub(super) async fn invoke(call: &Invocation, stdin: Option<Vec<u8>>) -> Command
         None => (None, None),
     };
     let (stdout, reader) = if call.stdout {
-        let (target, reader) = host::create_output();
+        let (target, reader) = host::create_output().await;
         (Some(target), Some(reader))
     } else {
         (None, None)
     };
     // Attached only when the tool declares stderr: the host rejects an undeclared attachment.
     let (stderr, error_reader) = if call.stderr {
-        let (target, reader) = host::create_output();
+        let (target, reader) = host::create_output().await;
         (Some(target), Some(reader))
     } else {
         (None, None)
@@ -73,11 +73,11 @@ pub(super) async fn invoke(call: &Invocation, stdin: Option<Vec<u8>>) -> Command
     };
     // Every reader is drained in the same join as the terminal wait: an undrained one would stall
     // the provider once its buffer fills.
+    let invocation = rpc
+        .async_invoke_and_await(call.path.clone(), input, stdin, stdout, stderr)
+        .await;
     let (terminal, pumped, (stdout, stdout_failure), (stderr, stderr_failure)) = futures::join!(
-        CancelOnDrop(Some(
-            rpc.async_invoke_and_await(&call.path, input, stdin, stdout, stderr)
-        ))
-        .get(),
+        CancelOnDrop(Some(invocation)).get(),
         pump,
         drain(reader),
         drain(error_reader)

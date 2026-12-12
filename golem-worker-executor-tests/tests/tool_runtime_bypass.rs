@@ -32,7 +32,7 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::payload::types::{SerializableToolError, SerializableToolRpcError};
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntryAttribution};
-use golem_common::model::quota::{Reservation, ReserveResult, ResourceName};
+use golem_common::model::quota::{Reservation, ResourceName};
 use golem_common::model::tool::{
     ConfigKeyScope, SecretKeyScope, ToolBindingOwner, ToolDeploymentState, ToolFilesystemAccess,
     ToolName, ToolProvisionConfig,
@@ -53,7 +53,9 @@ use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
-use golem_worker_executor::services::quota::{LeaseInterest, QuotaService, UnlimitedQuotaService};
+use golem_worker_executor::services::quota::{
+    LeaseInterest, QuotaAllocation, QuotaService, UnlimitedQuotaService,
+};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
@@ -149,13 +151,18 @@ impl QuotaService for RecordingQuotaService {
             .await
     }
 
-    async fn try_reserve(&self, interest: &mut LeaseInterest, amount: u64) -> ReserveResult {
-        UnlimitedQuotaService.try_reserve(interest, amount).await
+    async fn reserve_grant(&self, interest: LeaseInterest, amount: u64) -> QuotaAllocation {
+        UnlimitedQuotaService.reserve_grant(interest, amount).await
     }
 
-    async fn commit(&self, interest: &mut LeaseInterest, reservation: Reservation, used: u64) {
+    async fn prepare_commit(
+        &self,
+        interest: LeaseInterest,
+        reservation: Reservation,
+        used: u64,
+    ) -> golem_worker_executor::services::quota::QuotaSettlement {
         UnlimitedQuotaService
-            .commit(interest, reservation, used)
+            .prepare_commit(interest, reservation, used)
             .await
     }
 }

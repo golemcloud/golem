@@ -104,7 +104,7 @@ describe("WitCodec quota-token ownership", () => {
             QuotaClient.of({
               newToken: () => raw,
               reserve: () => ({}) as never,
-              commit: () => undefined,
+              commit: async () => undefined,
               split: () => raw,
               merge: () => undefined,
             }),
@@ -130,7 +130,7 @@ describe("WitCodec quota-token ownership", () => {
       const host = QuotaClient.of({
         newToken: () => ({}) as RawQuotaToken,
         reserve: () => ({}) as never,
-        commit: () => undefined,
+        commit: async () => undefined,
         split: () => ({}) as RawQuotaToken,
         merge: () => {
           calls++

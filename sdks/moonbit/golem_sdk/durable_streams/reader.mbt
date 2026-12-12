@@ -43,7 +43,7 @@ pub struct Reader[T] {
 }
 
 ///|
-fn[T] make_reader(
+async fn[T] make_reader(
   url : String,
   mode : @durable-streams.DurableStreamMode,
   decode : (Items, Int32) -> T raise,
@@ -54,10 +54,10 @@ fn[T] make_reader(
   timeout_ms : UInt64,
   max_retries : Int32,
   idle_delay_ms : UInt64,
-) -> Reader[T] raise {
+) -> Reader[T] {
   check_timeout(timeout_ms)
   let retry = Retry::new(max_retries)
-  let resource = @durable-streams.DurableStreamReader::durable_stream_reader(
+  let resource = @durable-streams.DurableStreamReader::open(
     { url, mode, timeout_ms, },
     auth,
   )
@@ -86,7 +86,7 @@ fn[T] make_reader(
 ///|
 /// Decode individual JSON values with MoonBit's FromJson convention (including
 /// string-encoded Int64/UInt64). Use json_reader_with_codec for another encoding.
-pub fn[T : @json.FromJson] json_reader(
+pub async fn[T : @json.FromJson] json_reader(
   url : String,
   offset~ : String = "-1",
   cursor? : String,
@@ -95,7 +95,7 @@ pub fn[T : @json.FromJson] json_reader(
   timeout_ms~ : UInt64 = 30000,
   max_retries~ : Int32 = 8,
   idle_delay_ms~ : UInt64 = 100,
-) -> Reader[T] raise {
+) -> Reader[T] {
   json_reader_with_codec(
     url,
     text => @json.from_json(@json.parse(text)),
@@ -112,7 +112,7 @@ pub fn[T : @json.FromJson] json_reader(
 ///|
 /// Each codec input is one complete JSON value, never the host's outer array.
 /// Numeric lexemes survive parsing/stringification without Double rounding.
-pub fn[T] json_reader_with_codec(
+pub async fn[T] json_reader_with_codec(
   url : String,
   decode : (String) -> T raise,
   offset~ : String = "-1",
@@ -122,7 +122,7 @@ pub fn[T] json_reader_with_codec(
   timeout_ms~ : UInt64 = 30000,
   max_retries~ : Int32 = 8,
   idle_delay_ms~ : UInt64 = 100,
-) -> Reader[T] raise {
+) -> Reader[T] {
   make_reader(
     url,
     JSON,
@@ -144,7 +144,7 @@ pub fn[T] json_reader_with_codec(
 
 ///|
 /// A byte sequence; remote append and transport batch boundaries are not items.
-pub fn byte_reader(
+pub async fn byte_reader(
   url : String,
   offset~ : String = "-1",
   cursor? : String,
@@ -153,7 +153,7 @@ pub fn byte_reader(
   timeout_ms~ : UInt64 = 30000,
   max_retries~ : Int32 = 8,
   idle_delay_ms~ : UInt64 = 100,
-) -> Reader[Byte] raise {
+) -> Reader[Byte] {
   make_reader(
     url,
     BYTES,

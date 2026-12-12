@@ -1,11 +1,11 @@
 export class DurableStreamReader {
-  constructor() {
+  static open(): Promise<DurableStreamReader> {
     throw new Error("DurableStreamReader not mocked")
   }
 }
 
 export class DurableStreamWriter {
-  constructor() {
+  static open(): Promise<DurableStreamWriter> {
     throw new Error("DurableStreamWriter not mocked")
   }
 }

@@ -329,7 +329,7 @@ object ToolReflectionSpec extends ZIOSpecDefault {
         js.Dynamic.global.Reflect
           .set(observer, js.Dynamic.global.Symbol.selectDynamic("dispose"), js.Any.fromFunction0(() => drops += 1))
         val rpc = js.Dynamic.literal("asyncInvokeAndAwait" -> js.Any.fromFunction5 {
-          (_: js.Any, _: js.Any, _: js.Any, _: js.Any, _: js.Any) => observer
+          (_: js.Any, _: js.Any, _: js.Any, _: js.Any, _: js.Any) => js.Promise.resolve[js.Dynamic](observer)
         })
         global.updateDynamic("__golemScalaTestHost")(
           js.Dynamic.literal(

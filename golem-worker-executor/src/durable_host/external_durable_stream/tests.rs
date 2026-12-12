@@ -33,7 +33,7 @@ fn auth() -> DurableStreamAuth {
 
 #[test]
 fn reader_restores_recorded_auth_and_expands_request_independently_of_table_index() {
-    let recorded = HostRequestDurableStreamReaderNew {
+    let recorded = HostRequestDurableStreamReaderOpen {
         options: DurableStreamReaderOptions {
             url: "https://streams.example/reader".into(),
             mode: DurableStreamMode::Bytes,
@@ -115,7 +115,7 @@ fn reader_restores_recorded_auth_and_expands_request_independently_of_table_inde
 
 #[test]
 fn writer_keeps_immutable_descriptor_and_caller_owned_sequence_after_resource_drop() {
-    let request = HostRequestDurableStreamWriterNew {
+    let request = HostRequestDurableStreamWriterOpen {
         options: DurableStreamWriterOptions {
             url: "https://streams.example/writer".into(),
             content_type: "application/json".into(),

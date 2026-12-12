@@ -68,17 +68,20 @@ import golem.streams.*
 import scala.concurrent.{ExecutionContext, Future}
 
 def readAll(url: String)(using ec: ExecutionContext): Future[List[String]] =
-  val stream = DurableStreams.json[String](url)
-  def loop(acc: List[String]): Future[List[String]] = stream.pull().flatMap:
-    case Some(value) => loop(value :: acc)
-    case None        => Future.successful(acc.reverse)
-  loop(Nil)
+  DurableStreams.json[String](url).flatMap: stream =>
+    def loop(acc: List[String]): Future[List[String]] = stream.pull().flatMap:
+      case Some(value) => loop(value :: acc)
+      case None        => Future.successful(acc.reverse)
+    loop(Nil)
 
-val writer = DurableStreams.jsonWriter[String](
-  "https://streams.example/target",
-  DurableStreamProducer("orders-v1", epoch = 1)
-)
-val receipt = writer.append(List("one", "two"), close = true)
+def appendAll(using ec: ExecutionContext) =
+  for
+    writer  <- DurableStreams.jsonWriter[String](
+                 "https://streams.example/target",
+                 DurableStreamProducer("orders-v1", epoch = 1)
+               )
+    receipt <- writer.append(List("one", "two"), close = true)
+  yield receipt
 ```
 
 Use `DurableStreams.bytes` and `byteWriter` for byte streams. Byte and transport batch boundaries

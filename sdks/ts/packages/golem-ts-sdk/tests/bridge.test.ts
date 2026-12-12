@@ -290,7 +290,7 @@ describe('public bridge runtime', () => {
 
     bridge.createToolClientTransport('empty-stdin-chunk').start([], {} as never, source, false);
 
-    expect(callOrder).toEqual(['stdin', 'result']);
+    await vi.waitFor(() => expect(callOrder).toEqual(['stdin', 'result']));
     await vi.waitFor(() => expect(writer.finish).toHaveBeenCalledOnce());
     expect(writer.write).toHaveBeenCalledOnce();
     expect(writer.write).toHaveBeenCalledWith(Uint8Array.of(1, 2));
@@ -766,8 +766,8 @@ describe('public bridge runtime', () => {
   });
 
   it('wraps malformed raw agent output with agent and method context', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       invokeAndAwait: ReturnType<typeof vi.fn>;
     };
     rpc.invokeAndAwait.mockResolvedValue(
@@ -839,8 +839,8 @@ describe('public bridge runtime', () => {
       mapped: { tag: 'cannot-cancel-running', details: 'running' },
     },
   ])('maps $raw.tag agent RPC failures to the public cause model', async ({ raw, mapped }) => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       invokeAndAwait: ReturnType<typeof vi.fn>;
     };
     rpc.invokeAndAwait.mockRejectedValue(raw);
@@ -852,8 +852,8 @@ describe('public bridge runtime', () => {
   });
 
   it('returns the handle of a scheduled invocation without a scope card', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       schedule: ReturnType<typeof vi.fn>;
     };
     const raw = fakeHostInvocation();
@@ -873,8 +873,8 @@ describe('public bridge runtime', () => {
   });
 
   it('maps handle failures to the public cause model', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       trigger: ReturnType<typeof vi.fn>;
     };
     const raw = fakeHostInvocation();
@@ -899,8 +899,8 @@ describe('public bridge runtime', () => {
   });
 
   it('detaches from a handle await when its signal aborts', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       trigger: ReturnType<typeof vi.fn>;
     };
     const raw = fakeHostInvocation();
@@ -924,8 +924,8 @@ describe('public bridge runtime', () => {
   });
 
   it('releases the host handle once for every view of a disposed handle', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       trigger: ReturnType<typeof vi.fn>;
     };
     const raw = { ...fakeHostInvocation(), [Symbol.dispose]: vi.fn() };
@@ -951,8 +951,8 @@ describe('public bridge runtime', () => {
   });
 
   it('releases the host handle of a disposed handle after its pending call settles', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       trigger: ReturnType<typeof vi.fn>;
     };
     const raw = { ...fakeHostInvocation(), [Symbol.dispose]: vi.fn() };
@@ -973,8 +973,8 @@ describe('public bridge runtime', () => {
   });
 
   it('returns unit output from an awaited agent invocation', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       invokeAndAwait: ReturnType<typeof vi.fn>;
     };
     rpc.invokeAndAwait.mockResolvedValue(hostInvocationResult());
@@ -983,8 +983,8 @@ describe('public bridge runtime', () => {
   });
 
   it('passes a recursively nested native stream to an awaited agent invocation', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       invokeAndAwait: ReturnType<typeof vi.fn>;
     };
     rpc.invokeAndAwait.mockResolvedValue(hostInvocationResult());
@@ -1006,8 +1006,8 @@ describe('public bridge runtime', () => {
   });
 
   it('aborts during native wrapping before starting RPC and disposes the wrapped input', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       invokeAndAwait: ReturnType<typeof vi.fn>;
     };
     const dispose = vi.fn();
@@ -1100,8 +1100,8 @@ describe('public bridge runtime', () => {
   });
 
   it('checks the scope card before moving argument cards and gives them back on early failure', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       invokeAndAwait: ReturnType<typeof vi.fn>;
     };
     const card = permissionCardFromRaw(fakeRawCard({ id: 'argument-card' }));
@@ -1139,8 +1139,8 @@ describe('public bridge runtime', () => {
   });
 
   it('disposes all still-owned WIT resources after partial RPC start lowering fails', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       invokeAndAwait: ReturnType<typeof vi.fn>;
     };
     const resources = Array.from({ length: 4 }, () => ({
@@ -1187,8 +1187,8 @@ describe('public bridge runtime', () => {
   it.each([false, true])(
     'cleans prewrapped forwarded inputs only when RPC start fails (%s)',
     async (fails) => {
-      const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-      const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+      const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+      const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
         invokeAndAwait: ReturnType<typeof vi.fn>;
       };
       const dispose = vi.fn();
@@ -1215,8 +1215,8 @@ describe('public bridge runtime', () => {
   it.each(['trigger', 'schedule'] as const)(
     'rejects native streams at the %s boundary',
     async (boundary) => {
-      const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-      const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+      const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+      const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
         trigger: ReturnType<typeof vi.fn>;
         schedule: ReturnType<typeof vi.fn>;
       };
@@ -1258,8 +1258,8 @@ describe('public bridge runtime', () => {
   ] as const)(
     'rejects a typed %s of the streaming method %s before the host call',
     async (boundary, name) => {
-      const client = streamingClient.client.upsert({ name: 'one' });
-      const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+      const client = await streamingClient.client.upsert({ name: 'one' });
+      const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
         trigger: ReturnType<typeof vi.fn>;
         schedule: ReturnType<typeof vi.fn>;
       };
@@ -1283,8 +1283,8 @@ describe('public bridge runtime', () => {
   );
 
   it('drops an awaited agent call when the caller aborts', async () => {
-    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+    const remote = await bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = (await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value) as {
       invokeAndAwait: ReturnType<typeof vi.fn>;
     };
     const controller = new AbortController();

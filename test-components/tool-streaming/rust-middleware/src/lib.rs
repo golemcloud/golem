@@ -80,15 +80,15 @@ impl SecretPolicyAudit {
     }
 }
 
-fn reveal_string(value: &GuestSecretHandle) -> Result<String, String> {
+async fn reveal_string(value: &GuestSecretHandle) -> Result<String, String> {
     let graph =
         golem_rust::schema::try_into_schema_graph::<String>().map_err(|error| error.to_string())?;
     let expected = encode_schema_graph(&graph).map_err(|error| error.to_string())?;
-    let value = value
-        .with_handle(|handle| {
-            golem_rust::bindings::golem::secrets::reveal::reveal(handle, &expected)
-        })
-        .ok_or_else(|| "secret handle was transferred".to_string())?
+    let borrowed = value
+        .borrow_handle()
+        .ok_or_else(|| "secret handle was transferred".to_string())?;
+    let value = golem_rust::bindings::golem::secrets::reveal::reveal(&borrowed, expected)
+        .await
         .map_err(|error| format!("{error:?}"))?;
     let value = decode_schema_value(value).map_err(|error| error.to_string())?;
     String::from_value(&value).map_err(|error| error.to_string())
@@ -112,10 +112,11 @@ impl SecretPolicyProbeMiddleware for SecretPolicyAudit {
         }
         let configured = Secret::<String>::new(vec!["toolSecret".to_string()]).handle();
         let config_resolved = configured.is_ok();
-        let configured_secret_revealed = configured
-            .as_ref()
-            .is_ok_and(|configured| reveal_string(configured).is_ok());
-        let input_secret_revealed = reveal_string(&value).is_ok();
+        let configured_secret_revealed = match configured {
+            Ok(ref configured) => reveal_string(configured).await.is_ok(),
+            Err(_) => false,
+        };
+        let input_secret_revealed = reveal_string(&value).await.is_ok();
         let mut evidence = underlying.inspect(value).await?;
         if self.parameters.label == "restricted"
             && std::env::var("MIDDLEWARE_PROMISE_CHECKPOINT_PORT").is_ok()
@@ -565,8 +566,8 @@ async fn human_approval(
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
     let request_id = golem_rust::generate_idempotency_key();
-    let promise = golem_rust::create_promise();
-    let metadata = golem_rust::get_self_metadata()
+    let promise = golem_rust::create_promise().await;
+    let metadata = golem_rust::get_self_metadata().await
         .map_err(|error| ToolInvokeError::InternalError(format!("owner metadata: {error:?}")))?;
     let owner = HumanApprovalOwner {
         environment_id: metadata.environment_id.uuid.to_string(),
@@ -713,13 +714,15 @@ async fn universal_secret_policy_audit(
 
     let configured = Secret::<String>::new(vec!["toolSecret".to_string()]).handle();
     let config_resolved = configured.is_ok();
-    let configured_secret_revealed = configured
-        .as_ref()
-        .is_ok_and(|configured| reveal_string(configured).is_ok());
+    let configured_secret_revealed = match configured.as_ref() {
+        Ok(configured) => reveal_string(configured).await.is_ok(),
+        Err(_) => false,
+    };
     let input_secret_revealed = match input.value() {
-        SchemaValue::Record { fields } => fields.first().is_some_and(
-            |value| matches!(value, SchemaValue::Secret(handle) if reveal_string(handle).is_ok()),
-        ),
+        SchemaValue::Record { fields } => match fields.first() {
+            Some(SchemaValue::Secret(handle)) => reveal_string(handle).await.is_ok(),
+            _ => false,
+        },
         _ => false,
     };
     let mut result = underlying
@@ -942,7 +945,7 @@ async fn wait_at_middleware_promise_checkpoint(name: &str) {
     use golem_rust::wasip3::http::{client, types};
     use golem_rust::wasip3::{wit_future, wit_stream};
 
-    let promise = golem_rust::create_promise();
+    let promise = golem_rust::create_promise().await;
     let port = std::env::var("MIDDLEWARE_PROMISE_CHECKPOINT_PORT")
         .expect("middleware promise checkpoint port is configured");
     let headers = types::Fields::from_list(&[]).expect("valid checkpoint fields");

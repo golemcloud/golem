@@ -10,24 +10,24 @@ use golem_rust::{
 #[agent_definition]
 pub trait KeyValue {
     fn new(name: String) -> Self;
-    fn create_release_promise(&self) -> PromiseId;
-    fn delete(&self, bucket: String, key: String);
-    fn delete_many(&self, bucket: String, keys: Vec<String>);
-    fn exists(&self, bucket: String, key: String) -> bool;
-    fn get(&self, bucket: String, key: String) -> Option<Vec<u8>>;
-    fn get_keys(&self, bucket: String) -> Vec<String>;
-    fn get_many(&self, bucket: String, keys: Vec<String>) -> Option<Vec<Vec<u8>>>;
-    fn set(&self, bucket: String, key: String, value: Vec<u8>);
+    async fn create_release_promise(&self) -> PromiseId;
+    async fn delete(&self, bucket: String, key: String);
+    async fn delete_many(&self, bucket: String, keys: Vec<String>);
+    async fn exists(&self, bucket: String, key: String) -> bool;
+    async fn get(&self, bucket: String, key: String) -> Option<Vec<u8>>;
+    async fn get_keys(&self, bucket: String) -> Vec<String>;
+    async fn get_many(&self, bucket: String, keys: Vec<String>) -> Option<Vec<Vec<u8>>>;
+    async fn set(&self, bucket: String, key: String, value: Vec<u8>);
     async fn set_using_async_body(&self, bucket: String, key: String, value: Vec<u8>);
-    fn set_many(&self, bucket: String, key_values: Vec<(String, Vec<u8>)>);
-    fn get_result(&self, bucket: String, key: String) -> Result<Option<Vec<u8>>, String>;
-    fn get_many_result(
+    async fn set_many(&self, bucket: String, key_values: Vec<(String, Vec<u8>)>);
+    async fn get_result(&self, bucket: String, key: String) -> Result<Option<Vec<u8>>, String>;
+    async fn get_many_result(
         &self,
         bucket: String,
         keys: Vec<String>,
     ) -> Result<Vec<Option<Vec<u8>>>, String>;
-    fn set_result(&self, bucket: String, key: String, value: Vec<u8>) -> Result<(), String>;
-    fn set_many_result(
+    async fn set_result(&self, bucket: String, key: String, value: Vec<u8>) -> Result<(), String>;
+    async fn set_many_result(
         &self,
         bucket: String,
         key_values: Vec<(String, Vec<u8>)>,
@@ -39,14 +39,14 @@ pub trait KeyValue {
         value: Vec<u8>,
         release: PromiseId,
     ) -> Result<(), String>;
-    fn eventual_probe(
+    async fn eventual_probe(
         &self,
         operation: String,
         bucket: String,
         key: String,
         value: Vec<u8>,
     ) -> Result<(), String>;
-    fn eventual_batch_probe(
+    async fn eventual_batch_probe(
         &self,
         operation: String,
         bucket: String,
@@ -71,28 +71,28 @@ impl KeyValue for KeyValueImpl {
         Self { _name: name }
     }
 
-    fn create_release_promise(&self) -> PromiseId {
-        create_promise()
+    async fn create_release_promise(&self) -> PromiseId {
+        create_promise().await
     }
 
-    fn delete(&self, bucket: String, key: String) {
+    async fn delete(&self, bucket: String, key: String) {
         let bucket = Bucket::open_bucket(&bucket).unwrap();
-        delete(&bucket, &key).unwrap()
+        delete(&bucket, key).await.unwrap()
     }
 
-    fn delete_many(&self, bucket: String, keys_list: Vec<String>) {
+    async fn delete_many(&self, bucket: String, keys_list: Vec<String>) {
         let bucket = Bucket::open_bucket(&bucket).unwrap();
-        delete_many(&bucket, &keys_list).unwrap()
+        delete_many(&bucket, keys_list).await.unwrap()
     }
 
-    fn exists(&self, bucket: String, key: String) -> bool {
+    async fn exists(&self, bucket: String, key: String) -> bool {
         let bucket = Bucket::open_bucket(&bucket).unwrap();
-        exists(&bucket, &key).unwrap()
+        exists(&bucket, key).await.unwrap()
     }
 
-    fn get(&self, bucket: String, key: String) -> Option<Vec<u8>> {
+    async fn get(&self, bucket: String, key: String) -> Option<Vec<u8>> {
         let bucket = Bucket::open_bucket(&bucket).unwrap();
-        match get(&bucket, &key) {
+        match get(&bucket, key).await {
             Ok(Some(incoming_value)) => {
                 let value = incoming_value.incoming_value_consume_sync().unwrap();
                 Some(value)
@@ -105,14 +105,14 @@ impl KeyValue for KeyValueImpl {
         }
     }
 
-    fn get_keys(&self, bucket: String) -> Vec<String> {
+    async fn get_keys(&self, bucket: String) -> Vec<String> {
         let bucket = Bucket::open_bucket(&bucket).unwrap();
-        keys(&bucket).unwrap()
+        keys(&bucket).await.unwrap()
     }
 
-    fn get_many(&self, bucket: String, keys_list: Vec<String>) -> Option<Vec<Vec<u8>>> {
+    async fn get_many(&self, bucket: String, keys_list: Vec<String>) -> Option<Vec<Vec<u8>>> {
         let bucket = Bucket::open_bucket(&bucket).unwrap();
-        match get_many(&bucket, &keys_list) {
+        match get_many(&bucket, keys_list).await {
             Ok(incoming_values) => {
                 let maybe_values: Vec<_> = incoming_values
                     .into_iter()
@@ -136,13 +136,13 @@ impl KeyValue for KeyValueImpl {
         }
     }
 
-    fn set(&self, bucket: String, key: String, value: Vec<u8>) {
+    async fn set(&self, bucket: String, key: String, value: Vec<u8>) {
         let bucket = Bucket::open_bucket(&bucket).unwrap();
         let outgoing_value = OutgoingValue::new_outgoing_value();
         outgoing_value
             .outgoing_value_write_body_sync(&value)
             .unwrap();
-        set(&bucket, &key, &outgoing_value).unwrap()
+        set(&bucket, key, &outgoing_value).await.unwrap()
     }
 
     /// Writes the value into the outgoing value's body in multiple chunks using
@@ -169,10 +169,10 @@ impl KeyValue for KeyValueImpl {
             "host did not consume the second body chunk"
         );
         drop(writer);
-        set(&bucket, &key, &outgoing_value).unwrap()
+        set(&bucket, key, &outgoing_value).await.unwrap()
     }
 
-    fn set_many(&self, bucket: String, key_values: Vec<(String, Vec<u8>)>) {
+    async fn set_many(&self, bucket: String, key_values: Vec<(String, Vec<u8>)>) {
         let bucket = Bucket::open_bucket(&bucket).unwrap();
         let mut outgoing_values = Vec::new();
         for (key, value) in key_values {
@@ -186,12 +186,13 @@ impl KeyValue for KeyValueImpl {
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        set_many(&bucket, outgoing_values_refs.as_slice()).unwrap()
+        set_many(&bucket, outgoing_values_refs).await.unwrap()
     }
 
-    fn get_result(&self, bucket: String, key: String) -> Result<Option<Vec<u8>>, String> {
+    async fn get_result(&self, bucket: String, key: String) -> Result<Option<Vec<u8>>, String> {
         let bucket = Bucket::open_bucket(&bucket).map_err(|error| format!("{error:?}"))?;
-        get(&bucket, &key)
+        get(&bucket, key)
+            .await
             .map_err(|error| format!("{error:?}"))?
             .map(|value| {
                 value
@@ -201,13 +202,14 @@ impl KeyValue for KeyValueImpl {
             .transpose()
     }
 
-    fn get_many_result(
+    async fn get_many_result(
         &self,
         bucket: String,
         keys_list: Vec<String>,
     ) -> Result<Vec<Option<Vec<u8>>>, String> {
         let bucket = Bucket::open_bucket(&bucket).map_err(|error| format!("{error:?}"))?;
-        get_many(&bucket, &keys_list)
+        get_many(&bucket, keys_list)
+            .await
             .map_err(|error| format!("{error:?}"))?
             .into_iter()
             .map(|value| {
@@ -222,16 +224,18 @@ impl KeyValue for KeyValueImpl {
             .collect()
     }
 
-    fn set_result(&self, bucket: String, key: String, value: Vec<u8>) -> Result<(), String> {
+    async fn set_result(&self, bucket: String, key: String, value: Vec<u8>) -> Result<(), String> {
         let bucket = Bucket::open_bucket(&bucket).map_err(|error| format!("{error:?}"))?;
         let outgoing_value = OutgoingValue::new_outgoing_value();
         outgoing_value
             .outgoing_value_write_body_sync(&value)
             .map_err(|error| format!("{error:?}"))?;
-        set(&bucket, &key, &outgoing_value).map_err(|error| format!("{error:?}"))
+        set(&bucket, key, &outgoing_value)
+            .await
+            .map_err(|error| format!("{error:?}"))
     }
 
-    fn set_many_result(
+    async fn set_many_result(
         &self,
         bucket: String,
         key_values: Vec<(String, Vec<u8>)>,
@@ -249,7 +253,9 @@ impl KeyValue for KeyValueImpl {
             .iter()
             .map(|(key, value)| (key.clone(), value))
             .collect::<Vec<_>>();
-        set_many(&bucket, &refs).map_err(|error| format!("{error:?}"))
+        set_many(&bucket, refs)
+            .await
+            .map_err(|error| format!("{error:?}"))
     }
 
     async fn cache_set_result(&self, key: String, value: Vec<u8>) -> Result<(), String> {
@@ -257,7 +263,8 @@ impl KeyValue for KeyValueImpl {
         outgoing_value
             .outgoing_value_write_body_sync(&value)
             .map_err(|error| format!("{error:?}"))?;
-        cache::set(&key, &outgoing_value, None)
+        cache::set(key, &outgoing_value, None)
+            .await
             .get()
             .await
             .map_err(|error| error.trace().to_string())
@@ -269,7 +276,8 @@ impl KeyValue for KeyValueImpl {
         value: Vec<u8>,
         release: PromiseId,
     ) -> Result<(), String> {
-        let vacancy = match cache::get_or_set(&key)
+        let vacancy = match cache::get_or_set(key)
+            .await
             .get()
             .await
             .map_err(|error| error.trace().to_string())?
@@ -280,13 +288,13 @@ impl KeyValue for KeyValueImpl {
             }
         };
         await_promise(&release).await;
-        let outgoing_value = vacancy.vacancy_fill(None);
+        let outgoing_value = vacancy.vacancy_fill(None).await;
         outgoing_value
             .outgoing_value_write_body_sync(&value)
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn eventual_probe(
+    async fn eventual_probe(
         &self,
         operation: String,
         bucket: String,
@@ -295,10 +303,12 @@ impl KeyValue for KeyValueImpl {
     ) -> Result<(), String> {
         let bucket = Bucket::open_bucket(&bucket).map_err(|error| format!("{error:?}"))?;
         match operation.as_str() {
-            "get" => get(&bucket, &key)
+            "get" => get(&bucket, key)
+                .await
                 .map(|_| ())
                 .map_err(|error| format!("{error:?}")),
-            "exists" => exists(&bucket, &key)
+            "exists" => exists(&bucket, key)
+                .await
                 .map(|_| ())
                 .map_err(|error| format!("{error:?}")),
             "set" => {
@@ -306,14 +316,18 @@ impl KeyValue for KeyValueImpl {
                 outgoing_value
                     .outgoing_value_write_body_sync(&value)
                     .map_err(|error| format!("{error:?}"))?;
-                set(&bucket, &key, &outgoing_value).map_err(|error| format!("{error:?}"))
+                set(&bucket, key, &outgoing_value)
+                    .await
+                    .map_err(|error| format!("{error:?}"))
             }
-            "delete" => delete(&bucket, &key).map_err(|error| format!("{error:?}")),
+            "delete" => delete(&bucket, key)
+                .await
+                .map_err(|error| format!("{error:?}")),
             _ => Err(format!("unknown eventual operation: {operation}")),
         }
     }
 
-    fn eventual_batch_probe(
+    async fn eventual_batch_probe(
         &self,
         operation: String,
         bucket: String,
@@ -322,10 +336,12 @@ impl KeyValue for KeyValueImpl {
     ) -> Result<(), String> {
         let bucket = Bucket::open_bucket(&bucket).map_err(|error| format!("{error:?}"))?;
         match operation.as_str() {
-            "get-many" => get_many(&bucket, &keys_list)
+            "get-many" => get_many(&bucket, keys_list)
+                .await
                 .map(|_| ())
                 .map_err(|error| format!("{error:?}")),
             "keys" => keys(&bucket)
+                .await
                 .map(|_| ())
                 .map_err(|error| format!("{error:?}")),
             "set-many" => {
@@ -341,9 +357,13 @@ impl KeyValue for KeyValueImpl {
                     .iter()
                     .map(|(key, value)| (key.clone(), value))
                     .collect::<Vec<_>>();
-                set_many(&bucket, &refs).map_err(|error| format!("{error:?}"))
+                set_many(&bucket, refs)
+                    .await
+                    .map_err(|error| format!("{error:?}"))
             }
-            "delete-many" => delete_many(&bucket, &keys_list).map_err(|error| format!("{error:?}")),
+            "delete-many" => delete_many(&bucket, keys_list)
+                .await
+                .map_err(|error| format!("{error:?}")),
             _ => Err(format!("unknown eventual-batch operation: {operation}")),
         }
     }
@@ -355,25 +375,26 @@ impl KeyValue for KeyValueImpl {
         value: Vec<u8>,
     ) -> Result<(), String> {
         match operation.as_str() {
-            "get" => cache::get(&key).get().await.map(|_| ()),
-            "exists" => cache::exists(&key).get().await.map(|_| ()),
+            "get" => cache::get(key).await.get().await.map(|_| ()),
+            "exists" => cache::exists(key).await.get().await.map(|_| ()),
             "set" => {
                 let outgoing_value = OutgoingValue::new_outgoing_value();
                 outgoing_value
                     .outgoing_value_write_body_sync(&value)
                     .map_err(|error| format!("{error:?}"))?;
-                cache::set(&key, &outgoing_value, None).get().await
+                cache::set(key, &outgoing_value, None).await.get().await
             }
-            "get-or-set" => cache::get_or_set(&key).get().await.map(|_| ()),
-            "delete" => cache::delete(&key).get().await,
+            "get-or-set" => cache::get_or_set(key).await.get().await.map(|_| ()),
+            "delete" => cache::delete(key).await.get().await,
             "vacancy-fill" => {
-                return match cache::get_or_set(&key)
+                return match cache::get_or_set(key)
+                    .await
                     .get()
                     .await
                     .map_err(|error| error.trace().to_string())?
                 {
                     cache::GetOrSetEntry::Vacant(vacancy) => {
-                        vacancy.vacancy_fill(None);
+                        vacancy.vacancy_fill(None).await;
                         Ok(())
                     }
                     cache::GetOrSetEntry::Occupied(_) => Err("cache entry is occupied".to_string()),

@@ -152,7 +152,9 @@ fn matrix_core_inspect(
     )
   }
   let caller = context.caller()
-  let principal = caller.original.to_string() + "|" + caller.immediate.to_string()
+  let principal = caller.original.to_string() +
+    "|" +
+    caller.immediate.to_string()
   let weighted_size = request.dimensions.width.to_int64() *
     request.dimensions.height.to_int64() *
     multiplier +
@@ -169,17 +171,12 @@ fn matrix_core_inspect(
 }
 
 ///|
-pub fn MatrixCoreArtifact::inspect(
+pub async fn MatrixCoreArtifact::inspect(
   request : MatrixRequest,
   multiplier : Int64,
   context : @tool.InvocationContext,
 ) -> Result[MatrixResult, MatrixCoreError] {
-  matrix_core_inspect(
-    request,
-    multiplier,
-    context,
-    self_agent_id_text(),
-  )
+  matrix_core_inspect(request, multiplier, context, self_agent_id_text())
 }
 
 ///|
@@ -349,7 +346,7 @@ pub async fn MoonBitToolStreamingCaller::matrix_core_reflection_observation(
             @model.SchemaValue::String(field),
             @model.SchemaValue::String(reason),
             @model.SchemaValue::Bool(retryable),
-          ]
+          ],
         ) => (field, reason, retryable)
         value => {
           @model.drop_owned_capabilities(value)
@@ -483,10 +480,10 @@ pub async fn MoonBitToolStreamingCaller::explicit_stdout_failure(
       "resource-exhausted"
     Err(@tool.ToolError::Rpc(error)) => "rpc:" + repr(error)
     Err(
-      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message))
+      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message)),
     ) => "invalid-input:" + message
     Err(
-      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidResult(message))
+      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidResult(message)),
     ) => "malformed-output:" + message
     Err(@tool.ToolError::RemoteTool(error)) => "remote-tool:" + repr(error)
     Err(@tool.ToolError::Tool(_)) => "tool-error"

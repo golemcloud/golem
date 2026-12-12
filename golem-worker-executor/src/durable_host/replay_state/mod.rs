@@ -268,6 +268,20 @@ pub struct ReplayState {
     cursor: Arc<ReplayCursor>,
 }
 
+impl ReplayState {
+    pub(super) fn register_quota_token(
+        &self,
+        id: golem_common::model::oplog::payload::QuotaTokenId,
+        token: &crate::durable_host::quota::types::QuotaTokenHandle,
+    ) -> Result<(), WorkerExecutorError> {
+        self.cursor
+            .quota_credit
+            .lock()
+            .unwrap()
+            .register(id, token, self.is_live_published())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplayToLiveRole {
     PrimaryAgent,
@@ -725,6 +739,7 @@ struct ReplayCursor {
     owned_agent_id: OwnedAgentId,
     oplog: Arc<dyn Oplog>,
     wallet: Option<Arc<crate::worker::owner_wallet::OwnerWallet>>,
+    quota_credit: std::sync::Mutex<crate::durable_host::quota::types::QuotaReplayState>,
     /// `Some` for a cursor over the bootstrap block of a core initializer: it records no replay
     /// events, and its live switch publishes only its own phase.
     bootstrap: Option<BootstrapTail>,
@@ -1000,6 +1015,8 @@ struct PublishedPosition {
 /// [`ReplayCursor::state`]; this is the single thing the "cursor lock" protects.
 #[derive(Debug)]
 struct CursorState {
+    quota_starts: HashMap<OplogIndex, OplogEntry>,
+    last_quota_credit_end: Option<OplogIndex>,
     /// Whether the invocations of the history at the cursor may overlap: the mode of the
     /// revision replay started at, or of the target of the last `SuccessfulUpdate` consumed.
     invocation_overlap: InvocationOverlap,

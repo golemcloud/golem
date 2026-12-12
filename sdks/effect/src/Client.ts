@@ -365,7 +365,7 @@ export const registeredTypeOf = (id: AgentId) =>
   Effect.gen(function* () {
     const raw = yield* witAgentId(id)
     const host = yield* AgentHostClient
-    const registered = yield* Effect.try({
+    const registered = yield* Effect.tryPromise({
       try: () => host.getAgentTypeByAgentId(raw),
       catch: wrapHostThrow,
     })

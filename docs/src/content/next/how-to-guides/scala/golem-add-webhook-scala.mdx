@@ -26,7 +26,7 @@ All functions are on the `golem.HostApi` object:
 
 | Function / Type | Description |
 |---|---|
-| `HostApi.createWebhook()` | Creates a webhook (promise + public URL) and returns a `WebhookHandler` |
+| `HostApi.createWebhook()` | Creates a webhook (promise + public URL) and returns a `Future[WebhookHandler]` |
 | `WebhookHandler.url` | The public URL to share with external systems |
 | `WebhookHandler.await()` | Awaits the webhook POST payload asynchronously (`Future[WebhookRequestPayload]`) |
 | `WebhookRequestPayload.json[A]()` | Decodes the POST body as JSON (requires implicit `Schema[A]`) |
@@ -86,13 +86,11 @@ Only system variables such as `{agent-type}` and `{agent-version}` are supported
 ### 1. Create a Webhook, Share the URL, and Await the Callback
 
 ```scala
-val webhook = HostApi.createWebhook()
-val url = webhook.url
-
-// Share `url` with an external service (e.g., register it as a callback URL)
-// Awaiting can suspend the durable agent after the suspension policy delay
-
-val payload: Future[WebhookRequestPayload] = webhook.await()
+val payload: Future[WebhookRequestPayload] = HostApi.createWebhook().flatMap { webhook =>
+  val url = webhook.url
+  // Share `url` with an external service before waiting for the POST.
+  webhook.await()
+}
 ```
 
 ### 2. Create a Webhook and Await Asynchronously
@@ -101,11 +99,11 @@ val payload: Future[WebhookRequestPayload] = webhook.await()
 import scala.concurrent.Future
 import golem.concurrent.Implicits.global
 
-val webhook = HostApi.createWebhook()
-val url = webhook.url
-// ... share url ...
-
-val result: Future[WebhookRequestPayload] = webhook.await()
+val result: Future[WebhookRequestPayload] = HostApi.createWebhook().flatMap { webhook =>
+  val url = webhook.url
+  // ... share url ...
+  webhook.await()
+}
 val bytes: Future[Array[Byte]] = result.map(_.bytes)
 ```
 
@@ -116,17 +114,19 @@ import zio.blocks.schema.Schema
 
 case class PaymentEvent(status: String, amount: Long) derives Schema
 
-val webhook = HostApi.createWebhook()
-// ... share webhook.url ...
-val event: Future[PaymentEvent] = webhook.await().map(_.json[PaymentEvent]())
+val event: Future[PaymentEvent] = HostApi.createWebhook().flatMap { webhook =>
+  // ... share webhook.url ...
+  webhook.await().map(_.json[PaymentEvent]())
+}
 ```
 
 ### 4. Use Raw Bytes
 
 ```scala
-val webhook = HostApi.createWebhook()
-// ... share webhook.url ...
-val raw: Future[Array[Byte]] = webhook.await().map(_.bytes)
+val raw: Future[Array[Byte]] = HostApi.createWebhook().flatMap { webhook =>
+  // ... share webhook.url ...
+  webhook.await().map(_.bytes)
+}
 ```
 
 ## Complete Example
@@ -158,17 +158,18 @@ class IntegrationAgentImpl(private val name: String) extends IntegrationAgent {
 
   override def registerAndWait(): Future[String] = {
     // 1. Create a webhook
-    val webhook = HostApi.createWebhook()
-    val url = webhook.url
+    HostApi.createWebhook().flatMap { webhook =>
+      val url = webhook.url
 
-    // Publish the URL before waiting (replace with your callback registration).
-    println(s"Webhook for $name: $url")
+      // Publish the URL before waiting (replace with your callback registration).
+      println(s"Webhook for $name: $url")
 
-    // 3. Wait for the external POST
-    webhook.await().map { payload =>
-      val event = payload.json[WebhookEvent]()
-      lastEvent = s"${event.eventType}: ${event.data}"
-      lastEvent
+      // 3. Wait for the external POST
+      webhook.await().map { payload =>
+        val event = payload.json[WebhookEvent]()
+        lastEvent = s"${event.eventType}: ${event.data}"
+        lastEvent
+      }
     }
   }
 

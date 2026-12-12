@@ -21,92 +21,93 @@ import golem.wasi.{Blobstore, Config, KeyValue}
 
 import scala.annotation.unused
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import golem.concurrent.Implicits.global
 
 @agentImplementation()
 final class StorageDemoImpl(@unused private val name: String) extends StorageDemo {
 
-  override def keyValueDemo(): Future[String] = Future.successful {
+  override def keyValueDemo(): Future[String] = {
     val sb = new StringBuilder
     sb.append("=== KeyValue Demo ===\n")
 
     val bucket: KeyValue.Bucket = KeyValue.Bucket.open("demo-bucket")
 
     val testData = "hello world".getBytes("UTF-8")
-    bucket.set("key1", testData)
-    sb.append("set('key1', 'hello world') done\n")
+    bucket
+      .set("key1", testData)
+      .flatMap { _ =>
+        sb.append("set('key1', 'hello world') done\n")
+        bucket.get("key1")
+      }
+      .flatMap { value =>
+        sb.append(s"get('key1') = ${value.map(b => new String(b, "UTF-8"))}\n")
+        bucket.exists("key1").flatMap { exists =>
+          sb.append(s"exists('key1') = $exists\n")
 
-    val value: Option[Array[Byte]] = bucket.get("key1")
-    sb.append(s"get('key1') = ${value.map(b => new String(b, "UTF-8"))}\n")
+          for {
+            _      <- bucket.set("key2", "value2".getBytes("UTF-8"))
+            _      <- bucket.set("key3", "value3".getBytes("UTF-8"))
+            many   <- bucket.getMany(List("key1", "key2", "missing"))
+            keys   <- bucket.keys()
+            result <- {
+              sb.append(s"keys() = ${keys.mkString(", ")}\n")
 
-    val exists: Boolean = bucket.exists("key1")
-    sb.append(s"exists('key1') = $exists\n")
+              sb.append(
+                s"getMany(['key1','key2','missing']): ${many.map(_.map(_.length).getOrElse(-1)).mkString(", ")}\n"
+              )
 
-    bucket.set("key2", "value2".getBytes("UTF-8"))
-    bucket.set("key3", "value3".getBytes("UTF-8"))
+              bucket.delete("key1").flatMap(_ => bucket.exists("key1")).flatMap { afterDelete =>
+                sb.append(s"delete('key1') done, exists now = $afterDelete\n")
 
-    val keys: List[String] = bucket.keys()
-    sb.append(s"keys() = ${keys.mkString(", ")}\n")
-
-    val many: List[Option[Array[Byte]]] = bucket.getMany(List("key1", "key2", "missing"))
-    sb.append(s"getMany(['key1','key2','missing']): ${many.map(_.map(_.length).getOrElse(-1)).mkString(", ")}\n")
-
-    bucket.delete("key1")
-    sb.append(s"delete('key1') done, exists now = ${bucket.exists("key1")}\n")
-
-    bucket.deleteMany(List("key2", "key3"))
-    sb.append(s"deleteMany(['key2','key3']) done, keys now = ${bucket.keys().mkString(", ")}\n")
-
-    sb.toString()
+                bucket.deleteMany(List("key2", "key3")).flatMap(_ => bucket.keys()).map { remaining =>
+                  sb.append(s"deleteMany(['key2','key3']) done, keys now = ${remaining.mkString(", ")}\n")
+                  sb.toString()
+                }
+              }
+            }
+          } yield result
+        }
+      }
   }
 
   override def blobstoreDemo(): Future[String] = {
     val sb = new StringBuilder
     sb.append("=== Blobstore Demo ===\n")
 
-    val container: Blobstore.Container = Blobstore.createContainer("demo-container")
-    sb.append(s"Created container: ${container.name()}\n")
-
-    val info: Blobstore.ContainerMetadata = container.info()
-    sb.append(s"Container info: name=${info.name} createdAt=${info.createdAt}\n")
-
     val testData = "Hello, Blobstore!".getBytes("UTF-8")
-    container.writeData("test-object.txt", testData)
-    sb.append(s"writeData('test-object.txt', ${testData.length} bytes) done\n")
 
-    val hasObj: Boolean = container.hasObject("test-object.txt")
-    sb.append(s"hasObject('test-object.txt') = $hasObj\n")
-
-    val objInfo: Blobstore.ObjectMetadata = container.objectInfo("test-object.txt")
-    sb.append(s"objectInfo: name=${objInfo.name} container=${objInfo.container} size=${objInfo.size}\n")
-
-    val data: Array[Byte] = container.getData("test-object.txt", 0L, testData.length.toLong - 1L)
-    sb.append(s"getData: '${new String(data, "UTF-8")}'\n")
-
-    container.listObjects().map { objects =>
-      sb.append(s"listObjects: ${objects.mkString(", ")}\n")
-
-      container.deleteObject("test-object.txt")
-      sb.append(s"deleteObject done, hasObject now = ${container.hasObject("test-object.txt")}\n")
-
-      container.writeData("obj1.txt", "a".getBytes)
-      container.writeData("obj2.txt", "b".getBytes)
-      container.deleteObjects(List("obj1.txt", "obj2.txt"))
-      sb.append("Bulk delete done.\n")
-
-      container.clear()
-      sb.append("Container cleared.\n")
-
-      val existsAfter: Boolean = Blobstore.containerExists("demo-container")
+    for {
+      container      <- Blobstore.createContainer("demo-container")
+      _               = sb.append(s"Created container: ${container.name()}\n")
+      info            = container.info()
+      _               = sb.append(s"Container info: name=${info.name} createdAt=${info.createdAt}\n")
+      _              <- container.writeData("test-object.txt", testData)
+      _               = sb.append(s"writeData('test-object.txt', ${testData.length} bytes) done\n")
+      hasObj         <- container.hasObject("test-object.txt")
+      _               = sb.append(s"hasObject('test-object.txt') = $hasObj\n")
+      objInfo        <- container.objectInfo("test-object.txt")
+      _               = sb.append(s"objectInfo: name=${objInfo.name} container=${objInfo.container} size=${objInfo.size}\n")
+      data           <- container.getData("test-object.txt", 0L, testData.length.toLong - 1L)
+      _               = sb.append(s"getData: '${new String(data, "UTF-8")}'\n")
+      objects        <- container.listObjects()
+      _               = sb.append(s"listObjects: ${objects.mkString(", ")}\n")
+      _              <- container.deleteObject("test-object.txt")
+      hasAfterDelete <- container.hasObject("test-object.txt")
+      _               = sb.append(s"deleteObject done, hasObject now = $hasAfterDelete\n")
+      _              <- container.writeData("obj1.txt", "a".getBytes)
+      _              <- container.writeData("obj2.txt", "b".getBytes)
+      _              <- container.deleteObjects(List("obj1.txt", "obj2.txt"))
+      _               = sb.append("Bulk delete done.\n")
+      _              <- container.clear()
+      _               = sb.append("Container cleared.\n")
+      existsAfter    <- Blobstore.containerExists("demo-container")
+      _              <- Blobstore.deleteContainer("demo-container")
+    } yield {
       sb.append(s"containerExists('demo-container') = $existsAfter\n")
-
       val src  = Blobstore.ObjectId("demo-container", "src-obj")
       val dest = Blobstore.ObjectId("demo-container", "dest-obj")
       sb.append(s"ObjectId types: src=$src dest=$dest\n")
-
-      Blobstore.deleteContainer("demo-container")
       sb.append("Container deleted.\n")
-
       sb.toString()
     }
   }

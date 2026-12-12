@@ -35,8 +35,8 @@ pub(all) struct Config[T] {
 pub(all) struct Secret[T] {
   key : Array[String]
 }
-pub fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(Self[T]) -> T raise @common.AgentError
-pub fn[T : @schema.WireSchema, R] Secret::with_handle(Self[T], (@types.Secret) -> R raise) -> R raise
+pub async fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(Self[T]) -> T
+pub async fn[T : @schema.WireSchema, R] Secret::with_handle(Self[T], async (@types.Secret) -> R) -> R
 pub impl[T : @schema.IntoSchema] ConfigField for Secret[T]
 pub impl[T : @schema.WireSchema] WireConfigField for Secret[T]
 

@@ -46,7 +46,7 @@ impl PollerAgent for PollerAgentImpl {
 
         do_work(&endpoint).await;
 
-        let me = PollerAgentClient::upsert(self.name.clone());
+        let me = PollerAgentClient::upsert(self.name.clone()).await;
         me.schedule_poll(endpoint, after(Duration::from_secs(60)))
             .await
             .expect("failed to schedule next poll");
@@ -76,6 +76,7 @@ let delay = if succeeded {
 };
 
 PollerAgentClient::upsert(self.name.clone())
+    .await
     .schedule_poll(endpoint, after(Duration::from_secs(delay)))
     .await
     .expect("failed to schedule retry");
@@ -92,6 +93,7 @@ use golem_rust::{Invocation, OwnedInvocationId};
 
 // In `poll`, after scheduling the next tick (`self.pending: Option<OwnedInvocationId>`):
 let next = PollerAgentClient::upsert(self.name.clone())
+    .await
     .schedule_poll(endpoint, after(Duration::from_secs(60)))
     .await
     .expect("failed to schedule next poll");

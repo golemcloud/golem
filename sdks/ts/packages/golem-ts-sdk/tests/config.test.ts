@@ -15,19 +15,25 @@
 // Agent CONFIG on the Standard-Schema path: a single record of fields, with
 // secrets marked by `s.secret(inner)` (no more `{ local, secret }` buckets).
 //
-// The live runtime accessor (`buildConfigAccessor`) calls host bindings
-// (`getConfigValue` / `reveal`) that only resolve inside the Golem guest, so
-// these tests never invoke it. Instead they assert the *declarative* output:
+// Host fakes exercise accessor lifetimes; declaration tests assert:
 //   - `defineAgent({ config })` emits `agent-config-declaration`s whose
 //     `valueType` resolves (in the agent-type `schema`) to the right node, and
 //   - `compileConfig` produces the expected per-field declaration graphs, with
 //     secret vs local detected by the `s.secret(...)` marker.
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { getConfigValue } from 'golem:agent/host@2.0.0';
+import { reveal } from 'golem:secrets/reveal@0.1.0';
+import type { Secret as RawSecret, SchemaValueTree } from 'golem:core/types@2.0.0';
 import { z } from 'zod';
 import { defineAgent } from '../src/defineAgent';
 import { method } from '../src/method';
-import { compileConfig } from '../src/config';
+import {
+  buildConfigAccessor,
+  compileConfig,
+  compileConfigTree,
+  ConfigGroupNode,
+} from '../src/config';
 import { s } from '../src/schema/markers';
 import { Secret } from '../src/secret';
 import { AgentClassName } from '../src/agentClassName';
@@ -36,6 +42,43 @@ import { AgentTypeRegistry } from '../src/internal/registry/agentTypeRegistry';
 const get = (name: string) => AgentTypeRegistry.get(new AgentClassName(name));
 
 describe('agent config (single-record + s.secret marker)', () => {
+  it.each(['success', 'rejection', 'decode failure'] as const)(
+    'keeps a reveal capability alive until %s settles',
+    async (outcome) => {
+      const dispose = vi.fn();
+      const raw = { [Symbol.dispose]: dispose } as unknown as RawSecret;
+      vi.mocked(getConfigValue).mockReturnValueOnce({
+        root: 0,
+        valueNodes: [{ tag: 'secret-value', val: raw }],
+      });
+      let resolve!: (value: SchemaValueTree) => void;
+      let reject!: (error: Error) => void;
+      vi.mocked(reveal).mockReturnValueOnce(
+        new Promise((yes, no) => {
+          resolve = yes;
+          reject = no;
+        }),
+      );
+      const secret = buildConfigAccessor(compileConfigTree({ key: s.secret(z.string()) }))
+        .key as Secret<string>;
+      const pending = secret.get();
+      expect(dispose).not.toHaveBeenCalled();
+      if (outcome === 'rejection') {
+        const checked = expect(pending).rejects.toThrow('unavailable');
+        reject(new Error('unavailable'));
+        await checked;
+      } else if (outcome === 'decode failure') {
+        const checked = expect(pending).rejects.toThrow();
+        resolve({ root: 1, valueNodes: [] });
+        await checked;
+      } else {
+        resolve({ root: 0, valueNodes: [{ tag: 'string-value', val: 'revealed' }] });
+        await expect(pending).resolves.toBe('revealed');
+      }
+      expect(dispose).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('emits agent-config-declarations whose value-types resolve to the right schema nodes', () => {
     defineAgent({
       name: 'configured',

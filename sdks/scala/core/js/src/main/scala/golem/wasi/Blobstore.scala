@@ -51,12 +51,12 @@ object Blobstore {
   @js.native
   @JSImport("wasi:blobstore/blobstore", JSImport.Namespace)
   private object BlobstoreModule extends js.Object {
-    def createContainer(name: String): js.Any       = js.native
-    def getContainer(name: String): js.Any          = js.native
-    def deleteContainer(name: String): Unit         = js.native
-    def containerExists(name: String): Boolean      = js.native
-    def copyObject(src: js.Any, dest: js.Any): Unit = js.native
-    def moveObject(src: js.Any, dest: js.Any): Unit = js.native
+    def createContainer(name: String): js.Promise[JsBlobstoreContainer] = js.native
+    def getContainer(name: String): js.Promise[JsBlobstoreContainer]    = js.native
+    def deleteContainer(name: String): js.Promise[Unit]                 = js.native
+    def containerExists(name: String): js.Promise[Boolean]              = js.native
+    def copyObject(src: js.Any, dest: js.Any): js.Promise[Unit]         = js.native
+    def moveObject(src: js.Any, dest: js.Any): js.Promise[Unit]         = js.native
   }
 
   @js.native
@@ -91,80 +91,87 @@ object Blobstore {
       ContainerMetadata(raw.name, BigInt(raw.createdAt.toString))
     }
 
-    def getData(objectName: String, start: Long, end: Long): Array[Byte] = {
-      val iv  = underlying.getData(objectName, js.BigInt(start.toString), js.BigInt(end.toString))
-      val raw = iv.incomingValueConsumeSync()
-      uint8ArrayToBytes(raw)
+    def getData(objectName: String, start: Long, end: Long): Future[Array[Byte]] =
+      golem.FutureInterop
+        .fromPromise(
+          underlying.getData(objectName, js.BigInt(start.toString), js.BigInt(end.toString))
+        )
+        .map(iv => uint8ArrayToBytes(iv.incomingValueConsumeSync()))
+
+    def writeData(objectName: String, data: Array[Byte]): Future[Unit] = {
+      val ov     = BlobstoreOutgoingValueClass.newOutgoingValue()
+      val bytes  = bytesToUint8Array(data)
+      val stream = new ByteStream(bytes)
+      ov.outgoingValueWriteBody(stream.asInstanceOf[JsByteStream])
+      stream.consumed.flatMap(_ => golem.FutureInterop.fromPromise(underlying.writeData(objectName, ov)))
     }
 
-    def writeData(objectName: String, data: Array[Byte]): Unit = {
-      val ov    = BlobstoreOutgoingValueClass.newOutgoingValue()
-      val bytes = bytesToUint8Array(data)
-      ov.outgoingValueWriteBody(new ByteStream(bytes).asInstanceOf[JsByteStream])
-      underlying.writeData(objectName, ov)
-    }
+    def listObjects(): Future[List[String]] =
+      golem.FutureInterop.fromPromise(underlying.listObjects()).flatMap { stream =>
+        val iterator = stream.asyncIterator()
+        val names    = ListBuffer.empty[String]
 
-    def listObjects(): Future[List[String]] = {
-      val iterator = underlying.listObjects().asyncIterator()
-      val names    = ListBuffer.empty[String]
-
-      def next(): Future[List[String]] =
-        golem.FutureInterop.fromPromise(iterator.next()).flatMap { result =>
-          if (result.done) Future.successful(names.toList)
-          else {
-            names += result.value
-            next()
+        def next(): Future[List[String]] =
+          golem.FutureInterop.fromPromise(iterator.next()).flatMap { result =>
+            if (result.done) Future.successful(names.toList)
+            else {
+              names += result.value
+              next()
+            }
           }
-        }
 
-      next()
-    }
+        next()
+      }
 
-    def deleteObject(name: String): Unit =
-      underlying.deleteObject(name)
+    def deleteObject(name: String): Future[Unit] =
+      golem.FutureInterop.fromPromise(underlying.deleteObject(name))
 
-    def deleteObjects(names: List[String]): Unit = {
+    def deleteObjects(names: List[String]): Future[Unit] = {
       val arr = js.Array[String]()
       names.foreach(arr.push(_))
-      underlying.deleteObjects(arr)
+      golem.FutureInterop.fromPromise(underlying.deleteObjects(arr))
     }
 
-    def hasObject(name: String): Boolean =
-      underlying.hasObject(name)
+    def hasObject(name: String): Future[Boolean] =
+      golem.FutureInterop.fromPromise(underlying.hasObject(name))
 
-    def objectInfo(name: String): ObjectMetadata = {
-      val raw = underlying.objectInfo(name)
-      ObjectMetadata(
-        name = raw.name,
-        container = raw.container,
-        createdAt = BigInt(raw.createdAt.toString),
-        size = BigInt(raw.size.toString).toLong
-      )
-    }
+    def objectInfo(name: String): Future[ObjectMetadata] =
+      golem.FutureInterop.fromPromise(underlying.objectInfo(name)).map { raw =>
+        ObjectMetadata(
+          name = raw.name,
+          container = raw.container,
+          createdAt = BigInt(raw.createdAt.toString),
+          size = BigInt(raw.size.toString).toLong
+        )
+      }
 
-    def clear(): Unit =
-      underlying.clear()
+    def clear(): Future[Unit] =
+      golem.FutureInterop.fromPromise(underlying.clear())
   }
 
   // --- Top-level functions ---
 
-  def createContainer(name: String): Container =
-    new Container(BlobstoreModule.createContainer(name).asInstanceOf[JsBlobstoreContainer])
+  def createContainer(name: String): Future[Container] =
+    golem.FutureInterop.fromPromise(BlobstoreModule.createContainer(name)).map(new Container(_))
 
-  def getContainer(name: String): Container =
-    new Container(BlobstoreModule.getContainer(name).asInstanceOf[JsBlobstoreContainer])
+  def getContainer(name: String): Future[Container] =
+    golem.FutureInterop.fromPromise(BlobstoreModule.getContainer(name)).map(new Container(_))
 
-  def deleteContainer(name: String): Unit =
-    BlobstoreModule.deleteContainer(name)
+  def deleteContainer(name: String): Future[Unit] =
+    golem.FutureInterop.fromPromise(BlobstoreModule.deleteContainer(name))
 
-  def containerExists(name: String): Boolean =
-    BlobstoreModule.containerExists(name)
+  def containerExists(name: String): Future[Boolean] =
+    golem.FutureInterop.fromPromise(BlobstoreModule.containerExists(name))
 
-  def copyObject(src: ObjectId, dest: ObjectId): Unit =
-    BlobstoreModule.copyObject(objectIdToJs(src).asInstanceOf[js.Any], objectIdToJs(dest).asInstanceOf[js.Any])
+  def copyObject(src: ObjectId, dest: ObjectId): Future[Unit] =
+    golem.FutureInterop.fromPromise(
+      BlobstoreModule.copyObject(objectIdToJs(src).asInstanceOf[js.Any], objectIdToJs(dest).asInstanceOf[js.Any])
+    )
 
-  def moveObject(src: ObjectId, dest: ObjectId): Unit =
-    BlobstoreModule.moveObject(objectIdToJs(src).asInstanceOf[js.Any], objectIdToJs(dest).asInstanceOf[js.Any])
+  def moveObject(src: ObjectId, dest: ObjectId): Future[Unit] =
+    golem.FutureInterop.fromPromise(
+      BlobstoreModule.moveObject(objectIdToJs(src).asInstanceOf[js.Any], objectIdToJs(dest).asInstanceOf[js.Any])
+    )
 
   // --- Helpers ---
 
@@ -184,14 +191,15 @@ object Blobstore {
     new Uint8Array(jsArr.asInstanceOf[js.Iterable[Short]])
   }
 
-  private final class ByteIterator(data: Uint8Array) extends js.Object {
+  private final class ByteIterator(data: Uint8Array, complete: () => Unit) extends js.Object {
     private var index = 0
 
     def next(): js.Promise[JsByteIteratorResult] = {
       val result =
-        if (index >= data.length)
+        if (index >= data.length) {
+          complete()
           js.Dynamic.literal("done" -> true)
-        else {
+        } else {
           val value = data(index).toInt
           index += 1
           js.Dynamic.literal("done" -> false, "value" -> value)
@@ -201,9 +209,12 @@ object Blobstore {
   }
 
   private final class ByteStream(data: Uint8Array) extends js.Object {
+    private val completion     = scala.concurrent.Promise[Unit]()
+    def consumed: Future[Unit] = completion.future
+
     @JSName(js.Symbol.asyncIterator)
     def asyncIterator(): JsByteIterator =
-      new ByteIterator(data).asInstanceOf[JsByteIterator]
+      new ByteIterator(data, () => { completion.trySuccess(()); () }).asInstanceOf[JsByteIterator]
   }
 
   // --- Raw access (for forward compatibility) ---

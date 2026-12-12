@@ -31,8 +31,13 @@ import golem.tool.{
 }
 import golem.tool.wire.WitTool
 
+import golem.FutureInterop
+import golem.tool.ToolInvokerRuntime
+
 import scala.annotation.unused
+import scala.concurrent.{ExecutionContext, Future}
 import scala.scalajs.js
+import scala.scalajs.js.JSConverters._
 import scala.scalajs.js.annotation.{JSImport, JSName}
 
 // ---------------------------------------------------------------------------
@@ -71,6 +76,7 @@ sealed trait JsRegisteredTool extends js.Object {
  * the platform-neutral [[ToolRpcFailure]] model.
  */
 private[golem] object ToolHostApi {
+  private implicit val ec: ExecutionContext = ToolInvokerRuntime.executionContext
 
   /**
    * A tool registered in the environment: its decoded wire descriptor and the
@@ -82,16 +88,16 @@ private[golem] object ToolHostApi {
    * Every tool the calling agent has access to in the current environment
    * (per-caller access filtering is applied by the host). Order is unspecified.
    */
-  def getAllTools(): List[RegisteredTool] =
-    ToolHostModule.getAllTools().toList.map(decodeRegisteredTool)
+  def getAllTools(): Future[List[RegisteredTool]] =
+    FutureInterop.fromPromise(ToolHostModule.getAllTools()).map(_.toList.map(decodeRegisteredTool))
 
   /**
    * The registered tool with the given name, iff the calling agent has access
    * to it; `None` when the tool is not registered or not accessible (the two
    * cases are not distinguished).
    */
-  def getTool(name: String): Option[RegisteredTool] =
-    ToolHostModule.getTool(name).toOption.map(decodeRegisteredTool)
+  def getTool(name: String): Future[Option[RegisteredTool]] =
+    FutureInterop.fromPromise(ToolHostModule.getTool(name)).map(_.toOption.map(decodeRegisteredTool))
 
   private def decodeRegisteredTool(raw: JsRegisteredTool): RegisteredTool =
     RegisteredTool(raw.lookupName, ToolWireInterop.toolFromJs(raw.definition), raw.implementedBy)
@@ -99,24 +105,43 @@ private[golem] object ToolHostApi {
   @js.native
   @JSImport("golem:tool/host@0.1.0", JSImport.Namespace)
   private object ToolHostModule extends js.Object {
-    def getAllTools(): js.Array[JsRegisteredTool]           = js.native
-    def getTool(name: String): js.UndefOr[JsRegisteredTool] = js.native
-    def createStdin(): js.Array[js.Any]                     = js.native
-    def createOutput(): js.Array[js.Any]                    = js.native
+    def getAllTools(): js.Promise[js.Array[JsRegisteredTool]]           = js.native
+    def getTool(name: String): js.Promise[js.UndefOr[JsRegisteredTool]] = js.native
+    def createStdin(): js.Promise[js.Array[js.Any]]                     = js.native
+    def createOutput(): js.Promise[js.Array[js.Any]]                    = js.native
   }
 
-  def createStdin(): (RawToolStdinWriter, RawToolStdin, RawToolStdinClosed) = {
-    val endpoints = ToolHostModule.createStdin()
-    (
-      endpoints(0).asInstanceOf[RawToolStdinWriter],
-      endpoints(1).asInstanceOf[RawToolStdin],
-      endpoints(2).asInstanceOf[RawToolStdinClosed]
+  def createStdin(): Future[(RawToolStdinWriter, RawToolStdin, RawToolStdinClosed)] =
+    FutureInterop.fromPromise(ToolHostModule.createStdin()).map { endpoints =>
+      (
+        endpoints(0).asInstanceOf[RawToolStdinWriter],
+        endpoints(1).asInstanceOf[RawToolStdin],
+        endpoints(2).asInstanceOf[RawToolStdinClosed]
+      )
+    }
+
+  def createOutput(): Future[(RawToolOutput, RawByteStream)] =
+    FutureInterop.fromPromise(ToolHostModule.createOutput()).map { endpoints =>
+      (endpoints(0).asInstanceOf[RawToolOutput], endpoints(1).asInstanceOf[RawByteStream])
+    }
+
+  /**
+   * A byte stream whose iterator reads from `stream` once the host creates it.
+   * A failed creation fails the first read.
+   */
+  def deferredByteStream(stream: Future[RawByteStream]): RawByteStream = {
+    lazy val iterator = stream.map(_.asyncIterator())
+    val deferred      = js.Dynamic.literal(
+      next = () => iterator.flatMap(it => FutureInterop.fromPromise(it.next())).toJSPromise,
+      `return` = () => iterator.flatMap(it => FutureInterop.fromPromise(it.returnIterator())).toJSPromise
     )
-  }
-
-  def createOutput(): (RawToolOutput, RawByteStream) = {
-    val endpoints = ToolHostModule.createOutput()
-    (endpoints(0).asInstanceOf[RawToolOutput], endpoints(1).asInstanceOf[RawByteStream])
+    val iterable = js.Dynamic.literal()
+    js.Dynamic.global.Object.defineProperty(
+      iterable,
+      js.Symbol.asyncIterator,
+      js.Dynamic.literal(value = (() => deferred): js.Function0[js.Dynamic])
+    )
+    iterable.asInstanceOf[RawByteStream]
   }
 
   @js.native
@@ -170,7 +195,7 @@ private[golem] object ToolHostApi {
       commandPath: js.Array[String],
       input: JsTypedSchemaValue,
       stdin: js.UndefOr[RawToolStdin]
-    ): Unit = js.native
+    ): js.Promise[Unit] = js.native
 
     def asyncInvokeAndAwait(
       commandPath: js.Array[String],
@@ -178,7 +203,7 @@ private[golem] object ToolHostApi {
       stdin: js.UndefOr[RawToolStdin],
       stdout: js.UndefOr[RawToolOutput],
       stderr: js.UndefOr[RawToolOutput]
-    ): RawToolFutureInvokeResult = js.native
+    ): js.Promise[RawToolFutureInvokeResult] = js.native
   }
 
   @js.native

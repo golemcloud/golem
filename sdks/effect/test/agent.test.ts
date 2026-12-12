@@ -28,7 +28,7 @@ const secretHost = vi.hoisted(() => ({
 }))
 
 vi.mock("golem:secrets/reveal@0.1.0", () => ({
-  reveal: (secret: unknown, expected: unknown) => secretHost.reveal(secret, expected),
+  reveal: async (secret: unknown, expected: unknown) => secretHost.reveal(secret, expected),
   id: () => ({}),
   metadata: () => ({}),
 }))
@@ -642,12 +642,12 @@ describe("agent-guest exports", () => {
   )
 
   it("reads self identity afresh within a method and snapshot, without rewriting saved state", async () => {
-    const metadata = ApiHostMock.getSelfMetadata()
+    const metadata = await ApiHostMock.getSelfMetadata()
     const parentId = "00000001-0000-8000-8000-0000000000a1"
     const childId = "00000001-0000-8000-8000-0000000000c1"
     const parent = { ...metadata, agentId: { uuid: parseUuid(parentId) } }
     const child = { ...metadata, agentId: { uuid: parseUuid(childId) } }
-    const host = vi.spyOn(ApiHostMock, "getSelfMetadata").mockReturnValue(parent)
+    const host = vi.spyOn(ApiHostMock, "getSelfMetadata").mockResolvedValue(parent)
     try {
       defineAgent({
         name: "FreshSelfIdentity",
@@ -682,7 +682,7 @@ describe("agent-guest exports", () => {
         },
       })
       await withCaller(anonymousPrincipal, () => guest.initialize("FreshSelfIdentity", wire()))
-      host.mockReturnValueOnce(parent).mockReturnValue(child)
+      host.mockResolvedValueOnce(parent).mockResolvedValue(child)
       const result = await withCaller(anonymousPrincipal, () => guest.invoke("read", wire()))
       expect(JSON.parse(read<string>(result!))).toEqual({
         saved: parentId,

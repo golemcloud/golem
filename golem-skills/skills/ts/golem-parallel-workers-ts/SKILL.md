@@ -123,9 +123,9 @@ export const RegionWorker = defineAgent({
 export const RegionWorkerImpl = RegionWorker.implement({
     init: ({ id }) => ({ region: id.region }),
     methods: {
-        runReport({ promiseId }) {
+        async runReport({ promiseId }) {
             const report = `Report for ${this.region}: OK`;
-            completePromise(decodePromiseId(promiseId), new TextEncoder().encode(report));
+            await completePromise(decodePromiseId(promiseId), new TextEncoder().encode(report));
         },
     },
 });
@@ -133,7 +133,7 @@ export const RegionWorkerImpl = RegionWorker.implement({
 // Inside a coordinator method handler:
 async dispatchAndCollect({ regions }) {
     // Create one promise per child.
-    const promiseIds = regions.map(() => createPromise());
+    const promiseIds = await Promise.all(regions.map(() => createPromise()));
 
     // Fire-and-forget: trigger each child with its (encoded) promise ID.
     await Promise.all(
@@ -208,9 +208,9 @@ export const ForkAgentImpl = ForkAgent.implement({
     init: () => ({}),
     methods: {
         async parallelCompute() {
-            const promiseId = createPromise();
+            const promiseId = await createPromise();
 
-            const result = fork();
+            const result = await fork();
             switch (result.tag) {
                 case 'original': {
                     // Wait for the forked agent to complete the promise.
@@ -221,7 +221,7 @@ export const ForkAgentImpl = ForkAgent.implement({
                 case 'forked': {
                     // Do work in the forked copy.
                     const computed = 'forked-result';
-                    completePromise(promiseId, new TextEncoder().encode(computed));
+                    await completePromise(promiseId, new TextEncoder().encode(computed));
                     return 'forked done'; // This return is only seen by the forked agent.
                 }
             }
@@ -236,14 +236,14 @@ Fork multiple times for N-way parallelism:
 
 ```typescript
 async multiFork({ n }) {
-    const promiseIds = Array.from({ length: n }, () => createPromise());
+    const promiseIds = await Promise.all(Array.from({ length: n }, () => createPromise()));
 
     for (let i = 0; i < n; i++) {
-        const result = fork();
+        const result = await fork();
         if (result.tag === 'forked') {
             // Each forked agent does its slice of work.
             const output = `result-from-fork-${i}`;
-            completePromise(promiseIds[i], new TextEncoder().encode(output));
+            await completePromise(promiseIds[i], new TextEncoder().encode(output));
             return []; // Forked agent exits here.
         }
     }

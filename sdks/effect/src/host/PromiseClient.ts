@@ -17,11 +17,11 @@ import * as ApiHost from "golem:api/host@1.5.0"
 
 export interface PromiseClientShape {
   /** Mirrors `golem:api/host.createPromise`. */
-  readonly createPromise: () => ApiHost.PromiseId
+  readonly createPromise: () => Promise<ApiHost.PromiseId>
   /** Mirrors `golem:api/host.getPromise`. */
   readonly getPromise: (promiseId: ApiHost.PromiseId) => ApiHost.GetPromiseResult
   /** Mirrors `golem:api/host.completePromise`. */
-  readonly completePromise: (promiseId: ApiHost.PromiseId, payload: Uint8Array) => boolean
+  readonly completePromise: (promiseId: ApiHost.PromiseId, payload: Uint8Array) => Promise<boolean>
 }
 
 export class PromiseClient extends Context.Service<PromiseClient, PromiseClientShape>()(

@@ -36,7 +36,7 @@ const handleProviders = new WeakMap<Secret<unknown>, SecretHandleProvider>();
  */
 export class Secret<T> {
   constructor(
-    private readonly read: () => T,
+    private readonly read: () => Promise<T>,
     withHandle?: SecretHandleProvider,
   ) {
     if (withHandle !== undefined) handleProviders.set(this, withHandle);
@@ -52,7 +52,7 @@ export class Secret<T> {
    * Only resolves inside the Golem guest (the host bindings are unavailable in
    * plain Node), so it is exercised at invocation time, never at import time.
    */
-  get(): T {
+  get(): Promise<T> {
     return this.read();
   }
 

@@ -122,63 +122,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
     }
 
-    /// Cancels a call.
-    ///
-    /// Live: append a `Cancelled` entry. Replay: expect the call to resolve as `Cancelled`. This
-    /// call's own retry grouping stays with its call-owned `execution_scope` (and the semantic-trap
-    /// error marker); the cancel path no longer touches the ambient/global retry-point fallback.
-    pub async fn cancel<Ctx: WorkerCtx>(
-        mut self,
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        partial: Option<Pair::Resp>,
-    ) -> Result<(), TerminalCallError> {
-        let context = self.trap_context();
-        if let Err(err) = drain_queued_dropped_call_events(ctx).await {
-            self.abandon_for_trap();
-            return Err(err);
-        }
-        self.cancel_impl(ctx, partial)
-            .await
-            .map_err(|source| TerminalCallError::new(source, context))
-    }
-
-    async fn cancel_impl<Ctx: WorkerCtx>(
-        mut self,
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        partial: Option<Pair::Resp>,
-    ) -> Result<(), WorkerExecutorError> {
-        if self.is_live() {
-            self.state = self
-                .take_executing_call()?
-                .enter_direct_terminal()
-                .into_session();
-            if self.state.is_recorded_execution() {
-                let oplog = ctx.state.oplog.clone();
-                let dropped_call = self.dropped_call_snapshot(self.state.clone_permit());
-                // As in `complete`: surface a deferred request-upload failure at the call site before
-                // recording the `Cancelled` that references the request. A no-op when the request was
-                // inline or eagerly uploaded.
-                dropped_call.wait_request_upload().await?;
-                let partial_payload = upload_partial_response(&oplog, partial).await?;
-                dropped_call
-                    .append_cancelled_with_oplog(oplog, partial_payload)
-                    .await?;
-                DurableCallCoordinator::new(ctx)
-                    .finish(self.retry.function_type(), false)
-                    .await?;
-            }
-        } else {
-            let (replay, released) = self.take_replay_call()?.begin_cancellation();
-            self.state = released.into_session();
-            let resolution = ctx.state.replay_state.await_resolution(replay).await?;
-            expect_cancelled_resolution(&resolution)?;
-            DurableCallCoordinator::new(ctx)
-                .finish(self.retry.function_type(), false)
-                .await?;
-        }
-        Ok(())
-    }
-
     /// Accessor-window cancellation for p3 durable calls.
     pub async fn cancel_access<T, D, Ctx>(
         mut self,

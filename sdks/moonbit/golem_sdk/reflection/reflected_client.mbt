@@ -252,12 +252,12 @@ fn decode_agent_type(
 }
 
 ///|
-pub fn get_all_agent_types() -> Array[AgentType] raise ReflectError {
+pub async fn get_all_agent_types() -> Array[AgentType] {
   @agentHost.get_all_agent_types().map(decode_agent_type)
 }
 
 ///|
-pub fn get_agent_type(name : String) -> AgentType? raise ReflectError {
+pub async fn get_agent_type(name : String) -> AgentType? {
   match @agentHost.get_agent_type(name) {
     Some(agent_type) => Some(decode_agent_type(agent_type))
     None => None
@@ -267,9 +267,9 @@ pub fn get_agent_type(name : String) -> AgentType? raise ReflectError {
 ///|
 /// Gets the deployed agent type that the type tag of an agent ID names.
 /// Returns `None` when no deployed agent type has that tag.
-pub fn get_agent_type_by_agent_id(
+pub async fn get_agent_type_by_agent_id(
   agent_id : @schema.AgentId,
-) -> AgentType? raise ReflectError {
+) -> AgentType? {
   match @agentHost.get_agent_type_by_agent_id(agent_id.to_wit()) {
     Some(agent_type) => Some(decode_agent_type(agent_type))
     None => None
@@ -302,30 +302,30 @@ fn AgentType::client(
 ///|
 /// Connects to the keyed agent of the constructor value, which the host
 /// creates when it is missing.
-pub fn AgentType::upsert_value(
+pub async fn AgentType::upsert_value(
   self : AgentType,
   constructor_value : @model.SchemaValue,
-) -> ReflectedAgentClient raise ReflectError {
+) -> ReflectedAgentClient {
   self.require_durable("upsert")
   self.constructor_input.validate_value(constructor_value)
   self.client(Transport::upsert(self.name, constructor_value))
 }
 
 ///|
-pub fn AgentType::upsert_json(
+pub async fn AgentType::upsert_json(
   self : AgentType,
   constructor_json : Json,
-) -> ReflectedAgentClient raise ReflectError {
+) -> ReflectedAgentClient {
   self.upsert_value(self.constructor_input.pack_json(constructor_json))
 }
 
 ///|
 /// Connects to the existing agent of this type with the given ID. An unknown
 /// ID, or the ID of an agent of another type, raises `Remote(NotFound(_))`.
-pub fn AgentType::get_by_id(
+pub async fn AgentType::get_by_id(
   self : AgentType,
   agent_id : @schema.AgentId,
-) -> ReflectedAgentClient raise ReflectError {
+) -> ReflectedAgentClient {
   self.require_durable("get by ID")
   self.client(Transport::get_by_id(self.name, agent_id))
 }
@@ -371,10 +371,10 @@ pub async fn AgentType::create_json(
 ///|
 /// Addresses an ephemeral agent type: every invocation runs on a new one-shot
 /// instance, whose ID the invocation metadata returns.
-pub fn AgentType::ephemeral_value(
+pub async fn AgentType::ephemeral_value(
   self : AgentType,
   constructor_value : @model.SchemaValue,
-) -> ReflectedAgentClient raise ReflectError {
+) -> ReflectedAgentClient {
   guard self.mode == Ephemeral else {
     raise Identity("ephemeral invocation is unavailable for durable agents")
   }
@@ -383,10 +383,10 @@ pub fn AgentType::ephemeral_value(
 }
 
 ///|
-pub fn AgentType::ephemeral_json(
+pub async fn AgentType::ephemeral_json(
   self : AgentType,
   constructor_json : Json,
-) -> ReflectedAgentClient raise ReflectError {
+) -> ReflectedAgentClient {
   self.ephemeral_value(self.constructor_input.pack_json(constructor_json))
 }
 

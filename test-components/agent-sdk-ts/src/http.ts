@@ -492,7 +492,7 @@ export const WebhookAgentImpl = WebhookAgent.implement({
           Accept: "application/json",
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ webhookUrl: webhook.getUrl() }),
+        body: JSON.stringify({ webhookUrl: await webhook.getUrl() }),
       });
 
       const data = await webhook;

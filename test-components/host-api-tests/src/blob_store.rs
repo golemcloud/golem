@@ -35,22 +35,22 @@ async fn try_write_body(data: Vec<u8>) -> Result<OutgoingValue, String> {
 #[agent_definition]
 pub trait BlobStore {
     fn new(name: String) -> Self;
-    fn create_release_promise(&self) -> PromiseId;
-    fn create_container(&self, container_name: String);
-    fn container_exists(&self, container_name: String) -> bool;
+    async fn create_release_promise(&self) -> PromiseId;
+    async fn create_container(&self, container_name: String);
+    async fn container_exists(&self, container_name: String) -> bool;
     async fn write_data(&self, container_name: String, object_name: String, data: Vec<u8>);
-    fn get_data(&self, container_name: String, object_name: String) -> Vec<u8>;
+    async fn get_data(&self, container_name: String, object_name: String) -> Vec<u8>;
     async fn write_object(&self, container_name: String, object_name: String, data: Vec<u8>);
-    fn delete_object(&self, container_name: String, object_name: String);
-    fn delete_objects(&self, container_name: String, object_names: Vec<String>);
-    fn delete_container(&self, container_name: String);
-    fn container_exists_result(&self, container_name: String) -> Result<bool, String>;
-    fn get_data_result(
+    async fn delete_object(&self, container_name: String, object_name: String);
+    async fn delete_objects(&self, container_name: String, object_names: Vec<String>);
+    async fn delete_container(&self, container_name: String);
+    async fn container_exists_result(&self, container_name: String) -> Result<bool, String>;
+    async fn get_data_result(
         &self,
         container_name: String,
         object_name: String,
     ) -> Result<Vec<u8>, String>;
-    fn get_data_range_result(
+    async fn get_data_range_result(
         &self,
         container_name: String,
         object_name: String,
@@ -69,12 +69,12 @@ pub trait BlobStore {
         object_name: String,
         release: PromiseId,
     ) -> Result<Vec<u8>, String>;
-    fn delete_object_result(
+    async fn delete_object_result(
         &self,
         container_name: String,
         object_name: String,
     ) -> Result<(), String>;
-    fn blobstore_probe(
+    async fn blobstore_probe(
         &self,
         operation: String,
         container_name: String,
@@ -102,90 +102,103 @@ impl BlobStore for BlobStoreImpl {
         Self { _name: name }
     }
 
-    fn create_release_promise(&self) -> PromiseId {
-        create_promise()
+    async fn create_release_promise(&self) -> PromiseId {
+        create_promise().await
     }
 
-    fn create_container(&self, container_name: String) {
-        blobstore::create_container(&container_name).unwrap();
+    async fn create_container(&self, container_name: String) {
+        blobstore::create_container(container_name).await.unwrap();
     }
 
-    fn container_exists(&self, container_name: String) -> bool {
-        blobstore::container_exists(&container_name).unwrap()
+    async fn container_exists(&self, container_name: String) -> bool {
+        blobstore::container_exists(container_name).await.unwrap()
     }
 
     async fn write_data(&self, container_name: String, object_name: String, data: Vec<u8>) {
-        let container = blobstore::get_container(&container_name).unwrap();
+        let container = blobstore::get_container(container_name).await.unwrap();
         let outgoing_value = write_body(data).await;
-        container.write_data(&object_name, &outgoing_value).unwrap();
+        container
+            .write_data(object_name, &outgoing_value)
+            .await
+            .unwrap();
     }
 
-    fn get_data(&self, container_name: String, object_name: String) -> Vec<u8> {
-        let container = blobstore::get_container(&container_name).unwrap();
-        let info = container.object_info(&object_name).unwrap();
+    async fn get_data(&self, container_name: String, object_name: String) -> Vec<u8> {
+        let container = blobstore::get_container(container_name).await.unwrap();
+        let info = container.object_info(object_name.clone()).await.unwrap();
         let Some(last_byte) = info.size.checked_sub(1) else {
             return Vec::new();
         };
-        let incoming_value = container.get_data(&object_name, 0, last_byte).unwrap();
+        let incoming_value = container.get_data(object_name, 0, last_byte).await.unwrap();
         incoming_value.incoming_value_consume_sync().unwrap()
     }
 
     async fn write_object(&self, container_name: String, object_name: String, data: Vec<u8>) {
-        let container = blobstore::get_container(&container_name).unwrap();
+        let container = blobstore::get_container(container_name).await.unwrap();
         let outgoing_value = write_body(data).await;
-        container.write_data(&object_name, &outgoing_value).unwrap();
+        container
+            .write_data(object_name, &outgoing_value)
+            .await
+            .unwrap();
     }
 
-    fn delete_object(&self, container_name: String, object_name: String) {
-        let container = blobstore::get_container(&container_name).unwrap();
-        container.delete_object(&object_name).unwrap();
+    async fn delete_object(&self, container_name: String, object_name: String) {
+        let container = blobstore::get_container(container_name).await.unwrap();
+        container.delete_object(object_name).await.unwrap();
     }
 
-    fn delete_objects(&self, container_name: String, object_names: Vec<String>) {
-        let container = blobstore::get_container(&container_name).unwrap();
-        container.delete_objects(&object_names).unwrap();
+    async fn delete_objects(&self, container_name: String, object_names: Vec<String>) {
+        let container = blobstore::get_container(container_name).await.unwrap();
+        container.delete_objects(object_names).await.unwrap();
     }
 
-    fn delete_container(&self, container_name: String) {
-        blobstore::delete_container(&container_name).unwrap();
+    async fn delete_container(&self, container_name: String) {
+        blobstore::delete_container(container_name).await.unwrap();
     }
 
-    fn container_exists_result(&self, container_name: String) -> Result<bool, String> {
-        blobstore::container_exists(&container_name).map_err(|error| format!("{error:?}"))
+    async fn container_exists_result(&self, container_name: String) -> Result<bool, String> {
+        blobstore::container_exists(container_name)
+            .await
+            .map_err(|error| format!("{error:?}"))
     }
 
-    fn get_data_result(
+    async fn get_data_result(
         &self,
         container_name: String,
         object_name: String,
     ) -> Result<Vec<u8>, String> {
-        let container =
-            blobstore::get_container(&container_name).map_err(|error| format!("{error:?}"))?;
+        let container = blobstore::get_container(container_name)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let info = container
-            .object_info(&object_name)
+            .object_info(object_name.clone())
+            .await
             .map_err(|error| format!("{error:?}"))?;
         let Some(last_byte) = info.size.checked_sub(1) else {
             return Ok(Vec::new());
         };
         let value = container
-            .get_data(&object_name, 0, last_byte)
+            .get_data(object_name, 0, last_byte)
+            .await
             .map_err(|error| format!("{error:?}"))?;
         value
             .incoming_value_consume_sync()
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn get_data_range_result(
+    async fn get_data_range_result(
         &self,
         container_name: String,
         object_name: String,
         start: u64,
         end: u64,
     ) -> Result<Vec<u8>, String> {
-        let container =
-            blobstore::get_container(&container_name).map_err(|error| format!("{error:?}"))?;
+        let container = blobstore::get_container(container_name)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let value = container
-            .get_data(&object_name, start, end)
+            .get_data(object_name, start, end)
+            .await
             .map_err(|error| format!("{error:?}"))?;
         value
             .incoming_value_consume_sync()
@@ -198,11 +211,13 @@ impl BlobStore for BlobStoreImpl {
         object_name: String,
         data: Vec<u8>,
     ) -> Result<(), String> {
-        let container =
-            blobstore::get_container(&container_name).map_err(|error| format!("{error:?}"))?;
+        let container = blobstore::get_container(container_name)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let outgoing_value = try_write_body(data).await?;
         container
-            .write_data(&object_name, &outgoing_value)
+            .write_data(object_name, &outgoing_value)
+            .await
             .map_err(|error| format!("{error:?}"))
     }
 
@@ -212,17 +227,20 @@ impl BlobStore for BlobStoreImpl {
         object_name: String,
         release: PromiseId,
     ) -> Result<Vec<u8>, String> {
-        let container =
-            blobstore::get_container(&container_name).map_err(|error| format!("{error:?}"))?;
+        let container = blobstore::get_container(container_name)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let info = container
-            .object_info(&object_name)
+            .object_info(object_name.clone())
+            .await
             .map_err(|error| format!("{error:?}"))?;
         let Some(last_byte) = info.size.checked_sub(1) else {
             await_promise(&release).await;
             return Ok(Vec::new());
         };
         let value = container
-            .get_data(&object_name, 0, last_byte)
+            .get_data(object_name, 0, last_byte)
+            .await
             .map_err(|error| format!("{error:?}"))?;
         await_promise(&release).await;
         let stream = value
@@ -231,19 +249,21 @@ impl BlobStore for BlobStoreImpl {
         Ok(stream.collect().await)
     }
 
-    fn delete_object_result(
+    async fn delete_object_result(
         &self,
         container_name: String,
         object_name: String,
     ) -> Result<(), String> {
-        let container =
-            blobstore::get_container(&container_name).map_err(|error| format!("{error:?}"))?;
+        let container = blobstore::get_container(container_name)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         container
-            .delete_object(&object_name)
+            .delete_object(object_name)
+            .await
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn blobstore_probe(
+    async fn blobstore_probe(
         &self,
         operation: String,
         container_name: String,
@@ -252,10 +272,14 @@ impl BlobStore for BlobStoreImpl {
         destination_object: String,
     ) -> Result<(), String> {
         match operation.as_str() {
-            "create-container" => blobstore::create_container(&container_name).map(|_| ()),
-            "get-container" => blobstore::get_container(&container_name).map(|_| ()),
-            "delete-container" => blobstore::delete_container(&container_name),
-            "container-exists" => blobstore::container_exists(&container_name).map(|_| ()),
+            "create-container" => blobstore::create_container(container_name)
+                .await
+                .map(|_| ()),
+            "get-container" => blobstore::get_container(container_name).await.map(|_| ()),
+            "delete-container" => blobstore::delete_container(container_name).await,
+            "container-exists" => blobstore::container_exists(container_name)
+                .await
+                .map(|_| ()),
             "copy-object" | "move-object" => {
                 let source = ObjectId {
                     container: container_name,
@@ -266,9 +290,9 @@ impl BlobStore for BlobStoreImpl {
                     object: destination_object,
                 };
                 if operation == "copy-object" {
-                    blobstore::copy_object(&source, &destination)
+                    blobstore::copy_object(source, destination).await
                 } else {
-                    blobstore::move_object(&source, &destination)
+                    blobstore::move_object(source, destination).await
                 }
             }
             _ => return Err(format!("unknown blobstore operation: {operation}")),
@@ -286,26 +310,27 @@ impl BlobStore for BlobStoreImpl {
     ) -> Result<(), String> {
         let container = match operation.as_str() {
             "info" | "get-data" | "has-object" | "object-info" | "list-objects" => {
-                blobstore::create_container(&container_name)
+                blobstore::create_container(container_name).await
             }
-            _ => blobstore::get_container(&container_name),
+            _ => blobstore::get_container(container_name).await,
         }
         .map_err(|error| format!("{error:?}"))?;
         match operation.as_str() {
             "info" => container.info().map(|_| ()),
-            "get-data" => container.get_data(&object_name, 0, 0).map(|_| ()),
+            "get-data" => container.get_data(object_name, 0, 0).await.map(|_| ()),
             "write-data" => {
                 let outgoing_value = try_write_body(data).await?;
-                container.write_data(&object_name, &outgoing_value)
+                container.write_data(object_name, &outgoing_value).await
             }
-            "delete-object" => container.delete_object(&object_name),
-            "delete-objects" => container.delete_objects(&object_names),
-            "has-object" => container.has_object(&object_name).map(|_| ()),
-            "object-info" => container.object_info(&object_name).map(|_| ()),
-            "clear" => container.clear(),
+            "delete-object" => container.delete_object(object_name).await,
+            "delete-objects" => container.delete_objects(object_names).await,
+            "has-object" => container.has_object(object_name).await.map(|_| ()),
+            "object-info" => container.object_info(object_name).await.map(|_| ()),
+            "clear" => container.clear().await,
             "list-objects" => {
                 let stream = container
                     .list_objects()
+                    .await
                     .map_err(|error| format!("{error:?}"))?;
                 stream.collect().await;
                 return Ok(());
@@ -319,7 +344,7 @@ impl BlobStore for BlobStoreImpl {
 #[agent_definition(mode = "ephemeral")]
 pub trait EphemeralStorageObservation {
     fn new(name: String) -> Self;
-    fn container_exists(&self, container: String) -> bool;
+    async fn container_exists(&self, container: String) -> bool;
     fn stat_root(&self) -> bool;
 }
 
@@ -330,8 +355,8 @@ impl EphemeralStorageObservation for EphemeralStorageObservationImpl {
     fn new(_name: String) -> Self {
         Self
     }
-    fn container_exists(&self, container: String) -> bool {
-        blobstore::container_exists(&container).unwrap()
+    async fn container_exists(&self, container: String) -> bool {
+        blobstore::container_exists(container).await.unwrap()
     }
     fn stat_root(&self) -> bool {
         std::fs::metadata("/").unwrap().is_dir()

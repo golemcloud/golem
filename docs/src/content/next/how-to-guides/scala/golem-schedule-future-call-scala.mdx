@@ -17,16 +17,16 @@ val counter = CounterAgentClient.upsert("my-counter")
 
 // Schedule increment to run 5 seconds from now; the future completes on acceptance
 def scheduleIncrement(): Future[Unit] =
-  counter.increment.scheduleAt(Datetime.afterSeconds(5)).map(_ => ())
+  counter.flatMap(_.increment.scheduleAt(Datetime.afterSeconds(5))).map(_ => ())
 
 // Schedule with arguments — method params first, then when
 val reporter = ReportAgentClient.upsert("daily")
 def scheduleReport(): Future[Unit] =
-  reporter.generateReport
+  reporter.flatMap(_.generateReport
     .scheduleAt(
       "summary",
       when = Datetime.afterSeconds(3600) // 1 hour from now
-    )
+    ))
     .map(_ => ())
 ```
 
@@ -54,7 +54,7 @@ import scala.concurrent.Future
 private var pending: Option[InvocationId] = None
 
 def schedule(): Future[Unit] =
-  counter.increment.scheduleAt(Datetime.afterSeconds(60)).map { invocation =>
+  counter.flatMap(_.increment.scheduleAt(Datetime.afterSeconds(60))).map { invocation =>
     pending = Some(invocation.id)
   }
 

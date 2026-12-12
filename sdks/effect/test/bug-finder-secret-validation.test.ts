@@ -6,9 +6,56 @@ import * as Secrets from "../src/Secrets.js"
 import * as WitTypes from "../src/WitTypes.js"
 import { SecretsClient } from "../src/host/SecretsClient.js"
 import { GuestSecretHandle } from "../src/internal/schema-model/secretHandle.js"
-import { decodeFromWire, toWitCodec } from "../src/WitCodec.js"
+import { compile, decodeFromWire, toWitCodec } from "../src/WitCodec.js"
 
 describe("secret capability validation", () => {
+  it.each([false, true])(
+    "refuses transfer during reveal and releases the borrow after rejection=%s",
+    async (fail) => {
+      const raw = {} as RawSecret
+      const codec = Effect.runSync(compile(WitTypes.Secret(Schema.String)))
+      const secret = await Effect.runPromise(
+        codec.decode({ root: 0, valueNodes: [{ tag: "secret-value", val: raw }] }),
+      )
+      let resolve!: (tree: SchemaValueTree) => void
+      let reject!: (error: Error) => void
+      let started!: () => void
+      const admitted = new Promise<void>((yes) => {
+        started = yes
+      })
+      const host = Layer.succeed(
+        SecretsClient,
+        SecretsClient.of({
+          reveal: () => {
+            started()
+            return new Promise((yes, no) => {
+              resolve = yes
+              reject = no
+            })
+          },
+          id: () => ({}) as never,
+          metadata: () => ({}) as never,
+        }),
+      )
+      const pending = Effect.runPromise(
+        Secrets.reveal(secret, Schema.String).pipe(Effect.provide(host)),
+      )
+      await admitted
+      const refused = await Effect.runPromise(Effect.result(codec.encode(secret)))
+      expect(refused._tag).toBe("Failure")
+      if (fail) {
+        const checked = expect(pending).rejects.toThrow()
+        reject(new Error("unavailable"))
+        await checked
+      } else {
+        resolve({ root: 0, valueNodes: [{ tag: "string-value", val: "classified" }] })
+        await expect(pending).resolves.toBe("classified")
+      }
+      const returned = await Effect.runPromise(codec.encode(secret))
+      expect(returned.valueNodes[0]).toEqual({ tag: "secret-value", val: raw })
+    },
+  )
+
   it("decodes a foreign secret wire node across bundled SDK module copies", async () => {
     vi.resetModules()
     const foreignTypes = await import("../src/WitTypes.js")
@@ -43,7 +90,7 @@ describe("secret capability validation", () => {
       const host = Layer.succeed(
         SecretsClient,
         SecretsClient.of({
-          reveal: () => {
+          reveal: async () => {
             revealCalls++
             return { root: 0, valueNodes: [{ tag: "string-value", val: "classified" }] }
           },

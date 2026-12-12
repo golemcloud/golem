@@ -17,15 +17,15 @@ import {
 }
 
 // Values
-pub fn get_agent_type(String) -> AgentType? raise ReflectError
+pub async fn get_agent_type(String) -> AgentType?
 
-pub fn get_agent_type_by_agent_id(@schema.AgentId) -> AgentType? raise ReflectError
+pub async fn get_agent_type_by_agent_id(@schema.AgentId) -> AgentType?
 
-pub fn get_all_agent_types() -> Array[AgentType] raise ReflectError
+pub async fn get_all_agent_types() -> Array[AgentType]
 
-pub fn get_all_tool_types() -> Array[ToolType] raise ReflectError
+pub async fn get_all_tool_types() -> Array[ToolType] raise ReflectError
 
-pub fn get_tool_type(String) -> ToolType raise ReflectError
+pub async fn get_tool_type(String) -> ToolType raise ReflectError
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -90,18 +90,18 @@ pub fn AgentType::constructor_input(Self) -> SchemaRef
 pub async fn AgentType::create_json(Self, @json.Json, keyed? : Bool, config? : Array[ReflectedConfigJsonValue], env? : Array[(String, String)]) -> ReflectedAgentClient
 pub async fn AgentType::create_value(Self, @schema_model.SchemaValue, keyed? : Bool, config? : Array[ReflectedConfigValue], env? : Array[(String, String)]) -> ReflectedAgentClient
 pub fn AgentType::description(Self) -> String
-pub fn AgentType::ephemeral_json(Self, @json.Json) -> ReflectedAgentClient raise ReflectError
-pub fn AgentType::ephemeral_value(Self, @schema_model.SchemaValue) -> ReflectedAgentClient raise ReflectError
+pub async fn AgentType::ephemeral_json(Self, @json.Json) -> ReflectedAgentClient
+pub async fn AgentType::ephemeral_value(Self, @schema_model.SchemaValue) -> ReflectedAgentClient
 pub fn AgentType::find_method(Self, String) -> AgentMethod?
-pub fn AgentType::get_by_id(Self, @schema.AgentId) -> ReflectedAgentClient raise ReflectError
+pub async fn AgentType::get_by_id(Self, @schema.AgentId) -> ReflectedAgentClient
 pub fn AgentType::methods(Self) -> Array[AgentMethod]
 pub fn AgentType::mode(Self) -> AgentMode
 pub fn AgentType::name(Self) -> String
 pub fn AgentType::pack_config_json(Self, Array[ReflectedConfigJsonValue]) -> Array[@golemcloud/golem_sdk/interface/golem/agent/common.TypedAgentConfigValue] raise ReflectError
 pub fn AgentType::serial(Self) -> Bool
 pub fn AgentType::source_language(Self) -> String
-pub fn AgentType::upsert_json(Self, @json.Json) -> ReflectedAgentClient raise ReflectError
-pub fn AgentType::upsert_value(Self, @schema_model.SchemaValue) -> ReflectedAgentClient raise ReflectError
+pub async fn AgentType::upsert_json(Self, @json.Json) -> ReflectedAgentClient
+pub async fn AgentType::upsert_value(Self, @schema_model.SchemaValue) -> ReflectedAgentClient
 pub fn AgentType::validate_config_values(Self, Array[ReflectedConfigValue]) -> Array[@golemcloud/golem_sdk/interface/golem/agent/common.TypedAgentConfigValue] raise ReflectError
 
 pub(all) struct DynamicAgentClient {
@@ -110,12 +110,12 @@ pub(all) struct DynamicAgentClient {
 pub async fn DynamicAgentClient::agent_id(Self) -> @schema.AgentId
 pub async fn DynamicAgentClient::create(String, @schema_model.SchemaValue, keyed? : Bool, config? : Array[@golemcloud/golem_sdk/interface/golem/agent/common.TypedAgentConfigValue], env? : Array[(String, String)]) -> Self
 pub fn DynamicAgentClient::drop(Self) -> Unit
-pub fn DynamicAgentClient::get_by_id(String, @schema.AgentId) -> Self raise ReflectError
+pub async fn DynamicAgentClient::get_by_id(String, @schema.AgentId) -> Self
 pub async fn DynamicAgentClient::invoke_value(Self, String, @schema_model.SchemaValue, scope_card? : @permissions.ScopeCard) -> InvocationOutput[@schema_model.SchemaValue?]
 pub async fn DynamicAgentClient::schedule_value(Self, @system-clock.Instant, String, @schema_model.SchemaValue) -> @rpc.Invocation[@schema_model.SchemaValue?]
 pub fn DynamicAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub async fn DynamicAgentClient::trigger_value(Self, String, @schema_model.SchemaValue) -> @rpc.Invocation[@schema_model.SchemaValue?]
-pub fn DynamicAgentClient::upsert(String, @schema_model.SchemaValue) -> Self raise ReflectError
+pub async fn DynamicAgentClient::upsert(String, @schema_model.SchemaValue) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) struct DynamicToolClient {
@@ -123,8 +123,8 @@ pub(all) struct DynamicToolClient {
 }
 pub async fn DynamicToolClient::invoke_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[@tool-core.InvocationResult, @tool.ToolError[ReflectedToolCustomError]]
 pub fn DynamicToolClient::new(String) -> Self
-pub fn DynamicToolClient::start_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?, stdout? : Bool, stderr? : Bool) -> Result[@tool.ToolInvocation[ReflectedToolCustomError], @tool.ToolError[ReflectedToolCustomError]]
-pub fn DynamicToolClient::trigger_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
+pub async fn DynamicToolClient::start_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?, stdout? : Bool, stderr? : Bool) -> Result[@tool.ToolInvocation[ReflectedToolCustomError], @tool.ToolError[ReflectedToolCustomError]]
+pub async fn DynamicToolClient::trigger_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
 
 pub(all) struct FullAgentClient {
   // private fields
@@ -132,14 +132,14 @@ pub(all) struct FullAgentClient {
 pub async fn FullAgentClient::agent_id(Self) -> @schema.AgentId
 pub async fn[C : @schema.IntoSchema] FullAgentClient::create(String, C, keyed? : Bool, config? : &@rpc.AgentConfigOverrides, env? : Array[(String, String)]) -> Self
 pub fn FullAgentClient::drop(Self) -> Unit
-pub fn[C : @schema.IntoSchema] FullAgentClient::ephemeral(String, C) -> Self raise ReflectError
-pub fn FullAgentClient::get_by_id(String, @schema.AgentId) -> Self raise ReflectError
+pub async fn[C : @schema.IntoSchema] FullAgentClient::ephemeral(String, C) -> Self
+pub async fn FullAgentClient::get_by_id(String, @schema.AgentId) -> Self
 pub async fn[I : @schema.IntoSchema, O : @schema.FromSchema] FullAgentClient::invoke(Self, String, I, scope_card? : @permissions.ScopeCard) -> InvocationOutput[O]
 pub async fn[I : @schema.IntoSchema] FullAgentClient::invoke_unit(Self, String, I, scope_card? : @permissions.ScopeCard) -> InvocationOutput[Unit]
 pub async fn[I : @schema.IntoSchema, O : @schema.IntoSchema + @schema.FromSchema] FullAgentClient::schedule(Self, @system-clock.Instant, String, I, @schema.TypeTag[O]) -> @rpc.Invocation[O]
 pub fn FullAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub async fn[I : @schema.IntoSchema, O : @schema.IntoSchema + @schema.FromSchema] FullAgentClient::trigger(Self, String, I, @schema.TypeTag[O]) -> @rpc.Invocation[O]
-pub fn[C : @schema.IntoSchema] FullAgentClient::upsert(String, C) -> Self raise ReflectError
+pub async fn[C : @schema.IntoSchema] FullAgentClient::upsert(String, C) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) struct InvocationMetadata {
@@ -157,7 +157,7 @@ pub(all) struct MethodOnlyAgentClient {
   // private fields
 }
 pub async fn MethodOnlyAgentClient::agent_id(Self) -> @schema.AgentId
-pub fn MethodOnlyAgentClient::bind(@schema.AgentId) -> Self raise ReflectError
+pub async fn MethodOnlyAgentClient::bind(@schema.AgentId) -> Self
 pub fn MethodOnlyAgentClient::drop(Self) -> Unit
 pub async fn[I : @schema.IntoSchema, O : @schema.FromSchema] MethodOnlyAgentClient::invoke(Self, String, I, scope_card? : @permissions.ScopeCard) -> InvocationOutput[O]
 pub async fn[I : @schema.IntoSchema] MethodOnlyAgentClient::invoke_unit(Self, String, I, scope_card? : @permissions.ScopeCard) -> InvocationOutput[Unit]
@@ -289,11 +289,11 @@ pub fn ToolCommand::is_callable(Self) -> Bool
 pub fn ToolCommand::pack_json(Self, @json.Json) -> Result[@schema_model.SchemaValue, @tool.ToolError[ReflectedToolCustomError]]
 pub fn ToolCommand::path(Self) -> Array[String]
 pub fn ToolCommand::result(Self) -> SchemaRef?
-pub fn ToolCommand::start_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[ReflectedToolInvocation, @tool.ToolError[ReflectedToolCustomError]]
+pub async fn ToolCommand::start_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[ReflectedToolInvocation, @tool.ToolError[ReflectedToolCustomError]]
 pub fn ToolCommand::subcommands(Self) -> Array[String]
 pub fn ToolCommand::tool(Self) -> ToolType
-pub fn ToolCommand::trigger_json(Self, @json.Json, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
-pub fn ToolCommand::trigger_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
+pub async fn ToolCommand::trigger_json(Self, @json.Json, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
+pub async fn ToolCommand::trigger_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
 
 #derive(Eq, @debug.Debug)
 pub struct ToolType {

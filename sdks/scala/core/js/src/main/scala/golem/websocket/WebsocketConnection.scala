@@ -70,8 +70,8 @@ object WebsocketError {
 final class WebsocketConnection private (raw: js.Dynamic) {
   import WebsocketConnection._
 
-  def send(message: WebsocketMessage): Either[WebsocketError, Unit] =
-    attempt(raw.send(toHost(message))).map(_ => ())
+  def send(message: WebsocketMessage): Future[Either[WebsocketError, Unit]] =
+    attemptAsync(raw.send(toHost(message))).map(_.map(_ => ()))(ExecutionContext.parasitic)
 
   /** Receives the next message, waiting until one is available. */
   def receive(): Future[Either[WebsocketError, WebsocketMessage]] =
@@ -88,8 +88,8 @@ final class WebsocketConnection private (raw: js.Dynamic) {
       )
 
   /** Sends a close frame with an optional code and reason. */
-  def close(code: Option[Int] = None, reason: Option[String] = None): Either[WebsocketError, Unit] =
-    attempt(raw.close(code.orUndefined, reason.orUndefined)).map(_ => ())
+  def close(code: Option[Int] = None, reason: Option[String] = None): Future[Either[WebsocketError, Unit]] =
+    attemptAsync(raw.close(code.orUndefined, reason.orUndefined)).map(_.map(_ => ()))(ExecutionContext.parasitic)
 
   /** Releases the resource locally without a close frame. */
   def release(): Unit = {
@@ -113,8 +113,8 @@ object WebsocketConnection {
     url: String,
     headers: Seq[(String, String)] = Nil,
     reconstructionPolicy: Option[ReconstructionPolicy] = None
-  ): Either[WebsocketError, WebsocketConnection] =
-    attempt(
+  ): Future[Either[WebsocketError, WebsocketConnection]] =
+    attemptAsync(
       Host.WebsocketConnection.connect(
         url,
         if (headers.isEmpty) js.undefined else headers.map { case (k, v) => js.Array(k, v) }.toJSArray,
@@ -123,7 +123,7 @@ object WebsocketConnection {
           case ReconstructionPolicy.ReportConnectionLoss   => "report-connection-loss"
         }.orUndefined
       )
-    ).map(new WebsocketConnection(_))
+    ).map(_.map(new WebsocketConnection(_)))(ExecutionContext.parasitic)
 
   private def attempt(operation: => js.Dynamic): Either[WebsocketError, js.Dynamic] =
     try Right(operation)

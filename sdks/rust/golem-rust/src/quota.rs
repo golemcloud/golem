@@ -24,7 +24,7 @@
 //!     // ... call external API ...
 //!     let actual_used = 312u64;
 //!     (actual_used, my_api_result)
-//! });
+//! }).await;
 //! ```
 
 use crate::bindings::golem::quota::types;
@@ -86,8 +86,8 @@ impl Reservation {
     /// - If `used` < reserved — unused capacity is returned to the pool.
     /// - If `used` > reserved — the excess is deducted from the token's
     ///   remaining allocation as "debt".
-    pub fn commit(self, used: u64) {
-        types::Reservation::commit(self.raw, used);
+    pub async fn commit(self, used: u64) {
+        types::Reservation::commit(self.raw, used).await;
     }
 }
 
@@ -99,10 +99,10 @@ impl Reservation {
 ///
 /// ```rust,ignore
 /// let token = QuotaToken::new("llm-tokens", 1000);
-/// match token.reserve(500) {
+/// match token.reserve(500).await {
 ///     Ok(reservation) => {
 ///         let used = call_llm_api();
-///         reservation.commit(used);
+///         reservation.commit(used).await;
 ///     }
 ///     Err(e) => eprintln!("quota unavailable: {e}"),
 /// }
@@ -125,9 +125,9 @@ impl QuotaToken {
 
     /// Reserve `amount` units from the local allocation.
     ///
-    /// Blocks internally until capacity is available or the resource's
+    /// Yields the current task until capacity is available or the resource's
     /// enforcement action fires.  Returns a [`Reservation`] handle that
-    /// must be committed (or dropped) to release unused capacity.
+    /// must be committed with actual usage to release unused capacity.
     ///
     /// Returns `Err(FailedReservation)` when the enforcement policy is `reject`.
     /// For `throttle` / `terminate` policies the call suspends or terminates
@@ -138,10 +138,13 @@ impl QuotaToken {
     /// Traps if this token has already been transferred (for example, sent to
     /// another agent through an RPC call or returned from a method). Split the
     /// token first if you need to both keep and send a capability.
-    pub fn reserve(&self, amount: u64) -> Result<Reservation, FailedReservation> {
-        self.handle
-            .with_handle(|raw| types::reserve(raw, amount))
-            .unwrap_or_else(|| panic!("{TOKEN_CONSUMED}"))
+    pub async fn reserve(&self, amount: u64) -> Result<Reservation, FailedReservation> {
+        let raw = self
+            .handle
+            .borrow_handle()
+            .unwrap_or_else(|| panic!("{TOKEN_CONSUMED}"));
+        types::reserve(&raw, amount)
+            .await
             .map(|raw| Reservation { raw })
             .map_err(FailedReservation::from)
     }
@@ -186,6 +189,10 @@ impl QuotaToken {
         if !self.handle.is_present() {
             panic!("{TOKEN_CONSUMED}");
         }
+        assert!(
+            !other.handle.is_borrowed(),
+            "cannot merge a quota token while it is borrowed"
+        );
         let other_raw = other
             .handle
             .take()
@@ -275,15 +282,19 @@ impl FromSchema for QuotaToken {
 /// let result = with_reservation(&token, 500, |_res| {
 ///     let data = call_external_api();
 ///     (data.tokens_used, data)
-/// });
+/// }).await;
 /// ```
-pub fn with_reservation<T, F>(token: &QuotaToken, amount: u64, f: F) -> Result<T, FailedReservation>
+pub async fn with_reservation<T, F>(
+    token: &QuotaToken,
+    amount: u64,
+    f: F,
+) -> Result<T, FailedReservation>
 where
     F: FnOnce(&Reservation) -> (u64, T),
 {
-    let reservation = token.reserve(amount)?;
+    let reservation = token.reserve(amount).await?;
     let (used, value) = f(&reservation);
-    reservation.commit(used);
+    reservation.commit(used).await;
     Ok(value)
 }
 
@@ -323,6 +334,14 @@ mod tests {
                 handle: second.clone(),
             },
         );
+        let pending_reserve = second.borrow_handle().unwrap();
+        assert!(matches!(
+            direct::encode(&tokens),
+            Err(WireError::BorrowedResource("quota-token"))
+        ));
+        assert!(first.is_present());
+        assert!(second.is_present());
+        drop(pending_reserve);
         let tree = direct::encode(&tokens).unwrap();
         assert!(!first.is_present());
         assert!(!second.is_present());

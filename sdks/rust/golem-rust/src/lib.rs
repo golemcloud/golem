@@ -947,9 +947,10 @@ impl GetAgents {
         }
     }
 
-    pub fn get_next(&self) -> Result<Option<Vec<AgentMetadata>>, AgentOperationError> {
+    pub async fn get_next(&self) -> Result<Option<Vec<AgentMetadata>>, AgentOperationError> {
         self.raw
             .get_next()
+            .await
             .map(|values| values.map(|values| values.into_iter().map(Into::into).collect()))
     }
 }
@@ -994,8 +995,8 @@ impl PromiseResult {
     }
 }
 
-pub fn create_promise() -> PromiseId {
-    wire_promise_id_to_schema(host_api::create_promise())
+pub async fn create_promise() -> PromiseId {
+    wire_promise_id_to_schema(host_api::create_promise().await)
 }
 
 pub fn get_promise(promise_id: &PromiseId) -> PromiseResult {
@@ -1004,12 +1005,12 @@ pub fn get_promise(promise_id: &PromiseId) -> PromiseResult {
     }
 }
 
-pub fn complete_promise(promise_id: &PromiseId, data: &[u8]) -> bool {
-    host_api::complete_promise(schema_promise_id_to_wire(promise_id), data)
+pub async fn complete_promise(promise_id: &PromiseId, data: &[u8]) -> bool {
+    host_api::complete_promise(schema_promise_id_to_wire(promise_id), data.to_vec()).await
 }
 
-pub fn oplog_commit(replicas: u8) {
-    host_api::oplog_commit(replicas)
+pub async fn oplog_commit(replicas: u8) {
+    host_api::oplog_commit(replicas).await
 }
 
 /// Read full self metadata. Requires view permission on the running agent,
@@ -1017,15 +1018,17 @@ pub fn oplog_commit(replicas: u8) {
 /// Stored environment and configuration fields are not filtered by the per-key
 /// permissions used for WASI reads. Pure initialization does not call this API.
 /// Permission denials and backend failures remain typed `AgentOperationError`s.
-pub fn get_self_metadata() -> Result<AgentMetadata, AgentOperationError> {
-    host_api::get_self_metadata().map(Into::into)
+pub async fn get_self_metadata() -> Result<AgentMetadata, AgentOperationError> {
+    host_api::get_self_metadata().await.map(Into::into)
 }
 
-pub fn get_agent_metadata(agent_id: &AgentId) -> Option<AgentMetadata> {
-    host_api::get_agent_metadata(schema_agent_id_to_wire(agent_id.clone())).map(Into::into)
+pub async fn get_agent_metadata(agent_id: &AgentId) -> Option<AgentMetadata> {
+    host_api::get_agent_metadata(schema_agent_id_to_wire(agent_id.clone()))
+        .await
+        .map(Into::into)
 }
 
-pub fn update_agent(
+pub async fn update_agent(
     agent_id: &AgentId,
     target_revision: u64,
     mode: UpdateMode,
@@ -1035,14 +1038,17 @@ pub fn update_agent(
         target_revision,
         Into::into(mode),
     )
+    .await
 }
 
-pub fn resolve_component_id(component_reference: &str) -> Option<ComponentId> {
-    host_api::resolve_component_id(component_reference).map(wire_component_id_to_schema)
+pub async fn resolve_component_id(component_reference: &str) -> Option<ComponentId> {
+    host_api::resolve_component_id(component_reference.to_string())
+        .await
+        .map(wire_component_id_to_schema)
 }
 
-pub fn fork() -> Result<ForkResult, AgentOperationError> {
-    host_api::fork().map(Into::into)
+pub async fn fork() -> Result<ForkResult, AgentOperationError> {
+    host_api::fork().await.map(Into::into)
 }
 
 /// Awaits a promise blocking the execution of the agent. The agent is going to be

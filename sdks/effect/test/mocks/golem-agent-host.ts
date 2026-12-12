@@ -6,7 +6,7 @@
  */
 let registered: Array<any> = []
 
-export const getAllAgentTypes = (): Array<any> => registered
+export const getAllAgentTypes = async (): Promise<Array<any>> => registered
 
 export const getAgentType = (name: string): any =>
   registered.find((r) => r.agentType.typeName === name)
@@ -27,13 +27,13 @@ export const __setLookupAgentIdImpl = (fn: (agentTypeName: string, input: any) =
  * responder via {@link __setCreateWebhookImpl}; the default throws so
  * forgetting to set it surfaces clearly.
  */
-let createWebhookImpl: (id: any) => string = () => {
+let createWebhookImpl: (id: any) => string | Promise<string> = () => {
   throw new Error("createWebhook not mocked")
 }
 
-export const createWebhook = (id: any): string => createWebhookImpl(id)
+export const createWebhook = async (id: any): Promise<string> => createWebhookImpl(id)
 
-export const __setCreateWebhookImpl = (fn: (id: any) => string): void => {
+export const __setCreateWebhookImpl = (fn: (id: any) => string | Promise<string>): void => {
   createWebhookImpl = fn
 }
 
@@ -204,11 +204,11 @@ export class WasmRpc {
     return new WasmRpc(agentTypeName, target)
   }
 
-  static upsert(agentTypeName: string, constructorValue: any): WasmRpc {
+  static async upsert(agentTypeName: string, constructorValue: any): Promise<WasmRpc> {
     return WasmRpc.open(agentTypeName, { kind: "upsert", constructorValue })
   }
 
-  static getById(agentTypeName: string, agentId: any): WasmRpc {
+  static async getById(agentTypeName: string, agentId: any): Promise<WasmRpc> {
     return WasmRpc.open(agentTypeName, { kind: "getById", agentId })
   }
 

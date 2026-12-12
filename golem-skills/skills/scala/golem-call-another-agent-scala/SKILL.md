@@ -35,17 +35,17 @@ Use `CounterAgentClient.upsert(...)` with the target agent's constructor paramet
 val counter = CounterAgentClient.upsert("my-counter")
 ```
 
-This returns a `CounterAgentRemote` with per-method wrapper fields for the **keyed** agent of these constructor parameters. The host creates the agent when it is missing; if it already exists, you get a handle to the existing instance. It throws `AgentRpcException` when the host rejects the client.
+This returns a `Future[CounterAgentRemote]` with per-method wrapper fields for the **keyed** agent of these constructor parameters. The host creates the agent when it is missing; if it already exists, you get a handle to the existing instance. The future fails with `AgentRpcException` when the host rejects the client.
 
-To create a new agent instead, use `CounterAgentClient.create(...)`, and to address an existing agent by its `golem.AgentId`, use `CounterAgentClient.getById(agentId)`. `create` returns a `Future` of the client; `getById` returns the client at once and throws `AgentRpcException` when no agent of this type has the ID. `counter.agentId()` returns the client's `Future[AgentId]`. See the `golem-multi-instance-agent-scala` skill.
+To create a new agent instead, use `CounterAgentClient.create(...)`, and to address an existing agent by its `golem.AgentId`, use `CounterAgentClient.getById(agentId)`. Both return a `Future` of the client; `getById` fails with `AgentRpcException` when no agent of this type has the ID. Compose `counter.flatMap(_.agentId())` to read the client's `AgentId`. See the `golem-multi-instance-agent-scala` skill.
 
 ## Awaited Call
 
 Call a method and wait for the result:
 
 ```scala
-val result: Future[Int] = counter.increment()
-val count: Future[Int] = counter.getCount()
+val result: Future[Int] = counter.flatMap(_.increment())
+val count: Future[Int] = counter.flatMap(_.getCount())
 ```
 
 The call uses the asynchronous `invoke-and-await` host function under the hood — the calling agent **suspends** (yields the WASM event loop) until the target agent returns. The returned `Future` is genuinely async, enabling concurrent RPC calls to multiple agents.
@@ -66,8 +66,8 @@ Each stream-free method also supports trigger and scheduling. Both return `Futur
 import golem.runtime.rpc.Invocation
 
 // Each future completes once the target accepted the invocation; return or compose it
-val triggered: Future[Invocation[Int]] = counter.increment.trigger()
-val scheduled: Future[Invocation[Int]] = counter.increment.scheduleAt(Datetime.afterSeconds(60))
+val triggered: Future[Invocation[Int]] = counter.flatMap(_.increment.trigger())
+val scheduled: Future[Invocation[Int]] = counter.flatMap(_.increment.scheduleAt(Datetime.afterSeconds(60)))
 ```
 
 The handle has `id`, `status()`, `awaitResult()` and `cancel()`. The ID is a locator, not authority: only the starter or a caller with the applicable management permission can observe or cancel the invocation. Dropping the handle only detaches, and a running invocation cannot be cancelled (`AgentRpcError.CannotCancelRunning`). See the `golem-fire-and-forget-scala` and `golem-schedule-future-call-scala` skills.

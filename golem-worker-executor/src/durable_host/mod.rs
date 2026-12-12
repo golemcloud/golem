@@ -279,7 +279,6 @@ use golem_common::model::invocation_context::{
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::types::{
     SerializableToolAdmissionRefusal, SerializableToolPositionalRequest,
-    SerializableWebsocketReconstructionPolicy,
 };
 use golem_common::model::oplog::{
     AgentError, AgentResourceId, DurableFunctionType, DurableInvocationId,
@@ -288,12 +287,10 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::retry_policy::NamedRetryPolicy;
-use golem_common::model::type_id::TypeId;
 use golem_common::model::{
-    AgentFilter, AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationResult,
-    AgentMetadata, AgentStatus, AgentStatusRecord, IdempotencyKey, OwnedAgentId,
-    PendingCardEventRef, PendingUpdateRef, RetryContext, RetryVerdict, ScanCursor, ScheduledAction,
-    Timestamp,
+    AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationResult, AgentStatus,
+    AgentStatusRecord, IdempotencyKey, OwnedAgentId, PendingCardEventRef, PendingUpdateRef,
+    RetryContext, RetryVerdict, ScheduledAction, Timestamp,
 };
 use golem_common::model::{PredicateValue, RetryPolicyState, RetryProperties};
 use golem_common::resource_runtime::Uri;
@@ -1006,50 +1003,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             ExecutionStatus::Interrupting { .. }
         )
     }
-
-    /// `recorded_start` is the `Start` of a replayed connect: its recorded substitution metadata
-    /// is loaded only when the connection actually reconnects.
-    pub(crate) fn register_open_websocket(
-        &mut self,
-        rep: u32,
-        request: golem_common::model::oplog::HostRequestWebsocketConnect,
-        recorded_start: Option<OplogIndex>,
-    ) {
-        self.state.open_websocket_connections.insert(
-            rep,
-            OpenWebSocketConnection {
-                request,
-                recorded_start,
-            },
-        );
-    }
-
-    pub(crate) fn adopt_recorded_websocket_substitutions(
-        &mut self,
-        rep: u32,
-        substitutions: Vec<golem_common::model::oplog::payload::types::SecretSubstitution>,
-    ) {
-        if let Some(state) = self.state.open_websocket_connections.get_mut(&rep) {
-            state.request.substitutions = substitutions;
-            state.recorded_start = None;
-        }
-    }
-
-    pub(crate) fn unregister_open_websocket(&mut self, rep: u32) {
-        self.state.open_websocket_connections.remove(&rep);
-    }
-
-    pub(crate) fn websocket_connection_info(&self, rep: u32) -> Option<WebSocketConnectionInfo> {
-        self.state
-            .open_websocket_connections
-            .get(&rep)
-            .map(|state| WebSocketConnectionInfo {
-                url: state.request.url.clone(),
-                headers: state.request.headers.clone(),
-                reconstruction_policy: state.request.reconstruction_policy,
-                recorded_start: state.recorded_start,
-            })
-    }
 }
 
 pub trait DurableWorkerCtxView<Ctx: WorkerCtx> {
@@ -1139,19 +1092,6 @@ pub(crate) enum TcpSocketStreamDirection {
     Receive,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct WebSocketConnectionInfo {
-    pub url: String,
-    pub headers: Option<Vec<(String, String)>>,
-    pub reconstruction_policy: SerializableWebsocketReconstructionPolicy,
-    pub recorded_start: Option<OplogIndex>,
-}
-
-struct OpenWebSocketConnection {
-    request: golem_common::model::oplog::HostRequestWebsocketConnect,
-    recorded_start: Option<OplogIndex>,
-}
-
 struct PrivateDurableWorkerState {
     // IMPORTANT: commits to the oplog must go via self.public_state.worker().commit_oplog_and_update_state
     oplog_service: Arc<dyn OplogService>,
@@ -1208,9 +1148,6 @@ struct PrivateDurableWorkerState {
     /// Transmission wiring and future identities for P3 HTTP bodies. Host transfers preserve
     /// their recorded result while the recipient owns any later guest delivery boundary.
     pub(crate) p3_http_transmissions: crate::durable_host::p3::http::HttpTransmissionRegistry,
-
-    /// WebSocket connection state indexed by websocket resource rep.
-    open_websocket_connections: HashMap<u32, OpenWebSocketConnection>,
 
     /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
     /// resource. The durable host runs their operations.
@@ -1726,8 +1663,9 @@ impl PrivateDurableWorkerState {
     /// Refuses a native operation that would reach a peer, such as a TCP connect or a name
     /// lookup, for a never-live owner. The caller decides when the operation executes: a TCP
     /// connect, a name lookup and an HTTP send call this only when the operation executes now,
-    /// after their recorded result replays; the quota throttle calls it on every path, because
-    /// a recorded throttle also schedules a `Resume` and suspends.
+    /// after their recorded result replays. Quota throttle checks before suspending or
+    /// scheduling a `Resume`; a durable throttle leaves the reserve incomplete, so its
+    /// never-live replay stops before it reaches this check.
     pub(crate) fn refuse_native_peer_effect(
         &self,
         boundary: &str,
@@ -1757,7 +1695,6 @@ impl PrivateDurableWorkerState {
                 | HostFunctionName::GolemApiInstallCard
                 | HostFunctionName::GolemPermissionsDerivePersist
                 | HostFunctionName::GolemPermissionsRevokePersist
-                | HostFunctionName::GolemPermissionsInstallChildPersist
                 | HostFunctionName::GolemPermissionsInstallTransfer
                 | HostFunctionName::GolemPermissionsInspectDecision
                 | HostFunctionName::GolemPermissionsDeriveDecision
@@ -1808,6 +1745,16 @@ impl PrivateDurableWorkerState {
     /// [`execution_state::Invocations::owner_key`].
     pub fn attributed_owner_key(&self) -> attribution::InvocationKey {
         self.invocations.owner_key(self.attribution.resolve())
+    }
+
+    /// Whether the running host code is attributed to `invocation_key` and that invocation's
+    /// entry is still open, so that [`Self::authority_mut`] is its authority.
+    pub fn attributed_to_open_invocation(
+        &self,
+        invocation_key: golem_common::model::InvocationId,
+    ) -> bool {
+        let key = attribution::InvocationKey::Invocation(invocation_key);
+        self.attributed_key() == key && self.invocations.is_open(key)
     }
 
     /// Begins the invocation the invocation loop runs next.
@@ -1936,28 +1883,6 @@ impl PrivateDurableWorkerState {
     /// The execution state of the invocation the invocation loop runs.
     pub fn loop_invocation_state_mut(&mut self) -> &mut execution_state::InvocationExecutionState {
         self.invocations.loop_entry_mut()
-    }
-
-    pub async fn get_workers(
-        &self,
-        type_id: TypeId,
-        filter: Option<AgentFilter>,
-        cursor: ScanCursor,
-        count: u64,
-        precise: bool,
-    ) -> Result<(Option<ScanCursor>, Vec<AgentMetadata>), WorkerExecutorError> {
-        self.worker_enumeration_service
-            .get(
-                &self.owned_agent_id.environment_id,
-                type_id,
-                filter,
-                cursor,
-                count,
-                precise,
-                None,
-            )
-            .await
-            .map(|listing| (listing.cursor, listing.agents))
     }
 }
 

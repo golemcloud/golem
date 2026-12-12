@@ -63,8 +63,8 @@ Discover the agent types registered in the current environment:
 ```rust
 use golem_rust::{get_agent_type, get_all_agent_types};
 
-let available = get_all_agent_types()?;
-let counter_type = get_agent_type("CounterAgent")?;
+let available = get_all_agent_types().await?;
+let counter_type = get_agent_type("CounterAgent").await?;
 
 println!("{} {:?}", counter_type.name(), counter_type.mode());
 for method in counter_type.methods() {
@@ -106,7 +106,10 @@ name:
 ```rust
 use serde_json::json;
 
-let counter = counter_type.client().upsert_json(&json!({ "name": "main" }))?;
+let counter = counter_type
+    .client()
+    .upsert_json(&json!({ "name": "main" }))
+    .await?;
 let result = counter
     .method("add")?
     .invoke_json(&json!({ "by": 5 }))
@@ -116,9 +119,9 @@ println!("{:?}", result.value);
 println!("{}", result.metadata.agent_id.uuid);
 ```
 
-The reflected factory has `upsert_json` / `upsert_value` (the keyed agent of the
-constructor, created when missing), the async `create_json` / `create_value`, and
-`get_by_id(&agent_id)` for an existing durable agent. Ephemeral types support only
+The reflected factory has the async `upsert_json` / `upsert_value` (the keyed agent of the
+constructor, created when missing), the async `create_json` / `create_value`, and the
+async `get_by_id(&agent_id)` for an existing durable agent. Ephemeral types support only
 `upsert_*`. A reflected client's async `agent_id()` returns its `AgentId`.
 
 Creation-time overrides go into the `golem_rust::CreateOptions` of `create_json`
@@ -171,8 +174,8 @@ trait CounterApi {
     fn reset(&self);
 }
 
-fn connect(agent_id: &AgentId) -> Result<CounterApiClient, golem_rust::GolemReflectError> {
-    CounterApiClient::get_by_id(agent_id)
+async fn connect(agent_id: &AgentId) -> Result<CounterApiClient, golem_rust::GolemReflectError> {
+    CounterApiClient::get_by_id(agent_id).await
 }
 ```
 
@@ -199,7 +202,7 @@ trait CounterApi {
     fn add(&self, by: u32) -> u32;
 }
 
-let keyed = CounterApiClient::upsert("main".to_string())?;
+let keyed = CounterApiClient::upsert("main".to_string()).await?;
 let fresh = CounterApiClient::create(
     "main".to_string(),
     golem_rust::CreateOptions {
@@ -209,7 +212,7 @@ let fresh = CounterApiClient::create(
     },
 )
 .await?;
-let existing = CounterApiClient::get_by_id(&agent_id)?;
+let existing = CounterApiClient::get_by_id(&agent_id).await?;
 let id = fresh.agent_id().await?;
 ```
 
@@ -235,7 +238,7 @@ let full = MethodOnlyAgentClientDefinition::builder()
     .build();
 
 let constructor = CounterId { name: "main".to_string() };
-let keyed = full.upsert(&constructor)?;
+let keyed = full.upsert(&constructor).await?;
 let configured = full
     .create(
         &constructor,
@@ -246,14 +249,14 @@ let configured = full
         },
     )
     .await?;
-let existing = full.get_by_id(&agent_id)?;
-let any_type = method_only.get_by_id(&agent_id)?;
+let existing = full.get_by_id(&agent_id).await?;
+let any_type = method_only.get_by_id(&agent_id).await?;
 
 let ephemeral = MethodOnlyAgentClientDefinition::builder()
     .ephemeral::<CounterId>("CounterRequest")
     .method::<AddInput, u32>("add")?
     .build();
-let logical = ephemeral.upsert(&constructor)?;
+let logical = ephemeral.upsert(&constructor).await?;
 ```
 
 `upsert` and `create` validate the constructor value against `CounterId`
@@ -278,9 +281,9 @@ of these constructor parameters exists:
 ```rust
 use serde_json::json;
 
-if let Some(agent_id) = counter_type.lookup_agent_id_json(&json!({ "name": "main" }))? {
-    let reflected = counter_type.client().get_by_id(&agent_id)?;
-    let typed = CounterApiClient::get_by_id(&agent_id)?;
+if let Some(agent_id) = counter_type.lookup_agent_id_json(&json!({ "name": "main" })).await? {
+    let reflected = counter_type.client().get_by_id(&agent_id).await?;
+    let typed = CounterApiClient::get_by_id(&agent_id).await?;
 }
 ```
 
@@ -298,7 +301,7 @@ runtime authoritatively accepts or rejects the invocation:
 ```rust
 use golem_rust::SchemaValue;
 
-let result = golem_rust::DynamicAgentClient::from_agent_id(&agent_id)?
+let result = golem_rust::DynamicAgentClient::from_agent_id(&agent_id).await?
     .method("add")
     .invoke_value(SchemaValue::Record {
         fields: vec![SchemaValue::U32(5)],
@@ -321,7 +324,7 @@ use golem_rust::{AgentMode, DynamicAgentClient, GolemReflectError, get_agent_typ
 use serde_json::{Value, json};
 
 async fn search_dynamically() -> Result<Value, GolemReflectError> {
-    let agent_type = get_agent_type("SearchAgent")?;
+    let agent_type = get_agent_type("SearchAgent").await?;
     if agent_type.mode() != AgentMode::Durable {
         return Err(GolemReflectError::InvalidType(
             "SearchAgent must be durable".to_string(),
@@ -335,10 +338,11 @@ async fn search_dynamically() -> Result<Value, GolemReflectError> {
 
     let agent_id = agent_type
         .client()
-        .upsert_json(&json!({ "tenant": "docs" }))?
+        .upsert_json(&json!({ "tenant": "docs" }))
+        .await?
         .agent_id()
         .await?;
-    let result = match DynamicAgentClient::from_agent_id(&agent_id)?
+    let result = match DynamicAgentClient::from_agent_id(&agent_id).await?
         .method(method.name())
         .invoke_value(input)
         .await
@@ -385,7 +389,7 @@ agent schema helpers continue to use `GolemReflectError`.
 use golem_rust::{SchemaValue, get_tool_type};
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let tool = get_tool_type("search")?;
+    let tool = get_tool_type("search").await?;
     for child in tool.root().children() {
         println!("{} callable={}", child.name(), child.is_callable());
     }
@@ -462,13 +466,14 @@ each invocation runs on a new one-shot instance:
 use golem_rust::{AgentMode, SchemaValue, get_agent_type};
 use serde_json::json;
 
-let request_type = get_agent_type("RequestAgent")?;
+let request_type = get_agent_type("RequestAgent").await?;
 if request_type.mode() != AgentMode::Ephemeral {
     return Err("RequestAgent must be ephemeral".into());
 }
 let request = request_type
     .client()
-    .upsert_json(&json!({ "task": "summarize" }))?;
+    .upsert_json(&json!({ "task": "summarize" }))
+    .await?;
 
 let result = request
     .method("run")?
