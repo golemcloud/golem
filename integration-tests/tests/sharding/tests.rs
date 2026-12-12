@@ -167,7 +167,7 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
     let config = EnvBasedTestDependenciesConfig {
         worker_executor_cluster_size: 1,
         number_of_shards_override: Some(1),
-        db_type: DbType::Sqlite,
+        db_type: DbType::Postgres,
         redis_host: "127.0.0.1".to_string(),
         redis_port: 23100,
         registry_http_port: 23101,

@@ -1871,6 +1871,57 @@ impl TestWorkerExecutor {
         (entered_rx, release_tx)
     }
 
+    /// Pauses one `OplogService::read_source` of the initial entry before accessing storage.
+    /// Only reads for this agent and mode count towards `reads_to_skip`.
+    pub fn gate_identity_read_after(
+        &self,
+        agent: &OwnedAgentId,
+        mode: AgentMode,
+        reads_to_skip: usize,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.additional_test_deps
+            .identity_read_faults
+            .lock()
+            .unwrap()
+            .insert(
+                (agent.clone(), mode),
+                (
+                    reads_to_skip,
+                    IdentityReadFault::Pause(OplogReadGate {
+                        entered_tx,
+                        release_rx,
+                    }),
+                ),
+            );
+        (entered_rx, release_tx)
+    }
+
+    /// Fails one initial-entry source read after the specified matching reads have passed.
+    pub fn fail_identity_read_after(
+        &self,
+        agent: &OwnedAgentId,
+        mode: AgentMode,
+        reads_to_skip: usize,
+        detail: &str,
+    ) {
+        self.additional_test_deps
+            .identity_read_faults
+            .lock()
+            .unwrap()
+            .insert(
+                (agent.clone(), mode),
+                (
+                    reads_to_skip,
+                    IdentityReadFault::Unavailable(detail.to_string()),
+                ),
+            );
+    }
+
     /// Holds one prepared attachment-authority response after reading the real oplog status.
     /// No production lock is held, and dropping the release sender returns the captured response.
     pub fn gate_prepared_session_authority(
@@ -8230,6 +8281,13 @@ struct OplogReadGate {
     release_rx: tokio::sync::oneshot::Receiver<()>,
 }
 
+enum IdentityReadFault {
+    Pause(OplogReadGate),
+    Unavailable(String),
+}
+
+type IdentityReadFaults = HashMap<(OwnedAgentId, AgentMode), (usize, IdentityReadFault)>;
+
 struct RuntimeCardAuditGate {
     pause: OplogReadGate,
     issuing_task: Option<tokio::task::Id>,
@@ -8282,6 +8340,7 @@ pub struct AdditionalTestDeps {
     empty_snapshot_payloads: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
     non_snapshot_oplog_reads: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), usize>>>,
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
+    identity_read_faults: Arc<std::sync::Mutex<IdentityReadFaults>>,
     prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
     oplog_payload_read_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, Uuid), OplogReadGate>>>,
     oplog_delete_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, AgentMode), OplogReadGate>>>,
@@ -8378,6 +8437,7 @@ impl AdditionalTestDeps {
             empty_snapshot_payloads: Arc::new(std::sync::Mutex::new(HashSet::new())),
             non_snapshot_oplog_reads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            identity_read_faults: Arc::default(),
             prepared_session_authority_gates: Arc::default(),
             oplog_payload_read_gates: Arc::default(),
             oplog_delete_gates: Arc::default(),

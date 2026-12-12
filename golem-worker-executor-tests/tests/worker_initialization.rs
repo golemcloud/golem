@@ -1640,12 +1640,8 @@ async fn pre_create_single_flight_admits_each_caller_against_the_winner(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let InitializationTest {
-        executor,
-        seed,
-        faults,
-        ..
-    } = InitializationTest::start(last_unique_id, deps, component).await?;
+    let InitializationTest { executor, seed, .. } =
+        InitializationTest::start(last_unique_id, deps, component).await?;
     for (scenario, first_exclusive, second_exclusive, keyed, identical) in [
         ("exclusive-exclusive", true, true, false, false),
         ("keyed-retry", true, true, true, true),
@@ -1680,10 +1676,10 @@ async fn pre_create_single_flight_admits_each_caller_against_the_winner(
             };
 
             // Both creates wait at the first storage read, before anything is recorded.
-            let gate = faults.pause_next("read_cached_agent_mode");
+            let (entered, release) = executor.gate_identity_read_after(&id, AgentMode::Durable, 0);
             let mut first = Box::pin(create(first_value, first_exclusive, first_caller.clone()));
             assert!(poll!(&mut first).is_pending());
-            gate.entered().await;
+            within(GATE_TIMEOUT, "the first creator's identity read", entered).await??;
             assert!(executor.stored_oplog(&id.agent_id).await.is_empty());
             let second_caller = if identical {
                 first_caller.clone()
@@ -1701,7 +1697,7 @@ async fn pre_create_single_flight_admits_each_caller_against_the_winner(
             let mut second = Box::pin(create(second_value, second_exclusive, second_caller));
             assert!(poll!(&mut second).is_pending());
             assert!(executor.stored_oplog(&id.agent_id).await.is_empty());
-            gate.release();
+            let _ = release.send(());
 
             // Observe the follower before the construction leader's response.
             let second = second.await;
@@ -2208,12 +2204,8 @@ async fn rejected_fresh_initializer_does_not_reject_its_valid_follower(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let InitializationTest {
-        executor,
-        seed,
-        faults,
-        ..
-    } = InitializationTest::start(last_unique_id, deps, component).await?;
+    let InitializationTest { executor, seed, .. } =
+        InitializationTest::start(last_unique_id, deps, component).await?;
     for (invalid_first, cancel_first) in [(true, false), (false, false), (true, true)] {
         let id = target(
             &seed,
@@ -2246,19 +2238,24 @@ async fn rejected_fresh_initializer_does_not_reject_its_valid_follower(
                 .await
             }
         };
-        let gate = faults.pause_next("read_cached_agent_mode");
+        let (entered, release) = executor.gate_identity_read_after(&id, AgentMode::Durable, 0);
         let mut first = Box::pin(acquire(invalid_first));
         assert!(poll!(&mut first).is_pending());
-        gate.entered().await;
+        within(
+            GATE_TIMEOUT,
+            "the first initializer's identity read",
+            entered,
+        )
+        .await??;
         let mut second = Box::pin(acquire(!invalid_first));
         assert!(poll!(&mut second).is_pending());
         assert!(executor.stored_oplog(&id.agent_id).await.is_empty());
         if cancel_first {
             drop(first);
-            gate.release();
+            let _ = release.send(());
             second.await?;
         } else {
-            gate.release();
+            let _ = release.send(());
             let second = second.await?;
             if invalid_first {
                 assert!(matches!(
@@ -2550,11 +2547,7 @@ async fn partial_creation_reloads_identity_and_original_initialization(
         } else {
             unkeyed_target(&seed, agent_type, "partial-creation")
         };
-        faults.fail(
-            "read_cached_agent_mode",
-            1,
-            KeyValueStorageError::Other("before creation outage".into()),
-        );
+        executor.fail_identity_read_after(&id, AgentMode::Durable, 0, "before creation outage");
         assert!(
             acquire(&seed, &id)
                 .await

@@ -72,7 +72,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use test_r::{inherit_test_dep, test, timeout};
+use test_r::{inherit_test_dep, tag, test, timeout};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 use tracing::{Instrument, info};
@@ -80,6 +80,10 @@ use uuid::Uuid;
 
 inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
+inherit_test_dep!(
+    #[tagged_as("postgres")]
+    EnvBasedTestDependencies
+);
 
 /// How long a test waits for an agent status that one invocation reaches.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -235,20 +239,22 @@ async fn rest_create_constructor_probe(
 }
 
 #[test]
+#[tag(db_postgres)]
 #[tracing::instrument]
 #[timeout("4m")]
 async fn remote_rpc_create_waits_for_a_blocked_constructor(
-    deps: &EnvBasedTestDependencies,
+    #[tagged_as("postgres")] deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     remote_rpc_constructor_probe(deps, false).await
 }
 
 #[test]
+#[tag(db_postgres)]
 #[tracing::instrument]
 #[timeout("4m")]
 async fn remote_rpc_create_reports_a_constructor_rejection(
-    deps: &EnvBasedTestDependencies,
+    #[tagged_as("postgres")] deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     remote_rpc_constructor_probe(deps, true).await
@@ -2168,10 +2174,11 @@ async fn stale_scheduled_invocation_dropped_after_worker_recreation(
 /// A schedule on an agent owned by another executor is committed in the target's own oplog
 /// before the scheduling call returns, and runs once at its deadline.
 #[test]
+#[tag(db_postgres)]
 #[tracing::instrument]
 #[timeout(120000)]
 async fn cross_executor_schedule_commits_in_the_target_oplog(
-    deps: &EnvBasedTestDependencies,
+    #[tagged_as("postgres")] deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
