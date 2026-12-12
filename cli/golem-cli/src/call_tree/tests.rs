@@ -30,7 +30,7 @@ use golem_common::model::caller::{PublicCaller, PublicPrincipal};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
-use golem_common::model::lucene::Query;
+use golem_common::model::lucene::CompiledQuery;
 use golem_common::model::oplog::host_functions::{
     GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult, GolemRpcWasmRpcTrigger,
 };
@@ -546,7 +546,7 @@ impl WorkerClient for FakeServer {
             ),
         };
         if let Some(text) = query {
-            let query = Query::parse(text).unwrap();
+            let query = CompiledQuery::parse(text).unwrap();
             let mut entries = vec![];
             let mut index = start;
             while index <= last_index
