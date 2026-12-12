@@ -992,8 +992,8 @@ pub enum AgentBinding {
 }
 
 /// The requester that an interrupt or a cancel gives to its effect. The worker service's own
-/// work, which asks as `AuthCtx::System` and names no caller, such as the cleanup of an
-/// unfinished HTTP session, gives none.
+/// work, which asks as `AuthCtx::System` and names no caller or invocation origin, such as the
+/// cleanup of an unfinished HTTP session, gives none.
 fn effect_requester(auth: &AuthCtx, named: bool, requester: Caller) -> Option<Caller> {
     (named || !matches!(auth, AuthCtx::System)).then_some(requester)
 }
@@ -2128,7 +2128,11 @@ impl WorkerService {
                 recover_immediately,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
-                effect_requester(&auth_ctx, false, agent.requester),
+                effect_requester(
+                    &auth_ctx,
+                    matches!(origin, RequestOrigin::Invocation { .. }),
+                    agent.requester,
+                ),
                 auth_ctx,
             )
             .await?;

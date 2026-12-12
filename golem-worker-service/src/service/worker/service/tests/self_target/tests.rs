@@ -332,6 +332,46 @@ async fn the_first_read_refuses_a_self_target_instead_of_answering_not_found() {
     }
 }
 
+/// An interrupt made for an invocation gives the invocation's caller to its effect, also when it
+/// asks as `AuthCtx::System`, which names no caller of its own.
+#[test]
+async fn an_interrupt_for_an_invocation_gives_its_caller_as_the_requester() {
+    for control in [Control::Interrupt, Control::SimulateCrash] {
+        let (harness, _sink, agent_id) = harness();
+        let other = agent_owner(
+            &harness,
+            harness.environment_id,
+            AgentId::random(harness.type_id),
+            harness.worker_client.fingerprint,
+        );
+        let origin = through_golem_tool(&harness, other);
+        let RequestOrigin::Invocation { caller, .. } = &origin else {
+            unreachable!()
+        };
+        let caller = (**caller).clone();
+        take_control_requesters(&harness);
+
+        let result = harness
+            .worker_service
+            .interrupt(
+                &harness.owned(&agent_id),
+                matches!(control, Control::SimulateCrash),
+                None,
+                AuthCtx::System,
+                Surface::Internal,
+                origin,
+            )
+            .await;
+
+        assert!(result.is_ok(), "{control:?}: {result:?}");
+        assert_eq!(
+            take_control_requesters(&harness),
+            vec![("interrupt", caller)],
+            "{control:?}"
+        );
+    }
+}
+
 #[test]
 async fn a_control_of_another_target_or_from_an_entry_point_runs() {
     let succeeding = CONTROLS
