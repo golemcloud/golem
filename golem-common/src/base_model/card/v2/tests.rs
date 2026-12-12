@@ -765,6 +765,38 @@ fn star_names_every_verb_except_the_named_only_verbs() {
     assert!(!named.covers_verb(ToolVerb::Invoke.into()));
 }
 
+#[cfg(feature = "full")]
+#[test]
+fn card_takes_a_sealed_webhook_id_as_an_exact_owner() {
+    use crate::base_model::environment::EnvironmentId;
+    use crate::base_model::sealed_id::{SealedId, SealedIdKind, SealedIdOwner, SealingKeyRing};
+    let ring = SealingKeyRing::new([(1, [0x5a; 32])]).unwrap();
+    let owner = SealedIdOwner::Agent {
+        environment_id: EnvironmentId(Uuid::from_u128(5)),
+        agent_id: AgentId::from_parts(7, 19),
+        fingerprint: AgentFingerprint(Uuid::from_u128(37)),
+    };
+    let webhook = ring
+        .seal(&SealedId::new(owner, SealedIdKind::Webhook, 3))
+        .unwrap();
+
+    let text = format!("card({webhook}) @ * : inspect : *");
+    assert_eq!(text.parse::<Grant>().unwrap().to_string(), text);
+
+    for owner in [
+        "hook-1".to_string(),
+        "webhook_hook1".to_string(),
+        webhook[..webhook.len() - 1].to_string(),
+        webhook.replacen("webhook_", "webhook-", 1),
+    ] {
+        let text = format!("card({owner}) @ * : inspect : *");
+        assert!(
+            matches!(text.parse::<Grant>(), Err(ParseError::InvalidOwner(_))),
+            "{text}"
+        );
+    }
+}
+
 fn owner_error(text: &str) -> bool {
     matches!(
         text.parse::<Grant>(),

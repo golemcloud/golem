@@ -22,6 +22,7 @@ use crate::base_model::authority::{
 };
 use crate::base_model::caller::write_string;
 use crate::base_model::environment::EnvironmentName;
+use crate::base_model::sealed_id::{SealedId, SealedIdKind};
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, OplogIndex, PromiseId};
 use std::fmt::{Display, Formatter};
@@ -218,10 +219,11 @@ impl FromStr for OwnerPattern {
 
 impl OwnerPattern {
     /// Reads an exact entity ID only in a class that governs such entities: an invocation ID in
-    /// `invocation`; a card ID, a promise ID or an invocation ID in `card`; a promise ID in
-    /// `promise`; and an opaque ID in `webhook`, `artifact` and `package`. `card` takes no opaque
-    /// ID, because it could not tell a webhook or an artifact from any other text. Other owners
-    /// use the shared selector grammar, which reads an issued agent ID first.
+    /// `invocation`; a card ID, a promise ID, an invocation ID or a sealed webhook ID in `card`; a
+    /// promise ID in `promise`; and an opaque ID in `webhook`, `artifact` and `package`. `card`
+    /// takes no other opaque ID, because it could not tell an artifact or a 1.6 name from any
+    /// other text. A sealed webhook ID is recognized by its form alone, without its key. Other
+    /// owners use the shared selector grammar, which reads an issued agent ID first.
     pub fn parse_for_class(class: Class, text: &str) -> Result<Self, ParseError> {
         if let Ok(owner) = text.parse() {
             return Ok(owner);
@@ -229,7 +231,10 @@ impl OwnerPattern {
         let entity = match class {
             Class::Invocation => is_invocation_id(text),
             Class::Card => {
-                text.parse::<CardId>().is_ok() || is_promise_id(text) || is_invocation_id(text)
+                text.parse::<CardId>().is_ok()
+                    || is_promise_id(text)
+                    || is_invocation_id(text)
+                    || SealedId::is_well_formed(SealedIdKind::Webhook, text)
             }
             Class::Promise => is_promise_id(text),
             Class::Webhook | Class::Artifact | Class::Package => {
