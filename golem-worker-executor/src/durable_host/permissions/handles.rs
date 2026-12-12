@@ -230,25 +230,108 @@ pub(super) fn permission_card_scope_card<Ctx: WorkerCtx>(
         .map(|(card, invocation_key)| (card.clone(), invocation_key.cloned())))
 }
 
-pub(crate) fn resolve_invocation_scope_card<Ctx: WorkerCtx>(
+/// The scope card that an `invoke-and-await` call lends, as the import reads it from its handle
+/// when it is called. Only a handle that is invalid or names no scope card is refused here; that
+/// depends on the resource table alone, so live execution and replay refuse the same calls before
+/// any `Start`. Everything else about the lend is decided by [`decide_scope_card_lend`] and
+/// recorded in the call's `Start`.
+pub(crate) struct LentScopeHandle {
+    rep: u32,
+    card: ScopeCard,
+    owner_invocation_key: Option<golem_common::model::InvocationId>,
+    lineage_of_child: BTreeSet<CardId>,
+}
+
+impl LentScopeHandle {
+    pub(crate) fn capture<Ctx: WorkerCtx>(
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        handle: &Resource<PermissionCardHandleRep>,
+    ) -> Result<Self, String> {
+        let scope_card = permission_card_scope_card(ctx, handle)
+            .map_err(|error| format!("invalid permission-card handle: {error}"))?;
+        let Some((card, owner_invocation_key)) = scope_card else {
+            return Err("the scope-card argument must be a scope card".to_string());
+        };
+        let lineage_of_child = permission_card_scope_lineage_of_child(ctx, handle)
+            .map_err(|error| format!("invalid permission-card handle: {error}"))?;
+        Ok(Self {
+            rep: handle.rep(),
+            card,
+            owner_invocation_key,
+            lineage_of_child,
+        })
+    }
+
+    pub(crate) fn card(&self) -> &ScopeCard {
+        &self.card
+    }
+}
+
+/// Decides whether the running call may lend the scope card of `lent`. Only a live call decides,
+/// at a synchronized card-event boundary; its `Start` records a refusal as its denial and an
+/// allowed lend as the lent card, so replay and repair take the outcome from the `Start` and
+/// never read the handle's state. The lend is refused when the call is not attributed to the
+/// invocation that holds the handle (a retired handle is held by none), when the export return of
+/// that invocation hid the card, or when a root of the card is revoked in the owner's wallet or
+/// expired.
+pub(crate) fn decide_scope_card_lend<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
-    handle: &Resource<PermissionCardHandleRep>,
-) -> Result<ScopeCard, String> {
+    lent: &LentScopeHandle,
+) -> Result<(), String> {
     let invocation_key = ctx
         .state
         .get_current_idempotency_key()
         .ok_or_else(|| "scope cards require an active invocation".to_string())?;
-    let scope_card = permission_card_scope_card(ctx, handle)
-        .map_err(|error| format!("invalid permission-card handle: {error}"))?;
-    let card = resolve_owned_scope_card(scope_card, &invocation_key)?;
-    let lineage = permission_card_scope_lineage_of_child(ctx, handle)
-        .map_err(|error| format!("invalid permission-card handle: {error}"))?;
+    let owner = current_scope_owner(
+        ctx,
+        lent.rep,
+        lent.card.scope_card_id,
+        lent.owner_invocation_key,
+    );
+    let card = resolve_owned_scope_card(Some((lent.card.clone(), owner)), &invocation_key)?;
     refuse_cut_off_scope_card(
         card.scope_card_id,
-        &lineage,
+        &lent.lineage_of_child,
         ctx.state.authority().cut_off_scope_card(),
     )?;
-    Ok(card)
+    if card
+        .root_card_ids
+        .iter()
+        .any(|root_id| ctx.state.owner_revoked_card_ids.contains(root_id))
+    {
+        return Err("a root card of the scope card was revoked".to_string());
+    }
+    if card
+        .expires_at
+        .is_some_and(|expires_at| expires_at <= jiff::Timestamp::now())
+    {
+        return Err("a root card of the scope card expired".to_string());
+    }
+    Ok(())
+}
+
+/// The invocation that owns a scope-card handle when a decision is made: the handle's entry if
+/// the guest still holds it, or else the owner it had when the import was called.
+pub(super) fn current_scope_owner<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    rep: u32,
+    scope_card_id: CardId,
+    captured: Option<golem_common::model::InvocationId>,
+) -> Option<golem_common::model::InvocationId> {
+    let handle = Resource::<PermissionCardHandleRep>::new_borrow(rep);
+    match ctx
+        .table()
+        .get(&handle)
+        .ok()
+        .and_then(|rep| rep.downcast_ref::<PermissionCardEntry>())
+    {
+        Some(PermissionCardEntry::Scope {
+            card,
+            invocation_key,
+            ..
+        }) if card.scope_card_id == scope_card_id => *invocation_key,
+        _ => captured,
+    }
 }
 
 /// The lineage that a scope card derived from the handle inherits; see

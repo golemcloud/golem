@@ -5145,6 +5145,22 @@ template card and delivers on the transfer call. The install decision records wh
 card was in the owner wallet, and the live transfer start refuses a source card that the decision
 saw in the wallet and that has left it since. Tests: `tests/scope_cards/non_serial_imports.rs`.
 
+A lent scope card is decided in the `Start` of the `invoke-and-await` call that lends it. Whether
+a scope-card handle is held or retired follows card-event boundaries, and live execution and
+replay reach those at different points, so no guest-visible outcome may be read from that state
+outside a recorded call. Before any `Start`, the call refuses only a handle that is invalid or
+names no scope card (`permissions::LentScopeHandle::capture`), which depends on the resource
+table alone. A live call decides the lend at a synchronized card-event boundary, together with
+its target permission (`permissions::decide_scope_card_lend`, `concurrent/call/start.rs`): it
+refuses a handle that the attributed invocation does not hold, a card that the export return
+hid, and a card with a root in the owner's revoked set or an expired root. A refusal is the
+`Start`'s denial (`denied_rpc_request`), so the call records one `Start`, one `End` and one
+marker, dispatches nothing, and the guest gets `rpc-error::denied`; an allowed lend records the
+scope card in the request. Replay and incomplete repair claim the `Start` by its identity, take
+the recorded denial or the recorded scope card (`RpcCall::lending`) and never decide again. A
+call that lends no scope card records no lend. Tests:
+`tests/scope_cards/non_serial_imports.rs::{scope_card_lend_*, scope_card_lend_after_a_sibling_revoked_its_root_is_recorded_denied}`.
+
 Source transfer progress is status state, not an oplog scan. The fold keeps
 `AgentStatusRecord::source_card_transfers` (`worker/status/fields.rs::calculate_source_card_transfers`):
 per transfer ID the first `CardDerived` (linked by its `transfer_id`), queued `TransferStarted`

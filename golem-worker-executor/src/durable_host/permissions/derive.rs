@@ -31,8 +31,8 @@ use super::{
     PolymorphicPermissionPattern, Resource, ScopeCard, ScopeDerivationParent,
     SerializablePermissionError, StoredCard, Uuid, WalletDerivationParent, WorkerCtx,
     WorkerExecutorError, agent_delegation_surface_from_wallet, anyhow,
-    caller_monomorphization_context, derive_expires_at, ensure_card_permission,
-    ensure_card_permission_in_surface, monomorphize_card_for_agent,
+    caller_monomorphization_context, current_scope_owner, derive_expires_at,
+    ensure_card_permission, ensure_card_permission_in_surface, monomorphize_card_for_agent,
     parse_polymorphic_permission_fields, permission_card_envelope, permission_error_from_algebra,
     permission_error_from_parse, permission_error_from_serializable,
     permission_error_to_serializable, permissions_derive, permissions_types,
@@ -530,30 +530,6 @@ impl ScopeParentHandle {
             Self::Invalid(_) | Self::Persistent { .. } => BTreeSet::new(),
         }
     }
-
-    /// The invocation that owns a scope parent when the derivation decides: the handle's entry
-    /// if the guest still holds it, or else the owner it had when the import was called.
-    fn current_scope_owner<Ctx: WorkerCtx>(
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        rep: u32,
-        scope_card_id: CardId,
-        captured: Option<golem_common::model::InvocationId>,
-    ) -> Option<golem_common::model::InvocationId> {
-        let handle = Resource::<PermissionCardHandleRep>::new_borrow(rep);
-        match ctx
-            .table()
-            .get(&handle)
-            .ok()
-            .and_then(|rep| rep.downcast_ref::<PermissionCardEntry>())
-        {
-            Some(PermissionCardEntry::Scope {
-                card,
-                invocation_key,
-                ..
-            }) if card.scope_card_id == scope_card_id => *invocation_key,
-            _ => captured,
-        }
-    }
 }
 
 /// Decides whether a `derive-scope` parent is usable in the invocation `invocation_key`, after
@@ -574,12 +550,7 @@ pub(super) fn decide_scope_derivation_parent<Ctx: WorkerCtx>(
             owner_invocation_key,
             lineage_of_child,
         } => {
-            let owner = ScopeParentHandle::current_scope_owner(
-                ctx,
-                *rep,
-                card.scope_card_id,
-                *owner_invocation_key,
-            );
+            let owner = current_scope_owner(ctx, *rep, card.scope_card_id, *owner_invocation_key);
             if owner.as_ref() != Some(invocation_key) {
                 DecidedScopeParent::Refused(SerializablePermissionError::NotPermitted(
                     "scope-card parent is not valid in this invocation".to_string(),

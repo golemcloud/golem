@@ -134,6 +134,16 @@ not persist a separate invocation, result, or alias; only the miss owner follows
 admission. A trigger returns a handle that observes its invocation by ID, so it admits with
 `requires_own_record`, which skips the cache hit and keeps the read-only classification. Ephemeral targets are fail-stop; do not build resumption for them.
 
+An `invoke-and-await` call that lends a scope card records the lend's outcome in its own `Start`.
+Before any `Start`, the call refuses only a handle that is invalid or names no scope card; that
+depends on the resource table alone. A live call decides the lend with its target permission,
+at a synchronized card-event boundary (`permissions::decide_scope_card_lend`): it refuses a
+handle that the attributed invocation does not hold (a retired handle is held by none), a card
+that the export return hid, and a card with a revoked or expired root. A refusal is the
+`Start`'s denial, so the call has one `Start`, one `End` and one marker and dispatches nothing;
+an allowed lend records the scope card in the request. Replay and repair take the outcome and
+the lent card from the claimed `Start` and never read the handle's held or retired state.
+
 Owned asynchronous RPC operations register with the owner's suspension coordinator when the
 operation starts, including before the guest consumes the result. Their passive remote waits can
 qualify after `rpc_suspend_after`, but every owner participant must also be eligible and

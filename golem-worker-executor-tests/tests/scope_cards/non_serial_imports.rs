@@ -33,6 +33,7 @@ const REVOKE_PERSIST: &str = "golem::permissions::revoke::persist-revoked-cards"
 const INSTALL_DECISION: &str = "golem::permissions::wallet::install-card-decision";
 const INSTALL_TRANSFER: &str = "golem::permissions::wallet::install-card-transfer";
 const WALL_CLOCK_NOW: &str = "wall_clock::now";
+const INVOKE_AND_AWAIT: &str = "golem::rpc::wasm-rpc::invoke_and_await";
 const METHOD: &str = "permission_import_with_progress";
 
 macro_rules! permission_import_test {
@@ -215,6 +216,52 @@ permission_import_test!(
     "install-wallet"
 );
 
+permission_import_test!(scope_card_lend_allowed_live, "live", "lend");
+permission_import_test!(
+    scope_card_lend_allowed_pending_restart,
+    "pending-restart",
+    "lend"
+);
+permission_import_test!(
+    scope_card_lend_allowed_completed_restart,
+    "completed-restart",
+    "lend"
+);
+permission_import_test!(scope_card_lend_allowed_dropped, "dropped", "lend");
+permission_import_test!(scope_card_lend_allowed_lost_end, "lost-end", "lend");
+
+permission_import_test!(scope_card_lend_denied_live, "live", "lend-denied");
+permission_import_test!(
+    scope_card_lend_denied_pending_restart,
+    "pending-restart",
+    "lend-denied"
+);
+permission_import_test!(
+    scope_card_lend_denied_completed_restart,
+    "completed-restart",
+    "lend-denied"
+);
+permission_import_test!(scope_card_lend_denied_dropped, "dropped", "lend-denied");
+permission_import_test!(scope_card_lend_denied_lost_end, "lost-end", "lend-denied");
+
+/// Asserts that the single `invoke-and-await` call lends a scope card, and that its `Start`
+/// records the lend's outcome: a denial for a refused lend, none for an allowed one.
+#[track_caller]
+fn assert_lend_start(history: &[PublicOplogEntryWithIndex], denied: bool) {
+    let starts = history.starts_of(INVOKE_AND_AWAIT);
+    assert_eq!(starts.len(), 1, "{}", history.describe());
+    let PublicOplogEntry::Start(start) = &starts[0].entry else {
+        unreachable!()
+    };
+    assert_eq!(
+        start.denial.is_some(),
+        denied,
+        "the lend's outcome recorded in its Start ({:?}):\n{}",
+        start.denial,
+        history.describe()
+    );
+}
+
 /// Asserts the `Start`, `End` and completion markers of the calls of `function`: exactly
 /// `starts` calls, each with one `End` and no cancellation. The last call gets the guest
 /// completion when `terminal` is true; every other call settles without a marker.
@@ -289,6 +336,8 @@ async fn permission_import_scenario(
         "revoke" => &["derive", "revoke"],
         "install" | "install-decision" => &["derive", "install"],
         "install-wallet" => &["install"],
+        "lend" => &["derive"],
+        "lend-denied" => &["derive", "revoke"],
         _ => &[],
     };
     let component = executor
@@ -317,9 +366,10 @@ async fn permission_import_scenario(
         .len();
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
-    if import == "install-wallet" {
+    if matches!(import, "install-wallet" | "lend-denied") {
         // A concrete card in the wallet, which the install transfers to the agent itself: the
         // transfer start checks that the card the decision saw in the wallet is still there.
+        // `lend-denied` derives a scope card from it and revokes it before the lend.
         let card = StoredCard::Concrete(Card {
             card_id: CardId::new(),
             parent_ids: Vec::new(),
@@ -347,6 +397,20 @@ async fn permission_import_scenario(
     // the import measures that cost, so the restart after it can show that replay of the
     // completed import adds no check of its own.
     let (executor, recovery_checks) = if replaying {
+        if import == "lend-denied" {
+            // The queued wallet card arrives at the next card-event boundary, which checks it at
+            // the card service. It must arrive before the measured restart, so that the
+            // measurement holds only the recovery's own checks.
+            executor
+                .invoke_and_await_agent_by_id(
+                    &component,
+                    &worker,
+                    None,
+                    "read_total",
+                    data_value!(),
+                )
+                .await?;
+        }
         executor
             .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
             .await?;
@@ -420,6 +484,10 @@ async fn permission_import_scenario(
             HostFunctionName::GolemPermissionsInstallDecision,
             INSTALL_DECISION,
         ),
+        "lend" | "lend-denied" => (
+            HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
+            INVOKE_AND_AWAIT,
+        ),
         _ => unreachable!(),
     };
     let expected = match import {
@@ -432,6 +500,8 @@ async fn permission_import_scenario(
         "derive-scope" => "scope".to_string(),
         "revoke" => "revoked 1".to_string(),
         "install" | "install-decision" | "install-wallet" => "installed".to_string(),
+        "lend" => "lent".to_string(),
+        "lend-denied" => "denied".to_string(),
         _ => unreachable!(),
     };
     let cards_created_before = authority.create_card_count();
@@ -440,6 +510,7 @@ async fn permission_import_scenario(
 
     let (entered, release) =
         executor.gate_next_oplog_function_end(&worker.agent_id, held, losing_end);
+    let mut release = Some(release);
     let mut output = executor.make_worker_log_event_stream(&worker).await?;
     let key = IdempotencyKey::fresh();
     let args = data_value!(cancel.clone(), guest_import.to_string());
@@ -511,6 +582,12 @@ async fn permission_import_scenario(
         assert_calls(&admitted, CARD_LIVENESS_FUNCTION, 1, None);
         assert_calls(&admitted, INSTALL_DECISION, 1, None);
     }
+    if matches!(import, "lend" | "lend-denied") {
+        // The lend is decided when the call starts: its `Start` holds the outcome before the
+        // call's `End` exists.
+        assert_lend_start(&admitted, import == "lend-denied");
+        assert_calls(&admitted, DERIVE_SCOPE_DECISION, 1, None);
+    }
 
     assert_eq!(
         within(
@@ -536,6 +613,14 @@ async fn permission_import_scenario(
         output
             .wait_for_stdout("permission import future dropped\n", GATE_TIMEOUT)
             .await?;
+        if matches!(import, "lend" | "lend-denied") {
+            // `invoke-and-await` runs in the import's own subtask, not in a retained task. The
+            // guest dropped it while its `End` append was in flight, so the invocation settles
+            // only after that append: release it first.
+            if let Some(release) = release.take() {
+                let _ = release.send(());
+            }
+        }
         let result: Option<String> = within(
             GATE_TIMEOUT,
             "a dropped import returns before its retained call ends",
@@ -558,7 +643,9 @@ async fn permission_import_scenario(
     } else {
         executor
     };
-    let _ = release.send(());
+    if let Some(release) = release.take() {
+        let _ = release.send(());
+    }
     let result: Option<String> = within(
         GATE_TIMEOUT,
         "the permission import result",
@@ -750,6 +837,23 @@ async fn permission_import_scenario(
                 history.describe()
             );
         }
+        "lend" | "lend-denied" => {
+            let denied = import == "lend-denied";
+            recorded.extend(assert_calls(&history, SELF_WALLET, 1, Some(false)));
+            recorded.extend(assert_calls(&history, DERIVE_SCOPE_DECISION, 1, None));
+            recorded.extend(assert_calls(
+                &history,
+                CARD_LIVENESS_FUNCTION,
+                1,
+                Some(false),
+            ));
+            if denied {
+                recorded.extend(assert_calls(&history, REVOKE_PERSIST, 1, Some(false)));
+            }
+            recorded.extend(assert_calls(&history, INVOKE_AND_AWAIT, 1, terminal));
+            assert_lend_start(&history, denied);
+            assert_in_order(&history, &[DERIVE_SCOPE_DECISION, INVOKE_AND_AWAIT]);
+        }
         _ => unreachable!(),
     }
     let (derivations, revocations) = match import {
@@ -757,6 +861,7 @@ async fn permission_import_scenario(
             (1, 0)
         }
         "revoke" => (1, 1),
+        "lend-denied" => (0, 1),
         _ => (0, 0),
     };
     assert_eq!(
@@ -1022,6 +1127,20 @@ async fn derive_scope_root_revoked_before_delivery(
     OplogShape::of(&history).assert_settled();
     let decisions = history.starts_of(DERIVE_SCOPE_DECISION);
     assert_eq!(decisions.len(), 2, "{}", history.describe());
+    // The handle reached the guest retired, so the lend is refused because the invocation does
+    // not hold the handle, before the revoked root of its card is considered.
+    assert_lend_start(&history, true);
+    let PublicOplogEntry::Start(lend) = &history.starts_of(INVOKE_AND_AWAIT)[0].entry else {
+        unreachable!()
+    };
+    assert!(
+        lend.denial
+            .as_deref()
+            .is_some_and(|denial| denial.contains("handle is not valid in this invocation")),
+        "the lend of the retired handle records its refusal ({:?}):\n{}",
+        lend.denial,
+        history.describe()
+    );
 
     let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
@@ -1046,6 +1165,325 @@ async fn derive_scope_root_revoked_before_delivery(
         replayed_history.starts_of(DERIVE_SCOPE_DECISION),
         decisions,
         "replay must not decide again"
+    );
+    Ok(())
+}
+
+/// Where [`lend_after_root_revocation`] holds the `derive-scope-revoked` call while a sibling
+/// invocation's card-event boundary revokes the wallet root of the lent scope card.
+enum LendHold {
+    /// The `End` of the `upsert` call that binds the lending target. The scope handle was
+    /// delivered held, and replay retires it before the lend.
+    UpsertEnd,
+    /// The `End` of the `get-by-id` call right before the lend. Replay retires the handle only
+    /// at the lend's own `Start`.
+    GetByIdEnd,
+    /// The lend itself, after it was decided and before its `Start` is appended.
+    LendBeforeStart,
+}
+
+/// What [`lend_after_root_revocation`] observed live: the call's result and the `Start` of its
+/// lend.
+struct LendOutcome {
+    result: String,
+    lend_start: PublicOplogEntryWithIndex,
+}
+
+/// Runs `derive-scope-revoked`: the call derives a scope card from a wallet card, lends it in an
+/// `invoke-and-await` call and then uses it as a `derive-scope` parent. A sibling invocation's
+/// card-event boundary revokes the wallet card at the hold point. Returns the live result and
+/// the `invoke-and-await` `Start`, after it checked that a restart replays the call to the same
+/// result without a new `Start`, a new decision or a stall.
+async fn lend_after_root_revocation(
+    hold: LendHold,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<LendOutcome> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .unique()
+        .grant(
+            "SharedTally",
+            [parse_polymorphic_permission("card(*) @ * : derive : *").expect("valid card grant")],
+        )
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let card = StoredCard::Concrete(Card {
+        card_id: CardId::new(),
+        parent_ids: Vec::new(),
+        lower_positive: vec![
+            parse_permission_fields("config", "*/*/*/*/*", "*", "read", "*")
+                .expect("valid card grant"),
+        ],
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        created_at: jiff::Timestamp::now(),
+        expires_at: None,
+        system_card: false,
+        managed_by: None,
+    });
+    let root = card.card_id();
+    authority.add_card(card.clone());
+    executor.queue_card_install(&worker.agent_id, card).await?;
+
+    let (end_gate, mut start_gate) = match hold {
+        LendHold::UpsertEnd => (
+            Some(executor.gate_next_oplog_function_end(
+                &worker.agent_id,
+                HostFunctionName::GolemRpcWasmRpcUpsert,
+                false,
+            )),
+            None,
+        ),
+        LendHold::GetByIdEnd => (
+            Some(executor.gate_next_oplog_function_end(
+                &worker.agent_id,
+                HostFunctionName::GolemRpcWasmRpcGetById,
+                false,
+            )),
+            None,
+        ),
+        LendHold::LendBeforeStart => (
+            None,
+            Some(executor.gate_next_replay_access_admission(
+                &worker.agent_id,
+                "invoke_and_await",
+                golem_worker_executor_test_utils::ReplayAdmissionStage::BeforeLiveStart,
+            )),
+        ),
+    };
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    let key = IdempotencyKey::fresh();
+    let args = data_value!(
+        Option::<PromiseId>::None,
+        "derive-scope-revoked".to_string()
+    );
+    let invocation = executor
+        .invocation(&component, METHOD)
+        .on_agent(&worker)
+        .with_component_id()
+        .input(args.clone())?
+        .idempotency_key(&key)
+        .with_request_key()
+        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
+        .build()?;
+    executor.invoke_agent_session(invocation).await?;
+    let release = match (end_gate, &mut start_gate) {
+        (Some((entered, release)), _) => {
+            within(GATE_TIMEOUT, "the held call reaches its End", entered).await??;
+            Some(release)
+        }
+        (None, Some(gate)) => {
+            within(
+                GATE_TIMEOUT,
+                "the lend is decided and waits before its Start",
+                gate.entered(),
+            )
+            .await?;
+            None
+        }
+        (None, None) => unreachable!(),
+    };
+    output
+        .wait_for_stdout("permission import sibling task progressed\n", GATE_TIMEOUT)
+        .await?;
+    executor
+        .queue_card_revocation(&worker.agent_id, root)
+        .await?;
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "a sibling invocation applies the revocation while the call is held",
+            executor.invoke_and_await_agent_by_id(
+                &component,
+                &worker,
+                None,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 17u64),
+            ),
+        )
+        .await??
+        .into_typed::<u64>()?,
+        17u64
+    );
+    executor.commit_oplog(&worker.agent_id).await?;
+    let revoked = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(
+        revoked.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::CardRevokedCascade(params)
+                if params.revoked_card_ids.contains(&root))),
+        "the sibling boundary must apply the revocation:\n{}",
+        revoked.describe()
+    );
+    assert!(
+        revoked.starts_of(INVOKE_AND_AWAIT).is_empty(),
+        "the lend has no Start yet:\n{}",
+        revoked.describe()
+    );
+    match (release, start_gate) {
+        (Some(release), _) => {
+            let _ = release.send(());
+        }
+        (None, Some(gate)) => gate.release(),
+        (None, None) => unreachable!(),
+    }
+    let result: Option<String> = within(
+        GATE_TIMEOUT,
+        "the derive-scope-revoked result",
+        executor.invoke_and_await_agent_by_id(
+            &component,
+            &worker,
+            Some(&key),
+            METHOD,
+            args.clone(),
+        ),
+    )
+    .await??
+    .into_typed()?;
+    let result = result.expect("the call is not dropped");
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&history).assert_settled();
+    let lend = assert_calls(&history, INVOKE_AND_AWAIT, 1, Some(false));
+    let decisions = history.starts_of(DERIVE_SCOPE_DECISION);
+    assert_eq!(decisions.len(), 2, "{}", history.describe());
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "the agent recovers",
+            executor.invoke_and_await_agent_by_id(
+                &component,
+                &worker,
+                None,
+                "read_total",
+                data_value!()
+            ),
+        )
+        .await??
+        .into_typed::<u64>()?,
+        17,
+        "replay of the lend and of its recorded outcome must not diverge"
+    );
+    let replayed: Option<String> = within(
+        GATE_TIMEOUT,
+        "the replayed result",
+        executor.invoke_and_await_agent_by_id(&component, &worker, Some(&key), METHOD, args),
+    )
+    .await??
+    .into_typed()?;
+    assert_eq!(replayed.as_deref(), Some(result.as_str()));
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let replayed_history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&replayed_history).assert_settled();
+    assert_eq!(
+        replayed_history.starts_of(INVOKE_AND_AWAIT),
+        history.starts_of(INVOKE_AND_AWAIT),
+        "replay must not start the lend again"
+    );
+    assert_eq!(
+        replayed_history.starts_of(DERIVE_SCOPE_DECISION),
+        decisions,
+        "replay must not decide again"
+    );
+    let before = history.call(lend[0].oplog_index);
+    let after = replayed_history.call(lend[0].oplog_index);
+    assert_eq!(
+        (after.ends, after.deliveries, after.discards),
+        (before.ends, before.deliveries, before.discards),
+        "replay must not add an End or a marker to the lend"
+    );
+    Ok(LendOutcome {
+        result,
+        lend_start: lend[0].clone(),
+    })
+}
+
+/// A sibling invocation's boundary revokes the wallet root of a scope card after the card's
+/// handle was delivered held. The lend that follows is decided at its own synchronized boundary:
+/// it is refused, and its `Start` records the refusal as its denial, so replay returns the
+/// recorded denial instead of deciding from the replayed handle.
+#[test]
+#[timeout("180s")]
+async fn scope_card_lend_after_a_sibling_revoked_its_root_is_recorded_denied(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let LendOutcome { result, lend_start } =
+        lend_after_root_revocation(LendHold::UpsertEnd, last_unique_id, deps, guest).await?;
+    assert_eq!(result, "not-permitted denied");
+    let PublicOplogEntry::Start(start) = &lend_start.entry else {
+        unreachable!()
+    };
+    assert_eq!(
+        start.denial.as_deref(),
+        Some("a root card of the scope card was revoked")
+    );
+    Ok(())
+}
+
+/// The revocation lands right before the lend. Replay retires the scope handle only at the
+/// lend's own `Start`, so the replayed handle would still allow the lend when the call reads it;
+/// the recorded denial is what replay returns.
+#[test]
+#[timeout("180s")]
+async fn scope_card_lend_denial_replays_while_the_replayed_handle_is_held(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let LendOutcome { result, lend_start } =
+        lend_after_root_revocation(LendHold::GetByIdEnd, last_unique_id, deps, guest).await?;
+    assert_eq!(result, "not-permitted denied");
+    let PublicOplogEntry::Start(start) = &lend_start.entry else {
+        unreachable!()
+    };
+    assert_eq!(
+        start.denial.as_deref(),
+        Some("a root card of the scope card was revoked")
+    );
+    Ok(())
+}
+
+/// The lend is decided while its scope card's root is live, and the root is revoked before the
+/// lend's `Start`. The `Start` records the allowed lend with its scope card. Replay retires the
+/// scope handle before it reaches the lend, and still replays the recorded allowed lend.
+#[test]
+#[timeout("180s")]
+async fn scope_card_lend_allowed_replays_while_the_replayed_handle_is_retired(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let LendOutcome { result, lend_start } =
+        lend_after_root_revocation(LendHold::LendBeforeStart, last_unique_id, deps, guest).await?;
+    // The handle is retired once the revocation is applied, so the later `derive-scope` refuses
+    // it as a parent; what the callee answers is the recorded result of the allowed lend.
+    assert!(result.starts_with("not-permitted "), "{result}");
+    let PublicOplogEntry::Start(start) = &lend_start.entry else {
+        unreachable!()
+    };
+    assert_eq!(
+        start.denial, None,
+        "the lend was allowed when it was decided"
     );
     Ok(())
 }

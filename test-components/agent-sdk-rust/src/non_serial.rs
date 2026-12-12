@@ -429,6 +429,27 @@ pub trait SharedTally {
     async fn write_across_release(&self, release: PromiseId, name: String, n: u64) -> Vec<u64>;
 }
 
+/// Lends `scope` to the callee of one awaited call of a `SharedTally` agent: `lent` when the
+/// call ran, `denied` when the lend was refused.
+async fn lend_scope_card(scope: &golem_rust::permissions::ScopeCard) -> String {
+    let target = SharedTallyClient::upsert("permission-lend-target".to_string())
+        .await
+        .agent_id()
+        .await
+        .expect("the lending target has an agent ID");
+    match SharedTallyReaderClient::get_by_id(&target)
+        .await
+        .expect("bind the lending target")
+        .with_scope_card(scope)
+        .read_total()
+        .await
+    {
+        Ok(_) => "lent".to_string(),
+        Err(golem_rust::GolemReflectError::Denied(_)) => "denied".to_string(),
+        Err(error) => format!("{error:?}"),
+    }
+}
+
 fn filesystem_root() -> golem_rust::wasip3::filesystem::types::Descriptor {
     golem_rust::wasip3::filesystem::preopens::get_directories()
         .into_iter()
@@ -748,7 +769,7 @@ impl SharedTally for SharedTallyImpl {
             self, Bounds, Holder, PatternGrant, PermissionError, PersistentCard, WalletCard,
         };
         let template = match import.as_str() {
-            "card-id" | "inspect" | "derive" | "derive-scope" => Some(
+            "card-id" | "inspect" | "derive" | "derive-scope" | "lend" => Some(
                 permissions::wallet()
                     .await
                     .into_iter()
@@ -769,7 +790,7 @@ impl SharedTally for SharedTallyImpl {
             _ => Bounds::default(),
         };
         let wallet_card = match import.as_str() {
-            "install-wallet" | "derive-scope-revoked" => Some(
+            "install-wallet" | "derive-scope-revoked" | "lend-denied" => Some(
                 permissions::wallet()
                     .await
                     .into_iter()
@@ -858,6 +879,9 @@ impl SharedTally for SharedTallyImpl {
                         match permissions::derive_scope(&[parent.into()], &Bounds::default()).await
                         {
                             Ok(scope) => {
+                                // The lend comes first, so its outcome depends on no later
+                                // boundary of this call.
+                                let lent = lend_scope_card(&scope).await;
                                 let as_parent = match permissions::derive_scope(
                                     &[(&scope).into()],
                                     &Bounds::default(),
@@ -870,27 +894,28 @@ impl SharedTally for SharedTallyImpl {
                                     }
                                     Err(error) => format!("{error:?}"),
                                 };
-                                let target =
-                                    SharedTallyClient::upsert("permission-lend-target".to_string())
-                                        .await
-                                        .agent_id()
-                                        .await
-                                        .expect("the lending target has an agent ID");
-                                let lent = match SharedTallyReaderClient::get_by_id(&target)
-                                    .await
-                                    .expect("bind the lending target")
-                                    .with_scope_card(&scope)
-                                    .read_total()
-                                    .await
-                                {
-                                    Ok(_) => "lent".to_string(),
-                                    Err(golem_rust::GolemReflectError::Denied(_)) => {
-                                        "denied".to_string()
-                                    }
-                                    Err(error) => format!("{error:?}"),
-                                };
                                 format!("{as_parent} {lent}")
                             }
+                            Err(error) => format!("{error:?}"),
+                        }
+                    }
+                    "lend" => match permissions::derive_scope(
+                        &[template.as_ref().expect("template card").into()],
+                        &Bounds::default(),
+                    )
+                    .await
+                    {
+                        Ok(scope) => lend_scope_card(&scope).await,
+                        Err(error) => format!("{error:?}"),
+                    },
+                    "lend-denied" => {
+                        let root = wallet_card.expect("wallet card");
+                        match permissions::derive_scope(&[(&root).into()], &Bounds::default()).await
+                        {
+                            Ok(scope) => match root.revoke().await {
+                                Ok(_) => lend_scope_card(&scope).await,
+                                Err(error) => format!("{error:?}"),
+                            },
                             Err(error) => format!("{error:?}"),
                         }
                     }

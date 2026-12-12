@@ -451,6 +451,9 @@ pub(crate) type PermissionDecision =
 pub(crate) struct AccessPermissionCheck {
     targets: PermissionTargets,
     describe_denial: Option<Box<dyn FnOnce(String) -> String + Send + Sync>>,
+    /// The scope card that the call lends. A live call decides the lend at a synchronized
+    /// card-event boundary before it authorizes its targets, and records a refusal as its denial.
+    lend: Option<crate::durable_host::permissions::LentScopeHandle>,
     decision: oneshot::Sender<Option<Result<LiveAuthorizationPermit, String>>>,
 }
 
@@ -467,6 +470,7 @@ impl AccessPermissionCheck {
             Self {
                 targets,
                 describe_denial: None,
+                lend: None,
                 decision,
             },
             receive,
@@ -480,6 +484,16 @@ impl AccessPermissionCheck {
         describe: impl FnOnce(String) -> String + Send + Sync + 'static,
     ) -> Self {
         self.describe_denial = Some(Box::new(describe));
+        self
+    }
+
+    /// Makes the live decision also decide the lend of `lent`; see
+    /// [`crate::durable_host::permissions::decide_scope_card_lend`].
+    pub(crate) fn lending(
+        mut self,
+        lent: Option<crate::durable_host::permissions::LentScopeHandle>,
+    ) -> Self {
+        self.lend = lent;
         self
     }
 }
