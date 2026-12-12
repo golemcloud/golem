@@ -2040,42 +2040,34 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
     }
 }
 
-impl<Ctx: WorkerCtx> InvocationContextManagement for DurableWorkerCtx<Ctx> {
-    fn remove_span(&mut self, span_id: &SpanId) -> Result<(), WorkerExecutorError> {
-        if &self.state.invocation_state().current_span_id == span_id {
+impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    /// Removes `span_id` from the invocation context of `owner`, the invocation that started it.
+    pub(crate) fn remove_span_of(&mut self, owner: attribution::InvocationKey, span_id: &SpanId) {
+        let state = self.state.invocation_state_of(owner);
+        if &state.current_span_id == span_id {
             // Walk up to the parent if it still exists in the invocation context;
             // otherwise fall back to the root.
-            let parent_id = self
-                .state
-                .invocation_state()
-                .invocation_context
+            let context = &state.invocation_context;
+            let current_span_id = context
                 .get(span_id)
                 .ok()
-                .and_then(|span| span.parent().map(|p| p.span_id().clone()));
-
-            self.state.invocation_state_mut().current_span_id = parent_id
-                .filter(|id| {
-                    self.state
-                        .invocation_state()
-                        .invocation_context
-                        .get(id)
-                        .is_ok()
-                })
-                .unwrap_or_else(|| {
-                    self.state
-                        .invocation_state()
-                        .invocation_context
-                        .root
-                        .span_id()
-                        .clone()
-                });
+                .and_then(|span| span.parent().map(|p| p.span_id().clone()))
+                .filter(|id| context.get(id).is_ok())
+                .unwrap_or_else(|| context.root.span_id().clone());
+            self.state.invocation_state_of_mut(owner).current_span_id = current_span_id;
         }
         let _ = self
             .state
-            .invocation_state_mut()
+            .invocation_state_of_mut(owner)
             .invocation_context
-            .finish_span(span_id)
-            .map_err(WorkerExecutorError::runtime);
+            .finish_span(span_id);
+    }
+}
+
+impl<Ctx: WorkerCtx> InvocationContextManagement for DurableWorkerCtx<Ctx> {
+    fn remove_span(&mut self, span_id: &SpanId) -> Result<(), WorkerExecutorError> {
+        let owner = self.state.attributed_key();
+        self.remove_span_of(owner, span_id);
         Ok(())
     }
 

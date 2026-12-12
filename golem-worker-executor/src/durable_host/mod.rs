@@ -1901,6 +1901,23 @@ impl PrivateDurableWorkerState {
         self.invocations.get_mut(attributed)
     }
 
+    /// The execution state that code attributed to `key` reads: the entry of `key` while it is
+    /// open. A resource that an invocation created, such as a span, belongs to that entry, also
+    /// when the code of another invocation of an agent that is not serial uses it.
+    pub fn invocation_state_of(
+        &self,
+        key: attribution::InvocationKey,
+    ) -> &execution_state::InvocationExecutionState {
+        self.invocations.get(Some(key))
+    }
+
+    pub fn invocation_state_of_mut(
+        &mut self,
+        key: attribution::InvocationKey,
+    ) -> &mut execution_state::InvocationExecutionState {
+        self.invocations.get_mut(Some(key))
+    }
+
     /// The execution state of exactly the invocation that the calling code is attributed to,
     /// while that invocation's entry lives.
     pub fn own_invocation_state_mut(
