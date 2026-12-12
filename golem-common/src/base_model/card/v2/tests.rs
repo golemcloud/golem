@@ -15,7 +15,7 @@
 use super::*;
 use crate::base_model::authority::AgentVerb;
 use crate::base_model::caller::Pair;
-use crate::base_model::{AgentFingerprint, AgentId, OplogIndex};
+use crate::base_model::{AgentFingerprint, AgentId, InvocationId, OplogIndex};
 use goldenfile::Mint;
 use std::io::Write;
 use test_r::test;
@@ -291,6 +291,32 @@ fn typed_card_ids_locate_their_records() {
                 entry: OplogIndex::from_u64(81),
             },
             "card_n_aebqaaaaa4aabaaaqaaaaaaaaaabgaaaaaaaaaaaaaaaaaaaaaaaajiaaaaaaaaaabiq",
+        ),
+        (
+            "card_l_",
+            CardId::Lent {
+                invocation: InvocationRef::Agent {
+                    agent_id: AgentId::from_parts(7, 19),
+                    fingerprint: AgentFingerprint(Uuid::from_u128(37)),
+                    invocation_id: InvocationId(Uuid::from_u128(41)),
+                },
+                ordinal: 2,
+            },
+            "card_l_aecaaaaaaadqaaeaacaaaaaaaaaaaeyaaaaaaaaaaaaaaaaaaaaaaabfaaaaaaaaaaaaaaaaaaaaaaaafeaaaaac",
+        ),
+        (
+            "card_l_",
+            CardId::Lent {
+                invocation: InvocationRef::Tool {
+                    environment_id: crate::base_model::environment::EnvironmentId(Uuid::from_u128(
+                        11,
+                    )),
+                    tool_name: crate::base_model::tool::ToolName::try_from("pdf").unwrap(),
+                    invocation_id: InvocationId(Uuid::from_u128(43)),
+                },
+                ordinal: 0,
+            },
+            "card_l_aecacaaaaaaaaaaaaaaaaaaaaaaaacyaaaaaaaaaaabxazdgaaaaaaaaaaaaaaaaaaaaaaaafmaaaaaa",
         ),
     ];
     // Each expected text encodes, by hand, the version byte, the kind byte and the fields in
