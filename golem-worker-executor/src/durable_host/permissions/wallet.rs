@@ -12,33 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::transfer::decode_recorded_value;
-use super::{
-    CallReplayOutcome, CardManagedByRuntimeDerived, CardResourcePattern, CardTransferData,
-    CardVerb, CommitLevel, DurabilityHost, DurableCallSession, DurableFunctionType,
-    DurableWorkerCtx, GolemPermissionsInstallDecision, GolemPermissionsInstallTransfer,
-    GolemPermissionsSelfVersion, GolemPermissionsSelfWallet, HasWorker, HostRequestNoInput,
-    HostResponsePermissionCardTransferComplete, HostResponsePermissionWallet,
-    HostResponsePermissionWalletVersion, NotCancellable, PermissionCardEntry,
-    PermissionCardHandleRep, PermissionCardResolver, ResolvedCall, Resource, ScopeCard, StoredCard,
-    WorkerCtx, anyhow, decide_install, derive_error_to_permission_error, durable_now,
-    ensure_card_permission, execute_source_card_transfer, instantiate_polymorphic_card_for_agent,
-    load_card_transfer_request, permissions_types, permissions_wallet, record_card_decision,
-    require_agent_install_target, resolve_permission_card_handle, serialize,
+use super::CardId;
+use super::decisions::record_card_decision_access;
+use super::handles::{
+    HandleCard, handle_card, invalid_handle_permission_error, resolve_permission_card_access,
+    scope_card_operation_error,
 };
+use super::operation::OperationDelivery;
+use super::transfer::{
+    decide_install_access, decode_recorded_value, execute_source_card_transfer_access,
+};
+use super::{
+    CardManagedByRuntimeDerived, CardResourcePattern, CardTransferData, CardVerb, CommitLevel,
+    DurabilityHost, DurableCallSession, DurableFunctionType, DurableWorkerCtx,
+    GolemPermissionsInstallDecision, GolemPermissionsInstallTransfer, GolemPermissionsSelfVersion,
+    GolemPermissionsSelfWallet, HasWorker, HostRequestNoInput,
+    HostResponsePermissionCardTransferComplete, HostResponsePermissionWallet,
+    HostResponsePermissionWalletVersion, InstallAgentTarget, NotCancellable, OwnedAgentId,
+    PermissionCardEntry, PermissionCardHandleRep, PermissionCardResolver, Resource, ScopeCard,
+    StoredCard, WorkerCtx, anyhow, derive_error_to_permission_error, durable_now_access,
+    ensure_card_permission, instantiate_polymorphic_card_for_agent, load_card_transfer_request,
+    permissions_types, permissions_wallet, require_agent_install_target, serialize,
+};
+use crate::durable_host::InvocationKey;
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::context::{installed_child_card_id, transfer_id};
 use crate::durable_host::call_coordinator::{
-    active_agent_wallet_cards_snapshot_initiation, with_agent_authority_at_boundary_initiation,
+    active_agent_wallet_cards_snapshot_initiation, process_pending_replay_events_access,
+    with_agent_authority_at_boundary_initiation,
 };
 use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessorContext, DeferredCallReplayOutcome, access_invocation_id,
 };
 use crate::durable_host::golem::v1x::retained_access;
-use golem_common::model::AgentId;
 use golem_common::model::oplog::OplogIndex;
+use golem_common::model::{AgentId, InvocationId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::sync::{Arc, Mutex};
 use wasmtime::component::{Accessor, HasSelf};
 
 /// Reads the wallet that a live `self-wallet` call lists. The result is recorded: replay applies
@@ -106,10 +117,23 @@ fn decode_observed_wallet(
     Ok((cards, scope_card))
 }
 
+/// Whether the handle of the lent scope card `scope_card_id`, created for the invocation
+/// `invocation_key`, is held when the guest receives it: the delivering host code is still
+/// attributed to that invocation, and the invocation is still bound to the card. A delivery that
+/// falls back to another invocation's entry, or that comes after the scope ended, creates the
+/// handle retired.
+fn scope_handle_held(
+    attributed: InvocationKey,
+    bound_scope_card_id: Option<CardId>,
+    invocation_key: golem_common::model::InvocationId,
+    scope_card_id: CardId,
+) -> bool {
+    attributed == InvocationKey::Invocation(invocation_key)
+        && bound_scope_card_id == Some(scope_card_id)
+}
+
 /// Pushes the handles of a `self-wallet` result. The lent scope card's handle belongs to
-/// `invocation_key`, the invocation the import is attributed to. It is held for that invocation
-/// only while the invocation is still bound to the card; otherwise the scope already ended, and
-/// the handle is created retired, as the end of the scope would have retired it.
+/// `invocation_key`, the invocation the import is attributed to; see [`scope_handle_held`].
 fn push_wallet_handles<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     cards: Vec<StoredCard>,
@@ -134,11 +158,15 @@ fn push_wallet_handles<Ctx: WorkerCtx>(
     if let Some(scope_card) = scope_card {
         let invocation_key = invocation_key
             .ok_or_else(|| anyhow!("an admitted scope card requires an active invocation"))?;
-        let bound = ctx
-            .state
-            .authority()
-            .bound_scope_card()
-            .is_some_and(|bound| bound.scope_card_id == scope_card.scope_card_id);
+        let bound = scope_handle_held(
+            ctx.state.attributed_key(),
+            ctx.state
+                .authority()
+                .bound_scope_card()
+                .map(|bound| bound.scope_card_id),
+            invocation_key,
+            scope_card.scope_card_id,
+        );
         let root_card_ids = scope_card.root_card_ids.clone();
         let mut entry =
             PermissionCardEntry::from_scope(scope_card, invocation_key, Default::default());
@@ -296,147 +324,295 @@ impl<U: Send + 'static, Ctx: WorkerCtx> permissions_wallet::HostWithStore<U>
             )
             .await
     }
-}
 
-impl<Ctx: WorkerCtx> permissions_wallet::Host for DurableWorkerCtx<Ctx> {
+    /// Resolves the card's liveness, decides the install in a recorded call, reads the clock for
+    /// a template card, then transfers the card in the call whose result ends the operation. The
+    /// card's handle is released when the import is called.
     async fn install_card(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         card: Resource<PermissionCardHandleRep>,
         target: permissions_types::Holder,
     ) -> anyhow::Result<Result<(), permissions_types::PermissionError>> {
-        DurabilityHost::observe_function_call(self, "golem::permissions::wallet", "install-card");
-        let result: anyhow::Result<Result<(), permissions_types::PermissionError>> = async {
-            let target = match require_agent_install_target(target) {
-                Ok(target) => target,
-                Err(error) => return Ok(Err(error)),
-            };
-            let source_card = match resolve_permission_card_handle(self, &card)
-                .await?
-                .and_then(|card| card.into_persistent("install-card"))
-            {
-                Ok(card) => card,
-                Err(error) => return Ok(Err(error)),
-            };
-            let target = match record_card_decision::<_, GolemPermissionsInstallDecision, _, _>(
-                self,
-                vec![source_card.card_id().0],
-                async |ctx| decide_install(ctx, &source_card, target).await,
-            )
-            .await?
-            {
-                Ok(target) => target,
-                Err(error) => return Ok(Err(error)),
-            };
-
-            let invocation_key = self
-                .state
-                .get_current_idempotency_key()
-                .ok_or_else(|| anyhow!("permission-card transfer requires an active invocation"))?;
-            let begun =
-                DurableCallSession::<GolemPermissionsInstallTransfer, NotCancellable>::begin(
-                    self,
-                    DurableFunctionType::WriteLocal,
+        let call_invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (card, invocation_id, invocation_key, owned_agent_id) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                DurabilityHost::observe_function_call(
+                    ctx,
+                    "golem::permissions::wallet",
+                    "install-card",
+                );
+                let held = handle_card(ctx, &card);
+                ctx.drop_permission_card_handle(card);
+                (
+                    held,
+                    ctx.attribution
+                        .resolve()
+                        .and_then(|key| key.invocation_id()),
+                    ctx.state.get_current_idempotency_key(),
+                    ctx.owned_agent_id.clone(),
                 )
-                .await?;
-            // The transfer derives from the call's own `Start` index, which live and replay
-            // agree on.
-            let created_at = match &source_card {
-                StoredCard::Concrete(_) => None,
-                StoredCard::Polymorphic(_) => Some(durable_now(self).await?),
-            };
-            let owned_agent_id = self.owned_agent_id.clone();
-            let holder = target.holder.clone();
-            let target_agent_id = target.agent_id;
-            let transfer_at = move |operation_index: OplogIndex| {
-                let (installed_card, installed_card_provenance) = match (&source_card, created_at) {
-                    (StoredCard::Polymorphic(source), Some(created_at)) => (
-                        StoredCard::Concrete(instantiate_polymorphic_card_for_agent(
-                            source,
-                            &holder,
-                            installed_child_card_id(
-                                &owned_agent_id,
-                                &invocation_key,
-                                operation_index,
-                            ),
-                            created_at,
-                        )),
-                        Some(CardManagedByRuntimeDerived {
-                            environment_id: owned_agent_id.environment_id,
-                            agent_id: owned_agent_id.agent_id,
-                            invocation_key,
-                            oplog_index: operation_index,
-                        }),
-                    ),
-                    _ => (source_card.clone(), None),
-                };
-                CardTransferData {
-                    transfer_id: transfer_id(&owned_agent_id, &invocation_key, operation_index),
-                    source_card,
-                    installed_card,
-                    installed_card_provenance,
-                    target_agent_id,
-                }
-            };
-            let mut transfer = None;
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let built = std::sync::Arc::new(std::sync::Mutex::new(None));
-                    let slot = built.clone();
-                    let handle = begun
-                        .start_live_at_index(self, move |start_index| {
-                            let transfer = transfer_at(start_index);
-                            let request = transfer
-                                .request()
-                                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-                            *slot.lock().unwrap() = Some(transfer);
-                            Ok(request)
-                        })
+            });
+        let (result, delivery) =
+            retained_access(accessor, "permission-card install", move |accessor| {
+                Box::pin(async move {
+                    let mut delivery = OperationDelivery::default();
+                    let outcome = async {
+                        let target = match require_agent_install_target(target) {
+                            Ok(target) => target,
+                            Err(error) => return anyhow::Ok(Err(error)),
+                        };
+                        let (snapshot, cached) = match card {
+                            Err(error) => {
+                                return anyhow::Ok(Err(invalid_handle_permission_error(error)));
+                            }
+                            Ok(HandleCard::Scope(_)) => {
+                                return anyhow::Ok(Err(scope_card_operation_error("install-card")));
+                            }
+                            Ok(HandleCard::Persistent { snapshot, cached }) => (snapshot, cached),
+                        };
+                        let (resolved, liveness_delivery) = resolve_permission_card_access(
+                            accessor,
+                            call_invocation_id,
+                            snapshot,
+                            cached,
+                        )
                         .await?;
-                    transfer = built.lock().unwrap().take();
-                    handle
-                }
-                ResolvedCall::Replay(handle) => handle,
-            };
-            if handle.is_live() {
-                self.public_state
-                    .worker()
-                    .commit_oplog_and_update_state(CommitLevel::Always)
-                    .await?;
-            }
-            let start_index = handle.start_index();
-
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(response) => {
-                        self.process_pending_replay_events().await?;
-                        return Ok(response.result.map_err(derive_error_to_permission_error));
-                    }
-                    CallReplayOutcome::Incomplete(live) => {
-                        handle = live;
-                        transfer = Some(CardTransferData::from_request(
-                            &self.state.owned_agent_id.agent_id,
+                        delivery.keep(liveness_delivery)?;
+                        let source_card = match resolved {
+                            Ok(card) => card,
+                            Err(error) => return anyhow::Ok(Err(error)),
+                        };
+                        let decision_source = source_card.clone();
+                        delivery.settle()?;
+                        let (decided, decision_delivery) = record_card_decision_access::<
+                            _,
+                            _,
+                            GolemPermissionsInstallDecision,
+                            InstallAgentTarget,
+                            _,
+                        >(
+                            accessor,
+                            call_invocation_id,
+                            invocation_id,
+                            vec![source_card.card_id().0],
+                            move |accessor| {
+                                Box::pin(async move {
+                                    decide_install_access(accessor, &decision_source, target).await
+                                })
+                            },
+                        )
+                        .await?;
+                        delivery.keep(decision_delivery)?;
+                        let target = match decided {
+                            Ok(target) => target,
+                            Err(error) => return anyhow::Ok(Err(error)),
+                        };
+                        // Replay and the repair of an incomplete transfer read this from the
+                        // recorded decision.
+                        let source_in_wallet = target.source_in_wallet;
+                        let invocation_key = invocation_key.ok_or_else(|| {
+                            anyhow!("permission-card transfer requires an active invocation")
+                        })?;
+                        let created_at = match &source_card {
+                            StoredCard::Concrete(_) => None,
+                            StoredCard::Polymorphic(_) => {
+                                delivery.settle()?;
+                                let (now, now_delivery) =
+                                    durable_now_access(accessor, call_invocation_id).await?;
+                                delivery.keep(now_delivery)?;
+                                Some(now)
+                            }
+                        };
+                        delivery.settle()?;
+                        let built = Arc::new(Mutex::new(None));
+                        let slot = built.clone();
+                        let transfer_owner = owned_agent_id.clone();
+                        // The transfer derives from the call's own `Start` index, which live and replay
+                        // agree on.
+                        let mut handle = DurableCallSession::<
+                            GolemPermissionsInstallTransfer,
+                            NotCancellable,
+                        >::start_access_with_options_and_indexed_request(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::WriteLocal,
+                            AccessClaimOptions {
+                                invocation_id: call_invocation_id,
+                                ..Default::default()
+                            },
+                            move |start_index| {
+                                let transfer = card_transfer_at(
+                                    source_card,
+                                    &target,
+                                    created_at,
+                                    &transfer_owner,
+                                    invocation_key,
+                                    start_index,
+                                );
+                                let request = transfer.request().map_err(|error| {
+                                    WorkerExecutorError::runtime(error.to_string())
+                                })?;
+                                *slot.lock().unwrap() = Some(transfer);
+                                Ok(request)
+                            },
+                        )
+                        .await?;
+                        let start_index = handle.start_index();
+                        let mut transfer = built.lock().unwrap().take();
+                        if handle.is_live() {
+                            let worker = with_import_access(accessor, |mut access| {
+                                access.get().public_state.worker()
+                            });
+                            worker
+                                .commit_oplog_and_update_state(CommitLevel::Always)
+                                .await?;
+                        } else {
+                            match handle
+                                .replay_access_deferred(accessor, accessor.getter())
+                                .await?
+                            {
+                                DeferredCallReplayOutcome::Replayed(response, replay_delivery) => {
+                                    delivery.keep(replay_delivery)?;
+                                    process_pending_replay_events_access(
+                                        accessor,
+                                        accessor.getter(),
+                                    )
+                                    .await?;
+                                    return anyhow::Ok(
+                                        response.result.map_err(derive_error_to_permission_error),
+                                    );
+                                }
+                                DeferredCallReplayOutcome::Incomplete(live) => {
+                                    handle = live;
+                                    let oplog = with_import_access(accessor, |mut access| {
+                                        access.get().state.oplog.clone()
+                                    });
+                                    transfer = Some(CardTransferData::from_request(
+                                        &owned_agent_id.agent_id,
+                                        start_index,
+                                        load_card_transfer_request(&oplog, start_index).await?,
+                                    )?);
+                                }
+                            }
+                        }
+                        let transfer = transfer.expect("a live transfer has its request");
+                        let result = match execute_source_card_transfer_access(
+                            accessor,
+                            &transfer,
                             start_index,
-                            load_card_transfer_request(self, start_index).await?,
-                        )?);
+                            source_in_wallet,
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(error) => return Err(handle.trap(error)),
+                        };
+                        let (response, completion) = handle
+                            .complete_access_deferred(
+                                accessor,
+                                accessor.getter(),
+                                HostResponsePermissionCardTransferComplete { result },
+                            )
+                            .await?;
+                        delivery.keep(completion)?;
+                        anyhow::Ok(response.result.map_err(derive_error_to_permission_error))
                     }
-                }
-            }
+                    .await;
+                    delivery.finish(outcome)
+                })
+            })
+            .await?;
+        delivery.deliver(accessor, move |_| Ok(result)).await
+    }
+}
 
-            let transfer = transfer.expect("a live transfer has its request");
-            let result = match execute_source_card_transfer(self, &transfer, start_index).await {
-                Ok(result) => result,
-                Err(error) => {
-                    handle.abandon_for_trap();
-                    return Err(error);
-                }
-            };
-            let response = handle
-                .complete(self, HostResponsePermissionCardTransferComplete { result })
-                .await?;
-            Ok(response.result.map_err(derive_error_to_permission_error))
-        }
-        .await;
-        self.drop_permission_card_handle(card);
-        result
+/// The transfer of `source_card` to `target` that the install call whose `Start` is at
+/// `operation_index` makes. A template card is instantiated for the target at `created_at`.
+fn card_transfer_at(
+    source_card: StoredCard,
+    target: &InstallAgentTarget,
+    created_at: Option<jiff::Timestamp>,
+    owned_agent_id: &OwnedAgentId,
+    invocation_key: InvocationId,
+    operation_index: OplogIndex,
+) -> CardTransferData {
+    let (installed_card, installed_card_provenance) = match (&source_card, created_at) {
+        (StoredCard::Polymorphic(source), Some(created_at)) => (
+            StoredCard::Concrete(instantiate_polymorphic_card_for_agent(
+                source,
+                &target.holder,
+                installed_child_card_id(owned_agent_id, &invocation_key, operation_index),
+                created_at,
+            )),
+            Some(CardManagedByRuntimeDerived {
+                environment_id: owned_agent_id.environment_id,
+                agent_id: owned_agent_id.agent_id,
+                invocation_key,
+                oplog_index: operation_index,
+            }),
+        ),
+        _ => (source_card.clone(), None),
+    };
+    CardTransferData {
+        transfer_id: transfer_id(owned_agent_id, &invocation_key, operation_index),
+        source_card,
+        installed_card,
+        installed_card_provenance,
+        target_agent_id: target.agent_id,
+    }
+}
+
+impl<Ctx: WorkerCtx> permissions_wallet::Host for DurableWorkerCtx<Ctx> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_common::model::InvocationId;
+    use test_r::test;
+
+    #[test]
+    fn a_lent_scope_handle_is_held_only_by_its_attributed_and_bound_invocation() {
+        let invocation = InvocationId::from(uuid::Uuid::from_u128(1));
+        let other_invocation = InvocationId::from(uuid::Uuid::from_u128(2));
+        let scope_card_id = CardId(uuid::Uuid::from_u128(10));
+        let other_scope_card_id = CardId(uuid::Uuid::from_u128(11));
+        let attributed = InvocationKey::Invocation(invocation);
+
+        assert!(scope_handle_held(
+            attributed,
+            Some(scope_card_id),
+            invocation,
+            scope_card_id
+        ));
+        assert!(
+            !scope_handle_held(attributed, None, invocation, scope_card_id),
+            "a scope that ended before the delivery retires the handle"
+        );
+        assert!(
+            !scope_handle_held(
+                attributed,
+                Some(other_scope_card_id),
+                invocation,
+                scope_card_id
+            ),
+            "another bound scope card does not hold the handle"
+        );
+        assert!(
+            !scope_handle_held(
+                InvocationKey::Invocation(other_invocation),
+                Some(scope_card_id),
+                invocation,
+                scope_card_id
+            ),
+            "a delivery that reads another invocation's entry, bound to the same card, retires \
+             the handle"
+        );
+        assert!(!scope_handle_held(
+            InvocationKey::AgentLevel,
+            Some(scope_card_id),
+            invocation,
+            scope_card_id
+        ));
     }
 }

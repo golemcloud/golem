@@ -291,15 +291,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
-    pub(crate) async fn continue_live_at_replay_tail(
-        &mut self,
-        replay_ended: bool,
-        expected: String,
-    ) -> Result<bool, WorkerExecutorError> {
-        self.continue_live_at_replay_tail_with_refusal(replay_ended, expected, None)
-            .await
-    }
-
     pub(crate) async fn continue_live_at_replay_tail_with_refusal(
         &mut self,
         replay_ended: bool,

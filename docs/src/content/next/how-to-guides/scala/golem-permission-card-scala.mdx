@@ -42,9 +42,10 @@ import golem.host.PermissionsApi._
 // Module level
 val entries: Future[List[WalletCard]]                = wallet()
 val version: Future[WalletVersionToken]              = walletVersion()
-val fromWallet: Either[PermissionError, PersistentCard] =
+val fromWallet: Future[Either[PermissionError, PersistentCard]] =
   deriveFromWallet(Bounds(lowerPositive = List(grant)), Some(Lifespan(1.hour)))
-val scope: Either[PermissionError, ScopeCard]        = deriveScope(List(parent), Bounds(lowerPositive = List(grant)))
+val scope: Future[Either[PermissionError, ScopeCard]] =
+  deriveScope(List(parent), Bounds(lowerPositive = List(grant)))
 val modules: List[KernelModule]                      = listModules()
 val valid: Either[PermissionError, Unit]             = validateGrant(grant)
 
@@ -55,9 +56,9 @@ card.expiresAt                                  // Future[Option[Timestamp]]
 card.inspect()                                  // Future[Either[PermissionError, CardView]]
 
 // PermissionCard and PolymorphicPermissionCard
-card.derive(Bounds(...), Some(Lifespan(10.minutes)))  // Either[PermissionError, PersistentCard]
-card.revoke()                                   // moves the card; Either[PermissionError, Long]: revoked card count
-card.install(Holder.Agent(targetAgentId))     // moves the card; targetAgentId: golem.AgentId
+card.derive(Bounds(...), Some(Lifespan(10.minutes)))  // Future[Either[PermissionError, PersistentCard]]
+card.revoke()                                   // moves the card; Future[Either[PermissionError, Long]]: revoked card count
+card.install(Holder.Agent(targetAgentId))     // moves the card; Future[Either[PermissionError, Unit]]
 
 card.release()                                  // any Card: drop a handle that you do not keep
 ```
@@ -70,10 +71,12 @@ wallet().map(_.foreach {
 })
 ```
 
-- `wallet()`, `walletVersion()`, `id`, `parents`, `expiresAt` and `inspect()` are asynchronous host
-  calls and return a `Future`. While one of them is pending it borrows the card: `release()`,
-  `revoke()`, `install` and sending the card throw `IllegalStateException` until the `Future`
-  completes. Chain the next step on the `Future` instead of moving the card beside it.
+- Every operation except `release()`, `listModules()` and `validateGrant` is an asynchronous host
+  call and returns a `Future`. While `id`, `parents`, `expiresAt`, `inspect()`, `derive` or
+  `deriveScope` is pending it borrows its cards: `release()`, `revoke()`, `install` and sending the
+  card throw `IllegalStateException` until the `Future` completes. Chain the next step on the
+  `Future` instead of moving the card beside it. `revoke()` and `install` move the card when they
+  are called, also when the host returns an error.
 
 - For `card.derive`, the positive lists of `Bounds` are the grants of the parent to retain and the
   negative lists are the denials to add. For `deriveFromWallet` and `deriveScope`, the four lists

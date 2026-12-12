@@ -454,6 +454,7 @@ impl CursorTx<'_> {
                 card,
                 wallet_generation,
                 entity_parent_start_index,
+                transfer_id,
                 ..
             } => {
                 self.record_wallet_replay_event(
@@ -463,7 +464,11 @@ impl CursorTx<'_> {
                         wallet_generation: *wallet_generation,
                     },
                 );
-                if let Some(wallet) = &self.cursor.wallet {
+                // Only the runtime-card creation that recorded an audit consumes it. The child
+                // card of a template transfer is read from the agent status, never from an audit.
+                if transfer_id.is_none()
+                    && let Some(wallet) = &self.cursor.wallet
+                {
                     wallet.record_derivation(
                         read_idx,
                         *entity_parent_start_index,

@@ -974,8 +974,7 @@ use crate::model::entity::{EntityCallMode, ToolInputDecodeFailure};
 use crate::model::environment::EnvironmentId;
 use crate::model::invocation_context::{AttributeValue, SpanId};
 use crate::model::oplog::host_functions::{
-    GolemPermissionsDerivePersist, GolemPermissionsInstallChildPersist,
-    GolemPermissionsInstallTransfer, HostFunctionName,
+    GolemPermissionsDerivePersist, GolemPermissionsInstallTransfer, HostFunctionName,
 };
 use crate::model::oplog::payload::types::{
     SerializableDiscoveredTools, SerializableMcpImportDiscovery, SerializableToolDiscoverySnapshot,
@@ -1037,26 +1036,6 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Add;
 use std::time::{Duration, SystemTime};
-#[test]
-fn installed_child_persistence_has_a_distinct_host_function_name() {
-    let function_name = HostFunctionName::GolemPermissionsInstallChildPersist;
-    assert_eq!(
-        GolemPermissionsInstallChildPersist::FQFN,
-        "golem::permissions::wallet::persist-installed-child-card"
-    );
-    assert_ne!(
-        GolemPermissionsInstallChildPersist::FQFN,
-        GolemPermissionsDerivePersist::FQFN
-    );
-    assert_eq!(
-        HostFunctionName::from(GolemPermissionsInstallChildPersist::FQFN),
-        function_name
-    );
-    let bytes = desert_rust::serialize_to_byte_vec(&function_name).unwrap();
-    let decoded: HostFunctionName = desert_rust::deserialize(&bytes).unwrap();
-    assert_eq!(decoded, function_name);
-}
-
 #[test]
 fn http_request_write_acknowledgements_roundtrip() {
     use super::types::SerializableP3HttpWriteOutcome;
@@ -1134,7 +1113,7 @@ fn card_transfer_has_a_distinct_host_function_name() {
     );
     assert_ne!(
         GolemPermissionsInstallTransfer::FQFN,
-        GolemPermissionsInstallChildPersist::FQFN
+        GolemPermissionsDerivePersist::FQFN
     );
     assert_eq!(
         HostFunctionName::from(GolemPermissionsInstallTransfer::FQFN),

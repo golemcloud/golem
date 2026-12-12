@@ -952,6 +952,7 @@ impl GolemHostApi for GolemHostApiImpl {
                 ..Bounds::default()
             },
         )
+        .await
         .expect("derive RPC scope");
         ScopeCardAgentClient::upsert(target)
             .await

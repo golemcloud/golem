@@ -358,6 +358,7 @@ impl RustPeer for RustPeerImpl {
     async fn permission_card_through_effect(&self, tenant: String) -> String {
         let permissions::PersistentCard::Concrete(card) =
             permissions::derive_from_wallet(&Default::default(), None)
+                .await
                 .expect("derive permission card")
         else {
             panic!("expected a concrete card");
