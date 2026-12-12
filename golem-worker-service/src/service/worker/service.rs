@@ -993,9 +993,9 @@ pub enum AgentBinding {
     Id(AgentId),
 }
 
-/// The requester that an interrupt or a cancel gives to its effect. The worker service's own
-/// work, which asks as `AuthCtx::System` and names no caller or invocation origin, such as the
-/// cleanup of an unfinished HTTP session, gives none.
+/// The requester that a cancel gives to its effect. The worker service's own work, which asks
+/// as `AuthCtx::System` and names no caller or invocation origin, such as the cleanup of an
+/// unfinished HTTP session, gives none.
 fn effect_requester(auth: &AuthCtx, named: bool, requester: Caller) -> Option<Caller> {
     (named || !matches!(auth, AuthCtx::System)).then_some(requester)
 }
@@ -2097,45 +2097,28 @@ impl WorkerService {
         Ok(result)
     }
 
-    pub async fn interrupt(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-        expected_fingerprint: Option<AgentFingerprint>,
-        auth_ctx: AuthCtx,
-        surface: Surface,
-        origin: RequestOrigin,
-    ) -> WorkerResult<()> {
-        // An interrupt that recovers immediately is a simulated crash, which today's interrupt
-        // check allows.
-        let operation = if recover_immediately {
-            CatalogOperation::SimulateCrash
-        } else {
-            CatalogOperation::InterruptAgent
-        };
-        let agent = self
-            .managed_agent(
-                agent_id,
-                expected_fingerprint,
-                &auth_ctx,
-                &AgentAccess::agent(operation, AgentVerb::Interrupt, AgentResourcePattern::Empty)
-                    .with_origin(&origin),
-                surface,
+    /// Interrupts the agent as the worker service's own work: the cleanup of an unfinished HTTP
+    /// session. No caller asks for it, so it makes no decision, and the `Interrupted` entry
+    /// names no requester.
+    pub async fn interrupt(&self, agent_id: &OwnedAgentId) -> WorkerResult<()> {
+        let existing = self
+            .worker_client
+            .get_metadata(
+                &agent_id.agent_id,
+                agent_id.environment_id,
+                false,
+                AuthCtx::System,
             )
             .await?;
 
         self.worker_client
             .interrupt(
                 &agent_id.agent_id,
-                recover_immediately,
+                false,
                 agent_id.environment_id,
-                agent.metadata.fingerprint,
-                effect_requester(
-                    &auth_ctx,
-                    matches!(origin, RequestOrigin::Invocation { .. }),
-                    agent.requester,
-                ),
-                auth_ctx,
+                existing.metadata.fingerprint,
+                None,
+                AuthCtx::System,
             )
             .await?;
 
@@ -9253,7 +9236,6 @@ mod tests {
         let invocation_id = "00000000-0000-0000-0000-000000000001";
         let permissions = vec![
             agent_target(&agent_id, AgentVerb::Delete, AgentResourcePattern::Empty),
-            agent_target(&agent_id, AgentVerb::Interrupt, AgentResourcePattern::Empty),
             agent_target(&agent_id, AgentVerb::Resume, AgentResourcePattern::Empty),
             agent_target(
                 &agent_id,
@@ -9280,18 +9262,6 @@ mod tests {
             .worker_service
             .delete(
                 &owned,
-                None,
-                auth_ctx.clone(),
-                Surface::Rest,
-                RequestOrigin::EntryPoint,
-            )
-            .await
-            .unwrap();
-        harness
-            .worker_service
-            .interrupt(
-                &owned,
-                false,
                 None,
                 auth_ctx.clone(),
                 Surface::Rest,
@@ -9402,8 +9372,6 @@ mod tests {
             vec![
                 "metadata",
                 "delete",
-                "metadata",
-                "interrupt",
                 "metadata",
                 "resume",
                 "metadata",
@@ -10512,10 +10480,9 @@ mod tests {
         }
     }
 
-    /// The controls, in this order: interrupt, simulate-crash, resume, update, activate and
-    /// deactivate a plugin, revert, cancel by key, and cancel by invocation ID.
-    const CONTROLS: [&str; 9] = [
-        "interrupt",
+    /// The controls, in this order: simulate-crash, resume, update, activate and deactivate a
+    /// plugin, revert, cancel by key, and cancel by invocation ID.
+    const CONTROLS: [&str; 8] = [
         "interrupt",
         "resume",
         "update",
@@ -10546,18 +10513,6 @@ mod tests {
         };
         service.decisions.lock().unwrap().clear();
 
-        service
-            .interrupt(
-                &owned,
-                false,
-                None,
-                auth.clone(),
-                Surface::Rest,
-                RequestOrigin::EntryPoint,
-            )
-            .await
-            .unwrap();
-        decided(service);
         service
             .simulate_crash(
                 &owned,
@@ -10660,7 +10615,8 @@ mod tests {
 
     /// The worker service's own interrupt and cancel ask as `AuthCtx::System` and name no
     /// caller, as the cleanup of an unfinished HTTP session does. They reach the executor
-    /// without a requester, so their effects name none.
+    /// without a requester, so their effects name none. The interrupt is no management
+    /// operation: it makes no decision.
     #[test]
     async fn the_services_own_interrupt_and_cancel_send_no_requester() {
         let harness = RestHarness::new(AgentMode::Durable);
@@ -10670,18 +10626,9 @@ mod tests {
         let owned = harness.owned(&harness.keyed_agent_id());
         let service = &harness.worker_service;
         harness.worker_client.effects.lock().unwrap().clear();
+        service.decisions.lock().unwrap().clear();
 
-        service
-            .interrupt(
-                &owned,
-                false,
-                None,
-                AuthCtx::System,
-                Surface::HttpRoute,
-                RequestOrigin::EntryPoint,
-            )
-            .await
-            .unwrap();
+        service.interrupt(&owned).await.unwrap();
         service
             .cancel_invocation(
                 &owned,
@@ -10705,6 +10652,17 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(effects, vec!["interrupt", "cancel-invocation"]);
         assert!(take_control_requesters(&harness).is_empty());
+        let operations = service
+            .decisions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|decision| decision.operation.name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            operations,
+            vec![golem_common::model::authority::CatalogOperation::CancelInvocation]
+        );
     }
 
     /// Every control carries the acting account to the executor: the user's own account, and
@@ -10782,7 +10740,7 @@ mod tests {
             .worker_client
             .set_metadata_component_revision(harness.component_revision);
         let owned = harness.owned(&harness.keyed_agent_id());
-        let without_interrupt = vec![
+        let without_simulate_crash = vec![
             agent_target(
                 &harness.keyed_agent_id(),
                 AgentVerb::View,
@@ -10793,11 +10751,10 @@ mod tests {
 
         let denied = harness
             .worker_service
-            .interrupt(
+            .simulate_crash(
                 &owned,
-                false,
                 None,
-                impersonating(AccountId::new(), AccountId::new(), without_interrupt),
+                impersonating(AccountId::new(), AccountId::new(), without_simulate_crash),
                 Surface::Rest,
                 RequestOrigin::EntryPoint,
             )
@@ -15237,7 +15194,7 @@ mod tests {
         ))
         .unwrap();
         let access = super::AgentAccess::agent(
-            golem_common::model::authority::CatalogOperation::InterruptAgent,
+            golem_common::model::authority::CatalogOperation::SimulateCrash,
             AgentVerb::Interrupt,
             AgentResourcePattern::Empty,
         );
@@ -15417,8 +15374,8 @@ mod tests {
         }
 
         #[test]
-        async fn an_interrupt_whose_record_cannot_be_written_is_unavailable_and_does_not_interrupt()
-        {
+        async fn a_simulated_crash_whose_record_cannot_be_written_is_unavailable_and_does_not_crash()
+         {
             let mut harness = RestHarness::new(AgentMode::Durable);
             harness.worker_service.audit = audit_into(TestAuditSink::failing());
             harness
@@ -15433,9 +15390,8 @@ mod tests {
 
             let error = harness
                 .worker_service
-                .interrupt(
+                .simulate_crash(
                     &harness.owned(&agent_id),
-                    false,
                     None,
                     auth_ctx,
                     Surface::Rest,
@@ -16330,10 +16286,6 @@ mod tests {
             (
                 "delete",
                 agent(Op::DeleteAgent, AgentVerb::Delete, R::Empty),
-            ),
-            (
-                "interrupt",
-                agent(Op::InterruptAgent, AgentVerb::Interrupt, R::Empty),
             ),
             (
                 "simulate a crash",
