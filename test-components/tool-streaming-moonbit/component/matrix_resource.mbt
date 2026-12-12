@@ -341,7 +341,7 @@ pub async fn MatrixResourceQuota::exchange(
 }
 
 ///|
-pub fn MatrixResourcePermissions::exchange(
+pub async fn MatrixResourcePermissions::exchange(
   card : @permissions.PermissionCard,
   context : @tool.InvocationContext,
 ) -> PermissionExchange {

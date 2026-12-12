@@ -598,6 +598,7 @@ async fn human_approval(
     let request_id = golem_rust::generate_idempotency_key();
     let promise = golem_rust::create_promise().await;
     let metadata = golem_rust::get_self_metadata()
+        .await
         .map_err(|error| ToolInvokeError::InternalError(format!("owner metadata: {error:?}")))?;
     let owner = HumanApprovalOwner {
         environment_id: metadata.environment_id.uuid.to_string(),

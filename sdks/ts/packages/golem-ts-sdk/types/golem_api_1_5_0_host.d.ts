@@ -39,27 +39,27 @@ declare module 'golem:api/host@1.5.0' {
    * not waiting for the agent to get updated.
    * @throws AgentOperationError
    */
-  export function updateAgent(agentId: AgentId, targetRevision: ComponentRevision, mode: UpdateMode): void;
+  export function updateAgent(agentId: AgentId, targetRevision: ComponentRevision, mode: UpdateMode): Promise<void>;
   /**
    * Get the current agent's metadata
    * @throws AgentOperationError
    */
-  export function getSelfMetadata(): AgentMetadata;
+  export function getSelfMetadata(): Promise<AgentMetadata>;
   /**
    * Get agent metadata
    */
-  export function getAgentMetadata(agentId: AgentId): AgentMetadata | undefined;
+  export function getAgentMetadata(agentId: AgentId): Promise<AgentMetadata | undefined>;
   /**
    * Forks an agent at a given oplog index into a new agent of the same type, and returns
    * the ID that Golem issued for the new agent. The new agent has no key.
    * @throws AgentOperationError
    */
-  export function forkAgent(sourceAgentId: AgentId, oplogIdxCutOff: OplogIndex): AgentId;
+  export function forkAgent(sourceAgentId: AgentId, oplogIdxCutOff: OplogIndex): Promise<AgentId>;
   /**
    * Revert an agent to a previous state
    * @throws AgentOperationError
    */
-  export function revertAgent(agentId: AgentId, revertTarget: RevertAgentTarget): void;
+  export function revertAgent(agentId: AgentId, revertTarget: RevertAgentTarget): Promise<void>;
   /**
    * Get the component-id for a given component reference.
    * Returns none when no component with the specified reference exists.
@@ -78,7 +78,7 @@ declare module 'golem:api/host@1.5.0' {
    * going to be different in this agent and the forked agent.
    * @throws AgentOperationError
    */
-  export function fork(): ForkResult;
+  export function fork(): Promise<ForkResult>;
   export class GetAgents {
     /**
      * Creates an agent enumeration request. It is going to enumerate the agents of `agent-type-name`
@@ -91,7 +91,7 @@ declare module 'golem:api/host@1.5.0' {
      * Retrieves the next batch of agent metadata.
      * @throws AgentOperationError
      */
-    getNext(): AgentMetadata[] | undefined;
+    getNext(): Promise<AgentMetadata[] | undefined>;
   }
   export class GetPromiseResult {
     /**

@@ -325,7 +325,7 @@ export const PermissionCallerImpl = PermissionCaller.implement({
       template.release();
       // A persistent scope parent must be in the wallet, so install the expiring cards on this
       // agent and take them from the wallet again.
-      const self = permissions.Holder.agent(getSelfMetadata().agentId);
+      const self = permissions.Holder.agent((await getSelfMetadata()).agentId);
       longParent.install(self).unwrap();
       parent.install(self).unwrap();
       const own: string[] = [];

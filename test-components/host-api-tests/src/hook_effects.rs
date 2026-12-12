@@ -95,8 +95,9 @@ async fn rpc_get(port: u16) -> u64 {
 }
 
 /// The agent's own ID, from its metadata.
-fn own_agent_id() -> Result<String, String> {
+async fn own_agent_id() -> Result<String, String> {
     Ok(golem_rust::get_self_metadata()
+        .await
         .map_err(|error| format!("self metadata: {error:?}"))?
         .agent_id
         .uuid
@@ -221,7 +222,7 @@ impl HookEffect for HookEffectImpl {
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         let mut state = serde_json::to_value(&self.state).map_err(|error| error.to_string())?;
-        state["saved_by"] = own_agent_id()?.into();
+        state["saved_by"] = own_agent_id().await?.into();
         serde_json::to_vec(&state).map_err(|error| error.to_string())
     }
 
@@ -231,7 +232,7 @@ impl HookEffect for HookEffectImpl {
     ) -> Result<Self, String> {
         let mut state: HookState =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        if state.saved_by != own_agent_id()? {
+        if state.saved_by != own_agent_id().await? {
             Self::load_effect(&mut state).await?;
         }
         Ok(Self { state })

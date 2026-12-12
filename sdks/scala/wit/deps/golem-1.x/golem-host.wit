@@ -156,7 +156,7 @@ interface host {
         constructor(agent-type-name: string, filter: option<agent-any-filter>, precise: bool);
 
         /// Retrieves the next batch of agent metadata.
-        get-next: func() -> result<option<list<agent-metadata>>, agent-operation-error>;
+        get-next: async func() -> result<option<list<agent-metadata>>, agent-operation-error>;
     }
 
     /// Target parameter for the `revert-agent` operation
@@ -220,20 +220,20 @@ interface host {
 
     /// Initiates an update attempt for the given agent. The function returns immediately once the request has been processed,
     /// not waiting for the agent to get updated.
-    update-agent:  func(agent-id: agent-id, target-revision: component-revision, mode: update-mode) -> result<_, agent-operation-error>;
+    update-agent: async func(agent-id: agent-id, target-revision: component-revision, mode: update-mode) -> result<_, agent-operation-error>;
 
     /// Get the current agent's metadata
-    get-self-metadata: func() -> result<agent-metadata, agent-operation-error>;
+    get-self-metadata: async func() -> result<agent-metadata, agent-operation-error>;
 
     /// Get agent metadata
-    get-agent-metadata: func(agent-id: agent-id) -> option<agent-metadata>;
+    get-agent-metadata: async func(agent-id: agent-id) -> option<agent-metadata>;
 
     /// Forks an agent at a given oplog index into a new agent of the same type, and returns
     /// the ID that Golem issued for the new agent. The new agent has no key.
-    fork-agent: func(source-agent-id: agent-id, oplog-idx-cut-off: oplog-index) -> result<agent-id, agent-operation-error>;
+    fork-agent: async func(source-agent-id: agent-id, oplog-idx-cut-off: oplog-index) -> result<agent-id, agent-operation-error>;
 
     /// Revert an agent to a previous state
-    revert-agent: func(agent-id: agent-id, revert-target: revert-agent-target) -> result<_, agent-operation-error>;
+    revert-agent: async func(agent-id: agent-id, revert-target: revert-agent-target) -> result<_, agent-operation-error>;
 
     /// Get the component-id for a given component reference.
     /// Returns none when no component with the specified reference exists.
@@ -250,7 +250,7 @@ interface host {
     /// ID that Golem issues and no key. The ID of the forked agent is returned in `fork-result` on
     /// both sides. The newly created agent continues running from the same point, but the return value is
     /// going to be different in this agent and the forked agent.
-    fork: func() -> result<fork-result, agent-operation-error>;
+    fork: async func() -> result<fork-result, agent-operation-error>;
 
     /// Snapshot payload
     record snapshot {

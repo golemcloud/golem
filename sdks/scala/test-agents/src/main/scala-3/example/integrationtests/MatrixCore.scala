@@ -17,8 +17,11 @@
 package example.integrationtests
 
 import golem.{HostApi, InvocationContext, UInt}
+import golem.concurrent.Implicits.global
 import golem.runtime.annotations.*
 import zio.blocks.schema.Schema
+
+import scala.concurrent.Future
 
 final case class MatrixDimensions(width: UInt, height: UInt)
 object MatrixDimensions {
@@ -64,7 +67,7 @@ trait MatrixArtifactTool {
     request: MatrixRequest,
     multiplier: Long,
     context: InvocationContext
-  ): Either[MatrixError, MatrixResult]
+  ): Future[Either[MatrixError, MatrixResult]]
 }
 
 @toolImplementation()
@@ -77,9 +80,9 @@ final class MatrixArtifactToolImpl extends MatrixArtifactTool {
     request: MatrixRequest,
     multiplier: Long,
     context: InvocationContext
-  ): Either[MatrixError, MatrixResult] =
+  ): Future[Either[MatrixError, MatrixResult]] =
     if (request.source == "reject.me")
-      Left(
+      Future.successful(Left(
         MatrixError.Rejected(
           MatrixRejectedPayload(
             field = "request.source",
@@ -87,20 +90,22 @@ final class MatrixArtifactToolImpl extends MatrixArtifactTool {
             retryable = false
           )
         )
-      )
+      ))
     else
-      Right(
-        MatrixResult(
-          provider = "scala",
-          command = "artifact/inspect",
-          normalizedSource = request.source.toUpperCase,
-          weightedSize =
-            request.dimensions.width.value * request.dimensions.height.value * multiplier + request.labels.length,
-          labelSummary = request.labels.reverse.mkString("|"),
-          principal = context.caller.immediate.toString,
-          ownerAgentId = HostApi.getSelfMetadata().agentId.toString
+      HostApi.getSelfMetadata().map { self =>
+        Right(
+          MatrixResult(
+            provider = "scala",
+            command = "artifact/inspect",
+            normalizedSource = request.source.toUpperCase,
+            weightedSize =
+              request.dimensions.width.value * request.dimensions.height.value * multiplier + request.labels.length,
+            labelSummary = request.labels.reverse.mkString("|"),
+            principal = context.caller.immediate.toString,
+            ownerAgentId = self.agentId.toString
+          )
         )
-      )
+      }
 }
 
 final case class MatrixCoreObservation(

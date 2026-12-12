@@ -32,7 +32,7 @@ final class AgentRegistryDemoImpl(@unused private val name: String) extends Agen
     allTypes    <- HostApi.getAllAgentTypes()
     counterType <- HostApi.registeredAgentType("counter")
     unknownType <- HostApi.registeredAgentType("nonexistent-agent")
-    selfMeta     = HostApi.getSelfMetadata()
+    selfMeta    <- HostApi.getSelfMetadata()
     selfType    <- HostApi.registeredAgentTypeFor(selfMeta.agentId)
     componentId <- HostApi
                      .resolveComponentId("self")
@@ -65,81 +65,77 @@ final class AgentRegistryDemoImpl(@unused private val name: String) extends Agen
     sb.result()
   }
 
-  override def exploreAgentQuery(): Future[String] = Future.successful {
+  override def exploreAgentQuery(): Future[String] = {
     val sb = new StringBuilder
     sb.append("=== Agent Query Demo ===\n")
-
-    // getSelfMetadata
-    val self = HostApi.getSelfMetadata()
-    sb.append(s"self.agentType=${self.agentTypeName.getOrElse("")}\n")
-    sb.append(s"self.agentId=${self.agentId}\n")
-    sb.append(s"self.retryCount=${self.retryCount}\n")
-    sb.append(s"self.componentRevision=${self.componentRevision}\n")
-    sb.append(s"self.args=${self.args}\n")
-    sb.append(s"self.env.size=${self.env.size}\n")
-    sb.append(s"self.config.size=${self.config.size}\n")
-
-    // getAgentMetadata for self
-    val selfAgentMeta = HostApi.getAgentMetadata(self.agentId)
-    sb.append(s"getAgentMetadata(self.agentId)=${selfAgentMeta.map(_.agentId)}\n")
-
-    // getAgents + nextAgentBatch
-    try {
-      val handle = HostApi.getAgents(self.agentTypeName.getOrElse(""), None, false)
-      sb.append(s"getAgents handle obtained\n")
-      val batch = HostApi.nextAgentBatch(handle)
-      sb.append(s"nextAgentBatch count=${batch.map(_.size).getOrElse(0)}\n")
-      batch.foreach { agents =>
-        agents.take(3).foreach { a =>
-          sb.append(s"  agent: ${a.agentId} (type=${a.agentTypeName.getOrElse("")})\n")
-        }
-        if (agents.size > 3) sb.append(s"  ... and ${agents.size - 3} more\n")
+    for {
+      // getSelfMetadata
+      self <- HostApi.getSelfMetadata()
+      _     = {
+        sb.append(s"self.agentType=${self.agentTypeName.getOrElse("")}\n")
+        sb.append(s"self.agentId=${self.agentId}\n")
+        sb.append(s"self.retryCount=${self.retryCount}\n")
+        sb.append(s"self.componentRevision=${self.componentRevision}\n")
+        sb.append(s"self.args=${self.args}\n")
+        sb.append(s"self.env.size=${self.env.size}\n")
+        sb.append(s"self.config.size=${self.config.size}\n")
       }
-    } catch {
-      case e: Throwable => sb.append(s"getAgents error: ${e.getMessage}\n")
+      // getAgentMetadata for self
+      selfAgentMeta <- HostApi.getAgentMetadata(self.agentId)
+      _              = sb.append(s"getAgentMetadata(self.agentId)=${selfAgentMeta.map(_.agentId)}\n")
+      // getAgents + nextAgentBatch
+      _ <- Future(HostApi.getAgents(self.agentTypeName.getOrElse(""), None, false))
+             .flatMap { handle =>
+               sb.append(s"getAgents handle obtained\n")
+               HostApi.nextAgentBatch(handle)
+             }
+             .map { batch =>
+               sb.append(s"nextAgentBatch count=${batch.map(_.size).getOrElse(0)}\n")
+               batch.foreach { agents =>
+                 agents.take(3).foreach { a =>
+                   sb.append(s"  agent: ${a.agentId} (type=${a.agentTypeName.getOrElse("")})\n")
+                 }
+                 if (agents.size > 3) sb.append(s"  ... and ${agents.size - 3} more\n")
+               }
+             }
+             .recover { case e: Throwable => sb.append(s"getAgents error: ${e.getMessage}\n") }
+    } yield {
+      // generateIdempotencyKey
+      val key1 = HostApi.generateIdempotencyKey()
+      val key2 = HostApi.generateIdempotencyKey()
+      sb.append(s"idempotencyKey1=$key1\n")
+      sb.append(s"idempotencyKey2=$key2\n")
+      sb.append(s"keys are distinct=${key1 != key2}\n")
+
+      sb.result()
     }
-
-    // generateIdempotencyKey
-    val key1 = HostApi.generateIdempotencyKey()
-    val key2 = HostApi.generateIdempotencyKey()
-    sb.append(s"idempotencyKey1=$key1\n")
-    sb.append(s"idempotencyKey2=$key2\n")
-    sb.append(s"keys are distinct=${key1 != key2}\n")
-
-    sb.result()
   }
 
-  override def exploreLifecycle(): Future[String] = Future.successful {
+  override def exploreLifecycle(): Future[String] = {
     val sb = new StringBuilder
     sb.append("=== Agent Lifecycle Demo ===\n")
 
-    val self = HostApi.getSelfMetadata()
+    def attempt[A](name: String)(call: => Future[A])(success: A => String): Future[Unit] =
+      Future(call).flatten
+        .map(value => sb.append(success(value)))
+        .recover { case e: Throwable => sb.append(s"$name: ${e.getMessage}\n") }
+        .map(_ => ())
 
-    // updateAgent (may not work locally)
-    try {
-      HostApi.updateAgent(self.agentId, self.componentRevision, HostApi.UpdateMode.Automatic)
-      sb.append("updateAgent: succeeded\n")
-    } catch {
-      case e: Throwable => sb.append(s"updateAgent: ${e.getMessage}\n")
-    }
-
-    // forkAgent (may not work locally)
-    try {
-      val forkedId = HostApi.forkAgent(self.agentId, BigInt(2))
-      sb.append(s"forkAgent: succeeded, forked agent $forkedId\n")
-    } catch {
-      case e: Throwable => sb.append(s"forkAgent: ${e.getMessage}\n")
-    }
-
-    // revertAgent (may not work locally)
-    try {
-      HostApi.revertAgent(self.agentId, HostApi.RevertAgentTarget.RevertLastInvocations(BigInt(0)))
-      sb.append("revertAgent: succeeded\n")
-    } catch {
-      case e: Throwable => sb.append(s"revertAgent: ${e.getMessage}\n")
-    }
-
-    sb.result()
+    for {
+      self <- HostApi.getSelfMetadata()
+      // updateAgent (may not work locally)
+      _ <- attempt("updateAgent")(
+             HostApi.updateAgent(self.agentId, self.componentRevision, HostApi.UpdateMode.Automatic)
+           )(_ => "updateAgent: succeeded\n")
+      // forkAgent (may not work locally)
+      _ <- attempt("forkAgent")(HostApi.forkAgent(self.agentId, BigInt(2)))(forkedId =>
+             s"forkAgent: succeeded, forked agent $forkedId\n"
+           )
+      // revertAgent (may not work locally)
+      _ <- attempt("revertAgent")(
+             HostApi.revertAgent(self.agentId, HostApi.RevertAgentTarget.RevertLastInvocations(BigInt(0)))
+           )(_ => "revertAgent: succeeded\n")
+    } yield sb.result()
   }
 
   override def createDemo(): Future[String] = {

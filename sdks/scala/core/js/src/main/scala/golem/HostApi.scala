@@ -61,18 +61,18 @@ object HostApi {
   lazy val ActorAllFilter: AgentAllFilter.type             = AgentAllFilter
   lazy val ActorAnyFilter: AgentAnyFilter.type             = AgentAnyFilter
 
-  def registeredActorType(typeName: String): Option[RegisteredActorType]                                  = registeredAgentType(typeName)
-  def getAllActorTypes(): List[RegisteredActorType]                                                       = getAllAgentTypes()
-  def getActorMetadata(actorId: AgentId): Option[ActorMetadata]                                           = getAgentMetadata(actorId)
+  def registeredActorType(typeName: String): Future[Option[RegisteredActorType]]                          = registeredAgentType(typeName)
+  def getAllActorTypes(): Future[List[RegisteredActorType]]                                               = getAllAgentTypes()
+  def getActorMetadata(actorId: AgentId): Future[Option[ActorMetadata]]                                   = getAgentMetadata(actorId)
   def getActors(actorTypeName: String, filter: Option[ActorAnyFilter], precise: Boolean): GetActorsHandle =
     getAgents(actorTypeName, filter, precise)
-  def nextActorBatch(handle: GetActorsHandle): Option[List[ActorMetadata]]         = nextAgentBatch(handle)
-  def updateActor(actorId: AgentId, targetVersion: BigInt, mode: UpdateMode): Unit =
+  def nextActorBatch(handle: GetActorsHandle): Future[Option[List[ActorMetadata]]]         = nextAgentBatch(handle)
+  def updateActor(actorId: AgentId, targetVersion: BigInt, mode: UpdateMode): Future[Unit] =
     updateAgent(actorId, targetVersion, mode)
-  def updateActorRaw(actorId: AgentId, targetVersion: ComponentVersion, mode: UpdateMode): Unit =
+  def updateActorRaw(actorId: AgentId, targetVersion: ComponentVersion, mode: UpdateMode): Future[Unit] =
     updateAgentRaw(actorId, targetVersion, mode)
-  def forkActor(sourceActorId: AgentId, cutOff: OplogIndex): AgentId = forkAgent(sourceActorId, cutOff)
-  def revertActor(actorId: AgentId, target: RevertActorTarget): Unit = revertAgent(actorId, target)
+  def forkActor(sourceActorId: AgentId, cutOff: OplogIndex): Future[AgentId] = forkAgent(sourceActorId, cutOff)
+  def revertActor(actorId: AgentId, target: RevertActorTarget): Future[Unit] = revertAgent(actorId, target)
 
   // ----- Oplog persistence -----------------------------------------------------------------
 
@@ -189,26 +189,28 @@ object HostApi {
   def resolveComponentId(componentReference: String): Future[Option[ComponentIdLiteral]] =
     AgentHostApi.resolveComponentId(componentReference)
 
-  def getSelfMetadata(): AgentMetadata =
-    fromHostMetadata(AgentHostApi.getSelfMetadata())
+  def getSelfMetadata(): Future[AgentMetadata] =
+    AgentHostApi.getSelfMetadata().map(fromHostMetadata)(golem.concurrent.Implicits.global)
 
-  def getAgentMetadata(agentId: AgentId): Option[AgentMetadata] =
-    AgentHostApi.getAgentMetadata(JsAgentId.fromAgentId(agentId)).map(fromHostMetadata)
+  def getAgentMetadata(agentId: AgentId): Future[Option[AgentMetadata]] =
+    AgentHostApi
+      .getAgentMetadata(JsAgentId.fromAgentId(agentId))
+      .map(_.map(fromHostMetadata))(golem.concurrent.Implicits.global)
 
   /** Enumerates the agents of `agentTypeName` in the current environment. */
   def getAgents(agentTypeName: String, filter: Option[AgentAnyFilter], precise: Boolean): GetAgentsHandle =
     AgentHostApi.getAgents(agentTypeName, filter, precise)
 
-  def nextAgentBatch(handle: GetAgentsHandle): Option[List[AgentMetadata]] =
-    AgentHostApi.nextAgentBatch(handle).map(_.map(fromHostMetadata))
+  def nextAgentBatch(handle: GetAgentsHandle): Future[Option[List[AgentMetadata]]] =
+    AgentHostApi.nextAgentBatch(handle).map(_.map(_.map(fromHostMetadata)))(golem.concurrent.Implicits.global)
 
   def generateIdempotencyKey(): UUID =
     JsUuid.toUuid(AgentHostApi.generateIdempotencyKey())
 
-  def updateAgent(agentId: AgentId, targetVersion: BigInt, mode: UpdateMode): Unit =
+  def updateAgent(agentId: AgentId, targetVersion: BigInt, mode: UpdateMode): Future[Unit] =
     AgentHostApi.updateAgent(JsAgentId.fromAgentId(agentId), toJsBigInt(targetVersion), mode)
 
-  def updateAgentRaw(agentId: AgentId, targetVersion: ComponentVersion, mode: UpdateMode): Unit =
+  def updateAgentRaw(agentId: AgentId, targetVersion: ComponentVersion, mode: UpdateMode): Future[Unit] =
     AgentHostApi.updateAgent(JsAgentId.fromAgentId(agentId), targetVersion, mode)
 
   /**
@@ -216,21 +218,25 @@ object HostApi {
    * and returns the ID that Golem issued for the new agent. The new agent has
    * no key.
    */
-  def forkAgent(sourceAgentId: AgentId, cutOff: OplogIndex): AgentId =
-    JsAgentId.toAgentId(AgentHostApi.forkAgent(JsAgentId.fromAgentId(sourceAgentId), toJsBigInt(cutOff)))
+  def forkAgent(sourceAgentId: AgentId, cutOff: OplogIndex): Future[AgentId] =
+    AgentHostApi
+      .forkAgent(JsAgentId.fromAgentId(sourceAgentId), toJsBigInt(cutOff))
+      .map(JsAgentId.toAgentId)(golem.concurrent.Implicits.global)
 
-  def revertAgent(agentId: AgentId, target: RevertAgentTarget): Unit =
+  def revertAgent(agentId: AgentId, target: RevertAgentTarget): Future[Unit] =
     AgentHostApi.revertAgent(JsAgentId.fromAgentId(agentId), target)
 
-  def fork(): ForkResult = {
-    val (tag, forkedAgentId) = AgentHostApi.fork()
-    val agentId              = JsAgentId.toAgentId(forkedAgentId)
-    tag match {
-      case "original" => ForkResult.Original(agentId)
-      case "forked"   => ForkResult.Forked(agentId)
-      case other      => throw new IllegalStateException(s"Unknown fork result tag: $other")
-    }
-  }
+  def fork(): Future[ForkResult] =
+    AgentHostApi
+      .fork()
+      .map { case (tag, forkedAgentId) =>
+        val agentId = JsAgentId.toAgentId(forkedAgentId)
+        tag match {
+          case "original" => ForkResult.Original(agentId)
+          case "forked"   => ForkResult.Forked(agentId)
+          case other      => throw new IllegalStateException(s"Unknown fork result tag: $other")
+        }
+      }(golem.concurrent.Implicits.global)
 
   object AgentStatus {
     val Running: AgentStatus     = AgentHostApi.AgentStatus.Running
