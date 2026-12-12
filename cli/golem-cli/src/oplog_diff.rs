@@ -1196,10 +1196,17 @@ mod tests {
 
     /// The result of an HTTP `send` holds whether the recording of its request body had ended
     /// when the call ended. The worker decides that by timing, and the guest does not see it. The
-    /// item of a send leaves it out, so two sends that differ only in it are the same; a send
-    /// with another response is not.
+    /// item of a send leaves it out, both from the result of an `End` and from the partial
+    /// result of a `Cancelled`, so two sends that differ only in it are the same; a send with
+    /// another response is not.
     #[test]
     async fn the_item_of_a_send_leaves_out_whether_the_request_body_recording_had_ended() {
+        for cancelled_send in [false, true] {
+            the_item_of_a_send_leaves_out_the_recording_flag(cancelled_send).await;
+        }
+    }
+
+    async fn the_item_of_a_send_leaves_out_the_recording_flag(cancelled_send: bool) {
         let send = |index: u64, status: u16, recording_complete_at_end: bool| {
             let response = HostResponseP3HttpClientSendResult {
                 result: SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
@@ -1212,9 +1219,14 @@ mod tests {
             }
             .into_typed_schema_value()
             .unwrap();
-            let (end_index, mut end) = end(index + 1, index, "");
-            if let PublicOplogEntry::End(params) = &mut end {
-                params.response = Some(response);
+            let (end_index, mut end) = match cancelled_send {
+                false => end(index + 1, index, ""),
+                true => cancelled(index + 1, index, ""),
+            };
+            match &mut end {
+                PublicOplogEntry::End(params) => params.response = Some(response),
+                PublicOplogEntry::Cancelled(params) => params.partial = Some(response),
+                _ => unreachable!(),
             }
             vec![
                 start(index, "http::client::send", "request", None),
@@ -1229,6 +1241,8 @@ mod tests {
         assert!(ended[0].same(&streaming[0]), "one request and one response");
         assert!(!ended[0].same(&failed[0]), "two statuses");
         for item in [&ended[0], &streaming[0], &failed[0]] {
+            let kind = if cancelled_send { "Cancelled" } else { "End" };
+            assert_eq!(item.kind, kind);
             let Some(DiffResult::Value(result)) = &item.result else {
                 panic!("the item of a send holds its result: {item:?}");
             };
