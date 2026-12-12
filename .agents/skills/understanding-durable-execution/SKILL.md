@@ -2093,6 +2093,21 @@ targets return `LiveOnly(PermissionTarget)`; their asynchronous permission check
 Denials use `persist_*_denial_from_begun` to record on the already-begun call, not begin another
 one. Recorded calls, including incomplete repairs, retain admission without re-authorizing.
 
+`WasmRpc.create` resolves its target before it validates constructor input and before the
+`wasm-rpc::new` connection `Start`, in its own `ReadRemote` call
+`golem::rpc::wasm-rpc::resolve-agent-type` (`rpc/target.rs::resolve_rpc_agent_type`). The `End`
+records only the selected `RegisteredAgentTypeImplementer` (component id, exact revision, component
+name, account id and email), never the agent type schema. Live and replay both load the schema
+and method stream metadata from the component metadata at that recorded revision; deployment
+registers agent types unchanged from it. A completed resolution never consults current discovery
+or the latest revision again; an incomplete one finishes live through ordinary read repair. The
+caller's own revision cannot pin the selection, because a later deployment can keep the caller
+revision and change the target revision. `make-agent-id` (which generated Rust and TS clients call
+before `create`) and `parse-agent-id` for a type the caller does not declare use the same
+resolution, since they need the schema only to type the constructor. Guest reflection
+(`get-agent-type`, `get-all-agent-types`, `get-agent-type-by-agent-id`) keeps recording full
+schemas.
+
 1. The caller opens a durable call; its own `Start` index is the call identity. Live
    computes the request when it appends the `Start` (`start_live_at_index`), so the request
    can embed the index; replay reads the index from the claimed `Start`.

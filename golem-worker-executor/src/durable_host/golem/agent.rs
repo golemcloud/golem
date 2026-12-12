@@ -735,9 +735,11 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     ) -> anyhow::Result<Result<String, wire::AgentError>> {
         DurabilityHost::observe_function_call(self, "golem_agent", "make_agent_id");
 
-        if let Some(registered) = self
-            .get_agent_type_schema_model(AgentTypeName(agent_type_name.clone()))
-            .await?
+        if let Some(registered) = crate::durable_host::rpc::resolve_rpc_agent_type(
+            self,
+            &AgentTypeName(agent_type_name.clone()),
+        )
+        .await?
         {
             match schema_value_tree_to_typed_constructor_parameters(
                 input,
@@ -784,9 +786,8 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             .find_agent_type_by_name(&agent_type_name);
         let agent_type = if let Some(local_type) = local_type {
             local_type
-        } else if let Some(registered) = self
-            .get_agent_type_schema_model(agent_type_name.clone())
-            .await?
+        } else if let Some(registered) =
+            crate::durable_host::rpc::resolve_rpc_agent_type(self, &agent_type_name).await?
         {
             registered.agent_type
         } else {

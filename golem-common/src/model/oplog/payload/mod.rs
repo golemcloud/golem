@@ -24,6 +24,7 @@ use crate::base_model::oplog::attachment::{
     ByteStreamCloseCause, ByteStreamFailure, ToolAttachmentId,
 };
 use crate::model::agent::AgentTypeName;
+use crate::model::agent::RegisteredAgentTypeImplementer;
 use crate::model::agent::{ResolvedRevert, RevertWorkerTarget};
 use crate::model::card::PermissionTarget;
 use crate::model::card::ScopeCard;
@@ -806,6 +807,11 @@ oplog_payload! {
             wallet_id_hash: Vec<u8>,
             generation: u64,
         },
+        /// The implementer an RPC client selected for its agent type. The agent type schema is
+        /// not recorded: the host loads it from the metadata of the recorded component revision.
+        GolemRpcAgentTypeImplementer {
+            result: Result<Option<RegisteredAgentTypeImplementer>, String>
+        },
     }
 }
 
@@ -1080,7 +1086,8 @@ pub mod host_functions {
         (SocketsTcpConnectPermissionCheck => "sockets::tcp::permissions", "check-connect", SocketsTcpConnectPermissionCheck, PermissionCheck, denied = denied::filesystem::permission_check),
         (SocketsUdpPermissionCheck => "sockets::udp::permissions", "check", SocketsUdpPermissionCheck, PermissionCheck, denied = denied::filesystem::permission_check),
         (GolemPermissionsSelfWallet => "golem::permissions::wallet", "self-wallet", NoInput, PermissionWallet),
-        (GolemPermissionsSelfVersion => "golem::permissions::wallet", "self-version", NoInput, PermissionWalletVersion)
+        (GolemPermissionsSelfVersion => "golem::permissions::wallet", "self-version", NoInput, PermissionWalletVersion),
+        (GolemRpcWasmRpcResolveAgentType => "golem::rpc::wasm-rpc", "resolve-agent-type", GolemAgentGetAgentType, GolemRpcAgentTypeImplementer)
     }
 }
 

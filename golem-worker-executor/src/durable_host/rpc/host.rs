@@ -25,10 +25,10 @@ use super::{
     persist_invoke_denial, persist_invoke_denial_from_begun, prepare_rpc_invocation,
     reconstruct_wasm_rpc_resource, recorded_rpc_denial, reject_non_await_scope_card,
     remote_method_uses_streams, replay_async_rpc_denial, replay_rpc_denial,
-    resolve_method_and_lift_input, restore_embedded_span, rpc_input_root, rpc_output_root,
-    rpc_span_finished, run_invoke, run_invoke_and_await, schema_value_to_wire_output,
-    spawn_invoke_and_await_task, spawn_streaming_invoke_and_await_task, start_rpc_connection_call,
-    streaming_target_fingerprint,
+    resolve_method_and_lift_input, resolve_rpc_agent_type, restore_embedded_span, rpc_input_root,
+    rpc_output_root, rpc_span_finished, run_invoke, run_invoke_and_await,
+    schema_value_to_wire_output, spawn_invoke_and_await_task,
+    spawn_streaming_invoke_and_await_task, start_rpc_connection_call, streaming_target_fingerprint,
 };
 use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
@@ -112,11 +112,11 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             wasmtime_wasi::p2::bindings::cli::environment::Host::get_environment(self).await?;
         crate::model::AgentConfig::remove_dynamic_vars(&mut env);
 
-        let Some(registered_agent_type) = self
-            .get_agent_type_schema_model(golem_common::model::agent::AgentTypeName(
-                agent_type_name.clone(),
-            ))
-            .await?
+        let Some(registered_agent_type) = resolve_rpc_agent_type(
+            self,
+            &golem_common::model::agent::AgentTypeName(agent_type_name.clone()),
+        )
+        .await?
         else {
             discard_owned_rpc_input(constructor, self);
             discard_owned_rpc_config(config, self);
@@ -142,10 +142,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
         let component_id: golem_common::model::component::ComponentId =
             registered_agent_type.implemented_by.component_id;
         let component_revision = registered_agent_type.implemented_by.component_revision;
-        let remote_component = self
-            .component_service()
-            .get_metadata(component_id, Some(component_revision))
-            .await?;
+        let remote_component = &registered_agent_type.component;
         let remote_method_streams = Arc::new(
             registered_agent_type
                 .agent_type
