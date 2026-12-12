@@ -6109,13 +6109,13 @@ impl RustResourceToolStreamingCaller for RustResourceToolStreamingCallerImpl {
         let original = issue.card;
         let original_view = GuestPermissionCardHandle::from_value(&original.to_value())
             .expect("clone matrix permission handle cell");
-        let id = original.id();
+        let id = original.id().await;
         let exchange = MatrixResourceClient::default()
             .permissions()
             .exchange(original)
             .await
             .expect("matrix permission exchange succeeds");
-        let same_identity = exchange.card.id() == id;
+        let same_identity = exchange.card.id().await == id;
         let original_consumed = !original_view.is_present();
         assert_eq!(issue.principal, exchange.principal);
         assert_eq!(issue.owner_agent_id, exchange.owner_agent_id);
@@ -6137,7 +6137,7 @@ impl RustResourceToolStreamingCaller for RustResourceToolStreamingCallerImpl {
         let (first, second) = (first.issue(), second.issue()).join().await;
         let first = first.expect("first concurrent permission issue succeeds");
         let second = second.expect("second concurrent permission issue succeeds");
-        first.card.id() != second.card.id()
+        first.card.id().await != second.card.id().await
     }
 
     async fn matrix_typed_stream_observation(&self) -> MatrixResourceObservation {

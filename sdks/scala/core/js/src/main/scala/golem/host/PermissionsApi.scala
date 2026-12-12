@@ -31,8 +31,11 @@ import golem.schema.{
 }
 import golem.schema.wire.{ConcreteCodec, WitSchemaTypeBody, WitSchemaValueNode}
 
+import golem.concurrent.Implicits.global
+
 import java.util.UUID
 import scala.collection.immutable.ListMap
+import scala.concurrent.Future
 import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 import scala.scalajs.js
@@ -50,6 +53,12 @@ import scala.scalajs.js.annotation.JSImport
  * the host: from [[wallet]], from a derivation, or as a value received through
  * an agent or tool invocation. No API turns a [[CardId]], a UUID, a string or
  * other data into a card.
+ *
+ * [[Card.id]], [[Card.parents]], [[Card.expiresAt]], [[Card.inspect]],
+ * [[wallet]] and [[walletVersion]] return a `Future`: the host completes them
+ * asynchronously. While such a call borrows a card, the card cannot move:
+ * `revoke`, `install`, [[Card.release]] and sending the card throw until the
+ * `Future` completes.
  *
  * Expected failures are returned as `Left(PermissionError)`. Host traps are not
  * converted: the card accessors [[Card.id]], [[Card.parents]] and
@@ -313,32 +322,29 @@ object PermissionsApi {
     /**
      * The identifier of this card. Traps if the host does not know the handle.
      */
-    final def id: CardId =
-      borrow(raw => CardId.fromJs(TypesModule.id(raw)))
+    final def id: Future[CardId] =
+      borrowAsync(raw => TypesModule.id(raw).toFuture).map(CardId.fromJs)
 
     /**
      * The parent identifiers in the derivation graph; for a scope card, its
      * root cards. Traps if the host does not know the handle.
      */
-    final def parents: List[CardId] =
-      borrow(raw => TypesModule.parents(raw).toList.map(CardId.fromJs))
+    final def parents: Future[List[CardId]] =
+      borrowAsync(raw => TypesModule.parents(raw).toFuture).map(_.toList.map(CardId.fromJs))
 
     /**
      * The expiry of the card, if it has a bounded lifespan. For a
      * [[ScopeCard]], the earliest expiry of its root cards. Traps if the host
      * does not know the handle.
      */
-    final def expiresAt: Option[Timestamp] =
-      borrow(raw =>
-        TypesModule
-          .expiresAt(raw)
-          .toOption
-          .map(ts => Timestamp(BigInt(ts.seconds.toString).toLong, ts.nanoseconds.toInt))
+    final def expiresAt: Future[Option[Timestamp]] =
+      borrowAsync(raw => TypesModule.expiresAt(raw).toFuture).map(
+        _.toOption.map(ts => Timestamp(BigInt(ts.seconds.toString).toLong, ts.nanoseconds.toInt))
       )
 
     /** The complete grant lattice of the card. Requires `card:inspect`. */
-    final def inspect(): Either[PermissionError, CardView] =
-      borrow(raw => hostCall(CardViewJs.fromJs(InspectModule.inspectCard(raw))))
+    final def inspect(): Future[Either[PermissionError, CardView]] =
+      asyncHostCall(borrowAsync(raw => InspectModule.inspectCard(raw).toFuture)).map(_.map(CardViewJs.fromJs))
 
     /**
      * Drop the handle without revoking the card. Use it for handles that the
@@ -358,6 +364,18 @@ object PermissionsApi {
       handle
         .withHandle(raw => f(raw.asInstanceOf[JsPermissionCardResource]))
         .getOrElse(throw new IllegalStateException(CARD_MOVED))
+
+    /**
+     * Borrow the raw resource for an asynchronous host call. The card cannot
+     * move until the returned `Future` completes. A moved card gives a failed
+     * `Future`.
+     */
+    private final def borrowAsync[A](f: JsPermissionCardResource => Future[A]): Future[A] =
+      try
+        handle
+          .withHandleAsync(raw => f(raw.asInstanceOf[JsPermissionCardResource]))
+          .getOrElse(Future.failed(new IllegalStateException(CARD_MOVED)))
+      catch { case NonFatal(error) => Future.failed(error) }
   }
 
   /**
@@ -793,8 +811,10 @@ object PermissionsApi {
    * wrapped are released, the other handles are dropped unless another card
    * object holds them, and the failure is rethrown.
    */
-  def wallet(): List[WalletCard] = {
-    val entries = WalletModule.selfWallet().toList
+  def wallet(): Future[List[WalletCard]] =
+    WalletModule.selfWallet().toFuture.map(entries => wrapWallet(entries.toList))
+
+  private def wrapWallet(entries: List[JsWalletCard]): List[WalletCard] = {
     entries.find(entry => !WalletCard.witTags.contains(entry.tag)).foreach { unknown =>
       disposeUnheld(entries.map(_.card))
       throw new IllegalStateException(s"unknown wallet-card case: ${unknown.tag}")
@@ -830,13 +850,13 @@ object PermissionsApi {
     catch { case NonFatal(_) => () }
 
   /** The current version of the caller's wallet. */
-  def walletVersion(): WalletVersionToken = {
-    val raw = WalletModule.selfVersion()
-    WalletVersionToken(
-      raw.walletIdHash.toArray.iterator.map(_.toByte).toVector,
-      BigInt(raw.generation.toString)
-    )
-  }
+  def walletVersion(): Future[WalletVersionToken] =
+    WalletModule.selfVersion().toFuture.map { raw =>
+      WalletVersionToken(
+        raw.walletIdHash.toArray.iterator.map(_.toByte).toVector,
+        BigInt(raw.generation.toString)
+      )
+    }
 
   /**
    * Derive a card from the caller's wallet. `bounds` is the complete requested
@@ -906,6 +926,14 @@ object PermissionsApi {
         }
     }
 
+  private def asyncHostCall[A](call: Future[A]): Future[Either[PermissionError, A]] =
+    call.map[Either[PermissionError, A]](Right(_)).recover { case e @ js.JavaScriptException(thrown) =>
+      PermissionError.fromJs(thrown) match {
+        case Some(error) => Left(error)
+        case None        => throw e
+      }
+    }
+
   private[golem] def dispose(raw: Any): Unit = {
     val symbol   = js.Dynamic.global.Symbol.selectDynamic("dispose")
     val disposer = js.Dynamic.global.Reflect.applyDynamic("get")(raw.asInstanceOf[js.Any], symbol)
@@ -917,15 +945,15 @@ object PermissionsApi {
   @js.native
   @JSImport("golem:permissions/types@0.1.0", JSImport.Namespace)
   private object TypesModule extends js.Object {
-    def id(card: JsPermissionCardResource): JsCardId                                 = js.native
-    def parents(card: JsPermissionCardResource): js.Array[JsCardId]                  = js.native
-    def expiresAt(card: JsPermissionCardResource): js.UndefOr[JsPermissionTimestamp] = js.native
+    def id(card: JsPermissionCardResource): js.Promise[JsCardId]                                 = js.native
+    def parents(card: JsPermissionCardResource): js.Promise[js.Array[JsCardId]]                  = js.native
+    def expiresAt(card: JsPermissionCardResource): js.Promise[js.UndefOr[JsPermissionTimestamp]] = js.native
   }
 
   @js.native
   @JSImport("golem:permissions/inspect@0.1.0", JSImport.Namespace)
   private object InspectModule extends js.Object {
-    def inspectCard(card: JsPermissionCardResource): JsCardView = js.native
+    def inspectCard(card: JsPermissionCardResource): js.Promise[JsCardView] = js.native
   }
 
   @js.native
@@ -966,8 +994,8 @@ object PermissionsApi {
   @js.native
   @JSImport("golem:permissions/wallet@0.1.0", JSImport.Namespace)
   private object WalletModule extends js.Object {
-    def selfWallet(): js.Array[JsWalletCard]                                = js.native
-    def selfVersion(): JsWalletVersionToken                                 = js.native
+    def selfWallet(): js.Promise[js.Array[JsWalletCard]]                    = js.native
+    def selfVersion(): js.Promise[JsWalletVersionToken]                     = js.native
     def installCard(card: JsPermissionCardResource, target: JsHolder): Unit = js.native
   }
 

@@ -88,6 +88,11 @@ use crate::schema::{
 /// as an agent method argument or return value move the host handle out of
 /// the card. Every later use of a moved card panics.
 ///
+/// The asynchronous borrowing operations hold the handle until their future
+/// completes or is dropped. While such a future is pending, a consuming
+/// operation panics, and encoding the card as an agent method argument or
+/// return value fails without moving the handle.
+///
 /// Dropping a card releases the caller's handle. It does not revoke the card
 /// and does not remove it from the caller's wallet.
 ///
@@ -122,34 +127,34 @@ impl PersistentCard {
     }
 
     /// The identifier of this card.
-    pub fn id(&self) -> CardId {
+    pub async fn id(&self) -> CardId {
         match self {
-            Self::Concrete(card) => card.id(),
-            Self::Template(card) => card.id(),
+            Self::Concrete(card) => card.id().await,
+            Self::Template(card) => card.id().await,
         }
     }
 
     /// The identifiers of the cards this card was derived from.
-    pub fn parents(&self) -> Vec<CardId> {
+    pub async fn parents(&self) -> Vec<CardId> {
         match self {
-            Self::Concrete(card) => card.parents(),
-            Self::Template(card) => card.parents(),
+            Self::Concrete(card) => card.parents().await,
+            Self::Template(card) => card.parents().await,
         }
     }
 
     /// The expiry time, or `None` for an unbounded lifespan.
-    pub fn expires_at(&self) -> Option<Timestamp> {
+    pub async fn expires_at(&self) -> Option<Timestamp> {
         match self {
-            Self::Concrete(card) => card.expires_at(),
-            Self::Template(card) => card.expires_at(),
+            Self::Concrete(card) => card.expires_at().await,
+            Self::Template(card) => card.expires_at().await,
         }
     }
 
     /// Returns the grant lists. Requires `card:inspect`.
-    pub fn inspect(&self) -> Result<CardView, PermissionError> {
+    pub async fn inspect(&self) -> Result<CardView, PermissionError> {
         match self {
-            Self::Concrete(card) => card.inspect(),
-            Self::Template(card) => card.inspect(),
+            Self::Concrete(card) => card.inspect().await,
+            Self::Template(card) => card.inspect().await,
         }
     }
 
@@ -185,15 +190,14 @@ impl PersistentCard {
 const CARD_MOVED: &str = "permission card has already been moved (revoked, installed, or \
      transferred to another agent) and can no longer be used";
 
+const CARD_BORROWED: &str = "permission card is still borrowed by a pending asynchronous \
+     operation and cannot be moved";
+
 impl PermissionCard {
     fn from_raw(raw: wire::PermissionCard) -> Self {
         Self {
             handle: GuestPermissionCardHandle::new(raw),
         }
-    }
-
-    fn with_raw<R>(&self, f: impl FnOnce(&wire::PermissionCard) -> R) -> R {
-        with_raw_card(&self.handle, f)
     }
 
     /// The identifier of this card.
@@ -202,8 +206,8 @@ impl PermissionCard {
     ///
     /// Panics if the card was moved. The host traps if the card was revoked
     /// or is unknown.
-    pub fn id(&self) -> CardId {
-        CardId::from_raw(self.with_raw(raw::id))
+    pub async fn id(&self) -> CardId {
+        card_id(&self.handle).await
     }
 
     /// The identifiers of the cards this card was derived from.
@@ -212,8 +216,8 @@ impl PermissionCard {
     ///
     /// Panics if the card was moved. The host traps if the card was revoked
     /// or is unknown.
-    pub fn parents(&self) -> Vec<CardId> {
-        card_parents(&self.handle)
+    pub async fn parents(&self) -> Vec<CardId> {
+        card_parents(&self.handle).await
     }
 
     /// The expiry time of this card, or `None` for a card without a lifespan.
@@ -222,8 +226,8 @@ impl PermissionCard {
     ///
     /// Panics if the card was moved. The host traps if the card was revoked
     /// or is unknown.
-    pub fn expires_at(&self) -> Option<Timestamp> {
-        self.with_raw(raw::expires_at).map(Timestamp::from)
+    pub async fn expires_at(&self) -> Option<Timestamp> {
+        card_expires_at(&self.handle).await
     }
 
     /// Returns the four grant lists of this card. Requires `card:inspect`.
@@ -231,8 +235,8 @@ impl PermissionCard {
     /// # Panics
     ///
     /// Panics if the card was moved.
-    pub fn inspect(&self) -> Result<CardView, PermissionError> {
-        inspect_card(&self.handle)
+    pub async fn inspect(&self) -> Result<CardView, PermissionError> {
+        inspect_card(&self.handle).await
     }
 
     /// Derives a child card from this card. Requires `card:derive`.
@@ -260,7 +264,8 @@ impl PermissionCard {
     ///
     /// # Panics
     ///
-    /// Panics if the card was already moved.
+    /// Panics if the card was already moved, or if an asynchronous borrowing
+    /// operation on the card is still pending.
     pub fn revoke(self) -> Result<u32, PermissionError> {
         revoke_card(&self.handle)
     }
@@ -275,7 +280,8 @@ impl PermissionCard {
     ///
     /// # Panics
     ///
-    /// Panics if the card was already moved.
+    /// Panics if the card was already moved, or if an asynchronous borrowing
+    /// operation on the card is still pending.
     pub fn install(self, target: &Holder) -> Result<(), PermissionError> {
         install_card(&self.handle, target)
     }
@@ -320,18 +326,14 @@ impl PolymorphicPermissionCard {
         }
     }
 
-    fn with_raw<R>(&self, f: impl FnOnce(&wire::PermissionCard) -> R) -> R {
-        with_raw_card(&self.handle, f)
-    }
-
     /// The identifier of this card.
     ///
     /// # Panics
     ///
     /// Panics if the card was moved. The host traps if the card was revoked
     /// or is unknown.
-    pub fn id(&self) -> CardId {
-        CardId::from_raw(self.with_raw(raw::id))
+    pub async fn id(&self) -> CardId {
+        card_id(&self.handle).await
     }
 
     /// The identifiers of the cards this card was derived from.
@@ -340,8 +342,8 @@ impl PolymorphicPermissionCard {
     ///
     /// Panics if the card was moved. The host traps if the card was revoked
     /// or is unknown.
-    pub fn parents(&self) -> Vec<CardId> {
-        card_parents(&self.handle)
+    pub async fn parents(&self) -> Vec<CardId> {
+        card_parents(&self.handle).await
     }
 
     /// The expiry time of this card, or `None` for a card without a lifespan.
@@ -350,8 +352,8 @@ impl PolymorphicPermissionCard {
     ///
     /// Panics if the card was moved. The host traps if the card was revoked
     /// or is unknown.
-    pub fn expires_at(&self) -> Option<Timestamp> {
-        self.with_raw(raw::expires_at).map(Timestamp::from)
+    pub async fn expires_at(&self) -> Option<Timestamp> {
+        card_expires_at(&self.handle).await
     }
 
     /// Returns the four grant lists of this card, with their slot variables.
@@ -360,8 +362,8 @@ impl PolymorphicPermissionCard {
     /// # Panics
     ///
     /// Panics if the card was moved.
-    pub fn inspect(&self) -> Result<CardView, PermissionError> {
-        inspect_card(&self.handle)
+    pub async fn inspect(&self) -> Result<CardView, PermissionError> {
+        inspect_card(&self.handle).await
     }
 
     /// Derives a persistent child card from this card. Requires `card:derive`.
@@ -388,7 +390,8 @@ impl PolymorphicPermissionCard {
     ///
     /// # Panics
     ///
-    /// Panics if the card was already moved.
+    /// Panics if the card was already moved, or if an asynchronous borrowing
+    /// operation on the card is still pending.
     pub fn revoke(self) -> Result<u32, PermissionError> {
         revoke_card(&self.handle)
     }
@@ -402,7 +405,8 @@ impl PolymorphicPermissionCard {
     ///
     /// # Panics
     ///
-    /// Panics if the card was already moved.
+    /// Panics if the card was already moved, or if an asynchronous borrowing
+    /// operation on the card is still pending.
     pub fn install(self, target: &Holder) -> Result<(), PermissionError> {
         install_card(&self.handle, target)
     }
@@ -435,19 +439,42 @@ fn with_raw_card<R>(
         .unwrap_or_else(|| panic!("{CARD_MOVED}"))
 }
 
+fn borrow_raw_card(handle: &GuestPermissionCardHandle) -> Arc<wire::PermissionCard> {
+    handle
+        .borrow_handle()
+        .unwrap_or_else(|| panic!("{CARD_MOVED}"))
+}
+
 fn take_raw_card(handle: &GuestPermissionCardHandle) -> wire::PermissionCard {
+    if handle.is_borrowed() {
+        panic!("{CARD_BORROWED}");
+    }
     handle.take().unwrap_or_else(|| panic!("{CARD_MOVED}"))
 }
 
-fn card_parents(handle: &GuestPermissionCardHandle) -> Vec<CardId> {
-    with_raw_card(handle, raw::parents)
+async fn card_id(handle: &GuestPermissionCardHandle) -> CardId {
+    let card = borrow_raw_card(handle);
+    CardId::from_raw(raw::id(&card).await)
+}
+
+async fn card_parents(handle: &GuestPermissionCardHandle) -> Vec<CardId> {
+    let card = borrow_raw_card(handle);
+    raw::parents(&card)
+        .await
         .into_iter()
         .map(CardId::from_raw)
         .collect()
 }
 
-fn inspect_card(handle: &GuestPermissionCardHandle) -> Result<CardView, PermissionError> {
-    with_raw_card(handle, raw_inspect::inspect_card)
+async fn card_expires_at(handle: &GuestPermissionCardHandle) -> Option<Timestamp> {
+    let card = borrow_raw_card(handle);
+    raw::expires_at(&card).await.map(Timestamp::from)
+}
+
+async fn inspect_card(handle: &GuestPermissionCardHandle) -> Result<CardView, PermissionError> {
+    let card = borrow_raw_card(handle);
+    raw_inspect::inspect_card(&card)
+        .await
         .map(CardView::from)
         .map_err(PermissionError::from)
 }
@@ -521,11 +548,11 @@ impl WalletCard {
     ///
     /// Panics if the card was moved. The host traps if the card was revoked
     /// or is unknown.
-    pub fn id(&self) -> CardId {
+    pub async fn id(&self) -> CardId {
         match self {
-            Self::Concrete(card) => card.id(),
-            Self::Template(card) => card.id(),
-            Self::Scope(card) => card.id(),
+            Self::Concrete(card) => card.id().await,
+            Self::Template(card) => card.id().await,
+            Self::Scope(card) => card.id().await,
         }
     }
 }
@@ -538,8 +565,9 @@ impl WalletCard {
 /// During an invocation that received a scope card, the result also contains
 /// that scope card as [`WalletCard::Scope`], if the agent holds
 /// `card:inspect`.
-pub fn wallet() -> Vec<WalletCard> {
+pub async fn wallet() -> Vec<WalletCard> {
     raw_wallet::self_wallet()
+        .await
         .into_iter()
         .map(WalletCard::from_raw)
         .collect()
@@ -547,8 +575,8 @@ pub fn wallet() -> Vec<WalletCard> {
 
 /// Returns the version token of the caller's wallet. The token changes
 /// whenever a card is installed into or removed from the wallet.
-pub fn wallet_version() -> WalletVersionToken {
-    raw_wallet::self_version().into()
+pub async fn wallet_version() -> WalletVersionToken {
+    raw_wallet::self_version().await.into()
 }
 
 /// Derives a card from the caller's wallet. Requires `card:derive`.
@@ -677,13 +705,14 @@ pub struct ScopeCard {
 
 impl ScopeCard {
     /// The identifier of this scope card.
-    pub fn id(&self) -> CardId {
-        CardId::from_raw(raw::id(&self.raw))
+    pub async fn id(&self) -> CardId {
+        CardId::from_raw(raw::id(&self.raw).await)
     }
 
     /// The identifiers of the persistent root cards of this scope card.
-    pub fn parents(&self) -> Vec<CardId> {
+    pub async fn parents(&self) -> Vec<CardId> {
         raw::parents(&self.raw)
+            .await
             .into_iter()
             .map(CardId::from_raw)
             .collect()
@@ -691,13 +720,14 @@ impl ScopeCard {
 
     /// The earliest expiry of the root cards of this scope card, or `None`
     /// when no root card expires. The scope card stops authorizing then.
-    pub fn expires_at(&self) -> Option<Timestamp> {
-        raw::expires_at(&self.raw).map(Timestamp::from)
+    pub async fn expires_at(&self) -> Option<Timestamp> {
+        raw::expires_at(&self.raw).await.map(Timestamp::from)
     }
 
     /// Returns the four grant lists of this scope card. Requires `card:inspect`.
-    pub fn inspect(&self) -> Result<CardView, PermissionError> {
+    pub async fn inspect(&self) -> Result<CardView, PermissionError> {
         raw_inspect::inspect_card(&self.raw)
+            .await
             .map(CardView::from)
             .map_err(PermissionError::from)
     }
@@ -1429,6 +1459,15 @@ mod tests {
         scope.raw.handle()
     }
 
+    /// Polls `future` once. The borrowing operations check the handle before
+    /// their first host call, so a moved card panics on this poll.
+    fn poll_once<F: std::future::Future>(future: F) {
+        let mut future = std::pin::pin!(future);
+        let _ = future
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+    }
+
     fn panic_message(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
         let payload = std::panic::catch_unwind(f).expect_err("operation must panic");
         payload
@@ -1556,13 +1595,15 @@ mod tests {
         assert_eq!(forget(card), Some(7));
 
         assert_eq!(format!("{alias:?}"), "PermissionCard(<moved>)");
-        let message = panic_message(std::panic::AssertUnwindSafe(|| {
-            let _ = alias.id();
-        }));
+        let message = panic_message(std::panic::AssertUnwindSafe(|| poll_once(alias.id())));
+        assert!(message.contains("already been moved"), "{message}");
+        let message = panic_message(std::panic::AssertUnwindSafe(|| poll_once(alias.parents())));
         assert!(message.contains("already been moved"), "{message}");
         let message = panic_message(std::panic::AssertUnwindSafe(|| {
-            let _ = alias.inspect();
+            poll_once(alias.expires_at())
         }));
+        assert!(message.contains("already been moved"), "{message}");
+        let message = panic_message(std::panic::AssertUnwindSafe(|| poll_once(alias.inspect())));
         assert!(message.contains("already been moved"), "{message}");
         let message = panic_message(std::panic::AssertUnwindSafe(|| {
             let _ = alias.derive(&Bounds::default(), None);
@@ -1587,6 +1628,36 @@ mod tests {
             let _ = installed.install(&Holder::Account(Uuid::nil()));
         }));
         assert!(message.contains("already been moved"), "{message}");
+    }
+
+    #[test]
+    fn borrowed_card_cannot_move_until_the_borrow_ends() {
+        let card = fake_card(17);
+        let borrow = card.handle.borrow_handle().unwrap();
+
+        assert!(matches!(
+            direct::encode(&card),
+            Err(WireError::BorrowedResource("permission-card"))
+        ));
+        assert_eq!(format!("{card:?}"), "PermissionCard(<present>)");
+        let revoked = PermissionCard {
+            handle: card.handle.clone(),
+        };
+        let message = panic_message(std::panic::AssertUnwindSafe(move || {
+            let _ = revoked.revoke();
+        }));
+        assert!(message.contains("still borrowed"), "{message}");
+        let installed = PermissionCard {
+            handle: card.handle.clone(),
+        };
+        let message = panic_message(std::panic::AssertUnwindSafe(move || {
+            let _ = installed.install(&Holder::Account(Uuid::nil()));
+        }));
+        assert!(message.contains("still borrowed"), "{message}");
+        assert_eq!(format!("{card:?}"), "PermissionCard(<present>)");
+
+        drop(borrow);
+        assert_eq!(forget(card), Some(17));
     }
 
     #[test]
@@ -1718,18 +1789,11 @@ mod tests {
 
         assert_eq!(format!("{alias:?}"), "PolymorphicPermissionCard(<moved>)");
         for operation in [
-            Box::new(|card: &PolymorphicPermissionCard| {
-                let _ = card.id();
-            }) as Box<dyn Fn(&PolymorphicPermissionCard)>,
-            Box::new(|card| {
-                let _ = card.parents();
-            }),
-            Box::new(|card| {
-                let _ = card.expires_at();
-            }),
-            Box::new(|card| {
-                let _ = card.inspect();
-            }),
+            Box::new(|card: &PolymorphicPermissionCard| poll_once(card.id()))
+                as Box<dyn Fn(&PolymorphicPermissionCard)>,
+            Box::new(|card| poll_once(card.parents())),
+            Box::new(|card| poll_once(card.expires_at())),
+            Box::new(|card| poll_once(card.inspect())),
             Box::new(|card| {
                 let _ = card.derive(&Bounds::default(), None);
             }),

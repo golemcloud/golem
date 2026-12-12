@@ -7,7 +7,6 @@ import golem.runtime.annotations.*
 
 import scala.concurrent.duration.*
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.Try
 
 /** Runs the shared permission-card scenario with the typed Scala API. */
 @agentDefinition()
@@ -41,38 +40,48 @@ object PermissionCardKinds {
       case WalletCard.Template(_) => "template"
       case WalletCard.Scope(_)    => "scope"
     }
+
+  /** Runs `f` on each item after the previous call completed, so the host calls keep their order. */
+  def sequentially[A, B](items: List[A])(f: A => Future[B])(implicit ec: ExecutionContext): Future[List[B]] =
+    items.foldLeft(Future.successful(List.empty[B]))((done, item) => done.flatMap(results => f(item).map(results :+ _)))
 }
 
 @agentImplementation()
 final class ScalaPermissionCardTargetImpl(name: String) extends ScalaPermissionCardTarget {
   private implicit val ec: ExecutionContext = golem.concurrent.Implicits.global
+  import PermissionCardKinds.sequentially
 
-  private def withWallet[A](f: List[WalletCard] => A): A = {
-    val cards = PermissionsApi.wallet()
-    try f(cards)
-    finally cards.foreach(_.card.release())
-  }
+  private def withWallet[A](f: List[WalletCard] => Future[A]): Future[A] =
+    PermissionsApi.wallet().flatMap { cards =>
+      f(cards).andThen { case _ => cards.foreach(_.card.release()) }
+    }
 
   override def selfAgentId(): Future[String] =
     HostApi.getSelfMetadata().map(_.agentId.toString)
 
   override def inspectAllowed(): Future[Boolean] =
-    Future.successful(withWallet(_.exists(_.card.inspect().isRight)))
+    withWallet(cards => sequentially(cards)(_.card.inspect()).map(_.exists(_.isRight)))
 
   override def expiringCardCount(): Future[Int] =
-    Future.successful(withWallet(_.count(_.card.expiresAt.nonEmpty)))
+    withWallet(cards => sequentially(cards)(_.card.expiresAt).map(_.count(_.nonEmpty)))
 
   override def walletKinds(): Future[String] =
-    Future.successful(withWallet(_.map(PermissionCardKinds.kind).sorted.mkString(",")))
+    withWallet(cards => Future.successful(cards.map(PermissionCardKinds.kind).sorted.mkString(",")))
 
   override def lentScopeExpiry(): Future[Option[Long]] =
-    Future.successful(withWallet(_.collectFirst { case WalletCard.Scope(scope) => scope.expiresAt.map(_.seconds) }.flatten))
+    withWallet(_.collectFirst { case WalletCard.Scope(scope) => scope } match {
+      case Some(scope) => scope.expiresAt.map(_.map(_.seconds))
+      case None        => Future.successful(None)
+    })
 
-  override def receiveTemplate(card: PolymorphicPermissionCard): Future[List[String]] = {
-    val observed = List(s"received-parents=${card.parents.size}", s"received-inspect=${card.inspect().isRight}")
-    card.release()
-    Future.successful(observed)
-  }
+  override def receiveTemplate(card: PolymorphicPermissionCard): Future[List[String]] =
+    for {
+      parents   <- card.parents
+      inspected <- card.inspect()
+    } yield {
+      card.release()
+      List(s"received-parents=${parents.size}", s"received-inspect=${inspected.isRight}")
+    }
 
   override def receiveConcrete(card: PermissionCard): Future[Boolean] = {
     card.release()
@@ -93,6 +102,7 @@ final class ScalaPermissionCardTargetImpl(name: String) extends ScalaPermissionC
 @agentImplementation()
 final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCardAgent {
   private implicit val ec: ExecutionContext = ExecutionContext.global
+  import PermissionCardKinds.sequentially
 
   private def isInspectGrant(grant: PatternGrant): Boolean =
     grant.className == "card" && grant.verb == "inspect" && grant.resourceId == "*"
@@ -122,24 +132,30 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
       }
   }
 
-  private def walletHas(id: CardId): Boolean = {
-    val cards = PermissionsApi.wallet()
-    try cards.exists(_.card.id == id)
-    finally cards.foreach(_.card.release())
-  }
+  /** The wallet entries with their card ids. The caller owns the returned cards. */
+  private def walletWithIds(): Future[List[(WalletCard, CardId)]] =
+    PermissionsApi.wallet().flatMap(cards => sequentially(cards)(_.card.id).map(cards.zip(_)))
+
+  private def walletHas(id: CardId): Future[Boolean] =
+    walletWithIds().map { entries =>
+      entries.foreach(_._1.card.release())
+      entries.exists(_._2 == id)
+    }
 
   /** The wallet entry that grants `card:inspect`; every other entry is released. */
-  private def rootEntry(): WalletCard = {
-    val wallet          = PermissionsApi.wallet()
-    val (roots, others) =
-      wallet.partition(entry => entry.card.inspect().exists(_.lowerPositive.exists(isInspectGrant)))
-    others.foreach(_.card.release())
-    roots.drop(1).foreach(_.card.release())
-    roots.headOption.getOrElse(throw new IllegalStateException("no card:inspect card in the wallet"))
-  }
+  private def rootEntry(): Future[WalletCard] =
+    PermissionsApi.wallet().flatMap { wallet =>
+      sequentially(wallet)(_.card.inspect()).map { views =>
+        val (roots, others) =
+          wallet.zip(views).partition(_._2.exists(_.lowerPositive.exists(isInspectGrant)))
+        others.foreach(_._1.card.release())
+        roots.drop(1).foreach(_._1.card.release())
+        roots.headOption.map(_._1).getOrElse(throw new IllegalStateException("no card:inspect card in the wallet"))
+      }
+    }
 
   override def sendTemplate(target: String): Future[List[String]] =
-    rootEntry() match {
+    rootEntry().flatMap {
       case WalletCard.Template(template) =>
         for {
           remote   <- ScalaPermissionCardTargetClient.upsert(target)
@@ -151,65 +167,73 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
         Future.successful(List(s"root-kind=${PermissionCardKinds.kind(other)}"))
     }
 
-  override def scenario(target: String): Future[List[String]] = {
-    val entry        = rootEntry()
-    val rootKind     = PermissionCardKinds.kind(entry)
-    val root         = entry.card
-    val inspectGrant = unwrap("inspect root", root.inspect()).lowerPositive
-      .find(isInspectGrant)
-      .getOrElse(throw new IllegalStateException("the root card does not grant card:inspect"))
-    val inspectOnly  = Bounds(lowerPositive = List(inspectGrant))
-
-    // 1. Derive a card from the wallet. 2. Inspect it.
-    val derived: PersistentCard = unwrap("deriveFromWallet", PermissionsApi.deriveFromWallet(inspectOnly))
-    val derivedView = unwrap("inspect derived", derived.inspect())
-
-    // 3. Derive a child with a lifespan.
-    val child          = unwrap("derive child", derived.derive(inspectOnly, Some(Lifespan(1.hour))))
-    val childParent    = child match {
-      case PersistentCard.Concrete(card) => card.parents == List(derived.id)
-      case PersistentCard.Template(_)   => false
-    }
-    val childExpiry    = child.expiresAt.nonEmpty && derived.expiresAt.isEmpty
-
-    // These concrete bounds produce concrete children. The host labels the
-    // result; a template parent alone does not determine the child's kind.
-    val template = entry match {
-      case WalletCard.Template(card) => card
-      case other                     => throw new IllegalStateException(s"the root card is ${PermissionCardKinds.kind(other)}")
-    }
-    HostApi.getSelfMetadata().flatMap { self =>
-    val selfHolder      = Holder.Agent(self.agentId)
-    val lifespans       = List(2.hours, 1.hour, 3.hours)
-    val timed           = lifespans.map(l => unwrap(s"derive $l child", template.derive(inspectOnly, Some(Lifespan(l)))))
-    val templateDerived = timed.forall(_.parents == List(template.id))
-    val timedIds        = timed.map(_.id)
-    val shortExpiry     = timed(1).expiresAt
-    timed.foreach(card => unwrap("install timed child", card.install(selfHolder)))
-    val (children, rest) = PermissionsApi.wallet().partition(e => timedIds.contains(e.card.id))
-    rest.foreach(_.card.release())
-    val childKinds = children.map(PermissionCardKinds.kind).sorted.mkString(",")
-    val timedRoots = children.sortBy(e => timedIds.indexOf(e.card.id)).map(_.card)
-
-    // 4. Derive a scope card and send it with awaited RPC calls.
-    val scope = unwrap("deriveScope", PermissionsApi.deriveScope(List(root), inspectOnly))
-
-    // A scope card expires with its earliest root card, also for the callee:
-    // the roots are a card without expiry and the cards with 2h, 1h and 3h
-    // lifespans, in this order, so neither the first nor the last expiring
-    // root is the earliest.
-    val expiringScope =
-      unwrap("deriveScope expiring", PermissionsApi.deriveScope(root :: timedRoots, inspectOnly))
-    val scopeExpiry = shortExpiry.nonEmpty && expiringScope.expiresAt == shortExpiry
-
+  override def scenario(target: String): Future[List[String]] =
     for {
+      entry       <- rootEntry()
+      rootKind     = PermissionCardKinds.kind(entry)
+      root         = entry.card
+      rootView    <- root.inspect()
+      inspectGrant = unwrap("inspect root", rootView).lowerPositive
+                       .find(isInspectGrant)
+                       .getOrElse(throw new IllegalStateException("the root card does not grant card:inspect"))
+      inspectOnly  = Bounds(lowerPositive = List(inspectGrant))
+
+      // 1. Derive a card from the wallet. 2. Inspect it.
+      derived      = unwrap("deriveFromWallet", PermissionsApi.deriveFromWallet(inspectOnly))
+      derivedView <- derived.inspect().map(unwrap("inspect derived", _))
+
+      // 3. Derive a child with a lifespan.
+      child             = unwrap("derive child", derived.derive(inspectOnly, Some(Lifespan(1.hour))))
+      derivedId        <- derived.id
+      childParent      <- (child match {
+                            case PersistentCard.Concrete(card) => card.parents.map(_ == List(derivedId))
+                            case PersistentCard.Template(_)   => Future.successful(false)
+                          })
+      childExpiresAt   <- child.expiresAt
+      derivedExpiresAt <- derived.expiresAt
+      childExpiry       = childExpiresAt.nonEmpty && derivedExpiresAt.isEmpty
+
+      // These concrete bounds produce concrete children. The host labels the
+      // result; a template parent alone does not determine the child's kind.
+      template = entry match {
+                   case WalletCard.Template(card) => card
+                   case other                     =>
+                     throw new IllegalStateException(s"the root card is ${PermissionCardKinds.kind(other)}")
+                 }
+      self            <- HostApi.getSelfMetadata()
+      selfHolder       = Holder.Agent(self.agentId)
+      lifespans        = List(2.hours, 1.hour, 3.hours)
+      timed            = lifespans.map(l => unwrap(s"derive $l child", template.derive(inspectOnly, Some(Lifespan(l)))))
+      templateId      <- template.id
+      timedParents    <- sequentially(timed)(_.parents)
+      templateDerived  = timedParents.forall(_ == List(templateId))
+      timedIds        <- sequentially(timed)(_.id)
+      shortExpiry     <- timed(1).expiresAt
+      _                = timed.foreach(card => unwrap("install timed child", card.install(selfHolder)))
+      installedWallet <- walletWithIds()
+      (children, rest) = installedWallet.partition(e => timedIds.contains(e._2))
+      _                = rest.foreach(_._1.card.release())
+      childKinds       = children.map(e => PermissionCardKinds.kind(e._1)).sorted.mkString(",")
+      timedRoots       = children.sortBy(e => timedIds.indexOf(e._2)).map(_._1.card)
+
+      // 4. Derive a scope card and send it with awaited RPC calls.
+      scope = unwrap("deriveScope", PermissionsApi.deriveScope(List(root), inspectOnly))
+
+      // A scope card expires with its earliest root card, also for the callee:
+      // the roots are a card without expiry and the cards with 2h, 1h and 3h
+      // lifespans, in this order, so neither the first nor the last expiring
+      // root is the earliest.
+      expiringScope        = unwrap("deriveScope expiring", PermissionsApi.deriveScope(root :: timedRoots, inspectOnly))
+      expiringScopeExpiry <- expiringScope.expiresAt
+      scopeExpiry          = shortExpiry.nonEmpty && expiringScopeExpiry == shortExpiry
+
       remote        <- ScalaPermissionCardTargetClient.upsert(target)
       targetAgentId <- remote.selfAgentId()
       before        <- remote.inspectAllowed()
       perCall       <- remote.inspectAllowed.withScopeCard(scope)()
       byDefault     <- remote.withDefaultScopeCard(scope).inspectAllowed()
       after         <- remote.inspectAllowed()
-      scopeUsable    = scope.isPresent && scope.inspect().isRight
+      scopeUsable   <- (if (scope.isPresent) scope.inspect().map(_.isRight) else Future.successful(false))
       deniedDerive  <- remote.deriveFromWalletError()
       kindsPlain    <- remote.walletKinds()
       kindsLent     <- remote.walletKinds.withScopeCard(scope)()
@@ -229,15 +253,16 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
       // 6. Revoke a card and check the returned count and the lost authority.
       selfHeld        = unwrap("derive self-held", derived.derive(inspectOnly))
       grandchild      = unwrap("derive grandchild", selfHeld.derive(inspectOnly))
-      selfHeldId      = selfHeld.id
+      selfHeldId     <- selfHeld.id
       selfInstalled   = selfHeld.install(selfHolder)
-      heldBefore      = walletHas(selfHeldId)
+      heldBefore     <- walletHas(selfHeldId)
+      selfWallet     <- walletWithIds()
       (selfKind, revoked) = {
-                              val (mine, rest) = PermissionsApi.wallet().partition(_.card.id == selfHeldId)
-                              rest.foreach(_.card.release())
-                              mine.drop(1).foreach(_.card.release())
-                              val kinds  = mine.headOption.map(PermissionCardKinds.kind)
-                              val result = mine.headOption.map {
+                              val (mine, rest) = selfWallet.partition(_._2 == selfHeldId)
+                              rest.foreach(_._1.card.release())
+                              mine.drop(1).foreach(_._1.card.release())
+                              val kinds  = mine.headOption.map(e => PermissionCardKinds.kind(e._1))
+                              val result = mine.headOption.map(_._1).map {
                                 case WalletCard.Concrete(card) => card.revoke()
                                 case other                     =>
                                   other.card.release()
@@ -245,7 +270,7 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
                               }
                               (kinds, result)
                             }
-      heldAfter       = walletHas(selfHeldId)
+      heldAfter      <- walletHas(selfHeldId)
 
       // Revoking the parent of the card installed on the target removes the
       // target's authority.
@@ -254,16 +279,19 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
       targetExpiringAfter <- remote.expiringCardCount()
 
       // 7. Negative cases.
-      movedChild      = Try(child.inspect()).failed.toOption.exists(_.isInstanceOf[IllegalStateException])
-      mismatchCard    = unwrap(
-                          "derive mismatch card",
-                          PermissionsApi.deriveFromWallet(
-                            Bounds(lowerPositive = List(inspectGrant.copy(recipient = "nobody@invalid.example")))
-                          )
-                        )
-      mismatch        = mismatchCard.install(holder)
+      movedChild      <- child.inspect().transform(result =>
+                           scala.util.Success(result.failed.toOption.exists(_.isInstanceOf[IllegalStateException]))
+                         )
+      mismatchCard     = unwrap(
+                           "derive mismatch card",
+                           PermissionsApi.deriveFromWallet(
+                             Bounds(lowerPositive = List(inspectGrant.copy(recipient = "nobody@invalid.example")))
+                           )
+                         )
+      mismatch         = mismatchCard.install(holder)
+      rootScopeExpiry <- scope.expiresAt
     } yield {
-      val childrenRevoked = children.map {
+      val childrenRevoked = children.map(_._1).map {
         case WalletCard.Concrete(card) => card.revoke()
         case other                     =>
           other.card.release()
@@ -282,7 +310,7 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
         s"template-derive=$templateDerived",
         s"template-children=$childKinds",
         s"scope-expiry=$scopeExpiry",
-        s"root-scope-expiry=${scope.expiresAt}",
+        s"root-scope-expiry=$rootScopeExpiry",
         s"before=$before",
         s"per-call=$perCall",
         s"default=$byDefault",
@@ -309,8 +337,6 @@ final class ScalaPermissionCardAgentImpl(name: String) extends ScalaPermissionCa
         s"children-revoked=$childrenRevoked"
       )
     }
-    }
-  }
 }
 
 /** A user type named like a scoped call; the generated client must keep its meaning. */

@@ -26,12 +26,25 @@ mod raw_permissions {
 }
 
 /// The cards of this agent's wallet, of every kind.
-fn wallet_cards() -> impl Iterator<Item = golem_rust::schema::wit::wire::PermissionCard> {
-    wallet::self_wallet().into_iter().map(|card| match card {
-        types::WalletCard::Concrete(card)
-        | types::WalletCard::Template(card)
-        | types::WalletCard::Scope(card) => card,
-    })
+async fn wallet_cards() -> impl Iterator<Item = golem_rust::schema::wit::wire::PermissionCard> {
+    wallet::self_wallet()
+        .await
+        .into_iter()
+        .map(|card| match card {
+            types::WalletCard::Concrete(card)
+            | types::WalletCard::Template(card)
+            | types::WalletCard::Scope(card) => card,
+        })
+}
+
+/// The first card of this agent's wallet whose id is `id`.
+async fn wallet_card(id: &CardId) -> Option<golem_rust::schema::wit::wire::PermissionCard> {
+    for card in wallet_cards().await {
+        if &CardId::from(types::id(&card).await) == id {
+            return Some(card);
+        }
+    }
+    None
 }
 
 #[tool_definition(version = "1.0.0")]
@@ -45,10 +58,10 @@ struct WalletMutationImpl;
 impl WalletMutation for WalletMutationImpl {
     async fn change(&self, id: CardId, target: Option<AgentId>) -> (bool, u64, bool, bool) {
         let _ = wasi::clocks::wall_clock::now();
-        let card = wallet_cards()
-            .find(|card| CardId::from(types::id(card)) == id)
+        let card = wallet_card(&id)
+            .await
             .expect("the entity must consume the queued install");
-        assert_eq!(wallet::self_version().generation, 1);
+        assert_eq!(wallet::self_version().await.generation, 1);
         let expected = golem_rust::encode_schema_graph(
             &golem_rust::schema::try_into_schema_graph::<Option<String>>().unwrap(),
         )
@@ -60,8 +73,8 @@ impl WalletMutation for WalletMutationImpl {
         } else {
             assert_eq!(revoke::revoke_card(card).expect("revoke installed card"), 1);
         }
-        let present = wallet_cards().any(|card| CardId::from(types::id(&card)) == id);
-        let generation = wallet::self_version().generation;
+        let present = wallet_card(&id).await.is_some();
+        let generation = wallet::self_version().await.generation;
         let denied = matches!(
             host::get_config_value(&["probe".to_string()], &expected),
             Err(host::ConfigValueError::PermissionDenied)

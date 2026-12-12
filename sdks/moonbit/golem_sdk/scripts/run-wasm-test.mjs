@@ -212,14 +212,15 @@ function permissionHostErr(retPtr, kind, message) {
 
 const permissionHostImports = {
   "golem:permissions/types@0.1.0": {
-    id(handle, retPtr) {
+    "[async-lower]id"(handle, retPtr) {
       permissionHostWriteCardId(
         new DataView(instance.exports.memory.buffer),
         retPtr,
         handle,
       )
+      return 2
     },
-    parents(handle, retPtr) {
+    "[async-lower]parents"(handle, retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
       permissionHostWriteList(
         memory,
@@ -228,8 +229,9 @@ const permissionHostImports = {
         permissionHost.parents.get(handle) ?? [],
         (at, parent) => permissionHostWriteCardId(memory, at, parent),
       )
+      return 2
     },
-    "expires-at"(handle, retPtr) {
+    "[async-lower]expires-at"(handle, retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
       const expiresAt = permissionHost.expiries.get(handle)
       if (expiresAt !== undefined) {
@@ -239,15 +241,16 @@ const permissionHostImports = {
       } else {
         memory.setUint8(retPtr, 0)
       }
+      return 2
     },
   },
   "golem:permissions/inspect@0.1.0": {
-    "inspect-card"(handle, retPtr) {
+    "[async-lower]inspect-card"(handle, retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
       if (handle !== 11) {
         memory.setUint8(retPtr, 1)
         permissionHostWriteError(memory, retPtr + 4, "not-permitted", "card:inspect is not permitted")
-        return
+        return 2
       }
       memory.setUint8(retPtr, 0)
       const grant = ["card", "alice/*", "*", "inspect", "*"]
@@ -259,6 +262,7 @@ const permissionHostImports = {
       for (const offset of [12, 20, 28]) {
         permissionHostWriteList(memory, retPtr + offset, 40, [], () => {})
       }
+      return 2
     },
   },
   "golem:permissions/derive@0.1.0": {
@@ -325,7 +329,7 @@ const permissionHostImports = {
     },
   },
   "golem:permissions/wallet@0.1.0": {
-    "self-wallet"(retPtr) {
+    "[async-lower]self-wallet"(retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
       // `wallet-card` cases: 0 concrete, 1 template, 2 scope.
       const entries = [[0, 11], [1, 12]]
@@ -334,13 +338,15 @@ const permissionHostImports = {
         memory.setUint8(at, tag)
         memory.setInt32(at + 4, handle, true)
       })
+      return 2
     },
-    "self-version"(retPtr) {
+    "[async-lower]self-version"(retPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
       permissionHostWriteList(memory, retPtr, 1, [...Array(32).keys()], (at, byte) =>
         memory.setUint8(at, byte),
       )
       memory.setBigUint64(retPtr + 8, 9n, true)
+      return 2
     },
     "install-card"(handle, holderTag, high, low, retPtr) {
       permissionHost.installCalls++

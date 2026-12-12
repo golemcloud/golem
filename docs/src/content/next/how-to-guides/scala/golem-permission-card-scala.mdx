@@ -40,8 +40,8 @@ import golem.host.PermissionsApi._
 
 ```scala
 // Module level
-val entries: List[WalletCard]                        = wallet()
-val version: WalletVersionToken                      = walletVersion()
+val entries: Future[List[WalletCard]]                = wallet()
+val version: Future[WalletVersionToken]              = walletVersion()
 val fromWallet: Either[PermissionError, PersistentCard] =
   deriveFromWallet(Bounds(lowerPositive = List(grant)), Some(Lifespan(1.hour)))
 val scope: Either[PermissionError, ScopeCard]        = deriveScope(List(parent), Bounds(lowerPositive = List(grant)))
@@ -49,8 +49,10 @@ val modules: List[KernelModule]                      = listModules()
 val valid: Either[PermissionError, Unit]             = validateGrant(grant)
 
 // Borrow any Card: it stays usable
-card.id; card.parents; card.expiresAt
-card.inspect()                                  // Either[PermissionError, CardView]
+card.id                                         // Future[CardId]
+card.parents                                    // Future[List[CardId]]
+card.expiresAt                                  // Future[Option[Timestamp]]
+card.inspect()                                  // Future[Either[PermissionError, CardView]]
 
 // PermissionCard and PolymorphicPermissionCard
 card.derive(Bounds(...), Some(Lifespan(10.minutes)))  // Either[PermissionError, PersistentCard]
@@ -61,12 +63,17 @@ card.release()                                  // any Card: drop a handle that 
 ```
 
 ```scala
-wallet().foreach {
+wallet().map(_.foreach {
   case WalletCard.Concrete(card) => card.release()
   case WalletCard.Template(card) => card.release()   // for example the agent's initial card
   case WalletCard.Scope(card)    => card.release()   // the scope card lent to this invocation
-}
+})
 ```
+
+- `wallet()`, `walletVersion()`, `id`, `parents`, `expiresAt` and `inspect()` are asynchronous host
+  calls and return a `Future`. While one of them is pending it borrows the card: `release()`,
+  `revoke()`, `install` and sending the card throw `IllegalStateException` until the `Future`
+  completes. Chain the next step on the `Future` instead of moving the card beside it.
 
 - For `card.derive`, the positive lists of `Bounds` are the grants of the parent to retain and the
   negative lists are the denials to add. For `deriveFromWallet` and `deriveScope`, the four lists

@@ -73,12 +73,12 @@ traps stay traps.
 
 | Call | Effect on the card |
 | --- | --- |
-| `permissions.wallet()` | Returns the owned cards in this agent's wallet as `WalletCard` entries. `release()` the ones you do not keep. |
-| `permissions.walletVersion()` | Wallet version; changes whenever the set of installed cards changes. |
+| `await permissions.wallet()` | Returns the owned cards in this agent's wallet as `WalletCard` entries. `release()` the ones you do not keep. |
+| `await permissions.walletVersion()` | Wallet version; changes whenever the set of installed cards changes. |
 | `permissions.deriveFromWallet(bounds, lifespan?)` | New card from a single wallet card. |
 | `permissions.deriveScope(parents, bounds)` | New invocation-local `ScopeCard`. Borrows the parents (persistent or scope cards). |
-| `card.id()`, `card.parents()`, `card.expiresAt()` | Borrow. Trap when the host no longer knows the card, or when its card is revoked or expired. A scope card's `expiresAt()` is the earliest expiry of its root cards. |
-| `card.inspect()` | Borrow. Returns the `CardView` (four grant lists). Needs `card:inspect`. |
+| `await card.id()`, `await card.parents()`, `await card.expiresAt()` | Borrow. Trap when the host no longer knows the card, or when its card is revoked or expired. A scope card's `expiresAt()` is the earliest expiry of its root cards. |
+| `await card.inspect()` | Borrow. Returns the `CardView` (four grant lists). Needs `card:inspect`. |
 | `card.derive(bounds, lifespan?)` | Borrow. New narrower child card. Needs `card:derive`. |
 | `card.revoke()` | **Moves** the card. Revokes it and every card derived from it; returns the revoked count. |
 | `card.install(holder)` | **Moves** the card into another agent's wallet. |
@@ -91,13 +91,17 @@ traps stay traps.
 `revoke` and `install` move the card before the host call, because the host drops the handle even
 when the call fails. Any later use of a moved card throws; check with `card.isMoved()`.
 
+`wallet`, `walletVersion`, `id`, `parents`, `expiresAt` and `inspect` are asynchronous host calls
+and return a `Promise`. While one of them is pending it borrows the card: `release`, `revoke`,
+`install` and sending the card throw until the promise settles.
+
 ## The wallet
 
 `permissions.wallet()` returns a list of `WalletCard`, a discriminated union on `tag`. Each case
 has its own card type:
 
 ```typescript
-for (const entry of permissions.wallet()) {
+for (const entry of await permissions.wallet()) {
   switch (entry.tag) {
     case 'concrete': // entry.card: PermissionCard
     case 'template': // entry.card: PolymorphicPermissionCard
@@ -115,7 +119,7 @@ const parent = permissions.deriveFromWallet({ lowerPositive: [readSecretEnv] }).
 const child = parent
   .derive({ lowerPositive: [readSecretEnv] }, permissions.Lifespan.of(Duration.hours(1)))
   .unwrap();
-console.log(child.parents()[0] === parent.id()); // true
+console.log((await child.parents())[0] === (await parent.id())); // true
 
 const revoked = parent.revoke(); // Result<number, PermissionError>; parent and child are revoked
 child.release(); // the local handle stays open until released, even after the cascade
@@ -158,18 +162,19 @@ cannot be revoked, installed, used as the parent of a persistent card, or sent a
 
 ```typescript
 // Keep the template wallet card that carries the grant and release the others.
-const wallet = permissions.wallet();
-const entry = wallet.find(
-  (entry) =>
+let template: permissions.PolymorphicPermissionCard | undefined;
+for (const entry of await permissions.wallet()) {
+  const grantsToken =
+    template === undefined &&
     entry.tag === 'template' &&
-    entry.card.inspect().match(
+    (await entry.card.inspect()).match(
       (view) => view.lowerPositive.some((grant) => grant.resourceId === readSecretEnv.resourceId),
       () => false,
-    ),
-);
-for (const other of wallet) if (other !== entry) other.card.release();
-if (entry?.tag !== 'template') throw new Error('no template wallet card grants API_TOKEN');
-const template = entry.card;
+    );
+  if (grantsToken && entry.tag === 'template') template = entry.card;
+  else entry.card.release();
+}
+if (template === undefined) throw new Error('no template wallet card grants API_TOKEN');
 
 const scope = permissions.deriveScope([template], { lowerPositive: [readSecretEnv] }).unwrap();
 
@@ -229,3 +234,4 @@ const delegate = toolDefinition('delegate').body((body) =>
 - Switch on `WalletCard.tag` to get each card with its own type; do not cast one card type to
   another.
 - Do not keep a card after `revoke`, `install`, `release`, or after sending it to another agent.
+- Await `id`, `parents`, `expiresAt` and `inspect` before you move the card.

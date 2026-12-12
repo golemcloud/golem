@@ -13,11 +13,11 @@ interface wallet {
     /// contains that scope card, as a `scope` entry, if the caller holds
     /// `card:inspect`. Without `card:inspect` the scope card is sealed: it
     /// still authorizes the invocation but is not listed.
-    self-wallet: func() -> list<wallet-card>;
+    self-wallet: async func() -> list<wallet-card>;
 
     /// Version token for the caller's wallet, changed whenever the set of
     /// installed cards changes.
-    self-version: func() -> wallet-version-token;
+    self-version: async func() -> wallet-version-token;
 
     /// Install `card` onto `target`. Returns unit on success.
     ///

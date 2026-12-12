@@ -19,6 +19,14 @@ use super::{
     SerializablePermissionError, Uuid, WorkerCtx, WorkerExecutorError, anyhow, permissions_types,
     serialize,
 };
+use crate::durable_host::attribution::with_import_access;
+use crate::durable_host::concurrent::{
+    AccessClaimOptions, CompletionDelivery, DeferredCallReplayOutcome, InvocationIdSource,
+};
+use futures::future::BoxFuture;
+use golem_common::model::InvocationId;
+use golem_common::model::oplog::OplogIndex;
+use wasmtime::component::{Accessor, HasSelf};
 
 pub(super) fn permission_error_to_anyhow(
     error: permissions_types::PermissionError,
@@ -134,31 +142,138 @@ where
             Err(error) => return Err(call.trap(error)),
         };
         if recorded.invocation_id != invocation_id {
-            return Err(call.trap(WorkerExecutorError::unexpected_oplog_entry(
+            return Err(call.trap(decision_invocation_mismatch(
                 call.start_index(),
-                format!("permission-card decision for invocation {invocation_id:?}"),
-                format!(
-                    "permission-card decision for invocation {:?}",
-                    recorded.invocation_id
-                ),
+                invocation_id,
+                recorded.invocation_id,
             )));
         }
     }
     let start_index = call.start_index();
     let response = call
-        .run(ctx, async move |ctx| {
-            let result = match decide(ctx).await? {
-                Ok(decided) => Ok(serialize(&decided).map_err(|error| {
-                    anyhow!("failed to serialize a permission-card decision: {error}")
-                })?),
-                Err(error) => Err(permission_error_to_serializable(error)),
-            };
-            Ok::<_, anyhow::Error>(HostResponsePermissionCardDecision { result })
-        })
+        .run(ctx, async move |ctx| decision_response(decide(ctx).await?))
         .await?;
+    decided_from_response(&ctx.state.owned_agent_id.agent_id, start_index, response)
+}
+
+/// [`record_card_decision`] for a guest import that runs in a Store task. `invocation_id` is the
+/// invocation that the import is attributed to, read when the import was called, and
+/// `call_invocation_id` the identity of the import's durable calls. The decision call's guest
+/// completion is returned for the caller to deliver, or to settle when the operation goes on.
+pub(super) async fn record_card_decision_access<U, Ctx, Pair, T, Decide>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    call_invocation_id: InvocationIdSource,
+    invocation_id: Option<InvocationId>,
+    card_ids: Vec<Uuid>,
+    decide: Decide,
+) -> anyhow::Result<(
+    Result<T, permissions_types::PermissionError>,
+    CompletionDelivery,
+)>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+    Pair: HostPayloadPair<
+            Req = HostRequestPermissionCardDecision,
+            Resp = HostResponsePermissionCardDecision,
+        >,
+    T: BinarySerializer + BinaryDeserializer + Send,
+    Decide: for<'a> FnOnce(
+            &'a Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+        ) -> BoxFuture<
+            'a,
+            anyhow::Result<Result<T, permissions_types::PermissionError>>,
+        > + Send,
+{
+    let mut handle = DurableCallSession::<Pair, NotCancellable>::start_access_with_options(
+        accessor,
+        accessor.getter(),
+        DurableFunctionType::ReadLocal,
+        AccessClaimOptions {
+            invocation_id: call_invocation_id,
+            ..Default::default()
+        },
+        HostRequestPermissionCardDecision {
+            invocation_id,
+            card_ids,
+        },
+    )
+    .await?;
+    let start_index = handle.start_index();
+    let (response, delivery) = 'result: {
+        if !handle.is_live() {
+            let recorded = handle
+                .recorded_request_access(accessor, accessor.getter())
+                .await
+                .map_err(|error| handle.trap(error))?;
+            if recorded.invocation_id != invocation_id {
+                return Err(handle.trap(decision_invocation_mismatch(
+                    start_index,
+                    invocation_id,
+                    recorded.invocation_id,
+                )));
+            }
+            match handle
+                .replay_access_deferred(accessor, accessor.getter())
+                .await?
+            {
+                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                    break 'result (response, delivery);
+                }
+                DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+            }
+        }
+        let response = match decide(accessor).await.and_then(decision_response) {
+            Ok(response) => response,
+            Err(error) => return Err(handle.trap(error)),
+        };
+        handle
+            .complete_access_deferred(accessor, accessor.getter(), response)
+            .await?
+    };
+    let agent_id = with_import_access(accessor, |mut access| {
+        access.get().state.owned_agent_id.agent_id
+    });
+    match decided_from_response(&agent_id, start_index, response) {
+        Ok(decided) => Ok((decided, delivery)),
+        Err(error) => {
+            delivery.suppress();
+            Err(error)
+        }
+    }
+}
+
+fn decision_invocation_mismatch(
+    start_index: OplogIndex,
+    invocation_id: Option<InvocationId>,
+    recorded_invocation_id: Option<InvocationId>,
+) -> WorkerExecutorError {
+    WorkerExecutorError::unexpected_oplog_entry(
+        start_index,
+        format!("permission-card decision for invocation {invocation_id:?}"),
+        format!("permission-card decision for invocation {recorded_invocation_id:?}"),
+    )
+}
+
+fn decision_response<T: BinarySerializer>(
+    decided: Result<T, permissions_types::PermissionError>,
+) -> anyhow::Result<HostResponsePermissionCardDecision> {
+    let result = match decided {
+        Ok(decided) => Ok(serialize(&decided)
+            .map_err(|error| anyhow!("failed to serialize a permission-card decision: {error}"))?),
+        Err(error) => Err(permission_error_to_serializable(error)),
+    };
+    Ok(HostResponsePermissionCardDecision { result })
+}
+
+fn decided_from_response<T: BinaryDeserializer>(
+    agent_id: &golem_common::model::AgentId,
+    start_index: OplogIndex,
+    response: HostResponsePermissionCardDecision,
+) -> anyhow::Result<Result<T, permissions_types::PermissionError>> {
     match response.result {
         Ok(decided) => Ok(Ok(decode_recorded_decision(
-            &ctx.state.owned_agent_id.agent_id,
+            agent_id,
             start_index,
             &decided,
         )?)),

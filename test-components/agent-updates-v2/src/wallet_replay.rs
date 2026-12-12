@@ -28,12 +28,27 @@ mod raw_permissions {
 }
 
 /// The cards of this agent's wallet, of every kind.
-fn wallet_cards() -> impl Iterator<Item = golem_rust::schema::wit::wire::PermissionCard> {
-    wallet::self_wallet().into_iter().map(|card| match card {
-        types::WalletCard::Concrete(card)
-        | types::WalletCard::Template(card)
-        | types::WalletCard::Scope(card) => card,
-    })
+async fn wallet_cards() -> impl Iterator<Item = golem_rust::schema::wit::wire::PermissionCard> {
+    wallet::self_wallet()
+        .await
+        .into_iter()
+        .map(|card| match card {
+            types::WalletCard::Concrete(card)
+            | types::WalletCard::Template(card)
+            | types::WalletCard::Scope(card) => card,
+        })
+}
+
+/// The first card of this agent's wallet whose id is `id`.
+async fn wallet_card(
+    id: &golem_rust::golem_schema::CardId,
+) -> Option<golem_rust::schema::wit::wire::PermissionCard> {
+    for card in wallet_cards().await {
+        if &golem_rust::golem_schema::CardId::from(types::id(&card).await) == id {
+            return Some(card);
+        }
+    }
+    None
 }
 
 #[agent_definition]
@@ -104,7 +119,7 @@ pub trait WalletSnapshotProbe {
         card: golem_rust::golem_schema::CardId,
         target: Option<golem_rust::AgentId>,
     );
-    fn observe(&self, card: golem_rust::golem_schema::CardId) -> (bool, u64, bool, bool);
+    async fn observe(&self, card: golem_rust::golem_schema::CardId) -> (bool, u64, bool, bool);
 }
 
 pub struct WalletSnapshotProbeImpl {
@@ -132,10 +147,9 @@ impl WalletSnapshotProbe for WalletSnapshotProbeImpl {
         *self.change.borrow_mut() = Some((card, target));
     }
 
-    fn observe(&self, card: golem_rust::golem_schema::CardId) -> (bool, u64, bool, bool) {
-        let present = wallet_cards()
-            .any(|handle| golem_rust::golem_schema::CardId::from(types::id(&handle)) == card);
-        let generation = wallet::self_version().generation;
+    async fn observe(&self, card: golem_rust::golem_schema::CardId) -> (bool, u64, bool, bool) {
+        let present = wallet_card(&card).await.is_some();
+        let generation = wallet::self_version().await.generation;
         let expected = golem_rust::encode_schema_graph(
             &golem_rust::schema::try_into_schema_graph::<Option<String>>().unwrap(),
         )
@@ -148,8 +162,8 @@ impl WalletSnapshotProbe for WalletSnapshotProbeImpl {
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         let change = self.change.borrow_mut().take();
         if let Some((id, target)) = change {
-            let card = wallet_cards()
-                .find(|handle| golem_rust::golem_schema::CardId::from(types::id(handle)) == id)
+            let card = wallet_card(&id)
+                .await
                 .expect("the save-hook card must be installed");
             if let Some(target) = target {
                 wallet::install_card(card, types::Holder::Agent((&target).into()))

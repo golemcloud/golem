@@ -79,8 +79,9 @@ fn permission_card() -> Result<PermissionCard, String> {
 }
 
 /// The agent's initial card, a template card.
-fn template_card() -> Result<PolymorphicPermissionCard, String> {
+async fn template_card() -> Result<PolymorphicPermissionCard, String> {
     permissions::wallet()
+        .await
         .into_iter()
         .find_map(|card| match card {
             WalletCard::Template(card) => Some(card),
@@ -108,7 +109,7 @@ pub trait CapabilityRpcReceiver {
     fn return_template(&self, card: PolymorphicPermissionCard) -> PolymorphicPermissionCard;
 
     /// Accepts a concrete card.
-    fn accept_card(&self, card: PermissionCard) -> bool;
+    async fn accept_card(&self, card: PermissionCard) -> bool;
 }
 
 /// A method-only client of `CapabilityRpcReceiver`, whose awaited calls
@@ -134,7 +135,7 @@ impl CapabilityRpcReceiver for CapabilityRpcReceiverImpl {
         child: PermissionCard,
     ) -> (String, bool, GuestSecretHandle, QuotaToken, PermissionCard) {
         let secret_id = secret_id(&secret).expect("received secret is usable");
-        let received_sent_card = child.parents() == vec![card.id()];
+        let received_sent_card = child.parents().await == vec![card.id().await];
         quota
             .reserve(0)
             .await
@@ -148,8 +149,8 @@ impl CapabilityRpcReceiver for CapabilityRpcReceiverImpl {
         card
     }
 
-    fn accept_card(&self, card: PermissionCard) -> bool {
-        let _ = card.id();
+    async fn accept_card(&self, card: PermissionCard) -> bool {
+        let _ = card.id().await;
         true
     }
 }
@@ -172,7 +173,7 @@ pub trait CapabilityRpcSender {
     /// to a concrete-card parameter.
     async fn round_trip(&self, receiver_name: String) -> Result<RoundTrip, String>;
 
-    fn codec_rejections(&self) -> Result<Vec<String>, String>;
+    async fn codec_rejections(&self) -> Result<Vec<String>, String>;
 }
 
 type RoundTrip = (Vec<String>, bool, bool, bool, Option<String>);
@@ -203,7 +204,7 @@ impl CapabilityRpcSender for CapabilityRpcSenderImpl {
         let permissions::PersistentCard::Concrete(child) = child else {
             return Err("expected a concrete child card".to_string());
         };
-        let sent_card_id = card.id();
+        let sent_card_id = card.id().await;
         let quota = QuotaToken::new("capability-rpc", 1);
         let client = CapabilityRpcReceiverClient::upsert(receiver_name).await;
         let receiver_agent_id = client
@@ -226,13 +227,13 @@ impl CapabilityRpcSender for CapabilityRpcSenderImpl {
         let revealed = reveal_secret(&secret).await?;
         let returned_secret_id = secret_id(&secret)?;
 
-        let template = template_card()?;
-        let template_id = template.id();
+        let template = template_card().await?;
+        let template_id = template.id().await;
         let returned_template = client.return_template(template).await;
 
         // The guest codecs see only the handle, so a template card value
         // decodes as a concrete card. The host checks the declared kind.
-        let mislabelled = PermissionCard::from_value(&template_card()?.to_value())
+        let mislabelled = PermissionCard::from_value(&template_card().await?.to_value())
             .map_err(|error| error.to_string())?;
         let mismatched_kind_error = acceptor
             .accept_card(mislabelled)
@@ -247,13 +248,13 @@ impl CapabilityRpcSender for CapabilityRpcSenderImpl {
                 revealed,
             ],
             receiver_got_sent_card,
-            card.id() == sent_card_id,
-            returned_template.id() == template_id,
+            card.id().await == sent_card_id,
+            returned_template.id().await == template_id,
             mismatched_kind_error,
         ))
     }
 
-    fn codec_rejections(&self) -> Result<Vec<String>, String> {
+    async fn codec_rejections(&self) -> Result<Vec<String>, String> {
         let alias_secret = self.secret.clone();
         let secret_alias = SchemaValue::Record {
             fields: vec![alias_secret.to_value(), alias_secret.to_value()],
@@ -286,7 +287,7 @@ impl CapabilityRpcSender for CapabilityRpcSenderImpl {
             .expect_err("consumed permission card must be rejected")
             .to_string();
 
-        let template = template_card()?;
+        let template = template_card().await?;
         let template_alias = SchemaValue::Record {
             fields: vec![template.to_value(), template.to_value()],
         };

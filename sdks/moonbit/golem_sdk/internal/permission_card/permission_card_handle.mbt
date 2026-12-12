@@ -62,7 +62,12 @@ pub struct GuestPermissionCardHandle {
   /// template card, `Some(false)` for a concrete card, and `None` until a
   /// typed card claims a holder lifted from a wire tree.
   priv mut polymorphic : Bool?
+  /// The number of pending host calls that borrow the handle.
+  priv mut borrows : Int32
 }
+
+///|
+const CARD_BORROWED : String = "permission card is borrowed by a pending host call and cannot move"
 
 ///|
 /// Wraps a handle that a host call returned. Use this only for a handle that
@@ -71,6 +76,7 @@ pub fn adopt(raw : @types.PermissionCard) -> GuestPermissionCardHandle {
   let handle : GuestPermissionCardHandle = {
     cell: Some(raw),
     polymorphic: None,
+    borrows: 0,
   }
   register(raw, () => handle.cell = None)
   handle
@@ -105,8 +111,12 @@ pub fn lift(raw : @types.PermissionCard) -> GuestPermissionCardHandle? {
 }
 
 ///|
-/// Moves the owned handle out, leaving the holder empty.
+/// Moves the owned handle out, leaving the holder empty. Aborts while a
+/// pending host call borrows the handle.
 pub fn take(handle : GuestPermissionCardHandle) -> @types.PermissionCard? {
+  if handle.borrows != 0 {
+    abort(CARD_BORROWED)
+  }
   let current = handle.cell
   if current is Some(raw) {
     unregister(raw)
@@ -119,6 +129,26 @@ pub fn take(handle : GuestPermissionCardHandle) -> @types.PermissionCard? {
 /// The owned handle, borrowed. The holder keeps it.
 pub fn borrow(handle : GuestPermissionCardHandle) -> @types.PermissionCard? {
   handle.cell
+}
+
+///|
+/// Runs `f` with the owned handle, borrowed until the asynchronous host call
+/// returns or is cancelled. The handle cannot move meanwhile. Returns `None`
+/// when the holder is empty.
+pub async fn[R] with_borrowed(
+  handle : GuestPermissionCardHandle,
+  f : async (@types.PermissionCard) -> R,
+) -> R? {
+  match handle.cell {
+    Some(raw) => {
+      handle.borrows += 1
+      defer {
+        handle.borrows -= 1
+      }
+      Some(f(raw))
+    }
+    None => None
+  }
 }
 
 ///|
@@ -159,19 +189,25 @@ pub impl Debug for GuestPermissionCardHandle with fn to_repr(self) {
 /// tool value.
 pub struct ScopeCardHandle {
   priv mut cell : @types.PermissionCard?
+  /// The number of pending host calls that borrow the handle.
+  priv mut borrows : Int32
 }
 
 ///|
 /// Wraps a scope-card handle that `derive-scope` returned.
 pub fn adopt_scope(raw : @types.PermissionCard) -> ScopeCardHandle {
-  let handle : ScopeCardHandle = { cell: Some(raw), }
+  let handle : ScopeCardHandle = { cell: Some(raw), borrows: 0, }
   register(raw, () => handle.cell = None)
   handle
 }
 
 ///|
-/// Moves the scope-card handle out, leaving the holder empty.
+/// Moves the scope-card handle out, leaving the holder empty. Aborts while a
+/// pending host call borrows the handle.
 pub fn take_scope(handle : ScopeCardHandle) -> @types.PermissionCard? {
+  if handle.borrows != 0 {
+    abort(CARD_BORROWED)
+  }
   let current = handle.cell
   if current is Some(raw) {
     unregister(raw)
@@ -184,6 +220,26 @@ pub fn take_scope(handle : ScopeCardHandle) -> @types.PermissionCard? {
 /// The scope-card handle, borrowed. The holder keeps it.
 pub fn borrow_scope(handle : ScopeCardHandle) -> @types.PermissionCard? {
   handle.cell
+}
+
+///|
+/// Runs `f` with the scope-card handle, borrowed until the asynchronous host
+/// call returns or is cancelled. The handle cannot move meanwhile. Returns
+/// `None` when the holder is empty.
+pub async fn[R] with_borrowed_scope(
+  handle : ScopeCardHandle,
+  f : async (@types.PermissionCard) -> R,
+) -> R? {
+  match handle.cell {
+    Some(raw) => {
+      handle.borrows += 1
+      defer {
+        handle.borrows -= 1
+      }
+      Some(f(raw))
+    }
+    None => None
+  }
 }
 
 ///|

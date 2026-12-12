@@ -37,6 +37,7 @@ import { PermissionsClient } from "./host/PermissionsClient.js"
 import { agentIdToWit } from "./internal/agentId.js"
 import { assertCapabilityReady } from "./internal/schema-model/capabilityTransaction.js"
 import {
+  borrowGuestPermissionCardHandle,
   createGuestPermissionCardHandle,
   type GuestPermissionCardHandle,
   isGuestPermissionCardHandle,
@@ -47,6 +48,7 @@ import {
 } from "./internal/schema-model/permissionCardHandle.js"
 import { PERMISSION_CARD_INTERNAL } from "./internal/schema-model/permissionCardInternal.js"
 import {
+  borrowScopeCard,
   createScopeCard,
   type GuestScopeCard,
   isScopeCard,
@@ -462,6 +464,18 @@ const borrowAny = (card: AnyCard): CoreTypes.PermissionCard => {
   return raw
 }
 
+/**
+ * Run an async host call that borrows the resource of `card`. The card cannot move until the
+ * call settles, because the host holds the borrow until then.
+ */
+const withBorrowed = <T>(
+  card: AnyCard,
+  run: (raw: CoreTypes.PermissionCard) => Promise<T>,
+): Promise<T> =>
+  isScopeCard(card)
+    ? borrowScopeCard(card, run)
+    : borrowGuestPermissionCardHandle(PERMISSION_CARD_INTERNAL, requireCard(card), run)
+
 const take = (card: PersistentCard): CoreTypes.PermissionCard => {
   const raw = takeGuestPermissionCardHandle(PERMISSION_CARD_INTERNAL, requireCard(card))
   if (raw === undefined) throw new Error("permission card has already been moved")
@@ -540,14 +554,18 @@ const toWitHolder = (holder: Holder): TypesHost.Holder => {
 /**
  * The card's identifier. The host traps when the handle is unknown or revoked.
  *
+ * The card cannot move while the call is pending: `revoke`, `install`, `release` and sending
+ * the card fail until it settles. The same holds for {@link parents}, {@link expiresAt} and
+ * {@link inspect}.
+ *
  * @since 1.6.0
  * @category accessors
  */
 export const id = (card: AnyCard): Effect.Effect<CardId, PermissionsHostError, PermissionsClient> =>
   Effect.gen(function* () {
     const host = yield* PermissionsClient
-    return yield* Effect.try({
-      try: () => makeCardId(host.id(borrowAny(card))),
+    return yield* Effect.tryPromise({
+      try: async () => makeCardId(await withBorrowed(card, host.id)),
       catch: hostFailure("id"),
     })
   })
@@ -564,8 +582,8 @@ export const parents = (
 ): Effect.Effect<ReadonlyArray<CardId>, PermissionsHostError, PermissionsClient> =>
   Effect.gen(function* () {
     const host = yield* PermissionsClient
-    return yield* Effect.try({
-      try: () => host.parents(borrowAny(card)).map(makeCardId),
+    return yield* Effect.tryPromise({
+      try: async () => (await withBorrowed(card, host.parents)).map(makeCardId),
       catch: hostFailure("parents"),
     })
   })
@@ -583,9 +601,9 @@ export const expiresAt = (
 ): Effect.Effect<Option.Option<Timestamp>, PermissionsHostError, PermissionsClient> =>
   Effect.gen(function* () {
     const host = yield* PermissionsClient
-    return yield* Effect.try({
-      try: () => {
-        const timestamp = host.expiresAt(borrowAny(card))
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const timestamp = await withBorrowed(card, host.expiresAt)
         return timestamp === undefined
           ? Option.none()
           : Option.some({ seconds: timestamp.seconds, nanoseconds: timestamp.nanoseconds })
@@ -605,9 +623,9 @@ export const inspect = (
 ): Effect.Effect<CardView, PermissionError | PermissionsHostError, PermissionsClient> =>
   Effect.gen(function* () {
     const host = yield* PermissionsClient
-    return yield* Effect.try({
-      try: () => {
-        const view = host.inspect(borrowAny(card))
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const view = await withBorrowed(card, host.inspect)
         return {
           lowerPositive: view.lowerPositive.map(fromWitGrant),
           lowerNegative: view.lowerNegative.map(fromWitGrant),
@@ -793,9 +811,9 @@ export const wallet: Effect.Effect<
   PermissionsClient
 > = Effect.gen(function* () {
   const host = yield* PermissionsClient
-  return yield* Effect.try({
-    try: () => {
-      const listed = host.wallet()
+  return yield* Effect.tryPromise({
+    try: async () => {
+      const listed = await host.wallet()
       const entries: WalletCard[] = []
       let index = 0
       try {
@@ -846,9 +864,9 @@ export const walletVersion: Effect.Effect<
   PermissionsClient
 > = Effect.gen(function* () {
   const host = yield* PermissionsClient
-  return yield* Effect.try({
-    try: () => {
-      const token = host.walletVersion()
+  return yield* Effect.tryPromise({
+    try: async () => {
+      const token = await host.walletVersion()
       return { walletIdHash: token.walletIdHash, generation: token.generation }
     },
     catch: hostFailure("walletVersion"),

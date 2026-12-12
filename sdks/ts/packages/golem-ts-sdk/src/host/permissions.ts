@@ -58,6 +58,7 @@ import {
   guestPermissionCardResourceIsTracked,
   permissionCardHandleWasLiftedFromWire,
   releaseGuestPermissionCardHandle,
+  borrowGuestPermissionCardHandle,
   peekGuestPermissionCardHandle,
   takeGuestPermissionCardHandle,
 } from '../internal/schema-model/permissionCardHandle';
@@ -319,6 +320,16 @@ function hostCall<T>(operation: () => T): Result<T, PermissionError> {
   }
 }
 
+async function asyncHostCall<T>(operation: () => Promise<T>): Promise<Result<T, PermissionError>> {
+  try {
+    return Result.ok(await operation());
+  } catch (error) {
+    const permissionError = permissionErrorFromHost(error);
+    if (permissionError === undefined) throw error;
+    return Result.err(permissionError);
+  }
+}
+
 // ============================================================
 // Conversions
 // ============================================================
@@ -405,6 +416,22 @@ function borrow(card: PersistentCard): RawPermissionCard {
   return raw;
 }
 
+/**
+ * Run an async host call that borrows the card's resource. The card cannot move
+ * until the call settles, because the host holds the borrow until then.
+ */
+async function withBorrowed<T>(
+  card: PersistentCard,
+  call: (raw: RawPermissionCard) => Promise<T>,
+): Promise<T> {
+  return borrowGuestPermissionCardHandle(
+    PERMISSION_CARD_INTERNAL,
+    handleOf(card),
+    CARD_MOVED,
+    call,
+  );
+}
+
 function take(card: PersistentCard): RawPermissionCard {
   const raw = takeGuestPermissionCardHandle(PERMISSION_CARD_INTERNAL, handleOf(card));
   if (raw === undefined) throw new Error(CARD_MOVED);
@@ -453,25 +480,30 @@ export abstract class PersistentCard {
     Object.freeze(this);
   }
 
-  /** The card's identifier. */
-  id(): CardId {
-    return cardIdFromRaw(rawId(borrow(this)));
+  /**
+   * The card's identifier. The card cannot move while the call is pending:
+   * {@link PersistentCard.revoke}, {@link PersistentCard.install},
+   * {@link PersistentCard.release} and sending the card throw until it settles.
+   */
+  async id(): Promise<CardId> {
+    return cardIdFromRaw(await withBorrowed(this, rawId));
   }
 
   /** The identifiers of the card's parents in the derivation DAG. */
-  parents(): CardId[] {
-    return rawParents(borrow(this)).map(cardIdFromRaw);
+  async parents(): Promise<CardId[]> {
+    return (await withBorrowed(this, rawParents)).map(cardIdFromRaw);
   }
 
   /** The card's expiry, or `undefined` when its lifespan is unbounded. */
-  expiresAt(): Timestamp | undefined {
-    return timestampFromRaw(rawExpiresAt(borrow(this)));
+  async expiresAt(): Promise<Timestamp | undefined> {
+    return timestampFromRaw(await withBorrowed(this, rawExpiresAt));
   }
 
   /** The card's grant lattice. Requires `card:inspect` authority over the card. */
-  inspect(): Result<CardView, PermissionError> {
-    const raw = borrow(this);
-    return hostCall(() => cardViewFromRaw(inspectCard(raw)));
+  async inspect(): Promise<Result<CardView, PermissionError>> {
+    return withBorrowed(this, (raw) =>
+      asyncHostCall(async () => cardViewFromRaw(await inspectCard(raw))),
+    );
   }
 
   /**
@@ -601,6 +633,8 @@ export function borrowPermissionCardInternal(
 
 interface ScopeCardState {
   raw: RawPermissionCard | undefined;
+  // The number of pending host calls that borrow the resource.
+  borrows: number;
 }
 
 const scopeCardStates = new WeakMap<ScopeCard, ScopeCardState>();
@@ -619,6 +653,21 @@ function borrowScope(card: ScopeCard): RawPermissionCard {
   const raw = scopeStateOf(card).raw;
   if (raw === undefined) throw new Error(SCOPE_CARD_MOVED);
   return raw;
+}
+
+async function withBorrowedScope<T>(
+  card: ScopeCard,
+  call: (raw: RawPermissionCard) => Promise<T>,
+): Promise<T> {
+  const state = scopeStateOf(card);
+  const raw = state.raw;
+  if (raw === undefined) throw new Error(SCOPE_CARD_MOVED);
+  state.borrows += 1;
+  try {
+    return await call(raw);
+  } finally {
+    state.borrows -= 1;
+  }
 }
 
 function borrowParent(
@@ -652,33 +701,37 @@ export class ScopeCard {
   /** @internal */
   constructor(key: PermissionCardInternal, raw: RawPermissionCard) {
     requirePermissionCardInternal(key);
-    scopeCardStates.set(this, { raw });
+    scopeCardStates.set(this, { raw, borrows: 0 });
     registerPermissionCardObject(key, this);
     Object.freeze(this);
   }
 
-  /** The scope card's identifier. */
-  id(): CardId {
-    return cardIdFromRaw(rawId(borrowScope(this)));
+  /**
+   * The scope card's identifier. The scope card cannot be released while the
+   * call is pending.
+   */
+  async id(): Promise<CardId> {
+    return cardIdFromRaw(await withBorrowedScope(this, rawId));
   }
 
   /** The identifiers of the scope card's root cards. */
-  parents(): CardId[] {
-    return rawParents(borrowScope(this)).map(cardIdFromRaw);
+  async parents(): Promise<CardId[]> {
+    return (await withBorrowedScope(this, rawParents)).map(cardIdFromRaw);
   }
 
   /**
    * The earliest expiry of the root cards of this scope card, or `undefined`
    * when no root card expires. The scope card stops authorizing then.
    */
-  expiresAt(): Timestamp | undefined {
-    return timestampFromRaw(rawExpiresAt(borrowScope(this)));
+  async expiresAt(): Promise<Timestamp | undefined> {
+    return timestampFromRaw(await withBorrowedScope(this, rawExpiresAt));
   }
 
   /** The scope card's grant lattice. Requires `card:inspect` authority. */
-  inspect(): Result<CardView, PermissionError> {
-    const raw = borrowScope(this);
-    return hostCall(() => cardViewFromRaw(inspectCard(raw)));
+  async inspect(): Promise<Result<CardView, PermissionError>> {
+    return withBorrowedScope(this, (raw) =>
+      asyncHostCall(async () => cardViewFromRaw(await inspectCard(raw))),
+    );
   }
 
   /** Drop this agent's handle to the scope card. Every later use throws. */
@@ -686,6 +739,9 @@ export class ScopeCard {
     const state = scopeStateOf(this);
     const raw = state.raw as (RawPermissionCard & { [Symbol.dispose]?: () => void }) | undefined;
     if (raw === undefined) throw new Error(SCOPE_CARD_MOVED);
+    if (state.borrows > 0) {
+      throw new Error('scope card is borrowed by a pending host call and cannot be released');
+    }
     state.raw = undefined;
     raw[Symbol.dispose]?.();
   }
@@ -834,8 +890,8 @@ function cleanUp(cleanup: () => void): void {
  * scope card from {@link deriveScope}, it is valid only during the current
  * invocation.
  */
-export function wallet(): WalletCard[] {
-  const raws = selfWallet();
+export async function wallet(): Promise<WalletCard[]> {
+  const raws = await selfWallet();
   const cards: WalletCard[] = [];
   try {
     for (const raw of raws) cards.push(walletCardFromRaw(raw));
@@ -855,8 +911,8 @@ export function wallet(): WalletCard[] {
 }
 
 /** This agent's wallet version. */
-export function walletVersion(): WalletVersionToken {
-  const raw = selfVersion();
+export async function walletVersion(): Promise<WalletVersionToken> {
+  const raw = await selfVersion();
   return Object.freeze({ walletIdHash: raw.walletIdHash, generation: raw.generation });
 }
 

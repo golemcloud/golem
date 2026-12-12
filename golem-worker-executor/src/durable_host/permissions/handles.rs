@@ -22,6 +22,17 @@ use super::{
     Uuid, WorkerCtx, WorkerExecutorError, permission_error_to_anyhow, permissions_types, serialize,
     worker_error_to_permission_error,
 };
+use crate::durable_host::attribution::with_import_access;
+use crate::durable_host::concurrent::{
+    AccessClaimOptions, CompletionDelivery, DeferredCallReplayOutcome, InvocationIdSource,
+    access_invocation_id,
+};
+use crate::durable_host::golem::v1x::retained_access;
+use crate::services::card::CardService;
+use golem_common::model::oplog::OplogIndex;
+use golem_common::model::{AgentId, RetryProperties};
+use std::sync::Arc;
+use wasmtime::component::HasSelf;
 
 impl PermissionCardEntry {
     pub(super) fn from_card(card: StoredCard) -> Self {
@@ -410,19 +421,21 @@ pub(super) fn card_is_expired_at(
         .is_some_and(|expires_at| expires_at <= now)
 }
 
-/// Asks the card service whether the card behind a persistent handle is still live. A live card
-/// resolves to the handle's cached copy or the caller's wallet copy when there is one, so the
-/// resolved card does not depend on how the card service renders it. A card the service omits
-/// from its answer has no settled state yet, so the omission is a transient failure.
-pub(super) async fn observe_permission_card_liveness<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    handle: &Resource<PermissionCardHandleRep>,
-    snapshot: &PermissionCardValuePayload,
-) -> Result<SerializablePermissionCardLiveness, WorkerExecutorError> {
-    let card_id = CardId(snapshot.card_id);
-    let state = ctx
-        .state
-        .card_service
+pub(super) fn invalid_handle_permission_error(
+    error: impl std::fmt::Display,
+) -> permissions_types::PermissionError {
+    permissions_types::PermissionError::NotPermitted(format!(
+        "invalid permission-card handle: {error}"
+    ))
+}
+
+/// The state the card service reports for `card_id`. A card the service omits from its answer
+/// has no settled state yet, so the omission is a transient failure.
+async fn registered_card_state(
+    card_service: &Arc<dyn CardService>,
+    card_id: CardId,
+) -> Result<CardState, WorkerExecutorError> {
+    card_service
         .check_cards(vec![card_id])
         .await?
         .remove(&card_id)
@@ -430,12 +443,22 @@ pub(super) async fn observe_permission_card_liveness<Ctx: WorkerCtx>(
             WorkerExecutorError::runtime(format!(
                 "the card service returned no state for permission card {card_id}"
             ))
-        })?;
-    let expired = card_is_expired_at(snapshot, jiff::Timestamp::now());
+        })
+}
+
+/// The liveness a `card-liveness` call records for the card service's answer `state`. A live card
+/// resolves to `local_card`, the handle's cached copy or the caller's wallet copy, when there is
+/// one, so the resolved card does not depend on how the card service renders it.
+fn card_liveness(
+    card_id: CardId,
+    state: CardState,
+    expired: bool,
+    local_card: impl FnOnce() -> Result<Option<StoredCard>, WorkerExecutorError>,
+) -> Result<SerializablePermissionCardLiveness, WorkerExecutorError> {
     match state {
         _ if expired => Ok(SerializablePermissionCardLiveness::Expired),
         CardState::Live(registered) => {
-            let card = local_permission_card(ctx, handle, card_id)?.unwrap_or(*registered);
+            let card = local_card()?.unwrap_or(*registered);
             let card = serialize(&card).map_err(|error| {
                 WorkerExecutorError::runtime(format!(
                     "failed to serialize permission card {card_id}: {error}"
@@ -445,6 +468,55 @@ pub(super) async fn observe_permission_card_liveness<Ctx: WorkerCtx>(
         }
         CardState::Revoked | CardState::Unknown => Ok(SerializablePermissionCardLiveness::Revoked),
     }
+}
+
+fn liveness_request_mismatch(
+    start_index: OplogIndex,
+    recorded_card_id: Uuid,
+    card_id: CardId,
+) -> WorkerExecutorError {
+    WorkerExecutorError::unexpected_oplog_entry(
+        start_index,
+        format!("card-liveness request for permission card {recorded_card_id}"),
+        format!("card-liveness request for permission card {card_id}"),
+    )
+}
+
+/// The card that the `card-liveness` call whose `Start` is at `start_index` resolved the handle
+/// with `snapshot` to, or the typed error of a card that is no longer usable.
+fn resolved_card_from_liveness(
+    agent_id: &AgentId,
+    start_index: OplogIndex,
+    snapshot: &PermissionCardValuePayload,
+    liveness: SerializablePermissionCardLiveness,
+) -> anyhow::Result<Result<StoredCard, permissions_types::PermissionError>> {
+    let card_id = CardId(snapshot.card_id);
+    match liveness {
+        SerializablePermissionCardLiveness::Live(card) => {
+            let card = super::creation::decode_recorded_card(agent_id, start_index, &card)?;
+            if snapshot_matches_card(snapshot, &card) {
+                Ok(Ok(card))
+            } else {
+                Ok(Err(snapshot_mismatch_error("resolved", snapshot, &card)))
+            }
+        }
+        SerializablePermissionCardLiveness::Revoked => Ok(Err(card_revoked_error(card_id))),
+        SerializablePermissionCardLiveness::Expired => Ok(Err(card_expired_error(card_id))),
+    }
+}
+
+/// Asks the card service whether the card behind a persistent handle is still live.
+pub(super) async fn observe_permission_card_liveness<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    handle: &Resource<PermissionCardHandleRep>,
+    snapshot: &PermissionCardValuePayload,
+) -> Result<SerializablePermissionCardLiveness, WorkerExecutorError> {
+    let card_id = CardId(snapshot.card_id);
+    let state = registered_card_state(&ctx.state.card_service, card_id).await?;
+    let expired = card_is_expired_at(snapshot, jiff::Timestamp::now());
+    card_liveness(card_id, state, expired, || {
+        local_permission_card(ctx, handle, card_id)
+    })
 }
 
 /// Resolves a persistent handle for one guest-visible operation. The card may be revoked or
@@ -457,11 +529,7 @@ pub(super) async fn resolve_permission_card<Ctx: WorkerCtx>(
 ) -> anyhow::Result<Result<StoredCard, permissions_types::PermissionError>> {
     let snapshot = match permission_card_snapshot(ctx, handle) {
         Ok(snapshot) => snapshot,
-        Err(error) => {
-            return Ok(Err(permissions_types::PermissionError::NotPermitted(
-                format!("invalid permission-card handle: {error}"),
-            )));
-        }
+        Err(error) => return Ok(Err(invalid_handle_permission_error(error))),
     };
     let card_id = CardId(snapshot.card_id);
 
@@ -481,13 +549,10 @@ pub(super) async fn resolve_permission_card<Ctx: WorkerCtx>(
                 Err(error) => return Err(call.trap(error)),
             };
             if recorded.card_id != snapshot.card_id {
-                return Err(call.trap(WorkerExecutorError::unexpected_oplog_entry(
+                return Err(call.trap(liveness_request_mismatch(
                     call.start_index(),
-                    format!(
-                        "card-liveness request for permission card {}",
-                        recorded.card_id
-                    ),
-                    format!("card-liveness request for permission card {card_id}"),
+                    recorded.card_id,
+                    card_id,
                 )));
             }
             match call.replay(ctx).await? {
@@ -513,21 +578,121 @@ pub(super) async fn resolve_permission_card<Ctx: WorkerCtx>(
             .await?
     };
 
-    match response.liveness {
-        SerializablePermissionCardLiveness::Live(card) => {
-            let card = super::creation::decode_recorded_card(
-                &ctx.state.owned_agent_id.agent_id,
-                start_index,
-                &card,
-            )?;
-            if snapshot_matches_card(&snapshot, &card) {
-                Ok(Ok(card))
-            } else {
-                Ok(Err(snapshot_mismatch_error("resolved", &snapshot, &card)))
+    resolved_card_from_liveness(
+        &ctx.state.owned_agent_id.agent_id,
+        start_index,
+        &snapshot,
+        response.liveness,
+    )
+}
+
+/// [`resolve_permission_card`] for a guest import that runs in a Store task: the `card-liveness`
+/// call uses short Store windows, and the call's guest completion is returned for the caller to
+/// deliver or settle. `cached` is the card that the handle held when the import was called.
+pub(super) async fn resolve_permission_card_access<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    invocation_id: InvocationIdSource,
+    snapshot: PermissionCardValuePayload,
+    cached: Option<StoredCard>,
+) -> anyhow::Result<(
+    Result<StoredCard, permissions_types::PermissionError>,
+    CompletionDelivery,
+)>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
+    let card_id = CardId(snapshot.card_id);
+    let mut handle =
+        DurableCallSession::<GolemPermissionsCardLiveness, NotCancellable>::start_access_with_options(
+            accessor,
+            accessor.getter(),
+            DurableFunctionType::ReadRemote,
+            AccessClaimOptions {
+                invocation_id,
+                ..Default::default()
+            },
+            HostRequestPermissionCardLiveness {
+                card_id: snapshot.card_id,
+            },
+        )
+        .await?;
+    let start_index = handle.start_index();
+    let (response, delivery) = 'result: {
+        if !handle.is_live() {
+            let recorded = handle
+                .recorded_request_access(accessor, accessor.getter())
+                .await
+                .map_err(|error| handle.trap(error))?;
+            if recorded.card_id != snapshot.card_id {
+                return Err(handle.trap(liveness_request_mismatch(
+                    start_index,
+                    recorded.card_id,
+                    card_id,
+                )));
+            }
+            match handle
+                .replay_access_deferred(accessor, accessor.getter())
+                .await?
+            {
+                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                    break 'result (response, delivery);
+                }
+                DeferredCallReplayOutcome::Incomplete(live) => handle = live,
             }
         }
-        SerializablePermissionCardLiveness::Revoked => Ok(Err(card_revoked_error(card_id))),
-        SerializablePermissionCardLiveness::Expired => Ok(Err(card_expired_error(card_id))),
+        let card_service = with_import_access(accessor, |mut access| {
+            access.get().state.card_service.clone()
+        });
+        let liveness = loop {
+            let result = async {
+                let state = registered_card_state(&card_service, card_id).await?;
+                let expired = card_is_expired_at(&snapshot, jiff::Timestamp::now());
+                card_liveness(card_id, state, expired, || {
+                    Ok(cached.clone().or_else(|| {
+                        with_import_access(accessor, |mut access| {
+                            access
+                                .get()
+                                .agent_wallet_cards_snapshot()
+                                .into_iter()
+                                .find(|card| card.card_id() == card_id)
+                        })
+                    }))
+                })
+            }
+            .await;
+            match handle
+                .try_trigger_retry_or_loop_context(
+                    accessor,
+                    accessor.getter(),
+                    &result,
+                    |_| HostFailureKind::Transient,
+                    RetryProperties::new(),
+                )
+                .await?
+            {
+                InternalRetryResult::Persist => break result,
+                InternalRetryResult::RetryInternally => continue,
+            }
+        };
+        let liveness = liveness.map_err(|error| handle.trap(error))?;
+        handle
+            .complete_access_deferred(
+                accessor,
+                accessor.getter(),
+                HostResponsePermissionCardLiveness { liveness },
+            )
+            .await?
+    };
+    let agent_id = with_import_access(accessor, |mut access| {
+        access.get().state.owned_agent_id.agent_id
+    });
+    match resolved_card_from_liveness(&agent_id, start_index, &snapshot, response.liveness) {
+        Ok(resolved) => Ok((resolved, delivery)),
+        Err(error) => {
+            delivery.suppress();
+            Err(error)
+        }
     }
 }
 
@@ -537,11 +702,7 @@ pub(super) async fn resolve_permission_card_handle<Ctx: WorkerCtx>(
 ) -> anyhow::Result<Result<ResolvedPermissionCard, permissions_types::PermissionError>> {
     let scope_card = match permission_card_scope_card(ctx, handle) {
         Ok(scope_card) => scope_card,
-        Err(error) => {
-            return Ok(Err(permissions_types::PermissionError::NotPermitted(
-                format!("invalid permission-card handle: {error}"),
-            )));
-        }
+        Err(error) => return Ok(Err(invalid_handle_permission_error(error))),
     };
     match scope_card {
         Some((card, _)) => Ok(Ok(ResolvedPermissionCard::Scope(card))),
@@ -551,15 +712,78 @@ pub(super) async fn resolve_permission_card_handle<Ctx: WorkerCtx>(
     }
 }
 
-/// Resolves a handle for an accessor, which has no error result: a revoked, expired or invalid
-/// card traps, as an unknown handle does.
-pub(super) async fn resolve_permission_card_handle_or_trap<Ctx: WorkerCtx>(
+/// What a guest import reads from a permission-card handle when it is called.
+pub(super) enum HandleCard {
+    Scope(ScopeCard),
+    Persistent {
+        snapshot: PermissionCardValuePayload,
+        cached: Option<StoredCard>,
+    },
+}
+
+pub(super) fn handle_card<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     handle: &Resource<PermissionCardHandleRep>,
-) -> anyhow::Result<ResolvedPermissionCard> {
-    resolve_permission_card_handle(ctx, handle)
-        .await?
-        .map_err(permission_error_to_anyhow)
+) -> Result<HandleCard, WorkerExecutorError> {
+    let rep = ctx.table().get(handle).map_err(invalid_handle_error)?;
+    Ok(match rep.downcast_ref::<PermissionCardEntry>() {
+        Some(PermissionCardEntry::Scope { card, .. }) => HandleCard::Scope(card.clone()),
+        Some(PermissionCardEntry::Persistent { snapshot, card }) => HandleCard::Persistent {
+            snapshot: snapshot.clone(),
+            cached: card.clone(),
+        },
+        None => HandleCard::Persistent {
+            snapshot: permission_card_snapshot_from_rep(rep)?,
+            cached: None,
+        },
+    })
+}
+
+/// Resolves the handle of a card accessor, which has no error result: a revoked, expired or
+/// invalid card traps. A scope card needs no durable call; a persistent card is resolved by a
+/// `card-liveness` call in a Store task, whose completion the accessor's result delivers.
+async fn resolve_accessor_handle<U, Ctx, R>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    function: &'static str,
+    handle: Resource<PermissionCardHandleRep>,
+    project: impl FnOnce(&ResolvedPermissionCard) -> R + Send,
+) -> anyhow::Result<R>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+    R: Send,
+{
+    let card = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        DurabilityHost::observe_function_call(ctx, "golem::permissions::types", function);
+        handle_card(ctx, &handle)
+    })
+    .map_err(|error| permission_error_to_anyhow(invalid_handle_permission_error(error)))?;
+    let (snapshot, cached) = match card {
+        HandleCard::Scope(card) => return Ok(project(&ResolvedPermissionCard::Scope(card))),
+        HandleCard::Persistent { snapshot, cached } => (snapshot, cached),
+    };
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    let (resolved, delivery) =
+        retained_access(accessor, "permission-card liveness", move |accessor| {
+            Box::pin(resolve_permission_card_access(
+                accessor,
+                invocation_id,
+                snapshot,
+                cached,
+            ))
+        })
+        .await?;
+    delivery
+        .deliver_at_accessor_terminal_with_result(
+            accessor,
+            || match resolved {
+                Ok(card) => Ok(project(&ResolvedPermissionCard::Persistent(card))),
+                Err(error) => Err(permission_error_to_anyhow(error)),
+            },
+            Box::new(|_| {}),
+        )
+        .await
 }
 
 /// The id of the card behind a handle, or `None` for an invalid handle.
@@ -650,31 +874,35 @@ impl<Ctx: WorkerCtx> PermissionCardResolver for DurableWorkerCtx<Ctx> {
     }
 }
 
-impl<Ctx: WorkerCtx> permissions_types::Host for DurableWorkerCtx<Ctx> {
+impl<Ctx: WorkerCtx> permissions_types::Host for DurableWorkerCtx<Ctx> {}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> permissions_types::HostWithStore<U>
+    for HasSelf<DurableWorkerCtx<Ctx>>
+{
     async fn id(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         c: Resource<PermissionCardHandleRep>,
     ) -> anyhow::Result<permissions_types::CardId> {
-        DurabilityHost::observe_function_call(self, "golem::permissions::types", "id");
-        let card = resolve_permission_card_handle_or_trap(self, &c).await?;
-        Ok(card.card_id().into())
+        resolve_accessor_handle(accessor, "id", c, |card| card.card_id().into()).await
     }
 
     async fn parents(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         c: Resource<PermissionCardHandleRep>,
     ) -> anyhow::Result<Vec<permissions_types::CardId>> {
-        DurabilityHost::observe_function_call(self, "golem::permissions::types", "parents");
-        let card = resolve_permission_card_handle_or_trap(self, &c).await?;
-        Ok(card.parent_ids().iter().copied().map(Into::into).collect())
+        resolve_accessor_handle(accessor, "parents", c, |card| {
+            card.parent_ids().iter().copied().map(Into::into).collect()
+        })
+        .await
     }
 
     async fn expires_at(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         c: Resource<PermissionCardHandleRep>,
     ) -> anyhow::Result<Option<permissions_types::Timestamp>> {
-        DurabilityHost::observe_function_call(self, "golem::permissions::types", "expires-at");
-        let card = resolve_permission_card_handle_or_trap(self, &c).await?;
-        Ok(card.expires_at().map(Into::into))
+        resolve_accessor_handle(accessor, "expires-at", c, |card| {
+            card.expires_at().map(Into::into)
+        })
+        .await
     }
 }

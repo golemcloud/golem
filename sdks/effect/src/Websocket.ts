@@ -366,20 +366,22 @@ export const fromConnection = <RO>(
           ),
         ),
     ).pipe(
-      Effect.map(({ ws, close }): Socket.Reader => ({
-        pull: Effect.raceFirst(
-          Effect.tryPromise({
-            try: async () => {
-              const msg = await ws.receive()
-              const data: string | Uint8Array = msg.tag === "text" ? msg.val : msg.val
-              return [data] as NonEmptyReadonlyArray<string | Uint8Array>
-            },
-            catch: (cause) => mapToSocketError(cause, "receive"),
-          }),
-          Deferred.await(close),
-        ),
-        upgrade: Socket.SocketUpgradeError.unsupported,
-      })),
+      Effect.map(
+        ({ ws, close }): Socket.Reader => ({
+          pull: Effect.raceFirst(
+            Effect.tryPromise({
+              try: async () => {
+                const msg = await ws.receive()
+                const data: string | Uint8Array = msg.tag === "text" ? msg.val : msg.val
+                return [data] as NonEmptyReadonlyArray<string | Uint8Array>
+              },
+              catch: (cause) => mapToSocketError(cause, "receive"),
+            }),
+            Deferred.await(close),
+          ),
+          upgrade: Socket.SocketUpgradeError.unsupported,
+        }),
+      ),
     )
 
     const write = (chunk: Uint8Array | string | Socket.CloseEvent) =>
