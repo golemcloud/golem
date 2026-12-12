@@ -52,6 +52,24 @@ where
     E: FnOnce(WorkerExecutorError) -> EF + Send + 'static,
     EF: Future<Output = ()> + Send + 'static,
 {
+    prepare_access_terminal_effect_with_recovery(tasks, recording, commit, publish, failed, None)
+}
+
+pub(super) fn prepare_access_terminal_effect_with_recovery<R, C, F, E, EF>(
+    tasks: &crate::worker::tasks::WorkerTasks,
+    recording: tokio_util::task::task_tracker::TaskTrackerToken,
+    commit: C,
+    publish: F,
+    failed: E,
+    recovery: Option<futures::future::BoxFuture<'static, Result<Option<OplogIndex>, String>>>,
+) -> Result<TerminalEffectHandoff<R>, WorkerExecutorError>
+where
+    R: Send + 'static,
+    C: Future<Output = Result<(), WorkerExecutorError>> + Send + 'static,
+    F: FnOnce(R, OplogIndex) + Send + 'static,
+    E: FnOnce(WorkerExecutorError) -> EF + Send + 'static,
+    EF: Future<Output = ()> + Send + 'static,
+{
     let (accept, accepted) = oneshot::channel::<(R, crate::services::oplog::OplogAddReceipt)>();
     let (complete, completed) = oneshot::channel();
     tasks
@@ -75,8 +93,28 @@ where
                     // Fence synchronously before releasing the reservation. Election may wait for
                     // cancellation cleanup to join this receipt, so resolve it before polling cleanup.
                     let cleanup = failed(error.clone());
-                    drop(reservation);
+                    let Some(recovery) = recovery else {
+                        drop(reservation);
+                        let _ = complete.send(Err(error));
+                        cleanup.await;
+                        return;
+                    };
                     let _ = complete.send(Err(error));
+                    let persisted = match recovery.await {
+                        Ok(persisted) => persisted,
+                        Err(error) => {
+                            // An indeterminate quota grant must not unwind and refund capacity
+                            // that a persisted End already assigned. Match storage's fail-stop
+                            // contract even in a test binary compiled with unwinding enabled.
+                            eprintln!("Cannot reconcile a durable local effect: {error}");
+                            std::process::abort();
+                        }
+                    };
+                    if let Some(index) = persisted {
+                        publish(reservation, index);
+                    } else {
+                        drop(reservation);
+                    }
                     cleanup.await;
                 }
             }
