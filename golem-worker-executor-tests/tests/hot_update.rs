@@ -530,6 +530,71 @@ async fn auto_update_on_idle(
 
 #[test]
 #[timeout("120s")]
+async fn auto_update_on_cold_idle_respects_disable_wakeup(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v1)
+        .store()
+        .await?;
+    let eager_id = agent_id!("UpdateTest");
+    let lazy_id = phantom_agent_id!("UpdateTest", uuid::Uuid::new_v4());
+    let eager = executor
+        .start_agent(&component.id, eager_id.clone())
+        .await?;
+    let lazy = executor.start_agent(&component.id, lazy_id.clone()).await?;
+    for id in [&eager_id, &lazy_id] {
+        executor
+            .invoke_and_await_agent(&component, id, "f3", data_value!())
+            .await?;
+    }
+    let target = executor
+        .update_component(&component.id, "it_agent_update_v2_release")
+        .await?;
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    for worker in [&eager, &lazy] {
+        let metadata = executor.get_worker_metadata(worker).await?;
+        assert_eq!(metadata.status, AgentStatus::Idle);
+        assert_eq!(metadata.component_revision, component.revision);
+        let owned = OwnedAgentId::new(context.default_environment_id, worker);
+        assert!(!executor.worker_is_loaded(&owned).await);
+    }
+
+    executor
+        .auto_update_worker(&lazy, target.revision, true)
+        .await?;
+    executor
+        .auto_update_worker(&eager, target.revision, false)
+        .await?;
+
+    // An invocation here would wake the agent and mask a missing start.
+    let updated = wait_for_update_counts(&executor, &eager, (0, 1, 0)).await?;
+    assert_eq!(updated.component_revision, target.revision);
+    let pending = executor.get_worker_metadata(&lazy).await?;
+    assert_eq!(update_counts(&pending), (1, 0, 0));
+    assert_eq!(pending.component_revision, component.revision);
+    let owned = OwnedAgentId::new(context.default_environment_id, &lazy);
+    assert!(!executor.worker_is_loaded(&owned).await);
+
+    let result = executor
+        .invoke_and_await_agent(&component, &lazy_id, "f4", data_value!())
+        .await?;
+    assert_eq!(result.into_typed::<u64>()?, 11);
+    let updated = wait_for_update_counts(&executor, &lazy, (0, 1, 0)).await?;
+    assert_eq!(updated.component_revision, target.revision);
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
 async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
