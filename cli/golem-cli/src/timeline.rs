@@ -29,6 +29,7 @@ use golem_client::api::WorkerClient;
 use golem_common::base_model::api::error_code;
 use golem_common::model::caller::PublicCaller;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::public_oplog_entry::StartParams;
 use golem_common::model::oplog::{
     OplogCursor, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogPageEntry,
 };
@@ -99,6 +100,17 @@ pub fn timeline_query() -> String {
         exactly(&mut REQUESTED_KINDS.iter()),
         exactly(&mut WAITS.iter().chain(CALLS).chain(REJECTED_CALLS))
     )
+}
+
+/// The record that a call belongs to: the record that numbers it (`invocation_id`), or else the
+/// custom durable operation that observes it (`observational_owner`), or else the scope that its
+/// host task runs in (`parent_start_index`).
+fn owner_of(start: &StartParams) -> Option<OplogIndex> {
+    start
+        .invocation_id
+        .map(|id| id.anchor)
+        .or(start.observational_owner)
+        .or(start.parent_start_index)
 }
 
 /// One page of a timeline.
@@ -269,9 +281,7 @@ fn classify(entry: &PublicOplogEntry) -> Option<(TimelineEvent, Owner)> {
             } else {
                 return None;
             };
-            let owner = params
-                .invocation_id
-                .map_or(Owner::Agent, |id| Owner::Anchor(id.anchor));
+            let owner = owner_of(params).map_or(Owner::Agent, Owner::Anchor);
             (event, owner)
         }
         E::Interrupted(params) => control("interrupt", params.requester.as_ref()?, Owner::Agent),
@@ -349,8 +359,7 @@ impl Anchors {
                     .insert(index, invocation_id_of(&params.invocation));
             }
             PublicOplogEntry::Start(params) => {
-                self.starts
-                    .insert(index, params.invocation_id.map(|id| id.anchor));
+                self.starts.insert(index, owner_of(params));
             }
             _ => {}
         }
@@ -376,9 +385,7 @@ impl Anchors {
                     Some(PublicOplogEntry::AgentInvocationStarted(params)) => {
                         break invocation_id_of(&params.invocation);
                     }
-                    Some(PublicOplogEntry::Start(params)) => {
-                        params.invocation_id.map(|id| id.anchor)
-                    }
+                    Some(PublicOplogEntry::Start(params)) => owner_of(&params),
                     _ => None,
                 },
             };
@@ -653,6 +660,23 @@ mod tests {
         (at(index), entry)
     }
 
+    /// A `Start` of `function` without an invocation ID: a call that a custom durable operation
+    /// observes names that operation's `Start` as its `observational_owner`, and a call of a host
+    /// task names the scope that it runs in as its `parent_start_index`.
+    fn owned_start(
+        index: u64,
+        function: &str,
+        observational_owner: Option<u64>,
+        parent_start_index: Option<u64>,
+    ) -> (OplogIndex, PublicOplogEntry) {
+        let (index, mut entry) = start(index, function, None);
+        if let PublicOplogEntry::Start(params) = &mut entry {
+            params.observational_owner = observational_owner.map(at);
+            params.parent_start_index = parent_start_index.map(at);
+        }
+        (index, entry)
+    }
+
     fn interrupted(index: u64, actor: Option<u128>) -> (OplogIndex, PublicOplogEntry) {
         let entry = PublicOplogEntry::Interrupted(InterruptedParams {
             timestamp: timestamp(index),
@@ -790,6 +814,50 @@ mod tests {
             ]
         );
         assert_eq!(reads, vec![], "every anchor is on the page");
+    }
+
+    /// A call without an invocation ID belongs to the invocation of its owner: the custom durable
+    /// operation that observes it (`observational_owner`), or else the scope that its host task
+    /// runs in (`parent_start_index`). The owner can itself be a nested custom operation, on the
+    /// page or not.
+    #[test]
+    async fn calls_without_an_invocation_id_belong_to_the_invocation_of_their_owner() {
+        let custom = start(2, "golem-it::woken", Some(1));
+        let nested = owned_start(4, "golem-it::nested", Some(2), None);
+        let calls = vec![
+            started(1, 0xa, "first"),
+            started(3, 0xb, "second"),
+            owned_start(6, "http::client::send", Some(4), None),
+            owned_start(7, "golem::entity::invoke", None, Some(2)),
+        ];
+        let expected = vec![
+            entry(1, Some(0xa), step(InvocationPhase::Started, Some("first"))),
+            entry(3, Some(0xb), step(InvocationPhase::Started, Some("second"))),
+            entry(6, Some(0xa), call("http::client::send")),
+            entry(7, Some(0xa), call("golem::entity::invoke")),
+        ];
+
+        let mut page = calls.clone();
+        page.extend([custom.clone(), nested.clone()]);
+        page.sort_by_key(|(index, _)| *index);
+        let (on_page, reads) = build(None, page, vec![]).await;
+        assert_eq!(on_page, expected);
+        assert_eq!(reads, vec![], "every owner is on the page");
+
+        let oplog = vec![custom, nested];
+        let (off_page, reads) = build(None, calls.clone(), oplog.clone()).await;
+        assert_eq!(off_page, expected);
+        assert_eq!(reads, vec![at(4), at(2)]);
+
+        let (of_invocation, _) = build(Some(invocation(0xa)), calls, oplog).await;
+        assert_eq!(
+            of_invocation,
+            vec![
+                expected[0].clone(),
+                expected[2].clone(),
+                expected[3].clone()
+            ]
+        );
     }
 
     /// An anchor that is not on the page is read by its index, once, and a chain of anchors is
