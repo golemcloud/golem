@@ -7293,19 +7293,24 @@ mod tests {
         async fn interrupt(
             &self,
             _: &AgentId,
-            _: bool,
+            recover_immediately: bool,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
             requester: Option<Caller>,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
-            self.effects.lock().unwrap().push("interrupt");
+            let effect = if recover_immediately {
+                "simulate-crash"
+            } else {
+                "interrupt"
+            };
+            self.effects.lock().unwrap().push(effect);
             if let Some(requester) = requester {
                 self.control_requesters
                     .lock()
                     .unwrap()
-                    .push(("interrupt", requester));
+                    .push((effect, requester));
             }
             Ok(())
         }
@@ -10483,7 +10488,7 @@ mod tests {
     /// The controls, in this order: simulate-crash, resume, update, activate and deactivate a
     /// plugin, revert, cancel by key, and cancel by invocation ID.
     const CONTROLS: [&str; 8] = [
-        "interrupt",
+        "simulate-crash",
         "resume",
         "update",
         "activate-plugin",
@@ -15407,7 +15412,7 @@ mod tests {
                     .effects
                     .lock()
                     .unwrap()
-                    .contains(&"interrupt")
+                    .contains(&"simulate-crash")
             );
         }
 
