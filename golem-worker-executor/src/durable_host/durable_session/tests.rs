@@ -9367,7 +9367,7 @@ async fn guest_authored_input_cancellation_targets_the_current_attachment_epoch(
 
     for _ in 0..2050 {
         oplog
-            .add(OplogEntry::interrupted())
+            .add(OplogEntry::interrupted(None))
             .await
             .expect("oplog write");
     }
@@ -9633,7 +9633,11 @@ async fn reverted_caller_reestablishes_foreign_reader_without_repeating_invocati
                 .into_inline_entry();
         oplog
             .add_pair(
-                OplogEntry::revert(region, ComponentRevision::INITIAL),
+                OplogEntry::revert(
+                    region,
+                    ComponentRevision::INITIAL,
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
+                ),
                 Box::new(move |_| marker),
             )
             .await
@@ -9864,7 +9868,11 @@ async fn detached_continuation_activates_prepared_and_new_foreign_inputs() {
         if let Some(region) = region {
             oplog
                 .add_pair(
-                    OplogEntry::revert(region, ComponentRevision::INITIAL),
+                    OplogEntry::revert(
+                        region,
+                        ComponentRevision::INITIAL,
+                        Box::new(golem_common::model::caller::Caller::anonymous()),
+                    ),
                     Box::new(move |_| marker),
                 )
                 .await
@@ -11890,7 +11898,7 @@ async fn forwarded_topology_is_committed_before_visibility_and_replays_exactly()
 
     for _ in 0..2050 {
         consumer_oplog
-            .add(OplogEntry::interrupted())
+            .add(OplogEntry::interrupted(None))
             .await
             .expect("oplog write");
     }
@@ -13855,7 +13863,7 @@ async fn session_control_metadata_pages_history_and_reads_only_raw_suffix_after_
     );
     for _ in 0..2050 {
         oplog
-            .add(OplogEntry::interrupted())
+            .add(OplogEntry::interrupted(None))
             .await
             .expect("oplog write");
     }
@@ -13929,7 +13937,7 @@ async fn session_mapping_recovery_pages_once_and_shares_coverage_with_clones() {
         );
         for _ in 0..2050 {
             oplog
-                .add(OplogEntry::interrupted())
+                .add(OplogEntry::interrupted(None))
                 .await
                 .expect("oplog write");
         }
@@ -13968,7 +13976,7 @@ async fn session_mapping_recovery_pages_once_and_shares_coverage_with_clones() {
         streams.clone().recover_session_mappings().await.unwrap();
         assert!(oplog.take_read_ranges().is_empty());
         let next = oplog
-            .add(OplogEntry::interrupted())
+            .add(OplogEntry::interrupted(None))
             .await
             .expect("oplog write");
         streams.recover_session_mappings().await.unwrap();
@@ -14813,7 +14821,11 @@ async fn local_reader_forwarding_reuses_only_retained_destinations_after_fork_an
                 let recovered_oplog = if revert {
                     oplog
                         .add_pair(
-                            OplogEntry::revert(cut.revert.unwrap(), ComponentRevision::INITIAL),
+                            OplogEntry::revert(
+                                cut.revert.unwrap(),
+                                ComponentRevision::INITIAL,
+                                Box::new(golem_common::model::caller::Caller::anonymous()),
+                            ),
                             Box::new(move |_| marker),
                         )
                         .await
@@ -15172,7 +15184,11 @@ async fn forwarded_output_intents_survive_result_and_nested_publication_cuts() {
                 let recovered_oplog = if revert {
                     oplog
                         .add_pair(
-                            OplogEntry::revert(cut.revert.unwrap(), ComponentRevision::INITIAL),
+                            OplogEntry::revert(
+                                cut.revert.unwrap(),
+                                ComponentRevision::INITIAL,
+                                Box::new(golem_common::model::caller::Caller::anonymous()),
+                            ),
                             Box::new(move |_| marker),
                         )
                         .await
@@ -15587,7 +15603,11 @@ async fn nested_forwarding_respects_recovery_and_concurrent_terminal_fences() {
             .into_inline_entry();
             oplog
                 .add_pair(
-                    OplogEntry::revert(cut.revert.unwrap(), ComponentRevision::INITIAL),
+                    OplogEntry::revert(
+                        cut.revert.unwrap(),
+                        ComponentRevision::INITIAL,
+                        Box::new(golem_common::model::caller::Caller::anonymous()),
+                    ),
                     Box::new(move |_| marker),
                 )
                 .await

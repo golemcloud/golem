@@ -1023,6 +1023,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                 .add(OplogEntry::CancelPendingInvocation {
                     timestamp: now,
                     invocation_id: idempotency_key,
+                    requester: None,
                 })
                 .await?;
         }
@@ -1178,7 +1179,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         // Resume can fail after publication, so retries reconcile the immutable marker and
         // retry this operation without replacing the fork or appending a second synthetic result.
         self.worker_proxy
-            .resume(&target, true, auth_ctx)
+            .resume(&target, true, fork_request.caller.clone(), auth_ctx)
             .await
             .map_err(|error| {
                 WorkerExecutorError::failed_to_resume_worker(*target_agent_id, error.into())
@@ -1662,6 +1663,75 @@ mod tests {
                 holder(&target).wallet_id_hash()
             ),
             other => panic!("expected pinned invocation start, got {other:?}"),
+        }
+    }
+
+    /// The history of a fork must never be read for these entries: they have no payload.
+    struct NoHistory;
+
+    #[async_trait::async_trait]
+    impl crate::services::oplog::InvocationResultReader for NoHistory {
+        async fn read(&self, _: OplogIndex) -> anyhow::Result<OplogEntry> {
+            panic!("an entry with a requester reads no history")
+        }
+
+        async fn download<
+            T: desert_rust::BinaryCodec + std::fmt::Debug + Clone + PartialEq + Send + Sync + 'static,
+        >(
+            &self,
+            _: OplogPayload<T>,
+        ) -> anyhow::Result<T> {
+            panic!("an entry with a requester downloads no payload")
+        }
+    }
+
+    /// A fork copies every entry that holds a requester unchanged: both roles and the tokens of
+    /// the requester, and the plugin, region or invocation that it requested.
+    #[test]
+    async fn fork_copies_every_requester_unchanged() {
+        use golem_common::model::component::PluginInstallationId;
+        use golem_common::model::regions::OplogRegion;
+
+        let source = owned_agent_id("source");
+        let target = owned_agent_id("target");
+        let requester = crate::test_callers::sample_caller();
+        assert!(!requester.original.equals(&requester.immediate));
+        let installation = PluginInstallationId::new();
+        let entries = [
+            OplogEntry::activate_plugin(installation, Box::new(requester.clone())),
+            OplogEntry::deactivate_plugin(installation, Box::new(requester.clone())),
+            OplogEntry::revert(
+                OplogRegion {
+                    start: OplogIndex::from_u64(3),
+                    end: OplogIndex::from_u64(5),
+                },
+                revision(2),
+                Box::new(requester.clone()),
+            ),
+            OplogEntry::interrupted(Some(Box::new(requester.clone()))),
+            OplogEntry::resumed(Some(Box::new(requester.clone()))),
+            OplogEntry::simulated_crash(Box::new(requester.clone())),
+            OplogEntry::resume_requested(Box::new(requester.clone())),
+            OplogEntry::cancel_pending_invocation(
+                test_invocation_id("fork-requester".to_string()),
+                Some(Box::new(requester.clone())),
+            ),
+        ];
+        for entry in entries {
+            let mut copied = rewrite_forked_oplog_entry(entry.clone(), &source, &target);
+            payload::copy_entry_payloads(
+                &mut copied,
+                OplogIndex::from_u64(6),
+                &NoHistory,
+                |_, _| {
+                    std::future::ready(Err::<golem_common::model::oplog::RawOplogPayload, String>(
+                        "an entry with a requester has no payload to copy".to_string(),
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(copied, entry);
         }
     }
 

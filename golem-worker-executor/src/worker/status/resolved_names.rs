@@ -377,7 +377,11 @@ mod tests {
             // 9..=10: a lookup that the revert at 11 drops.
             p2_start(None, false, "reverted.test"),
             p2_end(9, "10.0.0.4"),
-            OplogEntry::revert(OplogRegion::from_range(9..=10), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                OplogRegion::from_range(9..=10),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             // 12: a lookup without an `End`.
             p2_start(None, false, "incomplete.test"),
             // 13..=14: a lookup after the revert.
@@ -417,7 +421,8 @@ mod tests {
                     4,
                     vec![OplogEntry::revert(
                         OplogRegion::from_range(2..=3),
-                        ComponentRevision::INITIAL
+                        ComponentRevision::INITIAL,
+                        Box::new(golem_common::model::caller::Caller::anonymous())
                     )]
                 )
             )

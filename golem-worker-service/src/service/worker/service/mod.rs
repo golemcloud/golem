@@ -80,7 +80,8 @@ use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::entity::EnvOverlay;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::filesystem::{
-    FileByteSelection, FileReadError, FileReadHead, validate_file_read_path,
+    FileByteSelection, FileReadError, FileReadHead, FileReadMode, FileReadSource,
+    validate_file_read_path,
 };
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::invocation_session_public::{
@@ -538,6 +539,14 @@ impl AgentAccess {
         Self { caller, ..self }
     }
 
+    /// The caller that the decision of this access names: the caller that the request names,
+    /// else the acting account of `auth`. A control records it as its requester.
+    fn requester(&self, auth: &AuthCtx, issuer: &str) -> Caller {
+        self.caller
+            .clone()
+            .unwrap_or_else(|| auth.acting_caller(issuer))
+    }
+
     /// The decision request of `operation`: the caller that the request names asks on its own
     /// authority, else `entry` gives the request of the account of the request's token.
     fn decision_request(
@@ -945,6 +954,13 @@ pub enum AgentBinding {
     Id(AgentId),
 }
 
+/// The requester that an interrupt or a cancel gives to its effect. The worker service's own
+/// work, which asks as `AuthCtx::System` and names no caller, such as the cleanup of an
+/// unfinished HTTP session, gives none.
+fn effect_requester(auth: &AuthCtx, named: bool, requester: Caller) -> Option<Caller> {
+    (named || !matches!(auth, AuthCtx::System)).then_some(requester)
+}
+
 /// An existing agent that a request names by its ID, with the component of its Create entry.
 pub struct ManagedAgent {
     pub agent_id: OwnedAgentId,
@@ -952,6 +968,8 @@ pub struct ManagedAgent {
     pub metadata: AgentMetadataDto,
     /// The index of the latest oplog entry other than an invocation settlement.
     pub state_oplog_index: OplogIndex,
+    /// The caller that the decision on this agent named. A control records it as its requester.
+    pub requester: Caller,
 }
 
 impl ManagedAgent {
@@ -1002,10 +1020,10 @@ pub struct WorkerService {
     agent_types: Arc<AgentTypeResolver>,
     golem_issuer: GolemIssuer,
     audit: DecisionAudit,
-    /// The decision requests that this service made. Only its unit tests count them; production
+    /// The decision requests that this service made. Only its unit tests read them; production
     /// builds do not compile this field.
     #[cfg(test)]
-    decisions: Arc<std::sync::atomic::AtomicUsize>,
+    decisions: Arc<std::sync::Mutex<Vec<AuthorizationRequest>>>,
 }
 
 pub struct PublicAgentSessionStart {
@@ -1240,8 +1258,7 @@ impl WorkerService {
         surface: Surface,
     ) -> Result<Grantors, AuthorizationError> {
         #[cfg(test)]
-        self.decisions
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.decisions.lock().unwrap().push(request.clone());
         decide_with_todays_checks(auth, request, checks, audit, surface).await
     }
 
@@ -1456,11 +1473,13 @@ impl WorkerService {
                     .component_service
                     .get_revision(existing.component_id, existing.metadata.component_revision)
                     .await?;
+                let access = access(retained_start);
                 let agent = ManagedAgent {
                     agent_id: agent_id.clone(),
                     component,
                     metadata: existing.metadata,
                     state_oplog_index: existing.state_oplog_index,
+                    requester: access.requester(auth_ctx, &self.golem_issuer.to_string()),
                 };
                 if expected_fingerprint
                     .is_some_and(|expected| expected != agent.metadata.fingerprint)
@@ -1472,7 +1491,7 @@ impl WorkerService {
                         &self.audit.denials_only(),
                         &agent,
                         auth_ctx,
-                        &access(retained_start),
+                        &access,
                         surface,
                     )
                     .await?;
@@ -2068,6 +2087,7 @@ impl WorkerService {
                 recover_immediately,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
+                effect_requester(&auth_ctx, false, agent.requester),
                 auth_ctx,
             )
             .await?;
@@ -2266,12 +2286,15 @@ impl WorkerService {
         })
     }
 
+    /// `caller` is who asked for the resume when the request names one, as an agent's request
+    /// does; `None` names the acting account of `auth_ctx`. The agent records it.
     pub async fn resume(
         &self,
         agent_id: &OwnedAgentId,
         force: bool,
         wake: bool,
         expected_fingerprint: Option<AgentFingerprint>,
+        caller: Option<Caller>,
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
@@ -2284,7 +2307,8 @@ impl WorkerService {
                     CatalogOperation::ResumeAgent,
                     AgentVerb::Resume,
                     AgentResourcePattern::Empty,
-                ),
+                )
+                .called_by(caller),
                 surface,
             )
             .await?;
@@ -2296,6 +2320,7 @@ impl WorkerService {
                 wake,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await?;
@@ -2304,7 +2329,7 @@ impl WorkerService {
     }
 
     /// `requester` is who asked for the update, which the agent records; `None` records the
-    /// account of `auth_ctx`.
+    /// acting account of `auth_ctx`.
     #[allow(clippy::too_many_arguments)]
     pub async fn update(
         &self,
@@ -2335,14 +2360,13 @@ impl WorkerService {
             )
             .await?;
 
-        let requester = requester.unwrap_or_else(|| self.rest_caller(&auth_ctx));
         self.worker_client
             .update(
                 &agent_id.agent_id,
                 update_mode,
                 target_revision,
                 disable_wakeup,
-                requester,
+                agent.requester,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
                 auth_ctx,
@@ -2500,14 +2524,17 @@ impl WorkerService {
             .await
     }
 
+    /// Lists the node at `path` of the agent in `mode`, and gives where the listing found the
+    /// files.
     pub async fn get_file_system_node(
         &self,
         agent_id: &OwnedAgentId,
         path: CanonicalFilePath,
+        mode: FileReadMode,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+    ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2529,6 +2556,7 @@ impl WorkerService {
             .get_file_system_node(
                 &agent_id.agent_id,
                 path,
+                mode,
                 agent_id.environment_id,
                 agent.component.account_id,
                 auth_ctx,
@@ -2658,6 +2686,7 @@ impl WorkerService {
                 &target,
                 path,
                 selection,
+                FileReadMode::Live,
                 environment_id,
                 account_id,
                 AuthCtx::System,
@@ -2672,14 +2701,20 @@ impl WorkerService {
             })
     }
 
+    /// Reads the file at `path` of the agent in `mode`, and gives where the read found it with the
+    /// bytes of the file.
     pub async fn get_file_contents(
         &self,
         agent_id: &OwnedAgentId,
         path: CanonicalFilePath,
+        mode: FileReadMode,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> WorkerResult<Pin<Box<dyn Stream<Item = WorkerResult<Bytes>> + Send + 'static>>> {
+    ) -> WorkerResult<(
+        FileReadSource,
+        Pin<Box<dyn Stream<Item = WorkerResult<Bytes>> + Send + 'static>>,
+    )> {
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2700,16 +2735,20 @@ impl WorkerService {
                 &RoutedTarget::existing(agent_id.agent_id, agent.metadata.agent_type_name.clone()),
                 path.clone(),
                 FileByteSelection::Full,
+                mode,
                 agent_id.environment_id,
                 agent.component.account_id,
                 auth_ctx,
             )
             .await?;
         match contents_stream.head {
-            FileReadHead::File(_) => Ok(Box::pin(
-                contents_stream
-                    .body
-                    .map(|item| item.map_err(WorkerServiceError::FileRead)),
+            FileReadHead::File(_) => Ok((
+                contents_stream.source,
+                Box::pin(
+                    contents_stream
+                        .body
+                        .map(|item| item.map_err(WorkerServiceError::FileRead)),
+                ),
             )),
             FileReadHead::Absent => Err(WorkerServiceError::FileNotFound(path)),
             FileReadHead::NotRegular | FileReadHead::Symlink => {
@@ -2756,7 +2795,7 @@ impl WorkerService {
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: &AuthCtx,
         surface: Surface,
-    ) -> WorkerResult<AgentFingerprint> {
+    ) -> WorkerResult<ManagedAgent> {
         let operation = if verb == AgentVerb::DeactivatePlugin {
             CatalogOperation::DeactivateProcessor
         } else {
@@ -2795,7 +2834,7 @@ impl WorkerService {
             surface,
         )
         .await?;
-        Ok(agent.metadata.fingerprint)
+        Ok(agent)
     }
 
     pub async fn activate_plugin(
@@ -2806,7 +2845,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
-        let fingerprint = self
+        let agent = self
             .plugin_agent(
                 agent_id,
                 plugin_priority,
@@ -2822,7 +2861,8 @@ impl WorkerService {
                 &agent_id.agent_id,
                 plugin_priority,
                 agent_id.environment_id,
-                fingerprint,
+                agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await
@@ -2836,7 +2876,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
-        let fingerprint = self
+        let agent = self
             .plugin_agent(
                 agent_id,
                 plugin_priority,
@@ -2852,7 +2892,8 @@ impl WorkerService {
                 &agent_id.agent_id,
                 plugin_priority,
                 agent_id.environment_id,
-                fingerprint,
+                agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await
@@ -2931,18 +2972,22 @@ impl WorkerService {
             target,
             None,
             expected_fingerprint,
+            None,
             auth_ctx,
             surface,
         )
         .await
     }
 
+    /// `caller` is who asked for the revert when the request names one, as an agent's request
+    /// does; `None` names the acting account of `auth_ctx`. The agent records it.
     pub async fn revert_worker_prepared(
         &self,
         agent_id: &OwnedAgentId,
         target: RevertWorkerTarget,
         prepared_revert: Option<ResolvedRevert>,
         expected_fingerprint: Option<AgentFingerprint>,
+        caller: Option<Caller>,
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
@@ -2954,16 +2999,16 @@ impl WorkerService {
             surface,
         )
         .await?;
+        let access = |resource| {
+            AgentAccess::agent(CatalogOperation::RevertAgent, AgentVerb::Revert, resource)
+                .called_by(caller.clone())
+        };
         let agent = self
             .read_agent(
                 agent_id,
                 expected_fingerprint,
                 &auth_ctx,
-                &AgentAccess::agent(
-                    CatalogOperation::RevertAgent,
-                    AgentVerb::Revert,
-                    AgentResourcePattern::Any,
-                ),
+                &access(AgentResourcePattern::Any),
                 surface,
             )
             .await?;
@@ -2997,11 +3042,7 @@ impl WorkerService {
                         self.authorize_managed(
                             &agent,
                             &auth_ctx,
-                            &AgentAccess::agent(
-                                CatalogOperation::RevertAgent,
-                                AgentVerb::Revert,
-                                AgentResourcePattern::Any,
-                            ),
+                            &access(AgentResourcePattern::Any),
                             surface,
                         )
                         .await?;
@@ -3020,11 +3061,7 @@ impl WorkerService {
         self.authorize_managed(
             &agent,
             &auth_ctx,
-            &AgentAccess::agent(
-                CatalogOperation::RevertAgent,
-                AgentVerb::Revert,
-                AgentResourcePattern::OplogIndex(last_oplog_index.into()),
-            ),
+            &access(AgentResourcePattern::OplogIndex(last_oplog_index.into())),
             surface,
         )
         .await?;
@@ -3036,6 +3073,7 @@ impl WorkerService {
                 resolved_revert,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await?;
@@ -3043,14 +3081,18 @@ impl WorkerService {
         Ok(())
     }
 
+    /// `caller` is who asked for the cancel when the request names one, as an agent's request
+    /// does; `None` names the acting account of `auth_ctx`. The agent records it.
     pub async fn cancel_invocation(
         &self,
         agent_id: &OwnedAgentId,
         idempotency_key: &IdempotencyKey,
         expected_fingerprint: Option<AgentFingerprint>,
+        caller: Option<Caller>,
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<bool> {
+        let named = caller.is_some();
         let accepted_id = parse_final_invocation_id(&idempotency_key.value)?;
         let invocation_id = AgentInvocationIdPattern::Uuid(accepted_id.0);
         let agent = self
@@ -3065,7 +3107,8 @@ impl WorkerService {
                         AgentVerb::CancelInvocation,
                         AgentResourcePattern::InvocationId(invocation_id),
                     ),
-                ),
+                )
+                .called_by(caller),
                 surface,
             )
             .await?;
@@ -3075,6 +3118,7 @@ impl WorkerService {
                 &agent_id.agent_id,
                 &accepted_id,
                 agent_id.environment_id,
+                effect_requester(&auth_ctx, named, agent.requester),
                 auth_ctx,
                 Some(agent.metadata.fingerprint),
             )
@@ -5425,6 +5469,7 @@ impl WorkerService {
                     component,
                     metadata: existing.metadata,
                     state_oplog_index: existing.state_oplog_index,
+                    requester: access.requester(auth, &self.golem_issuer.to_string()),
                 };
                 self.authorize_managed(&agent, auth, &access, surface)
                     .await?;
@@ -5556,6 +5601,7 @@ impl WorkerService {
                         component,
                         metadata: existing.metadata,
                         state_oplog_index: existing.state_oplog_index,
+                        requester: access.requester(auth, &self.golem_issuer.to_string()),
                     };
                     if agent.metadata.owner_kind != OwnerKind::StandaloneTool
                         || agent.component.id != component_id

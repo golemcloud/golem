@@ -3487,6 +3487,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(5)),
             invocation: method_invocation(),
             wallet_pin: PublicInvocationWalletPin {
                 wallet_token: WalletVersionToken {
@@ -3540,6 +3541,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Interrupted(InterruptedParams {
             timestamp: timestamp(),
+            requester: Some(relayed_caller()),
         }),
         PublicOplogEntry::Exited(ExitedParams {
             timestamp: timestamp(),
@@ -3721,14 +3723,17 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Resumed(ResumedParams {
             timestamp: timestamp(),
+            requester: Some(account_caller()),
         }),
         PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
             timestamp: timestamp(),
             plugin: plugin(2),
+            requester: account_caller(),
         }),
         PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
             timestamp: timestamp(),
             plugin: plugin(3),
+            requester: relayed_caller(),
         }),
         PublicOplogEntry::Revert(RevertParams {
             timestamp: timestamp(),
@@ -3737,10 +3742,29 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 end: OplogIndex::from_u64(10),
             },
             restored_revision: ComponentRevision::new(3).unwrap(),
+            requester: account_caller(),
+        }),
+        PublicOplogEntry::SimulatedCrash(
+            golem_common::model::oplog::public_oplog_entry::SimulatedCrashParams {
+                timestamp: timestamp(),
+                requester: relayed_caller(),
+            },
+        ),
+        PublicOplogEntry::ResumeRequested(
+            golem_common::model::oplog::public_oplog_entry::ResumeRequestedParams {
+                timestamp: timestamp(),
+                requester: relayed_caller(),
+            },
+        ),
+        PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(8)),
+            requester: Some(tool_caller()),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: timestamp(),
             invocation_id: InvocationId(Uuid::from_u128(7)),
+            requester: None,
         }),
         PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
             timestamp: timestamp(),
@@ -4607,8 +4631,23 @@ fn arb_path_segment() -> BoxedStrategy<golem_common::model::agent::PathSegment> 
 
 fn arb_agent_files_result() -> OutputDocumentStrategy {
     serialized_output(
-        proptest::collection::vec(arb_file_node(), 0..6)
-            .prop_map(|nodes| crate::model::agent::files::AgentFilesView { nodes }),
+        (
+            proptest::collection::vec(arb_file_node(), 0..6),
+            proptest::option::of(arb_small_u64()),
+        )
+            .prop_map(
+                |(nodes, snapshot)| crate::model::agent::files::AgentFilesView {
+                    source: snapshot.map_or(
+                        crate::model::agent::action_result::AgentFileSource::Live,
+                        |oplog_index| {
+                            crate::model::agent::action_result::AgentFileSource::Snapshot {
+                                oplog_index,
+                            }
+                        },
+                    ),
+                    nodes,
+                },
+            ),
     )
 }
 
@@ -5673,14 +5712,23 @@ fn arb_agent_file_contents_result() -> OutputDocumentStrategy {
             arb_small_string(),
             arb_small_string(),
             arb_small_u64(),
+            proptest::option::of(arb_small_u64()),
         )
-            .prop_map(|(saved, agent, path, output_path, bytes)| {
+            .prop_map(|(saved, agent, path, output_path, bytes, snapshot)| {
                 crate::model::agent::action_result::AgentFileContentsResult {
                     saved,
                     agent_id: generated_agent_id(&agent),
                     path,
                     output_path: output_path.into(),
                     bytes: bytes as usize,
+                    source: snapshot.map_or(
+                        crate::model::agent::action_result::AgentFileSource::Live,
+                        |oplog_index| {
+                            crate::model::agent::action_result::AgentFileSource::Snapshot {
+                                oplog_index,
+                            }
+                        },
+                    ),
                 }
             }),
     )

@@ -416,13 +416,14 @@ describe("reflected Effect AI tool adapter", () => {
       reflectedToolkit(reflected, [command()]).pipe(Effect.provideService(ToolClient, host)),
     )
 
-    for (const stdin of [
+    const invalidStdin: ReadonlyArray<Schema.Json> = [
       { data: "YQ==", encoding: "bogus" },
       { encoding: "utf8" },
       { data: 1, encoding: "utf8" },
       { data: "Zh==", encoding: "base64" },
       null,
-    ]) {
+    ]
+    for (const stdin of invalidStdin) {
       const exit = await Effect.runPromiseExit(
         toolkit
           .handle("validated-stdin", { _stdin: stdin })
@@ -530,7 +531,8 @@ describe("reflected Effect AI tool adapter", () => {
       reflectedToolkit(reflected, [command()]).pipe(Effect.provideService(ToolClient, host)),
     )
 
-    for (const parameters of [{}, { constructor: "explicit" }])
+    const parametersCases: ReadonlyArray<Schema.Json> = [{}, { constructor: "explicit" }]
+    for (const parameters of parametersCases)
       await Effect.runPromise(
         toolkit
           .handle("constructor-default", parameters)

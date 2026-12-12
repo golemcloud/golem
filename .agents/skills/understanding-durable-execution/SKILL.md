@@ -42,7 +42,8 @@ and entity bodies), `retries.md` (in-function versus trap-based retries), and
    process, sockets, channels and subscriptions can vanish while work is pending. Suspension,
    eviction, restart and crash must all be recoverable the same way, on the same executor: throw
    the instance away, build a new `Store`, replay the oplog, continue. Lifecycle hints (`Suspend`,
-   `Interrupted`, `Restart`) change status and scheduling policy, not the recovery mechanism.
+   `Interrupted`, `Restart`, `SimulatedCrash`, `ResumeRequested`) change status and scheduling
+   policy or record who asked for a change, not the recovery mechanism.
    Losing the shard does not reconstruct in place: a durable agent's oplog asserts this
    executor's shard epoch whenever it appends or deletes entries in storage, and once another
    executor holds the shard, the write is refused (`OplogError::Fenced`) instead of accepted. The agent is then *retired for
@@ -1827,15 +1828,22 @@ success marker. Structured metadata reports the underlying `Failed`/`Retrying` s
 A queued update still starts a terminally failed worker but does not cosmetically change that
 durable health status until recovery succeeds.
 
-Resuming an interrupted **active durable invocation** appends and commits the timestamp-only
-`Resumed` hint while the instance lock still proves the worker is unloaded. This happens only
+Resuming an interrupted **active durable invocation** appends and commits the `Resumed` hint,
+with the requester of a management resume, while the instance lock still proves the worker is unloaded. This happens only
 after reading the worker's memory requirement succeeds and before changing the resident state to
 `WaitingForPermit`. The status fold therefore changes `Interrupted` back to `Running` immediately,
 even if permit admission is still blocked (for example while the interrupted invocation is parked
 in a pending p3 wait). `Resumed` does not enqueue an invocation: the existing
 `current_idempotency_key` identifies the invocation that reconstruction continues. A `Restart`
 does not use this marker and retains its normal `Idle`/automatic-recovery semantics; ephemeral
-agents retain their clean fail-stop lifecycle and never append it.
+agents retain their clean fail-stop lifecycle and never append it. Every other accepted management
+resume (of a suspended, idle or retrying agent, a forced resume, or a resume of an interrupted
+agent without running work) commits the status-neutral `ResumeRequested` hint with its requester
+under the instance lock instead, before it starts or wakes the agent. A refused resume writes
+nothing. `start_if_needed_by` sets `last_resume_request` before it takes the instance lock and
+before its own acceptance checks, so a resume refused by those checks still moves the resume
+timestamp, and the invocation loop can then ignore an older suspension request without a record
+of the resume.
 
 ### Resharding, revocation and the oplog epoch fence
 
@@ -2071,7 +2079,7 @@ order and skips hints. Key kinds:
   `HostResponse::GolemRdbmsTransactionTerminal { outcome }`; phase hints do not replace it.
 - `PendingUpdate`, `SuccessfulUpdate`, `FailedUpdate`, `Snapshot` (hint).
 - Lifecycle hints: `Suspend`, `Error`, `RecoverySucceeded`, `Interrupted`, `Resumed`, `Exited`,
-  `Restart`.
+  `Restart`, `SimulatedCrash`, `ResumeRequested`.
 
 Hints are skipped by `skip_forward` (the physical cursor moves past them, but
 `last_replayed_non_hint_index` does not), take part in no `Start`/terminal pairing, and never
@@ -4346,7 +4354,12 @@ Unquoted PostgreSQL relation-modifier `ONLY` in SELECT/UPDATE/DELETE fails close
 explicit `unanalyzed`; supported `LOCK TABLE ONLY` retains ordinary grants. Bare built-in
 `DEFAULT CURRENT_TIMESTAMP` works with ordinary grants alongside supported `now()`, not every
 timestamp routine or form.
-Approved regclass/UUID cast placeholders require actual built-in text values. Approved regclass
+Approved `pg_catalog.to_regclass` accepts one unnamed string literal or built-in Text placeholder,
+without computed arguments or aggregate/window forms. Unqualified calls receive `pg_catalog.`.
+The lookup shares regclass namespace normalization and parameter checks. It returns a relation
+identity or NULL, not rows, and adds no table target. Table reads and writes in the same statement
+keep their ordinary checks; relation metadata and the trusted session namespace are not isolated.
+Approved regclass/UUID cast and to_regclass placeholders require actual built-in text values. Approved regclass
 string literals normalize one-part relation names offline into safely escaped `E'public.name'`
 literals; explicitly schema-qualified literals remain unchanged. Keep these casts constant to
 preserve PostgreSQL early OID binding, stored constraints after table renames and index predicate
@@ -5077,7 +5090,21 @@ batch checks the grant for its own window. Completed calls replay their recorded
 `get-oplog` and `search-oplog` batches and `enrich-oplog-entries` attribute each entry. The
 attribution reads the owning `Start` entries of an entry; for each owner outside the window (or
 outside the entries passed to `enrich-oplog-entries`) it checks the grant first, and a denied owner
-refuses the call with `permission-denied` without reading the owner. When a `FailedUpdate` in a guest batch has
+refuses the call with `permission-denied` without reading the owner. The public form of an
+`AgentInvocationFinished` reads the `AgentInvocationReturned` that it refers to, and the public form
+of an RPC or a tool `End` reads its `RemoteResult` session record. A guest batch and
+`enrich-oplog-entries` check the grant for such an entry outside the window (or outside the passed
+entries) before they read it, and refuse the call with `permission-denied` without reading it. The
+public form of an RPC `End` also reads the RPC `Start` and checks it in the same way, although the
+`Start` owns the `End` and the attribution checks it too: the two read the retention separately, and
+the retained start can move back between them, as after the agent is deleted and created again,
+so the attribution can skip a `Start` that the public form reads. A referred entry or an RPC `Start` below the retained start is
+neither checked nor read: the call fails as expired. `enrich-oplog-entries` neither checks nor reads the divergence
+index of a `FailedUpdate` below the retained start; the expected request stays unknown. It names the
+divergence indexes with the retention that its grant check reads, and reads no divergence that this
+retention omits, also when the retained start moves back before the read, as after the agent is
+deleted and created again. When a
+`FailedUpdate` in a guest batch has
 its divergence index outside the window, the batch also checks the grant for that index, as
 `enrich-oplog-entries` does, and is refused with `permission-denied` when the grant does not cover
 it. A failed batch, such as a refused one, leaves the resource as it was, also its component

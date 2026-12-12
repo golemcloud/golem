@@ -1212,6 +1212,26 @@ fn pending_update_renders_its_requester_under_requested_by() {
 }
 
 #[test]
+fn an_effect_renders_its_requester_under_requested_by_and_internal_work_renders_none() {
+    let rendered = strip_ansi_escapes::strip_str(
+        render_optional_requester_lines("    ", &Some(caller())).join("\n"),
+    );
+    assert_eq!(
+        rendered,
+        [
+            "    requested by:",
+            "      original caller:   user bob (http://test-idp.com)",
+            "      immediate caller:  agent Relay 00000007-0000-8000-8000-0000000000c0 (env 00000000-0000-0000-0000-0000000000e0)",
+            "      tokens:",
+            r#"        - 00000000-0000-0000-0000-0000000070c1 made by ("https://golem.example","account:1")"#,
+            "        - 00000000-0000-0000-0000-0000000070c2 (no maker)",
+        ]
+        .join("\n")
+    );
+    assert!(render_optional_requester_lines("    ", &None).is_empty());
+}
+
+#[test]
 fn caller_claims_render_only_when_the_entry_holds_them() {
     let claims = golem_common::model::caller::PublicClaims::from_json(
         r#"{"email":"bob@mail.example","sub":"bob"}"#.to_string(),

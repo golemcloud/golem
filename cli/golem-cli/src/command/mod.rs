@@ -2070,6 +2070,10 @@ pub mod worker {
             /// `/data`). Always starts with `/`.
             #[arg(default_value = "/")]
             path: String,
+            /// List the live directory: load an unloaded agent instead of listing its newest
+            /// filesystem snapshot. A failed agent still lists the directory of its newest snapshot.
+            #[arg(long)]
+            latest: bool,
         },
         /// Get contents of a file in an agent.
         ///
@@ -2090,6 +2094,10 @@ pub mod worker {
             /// or output.bin if no basename is available.
             #[arg(long)]
             output: Option<String>,
+            /// Read the live file: load an unloaded agent instead of reading its newest
+            /// filesystem snapshot. A failed agent still gives the file of its newest snapshot.
+            #[arg(long)]
+            latest: bool,
         },
         /// Activate an oplog processor installation for a specific agent instance.
         ///

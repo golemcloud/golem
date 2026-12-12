@@ -148,4 +148,9 @@ const (
 	// The waiters of an invocation are no longer registered: they were woken, or a fork
 	// dropped them
 	RpcWaitersWoken = oplogwit.PublicOplogEntryRpcWaitersWoken
+	// An accepted simulated crash and who requested it
+	SimulatedCrash = oplogwit.PublicOplogEntrySimulatedCrash
+	// An accepted management resume that continues no interrupted invocation, and who
+	// requested it
+	ResumeRequested = oplogwit.PublicOplogEntryResumeRequested
 )
