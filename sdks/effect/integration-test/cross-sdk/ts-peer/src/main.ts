@@ -203,7 +203,9 @@ TsPeer.implement({
           }
         })(),
       )
-      const output = await (await EffectFixture.upsert(tenant)).transformStream({
+      const output = await (
+        await EffectFixture.upsert(tenant)
+      ).transformStream({
         prefix: "typescript",
         items: source,
       })
@@ -234,7 +236,7 @@ TsPeer.implement({
       return `${result}|${new TextDecoder().decode(stdout)}`
     },
     async reflectedEffectTool({ payload }) {
-      const tool = reflection.getToolType("effect-cross-streaming")
+      const tool = await reflection.getToolType("effect-cross-streaming")
       if (!tool) return "missing:effect-cross-streaming"
       const stdin = () =>
         new ReadableStream<Uint8Array>({
@@ -270,7 +272,7 @@ TsPeer.implement({
       return `${json.result}|${new TextDecoder().decode(json.stdout)}|${command.result!.unpackJson(native.result!)}|${new TextDecoder().decode(native.stdout)}|${command.result!.unpackJson(dynamic.result!.value)}|${new TextDecoder().decode(dynamic.stdout)}|${invalidRejected}`
     },
     async reflectedEffectOptionalTool() {
-      const tool = reflection.getToolType("effect-optional-reflection")
+      const tool = await reflection.getToolType("effect-optional-reflection")
       if (!tool) return "missing:effect-optional-reflection"
       const command = tool.client.command([])
       let stage = "omitted JSON"
@@ -381,7 +383,9 @@ TsPeer.implement({
       return `reserved-after-effect:${oldRejected}`
     },
     async richCorpusThroughEffect({ tenant }) {
-      const result = await (await EffectRichFixture.upsert(tenant)).transformRichCorpus({
+      const result = await (
+        await EffectRichFixture.upsert(tenant)
+      ).transformRichCorpus({
         u8: 254,
         u16: 65530,
         u32: 2_147_483_647,

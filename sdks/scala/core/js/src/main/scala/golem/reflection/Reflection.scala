@@ -145,23 +145,30 @@ final case class ReflectedConfigDeclaration(
 final case class ReflectedConfigJson(path: List[String], value: Json)
 
 object Reflection {
-  def getAllFunctionTypes(): Either[GolemReflectError, List[ToolType]]                = getAllToolTypes()
-  def getFunctionType(name: String): Either[GolemReflectError, ToolType]              = getToolType(name)
-  def getAllActorTypes(): Either[GolemReflectError, List[AgentType]]                  = getAllAgentTypes()
-  def getActorType(name: String): Either[GolemReflectError, Option[AgentType]]        = getAgentType(name)
-  def getActorTypeFor(actorId: AgentId): Either[GolemReflectError, Option[AgentType]] = getAgentTypeFor(actorId)
+  def getAllFunctionTypes(): Future[Either[GolemReflectError, List[ToolType]]]                = getAllToolTypes()
+  def getFunctionType(name: String): Future[Either[GolemReflectError, ToolType]]              = getToolType(name)
+  def getAllActorTypes(): Future[Either[GolemReflectError, List[AgentType]]]                  = getAllAgentTypes()
+  def getActorType(name: String): Future[Either[GolemReflectError, Option[AgentType]]]        = getAgentType(name)
+  def getActorTypeFor(actorId: AgentId): Future[Either[GolemReflectError, Option[AgentType]]] = getAgentTypeFor(actorId)
 
-  def getAllToolTypes(): Either[GolemReflectError, List[ToolType]] =
-    try sequence(ToolHostApi.getAllTools().map(ToolType.fromRegistered))
-    catch { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
+  def getAllToolTypes(): Future[Either[GolemReflectError, List[ToolType]]] =
+    try
+      ToolHostApi
+        .getAllTools()
+        .map(tools => sequence(tools.map(ToolType.fromRegistered)))
+        .recover { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
+    catch { case NonFatal(error) => Future.successful(Left(GolemReflectError.Discovery(error.getMessage))) }
 
-  def getToolType(name: String): Either[GolemReflectError, ToolType] =
+  def getToolType(name: String): Future[Either[GolemReflectError, ToolType]] =
     try
       ToolHostApi
         .getTool(name)
-        .toRight(GolemReflectError.Discovery(s"Tool '$name' was not found"))
-        .flatMap(ToolType.fromRegistered)
-    catch { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
+        .map(
+          _.toRight(GolemReflectError.Discovery(s"Tool '$name' was not found"))
+            .flatMap(ToolType.fromRegistered)
+        )
+        .recover { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
+    catch { case NonFatal(error) => Future.successful(Left(GolemReflectError.Discovery(error.getMessage))) }
 
   def getAllAgentTypes(): Future[Either[GolemReflectError, List[AgentType]]] =
     try

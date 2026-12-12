@@ -1431,8 +1431,8 @@ async fn run_bash(script: &str) -> String {
     }
     .into_typed_schema_value()
     .expect("encode bash input");
-    let (stdout_target, mut stdout) = tool_host::create_output();
-    let (stderr_target, mut stderr) = tool_host::create_output();
+    let (stdout_target, mut stdout) = tool_host::create_output().await;
+    let (stderr_target, mut stderr) = tool_host::create_output().await;
     let rpc = ToolRpc::create("bash").expect("bash tool RPC creation failed");
     let run = rpc.invoke_and_await(
         vec!["run".to_string()],
@@ -1736,7 +1736,7 @@ fn nested_input(bytes: Vec<u8>) -> InputStream {
 }
 
 async fn launch_ready_child(mode: &str) {
-    let (target, mut stdout) = tool_host::create_output();
+    let (target, mut stdout) = tool_host::create_output().await;
     let call = ToolRpc::create("streaming")
         .expect("tool RPC creation failed")
         .start_nested(
@@ -1798,7 +1798,7 @@ fn principal_class(principal: &Principal) -> &'static str {
 async fn run_nested_observer_trap() -> ! {
     wait_at_promise_checkpoint("observer-trap-before-child").await;
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-    let (target, mut stdout) = tool_host::create_output();
+    let (target, mut stdout) = tool_host::create_output().await;
     let nested = rpc.start_nested(
         &["run".to_string()],
         raw_run_input("principal"),
@@ -1824,7 +1824,7 @@ async fn run_nested_principal(
 
     let outer_class = principal_class(principal);
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-    let (nested_target, nested_stdout) = tool_host::create_output();
+    let (nested_target, nested_stdout) = tool_host::create_output().await;
     let nested = rpc.invoke_and_await(
         vec!["run".to_string()],
         raw_run_input("principal"),
@@ -1863,7 +1863,7 @@ async fn run_nested_caller() -> String {
     use futures_concurrency::prelude::*;
 
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-    let (nested_target, nested_stdout) = tool_host::create_output();
+    let (nested_target, nested_stdout) = tool_host::create_output().await;
     let nested = rpc.invoke_and_await(
         vec!["run".to_string()],
         raw_run_input("caller"),
@@ -1889,7 +1889,7 @@ async fn run_nested_capable(bytes: Vec<u8>) -> Vec<u8> {
     use futures_concurrency::prelude::*;
 
     let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
-    let (stdout_target, nested_stdout) = tool_host::create_output();
+    let (stdout_target, nested_stdout) = tool_host::create_output().await;
     let nested = rpc.invoke_and_await(
         vec!["run-capable".to_string()],
         raw_capable_input("order:N:/capable-nested-inner.bin"),
@@ -1918,7 +1918,7 @@ async fn run_nested(
     use futures_concurrency::prelude::*;
 
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-    let (nested_target, mut nested_stdout) = tool_host::create_output();
+    let (nested_target, mut nested_stdout) = tool_host::create_output().await;
     let nested = rpc.invoke_and_await(
         vec!["run".to_string()],
         raw_run_input("marker-echo"),
@@ -1961,8 +1961,8 @@ async fn run_nested_open_stdin_wait(
     use futures_concurrency::prelude::*;
 
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-    let (writer, nested_stdin, closed) = tool_host::create_stdin();
-    let (nested_target, mut nested_stdout) = tool_host::create_output();
+    let (writer, nested_stdin, closed) = tool_host::create_stdin().await;
+    let (nested_target, mut nested_stdout) = tool_host::create_output().await;
     let nested = rpc.start_nested(
         &["run".to_string()],
         raw_run_input("marker-echo"),
@@ -2010,7 +2010,7 @@ async fn run_nested_capable_parent_end(
     mut stdout: OutputStream,
 ) -> Result<StreamSummary, StreamingError> {
     let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
-    let (nested_target, nested_stdout) = tool_host::create_output();
+    let (nested_target, nested_stdout) = tool_host::create_output().await;
     let nested = rpc.start_nested(
         &["run-capable".to_string()],
         raw_capable_input("/nested-capable-parent-end.bin"),
@@ -2114,8 +2114,8 @@ async fn run_open_nested_invoke_wait(
     use futures_concurrency::prelude::*;
 
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-    let (writer, nested_stdin, _closed) = tool_host::create_stdin();
-    let (nested_target, mut nested_stdout) = tool_host::create_output();
+    let (writer, nested_stdin, _closed) = tool_host::create_stdin().await;
+    let (nested_target, mut nested_stdout) = tool_host::create_output().await;
     let nested = rpc.start_nested(
         &["run".to_string()],
         raw_run_input("marker-echo"),
@@ -2833,7 +2833,7 @@ impl Streaming for StreamingImpl {
             }
             "writer-abandonment" => {
                 // Exercise resource disposal as well as closing the ordinary stdout stream.
-                let (unconfigured, unread) = tool_host::create_output();
+                let (unconfigured, unread) = tool_host::create_output().await;
                 let schedule = unsafe { std::ptr::read_volatile(&DISPOSAL_SCHEDULE[24]) };
                 let mut unconfigured = Some(unconfigured);
                 if schedule == b'0' {

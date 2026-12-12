@@ -1015,11 +1015,11 @@ for (const imported of WebAssembly.Module.imports(module)) {
           if (toolPendingGet) throw new Error("dropped tool RPC with an active native borrow")
           resourceDrops["tool-rpc-drop"]++
           return
-        case "create-output": {
+        case "[async-lower]create-output": {
           const resultPtr = args[0]
           memory.setInt32(resultPtr, toolNextOutput++, true)
           memory.setInt32(resultPtr + 4, toolNextOutput++, true)
-          return
+          return 2
         }
         case "[async-lower][stream-read-0]create-output": {
           if (toolHostMode === 8 && !toolOutputReads.has(args[0])) {

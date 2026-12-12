@@ -586,13 +586,13 @@ export interface ReflectedToolClient {
 }
 
 /** List the current accessible tools. */
-export function getAllToolTypes(): ToolType[] {
-  return getAllTools().map((registered) => new ToolType(registered));
+export async function getAllToolTypes(): Promise<ToolType[]> {
+  return (await getAllTools()).map((registered) => new ToolType(registered));
 }
 
 /** Look up one accessible tool; missing and inaccessible are indistinguishable. */
-export function getToolType(name: string): ToolType | undefined {
-  const tool = getTool(name);
+export async function getToolType(name: string): Promise<ToolType | undefined> {
+  const tool = await getTool(name);
   return tool === undefined ? undefined : new ToolType(tool);
 }
 

@@ -27,10 +27,10 @@ pub async fn get_agent_type_by_agent_id(@schema.AgentId) -> AgentType?
 pub async fn get_all_agent_types() -> Array[AgentType]
 
 #alias(get_all_function_types)
-pub fn get_all_tool_types() -> Array[ToolType] raise ReflectError
+pub async fn get_all_tool_types() -> Array[ToolType] raise ReflectError
 
 #alias(get_function_type)
-pub fn get_tool_type(String) -> ToolType raise ReflectError
+pub async fn get_tool_type(String) -> ToolType raise ReflectError
 
 // Errors
 #derive(Eq, @debug.Debug)

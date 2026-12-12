@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { Effect, Schema, Stream, Deferred, Fiber, Scope } from "effect"
+import { Deferred, Effect, Exit, Fiber, Schema, Scope, Stream } from "effect"
 import type * as Core from "golem:core/types@2.0.0"
 import { client, toolDefinition, liveToolStart } from "../src/Tool.js"
 import { ToolClient } from "../src/host/ToolClient.js"
@@ -344,6 +344,59 @@ describe("accepted tool invocations", () => {
         }),
       ).pipe(Effect.provideService(ToolClient, host)),
     )
+  })
+
+  it("an interrupt during attachment creation leaves the created endpoints with an owner", async () => {
+    let finishCreation!: () => void
+    const created = new Promise<void>((resolve) => (finishCreation = resolve))
+    const target = { [Symbol.dispose]: vi.fn() }
+    const createOutput = vi.fn(async () => {
+      await created
+      return [target, {}]
+    })
+    const invokeAndAwait = vi.fn(() => new Promise<never>(() => {}))
+    const host = ToolClient.of({ rpc: () => ({ invokeAndAwait }), createOutput } as never)
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(
+          Effect.scoped(liveToolStart("probe", [], input, undefined, true, false)).pipe(
+            Effect.provideService(ToolClient, host),
+          ),
+        )
+        yield* Effect.promise(() => vi.waitFor(() => expect(createOutput).toHaveBeenCalledOnce()))
+        const interrupted = yield* Effect.forkChild(Fiber.interrupt(fiber))
+        // The interrupt reaches the start while creation is still masked.
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)))
+        finishCreation()
+        yield* Fiber.join(interrupted)
+      }),
+    )
+    // The interrupted start either releases the endpoint before it submits the call, or submits
+    // it, so that the host owns it and the abort cancels the call.
+    await vi.waitFor(() =>
+      expect(target[Symbol.dispose].mock.calls.length + invokeAndAwait.mock.calls.length).toBe(1),
+    )
+    if (invokeAndAwait.mock.calls.length === 1) {
+      expect(invokeAndAwait.mock.calls[0]).toContain(target)
+    }
+  })
+
+  it("a failed attachment creation releases the endpoints that opened before it", async () => {
+    const target = { [Symbol.dispose]: vi.fn() }
+    const createOutput = vi
+      .fn()
+      .mockResolvedValueOnce([target, {}])
+      .mockRejectedValueOnce(new Error("no second output"))
+    const invokeAndAwait = vi.fn()
+    const host = ToolClient.of({ rpc: () => ({ invokeAndAwait }), createOutput } as never)
+    const exit = await Effect.runPromiseExit(
+      Effect.scoped(liveToolStart("probe", [], input, undefined, true, true)).pipe(
+        Effect.provideService(ToolClient, host),
+      ),
+    )
+    expect(Exit.isFailure(exit)).toBe(true)
+    expect(invokeAndAwait).not.toHaveBeenCalled()
+    expect(target[Symbol.dispose]).toHaveBeenCalledOnce()
   })
 
   it("can cancel before the native import starts", async () => {

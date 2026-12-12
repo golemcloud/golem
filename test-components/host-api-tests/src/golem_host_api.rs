@@ -180,9 +180,9 @@ pub trait GolemHostApi {
     fn remove_named_retry_policy(&self, name: String);
     fn has_retry_policy(&self, name: String) -> bool;
 
-    fn get_all_tools(&self) -> Vec<ToolSummary>;
-    fn get_tool(&self, name: String) -> Option<ToolSummary>;
-    fn record_all_tools(&mut self) -> Vec<ToolSummary>;
+    async fn get_all_tools(&self) -> Vec<ToolSummary>;
+    async fn get_tool(&self, name: String) -> Option<ToolSummary>;
+    async fn record_all_tools(&mut self) -> Vec<ToolSummary>;
     fn get_recorded_tools(&self) -> Vec<ToolSummary>;
     async fn outbound_agent_rpc_trigger_result(
         &self,
@@ -505,7 +505,7 @@ fn summarize_tool(tool: tool_host::RegisteredTool) -> ToolSummary {
 pub trait ToolDiscoveryOther {
     fn new(name: String) -> Self;
 
-    fn get_all_tools(&self) -> Vec<ToolSummary>;
+    async fn get_all_tools(&self) -> Vec<ToolSummary>;
 }
 
 pub struct ToolDiscoveryOtherImpl {
@@ -518,8 +518,9 @@ impl ToolDiscoveryOther for ToolDiscoveryOtherImpl {
         Self { _name: name }
     }
 
-    fn get_all_tools(&self) -> Vec<ToolSummary> {
+    async fn get_all_tools(&self) -> Vec<ToolSummary> {
         tool_host::get_all_tools()
+            .await
             .into_iter()
             .map(summarize_tool)
             .collect()
@@ -855,19 +856,20 @@ impl GolemHostApi for GolemHostApiImpl {
         get_retry_policy_by_name(&name).is_some()
     }
 
-    fn get_all_tools(&self) -> Vec<ToolSummary> {
+    async fn get_all_tools(&self) -> Vec<ToolSummary> {
         tool_host::get_all_tools()
+            .await
             .into_iter()
             .map(summarize_tool)
             .collect()
     }
 
-    fn get_tool(&self, name: String) -> Option<ToolSummary> {
-        tool_host::get_tool(&name).map(summarize_tool)
+    async fn get_tool(&self, name: String) -> Option<ToolSummary> {
+        tool_host::get_tool(name).await.map(summarize_tool)
     }
 
-    fn record_all_tools(&mut self) -> Vec<ToolSummary> {
-        let tools = self.get_all_tools();
+    async fn record_all_tools(&mut self) -> Vec<ToolSummary> {
+        let tools = self.get_all_tools().await;
         self.recorded_tools = Some(tools.clone());
         tools
     }
@@ -1728,7 +1730,7 @@ impl GolemHostApi for GolemHostApiImpl {
         tool_name: String,
         checkpoint: Option<String>,
     ) -> (Result<(), String>, Result<Vec<u8>, String>) {
-        let (stdout_target, mut stdout) = tool_host::create_output();
+        let (stdout_target, mut stdout) = tool_host::create_output().await;
         let result = nested_call::Rpc::create(&tool_name)
             .expect("tool RPC creation failed")
             .start_nested(
@@ -1771,7 +1773,7 @@ impl GolemHostApi for GolemHostApiImpl {
         &self,
         tool_name: String,
     ) -> (Result<(), String>, Result<Vec<u8>, String>) {
-        let (stdout_target, mut stdout) = tool_host::create_output();
+        let (stdout_target, mut stdout) = tool_host::create_output().await;
         let result = nested_call::Rpc::create(&tool_name)
             .expect("tool RPC creation failed")
             .start_nested(

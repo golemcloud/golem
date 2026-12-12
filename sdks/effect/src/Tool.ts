@@ -169,32 +169,69 @@ export const liveToolStart = (
       try: () => (reflected ? host.createRpc(tool) : host.rpc(tool)),
       catch: (cause) => new ToolClientError("invoke", cause),
     })
-    const inputEndpoints = stdin ? host.createStdin() : undefined
-    const stdout = withStdout ? host.createOutput() : undefined
-    const stderr = withStderr ? host.createOutput() : undefined
-    const controller = new AbortController()
-    const pending = Promise.resolve().then(async () => {
-      if (controller.signal.aborted) {
-        for (const endpoint of [inputEndpoints?.[1], stdout?.[0], stderr?.[0]]) {
-          try {
-            ;(endpoint as { [Symbol.dispose]?: () => void } | undefined)?.[Symbol.dispose]?.()
-          } catch {
-            // Continue releasing unsent attachments.
+    // The endpoints, the submission that owns them and the finalizer that releases an unobserved
+    // submission are set up while masked, so an interrupt never leaves endpoints without an owner.
+    let observed = false
+    const { inputEndpoints, stdout, stderr, future } = yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        // Until the submission takes them, the start owns the input and every endpoint it opened.
+        const releaseUnsent = async (endpoints: readonly unknown[]) => {
+          for (const endpoint of endpoints) {
+            try {
+              ;(endpoint as { [Symbol.dispose]?: () => void } | undefined)?.[Symbol.dispose]?.()
+            } catch {
+              // Continue releasing unsent attachments.
+            }
           }
+          await Effect.runPromise(discardRejectedPayload(input, Effect.fail(undefined))).catch(
+            () => undefined,
+          )
         }
-        await Effect.runPromise(discardRejectedPayload(input, Effect.fail(undefined))).catch(
-          () => undefined,
+        const { inputEndpoints, stdout, stderr } = yield* Effect.tryPromise({
+          try: async () => {
+            let inputEndpoints: Awaited<ReturnType<typeof host.createStdin>> | undefined
+            let stdout: Awaited<ReturnType<typeof host.createOutput>> | undefined
+            let stderr: Awaited<ReturnType<typeof host.createOutput>> | undefined
+            try {
+              inputEndpoints = stdin ? await host.createStdin() : undefined
+              stdout = withStdout ? await host.createOutput() : undefined
+              stderr = withStderr ? await host.createOutput() : undefined
+            } catch (cause) {
+              await releaseUnsent([...(inputEndpoints ?? []), stdout?.[0], stderr?.[0]])
+              throw cause
+            }
+            return { inputEndpoints, stdout, stderr }
+          },
+          catch: (cause) => new ToolClientError("invoke", cause),
+        })
+        const controller = new AbortController()
+        const pending = Promise.resolve().then(async () => {
+          if (controller.signal.aborted) {
+            await releaseUnsent([inputEndpoints?.[1], stdout?.[0], stderr?.[0]])
+            throw controller.signal.reason
+          }
+          return withSignal(controller.signal, () =>
+            rpc.invokeAndAwait([...path], input, inputEndpoints?.[1], stdout?.[0], stderr?.[0]),
+          )
+        })
+        const future = {
+          get: () => pending,
+          cancel: () => controller.abort({ tag: "cancelled", val: "tool invocation cancelled" }),
+        }
+        // Until the result observer owns the invocation, closing the scope cancels it: before
+        // submission the endpoints are released, after it the host cancels the call. Nothing
+        // awaits the cancelled submission, so the finalizer also consumes its rejection.
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (!observed) {
+              pending.catch(() => undefined)
+              future.cancel()
+            }
+          }),
         )
-        throw controller.signal.reason
-      }
-      return withSignal(controller.signal, () =>
-        rpc.invokeAndAwait([...path], input, inputEndpoints?.[1], stdout?.[0], stderr?.[0]),
-      )
-    })
-    const future = {
-      get: () => pending,
-      cancel: () => controller.abort({ tag: "cancelled", val: "tool invocation cancelled" }),
-    }
+        return { inputEndpoints, stdout, stderr, future }
+      }),
+    )
     if (inputEndpoints && stdin) {
       const [writer, , closed] = inputEndpoints
       const pump = decodeByteStream(stdin).pipe(
@@ -224,6 +261,7 @@ export const liveToolStart = (
         () => undefined,
       )
     })
+    observed = true
     yield* Effect.addFinalizer(() => observer.detach.pipe(Effect.ignoreCause))
     return {
       ...observer,

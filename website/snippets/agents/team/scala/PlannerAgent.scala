@@ -15,8 +15,9 @@ final class PlannerAgentImpl(topic: String) extends PlannerAgent:
       _ <- slack.post.trigger(facts.summary) //@
       // discover agents, their methods, and available tools:
       types <- Reflection.getAllAgentTypes() //@
+      toolTypes <- Reflection.getAllToolTypes() //@
     yield
       val agents = types.orThrow.map: a => //@
         s"${a.name}: ${a.methods.map(_.name).mkString(", ")}" //@
-      val tools = Reflection.getAllToolTypes().orThrow.map(_.name) //@
+      val tools = toolTypes.orThrow.map(_.name) //@
       Plan(facts, agents, tools)
