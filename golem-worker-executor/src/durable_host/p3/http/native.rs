@@ -205,6 +205,7 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
         function_type: DurableFunctionType,
         options: AccessClaimOptions,
         request: HostRequestP3HttpClientSend,
+        egress: SendEgress,
         span: impl FnOnce(OplogIndex) -> Result<SpanStarted, WorkerExecutorError> + Send + 'static,
         observer: Arc<dyn CallSpanObserver>,
     ) -> anyhow::Result<DurableCallSession<P3HttpClientSend, P>> {
@@ -214,7 +215,9 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
             function_type,
             options,
             async move |start| {
-                self.shared.with_ctx(|ctx| charge_http_call(start, ctx))?;
+                if !egress.refuse_in_tool_initiation(&start) {
+                    self.shared.with_ctx(|ctx| charge_http_call(start, ctx))?;
+                }
                 Ok(request)
             },
             Some(Box::new(span)),
