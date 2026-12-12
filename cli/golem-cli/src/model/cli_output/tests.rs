@@ -4895,15 +4895,18 @@ fn oplog_export_own_agent() -> crate::oplog_export::obfuscator::OwnAgent {
 }
 
 fn arb_agent_oplog_export_header() -> OutputDocumentStrategy {
-    use crate::oplog_export::obfuscator::{ObfuscationContext, OwnAgent, own_agent_reference};
+    use crate::oplog_export::obfuscator::{
+        ExportMode, ObfuscationContext, OwnAgent, own_agent_reference,
+    };
     serialized_output(
         (
             arb_keep_flags(),
             any::<bool>(),
             "[A-Za-z0-9-]{1,24}",
             proptest::option::of("[A-Za-z][A-Za-z0-9-]{0,23}"),
+            any::<bool>(),
         )
-            .prop_map(|(keep, filtered, name, agent_type)| {
+            .prop_map(|(keep, filtered, name, agent_type, raw)| {
                 let key = oplog_export_key();
                 let h = name
                     .bytes()
@@ -4912,10 +4915,15 @@ fn arb_agent_oplog_export_header() -> OutputDocumentStrategy {
                     agent_id: golem_common::model::AgentId::from_parts(7, h),
                     agent_type: agent_type.map(golem_common::model::agent::AgentTypeName),
                 };
-                let ctx = ObfuscationContext::new(&key, keep, own_agent);
+                let mode = if raw {
+                    ExportMode::Raw
+                } else {
+                    ExportMode::Tokens(&key)
+                };
+                let ctx = ObfuscationContext::new(mode, keep, own_agent);
                 crate::model::agent::oplog_export_view::AgentOplogExportHeaderView(
                     crate::oplog_export::model::OplogExportHeader {
-                        obfuscate: true,
+                        obfuscate: !raw,
                         keep_scalars: keep.scalars,
                         keep_shape: keep.shape,
                         keep_error_text: keep.error_text,
@@ -4931,7 +4939,9 @@ fn arb_agent_oplog_export_header() -> OutputDocumentStrategy {
 
 fn arb_agent_oplog_export_entry() -> OutputDocumentStrategy {
     use crate::oplog_export::model::OmittedReason;
-    use crate::oplog_export::obfuscator::{ObfuscationContext, render_entry, render_omitted};
+    use crate::oplog_export::obfuscator::{
+        ExportMode, ObfuscationContext, render_entry, render_omitted,
+    };
     use golem_common::model::oplog::{OmittedOplogEntry, PublicOplogEntryWithIndex};
 
     let full = (
@@ -4943,10 +4953,16 @@ fn arb_agent_oplog_export_entry() -> OutputDocumentStrategy {
         ],
         arb_keep_flags(),
         proptest::option::of("[a-z:/.{}-]{1,24}"),
+        any::<bool>(),
     )
-        .prop_map(|(index, attribution, entry, keep, start_function)| {
+        .prop_map(|(index, attribution, entry, keep, start_function, raw)| {
             let key = oplog_export_key();
-            let ctx = ObfuscationContext::new(&key, keep, oplog_export_own_agent());
+            let mode = if raw {
+                ExportMode::Raw
+            } else {
+                ExportMode::Tokens(&key)
+            };
+            let ctx = ObfuscationContext::new(mode, keep, oplog_export_own_agent());
             let entry = PublicOplogEntryWithIndex {
                 oplog_index: golem_common::model::OplogIndex::from_u64(index + 1),
                 attribution,
@@ -4964,7 +4980,8 @@ fn arb_agent_oplog_export_entry() -> OutputDocumentStrategy {
     )
         .prop_map(|(index, attribution, entry_type, size, keep, too_large)| {
             let key = oplog_export_key();
-            let ctx = ObfuscationContext::new(&key, keep, oplog_export_own_agent());
+            let ctx =
+                ObfuscationContext::new(ExportMode::Tokens(&key), keep, oplog_export_own_agent());
             let omitted = OmittedOplogEntry {
                 oplog_index: golem_common::model::OplogIndex::from_u64(index + 1),
                 attribution,

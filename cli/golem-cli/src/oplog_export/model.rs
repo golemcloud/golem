@@ -128,7 +128,9 @@ pub struct CaseNode {
 pub struct ListNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<u64>,
-    pub token: ReportToken,
+    /// The token of the list; absent in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<ReportToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elements: Option<Vec<ReportNode>>,
 }
@@ -138,7 +140,9 @@ pub struct ListNode {
 pub struct MapNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<u64>,
-    pub token: ReportToken,
+    /// The token of the map; absent in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<ReportToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entries: Option<Vec<MapEntryNode>>,
 }
@@ -155,7 +159,12 @@ pub struct MapEntryNode {
 pub struct BytesNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<u64>,
-    pub token: ReportToken,
+    /// The bytes, only in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elements: Option<Vec<u8>>,
+    /// The token of the bytes; absent in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<ReportToken>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,12 +181,14 @@ pub enum ScalarKind {
 #[serde(rename_all = "camelCase")]
 pub struct ScalarNode {
     pub scalar_kind: ScalarKind,
-    /// The value, only with `--keep-scalars`: a JSON number for integers and floats (a string
+    /// The value, only with `--keep-scalars` and in a raw report: a JSON number for integers and floats (a string
     /// for a non-finite float), a boolean, an RFC 3339 text for a datetime and nanoseconds for a
     /// duration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
-    pub token: ReportToken,
+    /// The token of the value; absent in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<ReportToken>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -187,17 +198,20 @@ pub struct QuantityNode {
     pub mantissa: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<i32>,
-    /// A declared unit of a typed quantity, only with `--keep-scalars`.
+    /// A declared unit of a typed quantity, only with `--keep-scalars`; every unit in a raw
+    /// report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     /// The token of the free-text unit of a schema-less quantity, only with `--keep-scalars`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_token: Option<ReportToken>,
-    pub token: ReportToken,
+    /// The token of the quantity; absent in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<ReportToken>,
 }
 
-/// A string. `value` shows only for error text with `--keep-error-text`; otherwise the node
-/// holds the token.
+/// A string. `value` shows only for error text with `--keep-error-text`, and for every string
+/// of a raw report; otherwise the node holds the token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StrNode {

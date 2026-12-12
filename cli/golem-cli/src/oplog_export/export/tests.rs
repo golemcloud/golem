@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::oplog_export::model::{COVERAGE_LIST_CAP, ReportAgentRef, ReportNode};
+use crate::oplog_export::obfuscator::TokenKey;
 use base64::Engine;
 use golem_common::model::account::AccountId;
 use golem_common::model::environment::EnvironmentId;
@@ -511,7 +512,7 @@ async fn run(
 ) -> (anyhow::Result<()>, RecordingSink, Log) {
     let log = reads.log.clone();
     let mut sink = RecordingSink::new(&log);
-    let result = export_oplog(reads, key(), options, &mut sink).await;
+    let result = export_oplog(reads, ExportMode::Tokens(key()), options, &mut sink).await;
     (result, sink, log)
 }
 
@@ -991,9 +992,14 @@ async fn key_bytes_never_reach_an_output() {
         shape: true,
         error_text: true,
     };
-    export_oplog(reads, key_from(bytes), options, &mut sink)
-        .await
-        .unwrap();
+    export_oplog(
+        reads,
+        ExportMode::Tokens(key_from(bytes)),
+        options,
+        &mut sink,
+    )
+    .await
+    .unwrap();
     let text = sink.text();
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let decimal = bytes
@@ -1033,9 +1039,14 @@ async fn two_keys_give_the_same_structure_and_other_tokens() {
         let reads = FakeReads::new(sample_oplog());
         let log = reads.log.clone();
         let mut sink = RecordingSink::new(&log);
-        export_oplog(reads, key_from(bytes), options(), &mut sink)
-            .await
-            .unwrap();
+        export_oplog(
+            reads,
+            ExportMode::Tokens(key_from(bytes)),
+            options(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
 
         let root = sink.header.as_ref().unwrap().root.clone();
         let Some(ReportNode::Record(body)) = &sink.entries[0].body else {
@@ -1072,9 +1083,14 @@ async fn no_environment_or_component_id_in_documents() {
             query: query.map(str::to_string),
             ..options()
         };
-        export_oplog(reads, key_from([3; 32]), options, &mut sink)
-            .await
-            .unwrap();
+        export_oplog(
+            reads,
+            ExportMode::Tokens(key_from([3; 32])),
+            options,
+            &mut sink,
+        )
+        .await
+        .unwrap();
         assert!(sink.coverage.is_some());
         let text = sink.text();
         let root = root_agent().0.hyphenated().to_string();
@@ -1104,7 +1120,7 @@ async fn session_pages_send_the_pinned_fingerprint() {
     reads.recreate_at = Some(3);
     let log = reads.log.clone();
     let fingerprints = reads.fingerprints.clone();
-    let mut session = OplogExportSession::pin(reads, key(), options(), None)
+    let mut session = OplogExportSession::pin(reads, ExportMode::Tokens(key()), options(), None)
         .await
         .unwrap();
 
@@ -1146,10 +1162,15 @@ async fn pin_with_an_expected_fingerprint_tells_replaced_from_unavailable() {
     let reads = FakeReads::new(vec![create(), log_entry(2, "a")]);
     let log = reads.log.clone();
     let fingerprints = reads.fingerprints.clone();
-    let error = OplogExportSession::pin(reads, key(), options(), Some(instance(9)))
-        .await
-        .err()
-        .unwrap();
+    let error = OplogExportSession::pin(
+        reads,
+        ExportMode::Tokens(key()),
+        options(),
+        Some(instance(9)),
+    )
+    .await
+    .err()
+    .unwrap();
     assert_eq!(
         error.downcast::<OplogExportError>().unwrap(),
         OplogExportError::RootChanged
@@ -1164,10 +1185,15 @@ async fn pin_with_an_expected_fingerprint_tells_replaced_from_unavailable() {
     let mut reads = FakeReads::new(vec![create(), log_entry(2, "a")]);
     reads.delete_at = Some(0);
     let log = reads.log.clone();
-    let error = OplogExportSession::pin(reads, key(), options(), Some(instance(1)))
-        .await
-        .err()
-        .unwrap();
+    let error = OplogExportSession::pin(
+        reads,
+        ExportMode::Tokens(key()),
+        options(),
+        Some(instance(1)),
+    )
+    .await
+    .err()
+    .unwrap();
     assert_eq!(
         error.downcast::<OplogExportError>().unwrap(),
         OplogExportError::RootUnavailable
@@ -1178,7 +1204,7 @@ async fn pin_with_an_expected_fingerprint_tells_replaced_from_unavailable() {
     let mut reads = FakeReads::new(vec![create()]);
     reads.delete_at = Some(0);
     let log = reads.log.clone();
-    let error = OplogExportSession::pin(reads, key(), options(), None)
+    let error = OplogExportSession::pin(reads, ExportMode::Tokens(key()), options(), None)
         .await
         .err()
         .unwrap();
@@ -1212,7 +1238,7 @@ async fn run_range(
     let log = reads.log.clone();
     let result = export_oplog_range(
         reads,
-        key(),
+        ExportMode::Tokens(key()),
         options(),
         OplogRange { from, to },
         limit_bytes,

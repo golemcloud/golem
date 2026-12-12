@@ -30,7 +30,7 @@ use crate::oplog_export::model::{
     StartUnknownRef,
 };
 use crate::oplog_export::obfuscator::{
-    KeepFlags, ObfuscationContext, OwnAgent, TokenKey, own_agent_reference, render_entry,
+    ExportMode, KeepFlags, ObfuscationContext, OwnAgent, own_agent_reference, render_entry,
     render_omitted,
 };
 use async_trait::async_trait;
@@ -212,7 +212,7 @@ impl<R: OplogReads> OplogExportSession<R> {
     /// exists, and with [`OplogExportError::RootUnavailable`] otherwise.
     pub async fn pin(
         reads: R,
-        key: &'static TokenKey,
+        mode: ExportMode<'static>,
         options: OplogExportOptions,
         expected_fingerprint: Option<Uuid>,
     ) -> anyhow::Result<Self> {
@@ -234,7 +234,7 @@ impl<R: OplogReads> OplogExportSession<R> {
             agent_id: create.agent_id,
             agent_type: create.agent_type_name,
         };
-        let ctx = ObfuscationContext::new(key, options.keep, own_agent);
+        let ctx = ObfuscationContext::new(mode, options.keep, own_agent);
         let fingerprint = create.instance_id;
         let root = own_agent_reference(&ctx);
         Ok(Self {
@@ -250,7 +250,7 @@ impl<R: OplogReads> OplogExportSession<R> {
 
     pub fn header(&self) -> OplogExportHeader {
         OplogExportHeader {
-            obfuscate: true,
+            obfuscate: !self.ctx.is_raw(),
             keep_scalars: self.options.keep.scalars,
             keep_shape: self.options.keep.shape,
             keep_error_text: self.options.keep.error_text,
@@ -522,14 +522,14 @@ async fn read_create<R: OplogReads>(
 /// or of `options.query` in index order, then the coverage.
 pub async fn export_oplog<R: OplogReads>(
     reads: R,
-    key: &'static TokenKey,
+    mode: ExportMode<'static>,
     options: OplogExportOptions,
     sink: &mut impl OplogExportSink,
 ) -> anyhow::Result<()> {
     let from = options.from;
     let query = options.query.clone();
     let page_size = options.page_size;
-    let mut session = OplogExportSession::pin(reads, key, options, None).await?;
+    let mut session = OplogExportSession::pin(reads, mode, options, None).await?;
     sink.header(&session.header())?;
 
     let mut coverage = session.empty_coverage();
@@ -571,7 +571,7 @@ pub struct OplogRange {
 /// and after the last read the exact size.
 pub async fn export_oplog_range<R: OplogReads>(
     reads: R,
-    key: &'static TokenKey,
+    mode: ExportMode<'static>,
     options: OplogExportOptions,
     range: OplogRange,
     limit_bytes: usize,
@@ -582,7 +582,7 @@ pub async fn export_oplog_range<R: OplogReads>(
         return Err(OplogExportError::RangeInvalid { from, to }.into());
     }
     let page_size = options.page_size;
-    let mut session = OplogExportSession::pin(reads, key, options, None).await?;
+    let mut session = OplogExportSession::pin(reads, mode, options, None).await?;
     if to > session.last_index {
         return Err(OplogExportError::RangePastEnd {
             to,

@@ -33,7 +33,7 @@ use crate::oplog_export::export::{
 use crate::oplog_export::model::{
     OplogExportCoverage, OplogExportHeader, OplogExportReport, ReportEntry,
 };
-use crate::oplog_export::obfuscator::{KeepFlags, TokenKey};
+use crate::oplog_export::obfuscator::{ExportMode, KeepFlags, TokenKey};
 use async_trait::async_trait;
 use golem_client::api::WorkerClient;
 use golem_common::base_model::api::error_code;
@@ -271,7 +271,13 @@ pub async fn cmd_oplog_export(
         html: None,
         entry_count: 0,
     };
-    export_oplog(reads, TokenKey::process(), options, &mut sink).await?;
+    export_oplog(
+        reads,
+        ExportMode::Tokens(TokenKey::process()),
+        options,
+        &mut sink,
+    )
+    .await?;
 
     if let Some(html_path) = viewer.html {
         log_action(
@@ -330,7 +336,7 @@ pub async fn oplog_export_report(
     };
     export_oplog_range(
         reads,
-        TokenKey::process(),
+        ExportMode::Tokens(TokenKey::process()),
         options,
         range,
         limit_bytes,

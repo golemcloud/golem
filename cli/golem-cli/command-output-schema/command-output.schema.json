@@ -2720,8 +2720,7 @@
         {
           "type": "object",
           "required": [
-            "kind",
-            "token"
+            "kind"
           ],
           "properties": {
             "kind": {
@@ -2746,8 +2745,7 @@
         {
           "type": "object",
           "required": [
-            "kind",
-            "token"
+            "kind"
           ],
           "properties": {
             "kind": {
@@ -2772,8 +2770,7 @@
         {
           "type": "object",
           "required": [
-            "kind",
-            "token"
+            "kind"
           ],
           "properties": {
             "kind": {
@@ -2782,6 +2779,14 @@
             "length": {
               "type": "integer",
               "minimum": 0
+            },
+            "elements": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+              }
             },
             "token": {
               "$ref": "#/definitions/ReportToken"
@@ -2793,8 +2798,7 @@
           "type": "object",
           "required": [
             "kind",
-            "scalarKind",
-            "token"
+            "scalarKind"
           ],
           "properties": {
             "kind": {
@@ -2826,8 +2830,7 @@
         {
           "type": "object",
           "required": [
-            "kind",
-            "token"
+            "kind"
           ],
           "properties": {
             "kind": {

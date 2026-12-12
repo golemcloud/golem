@@ -19,8 +19,8 @@ use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::*;
 use crate::oplog_export::model::{
     CaseNode, CoverageList, KnownRole, ListNode, MapNode, OplogExportCoverage, OplogExportHeader,
-    OplogExportReport, QuantityNode, RecordNode, ReportEntry, ReportNode, ScalarNode, StrNode,
-    TypeDescription,
+    OplogExportReport, QuantityNode, RecordNode, ReportEntry, ReportNode, ReportToken, ScalarNode,
+    StrNode, TypeDescription,
 };
 use serde::{Deserialize, Serialize};
 
@@ -354,7 +354,7 @@ fn push_node(lines: &mut Vec<String>, pad: &str, label: Option<&str>, node: &Rep
             token,
             elements,
         }) => {
-            head(format!("list{} {token}", length_text(length)));
+            head(format!("list{}{}", length_text(length), token_text(token)));
             for (i, element) in elements.iter().flatten().enumerate() {
                 push_node(lines, &inner, Some(&format!("#{i}")), element);
             }
@@ -364,18 +364,22 @@ fn push_node(lines: &mut Vec<String>, pad: &str, label: Option<&str>, node: &Rep
             token,
             entries,
         }) => {
-            head(format!("map{} {token}", length_text(length)));
+            head(format!("map{}{}", length_text(length), token_text(token)));
             for (i, entry) in entries.iter().flatten().enumerate() {
                 push_node(lines, &inner, Some(&format!("key #{i}")), &entry.key);
                 push_node(lines, &inner, Some(&format!("value #{i}")), &entry.value);
             }
         }
         ReportNode::Bytes(bytes) => {
-            head(format!(
-                "bytes{} {}",
+            let mut text = format!(
+                "bytes{}{}",
                 length_text(&bytes.length),
-                bytes.token
-            ));
+                token_text(&bytes.token)
+            );
+            if let Some(elements) = &bytes.elements {
+                text.push_str(&format!(" {elements:?}"));
+            }
+            head(text);
         }
         ReportNode::Scalar(ScalarNode {
             scalar_kind,
@@ -383,10 +387,10 @@ fn push_node(lines: &mut Vec<String>, pad: &str, label: Option<&str>, node: &Rep
             token,
         }) => {
             let shown = match value {
-                Some(value) => value.to_string(),
-                None => token.to_string(),
+                Some(value) => format!(" {value}"),
+                None => token_text(token),
             };
-            head(format!("{} {shown}", serde_text(scalar_kind)));
+            head(format!("{}{shown}", serde_text(scalar_kind)));
         }
         ReportNode::Quantity(QuantityNode {
             mantissa,
@@ -409,7 +413,7 @@ fn push_node(lines: &mut Vec<String>, pad: &str, label: Option<&str>, node: &Rep
                 text.push_str(&format!(" unit {unit_token}"));
             }
             if mantissa.is_none() && scale.is_none() {
-                text.push_str(&format!(" {token}"));
+                text.push_str(&token_text(token));
             }
             head(text);
         }
@@ -441,6 +445,13 @@ fn annotations(type_name: &Option<String>, role: &Option<KnownRole>) -> String {
         text.push_str(&format!(" ({})", serde_text(role)));
     }
     text
+}
+
+fn token_text(token: &Option<ReportToken>) -> String {
+    match token {
+        Some(token) => format!(" {token}"),
+        None => String::new(),
+    }
 }
 
 fn length_text(length: &Option<u64>) -> String {
@@ -525,13 +536,13 @@ mod tests {
     fn report_node_renderer_prints_only_what_the_node_holds() {
         let list = ReportNode::List(ListNode {
             length: None,
-            token: token("list", 1),
+            token: Some(token("list", 1)),
             elements: None,
         });
         assert_eq!(text(&list), format!("list {}", token("list", 1)));
         let list = ReportNode::List(ListNode {
             length: Some(3),
-            token: token("list", 1),
+            token: Some(token("list", 1)),
             elements: Some(vec![ReportNode::Number(NumberNode { value: 42 })]),
         });
         assert_eq!(
@@ -541,12 +552,13 @@ mod tests {
 
         let bytes = ReportNode::Bytes(BytesNode {
             length: None,
-            token: token("bytes", 2),
+            elements: None,
+            token: Some(token("bytes", 2)),
         });
         assert!(!text(&bytes).contains("length"));
         let map = ReportNode::Map(MapNode {
             length: Some(1),
-            token: token("map", 3),
+            token: Some(token("map", 3)),
             entries: Some(vec![MapEntryNode {
                 key: ReportNode::Text(TextNode { value: "k".into() }),
                 value: ReportNode::Flag(FlagNode { value: true }),
@@ -611,7 +623,7 @@ mod tests {
             ReportNode::Scalar(ScalarNode {
                 scalar_kind: ScalarKind::Int,
                 value,
-                token: token("int", 7),
+                token: Some(token("int", 7)),
             })
         };
         assert_eq!(text(&scalar(None)), format!("int {}", token("int", 7)));
@@ -623,7 +635,7 @@ mod tests {
                 scale,
                 unit: None,
                 unit_token: None,
-                token: token("quantity", 8),
+                token: Some(token("quantity", 8)),
             })
         };
         assert_eq!(

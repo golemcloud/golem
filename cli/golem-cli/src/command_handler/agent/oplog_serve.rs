@@ -28,7 +28,7 @@ use crate::model::agent::oplog_html::{
 };
 use crate::oplog_export::export::{OplogExportError, OplogExportOptions, OplogExportSession};
 use crate::oplog_export::model::{OplogExportCoverage, ReportEntry};
-use crate::oplog_export::obfuscator::TokenKey;
+use crate::oplog_export::obfuscator::{ExportMode, TokenKey};
 use golem_client::api::WorkerClient;
 use golem_common::model::AgentId;
 use golem_common::model::environment::EnvironmentId;
@@ -324,7 +324,13 @@ pub async fn serve_oplog_export_viewer(
         environment_id,
         agent_id,
     };
-    let session = OplogExportSession::pin(reads, TokenKey::process(), options, None).await?;
+    let session = OplogExportSession::pin(
+        reads,
+        ExportMode::Tokens(TokenKey::process()),
+        options,
+        None,
+    )
+    .await?;
     let page = render_oplog_live_export_viewer_html(&OplogLiveExportViewerDocument {
         mode: OplogViewerMode::LiveExport,
         header: session.header(),
