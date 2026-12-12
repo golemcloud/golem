@@ -212,9 +212,10 @@ Path|Method|Protected
 `/v1/runtime/envs/{environment_id}/agents/{agent_id}/simulate-crash`|POST|Yes
 
 Records a simulated crash in the agent's oplog and restarts the agent from its oplog, as
-after a real crash. The agent's status does not change: a running invocation continues
-after the restart. A simulated crash of an agent that is not running, suspended or
-retrying changes nothing.
+after a real crash. The status of a durable agent does not change: a running invocation
+continues after the restart. An ephemeral agent cannot restart in process, so a simulated
+crash fails the invocation that it runs. A simulated crash of an agent that is not running,
+suspended or retrying changes nothing.
 
 **Query Parameters**
 
