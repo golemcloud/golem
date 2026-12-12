@@ -11,9 +11,14 @@ use brush_core::{
 use crate::commands::{CommandDescriptor, CommandInvoker, InvocationCommands};
 
 mod baseline;
+mod input;
+mod interactive;
+mod prompt;
 mod stateless;
 
 pub(crate) use baseline::fresh_child;
+pub use input::SessionInput;
+pub use prompt::AgentIdentity;
 
 pub(crate) use stateless::{diagnostic, validate as validate_script};
 
@@ -68,13 +73,37 @@ pub struct Session {
         )
     )]
     stop_request: Option<futures::future::LocalBoxFuture<'static, ()>>,
+    /// The standard input of an interactive session (see [`Session::interact`]).
+    input: Option<SessionInput>,
+    /// Whether the last line of an interactive session ended its shell.
+    ended: bool,
+    /// The streams an interactive session's descriptors 1 and 2 point at. The session points its
+    /// descriptors 0–2 once, so the `exec` redirections of one line stay for the next.
+    line_output: Option<LineOutput>,
+}
+
+/// Where a run's standard output and standard error go: a call's output is collected here and
+/// returned when the run ends.
+#[cfg(not(target_arch = "wasm32"))]
+type LineOutput = (std::fs::File, std::fs::File);
+#[cfg(target_arch = "wasm32")]
+type LineOutput = (Buffer, Buffer);
+
+/// Where an interactive session writes its prompts and its commands' output.
+#[allow(
+    async_fn_in_trait,
+    reason = "the shell and its callers are single-threaded"
+)]
+pub trait SessionOutput {
+    async fn stdout(&mut self, bytes: Vec<u8>);
+    async fn stderr(&mut self, bytes: Vec<u8>);
 }
 
 impl Session {
     /// Construct a native shell using the caller's Tokio runtime.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn new() -> Result<Self, brush_core::Error> {
-        Self::build().await
+        Self::build(false).await
     }
 
     /// Install cooperative execution services before any startup code can execute.
@@ -82,11 +111,31 @@ impl Session {
     pub async fn new_with_execution_services(
         services: crate::ExecutionServices,
     ) -> Result<Self, brush_core::Error> {
-        Self::build(services).await
+        Self::build(services, false).await
+    }
+
+    /// Construct a native interactive shell (see [`Session::interact`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn new_interactive() -> Result<Self, brush_core::Error> {
+        // A child shell (`bash -c`) starts from what a shell that is not interactive has.
+        Self::build(false).await?;
+        Self::build(true).await
+    }
+
+    /// Construct an interactive shell with cooperative execution services (see
+    /// [`Session::interact`]).
+    #[cfg(target_arch = "wasm32")]
+    pub async fn new_interactive_with_execution_services(
+        services: crate::ExecutionServices,
+    ) -> Result<Self, brush_core::Error> {
+        // A child shell (`bash -c`) starts from what a shell that is not interactive has.
+        Self::build(services, false).await?;
+        Self::build(services, true).await
     }
 
     async fn build(
         #[cfg(target_arch = "wasm32")] services: crate::ExecutionServices,
+        interactive: bool,
     ) -> Result<Self, brush_core::Error> {
         // A crashing embedded utility's own panic message must survive the trap that follows it
         // (wasm32-wasip2's panic strategy is `abort`, so nothing after the panic hook runs); see
@@ -102,8 +151,11 @@ impl Session {
         let shell = builder
             // `$0` and `$BASH`: a name `bash -c` and `"$BASH" -c` both resolve to this shell.
             .shell_name("bash".to_owned())
-            // Every script is a command string, as with `bash -c`: `$-` includes `c`.
-            .command_string_mode(true)
+            // Every script is a command string, as with `bash -c`: `$-` includes `c`. An
+            // interactive session reads its commands as `bash -i` reads them from a pipe.
+            .command_string_mode(!interactive)
+            .interactive(interactive)
+            .no_editing(true)
             .default_builtins(BuiltinSet::BashMode)
             .builtins(crate::tools::coreutils::builtins())
             .builtins(crate::tools::texttools::builtins())
@@ -119,13 +171,20 @@ impl Session {
         let mut session = Self {
             shell,
             commands: Arc::new(InvocationCommands::default()),
-            command_string: true,
+            command_string: !interactive,
             time_limit: None,
             stop_request: None,
+            input: None,
+            ended: false,
+            line_output: None,
         };
         session.set_identity()?;
         session.enable_stateless_mode();
-        baseline::record(&session.shell);
+        if interactive {
+            session.enable_interactive_mode()?;
+        } else {
+            baseline::record(&session.shell);
+        }
         for name in ["sh", "bash"] {
             session
                 .shell
@@ -345,7 +404,12 @@ impl Session {
         let (script, warnings) = closed.as_ref().map_or((script, ""), |(script, warnings)| {
             (script.as_str(), warnings.as_str())
         });
-        if let Err((error, status)) = stateless::validate_with_status(script, "-c") {
+        let checked = if self.shell.options().interactive {
+            stateless::validate_line_with_status(script)
+        } else {
+            stateless::validate_with_status(script, "-c")
+        };
+        if let Err((error, status)) = checked {
             log::warn!("refused: {error}");
             self.shell.set_last_exit_status(status);
             // Bash warns as it reads the here-document, before it reaches a syntax error.
@@ -374,6 +438,11 @@ impl Session {
         here_document_warnings: &str,
         params: &brush_core::ExecutionParameters,
     ) -> Result<brush_core::ExecutionResult, brush_core::Error> {
+        if self.shell.options().interactive {
+            return self
+                .evaluate_line(script, here_document_warnings, params)
+                .await;
+        }
         // The script runs as `bash -c` would: in a command-string frame, which is where LINENO,
         // the call stack and `$-`'s `c` come from.
         self.shell.start_command_string_mode();
@@ -460,7 +529,8 @@ impl Session {
             .write_all(stateless::diagnostic("bash", lines).as_bytes());
     }
 
-    /// Point the shell's own descriptors 0–2 at this run's streams.
+    /// Point the shell's own descriptors 0–2 at this run's streams. A call does this for each
+    /// run; an interactive session does it once (see [`Self::line_output`]).
     ///
     /// They go in the shell's open files, not in the run's `ExecutionParameters`: a command
     /// looks up a descriptor in its parameters before the shell's table, and `exec 2>&1`
@@ -481,24 +551,38 @@ impl Session {
     async fn execute_program(&mut self, script: &str, here_document_warnings: &str) -> LineResult {
         use std::io::{Read, Seek, SeekFrom};
         let captured = async {
-            let mut stdout = tempfile::tempfile()?;
-            let mut stderr = tempfile::tempfile()?;
-            let stdin = tempfile::tempfile()?;
+            let (mut stdout, mut stderr) = match &self.line_output {
+                Some((stdout, stderr)) => (stdout.try_clone()?, stderr.try_clone()?),
+                None => {
+                    let stdout = tempfile::tempfile()?;
+                    let stderr = tempfile::tempfile()?;
+                    let stdin = match &self.input {
+                        Some(input) => input.open_file(),
+                        None => OpenFile::from(tempfile::tempfile()?),
+                    };
+                    self.install_stdio(
+                        stdin,
+                        OpenFile::from(stdout.try_clone()?),
+                        OpenFile::from(stderr.try_clone()?),
+                    );
+                    if self.input.is_some() {
+                        self.line_output = Some((stdout.try_clone()?, stderr.try_clone()?));
+                    }
+                    (stdout, stderr)
+                }
+            };
             let mut params = self.shell.default_exec_params();
             params.set_context(self.commands.clone());
-            self.install_stdio(
-                OpenFile::from(stdin),
-                OpenFile::from(stdout.try_clone()?),
-                OpenFile::from(stderr.try_clone()?),
-            );
             let result = self.evaluate(script, here_document_warnings, &params).await;
             drop(params);
-            stdout.seek(SeekFrom::Start(0))?;
-            stderr.seek(SeekFrom::Start(0))?;
             let mut out = Vec::new();
             let mut err = Vec::new();
-            stdout.read_to_end(&mut out)?;
-            stderr.read_to_end(&mut err)?;
+            for (file, bytes) in [(&mut stdout, &mut out), (&mut stderr, &mut err)] {
+                file.seek(SeekFrom::Start(0))?;
+                file.read_to_end(bytes)?;
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+            }
             Ok::<_, std::io::Error>((result, out, err))
         }
         .await;
@@ -510,15 +594,28 @@ impl Session {
 
     #[cfg(target_arch = "wasm32")]
     async fn execute_program(&mut self, script: &str, here_document_warnings: &str) -> LineResult {
-        let stdout = Buffer::default();
-        let stderr = Buffer::default();
+        let (stdout, stderr) = match &self.line_output {
+            Some(output) => output.clone(),
+            None => {
+                let output = (Buffer::default(), Buffer::default());
+                // A script reads empty input; a session's command reads the session's input.
+                let stdin = self.input.as_ref().map_or_else(
+                    || brush_core::openfiles::from_bytes(Vec::new()),
+                    SessionInput::open_file,
+                );
+                self.install_stdio(
+                    stdin,
+                    OpenFile::Stream(Box::new(output.0.clone())),
+                    OpenFile::Stream(Box::new(output.1.clone())),
+                );
+                if self.input.is_some() {
+                    self.line_output = Some(output.clone());
+                }
+                output
+            }
+        };
         let mut params = self.shell.default_exec_params();
         params.set_context(self.commands.clone());
-        self.install_stdio(
-            brush_core::openfiles::from_bytes(Vec::new()),
-            OpenFile::Stream(Box::new(stdout.clone())),
-            OpenFile::Stream(Box::new(stderr.clone())),
-        );
         // The script runs as process `$$`, so `kill $$` reaches it. Its background jobs run in
         // the call's job scope, apart from it: a job outlives the subshell, stage or child shell
         // that started it, and a signal that ends the script leaves its jobs to be stopped below.
@@ -583,8 +680,11 @@ impl Session {
             None => result,
         };
         // The shell's descriptors close as it exits, so an output process substitution it made
-        // one of them (`exec > >(tee log)`) sees the end of its input and finishes.
-        self.shell.replace_open_files(std::iter::empty());
+        // one of them (`exec > >(tee log)`) sees the end of its input and finishes. An
+        // interactive session keeps them from one line to the next until its shell exits.
+        if self.input.is_none() || self.ended {
+            self.shell.replace_open_files(std::iter::empty());
+        }
         let notes = self.stop_leftover_jobs().await;
         jobs.cancel_and_join().await;
         drop(params);

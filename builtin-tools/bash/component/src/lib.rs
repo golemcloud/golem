@@ -1,11 +1,14 @@
-//! Finite shell execution in an existing agent's filesystem and tool context.
+//! Shell execution in an existing agent's filesystem and tool context.
 //!
-//! Every call owns a fresh shell, like a new `bash -c`. The caller chooses only the working
+//! A `run` call owns a fresh shell, like a new `bash -c`. The caller chooses only the working
 //! directory it starts in; variables, functions, aliases, options, traps, jobs and process
-//! numbers end with the call. Permissions, active tasks and human workflows never cross calls.
+//! numbers end with the call. A `session` call owns one interactive shell, like `bash -i`, that
+//! reads its commands from the call's input and keeps that state from one command to the next
+//! until it exits. Permissions, active tasks and human workflows never cross calls.
 
-use bash_shell::session::{Session, check_working_dir};
-use golem_rust::agentic::InputStream;
+use bash_shell::session::{AgentIdentity, Session, SessionInput, SessionOutput, check_working_dir};
+use golem_rust::agentic::{InputStream, OutputStream};
+use golem_rust::tool::ProcessExitStatus;
 use golem_rust::{
     FromSchema, FromWire, IntoSchema, IntoWire, ToolError, WireSchema, tool_definition,
     tool_implementation,
@@ -68,9 +71,9 @@ pub enum BashError {
 /// Run Bash scripts in the agent's filesystem and tool context.
 ///
 /// Use shell commands, pipelines and redirections to inspect or modify files and call bound
-/// tools. Each call starts a fresh shell; shell variables, functions and jobs do not persist
-/// between calls. Filesystem changes do persist.
-#[tool_definition(version = "0.3.2")]
+/// tools. Each `run` call starts a fresh shell; shell variables, functions and jobs do not persist
+/// between calls. Filesystem changes do persist. `session` is an interactive shell for a person.
+#[tool_definition(version = "0.4.0")]
 pub trait Bash {
     /// Execute a Bash script and return stdout, stderr, exit code and the final working directory.
     ///
@@ -92,6 +95,22 @@ pub trait Bash {
         timeout: u32,
         stdin: Option<InputStream>,
     ) -> Result<BashResult, BashError>;
+
+    /// Run an interactive shell that reads its commands from `stdin`, as `bash -i` does.
+    ///
+    /// The shell keeps its directory, variables, functions, aliases, options and history from one
+    /// command to the next. Before it reads a command it writes its prompt to stdout: `PS1`, or by
+    /// default the agent's key and the directory, such as `Report("q3"):/data$ `. A command reads
+    /// the input that follows it on `stdin`. Each command's output is written when the command
+    /// ends. The shell exits on `exit` or at the end of `stdin`, and the call returns its exit
+    /// status. History stays in memory. Commands see no terminal.
+    #[arg(stderr, channel = "stderr")]
+    async fn session(
+        &self,
+        stdin: InputStream,
+        stdout: OutputStream,
+        stderr: OutputStream,
+    ) -> Result<ProcessExitStatus, BashError>;
 }
 
 struct BashImpl;
@@ -107,6 +126,110 @@ impl Bash for BashImpl {
     ) -> Result<BashResult, BashError> {
         run_script(&cwd, &script, timeout, stdin).await
     }
+
+    async fn session(
+        &self,
+        stdin: InputStream,
+        stdout: OutputStream,
+        stderr: OutputStream,
+    ) -> Result<ProcessExitStatus, BashError> {
+        run_session(stdin, stdout, stderr).await
+    }
+}
+
+/// Where a session's prompts and output go: the call's output streams. A caller that stopped
+/// reading loses what follows; the shell runs on to its end.
+struct CallOutput {
+    stdout: OutputStream,
+    stderr: OutputStream,
+}
+
+impl SessionOutput for CallOutput {
+    async fn stdout(&mut self, bytes: Vec<u8>) {
+        if let Err(error) = self.stdout.write(bytes).await {
+            log::warn!("session stdout: {error:?}");
+        }
+    }
+
+    async fn stderr(&mut self, bytes: Vec<u8>) {
+        if let Err(error) = self.stderr.write(bytes).await {
+            log::warn!("session stderr: {error:?}");
+        }
+    }
+}
+
+/// Copies the call's `stdin` into the session's input. Its clean end ends the input; a failure
+/// hangs it up, as a terminal that goes away.
+#[cfg(target_arch = "wasm32")]
+async fn pump(mut stdin: InputStream, input: SessionInput) {
+    loop {
+        match stdin.next().await {
+            Some(Ok(chunk)) => input.push(&chunk),
+            Some(Err(failure)) => {
+                log::warn!("session stdin failed: {failure:?}");
+                return input.hang_up();
+            }
+            None => return input.end(),
+        }
+    }
+}
+
+pub async fn run_session(
+    stdin: InputStream,
+    stdout: OutputStream,
+    stderr: OutputStream,
+) -> Result<ProcessExitStatus, BashError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = wasi_logger::Logger::install();
+        log::set_max_level(log::LevelFilter::Info);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let session = Session::new_interactive_with_execution_services(execution::services()).await;
+    #[cfg(not(target_arch = "wasm32"))]
+    let session = Session::new_interactive().await;
+    let mut session = session.map_err(|error| {
+        log::error!("cannot start shell: {error}");
+        BashError::Internal {
+            reason: format!("cannot start shell: {error}"),
+        }
+    })?;
+    #[cfg(target_arch = "wasm32")]
+    let shadowed =
+        adapter::install(&mut session).map_err(|reason| BashError::Internal { reason })?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let shadowed: Vec<String> = vec![];
+    let shell_pid = new_shell_pid(random_u64());
+    session.seed_process_ids(shell_pid, shell_pid + 1);
+    let mut output = CallOutput { stdout, stderr };
+    for name in shadowed {
+        log::warn!("bound tool {name:?} is shadowed by a local command");
+        output
+            .stderr(
+                format!("bash: bound tool {name:?} is shadowed by a local command\n").into_bytes(),
+            )
+            .await;
+    }
+    let identity = AgentIdentity::from_env(|name| std::env::var(name).ok());
+    let input = SessionInput::default();
+    // The shell ends the call; the end of the input only ends what the shell reads.
+    #[cfg(target_arch = "wasm32")]
+    let feed = async {
+        pump(stdin, input.clone()).await;
+        std::future::pending::<u8>().await
+    };
+    // Natively there is no input to read: the session ends at once.
+    #[cfg(not(target_arch = "wasm32"))]
+    let feed = {
+        drop(stdin);
+        input.end();
+        std::future::pending::<u8>()
+    };
+    let shell = session.interact(input.clone(), &identity, &mut output);
+    let (exit_code, _) = futures::future::select(std::pin::pin!(shell), std::pin::pin!(feed))
+        .await
+        .factor_first();
+    Ok(ProcessExitStatus { exit_code })
 }
 
 /// Completes when the caller fails or cancels `stdin`. Data is not the script's input and is

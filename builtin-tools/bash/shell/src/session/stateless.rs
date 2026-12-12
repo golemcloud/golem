@@ -541,6 +541,31 @@ pub(crate) fn validate_with_status(script: &str, origin: &str) -> Result<(), (St
     })
 }
 
+/// [`validate_with_status`] for a command an interactive session read. Bash names no script and no
+/// line in such a command's syntax error, and does not quote the line back.
+pub(super) fn validate_line_with_status(command: &str) -> Result<(), (String, u8)> {
+    validate_with_status(command, "-c").map_err(|(error, status)| {
+        let lines: Vec<&str> = error
+            .lines()
+            .map(|line| line.strip_prefix("-c: ").unwrap_or(line))
+            .map(|line| match line.strip_prefix("line ") {
+                Some(rest) => rest
+                    .split_once(": ")
+                    .filter(|(number, _)| number.bytes().all(|b| b.is_ascii_digit()))
+                    .map_or(line, |(_, text)| text),
+                None => line,
+            })
+            .filter(|line| !line.starts_with('`'))
+            .collect();
+        (lines.join("\n"), status)
+    })
+}
+
+/// Whether `script` nests too deeply for the parser to hold; validation refuses it unparsed.
+pub(super) fn too_deep_to_parse(script: &str) -> bool {
+    lexical_depth(script) > MAX_LEXICAL_DEPTH
+}
+
 /// The status bash exits with for a command substitution that does not parse: it ends the shell
 /// (a subshell exits with 1).
 pub(crate) const SUBSTITUTION_STATUS: u8 = 127;

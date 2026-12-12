@@ -1,16 +1,18 @@
 //! Standalone acceptance driver for cooperative WASM pipelines.
 //!
-//! `cooperative [--status-file PATH] [--time-limit SECONDS] [--calls] SCRIPT...` runs SCRIPT in a
-//! fresh shell. With `--calls`, each SCRIPT is a separate call, as the bash tool's `run` makes
-//! them: a fresh shell with its own `$$`, started in the directory the previous call ended in, and
-//! nothing else kept. Output is concatenated and the status is the last call's. `--time-limit`
-//! gives each call the limit the tool's `timeout` argument gives it.
+//! `cooperative [--status-file PATH] [--time-limit SECONDS] [--calls | --session] SCRIPT...` runs
+//! SCRIPT in a fresh shell. With `--calls`, each SCRIPT is a separate call, as the bash tool's
+//! `run` makes them: a fresh shell with its own `$$`, started in the directory the previous call
+//! ended in, and nothing else kept. Output is concatenated and the status is the last call's.
+//! With `--session`, the one SCRIPT is the input of an interactive session, as the tool's
+//! `session` reads it, with empty `PS1` and `PS2`. `--time-limit` gives each call the limit the
+//! tool's `timeout` argument gives it.
 use std::io::Write;
 #[cfg(all(target_arch = "wasm32", feature = "test-support"))]
 #[path = "support/probe_tools.rs"]
 mod probe_tools;
 
-use bash_shell::session::Session;
+use bash_shell::session::{AgentIdentity, Session, SessionInput, SessionOutput};
 
 /// Call `index`'s `$$`. The tool draws a random one per call; here the numbers are fixed so the
 /// matrix's outputs are reproducible, and distinct so each call is visibly a new process. The
@@ -108,16 +110,55 @@ async fn call(
     Ok((result.stdout, result.stderr, result.exit_code, result.cwd))
 }
 
+/// What an interactive session wrote, each stream in order.
+#[derive(Default)]
+struct Transcript {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl SessionOutput for Transcript {
+    async fn stdout(&mut self, bytes: Vec<u8>) {
+        self.stdout.extend(bytes);
+    }
+    async fn stderr(&mut self, bytes: Vec<u8>) {
+        self.stderr.extend(bytes);
+    }
+}
+
+/// Runs an interactive session in `shell` on `input`, which then ends, with empty prompts.
+async fn session(
+    mut shell: Session,
+    input: &str,
+    time_limit: Option<std::time::Duration>,
+) -> (Vec<u8>, Vec<u8>, u8) {
+    shell.seed_process_ids(shell_pid(0), shell_pid(0) + 1);
+    if let Some(limit) = time_limit {
+        shell.set_time_limit(limit);
+    }
+    // The prompts are not part of the conformance oracle's answer.
+    shell.run("PS1= PS2=").await;
+    let session_input = SessionInput::default();
+    session_input.push(input.as_bytes());
+    session_input.end();
+    let identity = AgentIdentity::from_env(|name| std::env::var(name).ok());
+    let mut transcript = Transcript::default();
+    let status = shell
+        .interact(session_input, &identity, &mut transcript)
+        .await;
+    (transcript.stdout, transcript.stderr, status)
+}
+
 /// The command line: where to report the status, the per-call time limit, and the scripts.
 struct Invocation {
     status_file: Option<String>,
     time_limit: Option<std::time::Duration>,
+    session: bool,
     scripts: Vec<String>,
 }
 
 fn parse_args() -> Result<Invocation, Box<dyn std::error::Error>> {
-    const USAGE: &str =
-        "usage: cooperative [--status-file PATH] [--time-limit SECONDS] [--calls] SCRIPT...";
+    const USAGE: &str = "usage: cooperative [--status-file PATH] [--time-limit SECONDS] [--calls | --session] SCRIPT...";
     // The shell's own status is also written to a file, so the harness can tell a runtime
     // failure after the report from the shell's status. It is an argument, not a variable, so
     // scripts never see it.
@@ -134,7 +175,8 @@ fn parse_args() -> Result<Invocation, Box<dyn std::error::Error>> {
         time_limit = Some(std::time::Duration::try_from_secs_f64(seconds).map_err(|_| USAGE)?);
     }
     let calls = args.peek().map(String::as_str) == Some("--calls");
-    if calls {
+    let session = args.peek().map(String::as_str) == Some("--session");
+    if calls || session {
         args.next();
     }
     let scripts: Vec<String> = args.collect();
@@ -144,24 +186,32 @@ fn parse_args() -> Result<Invocation, Box<dyn std::error::Error>> {
     Ok(Invocation {
         status_file,
         time_limit,
+        session,
         scripts,
     })
 }
 
-/// Runs every call in turn, each in a fresh shell from `new_shell`; returns the concatenated
-/// output and the last call's status.
+/// Runs every call in turn, each in a fresh shell from `new_shell`, or the session in an
+/// interactive shell from it; returns the concatenated output and the last call's status.
 async fn drive<F, S>(
     invocation: &Invocation,
     new_shell: F,
 ) -> Result<(Vec<u8>, Vec<u8>, u8), Box<dyn std::error::Error>>
 where
-    F: Fn() -> S,
+    F: Fn(bool) -> S,
     S: std::future::Future<Output = Result<Session, Box<dyn std::error::Error>>>,
 {
+    if invocation.session {
+        let shell = new_shell(true).await?;
+        let result = session(shell, &invocation.scripts[0], invocation.time_limit).await;
+        #[cfg(all(target_arch = "wasm32", feature = "test-support"))]
+        probe_tools::assert_quiescent();
+        return Ok(result);
+    }
     let (mut stdout, mut stderr, mut status) = (Vec::new(), Vec::new(), 0);
     let mut cwd: Option<String> = None;
     for (index, script) in invocation.scripts.iter().enumerate() {
-        let shell = new_shell().await?;
+        let shell = new_shell(false).await?;
         let (out, err, code, next) =
             call(shell, script, index, cwd.as_deref(), invocation.time_limit).await?;
         #[cfg(all(target_arch = "wasm32", feature = "test-support"))]
@@ -200,9 +250,13 @@ struct Command;
 impl wcurl::wasip3::exports::wasi::cli::run::Guest for Command {
     async fn run() -> Result<(), ()> {
         let outcome = match parse_args() {
-            Ok(invocation) => tasks::run(drive(&invocation, || async {
+            Ok(invocation) => tasks::run(drive(&invocation, |interactive| async move {
                 #[cfg_attr(not(feature = "test-support"), allow(unused_mut))]
-                let mut shell = Session::new_with_execution_services(services()).await?;
+                let mut shell = if interactive {
+                    Session::new_interactive_with_execution_services(services()).await?
+                } else {
+                    Session::new_with_execution_services(services()).await?
+                };
                 #[cfg(feature = "test-support")]
                 probe_tools::install(&mut shell);
                 Ok(shell)
@@ -240,8 +294,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (stdout, stderr, status) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(drive(&invocation, || async {
-            Ok::<_, Box<dyn std::error::Error>>(Session::new().await?)
+        .block_on(drive(&invocation, |interactive| async move {
+            Ok::<_, Box<dyn std::error::Error>>(if interactive {
+                Session::new_interactive().await?
+            } else {
+                Session::new().await?
+            })
         }))?;
     finish(&invocation, &stdout, &stderr, status)
 }
