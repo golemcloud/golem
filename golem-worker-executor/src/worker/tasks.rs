@@ -450,6 +450,51 @@ mod tests {
 
     #[test]
     #[timeout("30s")]
+    async fn metadata_work_outlives_its_waiter_and_finishes_before_retirement() {
+        let shared = WorkerTasks::default();
+        let worker = Arc::new(());
+        let weak_worker = Arc::downgrade(&worker);
+        let owner = shared.for_worker(worker.clone());
+        let completed = Arc::new(AtomicUsize::new(0));
+        let (started, started_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let task = owner
+            .spawn_metadata({
+                let completed = completed.clone();
+                async move {
+                    started.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    completed.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .unwrap();
+        started_rx.await.unwrap();
+        drop(task);
+        drop(worker);
+
+        owner.stop_roots_and_wait().await;
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        assert!(weak_worker.upgrade().is_some());
+
+        let retirement = owner.stop_and_wait();
+        tokio::pin!(retirement);
+        assert!(futures::poll!(retirement.as_mut()).is_pending());
+        let rejected_completion = completed.clone();
+        assert!(
+            owner
+                .spawn_metadata(async move {
+                    rejected_completion.fetch_add(100, Ordering::SeqCst);
+                })
+                .is_err()
+        );
+        release.send(()).unwrap();
+        retirement.await.unwrap();
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+        assert!(weak_worker.upgrade().is_none());
+    }
+
+    #[test]
+    #[timeout("30s")]
     async fn stop_joins_nested_storage_after_root_and_child_are_cancelled() {
         let shared = WorkerTasks::default();
         let worker = Arc::new(());

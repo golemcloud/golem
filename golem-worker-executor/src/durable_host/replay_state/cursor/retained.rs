@@ -214,20 +214,19 @@ impl CursorTx<'_> {
             .publish_deferred_events(deferred_events);
     }
 
-    /// Attaches a committed terminal to the retained `Start` it closes. Returns `false` when the
-    /// terminal does not belong to a retained `Start`.
-    pub(super) fn attach_retained_terminal(
-        &mut self,
+    /// Checks whether this terminal can close a retained `Start` without publishing it.
+    pub(super) fn is_new_retained_terminal(
+        &self,
         terminal_idx: OplogIndex,
         entry: &OplogEntry,
     ) -> Result<bool, WorkerExecutorError> {
         let Some(start_index) = terminal_start_index(entry) else {
             return Ok(false);
         };
-        let Some(terminal) = self.st.starts.get_retained_terminal_mut(&start_index) else {
+        let Some(retained) = self.st.starts.get_retained(&start_index) else {
             return Ok(false);
         };
-        if let Some((prior_idx, prior)) = &*terminal {
+        if let Some((prior_idx, prior)) = &retained.terminal {
             return Err(WorkerExecutorError::unexpected_oplog_entry(
                 terminal_idx,
                 "at most one End/Cancelled per durable call Start",
@@ -238,7 +237,6 @@ impl CursorTx<'_> {
                 ),
             ));
         }
-        *terminal = Some((terminal_idx, entry.clone()));
         Ok(true)
     }
 

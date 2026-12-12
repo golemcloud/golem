@@ -430,11 +430,40 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             + Send
             + 'static,
     {
-        Self::start_access_request(
+        Self::start_access_with_options_and_builder(
             store,
             get_ctx,
             function_type,
             AccessClaimOptions::default(),
+            build_request,
+        )
+        .await
+    }
+
+    /// Builds the request at initiation while retaining an explicitly captured call identity.
+    pub(crate) async fn start_access_with_options_and_builder<T, D, Ctx, F>(
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        claim_options: AccessClaimOptions,
+        build_request: F,
+    ) -> wasmtime::Result<Self>
+    where
+        T: 'static,
+        D: HasData + ?Sized + 'static,
+        Ctx: WorkerCtx,
+        F: for<'a> FnOnce(
+                AccessStartContext,
+                InitiationRequestContext<'a, T, D, Ctx>,
+            ) -> BoxFuture<'a, Result<Pair::Req, WorkerExecutorError>>
+            + Send
+            + 'static,
+    {
+        Self::start_access_request(
+            store,
+            get_ctx,
+            function_type,
+            claim_options,
             AccessRequest::Built(Box::new(move |context, access| {
                 Box::pin(async move { Ok(build_request(context, access).await?) })
             })),
