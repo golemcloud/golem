@@ -132,7 +132,7 @@ const nextPromiseIndex = (): OplogIndex => {
   return _oplogIndex
 }
 
-export const oplogCommit = (replicas: number): void => {
+export const oplogCommit = async (replicas: number): Promise<void> => {
   _oplogCommits.push(replicas)
 }
 
@@ -255,8 +255,9 @@ export const __setForkResult = (next: ForkResult): void => {
 
 const _componentIdsByRef = new Map<string, ComponentId>()
 
-export const resolveComponentId = (componentReference: string): ComponentId | undefined =>
-  _componentIdsByRef.get(componentReference)
+export const resolveComponentId = async (
+  componentReference: string,
+): Promise<ComponentId | undefined> => _componentIdsByRef.get(componentReference)
 
 export const __seedComponentId = (ref: string, id: ComponentId): void => {
   _componentIdsByRef.set(ref, id)

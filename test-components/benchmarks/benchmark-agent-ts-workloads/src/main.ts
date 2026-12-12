@@ -5,11 +5,11 @@ import './streaming.js';
 
 import * as common from 'common/lib';
 
-function oplogHeavyWithCommit(length: number, commit: boolean): number {
+async function oplogHeavyWithCommit(length: number, commit: boolean): Promise<number> {
     let result = 0;
     for (let i = 0; i < length; i++) {
         result ^= randomBytes(4).readUInt32LE();
-        if (commit) oplogCommit(1);
+        if (commit) await oplogCommit(1);
     }
     return result >>> 0;
 }
@@ -63,7 +63,7 @@ export const BenchmarkAgentImpl = BenchmarkAgent.implement({
         oplogHeavy({ length }) {
             return common.oplogHeavy(length);
         },
-        oplogHeavyWithCommit({ length, commit }) {
+        async oplogHeavyWithCommit({ length, commit }) {
             return oplogHeavyWithCommit(length, commit);
         },
         async sleep({ millis }) {
@@ -81,7 +81,7 @@ export const EphemeralBenchmarkAgent = defineAgent({
 }).implement({
     init: () => ({}),
     methods: {
-        oplogHeavyWithCommit({ length, commit }) {
+        async oplogHeavyWithCommit({ length, commit }) {
             return oplogHeavyWithCommit(length, commit);
         },
     },

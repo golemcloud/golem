@@ -2903,7 +2903,7 @@ impl Streaming for StreamingImpl {
 
     async fn no_stream(&self, value: String) -> Result<String, StreamingError> {
         if value == "first" || value == "second" {
-            golem_rust::oplog_commit(0);
+            golem_rust::oplog_commit(0).await;
         }
         if value == "hold-attempt-identity" {
             wait_at_crash_checkpoint(&value, "attempt-identity-accepted").await;
@@ -3173,7 +3173,7 @@ impl CapableStreaming for CapableStreamingImpl {
         } else if let Some(path) = path.strip_prefix("hold-body:") {
             write_owner_file(path, &bytes)
                 .expect("capable body checkpoint must share the owner filesystem");
-            golem_rust::oplog_commit(0);
+            golem_rust::oplog_commit(0).await;
             stdout
                 .write(b"body-checkpoint".to_vec())
                 .await
@@ -3189,7 +3189,7 @@ impl CapableStreaming for CapableStreamingImpl {
                 .expect("buffer capable output before the checkpoint");
             append_owner_file(path, b":buffered")
                 .expect("record buffered capable completion checkpoint");
-            golem_rust::oplog_commit(0);
+            golem_rust::oplog_commit(0).await;
             stdout
                 .write(b"completion-checkpoint".to_vec())
                 .await
@@ -3211,13 +3211,13 @@ impl CapableStreaming for CapableStreamingImpl {
                 .expect("a file view path names its own file and the other file");
             write_owner_file(&format!("/{own}.view"), own.as_bytes())
                 .expect("file view body must share the owner filesystem");
-            golem_rust::oplog_commit(0);
+            golem_rust::oplog_commit(0).await;
             wait_at_crash_checkpoint(&stdout, &format!("file-view-{own}")).await;
             std::fs::read(format!("/{other}.view")).unwrap_or_else(|_| b"missing".to_vec())
         } else if let Some(path) = path.strip_prefix("file-write-hold:") {
             write_owner_file(path, &bytes)
                 .expect("file write body must share the owner filesystem");
-            golem_rust::oplog_commit(0);
+            golem_rust::oplog_commit(0).await;
             wait_at_crash_checkpoint(&stdout, "file-write-hold").await;
             bytes.clone()
         } else if let Some(path) = path.strip_prefix("hold-terminal:") {

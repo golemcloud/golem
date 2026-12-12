@@ -57,6 +57,17 @@ use wasmtime::component::HasSelf;
 use wasmtime::component::Resource;
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWorkerCtx<Ctx>> {
+    async fn resolve_component_id(
+        accessor: &Accessor<U, Self>,
+        component_slug: String,
+    ) -> anyhow::Result<Option<golem_api_1_x::host::ComponentId>> {
+        super::resolve_component_id_access(accessor, component_slug).await
+    }
+
+    async fn oplog_commit(accessor: &Accessor<U, Self>, replicas: u8) -> anyhow::Result<()> {
+        super::oplog_commit_access(accessor, replicas).await
+    }
+
     async fn create_promise(
         accessor: &Accessor<U, Self>,
     ) -> anyhow::Result<golem_api_1_x::host::PromiseId> {

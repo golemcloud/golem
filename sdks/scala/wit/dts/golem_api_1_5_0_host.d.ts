@@ -21,7 +21,7 @@ declare module 'golem:api/host@1.5.0' {
    * Blocks the execution until the oplog has been written to at least the specified number of replicas,
    * or the maximum number of replicas if the requested number is higher.
    */
-  export function oplogCommit(replicas: number): void;
+  export function oplogCommit(replicas: number): Promise<void>;
   /**
    * Unconditionally traps the current invocation with the given reason.
    * This call never returns: it surfaces as an uncatchable wasm trap on the host side
@@ -70,7 +70,7 @@ declare module 'golem:api/host@1.5.0' {
    *     2: "{project_name}/{component_name}" -> will resolve in current account
    *     3: "{account_id}/{project_name}/{component_name}"
    */
-  export function resolveComponentId(componentReference: string): ComponentId | undefined;
+  export function resolveComponentId(componentReference: string): Promise<ComponentId | undefined>;
   /**
    * Forks the current agent at the current execution point. The new agent has the same type, a new
    * ID that Golem issues and no key. The ID of the forked agent is returned in `fork-result` on

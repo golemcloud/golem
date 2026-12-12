@@ -2651,7 +2651,7 @@ impl CancelTester for CancelTesterImpl {
                 drop(span);
             }
             "commit" => {
-                oplog_commit(0);
+                oplog_commit(0).await;
             }
             "retry-policy" => {
                 let policy = NamedPolicy::named("rpc-replay-tail", Policy::immediate());

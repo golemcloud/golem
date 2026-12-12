@@ -137,7 +137,7 @@ pub trait GolemHostApi {
     async fn create_and_await_promise(&self) -> Vec<u8>;
     fn fail_with_custom_max_retries(&self, max_retries: u64);
     fn trap_after_recorded_effect(&self, authority: String, via_host: bool) -> String;
-    fn explicit_commit(&self, replicas: u8);
+    async fn explicit_commit(&self, replicas: u8);
     async fn fallible_transaction_test(&self) -> u64;
     async fn infallible_transaction_test(&self) -> u64;
     fn fork_test(&self, input: String) -> String;
@@ -421,7 +421,7 @@ impl GolemHostApi for GolemHostApiImpl {
     }
 
     async fn resolve_component(&self) -> ResolveComponentResult {
-        let component_id = resolve_component_id("component-resolve-target");
+        let component_id = resolve_component_id("component-resolve-target").await;
         let worker_id = lookup_agent_id("RpcCounter", "counter-1")
             .await
             .expect("agent lookup failed");
@@ -487,10 +487,10 @@ impl GolemHostApi for GolemHostApiImpl {
         "trap returned".to_string()
     }
 
-    fn explicit_commit(&self, replicas: u8) {
+    async fn explicit_commit(&self, replicas: u8) {
         let now = std::time::SystemTime::now();
         println!("Starting commit with {replicas} replicas at {now:?}");
-        oplog_commit(replicas);
+        oplog_commit(replicas).await;
         println!("Finished commit");
     }
 

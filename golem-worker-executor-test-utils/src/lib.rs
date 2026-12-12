@@ -1845,6 +1845,31 @@ impl TestWorkerExecutor {
             .return_non_snapshot_after_oplog_reads(*agent_id, oplog_index, reads_to_skip);
     }
 
+    /// Pauses the agent's next `Oplog::wait_for_replicas` before it waits. Dropping the release
+    /// sender also unblocks it.
+    pub fn gate_next_replica_wait(
+        &self,
+        agent_id: &AgentId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.additional_test_deps
+            .replica_wait_gates
+            .lock()
+            .unwrap()
+            .insert(
+                *agent_id,
+                OplogReadGate {
+                    entered_tx,
+                    release_rx,
+                },
+            );
+        (entered_rx, release_tx)
+    }
+
     /// Pauses one `Oplog::read` or `read_exact` starting at the given index before accessing storage.
     /// Dropping the release sender also unblocks it; `OplogService::read` is not intercepted.
     pub fn gate_next_oplog_read(
@@ -7577,6 +7602,16 @@ impl Oplog for TestOplog {
         replicas: u8,
         timeout: Duration,
     ) -> Result<bool, golem_worker_executor::services::oplog::OplogError> {
+        let gate = self
+            .additional_test_deps
+            .replica_wait_gates
+            .lock()
+            .unwrap()
+            .remove(&self.owned_agent_id.agent_id);
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.await;
+        }
         self.oplog.wait_for_replicas(replicas, timeout).await
     }
 
@@ -8264,6 +8299,7 @@ pub struct AdditionalTestDeps {
     runtime_card_audit_gates:
         Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
     wallet_install_commit_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
+    replica_wait_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     prepared_instance_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     append_after_commit: Arc<std::sync::Mutex<HashMap<AgentId, OplogEntry>>>,
     rdbms_tx_failures: Arc<scc::HashMap<AgentId, scc::HashMap<String, usize>>>,
@@ -8359,6 +8395,7 @@ impl AdditionalTestDeps {
             oplog_delete_gates: Arc::default(),
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             wallet_install_commit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            replica_wait_gates: Arc::default(),
             prepared_instance_gates: Arc::default(),
             append_after_commit: Arc::new(std::sync::Mutex::new(HashMap::new())),
             rdbms_tx_failures,

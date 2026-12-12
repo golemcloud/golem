@@ -1008,8 +1008,8 @@ pub async fn complete_promise(promise_id: &PromiseId, data: &[u8]) -> bool {
     host_api::complete_promise(schema_promise_id_to_wire(promise_id), data.to_vec()).await
 }
 
-pub fn oplog_commit(replicas: u8) {
-    host_api::oplog_commit(replicas)
+pub async fn oplog_commit(replicas: u8) {
+    host_api::oplog_commit(replicas).await
 }
 
 /// Read full self metadata. Requires view permission on the running agent,
@@ -1037,8 +1037,10 @@ pub fn update_agent(
     )
 }
 
-pub fn resolve_component_id(component_reference: &str) -> Option<ComponentId> {
-    host_api::resolve_component_id(component_reference).map(wire_component_id_to_schema)
+pub async fn resolve_component_id(component_reference: &str) -> Option<ComponentId> {
+    host_api::resolve_component_id(component_reference.to_string())
+        .await
+        .map(wire_component_id_to_schema)
 }
 
 pub fn fork() -> Result<ForkResult, AgentOperationError> {

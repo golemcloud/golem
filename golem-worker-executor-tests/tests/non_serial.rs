@@ -246,6 +246,22 @@ agent_type_discovery_test!(
     "pending-restart",
     "rpc-bind-self-lost-end"
 );
+agent_type_discovery_test!(api_resolve_component_live, "live", "api-resolve-component");
+agent_type_discovery_test!(
+    api_resolve_component_pending_restart,
+    "pending-restart",
+    "api-resolve-component"
+);
+agent_type_discovery_test!(
+    api_resolve_component_completed_restart,
+    "completed-restart",
+    "api-resolve-component"
+);
+agent_type_discovery_test!(
+    api_resolve_component_dropped,
+    "dropped",
+    "api-resolve-component"
+);
 
 #[derive(Default)]
 struct UpsertDemands {
@@ -513,10 +529,16 @@ async fn agent_type_discovery_scenario(
         TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, guest)
-        .store()
-        .await?;
+    let component = executor.component_dep(&context.default_environment_id, guest);
+    // The test component service resolves names across every environment of the process.
+    let resolve_target = format!("discovery-resolve-target-{}", context.redis_prefix());
+    let component = if lookup == "api-resolve-component" {
+        component.name(&resolve_target)
+    } else {
+        component
+    }
+    .store()
+    .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     let dropping = scenario == "dropped";
@@ -536,6 +558,7 @@ async fn agent_type_discovery_scenario(
         "rpc-bind-self" | "rpc-bind-self-lost-end" => {
             Some(HostFunctionName::GolemRpcWasmRpcBindSelf)
         }
+        "api-resolve-component" => Some(HostFunctionName::GolemApiResolveComponentId),
         _ => None,
     };
     let upsert_prelude = lookup == "rpc-upsert-prelude";
@@ -565,9 +588,14 @@ async fn agent_type_discovery_scenario(
         (gate.entered, gate.release)
     };
     let key = IdempotencyKey::fresh();
+    let guest_lookup = if lookup == "api-resolve-component" {
+        format!("api-resolve-component:{resolve_target}")
+    } else {
+        lookup.to_string()
+    };
     let args = data_value!(
         cancel.clone(),
-        lookup.to_string(),
+        guest_lookup,
         golem_schema::AgentId::new(worker.agent_id.as_uuid())
     );
     let function = match lookup {
@@ -580,6 +608,7 @@ async fn agent_type_discovery_scenario(
         "rpc-upsert" => "golem::rpc::wasm-rpc::upsert",
         "rpc-get-by-id" => "golem::rpc::wasm-rpc::get-by-id",
         "rpc-bind-self" => "golem::rpc::wasm-rpc::bind-self",
+        "api-resolve-component" => "golem::api::resolve_component_id",
         _ => unreachable!(),
     };
     let mut output = executor.make_worker_log_event_stream(&worker).await?;
@@ -683,6 +712,8 @@ async fn agent_type_discovery_scenario(
             assert!(types.iter().any(|name| name == "SharedTally"));
         } else if lookup == "keyed" || lookup.starts_with("rpc-") {
             assert_eq!(types, &[worker.agent_id.as_uuid().to_string()]);
+        } else if lookup == "api-resolve-component" {
+            assert_eq!(types, &[component.id.0.to_string()]);
         } else {
             assert_eq!(types, &["SharedTally".to_string()]);
         }
@@ -723,9 +754,14 @@ async fn agent_type_discovery_scenario(
     assert_eq!(call.discards.len(), usize::from(dropping));
     assert!(call.cancellations.is_empty());
     let attempts = before
-        + usize::from(!matches!(lookup, "rpc-get-by-id" | "rpc-bind-self"))
+        + usize::from(!matches!(
+            lookup,
+            "rpc-get-by-id" | "rpc-bind-self" | "api-resolve-component"
+        ))
         + usize::from(scenario == "pending-restart" && !hold_lookup_end);
     assert_eq!(outage.cached_metadata_fetches(), attempts);
+    let resolutions = outage.resolutions();
+    assert_eq!(resolutions > 0, lookup == "api-resolve-component");
     if scenario == "completed-restart" || dropping {
         let executor = executor.restart(Teardown::Drop).await?;
         assert_eq!(
@@ -753,7 +789,141 @@ async fn agent_type_discovery_scenario(
             .into_typed()?;
         assert_eq!(replayed, result);
         assert_eq!(outage.cached_metadata_fetches(), attempts);
+        assert_eq!(outage.resolutions(), resolutions);
     }
+    Ok(())
+}
+
+macro_rules! oplog_commit_test {
+    ($name:ident, $scenario:literal) => {
+        #[test]
+        #[timeout("180s")]
+        async fn $name(
+            last_unique_id: &LastUniqueId,
+            deps: &WorkerExecutorTestDependencies,
+            #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+            _tracing: &Tracing,
+        ) -> anyhow::Result<()> {
+            oplog_commit_scenario($scenario, last_unique_id, deps, guest).await
+        }
+    };
+}
+
+oplog_commit_test!(oplog_commit_live, "live");
+oplog_commit_test!(oplog_commit_pending_restart, "pending-restart");
+oplog_commit_test!(oplog_commit_dropped, "dropped");
+oplog_commit_test!(oplog_commit_interrupted, "interrupted");
+
+/// A replica wait held by the oplog leaves the guest's sibling tasks and other invocations
+/// running, ends when the guest drops the commit, and does not hold off an interrupt.
+async fn oplog_commit_scenario(
+    scenario: &str,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let cancel: Option<PromiseId> = if scenario == "dropped" {
+        Some(
+            executor
+                .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let (entered, release) = executor.gate_next_replica_wait(&worker.agent_id);
+    let key = IdempotencyKey::fresh();
+    let args = data_value!(cancel.clone());
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    let commit = executor
+        .invocation(&component, "commit_oplog_with_progress")
+        .on_agent(&worker)
+        .with_component_id()
+        .input(args.clone())?
+        .idempotency_key(&key)
+        .with_request_key()
+        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
+        .build()?;
+    executor.invoke_agent_session(commit).await?;
+    within(
+        GATE_TIMEOUT,
+        "oplog commit reaches the replica wait",
+        entered,
+    )
+    .await??;
+    output
+        .wait_for_stdout("oplog commit sibling task progressed\n", GATE_TIMEOUT)
+        .await?;
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "sibling invocation progresses during the commit",
+            executor.invoke_and_await_agent_by_id(
+                &component,
+                &worker,
+                None,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 17u64),
+            ),
+        )
+        .await??
+        .into_typed::<u64>()?,
+        17u64
+    );
+    if scenario == "interrupted" {
+        within(
+            Duration::from_secs(20),
+            "the interrupt to complete during the commit",
+            executor.interrupt(&worker),
+        )
+        .await??;
+        executor
+            .wait_for_status(&worker, AgentStatus::Interrupted, SETTLE_TIMEOUT)
+            .await?;
+        drop(release);
+        return Ok(());
+    }
+    if let Some(cancel) = cancel {
+        executor
+            .complete_promise(&component.environment_id, &cancel, vec![])
+            .await?;
+        output
+            .wait_for_stdout("oplog commit future dropped\n", GATE_TIMEOUT)
+            .await?;
+    }
+    let executor = if scenario == "pending-restart" {
+        executor.restart(Teardown::Drop).await?
+    } else {
+        executor
+    };
+    let _ = release.send(());
+    let committed: bool = within(
+        GATE_TIMEOUT,
+        "oplog commit result",
+        executor.invoke_and_await_agent_by_id(
+            &component,
+            &worker,
+            Some(&key),
+            "commit_oplog_with_progress",
+            args,
+        ),
+    )
+    .await??
+    .into_typed()?;
+    assert_eq!(committed, scenario != "dropped");
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&history).assert_settled();
     Ok(())
 }
 

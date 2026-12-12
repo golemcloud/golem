@@ -15,12 +15,16 @@
 use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::InternalRetryResult;
+use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::targets::agent_worker_target;
+use crate::durable_host::concurrent::AccessClaimOptions;
 use crate::durable_host::concurrent::CallReplayOutcome;
+use crate::durable_host::concurrent::DeferredCallReplayOutcome;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::DurableContext;
 use crate::durable_host::concurrent::NotCancellable;
 use crate::durable_host::concurrent::ResolvedCall;
+use crate::durable_host::concurrent::access_invocation_id;
 use crate::durable_host::durability::HostFailureKind;
 use crate::preview2::golem_api_1_x;
 use crate::preview2::golem_api_1_x::host::ForkDetails;
@@ -74,6 +78,8 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::time::Duration;
 use tracing::debug;
 use uuid::Uuid;
+use wasmtime::component::Accessor;
+use wasmtime::component::HasSelf;
 use wasmtime::component::Resource;
 
 fn classify_worker_proxy_error(err: &WorkerProxyError) -> HostFailureKind {
@@ -223,6 +229,160 @@ pub(crate) async fn agent_operation_denied<Ctx: WorkerCtx>(
     Ok(ctx.authorize_live_permission(&target).await?.is_err())
 }
 
+/// Waits until the oplog reaches `replicas` replicas. The wait runs outside the Store, so sibling
+/// guest tasks progress meanwhile, and races the agent's interrupt signal, so the agent remains
+/// interruptible. It records nothing, so a dropped call only drops the wait.
+pub(crate) async fn oplog_commit_access<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    replicas: u8,
+) -> anyhow::Result<()> {
+    let wait = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        ctx.observe_function_call("golem::api", "oplog_commit");
+        ctx.state
+            .is_live()
+            .then(|| (ctx.state.oplog.clone(), ctx.create_interrupt_signal()))
+    });
+    let Some((oplog, mut interrupt)) = wait else {
+        return Ok(());
+    };
+    let timeout = Duration::from_secs(1);
+    debug!("Worker committing oplog to {replicas} replicas");
+    loop {
+        // A refusal means the shard has a new owner, so nothing was committed and nothing can be.
+        // It surfaces as `ShardLost`, which gives the agent up without writing, instead of
+        // acknowledging a commit that did not happen or retrying one that never will.
+        let committed = tokio::select! {
+            kind = &mut interrupt => return Err(kind.into()),
+            committed = oplog.wait_for_replicas(replicas, timeout) => {
+                committed.map_err(|error| anyhow!(WorkerExecutorError::from(error)))?
+            }
+        };
+        if committed {
+            debug!("Worker committed oplog to {replicas} replicas");
+            return Ok(());
+        }
+        debug!("Worker failed to commit oplog to {replicas} replicas, retrying");
+        // Owner failures and entity cancellation interrupt without a signal broadcast.
+        if let Some(kind) =
+            with_import_access(accessor, |mut access| access.get().check_interrupt())
+        {
+            return Err(kind.into());
+        }
+    }
+}
+
+/// Resolves a component reference in the caller's environment. The durable call runs in an
+/// attributed Store task, so sibling guest tasks progress while the component service answers;
+/// the import's accessor delivers the result.
+pub(crate) async fn resolve_component_id_access<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    component_slug: String,
+) -> anyhow::Result<Option<golem_api_1_x::host::ComponentId>> {
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    let (components, environment_id, application_id, account_id, captured, activity, interrupt) =
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            let owner = ctx.owner_component_metadata();
+            (
+                ctx.component_service().clone(),
+                owner.environment_id,
+                owner.application_id,
+                owner.account_id,
+                ctx.attribution.capture(),
+                ctx.tail_work_tracker().activity(),
+                ctx.create_interrupt_signal(),
+            )
+        });
+    let (send, receive) = tokio::sync::oneshot::channel();
+    accessor.spawn(async move |accessor| {
+        captured
+            .run(async move {
+                let _activity = activity;
+                let result = async {
+                    let mut handle = DurableCallSession::<
+                        GolemApiResolveComponentId,
+                        NotCancellable,
+                    >::start_access_with_options(
+                        accessor,
+                        accessor.getter(),
+                        DurableFunctionType::WriteRemote,
+                        AccessClaimOptions {
+                            invocation_id,
+                            ..Default::default()
+                        },
+                        HostRequestGolemApiComponentSlug {
+                            component_slug: component_slug.clone(),
+                        },
+                    )
+                    .await?;
+                    if !handle.is_live() {
+                        match handle
+                            .replay_access_deferred(accessor, accessor.getter())
+                            .await?
+                        {
+                            DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                return Ok((response, delivery));
+                            }
+                            DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                        }
+                    }
+                    let retry_properties = RetryContext::golem_api("resolve-component-id");
+                    let mut interrupt = interrupt;
+                    let result = loop {
+                        let result = tokio::select! {
+                            kind = &mut interrupt => {
+                                return Err(handle.trap(anyhow::Error::from(kind)));
+                            }
+                            result = components.resolve_component(
+                                component_slug.clone(),
+                                environment_id,
+                                application_id,
+                                account_id,
+                            ) => result,
+                        };
+                        match handle
+                            .try_trigger_retry_or_loop_context(
+                                accessor,
+                                accessor.getter(),
+                                &result,
+                                classify_worker_executor_error,
+                                retry_properties.clone(),
+                            )
+                            .await?
+                        {
+                            InternalRetryResult::Persist => break result,
+                            InternalRetryResult::RetryInternally => continue,
+                        }
+                    };
+                    let result = result.map_err(|err| err.to_string());
+                    Ok(handle
+                        .complete_access_deferred(
+                            accessor,
+                            accessor.getter(),
+                            HostResponseGolemApiComponentId { result },
+                        )
+                        .await?)
+                }
+                .await;
+                match send.send(result) {
+                    Ok(()) | Err(Ok(_)) => Ok(()),
+                    Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                }
+            })
+            .await
+    })?;
+    let (response, delivery) = receive.await.map_err(|_| {
+        WorkerExecutorError::runtime("component resolution continuation ended without a result")
+    })??;
+    let result = response
+        .result
+        .map(|opt| opt.map(golem_api_1_x::host::ComponentId::from))
+        .map_err(|err| anyhow!(err))?;
+    delivery.deliver_at_accessor_terminal(accessor).await?;
+    Ok(result)
+}
+
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     async fn get_promise(
         &mut self,
@@ -234,39 +394,6 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             self.state.promise_service.clone(),
         );
         Ok(self.table().push(entry)?)
-    }
-
-    async fn oplog_commit(&mut self, replicas: u8) -> anyhow::Result<()> {
-        self.observe_function_call("golem::api", "oplog_commit");
-        if self.state.is_live() {
-            let timeout = Duration::from_secs(1);
-            debug!("Worker committing oplog to {replicas} replicas");
-            loop {
-                // Applying a timeout to make sure the worker remains interruptible
-                // A refusal means the shard has a new owner, so nothing was committed and nothing
-                // can be. It surfaces as `ShardLost`, which gives the agent up without writing,
-                // instead of acknowledging a commit that did not happen or retrying one that never
-                // will.
-                let committed = self
-                    .state
-                    .oplog
-                    .wait_for_replicas(replicas, timeout)
-                    .await
-                    .map_err(|error| anyhow!(WorkerExecutorError::from(error)))?;
-                if committed {
-                    debug!("Worker committed oplog to {replicas} replicas");
-                    return Ok(());
-                } else {
-                    debug!("Worker failed to commit oplog to {replicas} replicas, retrying",);
-                }
-
-                if let Some(kind) = self.check_interrupt() {
-                    return Err(kind.into());
-                }
-            }
-        } else {
-            Ok(())
-        }
     }
 
     async fn trap(&mut self, reason: String) -> anyhow::Result<()> {
@@ -780,64 +907,6 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         };
 
         Ok(result.result.map_err(agent_operation_error))
-    }
-
-    async fn resolve_component_id(
-        &mut self,
-        component_slug: String,
-    ) -> anyhow::Result<Option<golem_api_1_x::host::ComponentId>> {
-        let mut handle = DurableCallSession::<GolemApiResolveComponentId, NotCancellable>::start(
-            self,
-            HostRequestGolemApiComponentSlug {
-                component_slug: component_slug.clone(),
-            },
-            DurableFunctionType::WriteRemote,
-        )
-        .await?;
-
-        let result = 'result: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-
-            let retry_properties = RetryContext::golem_api("resolve-component-id");
-            let result = loop {
-                let result = self
-                    .state
-                    .component_service
-                    .resolve_component(
-                        component_slug.clone(),
-                        self.owner_component_metadata().environment_id,
-                        self.owner_component_metadata().application_id,
-                        self.owner_component_metadata().account_id,
-                    )
-                    .await;
-                match handle
-                    .try_trigger_retry_or_loop_with_properties(
-                        self,
-                        &result,
-                        classify_worker_executor_error,
-                        retry_properties.clone(),
-                    )
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            let result = result.map_err(|err| err.to_string());
-            handle
-                .complete(self, HostResponseGolemApiComponentId { result })
-                .await?
-        };
-
-        result
-            .result
-            .map(|opt| opt.map(golem_api_1_x::host::ComponentId::from))
-            .map_err(|err| anyhow!(err))
     }
 
     async fn fork(

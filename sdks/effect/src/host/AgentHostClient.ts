@@ -69,7 +69,9 @@ export interface AgentHostClientShape {
   /** Mirrors `golem:api/host.fork`. */
   readonly fork: () => ApiHost.ForkResult
   /** Mirrors `golem:api/host.resolveComponentId`. */
-  readonly resolveComponentId: (componentReference: string) => ApiHost.ComponentId | undefined
+  readonly resolveComponentId: (
+    componentReference: string,
+  ) => Promise<ApiHost.ComponentId | undefined>
   /** Mirrors `new GetAgents(agentTypeName, filter, precise)`. */
   readonly getAgentsCtor: (
     agentTypeName: string,

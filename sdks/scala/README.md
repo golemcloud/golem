@@ -321,7 +321,7 @@ Example:
 import golem.HostApi
 
 // ... do work ...
-HostApi.oplogCommit(1)
+HostApi.oplogCommit(1) // Future[Unit]: completes once the oplog reaches one replica
 ```
 
 ## Permission card derivation

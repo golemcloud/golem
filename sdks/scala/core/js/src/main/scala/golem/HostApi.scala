@@ -52,8 +52,8 @@ object HostApi {
     throw new Error(s"trap host call returned unexpectedly: $reason")
   }
 
-  def oplogCommit(replicas: Int): Unit =
-    AgentHostApi.oplogCommit(replicas)
+  def oplogCommit(replicas: Int): Future[Unit] =
+    golem.FutureInterop.fromPromise(AgentHostApi.oplogCommit(replicas))
 
   // ----- Agent management / registry ------------------------------------------------------
 
@@ -142,7 +142,7 @@ object HostApi {
       .registeredAgentTypeFor(JsAgentId.fromAgentId(agentId))
       .map(_.map(fromHostRegisteredAgentType))(golem.concurrent.Implicits.global)
 
-  def resolveComponentId(componentReference: String): Option[ComponentIdLiteral] =
+  def resolveComponentId(componentReference: String): Future[Option[ComponentIdLiteral]] =
     AgentHostApi.resolveComponentId(componentReference)
 
   def getSelfMetadata(): AgentMetadata =
