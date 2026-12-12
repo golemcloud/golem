@@ -23,6 +23,8 @@ import { case_ as lookup } from "./lookup.ts"
 import { case_ as p3 } from "./p3.ts"
 import { case_ as toolMiddleware } from "./tool-middleware.ts"
 import { case_ as durableStreams } from "./durable-streams.ts"
+import { case_ as workflow } from "./workflow.ts"
+import { case_ as workflowConformance } from "./workflow-conformance.ts"
 
 export const allCases: ReadonlyArray<TestCase> = [
   counter,
@@ -37,6 +39,8 @@ export const allCases: ReadonlyArray<TestCase> = [
   lookup,
   p3,
   durableStreams,
+  workflow,
+  workflowConformance,
   toolMiddleware,
   sqliteCounter,
   pgCounter,

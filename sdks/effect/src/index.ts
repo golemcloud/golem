@@ -119,6 +119,9 @@ export * as DynamicClient from "./DynamicClient.js"
  */
 export * as Element from "./Element.js"
 
+/** Effect workflows (`effect/workflow`) on Golem durable agents. @since 1.6.0 @category modules */
+export * as GolemWorkflow from "./GolemWorkflow.js"
+
 /**
  * Declarative HTTP routing metadata exposed via `Http.mount` /
  * `Http.endpoint` / verb shorthands (`Http.get` / `Http.post` / …).

@@ -33,6 +33,38 @@ describe("shared Effect runtime", () => {
     }
   })
 
+  it.each([
+    ["the effect/workflow barrel", 'export { Workflow, Activity } from "effect/workflow"'],
+    ["an effect/workflow leaf module", 'export { make } from "effect/workflow/Workflow"'],
+  ])("routes %s through the shared Effect runtime", async (_, source) => {
+    const entry = "\0stable-workflow-entry"
+    const bundle = await rollup({
+      input: entry,
+      external: (id) => id === "effect",
+      plugins: [
+        sharedEffectRuntime(import.meta.url),
+        {
+          name: "stable-workflow-entry",
+          resolveId: (id) => (id === entry ? entry : null),
+          load: (id) => (id === entry ? source : null),
+        },
+        nodeResolve(),
+      ],
+    })
+
+    try {
+      const { output } = await bundle.generate({ format: "esm" })
+      const chunk = output.find((item): item is OutputChunk => item.type === "chunk")!
+      expect(chunk.imports).toEqual(["effect"])
+      expect(chunk.code).toContain("GolemWorkflow")
+      expect(Object.keys(chunk.modules).some((id) => id.includes("/effect/dist/workflow/"))).toBe(
+        false,
+      )
+    } finally {
+      await bundle.close()
+    }
+  })
+
   it("routes an effect/http-api leaf module through the shared Effect runtime", async () => {
     const entry = "\0stable-http-api-leaf-entry"
     const bundle = await rollup({
