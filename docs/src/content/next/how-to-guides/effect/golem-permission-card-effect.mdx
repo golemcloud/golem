@@ -85,6 +85,10 @@ const delegate = Effect.gen(function* () {
   revoked or expired. `inspect`, `derive`, `deriveScope`, and `install` on such a handle fail with
   a `PermissionError` of kind `"card-revoked"` or `"card-expired"`; use `inspect` to detect
   revocation.
+- `wallet`, `walletVersion`, `id`, `parents`, `expiresAt`, and `inspect` are asynchronous host
+  calls. Other fibers keep running while one of them waits. A pending call borrows its card:
+  `release`, `revoke` and `install` fail with `PermissionsHostError`, and sending the card fails,
+  until the call completes. Finish these Effects before you move the card.
 - `revoke(card)` returns the number of revoked cards in the subtree. `install(card, holder)` puts
   the card in another agent's wallet. Both move the card before the host call, even when the call
   fails. `release(card)` drops a card that you do not keep.

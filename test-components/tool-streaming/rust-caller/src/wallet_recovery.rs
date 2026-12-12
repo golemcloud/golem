@@ -27,12 +27,25 @@ mod raw_permissions {
 }
 
 /// The cards of this agent's wallet, of every kind.
-fn wallet_cards() -> impl Iterator<Item = golem_rust::schema::wit::wire::PermissionCard> {
-    wallet::self_wallet().into_iter().map(|card| match card {
-        types::WalletCard::Concrete(card)
-        | types::WalletCard::Template(card)
-        | types::WalletCard::Scope(card) => card,
-    })
+async fn wallet_cards() -> impl Iterator<Item = golem_rust::schema::wit::wire::PermissionCard> {
+    wallet::self_wallet()
+        .await
+        .into_iter()
+        .map(|card| match card {
+            types::WalletCard::Concrete(card)
+            | types::WalletCard::Template(card)
+            | types::WalletCard::Scope(card) => card,
+        })
+}
+
+/// The first card of this agent's wallet whose id is `id`.
+async fn wallet_card(id: &CardId) -> Option<golem_rust::schema::wit::wire::PermissionCard> {
+    for card in wallet_cards().await {
+        if &CardId::from(types::id(&card).await) == id {
+            return Some(card);
+        }
+    }
+    None
 }
 
 #[derive(ConfigSchema)]
@@ -45,7 +58,7 @@ pub struct WalletRecoveryConfig {
 pub trait WalletRecoveryProbe {
     fn new(name: String, #[agent_config] config: Config<WalletRecoveryConfig>) -> Self;
     async fn change(&self, card: CardId, target: Option<AgentId>) -> (bool, u64, bool, bool);
-    fn observe(&self, card: CardId) -> (bool, u64, bool, bool);
+    async fn observe(&self, card: CardId) -> (bool, u64, bool, bool);
 }
 
 struct WalletRecoveryProbeImpl;
@@ -66,9 +79,9 @@ impl WalletRecoveryProbe for WalletRecoveryProbeImpl {
             .expect("wallet mutation tool completes")
     }
 
-    fn observe(&self, id: CardId) -> (bool, u64, bool, bool) {
-        let present = wallet_cards().any(|card| CardId::from(types::id(&card)) == id);
-        let generation = wallet::self_version().generation;
+    async fn observe(&self, id: CardId) -> (bool, u64, bool, bool) {
+        let present = wallet_card(&id).await.is_some();
+        let generation = wallet::self_version().await.generation;
         let expected = golem_rust::encode_schema_graph(
             &golem_rust::schema::try_into_schema_graph::<Option<String>>().unwrap(),
         )

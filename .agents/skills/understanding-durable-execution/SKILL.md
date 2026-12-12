@@ -5114,6 +5114,25 @@ cached_handle_reports_card_expired_after_its_lifespan,
 derive_from_a_card_that_expires_before_its_creation_records_card_expired,
 a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_revoked}`.
 
+The `id`, `parents` and `expires-at` accessors, `inspect-card`, `self-wallet` and `self-version`
+are `async func` imports, registered `concurrent | trappable` (`permissions/{handles,inspect,
+wallet}.rs`); `derive`, `derive-from-wallet`, `derive-scope`, `revoke-card` and `install-card`
+stay synchronous. Each async import reads its handle in one import window, then runs its durable
+calls in a retained, attributed Store task (`retained_access`): sibling guest tasks run while it
+waits, and a guest that drops the import does not cancel the calls. Each operation records exactly
+one guest completion marker, on the call whose result ends it. An accessor on a scope-card handle
+runs no durable call, and on a persistent handle its `card-liveness` call delivers. `inspect-card`
+decides first: a denial, a scope-card handle or an invalid handle ends the operation at the
+decision, and an allowed decision on a persistent handle settles host-internal
+(`settle_host_internal`) before the `card-liveness` call, which delivers. `self-wallet` and
+`self-version` deliver their own `ReadLocal` call. `self-wallet` creates its handles at delivery
+(`push_wallet_handles`): the handle of the lent scope card belongs to the attributed invocation and
+is held only while that invocation is still bound to the scope card; otherwise it is created
+retired. The wallet read (`call_coordinator.rs::active_agent_wallet_cards_snapshot_initiation`)
+holds the owner's card-event boundary in one worker task, without a Store window, and then applies
+the scope roots in one Store window only when the admitted scope card is unchanged. Tests:
+`tests/scope_cards/non_serial_imports.rs`.
+
 Source transfer progress is status state, not an oplog scan. The fold keeps
 `AgentStatusRecord::source_card_transfers` (`worker/status/fields.rs::calculate_source_card_transfers`):
 per transfer ID the first `CardDerived` (linked by its `transfer_id`), queued `TransferStarted`

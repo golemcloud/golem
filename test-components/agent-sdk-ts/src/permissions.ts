@@ -64,11 +64,11 @@ function sameGrant(left: permissions.PatternGrant, right: permissions.PatternGra
 }
 
 /** The template wallet card with the caller's env grant. Releases the other wallet cards. */
-function templateCard(): PolymorphicPermissionCard {
+async function templateCard(): Promise<PolymorphicPermissionCard> {
   let template: PolymorphicPermissionCard | undefined;
-  for (const entry of permissions.wallet()) {
+  for (const entry of await permissions.wallet()) {
     const view =
-      template === undefined && entry.tag === 'template' ? entry.card.inspect() : undefined;
+      template === undefined && entry.tag === 'template' ? await entry.card.inspect() : undefined;
     if (
       entry.tag === 'template' &&
       view !== undefined &&
@@ -90,13 +90,13 @@ function templateCard(): PolymorphicPermissionCard {
  * The sorted kinds of this agent's wallet cards, and the expiry of a listed
  * scope card. Releases every card.
  */
-function walletKinds(): { kinds: string[]; scopeExpiresAt: number } {
+async function walletKinds(): Promise<{ kinds: string[]; scopeExpiresAt: number }> {
   const kinds: string[] = [];
   let scopeExpiresAt = -1;
-  for (const entry of permissions.wallet()) {
+  for (const entry of await permissions.wallet()) {
     kinds.push(entry.tag);
     if (entry.tag === 'scope') {
-      const expiresAt = entry.card.expiresAt();
+      const expiresAt = await entry.card.expiresAt();
       scopeExpiresAt = expiresAt === undefined ? 0 : Number(expiresAt.seconds);
     }
     entry.card.release();
@@ -134,8 +134,8 @@ export const PermissionCalleeImpl = PermissionCallee.implement({
     scopeEnv() {
       return getEnvironment().find(([key]) => key === SCOPE_ENV)?.[1] ?? ABSENT;
     },
-    walletKinds() {
-      return walletKinds();
+    async walletKinds() {
+      return await walletKinds();
     },
     echoCard({ card }) {
       if (card.isMoved()) throw new Error('the received card is not usable');
@@ -234,8 +234,8 @@ async function calleeHolder(calleeName: string): Promise<permissions.Holder> {
 export const PermissionCallerImpl = PermissionCaller.implement({
   init: (): { keptScope?: permissions.ScopeCard } => ({}),
   methods: {
-    walletDerivation() {
-      const template = templateCard();
+    async walletDerivation() {
+      const template = await templateCard();
       const parent = permissions
         .deriveFromWallet({ lowerPositive: [inspectGrant, envGrant] })
         .unwrap();
@@ -243,13 +243,15 @@ export const PermissionCallerImpl = PermissionCaller.implement({
         .derive({ lowerPositive: [envGrant] }, permissions.Lifespan.of(Duration.hours(1)))
         .unwrap();
       const now = BigInt(Math.floor(Date.now() / 1000));
-      const expiresAt = child.expiresAt();
+      const expiresAt = await child.expiresAt();
+      const parentParents = await parent.parents();
+      const childParents = await child.parents();
       const result = {
-        parentFromWallet: parent.parents().includes(template.id()),
-        parentGrants: parent.inspect().unwrap().lowerPositive.map(render),
-        parentExpires: parent.expiresAt() !== undefined,
-        childOfParent: child.parents().length === 1 && child.parents()[0] === parent.id(),
-        childGrants: child.inspect().unwrap().lowerPositive.map(render),
+        parentFromWallet: parentParents.includes(await template.id()),
+        parentGrants: (await parent.inspect()).unwrap().lowerPositive.map(render),
+        parentExpires: (await parent.expiresAt()) !== undefined,
+        childOfParent: childParents.length === 1 && childParents[0] === (await parent.id()),
+        childGrants: (await child.inspect()).unwrap().lowerPositive.map(render),
         childLifespanSeconds: expiresAt === undefined ? -1 : Number(expiresAt.seconds - now),
       };
       template.release();
@@ -259,7 +261,7 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     },
 
     async scopeRpc({ calleeName }) {
-      const template = templateCard();
+      const template = await templateCard();
       const scope = permissions.deriveScope([template], { lowerPositive: [envGrant] }).unwrap();
       const callee = await PermissionCallee.client.upsert({ name: calleeName });
       const before = await callee.scopeEnv();
@@ -284,7 +286,7 @@ export const PermissionCallerImpl = PermissionCaller.implement({
       const installed = child.install(await calleeHolder(calleeName)).isOk();
       let movedError = '';
       try {
-        child.id();
+        await child.id();
       } catch (error) {
         movedError = errorMessage(error);
       }
@@ -308,8 +310,8 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     },
 
     async walletCardKinds({ calleeName }) {
-      const ownBefore = walletKinds().kinds;
-      const template = templateCard();
+      const ownBefore = (await walletKinds()).kinds;
+      const template = await templateCard();
       const deriveFor = (hours: number) =>
         template
           .derive(
@@ -320,8 +322,8 @@ export const PermissionCallerImpl = PermissionCaller.implement({
       const longParent = deriveFor(2);
       const parent = deriveFor(1);
       const templateChildIsConcrete = parent instanceof permissions.PermissionCard;
-      const longExpiresAt = longParent.expiresAt()?.seconds ?? -1n;
-      const parentExpiresAt = parent.expiresAt()?.seconds ?? -1n;
+      const longExpiresAt = (await longParent.expiresAt())?.seconds ?? -1n;
+      const parentExpiresAt = (await parent.expiresAt())?.seconds ?? -1n;
       template.release();
       // A persistent scope parent must be in the wallet, so install the expiring cards on this
       // agent and take them from the wallet again.
@@ -332,9 +334,10 @@ export const PermissionCallerImpl = PermissionCaller.implement({
       let walletTemplate: PolymorphicPermissionCard | undefined;
       let walletLong: permissions.PermissionCard | undefined;
       let walletShort: permissions.PermissionCard | undefined;
-      for (const entry of permissions.wallet()) {
+      for (const entry of await permissions.wallet()) {
         own.push(entry.tag);
-        const expiresAt = entry.tag === 'concrete' ? entry.card.expiresAt()?.seconds : undefined;
+        const expiresAt =
+          entry.tag === 'concrete' ? (await entry.card.expiresAt())?.seconds : undefined;
         if (entry.tag === 'template' && walletTemplate === undefined) {
           walletTemplate = entry.card;
         } else if (entry.tag === 'concrete' && expiresAt === longExpiresAt) {
@@ -364,7 +367,7 @@ export const PermissionCallerImpl = PermissionCaller.implement({
         templateChildIsConcrete,
         longExpiresAt: Number(longExpiresAt),
         parentExpiresAt: Number(parentExpiresAt),
-        scopeExpiresAt: Number(scope.expiresAt()?.seconds ?? -1n),
+        scopeExpiresAt: Number((await scope.expiresAt())?.seconds ?? -1n),
         calleeWithoutScope: calleeWithoutScope.kinds,
         calleeWithScope: calleeWithScope.kinds,
         calleeScopeExpiresAt: calleeWithScope.scopeExpiresAt,
@@ -376,8 +379,8 @@ export const PermissionCallerImpl = PermissionCaller.implement({
       return result;
     },
 
-    keepScopeCard() {
-      const template = templateCard();
+    async keepScopeCard() {
+      const template = await templateCard();
       this.keptScope = permissions.deriveScope([template], { lowerPositive: [envGrant] }).unwrap();
       template.release();
     },
@@ -395,22 +398,22 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     async cardRoundTrip({ calleeName }) {
       const card = permissions.deriveFromWallet({ lowerPositive: [inspectGrant] }).unwrap();
       if (!(card instanceof permissions.PermissionCard)) throw new Error('expected concrete card');
-      const id = card.id();
+      const id = await card.id();
       const client = await PermissionCallee.client.upsert({ name: calleeName });
       const returned = await client.echoCard({ card });
-      const template = templateCard();
-      const templateId = template.id();
+      const template = await templateCard();
+      const templateId = await template.id();
       const templateClient = await PermissionCallee.client.upsert({ name: calleeName });
       const returnedTemplate = await templateClient.echoTemplate({ card: template });
       const result = {
         movedAfterSend: card.isMoved(),
-        sameCard: returned.id() === id,
-        returnedInspectable: returned.inspect().isOk(),
+        sameCard: (await returned.id()) === id,
+        returnedInspectable: (await returned.inspect()).isOk(),
         templateMovedAfterSend: template.isMoved(),
         sameTemplate:
           returnedTemplate instanceof permissions.PolymorphicPermissionCard &&
-          returnedTemplate.id() === templateId,
-        returnedTemplateInspectable: returnedTemplate.inspect().isOk(),
+          (await returnedTemplate.id()) === templateId,
+        returnedTemplateInspectable: (await returnedTemplate.inspect()).isOk(),
       };
       returned.release();
       returnedTemplate.release();
@@ -433,7 +436,7 @@ export const PermissionCallerImpl = PermissionCaller.implement({
     // The scope card is valid only during this invocation, so it waits here until the callback
     // has observed.
     async lendToOverlapTimer({ overlapName, release, awaitTimer }) {
-      const template = templateCard();
+      const template = await templateCard();
       const scope = permissions.deriveScope([template], { lowerPositive: [envGrant] }).unwrap();
       const overlap = await TsOverlap.client.upsert({ name: overlapName });
       let result;

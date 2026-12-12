@@ -827,6 +827,7 @@ impl GolemHostApi for GolemHostApiImpl {
         use crate::snapshot_card_recovery::ScopeCardAgentClient;
         use golem_rust::permissions::{self, Bounds, PatternGrant, WalletCard};
         let parent = permissions::wallet()
+            .await
             .into_iter()
             .find_map(|card| match card {
                 WalletCard::Template(card) => Some(card),
@@ -835,6 +836,7 @@ impl GolemHostApi for GolemHostApiImpl {
             .expect("scope lender has its initial template");
         let agent_grant = parent
             .inspect()
+            .await
             .expect("inspect the scope lender's template")
             .lower_positive
             .into_iter()

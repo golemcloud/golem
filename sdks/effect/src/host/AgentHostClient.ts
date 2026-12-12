@@ -61,10 +61,7 @@ export interface AgentHostClientShape {
     oplogIdxCutOff: ApiHost.OplogIndex,
   ) => Promise<ApiHost.AgentId>
   /** Mirrors `golem:api/host.revertAgent`. */
-  readonly revertAgent: (
-    id: ApiHost.AgentId,
-    target: ApiHost.RevertAgentTarget,
-  ) => Promise<void>
+  readonly revertAgent: (id: ApiHost.AgentId, target: ApiHost.RevertAgentTarget) => Promise<void>
   /** Mirrors `golem:api/host.fork`. */
   readonly fork: () => Promise<ApiHost.ForkResult>
   /** Mirrors `golem:api/host.resolveComponentId`. */

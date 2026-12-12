@@ -11,7 +11,7 @@ declare module 'golem:permissions/inspect@0.1.0' {
    * Return the card's complete grant lattice.
    * @throws PermissionError
    */
-  export function inspectCard(c: PermissionCard): CardView;
+  export function inspectCard(c: PermissionCard): Promise<CardView>;
   export type PermissionCard = golemCore200Types.PermissionCard;
   export type CardView = golemPermissions010Types.CardView;
   export type PermissionError = golemPermissions010Types.PermissionError;

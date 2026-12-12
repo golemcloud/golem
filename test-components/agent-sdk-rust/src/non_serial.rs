@@ -43,6 +43,15 @@ pub trait SharedTally {
     /// `false` when `cancel` completes first and the commit future is dropped.
     async fn commit_oplog_with_progress(&self, cancel: Option<PromiseId>) -> bool;
 
+    /// Runs the permission import named by `import` beside a sibling task that prints a line.
+    /// `card-id` and `inspect` first read the wallet and use its template card. Returns `None`
+    /// when `cancel` completes first and the import's future is dropped.
+    async fn permission_import_with_progress(
+        &self,
+        cancel: Option<PromiseId>,
+        import: String,
+    ) -> Option<String>;
+
     async fn complete_promise_payload(&self, promise: PromiseId, data: Vec<u8>) -> bool;
 
     async fn promise_payload(&self, promise: PromiseId) -> Vec<u8>;
@@ -717,6 +726,77 @@ impl SharedTally for SharedTallyImpl {
                 drop(commit);
                 println!("oplog commit future dropped");
                 false
+            }
+        }
+    }
+
+    async fn permission_import_with_progress(
+        &self,
+        cancel: Option<PromiseId>,
+        import: String,
+    ) -> Option<String> {
+        use golem_rust::permissions::{self, PermissionError, WalletCard};
+        let template = match import.as_str() {
+            "card-id" | "inspect" => Some(
+                permissions::wallet()
+                    .await
+                    .into_iter()
+                    .find_map(|card| match card {
+                        WalletCard::Template(card) => Some(card),
+                        _ => None,
+                    })
+                    .expect("the wallet has a template card"),
+            ),
+            _ => None,
+        };
+        let call = async {
+            let result = async {
+                match import.as_str() {
+                    "card-id" => {
+                        template.as_ref().expect("template card").id().await;
+                        "id".to_string()
+                    }
+                    "inspect" => match template.as_ref().expect("template card").inspect().await {
+                        Ok(view) => format!("granted {}", view.lower_positive.len()),
+                        Err(PermissionError::NotPermitted(_)) => "not-permitted".to_string(),
+                        Err(error) => format!("{error:?}"),
+                    },
+                    "self-wallet" => permissions::wallet()
+                        .await
+                        .iter()
+                        .map(|card| match card {
+                            WalletCard::Concrete(_) => "concrete",
+                            WalletCard::Template(_) => "template",
+                            WalletCard::Scope(_) => "scope",
+                        })
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    "self-version" => {
+                        let version = permissions::wallet_version().await;
+                        format!("{} {}", version.wallet_id_hash.len(), version.generation)
+                    }
+                    _ => panic!("unknown permission import"),
+                }
+            };
+            let (result, ()) = futures::join!(result, async {
+                println!("permission import sibling task progressed");
+            });
+            result
+        };
+        let cancellation = async {
+            match cancel {
+                Some(cancel) => {
+                    await_promise(&cancel).await;
+                }
+                None => futures::future::pending::<()>().await,
+            }
+        };
+        match futures::future::select(Box::pin(call), Box::pin(cancellation)).await {
+            futures::future::Either::Left((result, _)) => Some(result),
+            futures::future::Either::Right(((), call)) => {
+                drop(call);
+                println!("permission import future dropped");
+                None
             }
         }
     }

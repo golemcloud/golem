@@ -13,12 +13,12 @@ declare module 'golem:permissions/wallet@0.1.0' {
    * `card:inspect`. Without `card:inspect` the scope card is sealed: it
    * still authorizes the invocation but is not listed.
    */
-  export function selfWallet(): WalletCard[];
+  export function selfWallet(): Promise<WalletCard[]>;
   /**
    * Version token for the caller's wallet, changed whenever the set of
    * installed cards changes.
    */
-  export function selfVersion(): WalletVersionToken;
+  export function selfVersion(): Promise<WalletVersionToken>;
   /**
    * Install `card` onto `target`. Returns unit on success.
    * Only agent targets are currently supported. Account and application

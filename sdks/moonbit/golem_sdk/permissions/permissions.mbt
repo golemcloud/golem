@@ -470,6 +470,8 @@ fn CardId::from_raw(raw : @types.CardId) -> CardId {
 /// use as a parent in `derive_scope`) keep the card. Consuming operations
 /// (`revoke`, `install`, `drop`, and passing the card as an agent or tool
 /// argument or return value) move it. Using a moved card aborts the
+/// invocation. `id`, `parents`, `expires_at` and `inspect` are asynchronous
+/// host calls, and moving the card while one of them is pending aborts the
 /// invocation. A failed encode of an agent or tool value leaves the card with
 /// its holder.
 ///
@@ -495,6 +497,17 @@ fn borrow_held(
 ) -> @types.PermissionCard {
   match @card.borrow(handle) {
     Some(raw) => raw
+    None => abort(CARD_MOVED)
+  }
+}
+
+///|
+async fn[R] with_held(
+  handle : @card.GuestPermissionCardHandle,
+  f : async (@types.PermissionCard) -> R,
+) -> R {
+  match @card.with_borrowed(handle, f) {
+    Some(result) => result
     None => abort(CARD_MOVED)
   }
 }
@@ -555,32 +568,39 @@ fn PermissionCard::borrow_raw(self : PermissionCard) -> @types.PermissionCard {
 /// The identifier of this card.
 ///
 /// Traps if the host does not know the handle. Aborts if this card was moved.
-pub fn PermissionCard::id(self : PermissionCard) -> CardId {
-  CardId::from_raw(@raw.id(self.borrow_raw()))
+pub async fn PermissionCard::id(self : PermissionCard) -> CardId {
+  CardId::from_raw(with_held(self.handle, async fn(raw) { @raw.id(raw) }))
 }
 
 ///|
 /// The identifiers of the cards this card was derived from.
 ///
 /// Traps if the host does not know the handle. Aborts if this card was moved.
-pub fn PermissionCard::parents(self : PermissionCard) -> Array[CardId] {
-  @raw.parents(self.borrow_raw()).map(CardId::from_raw)
+pub async fn PermissionCard::parents(self : PermissionCard) -> Array[CardId] {
+  with_held(self.handle, async fn(raw) { @raw.parents(raw) }).map(
+    CardId::from_raw,
+  )
 }
 
 ///|
 /// The expiry of this card, or `None` for a card without a lifespan.
 ///
 /// Traps if the host does not know the handle. Aborts if this card was moved.
-pub fn PermissionCard::expires_at(self : PermissionCard) -> Timestamp? {
-  @raw.expires_at(self.borrow_raw()).map(timestamp_from_raw)
+pub async fn PermissionCard::expires_at(self : PermissionCard) -> Timestamp? {
+  with_held(self.handle, async fn(raw) { @raw.expires_at(raw) }).map(
+    timestamp_from_raw,
+  )
 }
 
 ///|
 /// The complete grant lattice of this card. Requires `card:inspect` authority.
-pub fn PermissionCard::inspect(
-  self : PermissionCard,
-) -> CardView raise PermissionError {
-  view_from_raw(lift_result(@rawInspect.inspect_card(self.borrow_raw())))
+/// Raises a `PermissionError` when the host refuses the inspection.
+pub async fn PermissionCard::inspect(self : PermissionCard) -> CardView {
+  view_from_raw(
+    lift_result(
+      with_held(self.handle, async fn(raw) { @rawInspect.inspect_card(raw) }),
+    ),
+  )
 }
 
 ///|
@@ -677,39 +697,48 @@ fn PolymorphicPermissionCard::borrow_raw(
 /// The identifier of this card.
 ///
 /// Traps if the host does not know the handle. Aborts if this card was moved.
-pub fn PolymorphicPermissionCard::id(
+pub async fn PolymorphicPermissionCard::id(
   self : PolymorphicPermissionCard,
 ) -> CardId {
-  CardId::from_raw(@raw.id(self.borrow_raw()))
+  CardId::from_raw(with_held(self.handle, async fn(raw) { @raw.id(raw) }))
 }
 
 ///|
 /// The identifiers of the cards this card was derived from.
 ///
 /// Traps if the host does not know the handle. Aborts if this card was moved.
-pub fn PolymorphicPermissionCard::parents(
+pub async fn PolymorphicPermissionCard::parents(
   self : PolymorphicPermissionCard,
 ) -> Array[CardId] {
-  @raw.parents(self.borrow_raw()).map(CardId::from_raw)
+  with_held(self.handle, async fn(raw) { @raw.parents(raw) }).map(
+    CardId::from_raw,
+  )
 }
 
 ///|
 /// The expiry of this card, or `None` for a card without a lifespan.
 ///
 /// Traps if the host does not know the handle. Aborts if this card was moved.
-pub fn PolymorphicPermissionCard::expires_at(
+pub async fn PolymorphicPermissionCard::expires_at(
   self : PolymorphicPermissionCard,
 ) -> Timestamp? {
-  @raw.expires_at(self.borrow_raw()).map(timestamp_from_raw)
+  with_held(self.handle, async fn(raw) { @raw.expires_at(raw) }).map(
+    timestamp_from_raw,
+  )
 }
 
 ///|
 /// The complete grant lattice of this card, with its slot variables
-/// unresolved. Requires `card:inspect` authority.
-pub fn PolymorphicPermissionCard::inspect(
+/// unresolved. Requires `card:inspect` authority. Raises a `PermissionError`
+/// when the host refuses the inspection.
+pub async fn PolymorphicPermissionCard::inspect(
   self : PolymorphicPermissionCard,
-) -> CardView raise PermissionError {
-  view_from_raw(lift_result(@rawInspect.inspect_card(self.borrow_raw())))
+) -> CardView {
+  view_from_raw(
+    lift_result(
+      with_held(self.handle, async fn(raw) { @rawInspect.inspect_card(raw) }),
+    ),
+  )
 }
 
 ///|
@@ -826,7 +855,7 @@ pub fn WalletCard::drop(self : WalletCard) -> Unit {
 /// card that the caller lent to the current invocation, as a
 /// `WalletCard::Scope`. It has the operations of any `ScopeCard`, and the host
 /// retires it at the end of the invocation.
-pub fn wallet() -> Array[WalletCard] {
+pub async fn wallet() -> Array[WalletCard] {
   @rawWallet.self_wallet().map(WalletCard::from_raw)
 }
 
@@ -840,7 +869,7 @@ pub fn drop_all(cards : Array[WalletCard]) -> Unit {
 
 ///|
 /// The version token of the caller's wallet.
-pub fn wallet_version() -> WalletVersionToken {
+pub async fn wallet_version() -> WalletVersionToken {
   let raw = @rawWallet.self_version()
   {
     wallet_id_hash: Bytes::from_array(
@@ -893,6 +922,8 @@ pub fn derive_from_wallet(
 /// revoked, installed or used as the parent of a persistent card, and it has
 /// no schema or wire support, so it cannot be an agent or tool argument or
 /// return value. Using a dropped scope card aborts the invocation.
+/// `id`, `parents`, `expires_at` and `inspect` are asynchronous host calls, and
+/// dropping the scope card while one of them is pending aborts the invocation.
 pub struct ScopeCard {
   /// The holder of the scope card's handle. Only the SDK can read the handle
   /// from it.
@@ -911,12 +942,23 @@ fn ScopeCard::borrow_raw(self : ScopeCard) -> @types.PermissionCard {
 }
 
 ///|
+async fn[R] ScopeCard::with_raw(
+  self : ScopeCard,
+  f : async (@types.PermissionCard) -> R,
+) -> R {
+  match @card.with_borrowed_scope(self.handle, f) {
+    Some(result) => result
+    None => abort(SCOPE_CARD_MOVED)
+  }
+}
+
+///|
 /// The identifier of this scope card.
 ///
 /// Traps if the host does not know the handle. Aborts if this scope card was
 /// dropped.
-pub fn ScopeCard::id(self : ScopeCard) -> CardId {
-  CardId::from_raw(@raw.id(self.borrow_raw()))
+pub async fn ScopeCard::id(self : ScopeCard) -> CardId {
+  CardId::from_raw(self.with_raw(async fn(raw) { @raw.id(raw) }))
 }
 
 ///|
@@ -926,8 +968,8 @@ pub fn ScopeCard::id(self : ScopeCard) -> CardId {
 ///
 /// Traps if the host does not know the handle. Aborts if this scope card was
 /// dropped.
-pub fn ScopeCard::parents(self : ScopeCard) -> Array[CardId] {
-  @raw.parents(self.borrow_raw()).map(CardId::from_raw)
+pub async fn ScopeCard::parents(self : ScopeCard) -> Array[CardId] {
+  self.with_raw(async fn(raw) { @raw.parents(raw) }).map(CardId::from_raw)
 }
 
 ///|
@@ -936,15 +978,17 @@ pub fn ScopeCard::parents(self : ScopeCard) -> Array[CardId] {
 ///
 /// Traps if the host does not know the handle. Aborts if this scope card was
 /// dropped.
-pub fn ScopeCard::expires_at(self : ScopeCard) -> Timestamp? {
-  @raw.expires_at(self.borrow_raw()).map(timestamp_from_raw)
+pub async fn ScopeCard::expires_at(self : ScopeCard) -> Timestamp? {
+  self.with_raw(async fn(raw) { @raw.expires_at(raw) }).map(timestamp_from_raw)
 }
 
 ///|
 /// The complete grant lattice of this scope card. Requires `card:inspect`
-/// authority.
-pub fn ScopeCard::inspect(self : ScopeCard) -> CardView raise PermissionError {
-  view_from_raw(lift_result(@rawInspect.inspect_card(self.borrow_raw())))
+/// authority. Raises a `PermissionError` when the host refuses the inspection.
+pub async fn ScopeCard::inspect(self : ScopeCard) -> CardView {
+  view_from_raw(
+    lift_result(self.with_raw(async fn(raw) { @rawInspect.inspect_card(raw) })),
+  )
 }
 
 ///|

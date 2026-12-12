@@ -225,10 +225,7 @@ interface ForkAgentCall {
 }
 const _forkCalls: ForkAgentCall[] = []
 let _forkedAgentId: AgentId = { uuid: { highBits: 0x1n, lowBits: 0x80000000000000ffn } }
-export const forkAgent = async (
-  source: AgentId,
-  oplogIdxCutOff: OplogIndex,
-): Promise<AgentId> => {
+export const forkAgent = async (source: AgentId, oplogIdxCutOff: OplogIndex): Promise<AgentId> => {
   _forkCalls.push({ source, oplogIdxCutOff })
   return _forkedAgentId
 }
@@ -242,10 +239,7 @@ interface RevertAgentCall {
   target: RevertAgentTarget
 }
 const _revertCalls: RevertAgentCall[] = []
-export const revertAgent = async (
-  agentId: AgentId,
-  target: RevertAgentTarget,
-): Promise<void> => {
+export const revertAgent = async (agentId: AgentId, target: RevertAgentTarget): Promise<void> => {
   _revertCalls.push({ agentId, target })
 }
 export const __getRevertCalls = (): ReadonlyArray<RevertAgentCall> => [..._revertCalls]

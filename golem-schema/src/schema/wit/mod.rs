@@ -706,7 +706,7 @@ mod guest_support {
 
     #[derive(Clone)]
     pub struct GuestPermissionCardHandle {
-        inner: Arc<Mutex<Option<wire::PermissionCard>>>,
+        inner: Arc<Mutex<Option<Arc<wire::PermissionCard>>>>,
     }
 
     // The methods below expose the affine owned handle so the codec (this
@@ -724,18 +724,43 @@ mod guest_support {
         #[doc(hidden)]
         pub fn new(handle: wire::PermissionCard) -> Self {
             Self {
-                inner: Arc::new(Mutex::new(Some(handle))),
+                inner: Arc::new(Mutex::new(Some(Arc::new(handle)))),
             }
         }
 
         /// Take the owned handle out of the cell. Returns `None` if it was
-        /// already transferred (consumed) by a previous encode.
+        /// already transferred or an asynchronous borrow is still active.
         #[doc(hidden)]
         pub fn take(&self) -> Option<wire::PermissionCard> {
+            let mut cell = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match Arc::try_unwrap(cell.take()?) {
+                Ok(handle) => Some(handle),
+                Err(borrowed) => {
+                    *cell = Some(borrowed);
+                    None
+                }
+            }
+        }
+
+        /// Borrow the owned handle without holding the cell lock across an await.
+        #[doc(hidden)]
+        pub fn borrow_handle(&self) -> Option<Arc<wire::PermissionCard>> {
             self.inner
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
-                .take()
+                .clone()
+        }
+
+        #[doc(hidden)]
+        pub fn is_borrowed(&self) -> bool {
+            self.inner
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .as_ref()
+                .is_some_and(|handle| Arc::strong_count(handle) > 1)
         }
 
         /// Whether the handle is still present (not yet transferred).
@@ -754,7 +779,7 @@ mod guest_support {
             self.inner
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
-                .as_ref()
+                .as_deref()
                 .map(f)
         }
 

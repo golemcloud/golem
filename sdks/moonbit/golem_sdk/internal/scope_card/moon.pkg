@@ -6,6 +6,7 @@ import {
 
 import {
   "golemcloud/golem_sdk/gen",
+  "golemcloud/golem_sdk/internal/test_support",
 } for "test"
 
 warnings = "-44"

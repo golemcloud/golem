@@ -186,7 +186,7 @@ over live state. Live revocation and expiry checks remain part of authority sync
 
 Card events are hints positioned after the entry that precedes them, so replay can apply an event
 before a guest read that observed the wallet without it. Guest wallet reads are therefore recorded
-(`permissions/mod.rs`): `self-wallet` is a `ReadLocal` call whose `End` (`PermissionWallet`)
+(`permissions/wallet.rs`): `self-wallet` is a `ReadLocal` call whose `End` (`PermissionWallet`)
 holds every listed `StoredCard` and the lent `ScopeCard` when it was listed, and `self-version`
 records its `PermissionWalletVersion` token. Replay of a completed read returns the recorded view
 and reads neither the wallet nor the card registry. A read whose `Start` has no committed `End`

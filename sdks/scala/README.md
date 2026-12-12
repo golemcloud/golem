@@ -336,6 +336,10 @@ kind from request strings and does not call `inspect` to discover it.
 
 The result provides the common card operations directly: `id`, `parents`,
 `expiresAt`, `inspect`, `derive`, `revoke`, `install`, `isPresent`, and `release`.
+`id`, `parents`, `expiresAt` and `inspect` are asynchronous host calls and return a
+`Future`, as do `PermissionsApi.wallet()` and `PermissionsApi.walletVersion()`. A
+card cannot move while one of these calls borrows it: `release`, `revoke`,
+`install` and sending it throw until the `Future` completes.
 It can also be a parent of `deriveScope`. Its schema codecs preserve the sum and
 the owned payload. Sending, installing, revoking, or releasing the payload also
 moves the result; wrapping it does not duplicate authority.

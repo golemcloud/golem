@@ -74,6 +74,8 @@ pub enum EncodeError {
     /// (Guest) A permission-card value was encoded after its owned handle had
     /// already been transferred out by an earlier encode.
     PermissionCardAlreadyConsumed,
+    /// (Guest) A permission card was sent while an asynchronous borrow was active.
+    PermissionCardBorrowed,
     /// (Guest) The same owned quota-token handle appeared more than once in a
     /// single value tree. An owned `quota-token` cannot be lowered twice; split
     /// the token first if two independent capabilities are required.
@@ -137,6 +139,9 @@ impl Display for EncodeError {
                 f,
                 "permission-card handle was already transferred; an owned permission-card can only be sent once"
             ),
+            EncodeError::PermissionCardBorrowed => {
+                write!(f, "permission-card handle is still borrowed")
+            }
             EncodeError::AliasedQuotaTokenHandle => write!(
                 f,
                 "the same quota-token handle appeared more than once in one value tree"
@@ -358,6 +363,9 @@ fn preflight_guest_handles(value: &SchemaValue) -> Result<(), EncodeError> {
                 Ok(())
             }
             SchemaValue::PermissionCard(handle) => {
+                if handle.is_borrowed() {
+                    return Err(EncodeError::PermissionCardBorrowed);
+                }
                 if !handle.is_present() {
                     return Err(EncodeError::PermissionCardAlreadyConsumed);
                 }

@@ -362,7 +362,7 @@ impl RustPeer for RustPeerImpl {
         else {
             panic!("expected a concrete card");
         };
-        let expected = card.id();
+        let expected = card.id().await;
         let alias = GuestPermissionCardHandle::from_value(&card.to_value())
             .expect("permission card lowers to a card handle");
         let client = EffectFixture::upsert(tenant)
@@ -372,7 +372,7 @@ impl RustPeer for RustPeerImpl {
             .echo_permission_card(card)
             .await
             .expect("Effect permission card echo");
-        let returned_id = returned.id();
+        let returned_id = returned.id().await;
         let old_consumed = !alias.is_present();
         format!(
             "same:{}:old-consumed:{}",

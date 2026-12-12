@@ -926,7 +926,7 @@ impl Permissions for PermissionsImpl {
         context: InvocationContext,
     ) -> PermissionExchange {
         // Panics unless the received card is present and known to the host.
-        let _ = card.id();
+        let _ = card.id().await;
         let (provider, principal, owner_agent_id) =
             matrix_resource_evidence(context.caller()).await;
         PermissionExchange {

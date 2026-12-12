@@ -26,18 +26,30 @@ use super::{
     load_card_transfer_request, permissions_types, permissions_wallet, record_card_decision,
     require_agent_install_target, resolve_permission_card_handle, serialize,
 };
+use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::context::{installed_child_card_id, transfer_id};
+use crate::durable_host::call_coordinator::{
+    active_agent_wallet_cards_snapshot_initiation, with_agent_authority_at_boundary_initiation,
+};
+use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
+use crate::durable_host::concurrent::{
+    AccessClaimOptions, AccessorContext, DeferredCallReplayOutcome, access_invocation_id,
+};
+use crate::durable_host::golem::v1x::retained_access;
+use golem_common::model::AgentId;
 use golem_common::model::oplog::OplogIndex;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use wasmtime::component::{Accessor, HasSelf};
 
 /// Reads the wallet that a live `self-wallet` call lists. The result is recorded: replay applies
 /// the card events of an invocation at their recorded positions, but an unrecorded read has no
 /// position, so replay could apply an event committed between two reads before both of them.
-pub(super) async fn observe_self_wallet<Ctx: WorkerCtx>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
+async fn observe_self_wallet_access<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
 ) -> anyhow::Result<HostResponsePermissionWallet> {
-    let cards = ctx
-        .active_agent_wallet_cards_snapshot()
+    let mut context = AccessorContext::new(accessor, accessor.getter());
+    let mut access = InlineInitiationAccess::new(&mut context);
+    let cards = active_agent_wallet_cards_snapshot_initiation(&mut access)
         .await?
         .iter()
         .map(|card| {
@@ -55,100 +67,238 @@ pub(super) async fn observe_self_wallet<Ctx: WorkerCtx>(
     // card is read after the boundary has applied revocations and expiry, so a scope card
     // invalidated at this boundary is never handed out again. Once the invocation's export
     // returned, the card no longer bounds the calls it makes, and is not listed to them.
-    let scope_card = ctx
-        .with_agent_authority_at_boundary(|ctx| {
-            let scope_card = ctx.state.authority().bound_scope_card().cloned()?;
-            ensure_card_permission(ctx, CardVerb::Inspect, CardResourcePattern::Any)
-                .ok()
-                .map(|()| scope_card)
+    let scope_card = with_agent_authority_at_boundary_initiation(&mut access, |ctx| {
+        let scope_card = ctx.state.authority().bound_scope_card().cloned()?;
+        ensure_card_permission(ctx, CardVerb::Inspect, CardResourcePattern::Any)
+            .ok()
+            .map(|()| scope_card)
+    })
+    .await?
+    .map(|scope_card| {
+        serialize(&scope_card).map_err(|err| {
+            anyhow!(
+                "failed to serialize lent scope card {}: {err}",
+                scope_card.scope_card_id
+            )
         })
-        .await?
-        .map(|scope_card| {
-            serialize(&scope_card).map_err(|err| {
-                anyhow!(
-                    "failed to serialize lent scope card {}: {err}",
-                    scope_card.scope_card_id
-                )
-            })
-        })
-        .transpose()?;
+    })
+    .transpose()?;
 
     Ok(HostResponsePermissionWallet { cards, scope_card })
 }
 
-impl<Ctx: WorkerCtx> permissions_wallet::Host for DurableWorkerCtx<Ctx> {
-    async fn self_wallet(&mut self) -> anyhow::Result<Vec<permissions_types::WalletCard>> {
-        let call = DurableCallSession::<GolemPermissionsSelfWallet, NotCancellable>::start(
-            self,
-            HostRequestNoInput {},
-            DurableFunctionType::ReadLocal,
-        )
-        .await
-        .map_err(|error| -> anyhow::Error { error.into() })?;
-        let start_index = call.start_index();
-        let agent_id = self.state.owned_agent_id.agent_id;
-        let observed = call
-            .run(self, async |ctx| observe_self_wallet(ctx).await)
-            .await?;
+/// The cards and the lent scope card that a `self-wallet` call whose `Start` is at `start_index`
+/// recorded.
+fn decode_observed_wallet(
+    agent_id: &AgentId,
+    start_index: OplogIndex,
+    observed: HostResponsePermissionWallet,
+) -> anyhow::Result<(Vec<StoredCard>, Option<ScopeCard>)> {
+    let cards = observed
+        .cards
+        .iter()
+        .map(|bytes| decode_recorded_value(agent_id, start_index, "wallet card", bytes))
+        .collect::<Result<Vec<StoredCard>, _>>()?;
+    let scope_card = observed
+        .scope_card
+        .map(|bytes| decode_recorded_value(agent_id, start_index, "lent scope card", &bytes))
+        .transpose()?;
+    Ok((cards, scope_card))
+}
 
-        let mut wallet_cards = observed
-            .cards
-            .iter()
-            .map(|bytes| {
-                let card: StoredCard =
-                    decode_recorded_value(&agent_id, start_index, "wallet card", bytes)?;
-                let template = matches!(card, StoredCard::Polymorphic(_));
-                let handle = self.table().push(PermissionCardHandleRep::new(
-                    PermissionCardEntry::from_card(card),
-                ))?;
-                Ok(if template {
-                    permissions_types::WalletCard::Template(handle)
-                } else {
-                    permissions_types::WalletCard::Concrete(handle)
-                })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-
-        if let Some(scope_card) = observed.scope_card {
-            let scope_card: ScopeCard =
-                decode_recorded_value(&agent_id, start_index, "lent scope card", &scope_card)?;
-            let invocation_key = self.state.get_current_idempotency_key().ok_or_else(|| {
-                anyhow::anyhow!("an admitted scope card requires an active invocation")
-            })?;
-            let root_card_ids = scope_card.root_card_ids.clone();
-            let handle = self.table().push(PermissionCardHandleRep::new(
-                PermissionCardEntry::from_scope(scope_card, invocation_key, Default::default()),
+/// Pushes the handles of a `self-wallet` result. The lent scope card's handle belongs to
+/// `invocation_key`, the invocation the import is attributed to. It is held for that invocation
+/// only while the invocation is still bound to the card; otherwise the scope already ended, and
+/// the handle is created retired, as the end of the scope would have retired it.
+fn push_wallet_handles<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    cards: Vec<StoredCard>,
+    scope_card: Option<ScopeCard>,
+    invocation_key: Option<golem_common::model::InvocationId>,
+) -> anyhow::Result<Vec<permissions_types::WalletCard>> {
+    let mut wallet_cards = cards
+        .into_iter()
+        .map(|card| {
+            let template = matches!(card, StoredCard::Polymorphic(_));
+            let handle = ctx.table().push(PermissionCardHandleRep::new(
+                PermissionCardEntry::from_card(card),
             ))?;
-            self.state
+            Ok(if template {
+                permissions_types::WalletCard::Template(handle)
+            } else {
+                permissions_types::WalletCard::Concrete(handle)
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    if let Some(scope_card) = scope_card {
+        let invocation_key = invocation_key
+            .ok_or_else(|| anyhow!("an admitted scope card requires an active invocation"))?;
+        let bound = ctx
+            .state
+            .authority()
+            .bound_scope_card()
+            .is_some_and(|bound| bound.scope_card_id == scope_card.scope_card_id);
+        let root_card_ids = scope_card.root_card_ids.clone();
+        let mut entry =
+            PermissionCardEntry::from_scope(scope_card, invocation_key, Default::default());
+        if !bound {
+            entry.retire();
+        }
+        let handle = ctx.table().push(PermissionCardHandleRep::new(entry))?;
+        if bound {
+            ctx.state
                 .authority_mut()
                 .hold_scope_handle(handle.rep(), root_card_ids);
-            wallet_cards.push(permissions_types::WalletCard::Scope(handle));
         }
-
-        Ok(wallet_cards)
+        wallet_cards.push(permissions_types::WalletCard::Scope(handle));
     }
 
-    async fn self_version(&mut self) -> anyhow::Result<permissions_types::WalletVersionToken> {
-        let observed = DurableCallSession::<GolemPermissionsSelfVersion, NotCancellable>::invoke(
-            self,
-            HostRequestNoInput {},
-            DurableFunctionType::ReadLocal,
-            async |ctx| {
-                let _ = ctx.active_agent_wallet_cards_snapshot().await?;
-                Ok::<_, anyhow::Error>(HostResponsePermissionWalletVersion {
-                    wallet_id_hash: ctx.wallet_id_hash().to_vec(),
-                    generation: ctx.wallet_generation(),
+    Ok(wallet_cards)
+}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> permissions_wallet::HostWithStore<U>
+    for HasSelf<DurableWorkerCtx<Ctx>>
+{
+    async fn self_wallet(
+        accessor: &Accessor<U, Self>,
+    ) -> anyhow::Result<Vec<permissions_types::WalletCard>> {
+        let invocation_key = with_import_access(accessor, |mut access| {
+            access.get().state.get_current_idempotency_key()
+        });
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (cards, scope_card, delivery) =
+            retained_access(accessor, "self-wallet read", move |accessor| {
+                Box::pin(async move {
+                    let mut handle =
+                        DurableCallSession::<GolemPermissionsSelfWallet, NotCancellable>::start_access_with_options(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::ReadLocal,
+                            AccessClaimOptions {
+                                invocation_id,
+                                ..Default::default()
+                            },
+                            HostRequestNoInput {},
+                        )
+                        .await?;
+                    let start_index = handle.start_index();
+                    let (observed, delivery) = 'result: {
+                        if !handle.is_live() {
+                            match handle
+                                .replay_access_deferred(accessor, accessor.getter())
+                                .await?
+                            {
+                                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                    break 'result (response, delivery);
+                                }
+                                DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                            }
+                        }
+                        let observed = match observe_self_wallet_access(accessor).await {
+                            Ok(observed) => observed,
+                            Err(error) => return Err(handle.trap(error)),
+                        };
+                        handle
+                            .complete_access_deferred(accessor, accessor.getter(), observed)
+                            .await?
+                    };
+                    let agent_id = with_import_access(accessor, |mut access| {
+                        access.get().state.owned_agent_id.agent_id
+                    });
+                    match decode_observed_wallet(&agent_id, start_index, observed) {
+                        Ok((cards, scope_card)) => Ok((cards, scope_card, delivery)),
+                        Err(error) => {
+                            delivery.suppress();
+                            Err(error)
+                        }
+                    }
                 })
-            },
-        )
-        .await?;
-
-        Ok(permissions_types::WalletVersionToken {
-            wallet_id_hash: observed.wallet_id_hash,
-            generation: observed.generation,
-        })
+            })
+            .await?;
+        delivery
+            .deliver_at_accessor_terminal_with_result(
+                accessor,
+                || {
+                    with_import_access(accessor, |mut access| {
+                        push_wallet_handles(access.get(), cards, scope_card, invocation_key)
+                    })
+                },
+                Box::new(|_| {}),
+            )
+            .await
     }
 
+    async fn self_version(
+        accessor: &Accessor<U, Self>,
+    ) -> anyhow::Result<permissions_types::WalletVersionToken> {
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (observed, delivery) =
+            retained_access(accessor, "self-version read", move |accessor| {
+                Box::pin(async move {
+                    let mut handle = DurableCallSession::<
+                        GolemPermissionsSelfVersion,
+                        NotCancellable,
+                    >::start_access_with_options(
+                        accessor,
+                        accessor.getter(),
+                        DurableFunctionType::ReadLocal,
+                        AccessClaimOptions {
+                            invocation_id,
+                            ..Default::default()
+                        },
+                        HostRequestNoInput {},
+                    )
+                    .await?;
+                    if !handle.is_live() {
+                        match handle
+                            .replay_access_deferred(accessor, accessor.getter())
+                            .await?
+                        {
+                            DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                return Ok((response, delivery));
+                            }
+                            DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                        }
+                    }
+                    let observed = async {
+                        let mut context = AccessorContext::new(accessor, accessor.getter());
+                        let mut access = InlineInitiationAccess::new(&mut context);
+                        active_agent_wallet_cards_snapshot_initiation(&mut access).await?;
+                        access
+                            .window(|ctx| HostResponsePermissionWalletVersion {
+                                wallet_id_hash: ctx.wallet_id_hash().to_vec(),
+                                generation: ctx.wallet_generation(),
+                            })
+                            .await
+                    }
+                    .await;
+                    let observed = match observed {
+                        Ok(observed) => observed,
+                        Err(error) => return Err(handle.trap(error)),
+                    };
+                    Ok(handle
+                        .complete_access_deferred(accessor, accessor.getter(), observed)
+                        .await?)
+                })
+            })
+            .await?;
+        delivery
+            .deliver_at_accessor_terminal_with_result(
+                accessor,
+                || {
+                    Ok::<_, anyhow::Error>(permissions_types::WalletVersionToken {
+                        wallet_id_hash: observed.wallet_id_hash,
+                        generation: observed.generation,
+                    })
+                },
+                Box::new(|_| {}),
+            )
+            .await
+    }
+}
+
+impl<Ctx: WorkerCtx> permissions_wallet::Host for DurableWorkerCtx<Ctx> {
     async fn install_card(
         &mut self,
         card: Resource<PermissionCardHandleRep>,

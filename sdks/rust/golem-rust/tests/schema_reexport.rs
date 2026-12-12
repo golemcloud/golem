@@ -16,10 +16,12 @@ fn every_permission_operation_is_exposed_through_the_typed_api() {
         ScopeParent, Timestamp, WalletCard, WalletVersionToken,
     };
 
-    let _: fn(&PermissionCard) -> CardId = PermissionCard::id;
-    let _: fn(&PermissionCard) -> Vec<CardId> = PermissionCard::parents;
-    let _: fn(&PermissionCard) -> Option<Timestamp> = PermissionCard::expires_at;
-    let _: fn(&PermissionCard) -> Result<CardView, PermissionError> = PermissionCard::inspect;
+    let _ = async |card: &PermissionCard| {
+        let _: CardId = card.id().await;
+        let _: Vec<CardId> = card.parents().await;
+        let _: Option<Timestamp> = card.expires_at().await;
+        let _: Result<CardView, PermissionError> = card.inspect().await;
+    };
     let _: fn(
         &PermissionCard,
         &Bounds,
@@ -27,12 +29,12 @@ fn every_permission_operation_is_exposed_through_the_typed_api() {
     ) -> Result<PersistentCard, PermissionError> = PermissionCard::derive;
     let _: fn(PermissionCard) -> Result<u32, PermissionError> = PermissionCard::revoke;
     let _: fn(PermissionCard, &Holder) -> Result<(), PermissionError> = PermissionCard::install;
-    let _: fn(&PolymorphicPermissionCard) -> CardId = PolymorphicPermissionCard::id;
-    let _: fn(&PolymorphicPermissionCard) -> Vec<CardId> = PolymorphicPermissionCard::parents;
-    let _: fn(&PolymorphicPermissionCard) -> Option<Timestamp> =
-        PolymorphicPermissionCard::expires_at;
-    let _: fn(&PolymorphicPermissionCard) -> Result<CardView, PermissionError> =
-        PolymorphicPermissionCard::inspect;
+    let _ = async |card: &PolymorphicPermissionCard| {
+        let _: CardId = card.id().await;
+        let _: Vec<CardId> = card.parents().await;
+        let _: Option<Timestamp> = card.expires_at().await;
+        let _: Result<CardView, PermissionError> = card.inspect().await;
+    };
     let _: fn(
         &PolymorphicPermissionCard,
         &Bounds,
@@ -42,8 +44,13 @@ fn every_permission_operation_is_exposed_through_the_typed_api() {
         PolymorphicPermissionCard::revoke;
     let _: fn(PolymorphicPermissionCard, &Holder) -> Result<(), PermissionError> =
         PolymorphicPermissionCard::install;
-    let _: fn() -> Vec<WalletCard> = permissions::wallet;
-    let _: fn(&WalletCard) -> CardId = WalletCard::id;
+    let _ = async || {
+        let _: Vec<WalletCard> = permissions::wallet().await;
+        let _: WalletVersionToken = permissions::wallet_version().await;
+    };
+    let _ = async |card: &WalletCard| {
+        let _: CardId = card.id().await;
+    };
     fn scope_parent(card: &WalletCard) -> ScopeParent<'_> {
         match card {
             WalletCard::Concrete(card) => ScopeParent::from(card),
@@ -55,13 +62,14 @@ fn every_permission_operation_is_exposed_through_the_typed_api() {
     let _ = |card: &WalletCard| {
         let _: ScopeParent<'_> = card.into();
     };
-    let _: fn() -> WalletVersionToken = permissions::wallet_version;
     let _: fn(&Bounds, Option<&Lifespan>) -> Result<PersistentCard, PermissionError> =
         permissions::derive_from_wallet;
-    let _: fn(&PersistentCard) -> CardId = PersistentCard::id;
-    let _: fn(&PersistentCard) -> Vec<CardId> = PersistentCard::parents;
-    let _: fn(&PersistentCard) -> Option<Timestamp> = PersistentCard::expires_at;
-    let _: fn(&PersistentCard) -> Result<CardView, PermissionError> = PersistentCard::inspect;
+    let _ = async |card: &PersistentCard| {
+        let _: CardId = card.id().await;
+        let _: Vec<CardId> = card.parents().await;
+        let _: Option<Timestamp> = card.expires_at().await;
+        let _: Result<CardView, PermissionError> = card.inspect().await;
+    };
     let _: fn(
         &PersistentCard,
         &Bounds,
@@ -82,10 +90,12 @@ fn every_permission_operation_is_exposed_through_the_typed_api() {
     };
     let _: fn(&[ScopeParent<'_>], &Bounds) -> Result<ScopeCard, PermissionError> =
         permissions::derive_scope;
-    let _: fn(&ScopeCard) -> CardId = ScopeCard::id;
-    let _: fn(&ScopeCard) -> Vec<CardId> = ScopeCard::parents;
-    let _: fn(&ScopeCard) -> Option<Timestamp> = ScopeCard::expires_at;
-    let _: fn(&ScopeCard) -> Result<CardView, PermissionError> = ScopeCard::inspect;
+    let _ = async |card: &ScopeCard| {
+        let _: CardId = card.id().await;
+        let _: Vec<CardId> = card.parents().await;
+        let _: Option<Timestamp> = card.expires_at().await;
+        let _: Result<CardView, PermissionError> = card.inspect().await;
+    };
     let _: fn() -> Vec<KernelModule> = permissions::list_modules;
     let _: fn(&PatternGrant) -> Result<(), PermissionError> = permissions::validate_grant;
 }

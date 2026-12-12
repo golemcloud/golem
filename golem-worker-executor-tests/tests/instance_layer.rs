@@ -567,21 +567,22 @@ async fn gol838_derivation_pairs_wallet_with_live_or_historical_namespace(
         stage_entity_boundary(active, &scope).await?;
         let claim = if historical {
             // Instantiating the entity Store runs the core initializer, whose calls come first.
-            // The body then reads its wallet once. Each of its two scope derivations records its
+            // The body then reads its wallet once. The test makes that read from host code, not
+            // from a guest import, so it records no invocation id and takes no ordinal. Each of
+            // its two scope derivations records its
             // authorization decision and then checks the liveness of every wallet parent, and
             // the refused wallet derivation records its decision. The initializer calls and the
             // decisions are copied from the live body, which decided on the same wallet cards.
             let mut ordinal = 0u64;
             for call in &live_initializer_calls {
-                record_entity_call(active, parent_start.next(), ordinal, call).await?;
+                record_entity_call(active, parent_start.next(), Some(ordinal), call).await?;
                 ordinal += 1;
             }
-            record_entity_self_wallet(active, parent_start.next(), ordinal, &wallet_cards).await?;
-            ordinal += 1;
+            record_entity_self_wallet(active, parent_start.next(), &wallet_cards).await?;
             let mut decisions = live_decisions.iter();
             for _ in 0..2 {
                 let decision = decisions.next().expect("a live scope-derivation decision");
-                record_entity_call(active, parent_start.next(), ordinal, decision).await?;
+                record_entity_call(active, parent_start.next(), Some(ordinal), decision).await?;
                 ordinal += 1;
                 for card in &wallet_cards {
                     record_live_card_liveness(active, parent_start.next(), ordinal, card).await?;
@@ -589,7 +590,7 @@ async fn gol838_derivation_pairs_wallet_with_live_or_historical_namespace(
                 }
             }
             let decision = decisions.next().expect("a live wallet-derivation decision");
-            record_entity_call(active, parent_start.next(), ordinal, decision).await?;
+            record_entity_call(active, parent_start.next(), Some(ordinal), decision).await?;
             finish_entity_boundary(active, parent_start.next()).await?;
             active
                 .execution()
@@ -629,8 +630,8 @@ async fn gol838_derivation_pairs_wallet_with_live_or_historical_namespace(
             EntityCallMode::Synchronous,
             move |_, store| {
                 Box::pin(async move {
+                    let parents = self_wallet(store).await?;
                     let ctx = store.data_mut().durable_ctx_mut();
-                    let parents = wallet::Host::self_wallet(ctx).await?;
                     let borrowed = || {
                         parents
                             .iter()
@@ -786,11 +787,11 @@ async fn recorded_entity_calls(
 }
 
 /// Records `call` again as the `ordinal`-th durable call of the entity body started at
-/// `entity_start`.
+/// `entity_start`, or as a call without an invocation id for `None`.
 async fn record_entity_call(
     active: &ActiveAgent<TestWorkerCtx>,
     entity_start: OplogIndex,
-    ordinal: u64,
+    ordinal: Option<u64>,
     call: &RecordedEntityCall,
 ) -> Result<(), WorkerExecutorError> {
     let (function_name, durable_function_type, request, response, denial) = call.clone();
@@ -800,7 +801,7 @@ async fn record_entity_call(
             timestamp: Timestamp::now_utc(),
             parent_start_index: Some(entity_start),
             function_name,
-            invocation_id: Some(DurableInvocationId::new(entity_start, ordinal)),
+            invocation_id: ordinal.map(|ordinal| DurableInvocationId::new(entity_start, ordinal)),
             observational_owner: None,
             request,
             durable_function_type,
@@ -839,15 +840,17 @@ async fn authority_config_read(
 }
 
 async fn observed_wallet(store: &mut Store<TestWorkerCtx>) -> anyhow::Result<(Vec<CardId>, u64)> {
-    let ctx = store.data_mut().durable_ctx_mut();
     let mut ids = Vec::new();
-    for handle in wallet::Host::self_wallet(ctx).await? {
+    for handle in self_wallet(store).await? {
         let handle = into_wallet_card_handle(handle);
-        let id = types::Host::id(ctx, Resource::new_borrow(handle.rep())).await?;
+        let id = handle_card_id(store, &handle).await?;
         ids.push(CardId(golem_schema::model::CardId::from(id).uuid));
-        PermissionCardResolver::drop_permission_card_handle(ctx, handle);
+        PermissionCardResolver::drop_permission_card_handle(
+            store.data_mut().durable_ctx_mut(),
+            handle,
+        );
     }
-    Ok((ids, wallet::Host::self_version(ctx).await?.generation))
+    Ok((ids, self_version(store).await?.generation))
 }
 
 async fn cross_store_wallet_change(
@@ -1057,18 +1060,17 @@ async fn cross_store_wallet_change(
         EntityCallMode::Synchronous,
         move |_instance, store| {
             Box::pin(async move {
-                let ctx = store.data_mut().durable_ctx_mut();
                 if change.is_transfer() {
                     let mut source = None;
-                    for handle in wallet::Host::self_wallet(ctx).await? {
+                    for handle in self_wallet(store).await? {
                         let handle = into_wallet_card_handle(handle);
-                        let id = types::Host::id(ctx, Resource::new_borrow(handle.rep())).await?;
+                        let id = handle_card_id(store, &handle).await?;
                         if golem_schema::model::CardId::from(id).uuid == card_id.0 {
                             source = Some(handle);
                         }
                     }
                     let result = wallet::Host::install_card(
-                        ctx,
+                        store.data_mut().durable_ctx_mut(),
                         source.expect("source is in the wallet"),
                         types::Holder::Agent(
                             transfer_target
@@ -1079,7 +1081,7 @@ async fn cross_store_wallet_change(
                     .await?;
                     assert!(result.is_ok(), "source transfer must complete: {result:?}");
                 } else {
-                    wallet::Host::self_version(ctx).await?;
+                    self_version(store).await?;
                 }
                 // A positive control in the consumer also proves it reached the new surface.
                 assert!(
@@ -1926,7 +1928,6 @@ async fn stage_entity_boundary(
 async fn record_entity_self_wallet(
     active: &ActiveAgent<TestWorkerCtx>,
     entity_start_index: OplogIndex,
-    ordinal: u64,
     cards: &[StoredCard],
 ) -> Result<(), WorkerExecutorError> {
     let call = (
@@ -1943,7 +1944,7 @@ async fn record_entity_self_wallet(
         ))),
         None,
     );
-    record_entity_call(active, entity_start_index, ordinal, &call).await
+    record_entity_call(active, entity_start_index, None, &call).await
 }
 
 async fn record_live_card_liveness(
@@ -1967,7 +1968,7 @@ async fn record_live_card_liveness(
         ))),
         None,
     );
-    record_entity_call(active, entity_start, ordinal, &call).await
+    record_entity_call(active, entity_start, Some(ordinal), &call).await
 }
 
 async fn finish_entity_boundary(
@@ -5196,6 +5197,51 @@ async fn entity_agent_config_uses_owner_component_declarations(
         }
     }
     Ok(())
+}
+
+async fn self_wallet(store: &mut Store<TestWorkerCtx>) -> anyhow::Result<Vec<WalletCard>> {
+    let cards = store
+        .run_concurrent(async |accessor| {
+            let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+            <HasSelf<DurableWorkerCtx<TestWorkerCtx>> as wallet::HostWithStore<TestWorkerCtx>>::self_wallet(&accessor)
+                .await
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(cards)
+}
+
+async fn self_version(
+    store: &mut Store<TestWorkerCtx>,
+) -> anyhow::Result<types::WalletVersionToken> {
+    let version = store
+        .run_concurrent(async |accessor| {
+            let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+            <HasSelf<DurableWorkerCtx<TestWorkerCtx>> as wallet::HostWithStore<TestWorkerCtx>>::self_version(&accessor)
+                .await
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(version)
+}
+
+async fn handle_card_id(
+    store: &mut Store<TestWorkerCtx>,
+    handle: &Resource<PermissionCardHandleRep>,
+) -> anyhow::Result<types::CardId> {
+    let rep = handle.rep();
+    let id = store
+        .run_concurrent(async move |accessor| {
+            let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+            <HasSelf<DurableWorkerCtx<TestWorkerCtx>> as types::HostWithStore<TestWorkerCtx>>::id(
+                &accessor,
+                Resource::new_borrow(rep),
+            )
+            .await
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(id)
 }
 
 fn wallet_card_handle(card: &WalletCard) -> &Resource<PermissionCardHandleRep> {

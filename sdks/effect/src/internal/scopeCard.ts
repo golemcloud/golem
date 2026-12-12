@@ -17,7 +17,7 @@ import type { PermissionCard as RawPermissionCard } from "golem:core/types@2.0.0
 // Scope cards never enter schema values, so only the bundle that contains
 // `Permissions` and the RPC clients sees them. The state stays module-local.
 const SCOPE_CARD_INTERNAL: unique symbol = Symbol("golem:scope-card internal capability")
-const states = new WeakMap<object, { raw: RawPermissionCard | undefined }>()
+const states = new WeakMap<object, { raw: RawPermissionCard | undefined; borrows: number }>()
 
 /** Guest-side carrier for an invocation-local scope-card resource. */
 export class GuestScopeCard {
@@ -27,7 +27,7 @@ export class GuestScopeCard {
     if (key !== SCOPE_CARD_INTERNAL) {
       throw new Error("scope cards are created only by the SDK")
     }
-    states.set(this, { raw })
+    states.set(this, { raw, borrows: 0 })
   }
 
   toJSON(): never {
@@ -48,10 +48,33 @@ export const peekScopeCard = (card: GuestScopeCard): RawPermissionCard | undefin
   return state.raw
 }
 
+/**
+ * Run `run` with the resource of a held scope card borrowed for a pending host call. The scope
+ * card cannot be released until the returned promise settles.
+ */
+export const borrowScopeCard = async <T>(
+  card: GuestScopeCard,
+  run: (raw: RawPermissionCard) => Promise<T>,
+): Promise<T> => {
+  const state = states.get(card)
+  if (state === undefined) throw new TypeError("not a scope card")
+  const raw = state.raw
+  if (raw === undefined) throw new Error("scope card has already been released")
+  state.borrows += 1
+  try {
+    return await run(raw)
+  } finally {
+    state.borrows -= 1
+  }
+}
+
 /** Detach the raw resource so the caller can drop it. */
 export const releaseScopeCard = (card: GuestScopeCard): RawPermissionCard | undefined => {
   const state = states.get(card)
   if (state === undefined) throw new TypeError("not a scope card")
+  if (state.borrows !== 0) {
+    throw new Error("scope card is borrowed by a pending host call and cannot be released")
+  }
   const raw = state.raw
   state.raw = undefined
   return raw

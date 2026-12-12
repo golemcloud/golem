@@ -109,10 +109,10 @@ const makeHost = (
   }
   const walletCards = walletKinds.map((kind) => ({ kind, card: fake(mint(emptyView())) }))
   const shape: PermissionsClientShape = {
-    id: (card) => cardId(fake(card).serial),
-    parents: (card) => fake(card).parents.map(cardId),
-    expiresAt: (card) => fake(card).expiresAt,
-    inspect: (card) => {
+    id: async (card) => cardId(fake(card).serial),
+    parents: async (card) => fake(card).parents.map(cardId),
+    expiresAt: async (card) => fake(card).expiresAt,
+    inspect: async (card) => {
       fail("inspect")
       events.push(`inspect:${fake(card).serial}`)
       return fake(card).view
@@ -161,12 +161,12 @@ const makeHost = (
       fail("revoke")
       return 3
     },
-    wallet: () =>
+    wallet: async () =>
       walletCards.map(({ kind, card }) => ({
         tag: kind,
         val: card as unknown as CoreTypes.PermissionCard,
       })),
-    walletVersion: () => ({ walletIdHash: new Uint8Array([1, 2]), generation: 5n }),
+    walletVersion: async () => ({ walletIdHash: new Uint8Array([1, 2]), generation: 5n }),
     install: (card, target) => {
       events.push(`install:${fake(card).serial}:${target.tag}`)
       recipients.push(target)
@@ -185,6 +185,7 @@ const makeHost = (
     events,
     recipients,
     failures,
+    shape,
     layer: Layer.succeed(PermissionsClient, PermissionsClient.of(shape)),
     serialOf: (card: CoreTypes.PermissionCard | undefined) =>
       card === undefined ? undefined : fake(card).serial,
@@ -325,6 +326,48 @@ describe("Permissions", () => {
       )
       expect(host.events).toEqual(["deriveScope:1", "drop:3"])
     }).pipe(Effect.provide(host.layer))
+  })
+
+  it.effect("keeps a card in place while an async host call borrows it", () => {
+    const host = makeHost()
+    let open!: () => void
+    const gate = new Promise<void>((resolve) => {
+      open = resolve
+    })
+    const layer = Layer.succeed(
+      PermissionsClient,
+      PermissionsClient.of({
+        ...host.shape,
+        id: async (card) => {
+          await gate
+          return host.shape.id(card)
+        },
+        expiresAt: async (card) => {
+          await gate
+          return host.shape.expiresAt(card)
+        },
+      }),
+    )
+    return Effect.gen(function* () {
+      const card = yield* Permissions.deriveFromWallet({})
+      const pending = yield* Effect.forkChild(Permissions.id(card))
+      yield* Effect.yieldNow
+      const blocked = failureOf(yield* Effect.exit(Permissions.revoke(card)))
+      expect(blocked).toBeInstanceOf(Permissions.PermissionsHostError)
+      expect(blocked.message).toContain("borrowed")
+      const [concrete] = yield* Permissions.wallet
+      const scope = yield* Permissions.deriveScope([cardOf(concrete, "Concrete")], {})
+      const pendingScope = yield* Effect.forkChild(Permissions.expiresAt(scope))
+      yield* Effect.yieldNow
+      const scopeBlocked = failureOf(yield* Effect.exit(Permissions.release(scope)))
+      expect(scopeBlocked).toBeInstanceOf(Permissions.PermissionsHostError)
+      open()
+      yield* Fiber.join(pending)
+      yield* Fiber.join(pendingScope)
+      expect(host.events.filter((event) => event.startsWith("revoke"))).toEqual([])
+      expect(yield* Permissions.revoke(card)).toBe(3)
+      yield* Permissions.release(scope)
+    }).pipe(Effect.provide(layer))
   })
 
   it.effect("moves the card before revoke, even when the host rejects the revocation", () => {

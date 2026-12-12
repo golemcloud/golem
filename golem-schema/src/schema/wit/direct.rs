@@ -1773,7 +1773,8 @@ resource!(
     GuestPermissionCardHandle,
     permission_card,
     PermissionCardHandle,
-    "permission-card"
+    "permission-card",
+    is_borrowed
 );
 
 impl WireSchema for GuestSecretHandle {

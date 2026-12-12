@@ -20,9 +20,9 @@ pub fn list_modules() -> Array[KernelModule]
 
 pub fn validate_grant(PatternGrant) -> Unit raise PermissionError
 
-pub fn wallet() -> Array[WalletCard]
+pub async fn wallet() -> Array[WalletCard]
 
-pub fn wallet_version() -> WalletVersionToken
+pub async fn wallet_version() -> WalletVersionToken
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -143,14 +143,14 @@ pub fn PermissionCard::append_wire(Self, @schema.WireEncoder) -> Int32 raise @sc
 pub fn PermissionCard::append_wire_type(@schema.WireTypeEncoder) -> Int32
 pub fn PermissionCard::derive_child(Self, Bounds, lifespan? : Lifespan) -> PersistentCard raise PermissionError
 pub fn PermissionCard::drop(Self) -> Unit
-pub fn PermissionCard::expires_at(Self) -> Timestamp?
+pub async fn PermissionCard::expires_at(Self) -> Timestamp?
 pub fn PermissionCard::from_result_payload(@schema_model.SchemaValue?) -> Self raise @schema.FromSchemaError
 pub fn PermissionCard::from_value(@schema_model.SchemaValue) -> Self raise @schema.FromSchemaError
-pub fn PermissionCard::id(Self) -> CardId
-pub fn PermissionCard::inspect(Self) -> CardView raise PermissionError
+pub async fn PermissionCard::id(Self) -> CardId
+pub async fn PermissionCard::inspect(Self) -> CardView
 pub fn PermissionCard::install(Self, Holder) -> Unit raise PermissionError
 pub fn PermissionCard::is_moved(Self) -> Bool
-pub fn PermissionCard::parents(Self) -> Array[CardId]
+pub async fn PermissionCard::parents(Self) -> Array[CardId]
 pub fn PermissionCard::read_result_payload(@schema.WireReader, Int32?) -> Self raise @schema.WireError
 pub fn PermissionCard::read_wire(@schema.WireReader, Int32) -> Self raise @schema.WireError
 pub fn PermissionCard::register_in(@schema_model.SchemaBuilder) -> @schema_model.SchemaType
@@ -170,12 +170,12 @@ pub enum PersistentCard {
 }
 pub fn PersistentCard::derive_child(Self, Bounds, lifespan? : Lifespan) -> Self raise PermissionError
 pub fn PersistentCard::drop(Self) -> Unit
-pub fn PersistentCard::expires_at(Self) -> Timestamp?
-pub fn PersistentCard::id(Self) -> CardId
-pub fn PersistentCard::inspect(Self) -> CardView raise PermissionError
+pub async fn PersistentCard::expires_at(Self) -> Timestamp?
+pub async fn PersistentCard::id(Self) -> CardId
+pub async fn PersistentCard::inspect(Self) -> CardView
 pub fn PersistentCard::install(Self, Holder) -> Unit raise PermissionError
 pub fn PersistentCard::is_moved(Self) -> Bool
-pub fn PersistentCard::parents(Self) -> Array[CardId]
+pub async fn PersistentCard::parents(Self) -> Array[CardId]
 pub fn PersistentCard::revoke(Self) -> UInt32 raise PermissionError
 
 pub struct PolymorphicPermissionCard {
@@ -187,14 +187,14 @@ pub fn PolymorphicPermissionCard::append_wire(Self, @schema.WireEncoder) -> Int3
 pub fn PolymorphicPermissionCard::append_wire_type(@schema.WireTypeEncoder) -> Int32
 pub fn PolymorphicPermissionCard::derive_child(Self, Bounds, lifespan? : Lifespan) -> PersistentCard raise PermissionError
 pub fn PolymorphicPermissionCard::drop(Self) -> Unit
-pub fn PolymorphicPermissionCard::expires_at(Self) -> Timestamp?
+pub async fn PolymorphicPermissionCard::expires_at(Self) -> Timestamp?
 pub fn PolymorphicPermissionCard::from_result_payload(@schema_model.SchemaValue?) -> Self raise @schema.FromSchemaError
 pub fn PolymorphicPermissionCard::from_value(@schema_model.SchemaValue) -> Self raise @schema.FromSchemaError
-pub fn PolymorphicPermissionCard::id(Self) -> CardId
-pub fn PolymorphicPermissionCard::inspect(Self) -> CardView raise PermissionError
+pub async fn PolymorphicPermissionCard::id(Self) -> CardId
+pub async fn PolymorphicPermissionCard::inspect(Self) -> CardView
 pub fn PolymorphicPermissionCard::install(Self, Holder) -> Unit raise PermissionError
 pub fn PolymorphicPermissionCard::is_moved(Self) -> Bool
-pub fn PolymorphicPermissionCard::parents(Self) -> Array[CardId]
+pub async fn PolymorphicPermissionCard::parents(Self) -> Array[CardId]
 pub fn PolymorphicPermissionCard::read_result_payload(@schema.WireReader, Int32?) -> Self raise @schema.WireError
 pub fn PolymorphicPermissionCard::read_wire(@schema.WireReader, Int32) -> Self raise @schema.WireError
 pub fn PolymorphicPermissionCard::register_in(@schema_model.SchemaBuilder) -> @schema_model.SchemaType
@@ -212,11 +212,11 @@ pub struct ScopeCard {
   handle : @permission_card.ScopeCardHandle
 }
 pub fn ScopeCard::drop(Self) -> Unit
-pub fn ScopeCard::expires_at(Self) -> Timestamp?
-pub fn ScopeCard::id(Self) -> CardId
-pub fn ScopeCard::inspect(Self) -> CardView raise PermissionError
+pub async fn ScopeCard::expires_at(Self) -> Timestamp?
+pub async fn ScopeCard::id(Self) -> CardId
+pub async fn ScopeCard::inspect(Self) -> CardView
 pub fn ScopeCard::is_moved(Self) -> Bool
-pub fn ScopeCard::parents(Self) -> Array[CardId]
+pub async fn ScopeCard::parents(Self) -> Array[CardId]
 
 #derive(Compare, Eq, @debug.Debug)
 pub(all) struct Timestamp {
