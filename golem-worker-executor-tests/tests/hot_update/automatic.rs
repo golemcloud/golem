@@ -158,6 +158,101 @@ async fn auto_update_on_idle(
     Ok(())
 }
 
+/// An `UpdateTest` agent that is `Idle` and not loaded by `executor`, with a requested automatic
+/// update to `target_revision`.
+struct UnloadedIdleUpdate {
+    executor: TestWorkerExecutor,
+    worker_id: OwnedAgentId,
+    target_revision: ComponentRevision,
+}
+
+/// Starts an `UpdateTest` agent that is `Idle` after an invocation of `f3`, which v2 replays,
+/// restarts the executor so the agent is not loaded, and requests an automatic update of the
+/// agent to v2.
+async fn request_update_of_unloaded_idle_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    agent_update_v1: &PrecompiledComponent,
+    disable_wakeup: bool,
+) -> anyhow::Result<UnloadedIdleUpdate> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
+    let agent_id = agent_key!("UpdateTest");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "f3", data_value!())
+        .await?;
+    let updated_component = executor.update_component(&component.id, V2).await?;
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        executor.get_worker_metadata(&worker_id).await?.status,
+        AgentStatus::Idle,
+        "the restarted executor does not load the idle agent"
+    );
+    executor
+        .auto_update_worker(&worker_id, updated_component.revision, disable_wakeup)
+        .await?;
+    Ok(UnloadedIdleUpdate {
+        executor,
+        worker_id,
+        target_revision: updated_component.revision,
+    })
+}
+
+/// An automatic update of an idle agent that the executor has not loaded starts the agent and
+/// completes without another request.
+#[test]
+#[timeout("120s")]
+async fn auto_update_on_unloaded_idle_agent_completes_without_an_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let UnloadedIdleUpdate {
+        executor,
+        worker_id,
+        target_revision,
+    } = request_update_of_unloaded_idle_agent(last_unique_id, deps, agent_update_v1, false).await?;
+
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, ONE_SUCCEEDED, SETTLE_TIMEOUT)
+        .await?;
+
+    assert_eq!(metadata.component_revision, target_revision);
+    Ok(())
+}
+
+/// With `disable_wakeup`, an automatic update of an idle agent that the executor has not loaded
+/// stays pending and does not start the agent.
+#[test]
+#[timeout("120s")]
+async fn auto_update_with_disable_wakeup_keeps_unloaded_idle_agent_pending(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let UnloadedIdleUpdate {
+        executor,
+        worker_id,
+        target_revision,
+    } = request_update_of_unloaded_idle_agent(last_unique_id, deps, agent_update_v1, true).await?;
+
+    tokio::time::sleep(NO_WAKEUP_WINDOW).await;
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+
+    assert_eq!(UpdateCounts::of(&metadata), ONE_PENDING);
+    assert_ne!(metadata.component_revision, target_revision);
+    Ok(())
+}
+
 /// The `/writes` route of `UpdateTest.http_write`. It answers every request and records its body.
 struct WriteServer {
     server: LocalHttpServer,

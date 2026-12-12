@@ -487,6 +487,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         debug!("Enqueued update for running worker");
                         worker.set_interrupting(InterruptKind::Restart).await?;
                         debug!("Interrupted running worker for update");
+                        // The folded status of an agent that is not loaded can be `Idle`, and
+                        // then no invocation loop consumes the restart. Starting it does; the
+                        // start of a loaded agent only wakes its loop.
+                        if !disable_wakeup {
+                            Self::activate_admitted_update(worker, update_attempt_index).await?;
+                        }
                     }
                     UpdateDecision::Ignore => unreachable!(),
                 }
