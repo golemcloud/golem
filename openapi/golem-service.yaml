@@ -1202,6 +1202,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
