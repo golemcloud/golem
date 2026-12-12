@@ -16,7 +16,7 @@ const layer: Layer.Layer<QuotaClient> = Layer.succeed(
     newToken: (resourceName, expectedUse) =>
       Object.freeze({ resourceName, expectedUse }) as unknown as RawQuotaToken,
     reserve: () => ({}) as never,
-    commit: () => undefined,
+    commit: async () => undefined,
     split: (_token) => Object.freeze({}) as RawQuotaToken,
     merge: () => undefined,
   }),

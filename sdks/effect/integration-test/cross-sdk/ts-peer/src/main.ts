@@ -372,10 +372,10 @@ TsPeer.implement({
     async quotaThroughEffect({ tenant }) {
       const token = acquireQuotaToken("cross-sdk-quota", 2n)
       const returned = await EffectFixture.upsert(tenant).reserveForwardedQuota(token)
-      returned.reserve(1n).unwrap().commit(1n)
+      await (await returned.reserve(1n)).unwrap().commit(1n)
       let oldRejected = false
       try {
-        token.reserve(0n)
+        await token.reserve(0n)
       } catch {
         oldRejected = true
       }

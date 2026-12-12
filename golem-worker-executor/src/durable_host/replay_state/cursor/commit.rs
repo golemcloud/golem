@@ -1,4 +1,6 @@
 use super::*;
+use crate::durable_host::quota::types::ReplayedQuotaCredit;
+use crate::services::oplog::{OplogReadError, OplogReadSource};
 
 pub(in crate::durable_host::replay_state) fn is_auto_skippable_hint(entry: &OplogEntry) -> bool {
     entry.is_hint()
@@ -9,6 +11,70 @@ pub(in crate::durable_host::replay_state) fn is_auto_skippable_hint(entry: &Oplo
 }
 
 impl CursorTx<'_> {
+    async fn apply_quota_end(
+        &mut self,
+        read_idx: OplogIndex,
+        entry: &OplogEntry,
+    ) -> Result<(), WorkerExecutorError> {
+        let Some(start) = terminal_start_index(entry) else {
+            return Ok(());
+        };
+        let Some(record) = self.st.quota_starts.get(&start) else {
+            return Ok(());
+        };
+        let retained = self.retaining_for == Some((start, read_idx));
+        if let OplogEntry::End { response, .. } = entry
+            && (retained || self.st.starts.owns_terminal(start, read_idx))
+            && !self.is_orphan_terminal(entry)
+            && !self.is_custom_subtree_descendant(start)
+        {
+            let agent = &self.cursor.owned_agent_id.agent_id;
+            let corrupt = |index, detail| {
+                WorkerExecutorError::from(UnreadableOplog::new(
+                    agent,
+                    OplogReadError::corruption(
+                        OplogReadSource::Other("quota call"),
+                        format!("oplog index {index}: {detail}"),
+                    ),
+                ))
+            };
+            let OplogEntry::Start {
+                function_name,
+                request: Some(request),
+                ..
+            } = record
+            else {
+                return Err(corrupt(start, "missing quota request".into()));
+            };
+            let response = response
+                .as_ref()
+                .ok_or_else(|| corrupt(read_idx, "missing quota response".into()))?;
+            let oplog = &self.cursor.oplog;
+            let request = oplog
+                .download_payload_classified(request.clone())
+                .await
+                .map_err(|error| {
+                    UnreadableOplog::of_payload(agent, "quota request", start, error)
+                })?;
+            let response = oplog
+                .download_payload_classified(response.clone())
+                .await
+                .map_err(|error| {
+                    UnreadableOplog::of_payload(agent, "quota response", read_idx, error)
+                })?;
+            let credit = ReplayedQuotaCredit::from_end(function_name, request, response)
+                .map_err(|detail| corrupt(read_idx, detail))?;
+            if let Some(credit) = credit
+                && credit.token.is_some()
+            {
+                self.cursor.quota_credit.lock().unwrap().apply(credit)?;
+                self.st.last_quota_credit_end = Some(read_idx);
+            }
+        }
+        self.st.quota_starts.remove(&start);
+        Ok(())
+    }
+
     /// Commits a just-read entry: apply its commit-only side effects, publish the cursor advance,
     /// skip any trailing hint entries, advance the non-hint marker, route it to the concurrent
     /// resolver, and mark that cursor progress should be signalled once the lock is released.
@@ -301,6 +367,19 @@ impl CursorTx<'_> {
         read_idx: OplogIndex,
         oplog_entry: &OplogEntry,
     ) -> Result<(), WorkerExecutorError> {
+        self.apply_quota_end(read_idx, oplog_entry).await?;
+        if matches!(
+            oplog_entry,
+            OplogEntry::Start {
+                function_name: HostFunctionName::GolemQuotaTokenReserve
+                    | HostFunctionName::GolemQuotaReservationCommit
+                    | HostFunctionName::GolemQuotaTokenSplit
+                    | HostFunctionName::GolemQuotaTokenMerge,
+                ..
+            }
+        ) {
+            self.st.quota_starts.insert(read_idx, oplog_entry.clone());
+        }
         if let Some(wallet) = &self.cursor.wallet {
             if let Some(parent) = oplog_entry.entity_parent_start_index() {
                 wallet.capture_entity_prefix(parent);

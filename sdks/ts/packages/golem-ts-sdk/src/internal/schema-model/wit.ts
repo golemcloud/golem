@@ -61,7 +61,7 @@ import {
   assertGuestQuotaTokenHandleCanLiftFromWire,
   GuestQuotaTokenHandle,
   liftGuestQuotaTokenHandleFromWire,
-  peekGuestQuotaTokenHandle,
+  peekGuestQuotaTokenHandleForTransfer,
   takeGuestQuotaTokenHandle,
   takeGuestQuotaTokenHandleToWire,
 } from './quotaTokenHandle';
@@ -673,7 +673,7 @@ export function assertSchemaValueRepresentable(
       // Peek the underlying owned resource without consuming it, so two
       // distinct holders wrapping the same raw resource are also rejected, not
       // only the same holder used twice.
-      const raw = peekGuestQuotaTokenHandle(QUOTA_INTERNAL, v.handle);
+      const raw = peekGuestQuotaTokenHandleForTransfer(QUOTA_INTERNAL, v.handle);
       if (raw === undefined) {
         throw new SchemaEncodeError(
           'quota-token handle was already transferred; an owned quota-token can only be sent once',

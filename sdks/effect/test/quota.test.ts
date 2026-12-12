@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest"
-import { Effect, Exit, Fiber, Layer } from "effect"
+import { Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import type { QuotaToken as RawQuotaToken } from "golem:core/types@2.0.0"
 import * as Quota from "../src/Quota.js"
 import { QuotaClient } from "../src/host/QuotaClient.js"
@@ -23,13 +23,13 @@ const fake = QuotaClient.of({
     events.push({ tag: "construct", resourceName, expectedUse })
     return { resourceName, expectedUse } as Raw
   },
-  reserve: (token, amount) => {
+  reserve: async (token, amount) => {
     if (reserveFailure !== undefined) throw reserveFailure
     const raw = token as Raw
     events.push({ tag: "reserve", resourceName: raw.resourceName, amount })
     return { token: raw, amount, consumed: false } as never
   },
-  commit: (value, used) => {
+  commit: async (value, used) => {
     const r = value as unknown as RawReservation
     if (r.consumed) throw new Error("already consumed")
     r.consumed = true
@@ -167,6 +167,46 @@ describe("Quota — operational API", () => {
     }).pipe(Effect.provide(QuotaTestLive)),
   )
 
+  it.effect(
+    "interrupting an in-flight reserve aborts the host wait without consuming the token",
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>()
+        const codec = yield* compile(Quota.QuotaTokenSchema)
+        const token = yield* Quota.acquireQuotaToken("api-calls", 1n)
+        let aborted = false
+        const layer = Layer.succeed(
+          QuotaClient,
+          QuotaClient.of({
+            ...fake,
+            reserve: (_token, _amount, signal) =>
+              new Promise((_, reject) => {
+                signal.addEventListener(
+                  "abort",
+                  () => {
+                    aborted = true
+                    reject(signal.reason)
+                  },
+                  { once: true },
+                )
+                Effect.runSync(Deferred.succeed(started, undefined))
+              }),
+          }),
+        )
+        const fiber = yield* Effect.forkChild(
+          Effect.scoped(Quota.reserve(token, 1n)).pipe(Effect.provide(layer)),
+        )
+        yield* Deferred.await(started)
+        const child = yield* Quota.split(token, 1n)
+        yield* Quota.merge(token, child)
+        expect(Exit.isFailure(yield* Effect.exit(codec.encode(token)))).toBe(true)
+        yield* Fiber.interrupt(fiber)
+        expect(aborted).toBe(true)
+        expect((yield* codec.encode(token)).valueNodes[0]?.tag).toBe("quota-token-handle")
+        expect(events.some((event) => event.tag === "commit")).toBe(false)
+      }).pipe(Effect.provide(QuotaTestLive)),
+  )
+
   it.live("withReservation commits 0 on body interruption", () =>
     Effect.gen(function* () {
       let bodyEntered = false
@@ -244,6 +284,71 @@ describe("Quota — operational API", () => {
       if (commits[0].tag !== "commit") throw new Error("unreachable")
       expect(commits[0].used).toBe(0n)
     }).pipe(Effect.provide(QuotaTestLive)),
+  )
+
+  it.effect("a rejected explicit commit is not repeated when its scope closes", () =>
+    Effect.gen(function* () {
+      const used: bigint[] = []
+      const host = QuotaClient.of({
+        ...fake,
+        commit: async (_reservation, amount) => {
+          used.push(amount)
+          throw new Error("settlement failed")
+        },
+      })
+      const exit = yield* Effect.exit(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const token = yield* Quota.acquireQuotaToken("api-calls", 1n)
+            const reservation = yield* Quota.reserve(token, 10n)
+            yield* Quota.commit(reservation, 7n)
+          }),
+        ).pipe(Effect.provideService(QuotaClient, host)),
+      )
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) expect(JSON.stringify(exit.cause)).toMatch(/settlement failed/)
+      expect(used).toEqual([7n])
+    }),
+  )
+
+  it.effect("interrupting an explicit commit aborts it without a second zero commit", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>()
+      const used: bigint[] = []
+      let aborted = false
+      const host = QuotaClient.of({
+        ...fake,
+        commit: (_reservation, amount, signal) => {
+          used.push(amount)
+          return new Promise((_, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                aborted = true
+                reject(signal.reason)
+              },
+              { once: true },
+            )
+            Effect.runSync(Deferred.succeed(started, undefined))
+          })
+        },
+      })
+      const fiber = yield* Effect.forkChild(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const token = yield* Quota.acquireQuotaToken("api-calls", 1n)
+            const reservation = yield* Quota.reserve(token, 10n)
+            yield* Quota.commit(reservation, 7n)
+          }),
+        ).pipe(Effect.provideService(QuotaClient, host)),
+      )
+      yield* Deferred.await(started)
+      yield* Fiber.interrupt(fiber)
+      const exit = yield* Fiber.await(fiber)
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(aborted).toBe(true)
+      expect(used).toEqual([7n])
+    }),
   )
 
   it.effect("commit twice on the same reservation fails with QuotaHostError", () =>

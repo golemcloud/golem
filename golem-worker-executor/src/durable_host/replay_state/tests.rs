@@ -19709,3 +19709,101 @@ async fn a_scan_that_ends_at_index_0_reads_nothing() {
         "a scan with no index before its end reads no entry"
     );
 }
+
+#[test]
+#[test_r::timeout("30s")]
+async fn quota_credit_follows_retained_end_order_before_and_after_materialization() {
+    use crate::durable_host::quota::types::QuotaTokenEntry;
+    use golem_common::model::oplog::payload::{
+        HostRequestQuotaReserveRequest, HostResponseQuotaReserveResult, QuotaTokenId,
+    };
+    use golem_common::model::quota::{Reservation, ReserveResult, ResourceName};
+
+    for late in [false, true] {
+        let id = QuotaTokenId::CreatedAt(OplogIndex::from_u64(91));
+        let start = |amount| OplogEntry::Start {
+            timestamp: Timestamp::now_utc(),
+            parent_start_index: None,
+            function_name: HostFunctionName::GolemQuotaTokenReserve,
+            invocation_id: None,
+            observational_owner: None,
+            request: Some(OplogPayload::Inline(Box::new(
+                HostRequest::QuotaReserveRequest(HostRequestQuotaReserveRequest {
+                    token: Some(id),
+                    amount,
+                }),
+            ))),
+            durable_function_type: DurableFunctionType::WriteRemote,
+            span_started: None,
+            denial: None,
+        };
+        let end = |start_index, credit_after, seconds| OplogEntry::End {
+            timestamp: Timestamp::now_utc(),
+            start_index: OplogIndex::from_u64(start_index),
+            response: Some(OplogPayload::Inline(Box::new(
+                HostResponse::QuotaReserveResult(HostResponseQuotaReserveResult {
+                    result: ReserveResult::Ok(Reservation::Unlimited),
+                    credit_after,
+                    credit_at_seconds: seconds,
+                    credit_at_nanos: 0,
+                }),
+            ))),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        };
+        let rs = replay_state_over(vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            start_now(),
+            start(3),
+            start(5),
+            end(4, 29, 9),
+            end(3, 7, 8),
+            end_for(2, 42),
+        ])
+        .await;
+        let token = Arc::new(std::sync::Mutex::new(QuotaTokenEntry::pending(
+            EnvironmentId::new(),
+            ResourceName("calls".into()),
+            71,
+            0,
+            jiff::Timestamp::UNIX_EPOCH,
+        )));
+        if !late {
+            rs.register_quota_token(id, &token).unwrap();
+        }
+        let clock = rs
+            .claim_concurrent_start(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+            )
+            .await
+            .unwrap();
+        rs.await_resolution(clock).await.unwrap();
+        if late {
+            rs.register_quota_token(id, &token).unwrap();
+        }
+        assert_eq!(token.lock().unwrap().last_credit(), 7);
+        assert_eq!(
+            *token.lock().unwrap().last_credit_at(),
+            jiff::Timestamp::from_second(8).unwrap()
+        );
+        for _ in 0..2 {
+            let reserve = rs
+                .claim_concurrent_start(
+                    &HostFunctionName::GolemQuotaTokenReserve,
+                    &DurableFunctionType::WriteRemote,
+                )
+                .await
+                .unwrap();
+            rs.await_resolution(reserve).await.unwrap();
+            assert_eq!(
+                token.lock().unwrap().last_credit(),
+                7,
+                "late adoption must not apply the End twice"
+            );
+        }
+    }
+}

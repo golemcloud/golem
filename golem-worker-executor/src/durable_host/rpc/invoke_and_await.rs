@@ -48,7 +48,7 @@ use golem_common::model::oplog::host_functions::GolemRpcWasmRpcInvokeAndAwaitRes
 use golem_common::model::oplog::payload::denied;
 use golem_common::model::oplog::payload::types::RecordedRpcResult;
 use golem_common::model::oplog::types::SerializableRpcError;
-use golem_common::model::{AgentFingerprint, OwnedAgentId, OwnedInvocationId};
+use golem_common::model::{AgentFingerprint, OplogIndex, OwnedAgentId, OwnedInvocationId};
 use golem_common::schema::schema_value::SchemaValue;
 use golem_schema::schema::wit::PermissionCardHandleRep;
 use golem_schema::schema::wit::wire as core_wire;
@@ -82,11 +82,12 @@ pub async fn invoke_and_await<U: Send + 'static, Ctx: WorkerCtx>(
             denial,
         } => {
             let outcome = complete_denied(accessor, handle, span_id, denial).await?;
-            deliver(accessor, outcome).await
+            deliver(accessor, outcome, None).await
         }
         RpcCallOpening::Open { handle, call } => {
+            let call_start = handle.is_persisted().then(|| handle.start_index());
             let outcome = resolve(accessor, handle, call, &this).await?;
-            deliver(accessor, outcome).await
+            deliver(accessor, outcome, call_start).await
         }
     }
 }
@@ -445,6 +446,7 @@ async fn resolve_result(
 async fn deliver<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     outcome: CallOutcome,
+    call_start: Option<OplogIndex>,
 ) -> anyhow::Result<Result<InvocationResultWithMetadata, RpcError>> {
     let CallOutcome {
         result,
@@ -453,18 +455,20 @@ async fn deliver<U: Send + 'static, Ctx: WorkerCtx>(
         span_id,
     } = outcome;
     deliver_rpc_result(accessor, delivery, Some(&span_id), |ctx| {
-        Ok(match invoke_and_await_response_to_wire(result, ctx)? {
-            Ok(result) => {
-                let final_id = final_id.ok_or_else(|| {
-                    anyhow::anyhow!("a successful RPC result has no final invocation identity")
-                })?;
-                Ok(InvocationResultWithMetadata {
-                    metadata: invocation_metadata(&final_id)?,
-                    result,
-                })
-            }
-            Err(error) => Err(error),
-        })
+        Ok(
+            match invoke_and_await_response_to_wire(result, ctx, call_start)? {
+                Ok(result) => {
+                    let final_id = final_id.ok_or_else(|| {
+                        anyhow::anyhow!("a successful RPC result has no final invocation identity")
+                    })?;
+                    Ok(InvocationResultWithMetadata {
+                        metadata: invocation_metadata(&final_id)?,
+                        result,
+                    })
+                }
+                Err(error) => Err(error),
+            },
+        )
     })
     .await
 }

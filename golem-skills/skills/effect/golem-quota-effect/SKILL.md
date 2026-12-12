@@ -168,7 +168,7 @@ const result = yield* Effect.scoped(
 
 Committing less than the reserved amount returns unused capacity. Committing more records debt
 against the token. If the scope closes before an explicit commit, the SDK performs a best-effort
-`commit(0n)`; a successful explicit commit makes that finalizer a no-op.
+async `commit(0n)` and waits for it. Starting an explicit commit consumes the reservation, even if that commit later fails or is interrupted; the finalizer must not commit it again. Cancellation before host terminal acceptance publishes no refund or debt. After acceptance, the host completes accounting even when the caller discards the result.
 
 ## 5. Split Tokens Across Agent RPC
 

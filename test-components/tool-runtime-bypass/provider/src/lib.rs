@@ -126,7 +126,8 @@ fn evidence(claimed_principal: String, actual_principal: String, label: String) 
     quota
         .reserve(3)
         .expect("calling owner quota reservation")
-        .commit(2);
+        .commit(2)
+        .await;
     ChainEvidence {
         claimed_principal,
         actual_principal,

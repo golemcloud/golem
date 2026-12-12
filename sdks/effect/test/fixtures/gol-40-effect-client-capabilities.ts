@@ -25,7 +25,9 @@ export const quotaLayer = Layer.succeed(
       quotaEvents.push(`reserve:${(token as RawQuota).resourceName}:${amount}`)
       return { token, amount } as never
     },
-    commit: (_reservation, used) => quotaEvents.push(`commit:${used}`),
+    commit: async (_reservation, used) => {
+      quotaEvents.push(`commit:${used}`)
+    },
     split: () => {
       throw new Error("unexpected split")
     },

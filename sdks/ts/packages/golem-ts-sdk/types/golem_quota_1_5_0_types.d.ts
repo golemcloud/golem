@@ -17,12 +17,12 @@ declare module 'golem:quota/types@1.5.0' {
   export function newToken(resourceName: string, expectedUse: bigint): QuotaToken;
   /**
    * Reserve `amount` units from the token's local allocation.
-   * Blocks internally until capacity is available or the resource's
+   * Waits asynchronously until capacity is available or the resource's
    * enforcement action fires.  Returns a `reservation` handle that
-   * must be committed (or dropped) to release unused capacity.
+   * must be committed with actual usage to release unused capacity.
    * @throws FailedReservation
    */
-  export function reserve(token: QuotaToken, amount: bigint): Reservation;
+  export function reserve(token: QuotaToken, amount: bigint): Promise<Reservation>;
   /**
    * Split off a child token with `child-expected-use` units from `token`.
    * The parent's `expected-use` is reduced by `child-expected-use`.
@@ -44,7 +44,7 @@ declare module 'golem:quota/types@1.5.0' {
      * If `used` > reserved  — the excess is deducted from the token's
      *                          remaining allocation as "debt".
      */
-    static commit(this_: Reservation, used: bigint): void;
+    static commit(this_: Reservation, used: bigint): Promise<void>;
   }
   export type QuotaToken = golemCore200Types.QuotaToken;
   /**

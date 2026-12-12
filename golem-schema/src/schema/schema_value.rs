@@ -356,6 +356,9 @@ pub struct QuotaTokenValuePayload {
     pub expected_use: u64,
     pub last_credit: i64,
     pub last_credit_at: Timestamp,
+    /// Successor identity for an affine local transfer. A durable receiving
+    /// observation supplies its own identity instead of reusing this one.
+    pub transfer_id: Option<uuid::Uuid>,
 }
 
 /// Capability value: the trusted internal/persistent representation of a

@@ -2447,6 +2447,20 @@ uniqueness. A replacement marker for a retained `End` then survives the next rec
 two visible markers for one `Start` remain corruption. Remote-transaction
 outcome cuts are still rejected. Test: `reverted_completion_marker_can_be_replaced_and_reconstructed`.
 
+### Quota reserve publication and reconstruction
+
+`golem:quota/types.reserve` is an async accessor import (`durable_host/quota/mod.rs`). Its capacity wait holds neither Store access nor the token terminal gate, so a sibling task or invocation can refund an existing reservation on the same token. A pending SDK borrow prevents destructive transfer, not receiver-side split or merge. Publication takes the terminal gate and debits current credit, not the credit snapshot captured before the wait.
+
+`reservation.commit` is also an async accessor import. It consumes the reservation and retains its token while preparing a `QuotaSettlement`. Preparation changes no shared refund or debt; publication applies it only after the End storage acknowledgement. Before terminal acceptance, cancellation abandons the settlement. After acceptance, the coordinator owns accounting even if the guest discards the result. Raw reservation drop leaves the full reservation charged and only deletes the resident handle.
+
+Reserve and commit drain and capture terminal context through `prepare_effect_completion` before acquiring the token gate. `complete_prepared_effect` must not use the Store until publication or abandonment releases the gate. A synchronous split or merge can hold the Store while waiting for that same gate; reacquiring the Store before publication would deadlock. Scope finishing and guest delivery happen after the coordinator receipt.
+
+The allocator's `QuotaGrant` stays refundable until the owned End coordinator establishes persistence. A failed acknowledgement does not prove absence: quota completion first settles admitted writes, then reads the outer oplog service under the original fingerprint. A matching End publishes the original single-use grant or settlement; definite absence abandons it. A settled ephemeral prefix may end before its unpersisted Start. Missing interior history, identity changes and conflicting terminals are not absence. Reads use the finite indexed-storage retry budget; an unresolved outcome fails the process without unwinding and refunding indeterminate capacity. Tool/custom completion callers do not opt into this quota reconciliation.
+
+Caller cancellation does not cancel an accepted writer: a successfully persisted reservation remains charged even if its result is discarded. `QuotaGrantDelivery` then keeps the funding lease alive and prevents renewal until actual Wasmtime consumption, discard or Store teardown. Construct the reservation resource after accessor delivery admission and before arming the observer; a host-local guard that ends when the host future returns does not protect guest delivery. Token drop deletes its table entry without waiting for publication; the coordinator retains the token state it needs.
+
+Quota replay applies absolute credit in physical retained End order, including unclaimed terminals and tokens materialized later. Do not apply credit in host-resumption order or infer order from timestamps. Split and merge record operand identities and outcomes. Received tokens use durable observation identities; deterministic successor lineage is only for genuinely unbacked single-consumer local transfers. Backed observations override payload lineage, and a later local successor derives from that immediate materialized identity. Re-observing one persisted result must not alias the resulting tokens. Owners: `durable_host/quota/types.rs`, `replay_state/cursor/commit.rs`, `stream_transport.rs`. Runtime regressions: `tests/non_serial.rs` covers sibling refunds and local-transfer/split-merge reconstruction.
+
 ## Replay cursor, claims and strictness
 
 `ReplayCursor` (`replay_state/cursor.rs`) is the single chokepoint: `try_get_oplog_entry` reads

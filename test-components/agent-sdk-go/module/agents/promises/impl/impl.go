@@ -43,4 +43,20 @@ func init() {
 		}
 		return golem.CompletePromise(p.ID(), in.Value)
 	})
+	agent.Handle(promises.QuotaOverlap, func(ctx *golem.Context[state], in promises.QuotaOverlapIn) bool {
+		p := ctx.State.created[uint64(in.OplogIdx)]
+		if p == nil {
+			panic(fmt.Errorf("no promise created with oplog index %d", in.OplogIdx))
+		}
+		token := golem.NewQuotaToken(in.Resource, 1)
+		held := golem.Must(token.Reserve(1))
+		reserved := make(chan *golem.Reservation, 1)
+		go func() {
+			reserved <- golem.Must(token.Reserve(1))
+		}()
+		p.MustAwait()
+		held.Commit(0)
+		(<-reserved).Commit(1)
+		return true
+	})
 }

@@ -313,7 +313,7 @@ mod tests {
                 });
                 assert!(matches!(
                     input.receive_value(None).await.unwrap(),
-                    Some(DurableInputEvent::Item(SchemaValue::U8(1)))
+                    Some(DurableInputEvent::Item(SchemaValue::U8(1), ..))
                 ));
                 assert!(matches!(
                     completion.try_recv(),

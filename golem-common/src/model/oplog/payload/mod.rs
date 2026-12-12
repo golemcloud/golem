@@ -31,7 +31,7 @@ use crate::model::agent::{ResolvedRevert, RevertWorkerTarget};
 use crate::model::agent_secret::AgentSecretRevision;
 use crate::model::card::ScopeCard;
 use crate::model::component::ComponentRevision;
-use crate::model::durable_stream::StreamInvocationId;
+use crate::model::durable_stream::{LocalStreamReaderId, StreamInvocationId};
 use crate::model::entity::{EntityCallMode, ToolInputDecodeFailure};
 use crate::model::environment::EnvironmentId;
 use crate::model::oplog::payload::external_durable_stream::{
@@ -107,6 +107,65 @@ impl From<&crate::model::agent::RegisteredAgentType> for RpcAgentTypeReference {
             implemented_by: registered.implemented_by.clone(),
         }
     }
+}
+
+/// Identifies a quota token in the oplog of the worker that holds it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+pub enum QuotaTokenId {
+    CreatedAt(OplogIndex),
+    LocalTransfer(uuid::Uuid),
+    InvocationInput {
+        invocation_start: OplogIndex,
+        ordinal: u64,
+    },
+    RpcReply {
+        call_start: OplogIndex,
+        ordinal: u64,
+    },
+    ToolReply {
+        call_start: OplogIndex,
+        response_slot: u64,
+        ordinal: u64,
+    },
+    EntityInput {
+        entity_start: OplogIndex,
+        ordinal: u64,
+    },
+    MiddlewareParameters {
+        entity_start: OplogIndex,
+        ordinal: u64,
+    },
+    StreamItem {
+        reader: LocalStreamReaderId,
+        read_ordinal: u64,
+        ordinal: u64,
+    },
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+pub struct QuotaSplitCredit {
+    pub parent_expected_use: u64,
+    pub parent_credit: i64,
+    pub child_credit: i64,
+    pub credit_at_seconds: i64,
+    pub credit_at_nanos: i32,
 }
 
 oplog_payload! {
@@ -299,10 +358,21 @@ oplog_payload! {
             expected_use: u64,
         },
         QuotaReserveRequest {
+            token: Option<QuotaTokenId>,
             amount: u64,
         },
         QuotaCommitRequest {
+            token: Option<QuotaTokenId>,
+            reserve_start: OplogIndex,
             used: u64,
+        },
+        QuotaSplitRequest {
+            parent: Option<QuotaTokenId>,
+            child_expected_use: u64,
+        },
+        QuotaMergeRequest {
+            survivor: Option<QuotaTokenId>,
+            other: Option<QuotaTokenId>,
         },
         PermissionCardDerive {
             card: Vec<u8>,
@@ -710,8 +780,8 @@ oplog_payload! {
         /// Credit value is always 0 on a fresh acquire, but the timestamp is the
         /// starting point for credit accrual and must be restored on replay.
         QuotaTokenAcquired {
-            /// Unix timestamp in milliseconds at which the acquire took place.
-            credit_at_ms: i64,
+            credit_at_seconds: i64,
+            credit_at_nanos: i32,
         },
         /// Persisted when reserve is called.
         QuotaReserveResult {
@@ -719,15 +789,24 @@ oplog_payload! {
             result: crate::model::quota::ReserveResult,
             /// Credit value on the LeaseInterest after this reserve (for replay).
             credit_after: i64,
-            /// Unix timestamp in milliseconds when credit_after was recorded.
-            credit_after_at_ms: i64,
+            credit_at_seconds: i64,
+            credit_at_nanos: i32,
         },
         /// Persisted when commit is called.
         QuotaCommitResult {
             /// Credit value on the LeaseInterest after this commit (for replay).
             credit_after: i64,
-            /// Unix timestamp in milliseconds when credit_after was recorded.
-            credit_after_at_ms: i64,
+            credit_at_seconds: i64,
+            credit_at_nanos: i32,
+        },
+        QuotaSplitResult {
+            result: Result<QuotaSplitCredit, u64>,
+        },
+        QuotaMergeResult {
+            expected_use: u64,
+            credit: i64,
+            credit_at_seconds: i64,
+            credit_at_nanos: i32,
         },
         PermissionCardDerived {
             result: Result<Vec<u8>, PermissionCardDeriveError>,
@@ -1120,6 +1199,8 @@ pub mod host_functions {
         (GolemQuotaTokenNew => "golem::quota::quota-token", "[constructor]quota-token", QuotaTokenRequest, QuotaTokenAcquired),
         (GolemQuotaTokenReserve => "golem::quota::quota-token", "reserve", QuotaReserveRequest, QuotaReserveResult),
         (GolemQuotaReservationCommit => "golem::quota::reservation", "commit", QuotaCommitRequest, QuotaCommitResult),
+        (GolemQuotaTokenSplit => "golem::quota::quota-token", "split", QuotaSplitRequest, QuotaSplitResult),
+        (GolemQuotaTokenMerge => "golem::quota::quota-token", "merge", QuotaMergeRequest, QuotaMergeResult),
         (GolemApiRetryGetRetryPolicies => "golem::api::retry", "get_retry_policies", NoInput, GolemRetryPolicies),
         (GolemApiRetryGetRetryPolicyByName => "golem::api::retry", "get_retry_policy_by_name", GolemRetryPolicyByName, GolemRetryNamedPolicy),
         (GolemApiRetryResolveRetryPolicy => "golem::api::retry", "resolve_retry_policy", GolemRetryResolvePolicy, GolemRetryResolvedPolicy),

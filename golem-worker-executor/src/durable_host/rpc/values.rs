@@ -16,12 +16,14 @@ use super::{PreparedRpcInvocation, RpcCallKind, WasmRpcEntry};
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::{CompletionDelivery, finish_span_in_memory};
 use crate::durable_host::durable_session::strip_streams;
+use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::services::rpc::RpcError as InternalRpcError;
 use crate::workerctx::WorkerCtx;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::InvocationRequestKey;
+use golem_common::model::OplogIndex;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::durable_stream::StreamInvocationId;
@@ -310,7 +312,7 @@ fn resolve_method_and_lift_input<Ctx: WorkerCtx>(
 /// caller's guest as an opaque, unforgeable resource handle.
 pub fn schema_value_to_wire_output<Ctx: WorkerCtx>(
     value: &SchemaValue,
-    resolver: &mut DurableWorkerCtx<Ctx>,
+    resolver: &mut StoreValueResolver<'_, Ctx>,
 ) -> Result<Option<core_wire::SchemaValueTree>, EncodeError> {
     match value {
         SchemaValue::Tuple { elements } if elements.is_empty() => Ok(None),
@@ -321,9 +323,13 @@ pub fn schema_value_to_wire_output<Ctx: WorkerCtx>(
 pub fn invoke_and_await_response_to_wire<Ctx: WorkerCtx>(
     result: Result<SchemaValue, SerializableRpcError>,
     ctx: &mut DurableWorkerCtx<Ctx>,
+    call_start: Option<OplogIndex>,
 ) -> anyhow::Result<Result<Option<core_wire::SchemaValueTree>, RpcError>> {
     match result {
-        Ok(value) => Ok(Ok(schema_value_to_wire_output(&value, ctx)?)),
+        Ok(value) => Ok(Ok(schema_value_to_wire_output(
+            &value,
+            &mut StoreValueResolver::for_rpc_reply(ctx, call_start),
+        )?)),
         Err(error) => {
             let rpc_error: InternalRpcError = error.into();
             Ok(Err(rpc_error.into()))

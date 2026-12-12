@@ -18,6 +18,7 @@
 use crate::Tracing;
 use crate::background_work::FlakyHttpServer;
 use crate::fork::start_with_local_resume_and_snapshot_policy;
+use async_trait::async_trait;
 use golem_api_grpc::proto::golem::worker::{
     InputStreamItem, InvocationRequest, StreamDirection, StreamEnd, StreamTerminalAuthor,
     input_stream_item, invocation_request, invocation_response, invocation_session_result,
@@ -25,34 +26,62 @@ use golem_api_grpc::proto::golem::worker::{
 use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
 use golem_common::model::durable_stream::StreamTerminal;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
+use golem_common::model::quota::{
+    EnforcementAction, LeaseEpoch, ReserveResult, ResourceConcurrencyLimit, ResourceDefinitionId,
+    ResourceLimit, ResourceName,
+};
 use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
+use golem_common::model::{Pod, RoutingTable, ShardEpoch, ShardId};
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_service_base::clients::shard_manager::{
+    BatchRenewalEntry, ExecutorEndpoint, QuotaError, ShardLease, ShardLeaseError, ShardManager,
+    ShardManagerError, ShardRegistration,
+};
+use golem_service_base::model::quota_lease::{PendingReservation, QuotaLease};
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
-use golem_test_framework::dsl::{poll_until, within};
-use golem_test_framework::oplog::{Count, OplogRules};
-use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_test_framework::dsl::{GATE_TIMEOUT, WorkerLogEventStream, poll_until, within};
+use golem_test_framework::oplog::{Count, OplogRules, OplogShape, OplogView};
+use golem_worker_executor::services::golem_config::{QuotaServiceConfig, SnapshotPolicy};
+use golem_worker_executor::services::quota::{GrpcQuotaService, QuotaService};
+use golem_worker_executor::services::quota::{LeaseInterest, QuotaAllocation, QuotaSettlement};
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, callers, start, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(
     #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_ts")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_go")]
     PrecompiledComponent
 );
 inherit_test_dep!(
@@ -64,6 +93,1417 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
+
+struct FixedQuotaPeer {
+    initial: Mutex<Option<QuotaLease>>,
+    demand: mpsc::UnboundedSender<BatchRenewalEntry>,
+}
+
+#[async_trait]
+impl ShardManager for FixedQuotaPeer {
+    async fn get_routing_table(&self) -> Result<RoutingTable, ShardManagerError> {
+        unreachable!("only quota calls use this peer")
+    }
+
+    async fn register(
+        &self,
+        _: ExecutorEndpoint,
+        _: Option<String>,
+        _: Uuid,
+    ) -> Result<ShardRegistration, ShardManagerError> {
+        unreachable!("only quota calls use this peer")
+    }
+
+    async fn renew_shard_lease(
+        &self,
+        _: Uuid,
+        _: BTreeMap<ShardId, ShardEpoch>,
+    ) -> Result<ShardLease, ShardLeaseError> {
+        unreachable!("only quota calls use this peer")
+    }
+
+    async fn deregister(
+        &self,
+        _: Uuid,
+        _: BTreeMap<ShardId, ShardEpoch>,
+    ) -> Result<(), ShardLeaseError> {
+        unreachable!("only quota calls use this peer")
+    }
+
+    async fn acquire_quota_lease(
+        &self,
+        _: EnvironmentId,
+        _: ResourceName,
+        _: ExecutorEndpoint,
+    ) -> Result<QuotaLease, QuotaError> {
+        Ok(self
+            .initial
+            .lock()
+            .unwrap()
+            .take()
+            .expect("one initial lease"))
+    }
+
+    async fn renew_quota_lease(
+        &self,
+        _: ResourceDefinitionId,
+        _: ExecutorEndpoint,
+        _: u64,
+        _: u64,
+        _: Vec<PendingReservation>,
+    ) -> Result<QuotaLease, QuotaError> {
+        unreachable!("demand renewal uses the batch RPC")
+    }
+
+    async fn batch_renew_quota_leases(
+        &self,
+        _: ExecutorEndpoint,
+        renewals: Vec<BatchRenewalEntry>,
+    ) -> Result<Vec<Result<QuotaLease, QuotaError>>, ShardManagerError> {
+        assert_eq!(renewals.len(), 1);
+        self.demand
+            .send(renewals.into_iter().next().unwrap())
+            .unwrap();
+        Ok(vec![Err(QuotaError::InternalServerError(
+            "no capacity added by demand renewal".to_string(),
+        ))])
+    }
+
+    async fn release_quota_lease(
+        &self,
+        _: ResourceDefinitionId,
+        _: ExecutorEndpoint,
+        _: u64,
+        _: u64,
+    ) -> Result<(), QuotaError> {
+        Ok(())
+    }
+}
+
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_waiting_quota_reserve_does_not_block_sibling_invocations(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_quota_overlap(last_unique_id, deps, agent_sdk_rust, false).await
+}
+
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_waiting_quota_reserve_does_not_block_a_refund_on_the_same_token(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_quota_overlap(last_unique_id, deps, agent_sdk_rust, true).await
+}
+
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn quota_local_transfers_and_split_merge_reconstruct(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    for (method, source) in [
+        ("split_and_merge_quota", None),
+        ("local_quota_transfers", None),
+        (
+            "local_quota_transfers",
+            Some("reused-quota-result".to_string()),
+        ),
+    ] {
+        let args = if method == "local_quota_transfers" {
+            data_value!(source.clone())
+        } else {
+            data_value!()
+        };
+        let result = executor
+            .invoke_and_await_agent(&component, &agent, method, args)
+            .await?;
+        let tokens = match result.value() {
+            Some(SchemaValue::Tuple { elements }) | Some(SchemaValue::List { elements }) => {
+                elements
+            }
+            other => anyhow::bail!("expected quota tokens, got {other:?}"),
+        };
+        let tokens = tokens
+            .iter()
+            .map(|token| match token {
+                SchemaValue::QuotaToken(token) => Ok(token),
+                other => anyhow::bail!("expected a quota token, got {other:?}"),
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if method == "split_and_merge_quota" {
+            assert_eq!(
+                tokens
+                    .iter()
+                    .map(|token| token.expected_use)
+                    .collect::<Vec<_>>(),
+                vec![63, 19, 7]
+            );
+        } else {
+            assert_eq!(tokens.len(), 2);
+            let expected_use = if source.is_some() { 63 } else { 13 };
+            assert_eq!(tokens[0].expected_use, expected_use);
+            assert_eq!(tokens[1].expected_use, expected_use);
+            assert!(tokens[0].transfer_id.is_some());
+            assert_ne!(tokens[0].transfer_id, tokens[1].transfer_id);
+        }
+        executor.simulated_crash(&worker).await?;
+        let _: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn one_unit_quota() -> (
+    Arc<GrpcQuotaService>,
+    mpsc::UnboundedReceiver<BatchRenewalEntry>,
+    ResourceDefinitionId,
+) {
+    bounded_quota(1)
+}
+
+fn bounded_quota(
+    allocation: u64,
+) -> (
+    Arc<GrpcQuotaService>,
+    mpsc::UnboundedReceiver<BatchRenewalEntry>,
+    ResourceDefinitionId,
+) {
+    let resource_definition_id = ResourceDefinitionId::new();
+    let epoch = LeaseEpoch(1);
+    let (demand_tx, demand_rx) = mpsc::unbounded_channel();
+    let no_periodic_renewal = CancellationToken::new();
+    no_periodic_renewal.cancel();
+    let quota = GrpcQuotaService::new(
+        Arc::new(FixedQuotaPeer {
+            initial: Mutex::new(Some(QuotaLease::Bounded {
+                resource_definition_id,
+                pod: Pod {
+                    ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port: 9093,
+                },
+                epoch,
+                allocation,
+                expires_at: Instant::now() + Duration::from_secs(300),
+                resource_limit: ResourceLimit::Concurrency(ResourceConcurrencyLimit {
+                    value: allocation,
+                }),
+                enforcement_action: EnforcementAction::Throttle,
+                total_available_amount: allocation,
+            })),
+            demand: demand_tx,
+        }),
+        ExecutorEndpoint::without_advertised_ip(9093),
+        QuotaServiceConfig {
+            inline_wait_threshold: GATE_TIMEOUT,
+            ..Default::default()
+        },
+        no_periodic_renewal,
+    );
+    (quota, demand_rx, resource_definition_id)
+}
+
+struct GatedQuotaCommit {
+    inner: Arc<GrpcQuotaService>,
+    gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+}
+
+#[async_trait]
+impl QuotaService for GatedQuotaCommit {
+    async fn acquire(
+        &self,
+        environment_id: EnvironmentId,
+        resource_name: ResourceName,
+        expected_use: u64,
+        previous_credit: i64,
+        previous_credit_at: Option<jiff::Timestamp>,
+    ) -> LeaseInterest {
+        self.inner
+            .acquire(
+                environment_id,
+                resource_name,
+                expected_use,
+                previous_credit,
+                previous_credit_at,
+            )
+            .await
+    }
+
+    async fn reserve_grant(&self, interest: LeaseInterest, amount: u64) -> QuotaAllocation {
+        self.inner.reserve_grant(interest, amount).await
+    }
+
+    async fn prepare_commit(
+        &self,
+        interest: LeaseInterest,
+        reservation: golem_common::model::quota::Reservation,
+        used: u64,
+    ) -> QuotaSettlement {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).unwrap();
+            let _ = release.await;
+        }
+        self.inner.prepare_commit(interest, reservation, used).await
+    }
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_prepared_quota_commit_does_not_deadlock_a_synchronous_split(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let (quota, _demand, _) = bounded_quota(2);
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            quota_service: Some(Arc::new(GatedQuotaCommit {
+                inner: quota,
+                gate: Mutex::new(Some((entered_tx, release_rx))),
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let commit_key = IdempotencyKey::fresh();
+    let args = data_value!("split-during-quota-commit".to_string());
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &commit_key,
+            "commit_shared_quota",
+            args.clone(),
+        )
+        .await?;
+    within(
+        GATE_TIMEOUT,
+        "commit preparation under the token gate",
+        entered_rx,
+    )
+    .await??;
+    let split_key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &split_key,
+            "split_shared_quota",
+            data_value!(),
+        )
+        .await?;
+    poll_until(
+        GATE_TIMEOUT,
+        Duration::from_millis(10),
+        "the synchronous split Start",
+        || async {
+            executor.commit_oplog(&worker.agent_id).await?;
+            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            Ok(
+                if entries.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::Start(start)
+            if start.function_name == "golem::quota::quota-token::split")
+                }) {
+                    Ok(())
+                } else {
+                    Err("split has not acquired the Store".to_string())
+                },
+            )
+        },
+    )
+    .await?;
+    release_tx.send(()).unwrap();
+    let _: () = within(
+        GATE_TIMEOUT,
+        "the commit after preparation",
+        executor.invoke_and_await_typed_with_key(
+            &component,
+            &agent,
+            &commit_key,
+            "commit_shared_quota",
+            args,
+        ),
+    )
+    .await??;
+    let split: bool = within(
+        GATE_TIMEOUT,
+        "the synchronous split sibling",
+        executor.invoke_and_await_typed_with_key(
+            &component,
+            &agent,
+            &split_key,
+            "split_shared_quota",
+            data_value!(),
+        ),
+    )
+    .await??;
+    assert!(split);
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    executor.simulated_crash(&worker).await?;
+    let _: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn cancelling_quota_commit_refunds_only_after_terminal_acceptance(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for accepted in [false, true] {
+        let context = TestContext::new(last_unique_id);
+        let (quota, mut demand, _) = bounded_quota(2);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let service: Arc<dyn QuotaService> = if accepted {
+            quota.clone()
+        } else {
+            Arc::new(GatedQuotaCommit {
+                inner: quota.clone(),
+                gate: Mutex::new(Some((entered_tx, release_rx))),
+            })
+        };
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                quota_service: Some(service),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, guest)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let cancel: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        let mut output = executor.make_worker_log_event_stream(&worker).await?;
+        let (entered, release) = if accepted {
+            executor.gate_next_oplog_function_end(&worker.agent_id,
+                golem_common::model::oplog::host_functions::HostFunctionName::GolemQuotaReservationCommit, false)
+        } else {
+            (entered_rx, release_tx)
+        };
+        let resource = ResourceName("cancelled-quota-commit".into());
+        let mut probe = quota
+            .acquire(component.environment_id, resource.clone(), 2, 0, None)
+            .await;
+        let key = IdempotencyKey::fresh();
+        let args = data_value!(resource.0, cancel.clone());
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent,
+                &key,
+                "drop_pending_quota_commit",
+                args.clone(),
+            )
+            .await?;
+        within(GATE_TIMEOUT, "the pending commit", entered).await??;
+        let sibling: u64 = within(
+            GATE_TIMEOUT,
+            "a sibling while commit waits",
+            executor.invoke_and_await_typed(
+                &component,
+                &agent,
+                "add_when_released",
+                data_value!(None::<PromiseId>, 7u64),
+            ),
+        )
+        .await??;
+        assert_eq!(sibling, 7);
+        executor
+            .complete_promise(&component.environment_id, &cancel, vec![])
+            .await?;
+        output
+            .wait_for_stdout("quota commit future and token dropped\n", GATE_TIMEOUT)
+            .await?;
+        let _ = release.send(());
+        let completed: bool = executor
+            .invoke_and_await_typed_with_key(
+                &component,
+                &agent,
+                &key,
+                "drop_pending_quota_commit",
+                args,
+            )
+            .await?;
+        assert!(!completed);
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let start = entries
+            .iter()
+            .find(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::Start(start)
+            if start.function_name == "golem::quota::reservation::commit")
+            })
+            .expect("commit Start")
+            .oplog_index;
+        let call = entries.call(start);
+        if accepted {
+            assert_eq!(call.ends.len(), 1);
+            assert_eq!(call.discards.len(), 1);
+            assert!(call.cancellations.is_empty());
+            assert!(call.deliveries.is_empty());
+            assert!(call.ends[0].oplog_index < call.discards[0].oplog_index);
+            let ReserveResult::Ok(reservation) = within(
+                GATE_TIMEOUT,
+                "the single refunded unit",
+                quota.try_reserve(&mut probe, 1),
+            )
+            .await?
+            else {
+                anyhow::bail!("accepted commit lost its refund");
+            };
+            quota.commit(&mut probe, reservation, 1).await;
+        } else {
+            assert!(call.ends.is_empty());
+            assert_eq!(call.cancellations.len(), 1);
+            assert!(call.discards.is_empty());
+            assert!(call.deliveries.is_empty());
+        }
+        within(GATE_TIMEOUT, "no uncommitted or duplicate refund", async {
+            tokio::select! {
+                result = quota.try_reserve(&mut probe, 1) => anyhow::bail!("unexpected capacity: {result:?}"),
+                pending = demand.recv() => {
+                    assert_eq!(pending.expect("the probe requests capacity").pending_reservations[0].amount, 1);
+                    Ok(())
+                }
+            }
+        }).await??;
+        executor.simulated_crash(&worker).await?;
+        let _: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        assert!(
+            demand.try_recv().is_err(),
+            "reconstruction must not repeat quota effects"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_refused_quota_commit_end_publishes_only_the_repaired_refund(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let (quota, mut demand, _) = bounded_quota(2);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            quota_service: Some(quota.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let resource = ResourceName("refused-quota-commit".into());
+    let mut probe = quota
+        .acquire(component.environment_id, resource.clone(), 2, 0, None)
+        .await;
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &worker.agent_id,
+        golem_common::model::oplog::host_functions::HostFunctionName::GolemQuotaReservationCommit,
+        true,
+    );
+    let invocation = executor.spawn_invoke_and_await(
+        &component,
+        &agent,
+        "commit_quota",
+        data_value!(resource.0, 2u64, 1u64),
+    );
+    within(GATE_TIMEOUT, "the refused commit End", entered).await??;
+    release.send(()).unwrap();
+    within(SETTLE_TIMEOUT, "the repaired commit", invocation).await???;
+    let ReserveResult::Ok(refunded) = within(
+        GATE_TIMEOUT,
+        "one repaired refund",
+        quota.try_reserve(&mut probe, 1),
+    )
+    .await?
+    else {
+        anyhow::bail!("the repaired commit lost its refund");
+    };
+    quota.commit(&mut probe, refunded, 1).await;
+    within(GATE_TIMEOUT, "no second refund from the refused End", async {
+        tokio::select! {
+            result = quota.try_reserve(&mut probe, 1) => anyhow::bail!("duplicate refund: {result:?}"),
+            pending = demand.recv() => {
+                assert_eq!(pending.expect("probe demand").pending_reservations[0].amount, 1);
+                Ok(())
+            }
+        }
+    }).await??;
+    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let start = entries
+        .iter()
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start)
+        if start.function_name == "golem::quota::reservation::commit")
+        })
+        .expect("commit Start")
+        .oplog_index;
+    assert_eq!(entries.call(start).ends.len(), 1);
+    assert_eq!(entries.call(start).deliveries.len(), 1);
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_persisted_quota_commit_reconstructs_before_guest_delivery(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let (quota, mut demand, _) = bounded_quota(2);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            quota_service: Some(quota.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let resource = ResourceName("persisted-quota-commit".into());
+    let mut probe = quota
+        .acquire(component.environment_id, resource.clone(), 2, 0, None)
+        .await;
+    let mut gate = executor.gate_next_call_end(&worker.agent_id, true).await;
+    let key = IdempotencyKey::fresh();
+    let args = data_value!(resource.0, 2u64, 1u64);
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, "commit_quota", args.clone())
+        .await?;
+    loop {
+        within(GATE_TIMEOUT, "the next persisted End", gate.entered()).await?;
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        if entries.iter().any(|entry| {
+            entry.oplog_index == gate.start_index()
+                && matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.function_name == "golem::quota::reservation::commit")
+        }) {
+            assert_eq!(entries.call(gate.start_index()).ends.len(), 1);
+            assert!(entries.call(gate.start_index()).deliveries.is_empty());
+            break;
+        }
+        let next = executor.gate_next_call_end(&worker.agent_id, true).await;
+        drop(std::mem::replace(&mut gate, next));
+    }
+    let start = gate.start_index();
+    let executor = executor.crash_at_gate(gate).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the reconstructed commit",
+        executor.invoke_and_await_agent_with_key(&component, &agent, &key, "commit_quota", args),
+    )
+    .await??;
+    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(entries.call(start).ends.len(), 1);
+    assert_eq!(entries.call(start).deliveries.len(), 1);
+    let ReserveResult::Ok(refunded) = within(
+        GATE_TIMEOUT,
+        "the persisted refund",
+        quota.try_reserve(&mut probe, 1),
+    )
+    .await?
+    else {
+        anyhow::bail!("the persisted refund was lost");
+    };
+    quota.commit(&mut probe, refunded, 1).await;
+    within(GATE_TIMEOUT, "no duplicate refund after reconstruction", async {
+        tokio::select! {
+            result = quota.try_reserve(&mut probe, 1) => anyhow::bail!("duplicate refund: {result:?}"),
+            pending = demand.recv() => {
+                assert_eq!(pending.expect("probe demand").pending_reservations[0].amount, 1);
+                Ok(())
+            }
+        }
+    }).await??;
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn dropping_a_quota_reserve_refunds_only_before_publication(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for during_publication in [false, true] {
+        let context = TestContext::new(last_unique_id);
+        let (quota, mut demand, _) = one_unit_quota();
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                quota_service: Some(quota.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, guest)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let cancel: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        let mut output = executor.make_worker_log_event_stream(&worker).await?;
+        let resource = ResourceName("cancelled-quota-reserve".into());
+        let mut holder = quota
+            .acquire(component.environment_id, resource.clone(), 1, 0, None)
+            .await;
+        let held = if during_publication {
+            None
+        } else {
+            match quota.try_reserve(&mut holder, 1).await {
+                ReserveResult::Ok(reservation) => Some(reservation),
+                _ => anyhow::bail!("the capacity holder could not reserve"),
+            }
+        };
+        let gate = during_publication.then(|| {
+            executor.gate_next_oplog_function_end(
+                &worker.agent_id,
+                golem_common::model::oplog::host_functions::HostFunctionName::GolemQuotaTokenReserve,
+                false,
+            )
+        });
+        let key = IdempotencyKey::fresh();
+        let args = data_value!(resource.0.clone(), cancel.clone());
+        executor
+            .invoke_agent_with_key(&component, &agent, &key, "drop_pending_quota", args.clone())
+            .await?;
+        let release = match gate {
+            Some((entered, release)) => {
+                within(GATE_TIMEOUT, "the granted reserve's End receipt", entered).await??;
+                Some(release)
+            }
+            None => {
+                within(GATE_TIMEOUT, "the queued reserve's demand", demand.recv())
+                    .await?
+                    .expect("the reserve must wait for capacity");
+                None
+            }
+        };
+        executor
+            .complete_promise(&component.environment_id, &cancel, vec![])
+            .await?;
+        output
+            .wait_for_stdout("quota reserve future dropped\n", GATE_TIMEOUT)
+            .await?;
+        if let Some(release) = release {
+            release.send(()).unwrap();
+        }
+        let reserved: bool = within(
+            GATE_TIMEOUT,
+            "the guest to drop its pending reserve",
+            executor.invoke_and_await_typed_with_key(
+                &component,
+                &agent,
+                &key,
+                "drop_pending_quota",
+                args,
+            ),
+        )
+        .await??;
+        assert!(!reserved, "the guest must not observe the grant");
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        if let Some(held) = held {
+            quota.commit(&mut holder, held, 0).await;
+        }
+        if during_publication {
+            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            let start = entries
+                .iter()
+                .find(|entry| {
+                    matches!(&entry.entry,
+                PublicOplogEntry::Start(start)
+                    if start.function_name == "golem::quota::quota-token::reserve")
+                })
+                .expect("the cancelled reserve has a Start")
+                .oplog_index;
+            let call = entries.call(start);
+            assert_eq!(call.ends.len(), 1);
+            assert!(call.cancellations.is_empty());
+            assert!(call.deliveries.is_empty());
+            assert_eq!(call.discards.len(), 1);
+            assert!(call.ends[0].oplog_index < call.discards[0].oplog_index);
+            within(
+                GATE_TIMEOUT,
+                "the consumed grant to remain unavailable",
+                async {
+                    tokio::select! {
+                        result = quota.try_reserve(&mut holder, 1) => {
+                            anyhow::bail!("discard refunded a persisted reservation: {result:?}")
+                        }
+                        pending = demand.recv() => {
+                            let pending = pending.expect("the probe must request capacity");
+                            assert_eq!(pending.pending_reservations.len(), 1);
+                            assert_eq!(pending.pending_reservations[0].amount, 1);
+                            Ok(())
+                        }
+                    }
+                },
+            )
+            .await??;
+        } else {
+            let granted = within(
+                GATE_TIMEOUT,
+                "the cancelled reserve's returned capacity",
+                quota.try_reserve(&mut holder, 1),
+            )
+            .await?;
+            let ReserveResult::Ok(reservation) = granted else {
+                anyhow::bail!("cancellation leaked quota capacity");
+            };
+            quota.commit(&mut holder, reservation, 1).await;
+        }
+        executor.simulated_crash(&worker).await?;
+        let _: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        assert!(
+            demand.try_recv().is_err(),
+            "no renewal replaces leaked capacity"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_quota_grant_is_refunded_when_its_end_append_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let (quota, mut demand, _) = one_unit_quota();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            quota_service: Some(quota.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let resource = ResourceName("failed-quota-end".into());
+    let holder_release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &worker.agent_id,
+        golem_common::model::oplog::host_functions::HostFunctionName::GolemQuotaTokenReserve,
+        true,
+    );
+    let invocation = executor.spawn_invoke_and_await(
+        &component,
+        &agent,
+        "hold_quota",
+        data_value!(resource.0.clone(), holder_release.clone(), false),
+    );
+    within(GATE_TIMEOUT, "the reserve End before storage", entered).await??;
+    release.send(()).unwrap();
+    output
+        .wait_for_stdout("quota holder reserved its unit\n", SETTLE_TIMEOUT)
+        .await?;
+    executor
+        .complete_promise(&component.environment_id, &holder_release, vec![])
+        .await?;
+    within(SETTLE_TIMEOUT, "the repaired reserve writer", invocation).await???;
+    let mut probe = quota
+        .acquire(component.environment_id, resource, 1, 0, None)
+        .await;
+    let granted = within(
+        GATE_TIMEOUT,
+        "the unpublished grant's returned capacity",
+        quota.try_reserve(&mut probe, 1),
+    )
+    .await?;
+    let ReserveResult::Ok(reservation) = granted else {
+        anyhow::bail!("the failed End leaked its provisional grant");
+    };
+    quota.commit(&mut probe, reservation, 1).await;
+    assert!(
+        demand.try_recv().is_err(),
+        "no renewal supplied replacement capacity"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_persisted_quota_grant_reconstructs_before_guest_delivery(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let (quota, mut demand, _) = one_unit_quota();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            quota_service: Some(quota.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let mut probe = quota
+        .acquire(
+            component.environment_id,
+            ResourceName("persisted-quota-grant".into()),
+            1,
+            0,
+            None,
+        )
+        .await;
+    let mut gate = executor.gate_next_call_end(&worker.agent_id, true).await;
+    let key = IdempotencyKey::fresh();
+    let args = data_value!(Some("persisted-quota-grant".to_string()));
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, "take_quota", args.clone())
+        .await?;
+    let before = loop {
+        within(GATE_TIMEOUT, "the next stored call End", gate.entered()).await?;
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        if entries.iter().any(|entry| {
+            entry.oplog_index == gate.start_index()
+                && matches!(&entry.entry, PublicOplogEntry::Start(start)
+                    if start.function_name == "golem::quota::quota-token::reserve")
+        }) {
+            break entries;
+        }
+        let next = executor.gate_next_call_end(&worker.agent_id, true).await;
+        drop(std::mem::replace(&mut gate, next));
+    };
+    let start = gate.start_index();
+    assert_eq!(before.call(start).ends.len(), 1);
+    assert!(!before.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::CompletionDelivered(marker) if marker.start_index == start)));
+    let executor = executor.crash_at_gate(gate).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the reconstructed grant to reach the guest",
+        executor.invoke_and_await_agent_with_key(&component, &agent, &key, "take_quota", args),
+    )
+    .await??;
+    let after = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(after.call(start).ends.len(), 1);
+    assert_eq!(
+        after
+            .iter()
+            .filter(|entry| matches!(&entry.entry,
+        PublicOplogEntry::CompletionDelivered(marker) if marker.start_index == start))
+            .count(),
+        1
+    );
+    assert!(
+        demand.try_recv().is_err(),
+        "completed replay must not reserve capacity again"
+    );
+    within(GATE_TIMEOUT, "the persisted grant stays charged", async {
+        tokio::select! {
+            result = quota.try_reserve(&mut probe, 1) => anyhow::bail!("persisted grant was refunded: {result:?}"),
+            pending = demand.recv() => {
+                assert_eq!(pending.expect("probe demand").pending_reservations[0].amount, 1);
+                Ok(())
+            }
+        }
+    }).await??;
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_quota_reserve_publication_does_not_deadlock_a_typescript_split(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_ts")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let (quota, mut demand, _) = bounded_quota(2);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            quota_service: Some(quota.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("TsOverlap", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "createRelease", data_value!())
+        .await?;
+    let resource = ResourceName("reserve-publication-split".into());
+    let mut probe = quota
+        .acquire(component.environment_id, resource.clone(), 3, 0, None)
+        .await;
+    let (entered, publish) = executor.gate_next_oplog_function_end(
+        &worker.agent_id,
+        golem_common::model::oplog::host_functions::HostFunctionName::GolemQuotaTokenReserve,
+        false,
+    );
+    let key = IdempotencyKey::fresh();
+    let args = data_value!(resource.0.clone(), release.clone());
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, "overlapQuotaSplit", args.clone())
+        .await?;
+    within(
+        GATE_TIMEOUT,
+        "reserve publication under the token gate",
+        entered,
+    )
+    .await??;
+    executor
+        .complete_promise(&component.environment_id, &release, b"[]".to_vec())
+        .await?;
+    poll_until(
+        GATE_TIMEOUT,
+        Duration::from_millis(10),
+        "the TypeScript synchronous split Start",
+        || async {
+            executor.commit_oplog(&worker.agent_id).await?;
+            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            Ok(
+                if entries.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::Start(start)
+                    if start.function_name == "golem::quota::quota-token::split")
+                }) {
+                    Ok(())
+                } else {
+                    Err("split has not acquired the Store".to_string())
+                },
+            )
+        },
+    )
+    .await?;
+    publish.send(()).unwrap();
+    let result = within(
+        GATE_TIMEOUT,
+        "reserve publication and same-token split",
+        executor.invoke_and_await_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "overlapQuotaSplit",
+            args,
+        ),
+    )
+    .await??;
+    let Some(SchemaValue::Record { fields }) = result.value() else {
+        anyhow::bail!("expected parent and child quota tokens: {result:?}");
+    };
+    let expected_use = fields
+        .iter()
+        .map(|token| match token {
+            SchemaValue::QuotaToken(token) => Ok(token.expected_use),
+            other => anyhow::bail!("expected quota token, got {other:?}"),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert_eq!(expected_use, vec![2, 1]);
+    let ReserveResult::Ok(refunded) = within(
+        GATE_TIMEOUT,
+        "the original two units to be refunded",
+        quota.try_reserve(&mut probe, 2),
+    )
+    .await?
+    else {
+        anyhow::bail!("commit did not refund both reserved units");
+    };
+    quota.commit(&mut probe, refunded, 2).await;
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    executor.simulated_crash(&worker).await?;
+    let _: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "createRelease", data_value!())
+        .await?;
+    assert!(
+        demand.try_recv().is_err(),
+        "reconstruction must not allocate quota"
+    );
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&history).assert_settled();
+    for function in [
+        "golem::quota::quota-token::reserve",
+        "golem::quota::quota-token::split",
+        "golem::quota::reservation::commit",
+    ] {
+        let starts: Vec<_> = history.iter().filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == function)
+        }).collect();
+        assert_eq!(starts.len(), 1, "one original Start for {function}");
+        assert_eq!(history.call(starts[0].oplog_index).ends.len(), 1);
+    }
+    within(GATE_TIMEOUT, "replay to preserve the consumed capacity", async {
+        tokio::select! {
+            result = quota.try_reserve(&mut probe, 1) => anyhow::bail!("replay repeated a refund: {result:?}"),
+            pending = demand.recv() => {
+                assert_eq!(pending.expect("probe demand").pending_reservations[0].amount, 1);
+                Ok(())
+            }
+        }
+    }).await??;
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_waiting_quota_reserve_yields_to_a_typescript_sibling_task(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_ts")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_quota_task_overlap(last_unique_id, deps, guest, false).await
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_waiting_quota_reserve_yields_to_a_go_sibling_goroutine(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_go")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_quota_task_overlap(last_unique_id, deps, guest, true).await
+}
+
+async fn check_quota_task_overlap(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+    go_guest: bool,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let resource = ResourceName("task-overlap-quota".to_string());
+    let (quota, mut demand_rx, resource_definition_id) = one_unit_quota();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            quota_service: Some(quota.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!(
+        if go_guest {
+            "PromiseAgent"
+        } else {
+            "TsOverlap"
+        },
+        context.redis_prefix()
+    );
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let create = if go_guest { "create" } else { "createRelease" };
+    let (release, args, method) = if go_guest {
+        let index: i64 = executor
+            .invoke_and_await_typed(&component, &agent, create, data_value!())
+            .await?;
+        (
+            executor
+                .promise_id(&worker, OplogIndex::from_u64(index as u64))
+                .await?,
+            data_value!(index, resource.0.clone()),
+            "quota-overlap",
+        )
+    } else {
+        let release: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, create, data_value!())
+            .await?;
+        let args = data_value!(resource.0.clone(), release.clone());
+        (release, args, "overlapQuota")
+    };
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, method, args.clone())
+        .await?;
+    let demand = within(
+        GATE_TIMEOUT,
+        "the sibling task's quota demand",
+        demand_rx.recv(),
+    )
+    .await?
+    .expect("renewal request");
+    assert_eq!(demand.resource_definition_id, resource_definition_id);
+    assert_eq!(demand.epoch, 1);
+    assert_eq!(demand.unused, 0);
+    assert_eq!(demand.pending_reservations.len(), 1);
+    assert_eq!(demand.pending_reservations[0].amount, 1);
+    // Taking the slot after the failed renewal establishes that the waiter is parked.
+    let mut probe = quota
+        .acquire(component.environment_id, resource, 0, 0, None)
+        .await;
+    let ReserveResult::Ok(zero) = within(
+        GATE_TIMEOUT,
+        "the allocator to finish demand renewal",
+        quota.try_reserve(&mut probe, 0),
+    )
+    .await?
+    else {
+        anyhow::bail!("zero-unit reservation refused");
+    };
+    quota.commit(&mut probe, zero, 0).await;
+    executor
+        .complete_promise(
+            &component.environment_id,
+            &release,
+            b"\"approved\"".to_vec(),
+        )
+        .await?;
+    let result = within(
+        GATE_TIMEOUT,
+        "the refunding sibling and waiting reserve to finish",
+        executor.invoke_and_await_typed_with_key::<bool>(&component, &agent, &key, method, args),
+    )
+    .await??;
+    assert!(result);
+    executor.simulated_crash(&worker).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, create, data_value!())
+        .await?;
+    assert!(demand_rx.try_recv().is_err(), "replay must not renew quota");
+    Ok(())
+}
+
+async fn check_quota_overlap(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    agent_sdk_rust: &PrecompiledComponent,
+    share_token: bool,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let resource = ResourceName("overlap-quota".to_string());
+    let epoch = LeaseEpoch(1);
+    let (quota, mut demand_rx, resource_definition_id) = one_unit_quota();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            quota_service: Some(quota.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    let holder = IdempotencyKey::fresh();
+    let waiter = IdempotencyKey::fresh();
+    let waiter_resource = (!share_token).then(|| resource.0.clone());
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &holder,
+            "hold_quota",
+            data_value!(resource.0.clone(), release.clone(), share_token),
+        )
+        .await?;
+    output
+        .wait_for_stdout("quota holder reserved its unit\n", GATE_TIMEOUT)
+        .await?;
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &waiter,
+            "take_quota",
+            data_value!(waiter_resource.clone()),
+        )
+        .await?;
+    let demand = within(
+        GATE_TIMEOUT,
+        "the waiter to request quota renewal",
+        demand_rx.recv(),
+    )
+    .await?
+    .expect("renewal request");
+    assert_eq!(demand.resource_definition_id, resource_definition_id);
+    assert_eq!(demand.epoch, epoch.0);
+    assert_eq!(demand.unused, 0);
+    assert_eq!(demand.pending_reservations.len(), 1);
+    assert_eq!(demand.pending_reservations[0].amount, 1);
+
+    // A zero-unit reservation takes the slot after demand renewal without supplying capacity.
+    let mut probe = quota
+        .acquire(component.environment_id, resource.clone(), 0, 0, None)
+        .await;
+    let ReserveResult::Ok(zero) = within(
+        GATE_TIMEOUT,
+        "the allocator to finish demand renewal",
+        quota.try_reserve(&mut probe, 0),
+    )
+    .await?
+    else {
+        anyhow::bail!("the zero-unit reservation was not granted");
+    };
+    quota.commit(&mut probe, zero, 0).await;
+    let releaser = IdempotencyKey::fresh();
+    within(
+        GATE_TIMEOUT,
+        "the worker to accept the sibling release invocation",
+        executor.invoke_agent_with_key(
+            &component,
+            &agent,
+            &releaser,
+            "release_quota_holder",
+            data_value!(release.clone()),
+        ),
+    )
+    .await??;
+    let released: bool = within(
+        GATE_TIMEOUT,
+        "a sibling invocation to release the quota holder while reserve waits",
+        executor.invoke_and_await_typed_with_key(
+            &component,
+            &agent,
+            &releaser,
+            "release_quota_holder",
+            data_value!(release.clone()),
+        ),
+    )
+    .await??;
+    assert!(released, "the sibling must complete the holder's promise");
+    within(
+        GATE_TIMEOUT,
+        "the holder to return its unused unit",
+        executor.invoke_and_await_agent_with_key(
+            &component,
+            &agent,
+            &holder,
+            "hold_quota",
+            data_value!(resource.0.clone(), release, share_token),
+        ),
+    )
+    .await??;
+    within(
+        GATE_TIMEOUT,
+        "the waiter to consume the returned unit",
+        executor.invoke_and_await_agent_with_key(
+            &component,
+            &agent,
+            &waiter,
+            "take_quota",
+            data_value!(waiter_resource),
+        ),
+    )
+    .await??;
+    assert!(
+        demand_rx.try_recv().is_err(),
+        "no renewal supplied the waiter's grant"
+    );
+    Ok(())
+}
 
 /// The agent type reports `serial = false`. An invocation and the background work spawned by an
 /// earlier invocation update the same agent value, and a real restart replays that value with

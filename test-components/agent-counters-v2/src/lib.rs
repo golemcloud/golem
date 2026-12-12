@@ -283,7 +283,7 @@ trait QuotaCounter {
     /// the platform refuses is reported rather than panicking: under a
     /// partition, refusal is a legitimate outcome and the scenario needs to
     /// record it, not die of it.
-    fn reserve_and_increment(&mut self) -> u32;
+    async fn reserve_and_increment(&mut self) -> u32;
 
     /// How many reservations were refused. Read back after the run to see what
     /// losing the lease actually cost.
@@ -312,10 +312,10 @@ impl QuotaCounter for QuotaCounterImpl {
         }
     }
 
-    fn reserve_and_increment(&mut self) -> u32 {
-        match self.token.reserve(1) {
+    async fn reserve_and_increment(&mut self) -> u32 {
+        match self.token.reserve(1).await {
             Ok(reservation) => {
-                reservation.commit(1);
+                reservation.commit(1).await;
                 self.count += 1;
             }
             Err(_) => {

@@ -335,6 +335,7 @@ mod tests {
                                         expected_use: 3,
                                         last_credit: 2,
                                         last_credit_at: jiff::Timestamp::UNIX_EPOCH,
+                                        transfer_id: None,
                                     }),
                                     SchemaValue::PermissionCard(PermissionCardValuePayload {
                                         card_id: Uuid::from_u128(43),

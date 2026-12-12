@@ -686,6 +686,7 @@ impl Secret for SecretImpl {
     ) -> SecretExchange {
         let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
         let revealed = reveal_string(&secret)
+            .await
             .map(|value| value == "matrix-secret-value")
             .unwrap_or(false);
         SecretExchange {
@@ -717,11 +718,13 @@ impl Quota for QuotaImpl {
         context: InvocationContext,
     ) -> QuotaExchange {
         let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
-        let reserved = token
-            .0
-            .reserve(1)
-            .map(|reservation| reservation.commit(1))
-            .is_ok();
+        let reserved = match token.0.reserve(1).await {
+            Ok(reservation) => {
+                reservation.commit(1).await;
+                true
+            }
+            Err(_) => false,
+        };
         QuotaExchange {
             provider,
             principal,
@@ -832,11 +835,12 @@ impl EnvironmentProbe for EnvironmentProbeImpl {
         let marker = owner_config_string("marker").expect("caller owner marker is configured");
         let secret = ConfigSecret::<String>::new(vec!["secret".to_string()])
             .get()
+            .await
             .expect("caller environment secret is readable and revealable");
         let token = QuotaToken::new("owner-capacity", expected_use);
-        let reserved = match token.reserve(amount) {
+        let reserved = match token.reserve(amount).await {
             Ok(reservation) => {
-                reservation.commit(commit_amount);
+                reservation.commit(commit_amount).await;
                 true
             }
             Err(_) => false,

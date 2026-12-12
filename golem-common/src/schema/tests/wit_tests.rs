@@ -258,6 +258,7 @@ fn sample_snapshot() -> QuotaTokenValuePayload {
         expected_use: 1000,
         last_credit: -5,
         last_credit_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
+        transfer_id: Some(uuid::Uuid::from_u128(17)),
     }
 }
 

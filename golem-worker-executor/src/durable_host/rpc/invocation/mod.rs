@@ -128,6 +128,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
             DurableFunctionType::ReadRemote,
         )
         .await?;
+        let call_start = handle.is_persisted().then(|| handle.start_index());
         let (response, delivery) = match replay_call_deferred(accessor, handle).await? {
             CallResolution::Recorded(recorded) => recorded,
             CallResolution::Live(mut handle) => {
@@ -157,7 +158,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
         };
         let result = response.result.into_inline().map_err(anyhow::Error::msg)?;
         deliver_rpc_result(accessor, delivery, None, |ctx| {
-            invoke_and_await_response_to_wire(result, ctx)
+            invoke_and_await_response_to_wire(result, ctx, call_start)
         })
         .await
     }

@@ -145,6 +145,7 @@ fn leaf_paired() -> BoxedStrategy<(SchemaType, SchemaValue)> {
                     expected_use: 1,
                     last_credit: 0,
                     last_credit_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
+                    transfer_id: None,
                 }),
             )
         }),

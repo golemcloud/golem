@@ -1158,6 +1158,7 @@ impl StreamSession {
                                     offset: next.offset,
                                     payload,
                                     terminal_origin: next.terminal_origin,
+                                    durable_item_position: next.durable_item_position,
                                 });
                                 break;
                             }

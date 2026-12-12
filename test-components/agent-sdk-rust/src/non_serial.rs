@@ -1,6 +1,7 @@
 use golem_rust::agentic::{AgentStream, Principal, spawn_local};
 use golem_rust::durability::{Durability, DurableFunctionType};
 use golem_rust::golem_agentic::golem::agent::invocation_context;
+use golem_rust::quota::QuotaToken;
 use golem_rust::retry::{
     CountBoxConfig, NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPredicate,
     get_retry_policies, remove_retry_policy, set_retry_policy,
@@ -155,12 +156,14 @@ fn filesystem_root() -> golem_rust::wasip3::filesystem::types::Descriptor {
 }
 
 struct SharedTallyImpl {
+    name: String,
     total: Rc<Cell<u64>>,
     additions: Rc<RefCell<Vec<u64>>>,
     spins: Rc<Cell<u64>>,
     waiters: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
     directory_counts: RefCell<Vec<u64>>,
     file_lengths: RefCell<Vec<u64>>,
+    shared_quota_token: RefCell<Option<Rc<QuotaToken>>>,
 }
 
 impl SharedTallyImpl {
@@ -173,14 +176,16 @@ impl SharedTallyImpl {
 
 #[agent_implementation]
 impl SharedTally for SharedTallyImpl {
-    fn new(_name: String) -> Self {
+    fn new(name: String) -> Self {
         Self {
+            name,
             total: Rc::default(),
             additions: Rc::default(),
             spins: Rc::default(),
             waiters: RefCell::default(),
             directory_counts: RefCell::default(),
             file_lengths: RefCell::default(),
+            shared_quota_token: RefCell::default(),
         }
     }
 

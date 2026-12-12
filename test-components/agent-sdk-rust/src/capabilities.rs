@@ -136,7 +136,8 @@ impl CapabilityRpcReceiver for CapabilityRpcReceiverImpl {
         quota
             .reserve(0)
             .expect("received quota token is usable")
-            .commit(0);
+            .commit(0)
+            .await;
         (secret_id, received_sent_card, secret, quota, card)
     }
 

@@ -86,6 +86,10 @@ inherit_test_dep!(
     #[tagged_as("agent_rpc_rust")]
     PrecompiledComponent
 );
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
 inherit_test_dep!(Tracing);
 
 /// The compressed archive level the agents' oplogs move to; with no blob level they stay there.
@@ -1091,6 +1095,99 @@ async fn an_ephemeral_constructor_completes_while_its_archive_write_is_pending(
     Ok(())
 }
 
+#[test]
+#[timeout("2 minutes")]
+async fn an_ephemeral_quota_grant_is_refunded_when_its_start_never_reaches_storage(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::quota::{ReserveResult, ResourceName};
+    use golem_worker_executor::services::quota::QuotaService;
+
+    let context = TestContext::new(last_unique_id);
+    let (quota, mut demand, _) = crate::non_serial::one_unit_quota();
+    let fault = Arc::new(ArchiveFault {
+        refuse_quota_start: true,
+        ..Default::default()
+    });
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.oplog = blob_archiving_config();
+                config.oplog.max_operations_before_commit_ephemeral = 100_000;
+            })),
+            quota_service: Some(quota.clone()),
+            wrap_blob_storage: Some(fault.clone().wrap_blob_storage()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let agent = agent_key!("EphemeralStreamAgent");
+    let worker = crate::agent::ephemeral_agent_id(
+        &executor,
+        component.environment_id,
+        &agent,
+        &key,
+        "reserve_quota",
+    );
+    let resource = ResourceName("ephemeral-refused-quota-start".into());
+    let mut probe = quota
+        .acquire(component.environment_id, resource.clone(), 1, 0, None)
+        .await;
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &worker.agent_id,
+        HostFunctionName::GolemQuotaTokenReserve,
+        true,
+    );
+    let args = data_value!(resource.0.clone());
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, "reserve_quota", args.clone())
+        .await?;
+    within(SETTLE_TIMEOUT, "quota End refusal", entered).await??;
+    release.send(()).unwrap();
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the failed ephemeral invocation",
+        executor.invoke_and_await_agent_with_key(&component, &agent, &key, "reserve_quota", args),
+    )
+    .await?;
+    assert!(result.is_err(), "storage refusal must fail the invocation");
+    within(
+        SETTLE_TIMEOUT,
+        "the refused Start flush",
+        fault.write_blocked.notified(),
+    )
+    .await?;
+    let granted = within(
+        SETTLE_TIMEOUT,
+        "refunded ephemeral capacity",
+        quota.try_reserve(&mut probe, 1),
+    )
+    .await?;
+    let ReserveResult::Ok(reservation) = granted else {
+        anyhow::bail!("the unpublished ephemeral grant leaked capacity");
+    };
+    quota.commit(&mut probe, reservation, 1).await;
+    assert!(
+        demand.try_recv().is_err(),
+        "no renewal may replace the refunded unit"
+    );
+    let identity: String = executor
+        .invoke_and_await_typed(&component, &agent, "instance", data_value!())
+        .await?;
+    assert!(!identity.is_empty(), "an unrelated invocation still runs");
+    Ok(())
+}
+
 const ARCHIVE_UP: u8 = 0;
 const ARCHIVE_UNAVAILABLE: u8 = 1;
 const ARCHIVE_CORRUPT: u8 = 2;
@@ -1109,6 +1206,7 @@ struct ArchiveFault {
     unavailable_read: tokio::sync::Notify,
     write_release: Option<tokio_util::sync::CancellationToken>,
     write_blocked: tokio::sync::Notify,
+    refuse_quota_start: bool,
 }
 
 impl ArchiveFault {
@@ -1122,14 +1220,32 @@ impl ArchiveFault {
         self.mode.store(ARCHIVE_UP, Ordering::SeqCst);
     }
 
-    async fn observe_write(&self, namespace: &BlobStorageNamespace, data: &[u8]) {
+    async fn observe_write(
+        &self,
+        namespace: &BlobStorageNamespace,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
         if !matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }) {
-            return;
+            return Ok(());
         }
         let entries = golem_common::serialization::deserialize::<CompressedOplogChunk>(data)
             .expect("the archive stores compressed oplog chunks")
             .decompress()
             .expect("an archived chunk decompresses");
+        if self.refuse_quota_start
+            && entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::GolemQuotaTokenReserve,
+                        ..
+                    }
+                )
+            })
+        {
+            self.write_blocked.notify_one();
+            anyhow::bail!("injected archive refusal before quota Start storage");
+        }
         if let Some(release) = &self.write_release
             && matches!(
                 namespace,
@@ -1145,6 +1261,7 @@ impl ArchiveFault {
             self.write_blocked.notify_one();
             release.cancelled().await;
         }
+        Ok(())
     }
 
     /// The answer to a read of the object at `path` in `namespace` that replaces the stored one.
@@ -1249,7 +1366,7 @@ impl BlobStorageDecorator for ArchiveFault {
         path: &NormalizedBlobPath<'_>,
         data: &[u8],
     ) -> anyhow::Result<()> {
-        self.observe_write(&namespace, data).await;
+        self.observe_write(&namespace, data).await?;
         inner
             .put_raw_at(target_label, op_label, namespace, path, data)
             .await
@@ -1264,7 +1381,7 @@ impl BlobStorageDecorator for ArchiveFault {
         path: &NormalizedBlobPath<'_>,
         data: &[u8],
     ) -> anyhow::Result<PutIfAbsent> {
-        self.observe_write(&namespace, data).await;
+        self.observe_write(&namespace, data).await?;
         inner
             .put_raw_if_absent_at(target_label, op_label, namespace, path, data)
             .await

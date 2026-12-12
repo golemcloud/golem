@@ -456,12 +456,14 @@ impl DurableInputProducer {
                         .map(SchemaValueStream::from_host_endpoint)
                         .ok_or_else(|| format!("unknown nested stream reference {stream_id}"))
                 })
-                .map(DurableInputEvent::Item)
+                .map(|value| DurableInputEvent::Item(value, read.reader_id, ordinal))
                 .map_err(anyhow::Error::msg)
             }
-            CommittedProducerStreamEventPayload::PackedU8(byte) => {
-                Ok(DurableInputEvent::Item(SchemaValue::U8(byte)))
-            }
+            CommittedProducerStreamEventPayload::PackedU8(byte) => Ok(DurableInputEvent::Item(
+                SchemaValue::U8(byte),
+                read.reader_id,
+                ordinal,
+            )),
             CommittedProducerStreamEventPayload::Terminal(terminal) => {
                 self.finished = true;
                 // Synthetic source loss has no producer terminal or author.
@@ -583,13 +585,13 @@ impl DurableInputProducer {
                 None,
             )));
         }
+        if capacity == 0 {
+            return Poll::Ready(Ok((
+                DurableInputItem::Terminal(StreamResult::Completed),
+                None,
+            )));
+        }
         if self.guest_delivery.is_none() {
-            if capacity == 0 {
-                return Poll::Ready(Ok((
-                    DurableInputItem::Terminal(StreamResult::Completed),
-                    None,
-                )));
-            }
             let item = std::task::ready!(self.poll_value(cx, store, false, Some(capacity)));
             let Some(observation) = self.pending_observation.take() else {
                 return Poll::Ready(item.map(|item| (item, None)));
@@ -845,8 +847,8 @@ impl DurableInputProducer {
             .as_ref()
             .ok()
             .and_then(|read| read.guest_bytes.clone());
-        let value = match self.finish_receive(receive_result) {
-            Ok(DurableInputEvent::Item(value)) => value,
+        let (value, reader_id, read_ordinal) = match self.finish_receive(receive_result) {
+            Ok(DurableInputEvent::Item(value, reader, ordinal)) => (value, reader, ordinal),
             Ok(DurableInputEvent::Terminal {
                 terminal: StreamTerminal::Finished,
                 ..
@@ -871,7 +873,7 @@ impl DurableInputProducer {
         };
         Poll::Ready(Ok(match guest_bytes {
             Some(bytes) => DurableInputItem::Bytes(bytes),
-            None => DurableInputItem::Value(value),
+            None => DurableInputItem::Value(value, reader_id, read_ordinal),
         }))
     }
 
@@ -908,9 +910,9 @@ impl DurableInputProducer {
         .await
         .map_err(anyhow::Error::from)?;
         match item {
-            DurableInputItem::Value(SchemaValue::U8(byte)) => Ok(Some(vec![byte])),
+            DurableInputItem::Value(SchemaValue::U8(byte), ..) => Ok(Some(vec![byte])),
             DurableInputItem::Bytes(bytes) => Ok(Some(bytes.to_vec())),
-            DurableInputItem::Value(_) => {
+            DurableInputItem::Value(..) => {
                 self.finished = true;
                 anyhow::bail!("tool stdin contains a non-byte value")
             }
@@ -930,7 +932,8 @@ impl<Ctx: WorkerCtx> StreamProducer<Ctx> for DurableInputProducer {
         mut destination: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let (item, observer) = if let Some(capacity) = destination.remaining(&mut store) {
+        let guest_capacity = destination.remaining(&mut store);
+        let (item, observer) = if let Some(capacity) = guest_capacity {
             std::task::ready!(self.poll_guest_value(cx, &mut store, capacity.min(1), finish))?
         } else {
             let item = std::task::ready!(self.poll_value(cx, &mut store, finish, None))?;
@@ -950,13 +953,17 @@ impl<Ctx: WorkerCtx> StreamProducer<Ctx> for DurableInputProducer {
                 let _ = reader.with(|| observer(consumption));
             })?;
         }
-        let value = match item {
-            DurableInputItem::Value(value) => value,
+        let (value, reader, read_ordinal) = match item {
+            DurableInputItem::Value(value, reader, read_ordinal) => (value, reader, read_ordinal),
             DurableInputItem::Bytes(_) => unreachable!("item streams consume one value per read"),
             DurableInputItem::Terminal(result) => return Poll::Ready(Ok(result)),
         };
         let encoded = {
-            let mut resolver = StoreValueResolver::new(&mut store);
+            let mut resolver = if guest_capacity.is_some() {
+                StoreValueResolver::for_stream_item(&mut store, reader, read_ordinal)
+            } else {
+                StoreValueResolver::new(&mut store)
+            };
             match encode_value_with_streams(&value, &mut resolver) {
                 Ok(encoded) => encoded,
                 Err(error) => {
@@ -1028,11 +1035,11 @@ impl<Ctx: WorkerCtx> StreamProducer<Ctx> for DurableByteInputProducer {
                 destination.set_buffer(bytes);
                 Poll::Ready(Ok(StreamResult::Completed))
             }
-            DurableInputItem::Value(SchemaValue::U8(byte)) => {
+            DurableInputItem::Value(SchemaValue::U8(byte), ..) => {
                 destination.set_buffer(bytes::Bytes::copy_from_slice(&[byte]));
                 Poll::Ready(Ok(StreamResult::Completed))
             }
-            DurableInputItem::Value(_) => {
+            DurableInputItem::Value(..) => {
                 self.0.finished = true;
                 Poll::Ready(Err(wasmtime::Error::msg(
                     "tool stdin contains a non-byte value",
@@ -1052,8 +1059,8 @@ fn tool_stdin_delivery(
 ) -> wasmtime::Result<ToolStdinDelivery> {
     Ok(match item {
         DurableInputItem::Bytes(bytes) => ToolStdinDelivery::Chunk(bytes.to_vec()),
-        DurableInputItem::Value(SchemaValue::U8(byte)) => ToolStdinDelivery::Chunk(vec![byte]),
-        DurableInputItem::Value(_) => {
+        DurableInputItem::Value(SchemaValue::U8(byte), ..) => ToolStdinDelivery::Chunk(vec![byte]),
+        DurableInputItem::Value(..) => {
             return Err(wasmtime::Error::msg("tool stdin contains a non-byte value"));
         }
         DurableInputItem::Terminal(StreamResult::Dropped) if producer_failure.is_some() => {

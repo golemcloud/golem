@@ -47,7 +47,8 @@ func TestAQuotaTokenMovesWhenSent(t *testing.T) {
 				t.Errorf("using a moved token gave %v", r)
 			}
 		}()
-		sender.handle()
+		_, release := sender.borrow()
+		release()
 	}()
 
 	c := defs.Compile(reflect.TypeFor[QuotaToken]())
@@ -55,6 +56,25 @@ func TestAQuotaTokenMovesWhenSent(t *testing.T) {
 	root := g.Node(c)
 	if body := g.Build().TypeNodes[root].Body; body.Tag() != types.SchemaTypeBodyQuotaTokenType || body.QuotaTokenType().ResourceName.IsSome() {
 		t.Errorf("a token is typed as tag %d", body.Tag())
+	}
+}
+
+func TestQuotaTokenCannotMoveUntilAllHostCallsReturn(t *testing.T) {
+	h := &types.QuotaToken{}
+	token := QuotaToken{st: &quotaTokenState{h: h}}
+	_, first := token.borrow()
+	_, second := token.borrow()
+	if _, err := token.take(); !errors.Is(err, ErrQuotaTokenBorrowed) {
+		t.Fatalf("transfer during two host calls gave %v", err)
+	}
+	second()
+	if _, err := token.take(); !errors.Is(err, ErrQuotaTokenBorrowed) {
+		t.Fatalf("transfer during the remaining host call gave %v", err)
+	}
+	first()
+	got := roundTrip(t, token)
+	if got.st.h != h {
+		t.Fatal("transfer after host completion lost the token")
 	}
 }
 

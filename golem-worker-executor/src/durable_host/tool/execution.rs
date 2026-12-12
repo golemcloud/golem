@@ -171,9 +171,9 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
-    observe_tool_invoke_plans(accessor, plans, async |responses| {
+    observe_tool_invoke_plans(accessor, plans, async |responses, start| {
         let mut projected = Vec::with_capacity(responses.len());
-        for response in responses {
+        for (slot, response) in responses.into_iter().enumerate() {
             let response = admit_tool_response_secret_holds(
                 accessor,
                 response,
@@ -181,7 +181,12 @@ where
                 None,
             )
             .await?;
-            projected.push(project_tool_response(accessor, response));
+            projected.push(project_tool_response(
+                accessor,
+                response,
+                start,
+                slot as u64,
+            ));
         }
         Ok(projected)
     })
@@ -197,7 +202,10 @@ where
 pub(super) async fn observe_tool_invoke_plans<U, Ctx, R>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     plans: Vec<FutureToolInvokeGet>,
-    finish: impl AsyncFnOnce(Vec<ToolInvokeResponse>) -> anyhow::Result<R>,
+    finish: impl AsyncFnOnce(
+        Vec<ToolInvokeResponse>,
+        Option<golem_common::model::OplogIndex>,
+    ) -> anyhow::Result<R>,
 ) -> anyhow::Result<R>
 where
     U: Send + 'static,
@@ -224,7 +232,7 @@ where
         || accessor.with(|mut access| access.get().state.durability_is_suppressed())
     {
         let responses = await_tool_invoke_plans(accessor, plans).await?;
-        return finish(responses).await;
+        return finish(responses, None).await;
     }
     let request = HostRequestGolemToolAwaitInvokeResults { invocations };
     let expected: HostRequest = request.clone().into();
@@ -258,7 +266,7 @@ where
         }
     }
     let output = match await_tool_invoke_plans(accessor, plans).await {
-        Ok(responses) => finish(responses).await,
+        Ok(responses) => finish(responses, Some(call.start_index())).await,
         Err(error) => Err(error),
     };
     let output = match output {

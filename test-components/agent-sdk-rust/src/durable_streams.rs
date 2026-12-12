@@ -406,6 +406,8 @@ pub trait EphemeralStreamAgent {
 
     #[endpoint(put = "/identity/{label}")]
     fn identity(&self, label: String) -> AgentStream<String>;
+
+    async fn reserve_quota(&self, resource: String);
 }
 
 struct EphemeralStreamAgentImpl;
@@ -425,6 +427,16 @@ impl EphemeralStreamAgent for EphemeralStreamAgentImpl {
             [label, golem_rust::agentic::get_agent_id().uuid.to_string()],
             0,
         )
+    }
+
+    async fn reserve_quota(&self, resource: String) {
+        let token = golem_rust::quota::QuotaToken::new(&resource, 1);
+        token
+            .reserve(1)
+            .await
+            .expect("reserve one unit")
+            .commit(1)
+            .await;
     }
 }
 

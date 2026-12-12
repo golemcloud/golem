@@ -876,11 +876,13 @@ impl Quota for QuotaImpl {
         context: InvocationContext,
     ) -> QuotaExchange {
         let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
-        let reserved = token
-            .0
-            .reserve(1)
-            .map(|reservation| reservation.commit(1))
-            .is_ok();
+        let reserved = match token.0.reserve(1).await {
+            Ok(reservation) => {
+                reservation.commit(1).await;
+                true
+            }
+            Err(_) => false,
+        };
         QuotaExchange {
             provider,
             principal,
@@ -993,9 +995,9 @@ impl EnvironmentProbe for EnvironmentProbeImpl {
             .get()
             .expect("caller environment secret is readable and revealable");
         let token = QuotaToken::new("owner-capacity", expected_use);
-        let reserved = match token.reserve(amount) {
+        let reserved = match token.reserve(amount).await {
             Ok(reservation) => {
-                reservation.commit(commit_amount);
+                reservation.commit(commit_amount).await;
                 true
             }
             Err(_) => false,

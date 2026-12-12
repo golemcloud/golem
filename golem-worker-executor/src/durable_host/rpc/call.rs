@@ -148,6 +148,9 @@ where
     Pair: HostPayloadPair<Req = HostRequestGolemRpcInvoke>,
 {
     reserve_invocation_id_before_await(accessor, accessor.getter())?;
+    accessor
+        .with(|mut access| access.get().await_quota_snapshots(&input))
+        .await;
     let request = accessor.with(|mut access| {
         rpc_call_request(access.get(), this, kind, method_name, input, scope_card)
     })?;
