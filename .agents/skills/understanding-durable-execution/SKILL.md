@@ -2151,6 +2151,8 @@ supported"); an entity body's synchronous call into its owner must pass
 
 ## Snapshots and updates
 
+`Idle` is an oplog status and does not imply a resident invocation loop. For an automatic update of an `Idle` or `Running` agent, `Worker::update` requests `Restart` after committing `PendingUpdate`. Unless `disable_wakeup` is set, it also calls `start_if_needed` so an unloaded agent can apply the update without an invocation. Test this with metadata reads alone: invoking a method would wake the agent and hide a missing start.
+
 `EveryNInvocation` counts per agent, not per residency. The status fold increments `AgentStatusRecord::invocations_since_snapshot` for each surviving `AgentInvocationFinished` and resets it at each surviving `Snapshot`. Constructors and returned method errors count; traps, failed manual updates and duplicate queue removal do not. Deleted history does not count, but history skipped during snapshot recovery does. The cached count and checkpoints are reconstructed from the oplog when unavailable, so loop rebuilds and executor restart preserve it. A blocked or failed save retries after the next completed invocation, not in an idle loop. A trapped save reconstructs the Store before the next invocation. The oplog format is unchanged.
 
 Snapshot save/load runs guest code in a third mode: it neither appends nor consumes durable-call

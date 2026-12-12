@@ -402,9 +402,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         Self::start_if_needed(worker).await?;
                     }
                     UpdateDecision::QueueAndRestart => {
-                        debug!("Enqueued update for running worker");
+                        debug!(disable_wakeup, "Requesting worker restart for update");
                         worker.set_interrupting(InterruptKind::Restart).await?;
-                        debug!("Interrupted running worker for update");
+                        // An idle worker may have no resident invocation loop to restart.
+                        if !disable_wakeup {
+                            Self::start_if_needed(worker).await?;
+                        }
                     }
                     UpdateDecision::Ignore => unreachable!(),
                 }
