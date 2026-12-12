@@ -36,6 +36,9 @@ globalThis.__golemDurableStreamResources = durableStreamResources;
 
 function durableStreamResource(kind, method, requestKeys) {
   return class {
+    static async open(options, auth) {
+      return new this(options, auth);
+    }
     constructor(options, auth) {
       this.options = Object.freeze({ ...options });
       this.auth = auth;
