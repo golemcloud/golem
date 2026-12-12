@@ -18,18 +18,19 @@ use crate::metrics::{ActiveHttpApiStream, HttpApiStreamKind};
 use crate::service::auth::AuthService;
 use crate::service::worker::ConnectWorkerStream;
 use crate::service::worker::{
-    OplogRangeRead, RequestOrigin, WorkerService, proxy_worker_connection,
+    OplogRangeRead, RequestOrigin, WorkerService, WorkerServiceError, proxy_worker_connection,
 };
 use futures::StreamExt;
 use futures::TryStreamExt;
 use golem_common::base_model::api;
+use golem_common::base_model::path::unescape_file_path;
 use golem_common::model::agent::{AgentMetadataDto, RevertWorkerTarget};
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::card::StoredCard;
 use golem_common::model::component::{CanonicalFilePath, ComponentRevision, PluginPriority};
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::filesystem::FileReadMode;
+use golem_common::model::filesystem::{FileReadError, FileReadMode};
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::{OplogCursor, OplogScanAllowance};
 use golem_common::model::oplog::{OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry};
@@ -944,7 +945,13 @@ impl WorkerApi {
     }
 }
 
+/// The escaped path `name` of a file read or listing, normalized. Text that no raw path escapes
+/// to, and a raw path with a NUL, give `VALIDATION_ERROR` before the normalization can remove the
+/// segment that holds them.
 fn make_component_file_path(name: String) -> Result<CanonicalFilePath> {
+    if !unescape_file_path(&name).is_some_and(|raw| !raw.contains(&0)) {
+        return Err(WorkerServiceError::FileRead(FileReadError::InvalidTarget).into());
+    }
     CanonicalFilePath::from_rel_str(&name).map_err(|error| {
         ApiEndpointError::bad_request(
             api::error_code::INVALID_FILE_NAME,
@@ -1014,4 +1021,36 @@ pub enum FileContentResponse {
         #[oai(header = "Golem-File-Snapshot-Index")]
         Option<u64>,
     ),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    fn a_file_path_refuses_an_invalid_escape_that_normalization_removes() {
+        for name in [
+            "logs/\\q/../ok",
+            "logs/\\x00/../ok",
+            "logs/*/../ok",
+            "logs/\\x41/../ok",
+        ] {
+            assert!(
+                matches!(
+                    make_component_file_path(name.to_string()),
+                    Err(ApiEndpointError::BadRequest(Json(ref body)))
+                        if body.code == api::error_code::VALIDATION_ERROR
+                ),
+                "{name}"
+            );
+        }
+        // A valid escaped path keeps its escaped form, and normalization still removes `..`.
+        assert_eq!(
+            make_component_file_path("logs/a\\*b/../c\\\\d".to_string())
+                .unwrap()
+                .as_abs_str(),
+            "/logs/c\\\\d"
+        );
+    }
 }
