@@ -655,6 +655,7 @@ impl WorkerClient for FakeServer {
         _: &Uuid,
         _: &str,
         _: Option<&Uuid>,
+        _: Option<bool>,
     ) -> Result<GetFilesResponse, golem_client::Error<WorkerError>> {
         unimplemented!()
     }
@@ -674,7 +675,8 @@ impl WorkerClient for FakeServer {
         _: &Uuid,
         _: &str,
         _: Option<&Uuid>,
-    ) -> Result<Bytes, golem_client::Error<WorkerError>> {
+        _: Option<bool>,
+    ) -> Result<(Bytes, reqwest::header::HeaderMap), golem_client::Error<WorkerError>> {
         unimplemented!()
     }
 
