@@ -6,7 +6,7 @@
  */
 let registered: Array<any> = []
 
-export const getAllAgentTypes = (): Array<any> => registered
+export const getAllAgentTypes = async (): Promise<Array<any>> => registered
 
 export const getAgentType = (name: string): any =>
   registered.find((r) => r.agentType.typeName === name)

@@ -517,7 +517,9 @@ struct SelfCallingConstructorImpl {
 impl SelfCallingConstructor for SelfCallingConstructorImpl {
     async fn new(name: String, schedule: bool) -> Self {
         let _ = name;
-        let this = SelfCallingConstructorClient::bind_self().expect("bind the constructing agent");
+        let this = SelfCallingConstructorClient::bind_self()
+            .await
+            .expect("bind the constructing agent");
         let outcome = if schedule {
             match this.schedule_bump(in_secs(1)).await {
                 Ok(_) => "scheduled".to_string(),

@@ -69,18 +69,20 @@ object AgentHostApi {
     def get(): js.Promise[Uint8Array] = js.native
   }
 
-  def registeredAgentType(typeName: String): Option[RegisteredAgentType] = {
-    val v = AgentRegistryModule.getAgentType(typeName)
-    if (v == null || js.isUndefined(v)) None else Some(v)
-  }
+  def registeredAgentType(typeName: String): scala.concurrent.Future[Option[RegisteredAgentType]] =
+    golem.FutureInterop
+      .fromPromise(AgentRegistryModule.getAgentType(typeName))
+      .map(toOption[RegisteredAgentType])(golem.concurrent.Implicits.global)
 
-  def registeredAgentTypeFor(agentId: AgentIdLiteral): Option[RegisteredAgentType] = {
-    val value = AgentRegistryModule.getAgentTypeByAgentId(agentId)
-    if (value == null || js.isUndefined(value)) None else Some(value)
-  }
+  def registeredAgentTypeFor(agentId: AgentIdLiteral): scala.concurrent.Future[Option[RegisteredAgentType]] =
+    golem.FutureInterop
+      .fromPromise(AgentRegistryModule.getAgentTypeByAgentId(agentId))
+      .map(toOption[RegisteredAgentType])(golem.concurrent.Implicits.global)
 
-  def getAllAgentTypes(): List[RegisteredAgentType] =
-    AgentRegistryModule.getAllAgentTypes().toList
+  def getAllAgentTypes(): scala.concurrent.Future[List[RegisteredAgentType]] =
+    golem.FutureInterop
+      .fromPromise(AgentRegistryModule.getAllAgentTypes())
+      .map(_.toList)(golem.concurrent.Implicits.global)
 
   def resolveComponentId(componentReference: String): Option[ComponentIdLiteral] =
     toOption(HostModule.resolveComponentId(componentReference))
@@ -310,11 +312,11 @@ object AgentHostApi {
   @js.native
   @JSImport("golem:agent/host@2.0.0", JSImport.Namespace)
   private object AgentRegistryModule extends js.Object {
-    def getAgentType(typeName: String): RegisteredAgentType = js.native
+    def getAgentType(typeName: String): js.Promise[RegisteredAgentType] = js.native
 
-    def getAllAgentTypes(): js.Array[RegisteredAgentType] = js.native
+    def getAllAgentTypes(): js.Promise[js.Array[RegisteredAgentType]] = js.native
 
-    def getAgentTypeByAgentId(agentId: AgentIdLiteral): RegisteredAgentType = js.native
+    def getAgentTypeByAgentId(agentId: AgentIdLiteral): js.Promise[RegisteredAgentType] = js.native
 
     def createWebhook(promiseId: PromiseIdLiteral): js.Promise[String] = js.native
 

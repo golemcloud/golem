@@ -738,8 +738,8 @@ export function selfAgentTypeName(): string | undefined {
 }
 
 /** Bind self without creating or initializing a target, retaining its recorded identity. */
-export function bindSelfRemoteAgent(expectedTypeName: string): RemoteAgentHandleView {
-  const [rawAgentId, rpc] = mapRpcError('Failed to bind self', () => WasmRpc.bindSelf());
+export async function bindSelfRemoteAgent(expectedTypeName: string): Promise<RemoteAgentHandleView> {
+  const [rawAgentId, rpc] = await mapAsyncRpcError('Failed to bind self', () => WasmRpc.bindSelf());
   try {
     const typeName = selfAgentTypeName();
     if (typeName !== expectedTypeName) {

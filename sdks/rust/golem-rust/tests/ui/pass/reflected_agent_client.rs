@@ -69,7 +69,7 @@ async fn full_clients(agent_id: &golem_rust::AgentId) {
     let _status = ephemeral.status();
     let _: Result<golem_rust::Invocation<String>, golem_rust::GolemReflectError> =
         ephemeral.trigger_status().await;
-    let method_only = SearchApiClient::get_by_id(agent_id).expect("method-only client");
+    let method_only = SearchApiClient::get_by_id(agent_id).await.expect("method-only client");
     let _: Result<golem_rust::AgentId, golem_rust::GolemReflectError> =
         method_only.agent_id().await;
 }

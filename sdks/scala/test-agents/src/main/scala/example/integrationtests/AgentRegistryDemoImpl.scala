@@ -22,36 +22,37 @@ import golem.runtime.annotations.agentImplementation
 
 import scala.annotation.unused
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import golem.concurrent.Implicits.global
 import scala.scalajs.js
 
 @agentImplementation()
 final class AgentRegistryDemoImpl(@unused private val name: String) extends AgentRegistryDemo {
 
-  override def exploreRegistry(): Future[String] = Future.successful {
+  override def exploreRegistry(): Future[String] = for {
+    allTypes    <- HostApi.getAllAgentTypes()
+    counterType <- HostApi.registeredAgentType("counter")
+    unknownType <- HostApi.registeredAgentType("nonexistent-agent")
+    selfMeta     = HostApi.getSelfMetadata()
+    selfType    <- HostApi.registeredAgentTypeFor(selfMeta.agentId)
+  } yield {
     val sb = new StringBuilder
     sb.append("=== Agent Registry Demo ===\n")
 
     // registeredAgentType
-    val counterType = HostApi.registeredAgentType("counter")
     sb.append(s"registeredAgentType('counter')=$counterType\n")
     counterType.foreach { rt =>
       sb.append(s"  typeName=${rt.typeName}\n")
     }
 
-    val unknownType = HostApi.registeredAgentType("nonexistent-agent")
     sb.append(s"registeredAgentType('nonexistent-agent')=$unknownType\n")
 
     // getAllAgentTypes
-    val allTypes = HostApi.getAllAgentTypes()
     sb.append(s"getAllAgentTypes count=${allTypes.size}\n")
     allTypes.foreach { t =>
       sb.append(s"  type: ${t.typeName}\n")
     }
 
     // registeredAgentTypeFor
-    val selfMeta = HostApi.getSelfMetadata()
-    val selfType = HostApi.registeredAgentTypeFor(selfMeta.agentId)
     sb.append(s"registeredAgentTypeFor('${selfMeta.agentId}')=$selfType\n")
 
     // resolveComponentId
@@ -151,7 +152,7 @@ final class AgentRegistryDemoImpl(@unused private val name: String) extends Agen
       id      <- created.agentId()
       _        = sb.append(s"created counter $id\n")
       first   <- created.increment()
-      again    = CounterClient.getById(id)
+      again   <- CounterClient.getById(id)
       second  <- again.increment()
     } yield {
       sb.append(s"counter.increment() = $first\n")

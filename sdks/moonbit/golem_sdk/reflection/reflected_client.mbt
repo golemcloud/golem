@@ -253,13 +253,13 @@ fn decode_agent_type(
 
 ///|
 #alias(get_all_actor_types)
-pub fn get_all_agent_types() -> Array[AgentType] raise ReflectError {
+pub async fn get_all_agent_types() -> Array[AgentType] {
   @agentHost.get_all_agent_types().map(decode_agent_type)
 }
 
 ///|
 #alias(get_actor_type)
-pub fn get_agent_type(name : String) -> AgentType? raise ReflectError {
+pub async fn get_agent_type(name : String) -> AgentType? {
   match @agentHost.get_agent_type(name) {
     Some(agent_type) => Some(decode_agent_type(agent_type))
     None => None
@@ -270,9 +270,9 @@ pub fn get_agent_type(name : String) -> AgentType? raise ReflectError {
 /// Gets the deployed agent type that the type tag of an agent ID names.
 /// Returns `None` when no deployed agent type has that tag.
 #alias(get_actor_type_by_actor_id)
-pub fn get_agent_type_by_agent_id(
+pub async fn get_agent_type_by_agent_id(
   agent_id : @schema.AgentId,
-) -> AgentType? raise ReflectError {
+) -> AgentType? {
   match @agentHost.get_agent_type_by_agent_id(agent_id.to_wit()) {
     Some(agent_type) => Some(decode_agent_type(agent_type))
     None => None
