@@ -22,6 +22,7 @@ import golem.runtime.annotations.agentImplementation
 
 import scala.annotation.unused
 import scala.concurrent.Future
+import golem.concurrent.Implicits.global
 
 @agentImplementation()
 final class GuardsDemoImpl(@unused private val name: String) extends GuardsDemo {
@@ -59,13 +60,11 @@ final class GuardsDemoImpl(@unused private val name: String) extends GuardsDemo 
     sb.result()
   }
 
-  override def oplogDemo(): Future[String] = Future.successful {
-    val sb = new StringBuilder
-    sb.append("=== Oplog Management Demo ===\n")
-
-    HostApi.oplogCommit(1)
-    sb.append("oplogCommit(1) completed\n")
-
-    sb.result()
-  }
+  override def oplogDemo(): Future[String] =
+    HostApi.oplogCommit(1).map { _ =>
+      val sb = new StringBuilder
+      sb.append("=== Oplog Management Demo ===\n")
+      sb.append("oplogCommit(1) completed\n")
+      sb.result()
+    }
 }

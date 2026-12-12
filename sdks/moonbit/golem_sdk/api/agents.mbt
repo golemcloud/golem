@@ -27,7 +27,7 @@ pub using @raw {
 /// Golem OSS: "{component_name}"
 /// Golem Cloud: "{component_name}", "{project_name}/{component_name}",
 ///   or "{account_id}/{project_name}/{component_name}"
-pub fn resolve_component_id(
+pub async fn resolve_component_id(
   component_reference : String,
 ) -> @types.ComponentId? {
   @raw.resolve_component_id(component_reference)

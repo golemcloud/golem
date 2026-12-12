@@ -34,6 +34,10 @@ final class AgentRegistryDemoImpl(@unused private val name: String) extends Agen
     unknownType <- HostApi.registeredAgentType("nonexistent-agent")
     selfMeta     = HostApi.getSelfMetadata()
     selfType    <- HostApi.registeredAgentTypeFor(selfMeta.agentId)
+    componentId <- HostApi
+                     .resolveComponentId("self")
+                     .map(id => s"resolveComponentId('self')=$id\n")
+                     .recover { case e: Throwable => s"resolveComponentId('self') error: ${e.getMessage}\n" }
   } yield {
     val sb = new StringBuilder
     sb.append("=== Agent Registry Demo ===\n")
@@ -56,12 +60,7 @@ final class AgentRegistryDemoImpl(@unused private val name: String) extends Agen
     sb.append(s"registeredAgentTypeFor('${selfMeta.agentId}')=$selfType\n")
 
     // resolveComponentId
-    try {
-      val componentId = HostApi.resolveComponentId("self")
-      sb.append(s"resolveComponentId('self')=$componentId\n")
-    } catch {
-      case e: Throwable => sb.append(s"resolveComponentId('self') error: ${e.getMessage}\n")
-    }
+    sb.append(componentId)
 
     sb.result()
   }

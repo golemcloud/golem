@@ -41,6 +41,10 @@ pub trait SharedTally {
         cancel: Option<PromiseId>,
     ) -> Option<String>;
 
+    /// Commits the oplog to one replica beside a sibling task that prints a line. Returns
+    /// `false` when `cancel` completes first and the commit future is dropped.
+    async fn commit_oplog_with_progress(&self, cancel: Option<PromiseId>) -> bool;
+
     async fn complete_promise_payload(&self, promise: PromiseId, data: Vec<u8>) -> bool;
 
     async fn promise_payload(&self, promise: PromiseId) -> Vec<u8>;
@@ -632,6 +636,14 @@ impl SharedTally for SharedTallyImpl {
                         let id = rpc.agent_id().await.expect("bound agent identity");
                         Ok(vec![golem_rust::Uuid::from(id.uuid).to_string()])
                     }
+                    lookup if lookup.starts_with("api-resolve-component:") => {
+                        let name = &lookup["api-resolve-component:".len()..];
+                        Ok(golem_rust::resolve_component_id(name)
+                            .await
+                            .into_iter()
+                            .map(|id| golem_rust::Uuid::from(id.uuid).to_string())
+                            .collect())
+                    }
                     _ => panic!("unknown discovery lookup"),
                 }
             };
@@ -654,6 +666,30 @@ impl SharedTally for SharedTallyImpl {
                 drop(discovery);
                 println!("agent-type discovery future dropped");
                 None
+            }
+        }
+    }
+
+    async fn commit_oplog_with_progress(&self, cancel: Option<PromiseId>) -> bool {
+        let commit = async {
+            futures::join!(golem_rust::oplog_commit(1), async {
+                println!("oplog commit sibling task progressed");
+            });
+        };
+        let cancellation = async {
+            match cancel {
+                Some(cancel) => {
+                    await_promise(&cancel).await;
+                }
+                None => futures::future::pending::<()>().await,
+            }
+        };
+        match futures::future::select(Box::pin(commit), Box::pin(cancellation)).await {
+            futures::future::Either::Left(_) => true,
+            futures::future::Either::Right(((), commit)) => {
+                drop(commit);
+                println!("oplog commit future dropped");
+                false
             }
         }
     }
@@ -2270,7 +2306,7 @@ impl SharedTally for SharedTallyImpl {
             golem_rust::wasip3::clocks::monotonic_clock::wait_for(millis.saturating_mul(1_000_000))
                 .await;
             Self::add(&total, &additions, amount);
-            golem_rust::oplog_commit(1);
+            golem_rust::oplog_commit(1).await;
         });
         "returned".to_string()
     }
@@ -2329,7 +2365,7 @@ impl SharedTally for SharedTallyImpl {
                 other => panic!("unknown action {other}"),
             }
             Self::add(&total, &additions, 1);
-            golem_rust::oplog_commit(1);
+            golem_rust::oplog_commit(1).await;
         });
         "returned".to_string()
     }

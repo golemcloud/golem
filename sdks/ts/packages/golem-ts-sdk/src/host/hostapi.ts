@@ -127,8 +127,10 @@ export function generateIdempotencyKey(): Uuid {
  * Get the component-id for a given component reference.
  * Returns undefined when no component with the specified reference exists.
  */
-export function resolveComponentId(componentReference: string): ComponentId | undefined {
-  const raw = rawResolveComponentId(componentReference);
+export async function resolveComponentId(
+  componentReference: string,
+): Promise<ComponentId | undefined> {
+  const raw = await rawResolveComponentId(componentReference);
   return raw ? ComponentId.from(raw) : undefined;
 }
 

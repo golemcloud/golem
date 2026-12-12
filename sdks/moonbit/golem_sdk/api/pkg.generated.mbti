@@ -42,11 +42,11 @@ pub fn get_self_metadata() -> @host.AgentMetadata
 
 pub fn next_retry_delay(@retry.RetryPolicy?, FixedArray[Byte], UInt64, String, String, Array[(String, @retry.PredicateValue)]) -> Result[@retry.RetryDecision, String]
 
-pub fn oplog_commit(Byte) -> Unit
+pub async fn oplog_commit(Byte) -> Unit
 
 pub fn remove_retry_policy(String) -> Unit
 
-pub fn resolve_component_id(String) -> @types.ComponentId?
+pub async fn resolve_component_id(String) -> @types.ComponentId?
 
 pub fn resolve_retry_policy(String, String, Array[(String, @retry.PredicateValue)]) -> Result[@retry.RetryPolicy?, String]
 

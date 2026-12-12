@@ -359,7 +359,7 @@ export const resolveComponentId = (
 ): Effect.Effect<RawComponentId | undefined, AgentsHostError, AgentHostClient> =>
   Effect.gen(function* () {
     const ah = yield* AgentHostClient
-    return yield* Effect.try({
+    return yield* Effect.tryPromise({
       try: () => ah.resolveComponentId(componentReference),
       catch: (e) => new AgentsHostError(e),
     })
