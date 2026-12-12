@@ -2702,6 +2702,11 @@ impl WorkerService {
         surface: Surface,
     ) -> WorkerResult<FileReadResponse> {
         validate_file_read_path(path)?;
+        // A mounted route takes the raw path, not the escaped form of a listing, so it keeps
+        // refusing the names that only the escaped form can name.
+        if path.chars().any(|c| c.is_control() || c == '\\') {
+            return Err(FileReadError::InvalidTarget.into());
+        }
         let path =
             CanonicalFilePath::from_abs_str(path).map_err(|_| FileReadError::InvalidTarget)?;
         let (registered, component) = self
