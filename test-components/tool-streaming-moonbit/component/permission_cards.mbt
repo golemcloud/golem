@@ -333,7 +333,7 @@ pub async fn MoonBitPermissionAgent::scope_rpc(
 /// `present/<parent is the root>/<lower-positive grant count>`, or `absent`,
 /// followed by `/readable` when this agent can read the oplog of the agent
 /// whose ID has the text form `viewed`, and `/denied` otherwise.
-pub fn MoonBitPermissionAgent::scope_report(
+pub async fn MoonBitPermissionAgent::scope_report(
   self : Self,
   viewed : String,
 ) -> String {
@@ -436,7 +436,7 @@ pub fn MoonBitPermissionAgent::revoke_installed_card(
 /// Whether this agent can read the oplog of the agent whose ID has the text form
 /// `viewed`. The read starts past the end of the oplog, so it checks the
 /// authority without projecting any entry.
-pub fn MoonBitPermissionAgent::can_read_oplog(
+pub async fn MoonBitPermissionAgent::can_read_oplog(
   self : Self,
   viewed : String,
 ) -> Bool {
