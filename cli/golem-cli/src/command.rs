@@ -2040,8 +2040,10 @@ pub mod worker {
             /// `/data`). Always starts with `/`.
             #[arg(default_value = "/")]
             path: String,
-            /// List the live directory: load an unloaded agent instead of listing its newest
-            /// filesystem snapshot. A failed agent still lists the directory of its newest snapshot.
+            /// List the live directory: load an unloaded agent that can run instead of listing
+            /// its newest filesystem snapshot. A failed, exited or never-live agent still lists
+            /// the directory of its newest snapshot, or gives AGENT_FILES_NOT_RECONSTRUCTIBLE
+            /// without one.
             #[arg(long)]
             latest: bool,
         },
@@ -2064,8 +2066,9 @@ pub mod worker {
             /// or output.bin if no basename is available.
             #[arg(long)]
             output: Option<String>,
-            /// Read the live file: load an unloaded agent instead of reading its newest
-            /// filesystem snapshot. A failed agent still gives the file of its newest snapshot.
+            /// Read the live file: load an unloaded agent that can run instead of reading its
+            /// newest filesystem snapshot. A failed, exited or never-live agent still gives the
+            /// file of its newest snapshot, or AGENT_FILES_NOT_RECONSTRUCTIBLE without one.
             #[arg(long)]
             latest: bool,
         },

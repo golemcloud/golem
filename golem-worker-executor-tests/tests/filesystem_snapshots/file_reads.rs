@@ -12,16 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Management reads of the files of unloaded and failed agents: a read without `latest` gives the
-//! file of the newest filesystem snapshot without a start, and a failed agent without a snapshot
-//! has no readable files.
+//! Management reads of the files of unloaded, failed and never-live agents: a read without
+//! `latest` gives the file of the newest filesystem snapshot without a start, an agent that cannot
+//! run reads its snapshot in either mode, and without a snapshot it has no readable files. No read
+//! starts a never-live agent.
 
 use super::*;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    GetAgentWalletRequest, get_agent_wallet_response,
+};
 use golem_common::model::AgentStatus;
 use golem_common::model::RetryConfig;
 use golem_common::model::agent::{AgentFileSystemNode, AgentFileSystemNodeKind};
+use golem_common::model::caller::Caller;
 use golem_common::model::filesystem::{FileReadError, FileReadHead, FileReadMode, FileReadSource};
 use golem_schema::model::CardId as SchemaCardId;
+use golem_test_framework::dsl::{CALL_TIMEOUT, within};
 use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
@@ -459,11 +465,176 @@ async fn a_read_skips_a_periodic_snapshot_that_does_not_restore_for_this_read_on
     .await
 }
 
-/// A never-live fork refuses a file read as its start refuses it, also when it has a snapshot to
-/// read: an unloaded fork in either mode, and a fork of a failed agent.
+/// A never-live fork of `agent` at the tip of its oplog.
+async fn never_live_fork(
+    executor: &TestWorkerExecutor,
+    agent: &Agent,
+) -> anyhow::Result<OwnedAgentId> {
+    let tip = crate::never_live::tip(executor, &agent.worker_id).await?;
+    executor.fork_worker_never_live(&agent.worker_id, tip).await
+}
+
+/// Asserts that the reads of `fork` started nothing: this executor ran no instance of it, it is
+/// not loaded, and its oplog still ends at `tip`.
+async fn assert_not_started(
+    executor: &TestWorkerExecutor,
+    fork: &OwnedAgentId,
+    tip: OplogIndex,
+) -> anyhow::Result<()> {
+    assert_eq!(
+        executor.instance_load_count(&fork.agent_id),
+        0,
+        "a read started {fork}"
+    );
+    assert!(
+        !executor.worker_is_loaded(fork).await,
+        "a read loaded {fork}"
+    );
+    assert_eq!(
+        crate::never_live::tip(executor, fork).await?,
+        tip,
+        "a read wrote to the oplog of {fork}"
+    );
+    Ok(())
+}
+
+/// Whether the metadata of `agent` holds a pending update.
+async fn has_pending_update(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+) -> anyhow::Result<bool> {
+    Ok(executor
+        .get_worker_metadata(agent)
+        .await?
+        .updates
+        .iter()
+        .any(|update| matches!(update, UpdateRecord::PendingUpdate(_))))
+}
+
+/// Whether `error` is the `AgentNeverLive` refusal of `fork`.
+fn is_never_live_refusal(error: &anyhow::Error, fork: &OwnedAgentId) -> bool {
+    matches!(
+        error.downcast_ref::<WorkerExecutorError>(),
+        Some(WorkerExecutorError::AgentNeverLive { agent_id }) if *agent_id == fork.agent_id
+    )
+}
+
+/// The wallet cards of `agent`. A failed read gives the worker error as a typed error.
+async fn read_wallet(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let response = executor
+        .client
+        .clone()
+        .get_agent_wallet(GetAgentWalletRequest {
+            agent_id: Some(agent.agent_id.into()),
+            component_owner_account_id: Some(executor.context.account_id.into()),
+            environment_id: Some(agent.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(Caller::anonymous().into()),
+        })
+        .await?
+        .into_inner();
+    match response.result {
+        Some(get_agent_wallet_response::Result::Success(success)) => Ok(success.wallet_cards),
+        Some(get_agent_wallet_response::Result::Failure(error)) => Err(anyhow::Error::new(
+            WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+        )),
+        None => Err(anyhow!("the wallet read gave no result")),
+    }
+}
+
+/// Asserts that a `Live` mode listing, a `Live` mode file read and a wallet read of `fork` are
+/// refused with `AgentNeverLive`.
+async fn assert_live_inspections_refused(
+    executor: &TestWorkerExecutor,
+    fork: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let listing = executor
+        .list_files_in_mode(fork, "/", FileReadMode::Live)
+        .await
+        .expect_err("a never-live fork has no live listing");
+    assert!(is_never_live_refusal(&listing, fork), "{listing:#}");
+    let live = executor
+        .read_file_in_mode(fork, "/a.txt", FileReadMode::Live)
+        .await
+        .expect_err("a never-live fork has no live files");
+    assert!(is_never_live_refusal(&live, fork), "{live:#}");
+    let wallet = read_wallet(executor, fork)
+        .await
+        .expect_err("a never-live fork gives no wallet");
+    assert!(is_never_live_refusal(&wallet, fork), "{wallet:#}");
+    Ok(())
+}
+
+/// Asserts that a file read of `/a.txt` and a listing of `/` of `fork` give
+/// `FilesNotReconstructible` in both modes.
+async fn assert_files_not_reconstructible(
+    executor: &TestWorkerExecutor,
+    fork: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    for latest in [false, true] {
+        let read = executor
+            .read_file(fork, "/a.txt", latest)
+            .await
+            .expect_err("the fork has no snapshot to read");
+        assert!(
+            read.to_string()
+                .contains("FILE_READ_ERROR_FILES_NOT_RECONSTRUCTIBLE"),
+            "latest: {latest}: {read:#}"
+        );
+        let listing = executor
+            .list_files(fork, "/", latest)
+            .await
+            .expect_err("the fork has no snapshot to list");
+        assert_eq!(
+            listing.downcast_ref::<FileReadError>(),
+            Some(&FileReadError::FilesNotReconstructible),
+            "latest: {latest}: {listing:#}"
+        );
+    }
+    Ok(())
+}
+
+/// Reads `/logs/a.txt` and lists `/logs` of each of `forks` in both modes, and asserts that each
+/// read and listing gives the snapshot record at `index` and starts nothing. A `Live` mode listing,
+/// a `Live` mode file read and a wallet read are refused also with a snapshot.
+async fn assert_snapshot_reads_without_a_start(
+    executor: &TestWorkerExecutor,
+    forks: &[OwnedAgentId],
+    index: OplogIndex,
+) -> anyhow::Result<()> {
+    let saved = vec![("a.txt".to_string(), AgentFileSystemNodeKind::File, Some(5))];
+    for fork in forks {
+        let tip = crate::never_live::tip(executor, fork).await?;
+        for latest in [false, true] {
+            let (source, bytes) = executor.read_file(fork, "/logs/a.txt", latest).await?;
+            assert_eq!(
+                (source, bytes.as_ref()),
+                (FileReadSource::Snapshot { index }, b"saved".as_slice()),
+                "{fork}, latest: {latest}"
+            );
+            let (source, nodes) = executor.list_files(fork, "/logs", latest).await?;
+            assert_eq!(
+                (source, listed(&nodes)),
+                (FileReadSource::Snapshot { index }, saved.clone()),
+                "{fork}, latest: {latest}"
+            );
+        }
+        assert_live_inspections_refused(executor, fork).await?;
+        assert_not_started(executor, fork, tip).await?;
+    }
+    Ok(())
+}
+
+/// A never-live fork reads like an agent that cannot run. A file read in either mode gives the
+/// file of the snapshot that a start would restore and the index of its record, and does not
+/// start the fork, also after a real executor restart. This holds for an unloaded fork and for a
+/// fork of a failed agent.
 #[test]
 #[timeout("4m")]
-async fn a_never_live_fork_refuses_file_reads_also_with_a_snapshot(
+async fn a_never_live_fork_gives_the_file_of_its_snapshot_without_a_start(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
@@ -482,7 +653,7 @@ async fn a_never_live_fork_refuses_file_reads_also_with_a_snapshot(
         agent
             .apply_all(&executor, &[Operation::Mkdir { path: "logs" }])
             .await?;
-        agent
+        let (index, _) = agent
             .apply_and_confirm(
                 &executor,
                 Operation::Write {
@@ -491,38 +662,49 @@ async fn a_never_live_fork_refuses_file_reads_also_with_a_snapshot(
                 },
             )
             .await?;
-        let unloaded = executor
-            .fork_worker_never_live(
-                &agent.worker_id,
-                crate::never_live::tip(&executor, &agent.worker_id).await?,
-            )
-            .await?;
+        let unloaded = never_live_fork(&executor, &agent).await?;
         agent
             .fail_after_write(&executor, "logs/a.txt", "after the snapshot")
             .await?;
-        let failed = executor
-            .fork_worker_never_live(
-                &agent.worker_id,
-                crate::never_live::tip(&executor, &agent.worker_id).await?,
-            )
-            .await?;
+        let failed = never_live_fork(&executor, &agent).await?;
+        let forks = [unloaded, failed];
 
-        for fork in [&unloaded, &failed] {
-            for latest in [false, true] {
-                let error = executor
-                    .read_file(fork, "/logs/a.txt", latest)
-                    .await
-                    .expect_err("a never-live fork reads no file");
-                assert!(
-                    matches!(
-                        error.downcast_ref::<WorkerExecutorError>(),
-                        Some(WorkerExecutorError::AgentNeverLive { agent_id })
-                            if *agent_id == fork.agent_id
-                    ),
-                    "{fork}, latest: {latest}: {error:#}"
-                );
-            }
-        }
+        assert_snapshot_reads_without_a_start(&executor, &forks, index).await?;
+        let executor = executor.restart(Teardown::Release).await?;
+        assert_snapshot_reads_without_a_start(&executor, &forks, index).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// A never-live fork without a filesystem snapshot has no readable files: a file read and a listing
+/// in either mode give `FilesNotReconstructible` and do not start the fork.
+#[test]
+#[timeout("4m")]
+async fn a_never_live_fork_without_a_snapshot_has_no_readable_files(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor =
+            start_with_overrides(deps, &context, without_snapshot_records(&store)).await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "never-live-without-snapshot",
+            &[],
+        )
+        .await?;
+        agent.apply_all(&executor, &[write("a.txt")]).await?;
+        let fork = never_live_fork(&executor, &agent).await?;
+        let tip = crate::never_live::tip(&executor, &fork).await?;
+
+        assert_files_not_reconstructible(&executor, &fork).await?;
+        assert_not_started(&executor, &fork, tip).await?;
         Ok(())
     })
     .await
@@ -1003,6 +1185,169 @@ async fn an_unloaded_agent_lists_its_newest_snapshot_and_latest_loads_it(
         assert!(listed(&latest_nodes).contains(&a_txt), "{latest_nodes:?}");
         // The start of the listing with `latest` restores the snapshot.
         assert_eq!(store.restored_names(), vec![name]);
+        Ok(())
+    })
+    .await
+}
+
+/// A never-live fork refuses a `Live` mode listing, a `Live` mode file read and a wallet read with
+/// `AgentNeverLive`, and none of them starts it, also after a real executor restart.
+#[test]
+#[timeout("4m")]
+async fn a_never_live_fork_refuses_live_reads_and_wallet_reads(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor =
+            start_with_overrides(deps, &context, without_snapshot_records(&store)).await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "never-live-inspections",
+            &[],
+        )
+        .await?;
+        agent.apply_all(&executor, &[write("a.txt")]).await?;
+        let fork = never_live_fork(&executor, &agent).await?;
+        let tip = crate::never_live::tip(&executor, &fork).await?;
+
+        assert_live_inspections_refused(&executor, &fork).await?;
+        assert_not_started(&executor, &fork, tip).await?;
+        let executor = executor.restart(Teardown::Release).await?;
+        assert_live_inspections_refused(&executor, &fork).await?;
+        assert_not_started(&executor, &fork, tip).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// A never-live fork with a queued automatic update starts only to apply that update, so no read
+/// starts it. A file read and a listing in either mode read the snapshot that the start of the
+/// update would restore. The start of an automatic update to the current revision selects no
+/// snapshot record, so the read and the listing give `FilesNotReconstructible`. A `Live` mode
+/// listing, a `Live` mode file read and a wallet read are refused with `AgentNeverLive`. The update
+/// stays pending.
+#[test]
+#[timeout("4m")]
+async fn no_read_starts_a_never_live_fork_with_a_pending_update(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            failing_without_retries(snapshotting(&store, CONFIRMATION_WAIT, None)),
+        )
+        .await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "never-live-pending-update",
+            &[],
+        )
+        .await?;
+        agent.apply_and_confirm(&executor, write("a.txt")).await?;
+        let fork = never_live_fork(&executor, &agent).await?;
+        let revision = executor
+            .get_worker_metadata(&fork)
+            .await?
+            .component_revision;
+        executor.auto_update_worker(&fork, revision, true).await?;
+        assert!(
+            has_pending_update(&executor, &fork).await?,
+            "the update of {fork} is not pending"
+        );
+        let tip = crate::never_live::tip(&executor, &fork).await?;
+
+        assert_files_not_reconstructible(&executor, &fork).await?;
+        assert_live_inspections_refused(&executor, &fork).await?;
+        assert_not_started(&executor, &fork, tip).await?;
+        assert!(
+            has_pending_update(&executor, &fork).await?,
+            "a read applied the update of {fork}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A never-live fork that is starting for its update, held after its generation prepared the
+/// instance, reads like an unloaded fork: a file read and a listing in either mode give at once
+/// what the selection gives, and take neither the resident nor the live path. The pending
+/// automatic update to the current revision selects no snapshot record, so the read and the
+/// listing give `FilesNotReconstructible`. They start nothing more, and the update completes after
+/// the hold.
+#[test]
+#[timeout("4m")]
+async fn a_never_live_fork_starting_for_its_update_reads_without_the_live_path(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            failing_without_retries(snapshotting(&store, CONFIRMATION_WAIT, None)),
+        )
+        .await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "never-live-starting",
+            &[],
+        )
+        .await?;
+        agent.apply_and_confirm(&executor, write("a.txt")).await?;
+        let fork = never_live_fork(&executor, &agent).await?;
+        let forked = crate::never_live::tip(&executor, &fork).await?;
+        let revision = executor
+            .get_worker_metadata(&fork)
+            .await?
+            .component_revision;
+
+        let (prepared, release) = executor.gate_next_prepared_instance(&fork.agent_id);
+        executor.auto_update_worker(&fork, revision, false).await?;
+        within(
+            CALL_TIMEOUT,
+            "the update generation to prepare its instance",
+            prepared,
+        )
+        .await??;
+        within(
+            CALL_TIMEOUT,
+            "a file read and a listing of the starting fork",
+            assert_files_not_reconstructible(&executor, &fork),
+        )
+        .await??;
+        let _ = release.send(());
+
+        let outcomes = crate::never_live::settled_update_outcomes(&executor, &fork, forked).await?;
+        assert!(
+            matches!(
+                outcomes.as_slice(),
+                [outcome] if matches!(outcome.entry, PublicOplogEntry::SuccessfulUpdate(_))
+            ),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            executor.instance_load_count(&fork.agent_id),
+            1,
+            "a read started {fork} again"
+        );
         Ok(())
     })
     .await

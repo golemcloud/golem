@@ -191,7 +191,9 @@ pub enum WorkerExecutorError {
     /// not supported yet; until it is, this typed answer replaces the spec's `202`.
     CannotCancelRunningInvocation,
     /// The agent is a never-live sandbox fork. It runs only to replay its history for a pending
-    /// automatic update, so it refuses new work and reads that need a running instance.
+    /// automatic update, so it refuses new work and the reads that need a running instance:
+    /// wallet reads, and file reads and listings in `Live` mode. Other file reads and listings
+    /// give its filesystem snapshot.
     AgentNeverLive {
         agent_id: AgentId,
     },
@@ -638,7 +640,8 @@ impl Display for WorkerExecutorError {
             Self::AgentNeverLive { agent_id } => write!(
                 f,
                 "Agent {agent_id} is a never-live sandbox fork. It does not accept invocations, \
-                 and its files and wallet cannot be read."
+                 and its wallet and its live files cannot be read; a file read or a listing gives \
+                 the files of its filesystem snapshot."
             ),
             Self::NeverLiveEffectRefused { boundary } => write!(
                 f,
