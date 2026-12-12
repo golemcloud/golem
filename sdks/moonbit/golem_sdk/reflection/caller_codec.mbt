@@ -95,9 +95,9 @@ pub async fn FullAgentClient::agent_id(
 /// Binds to the existing agent with the given ID. Raises `Discovery` when no
 /// deployed agent type has the type tag of the ID, and `Remote(NotFound(_))`
 /// when no agent has the ID.
-pub fn MethodOnlyAgentClient::bind(
+pub async fn MethodOnlyAgentClient::bind(
   agent_id : @schema.AgentId,
-) -> MethodOnlyAgentClient raise ReflectError {
+) -> MethodOnlyAgentClient {
   guard @agentHost.get_agent_type_by_agent_id(agent_id.to_wit())
     is Some(registered) else {
     raise Discovery("no deployed agent type has the type of agent \{agent_id}")

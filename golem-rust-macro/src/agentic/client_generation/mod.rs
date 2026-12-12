@@ -209,8 +209,8 @@ pub fn get_remote_client_for_type(
             /// Scheduled work runs after construction finishes. This does not make awaited
             /// self-calls reentrant or bypass method permissions. A different client type
             /// returns an error. Replay preserves the recorded incarnation.
-            pub fn #bind_self_ident() -> Result<Self, golem_rust::GolemReflectError> {
-                let wasm_rpc = golem_rust::agentic::__bind_self(#type_name)?;
+            pub async fn #bind_self_ident() -> Result<Self, golem_rust::GolemReflectError> {
+                let wasm_rpc = golem_rust::agentic::__bind_self(#type_name).await?;
                 Ok(#new_client)
             }
         }

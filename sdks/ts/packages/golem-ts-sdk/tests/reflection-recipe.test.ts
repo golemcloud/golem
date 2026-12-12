@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { getReflectedAgentType, isRemoteCallError } from '@golemcloud/golem-ts-sdk';
 
 async function callDynamically() {
-  const type = getReflectedAgentType('SearchAgent');
+  const type = await getReflectedAgentType('SearchAgent');
   const method = type?.method('search');
   if (!type || type.mode !== 'durable' || !method) {
     throw new Error('SearchAgent.search is unavailable');
@@ -12,9 +12,9 @@ async function callDynamically() {
   const inputCheck = method.input.validateValue(input);
   if (!inputCheck.success) throw new Error(JSON.stringify(inputCheck.issues));
 
-  const id = type.agentId({ tenant: 'docs' });
+  const client = type.client.upsert({ tenant: 'docs' });
   try {
-    const result = await id.dynamicClient().method(method.name).invokeValue(input);
+    const result = await client.method(method.name).invokeValue(input);
     if (!method.output || result.value === undefined) {
       throw new Error('search returned an unexpected unit result');
     }

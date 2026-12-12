@@ -112,9 +112,9 @@ export const RpcLive: Layer.Layer<RpcClient> = Layer.succeed(
   RpcClient,
   RpcClient.of({
     bindSelf: () =>
-      Effect.try({
-        try: () => {
-          const [id, rpc] = WasmRpc.bindSelf()
+      Effect.tryPromise({
+        try: async () => {
+          const [id, rpc] = await WasmRpc.bindSelf()
           return [id, wrapWasmRpc(rpc)] as const
         },
         catch: (cause) => new RpcHostError(cause, "WasmRpc.bindSelf"),

@@ -57,6 +57,7 @@ pub use state::{CallRecording, ResolvingReplay, SessionState};
 use terminal::encode_response;
 pub(crate) use terminal::end_durable_function_access;
 pub(crate) use terminal::end_durable_function_initiation;
+pub(crate) use terminal::finish_invocation_span_in_memory;
 pub(crate) use terminal::finish_span_in_memory;
 pub(crate) use terminal::record_released_resource_span;
 #[cfg(test)]

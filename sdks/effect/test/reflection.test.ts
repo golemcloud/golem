@@ -80,9 +80,9 @@ const hostLayer = (registered?: AgentHost.RegisteredAgentType) =>
   Layer.succeed(
     AgentHostClient,
     AgentHostClient.of({
-      getAgentType: () => registered,
-      getAgentTypeByAgentId: () => registered,
-      getAllAgentTypes: () => (registered === undefined ? [] : [registered]),
+      getAgentType: async () => registered,
+      getAgentTypeByAgentId: async () => registered,
+      getAllAgentTypes: async () => (registered === undefined ? [] : [registered]),
     } as never),
   )
 
@@ -121,12 +121,18 @@ describe("reflection", () => {
   it.effect("surfaces discovery traps and malformed schema graphs as typed failures", () =>
     Effect.gen(function* () {
       const trapped = Layer.succeed(AgentHostClient, {
-        getAgentType: () => {
+        getAgentType: async () => {
+          throw new Error("host unavailable")
+        },
+        getAllAgentTypes: async () => {
           throw new Error("host unavailable")
         },
       } as never)
       expect(
         yield* getAgentType("Recursive").pipe(Effect.provide(trapped), Effect.result),
+      ).toMatchObject({ _tag: "Failure", failure: { _tag: "ReflectionHostError" } })
+      expect(
+        yield* getAllAgentTypes.pipe(Effect.provide(trapped), Effect.result),
       ).toMatchObject({ _tag: "Failure", failure: { _tag: "ReflectionHostError" } })
 
       const malformed = registration()
@@ -142,11 +148,11 @@ describe("reflection", () => {
       expect(yield* getAgentTypeByAgentId(agentIdFor("missing"))).toBeUndefined()
       expect(yield* getAllAgentTypes).toEqual([])
       const host = Layer.succeed(AgentHostClient, {
-        getAgentTypeByAgentId: (id: CoreTypes.AgentId) => {
+        getAgentTypeByAgentId: async (id: CoreTypes.AgentId) => {
           expect(id).toEqual(hostAgentIdFor("instance"))
           return registration()
         },
-        getAllAgentTypes: () => [registration()],
+        getAllAgentTypes: async () => [registration()],
       } as never)
       const found = yield* getAgentTypeByAgentId(agentIdFor("instance")).pipe(Effect.provide(host))
       expect(found?.name).toBe("Recursive")
@@ -161,7 +167,7 @@ describe("reflection", () => {
     const nonSerial = registration()
     nonSerial.agentType.serial = false
     const host = Layer.succeed(AgentHostClient, {
-      getAllAgentTypes: () => [registration(), nonSerial],
+      getAllAgentTypes: async () => [registration(), nonSerial],
     } as never)
     return Effect.gen(function* () {
       const all = yield* getAllAgentTypes
@@ -204,7 +210,7 @@ describe("reflection", () => {
         }),
     })
     const host = Layer.succeed(AgentHostClient, {
-      getAgentType: () => raw,
+      getAgentType: async () => raw,
     } as never)
     return Effect.gen(function* () {
       const ephemeral = (yield* getAgentType("Recursive"))!
@@ -353,7 +359,7 @@ describe("reflection", () => {
         }),
     })
     const host = Layer.succeed(AgentHostClient, {
-      getAgentType: () => raw,
+      getAgentType: async () => raw,
     } as never)
     return Effect.gen(function* () {
       const reflected = (yield* getAgentType("Recursive"))!
@@ -422,8 +428,8 @@ describe("reflection", () => {
           getById: () => Effect.succeed(connection),
         })
         const host = Layer.succeed(AgentHostClient, {
-          getAgentType: () => registration(),
-          getAgentTypeByAgentId: () => registration(),
+          getAgentType: async () => registration(),
+          getAgentTypeByAgentId: async () => registration(),
         } as never)
         yield* Effect.scoped(
           Effect.gen(function* () {
@@ -498,7 +504,7 @@ describe("reflection", () => {
       } as unknown as RpcConnection
       const rpc = rpcLayer({ upsert: () => Effect.succeed(connection) })
       const host = Layer.succeed(AgentHostClient, {
-        getAgentType: () => registration(),
+        getAgentType: async () => registration(),
       } as never)
       yield* Effect.scoped(
         Effect.gen(function* () {

@@ -125,18 +125,22 @@ object HostApi {
 
   val PromiseIdLiteral: AgentHostApi.PromiseIdLiteral.type = AgentHostApi.PromiseIdLiteral
 
-  def registeredAgentType(typeName: String): Option[RegisteredAgentType] =
-    AgentHostApi.registeredAgentType(typeName).map(fromHostRegisteredAgentType)
+  def registeredAgentType(typeName: String): Future[Option[RegisteredAgentType]] =
+    AgentHostApi
+      .registeredAgentType(typeName)
+      .map(_.map(fromHostRegisteredAgentType))(golem.concurrent.Implicits.global)
 
-  def getAllAgentTypes(): List[RegisteredAgentType] =
-    AgentHostApi.getAllAgentTypes().map(fromHostRegisteredAgentType)
+  def getAllAgentTypes(): Future[List[RegisteredAgentType]] =
+    AgentHostApi.getAllAgentTypes().map(_.map(fromHostRegisteredAgentType))(golem.concurrent.Implicits.global)
 
   /**
    * The deployed agent type that the type tag of an agent ID names, or `None`
    * when no deployed agent type has that tag.
    */
-  def registeredAgentTypeFor(agentId: AgentId): Option[RegisteredAgentType] =
-    AgentHostApi.registeredAgentTypeFor(JsAgentId.fromAgentId(agentId)).map(fromHostRegisteredAgentType)
+  def registeredAgentTypeFor(agentId: AgentId): Future[Option[RegisteredAgentType]] =
+    AgentHostApi
+      .registeredAgentTypeFor(JsAgentId.fromAgentId(agentId))
+      .map(_.map(fromHostRegisteredAgentType))(golem.concurrent.Implicits.global)
 
   def resolveComponentId(componentReference: String): Option[ComponentIdLiteral] =
     AgentHostApi.resolveComponentId(componentReference)

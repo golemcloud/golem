@@ -154,26 +154,36 @@ object Reflection {
         .flatMap(ToolType.fromRegistered)
     catch { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
 
-  def getAllAgentTypes(): Either[GolemReflectError, List[AgentType]] =
-    try sequence(AgentHostApi.getAllAgentTypes().map(decodeAgentType))
-    catch { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
+  def getAllAgentTypes(): Future[Either[GolemReflectError, List[AgentType]]] =
+    try
+      AgentHostApi
+        .getAllAgentTypes()
+        .map(types => sequence(types.map(decodeAgentType)))
+        .recover { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
+    catch { case NonFatal(error) => Future.successful(Left(GolemReflectError.Discovery(error.getMessage))) }
 
-  def getAgentType(name: String): Either[GolemReflectError, Option[AgentType]] =
+  def getAgentType(name: String): Future[Either[GolemReflectError, Option[AgentType]]] =
     try
       AgentHostApi
         .registeredAgentType(name)
-        .map(decodeAgentType)
-        .fold[Either[GolemReflectError, Option[AgentType]]](Right(None))(_.map(Some(_)))
-    catch { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
+        .map(
+          _.map(decodeAgentType)
+            .fold[Either[GolemReflectError, Option[AgentType]]](Right(None))(_.map(Some(_)))
+        )
+        .recover { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
+    catch { case NonFatal(error) => Future.successful(Left(GolemReflectError.Discovery(error.getMessage))) }
 
   /** The deployed agent type that the type tag of `agentId` names. */
-  def getAgentTypeFor(agentId: AgentId): Either[GolemReflectError, Option[AgentType]] =
+  def getAgentTypeFor(agentId: AgentId): Future[Either[GolemReflectError, Option[AgentType]]] =
     try
       AgentHostApi
         .registeredAgentTypeFor(JsAgentId.fromAgentId(agentId))
-        .map(decodeAgentType)
-        .fold[Either[GolemReflectError, Option[AgentType]]](Right(None))(_.map(Some(_)))
-    catch { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
+        .map(
+          _.map(decodeAgentType)
+            .fold[Either[GolemReflectError, Option[AgentType]]](Right(None))(_.map(Some(_)))
+        )
+        .recover { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
+    catch { case NonFatal(error) => Future.successful(Left(GolemReflectError.Discovery(error.getMessage))) }
 
   private def decodeAgentType(registered: AgentHostApi.RegisteredAgentType): Either[GolemReflectError, AgentType] =
     try {
@@ -462,11 +472,10 @@ object DynamicAgentClient {
    * A client of the existing agent with the given ID. The host registry
    * resolves the agent type from the type tag of the ID.
    */
-  def getById(agentId: AgentId): Either[GolemReflectError, DynamicAgentClient] =
+  def getById(agentId: AgentId): Future[Either[GolemReflectError, DynamicAgentClient]] =
     Transport
       .typeNameOf(agentId)
-      .flatMap(Transport.getById(_, agentId))
-      .map(new DynamicAgentClient(_))
+      .map(_.flatMap(Transport.getById(_, agentId)).map(new DynamicAgentClient(_)))
 }
 
 final class DynamicAgentMethod private[reflection] (val name: String, transport: Transport) {
@@ -637,12 +646,14 @@ private[reflection] object Transport {
   /**
    * The name of the deployed agent type that the type tag of `agentId` names.
    */
-  def typeNameOf(agentId: AgentId): Either[GolemReflectError, String] =
-    guarded(
+  def typeNameOf(agentId: AgentId): Future[Either[GolemReflectError, String]] =
+    guardedFuture(
       AgentHostApi
         .registeredAgentTypeFor(JsAgentId.fromAgentId(agentId))
-        .map(_.agentType.typeName)
-        .toRight(GolemReflectError.Remote(AgentRpcError.NotFound(s"No deployed agent type has the ID $agentId")))
+        .map(
+          _.map(_.agentType.typeName)
+            .toRight(GolemReflectError.Remote(AgentRpcError.NotFound(s"No deployed agent type has the ID $agentId")))
+        )
     )
 
   private def guarded[A](thunk: => Either[GolemReflectError, A]): Either[GolemReflectError, A] =

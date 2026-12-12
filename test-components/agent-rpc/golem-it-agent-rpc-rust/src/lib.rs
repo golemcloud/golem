@@ -218,13 +218,13 @@ impl ConstructorSelfScheduler for ConstructorSelfSchedulerImpl {
     async fn new(_name: String, seconds: u64) -> Self {
         assert!(
             matches!(
-                RustParentClient::bind_self(),
+                RustParentClient::bind_self().await,
                 Err(golem_rust::GolemReflectError::InvalidType(_))
             ),
             "self binding must reject another agent type"
         );
         let mut this =
-            ConstructorSelfSchedulerClient::bind_self().expect("bind current incarnation");
+            ConstructorSelfSchedulerClient::bind_self().await.expect("bind current incarnation");
         assert_eq!(
             this.agent_id().await.expect("bound agent ID"),
             golem_rust::agentic::get_agent_id()
@@ -254,7 +254,7 @@ impl ConstructorSelfScheduler for ConstructorSelfSchedulerImpl {
 
     async fn bind_and_schedule(&mut self) -> String {
         let mut this =
-            ConstructorSelfSchedulerClient::bind_self().expect("bind current incarnation");
+            ConstructorSelfSchedulerClient::bind_self().await.expect("bind current incarnation");
         this.schedule_inc_global_by(
             7,
             Datetime {

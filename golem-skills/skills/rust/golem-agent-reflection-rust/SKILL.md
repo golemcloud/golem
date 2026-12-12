@@ -63,8 +63,8 @@ Discover the agent types registered in the current environment:
 ```rust
 use golem_rust::{get_agent_type, get_all_agent_types};
 
-let available = get_all_agent_types()?;
-let counter_type = get_agent_type("CounterAgent")?;
+let available = get_all_agent_types().await?;
+let counter_type = get_agent_type("CounterAgent").await?;
 
 println!("{} {:?}", counter_type.name(), counter_type.mode());
 for method in counter_type.methods() {
@@ -171,8 +171,8 @@ trait CounterApi {
     fn reset(&self);
 }
 
-fn connect(agent_id: &AgentId) -> Result<CounterApiClient, golem_rust::GolemReflectError> {
-    CounterApiClient::get_by_id(agent_id)
+async fn connect(agent_id: &AgentId) -> Result<CounterApiClient, golem_rust::GolemReflectError> {
+    CounterApiClient::get_by_id(agent_id).await
 }
 ```
 
@@ -278,9 +278,9 @@ of these constructor parameters exists:
 ```rust
 use serde_json::json;
 
-if let Some(agent_id) = counter_type.lookup_agent_id_json(&json!({ "name": "main" }))? {
+if let Some(agent_id) = counter_type.lookup_agent_id_json(&json!({ "name": "main" })).await? {
     let reflected = counter_type.client().get_by_id(&agent_id)?;
-    let typed = CounterApiClient::get_by_id(&agent_id)?;
+    let typed = CounterApiClient::get_by_id(&agent_id).await?;
 }
 ```
 
@@ -298,7 +298,7 @@ runtime authoritatively accepts or rejects the invocation:
 ```rust
 use golem_rust::SchemaValue;
 
-let result = golem_rust::DynamicAgentClient::from_agent_id(&agent_id)?
+let result = golem_rust::DynamicAgentClient::from_agent_id(&agent_id).await?
     .method("add")
     .invoke_value(SchemaValue::Record {
         fields: vec![SchemaValue::U32(5)],
@@ -321,7 +321,7 @@ use golem_rust::{AgentMode, DynamicAgentClient, GolemReflectError, get_agent_typ
 use serde_json::{Value, json};
 
 async fn search_dynamically() -> Result<Value, GolemReflectError> {
-    let agent_type = get_agent_type("SearchAgent")?;
+    let agent_type = get_agent_type("SearchAgent").await?;
     if agent_type.mode() != AgentMode::Durable {
         return Err(GolemReflectError::InvalidType(
             "SearchAgent must be durable".to_string(),
@@ -338,7 +338,7 @@ async fn search_dynamically() -> Result<Value, GolemReflectError> {
         .upsert_json(&json!({ "tenant": "docs" }))?
         .agent_id()
         .await?;
-    let result = match DynamicAgentClient::from_agent_id(&agent_id)?
+    let result = match DynamicAgentClient::from_agent_id(&agent_id).await?
         .method(method.name())
         .invoke_value(input)
         .await
@@ -462,7 +462,7 @@ each invocation runs on a new one-shot instance:
 use golem_rust::{AgentMode, SchemaValue, get_agent_type};
 use serde_json::json;
 
-let request_type = get_agent_type("RequestAgent")?;
+let request_type = get_agent_type("RequestAgent").await?;
 if request_type.mode() != AgentMode::Ephemeral {
     return Err("RequestAgent must be ephemeral".into());
 }

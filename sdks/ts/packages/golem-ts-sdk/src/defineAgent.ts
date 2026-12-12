@@ -248,7 +248,7 @@ export interface MethodOnlyAgentClientDefinition<Methods extends MethodsRecord> 
   getById(
     agentId: AgentId,
     options?: import('./client').RemoteClientOptions,
-  ): import('./client').RemoteClient<Methods>;
+  ): Promise<import('./client').RemoteClient<Methods>>;
 }
 
 export interface FullAgentClientDefinition<

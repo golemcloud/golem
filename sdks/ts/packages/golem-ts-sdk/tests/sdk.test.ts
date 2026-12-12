@@ -150,8 +150,8 @@ async function remoteClientTypeChecks(): Promise<void> {
   const methodDefinition = defineAgentClient({
     methods: { ping: method({ input: {}, returns: z.string() }) },
   });
-  void methodDefinition.getById(agentId).ping();
-  void DynamicAgentClient.getById(agentId).method('ping');
+  void methodDefinition.getById(agentId).then((client) => client.ping());
+  void DynamicAgentClient.getById(agentId).then((client) => client.method('ping'));
   // @ts-expect-error method-only clients cannot declare a name without an ID shape
   defineAgentClient({ name: 'Named', methods: methodDefinition.methods });
   // @ts-expect-error lifecycle mode belongs to full constructor definitions, not ID bindings
@@ -946,37 +946,37 @@ describe('RPC client', () => {
     const definition = defineAgentClient({
       methods: { ping: method({ input: { message: z.string() }, returns: z.string() }) },
     });
-    vi.mocked(getAgentTypeByAgentId).mockReturnValueOnce({
+    vi.mocked(getAgentTypeByAgentId).mockResolvedValueOnce({
       agentType: { typeName: 'FirstAgent', mode: 'durable' },
     } as never);
-    const client = definition.getById(remoteAgentId);
+    const client = await definition.getById(remoteAgentId);
     expect(getAgentTypeByAgentId).toHaveBeenLastCalledWith(AgentId.toWit(remoteAgentId));
     expect(WasmRpc.getById).toHaveBeenLastCalledWith('FirstAgent', AgentId.toWit(remoteAgentId));
     expect(client.ping).toBeTypeOf('function');
   });
 
-  it('throws on a method-only getById whose ID tag names no deployed agent type', () => {
+  it('rejects a method-only getById whose ID tag names no deployed agent type', async () => {
     const definition = defineAgentClient({
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    vi.mocked(getAgentTypeByAgentId).mockReturnValueOnce(undefined);
+    vi.mocked(getAgentTypeByAgentId).mockResolvedValueOnce(undefined);
     const byIds = vi.mocked(WasmRpc.getById).mock.calls.length;
-    expect(thrownBy(() => definition.getById(remoteAgentId))).toMatchObject({
+    await expect(definition.getById(remoteAgentId)).rejects.toMatchObject({
       name: 'RemoteCallError',
       cause: { tag: 'not-found' },
     });
     expect(WasmRpc.getById).toHaveBeenCalledTimes(byIds);
   });
 
-  it('throws on a method-only getById of an ephemeral agent type', () => {
+  it('rejects a method-only getById of an ephemeral agent type', async () => {
     const definition = defineAgentClient({
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    vi.mocked(getAgentTypeByAgentId).mockReturnValueOnce({
+    vi.mocked(getAgentTypeByAgentId).mockResolvedValueOnce({
       agentType: { typeName: 'EphemeralAgent', mode: 'ephemeral' },
     } as never);
     const byIds = vi.mocked(WasmRpc.getById).mock.calls.length;
-    expect(thrownBy(() => definition.getById(remoteAgentId))).toMatchObject({
+    await expect(definition.getById(remoteAgentId)).rejects.toMatchObject({
       name: 'RemoteCallError',
       cause: { tag: 'not-found', details: expect.stringMatching(/ephemeral agent type/) },
     });
@@ -1009,10 +1009,10 @@ describe('RPC client', () => {
     const definition = defineAgentClient({
       methods: { analyze: method({ input: { topic: z.string() }, returns: z.string() }) },
     });
-    vi.mocked(getAgentTypeByAgentId).mockReturnValueOnce({
+    vi.mocked(getAgentTypeByAgentId).mockResolvedValueOnce({
       agentType: { typeName: 'ReportArchive', mode: 'durable' },
     } as never);
-    const client = definition.getById(remoteAgentId);
+    const client = await definition.getById(remoteAgentId);
     const rpc = vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
     rpc.invokeAndAwait.mockRejectedValue({
       tag: 'remote-agent-error',

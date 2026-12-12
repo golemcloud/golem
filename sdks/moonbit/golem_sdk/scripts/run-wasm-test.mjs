@@ -576,7 +576,7 @@ const importObject = {
         new DataView(instance.exports.memory.buffer).setInt32(retPtr + 24, RPC_HOST_HANDLE, true)
       }
     },
-    "get-agent-type-by-agent-id"(high, low, retPtr) {
+    "[async-lower]get-agent-type-by-agent-id"(high, low, retPtr) {
       rpcHost.calls.push(`get-agent-type-by-agent-id ${rpcHostUuid(high, low)}`)
       const memory = new DataView(instance.exports.memory.buffer)
       new Uint8Array(instance.exports.memory.buffer, retPtr, 248).fill(0)

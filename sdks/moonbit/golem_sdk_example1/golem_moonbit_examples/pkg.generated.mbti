@@ -103,7 +103,7 @@ pub(all) struct AuditLogClient {
 }
 pub async fn AuditLogClient::add_entry(Self, String, scope_card? : @permissions.ScopeCard) -> Unit
 pub async fn AuditLogClient::agent_id(Self) -> @schema.AgentId
-pub fn AuditLogClient::bind_self() -> Self raise
+pub async fn AuditLogClient::bind_self() -> Self
 pub async fn AuditLogClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn AuditLogClient::drop(Self) -> Unit
 pub fn AuditLogClient::get_add_entry_invocation(@rpc.InvocationId) -> @rpc.Invocation[Unit]
@@ -288,7 +288,7 @@ pub(all) struct ConfiguredAgentClient {
   client : @rpc.AgentClient
 }
 pub async fn ConfiguredAgentClient::agent_id(Self) -> @schema.AgentId
-pub fn ConfiguredAgentClient::bind_self() -> Self raise
+pub async fn ConfiguredAgentClient::bind_self() -> Self
 pub async fn ConfiguredAgentClient::create(keyed? : Bool, config? : AppConfigOverride, env? : Array[(String, String)]) -> Self
 pub fn ConfiguredAgentClient::drop(Self) -> Unit
 pub fn ConfiguredAgentClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
@@ -320,7 +320,7 @@ pub(all) struct CounterClient {
   client : @rpc.AgentClient
 }
 pub async fn CounterClient::agent_id(Self) -> @schema.AgentId
-pub fn CounterClient::bind_self() -> Self raise
+pub async fn CounterClient::bind_self() -> Self
 pub async fn CounterClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub async fn CounterClient::decrement(Self, scope_card? : @permissions.ScopeCard) -> Unit
 pub fn CounterClient::drop(Self) -> Unit
@@ -367,7 +367,7 @@ pub(all) struct FileOwnerClient {
   client : @rpc.AgentClient
 }
 pub async fn FileOwnerClient::agent_id(Self) -> @schema.AgentId
-pub fn FileOwnerClient::bind_self() -> Self raise
+pub async fn FileOwnerClient::bind_self() -> Self
 pub async fn FileOwnerClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn FileOwnerClient::drop(Self) -> Unit
 pub fn FileOwnerClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
@@ -401,7 +401,7 @@ pub(all) struct MoonBitToolReflectionCallerClient {
 }
 pub async fn MoonBitToolReflectionCallerClient::agent_id(Self) -> @schema.AgentId
 pub async fn MoonBitToolReflectionCallerClient::agent_round_trip(Self, scope_card? : @permissions.ScopeCard) -> String
-pub fn MoonBitToolReflectionCallerClient::bind_self() -> Self raise
+pub async fn MoonBitToolReflectionCallerClient::bind_self() -> Self
 pub async fn MoonBitToolReflectionCallerClient::canonical_round_trip(Self, scope_card? : @permissions.ScopeCard) -> String
 pub async fn MoonBitToolReflectionCallerClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn MoonBitToolReflectionCallerClient::drop(Self) -> Unit
@@ -437,7 +437,7 @@ pub(all) struct MoonBitToolStreamingCallerClient {
   client : @rpc.AgentClient
 }
 pub async fn MoonBitToolStreamingCallerClient::agent_id(Self) -> @schema.AgentId
-pub fn MoonBitToolStreamingCallerClient::bind_self() -> Self raise
+pub async fn MoonBitToolStreamingCallerClient::bind_self() -> Self
 pub async fn MoonBitToolStreamingCallerClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn MoonBitToolStreamingCallerClient::drop(Self) -> Unit
 pub fn MoonBitToolStreamingCallerClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError
@@ -479,7 +479,7 @@ pub(all) struct MultipartIndexClient {
 }
 pub async fn MultipartIndexClient::agent_id(Self) -> @schema.AgentId
 pub async fn MultipartIndexClient::append(Self, Bytes, scope_card? : @permissions.ScopeCard) -> Int32
-pub fn MultipartIndexClient::bind_self() -> Self raise
+pub async fn MultipartIndexClient::bind_self() -> Self
 pub async fn MultipartIndexClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn MultipartIndexClient::drop(Self) -> Unit
 pub fn MultipartIndexClient::get_append_invocation(@rpc.InvocationId) -> @rpc.Invocation[Int32]
@@ -519,7 +519,7 @@ pub(all) struct RpcExampleAgentClient {
   client : @rpc.AgentClient
 }
 pub async fn RpcExampleAgentClient::agent_id(Self) -> @schema.AgentId
-pub fn RpcExampleAgentClient::bind_self() -> Self raise
+pub async fn RpcExampleAgentClient::bind_self() -> Self
 pub async fn RpcExampleAgentClient::counter_rpc_example(Self, scope_card? : @permissions.ScopeCard) -> UInt64
 pub async fn RpcExampleAgentClient::create(keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn RpcExampleAgentClient::drop(Self) -> Unit
@@ -570,7 +570,7 @@ pub(all) struct TaskManagerClient {
 }
 pub async fn TaskManagerClient::add_task(Self, TaskInfo, scope_card? : @permissions.ScopeCard) -> UInt64
 pub async fn TaskManagerClient::agent_id(Self) -> @schema.AgentId
-pub fn TaskManagerClient::bind_self() -> Self raise
+pub async fn TaskManagerClient::bind_self() -> Self
 pub async fn TaskManagerClient::create(keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn TaskManagerClient::drop(Self) -> Unit
 pub fn TaskManagerClient::get_add_task_invocation(@rpc.InvocationId) -> @rpc.Invocation[UInt64]
@@ -611,7 +611,7 @@ pub(all) struct VisionAgentClient {
 }
 pub async fn VisionAgentClient::agent_id(Self) -> @schema.AgentId
 pub async fn VisionAgentClient::analyze(Self, @multimodal.Multimodal[TextOrImage], scope_card? : @permissions.ScopeCard) -> String
-pub fn VisionAgentClient::bind_self() -> Self raise
+pub async fn VisionAgentClient::bind_self() -> Self
 pub async fn VisionAgentClient::create(keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub async fn VisionAgentClient::describe(Self, String, @multimodal.Multimodal[TextOrImage], scope_card? : @permissions.ScopeCard) -> String
 pub fn VisionAgentClient::drop(Self) -> Unit
@@ -648,7 +648,7 @@ pub(all) struct WeatherAgentClient {
   client : @rpc.AgentClient
 }
 pub async fn WeatherAgentClient::agent_id(Self) -> @schema.AgentId
-pub fn WeatherAgentClient::bind_self() -> Self raise
+pub async fn WeatherAgentClient::bind_self() -> Self
 pub async fn WeatherAgentClient::create(String, keyed? : Bool, env? : Array[(String, String)]) -> Self
 pub fn WeatherAgentClient::drop(Self) -> Unit
 pub fn WeatherAgentClient::get_by_id(@schema.AgentId) -> Self raise @host.RpcError

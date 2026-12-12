@@ -218,6 +218,7 @@ Module._load = function (request) {
   if (request === "golem:agent/host@2.0.0") {
     return {
       getConfigValue: missingHostImport("getConfigValue"),
+      getAllAgentTypes: missingHostImport("getAllAgentTypes"),
       getAgentType: missingHostImport("getAgentType"),
       getAgentTypeByAgentId: missingHostImport("getAgentTypeByAgentId"),
       lookupAgentId: missingHostImport("lookupAgentId"),

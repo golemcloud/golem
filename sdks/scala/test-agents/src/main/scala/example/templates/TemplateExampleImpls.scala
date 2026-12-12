@@ -38,7 +38,7 @@ final class CounterImpl(@unused private val name: String) extends Counter {
 @agentImplementation()
 final class RpcClientImpl(@unused private val name: String) extends RpcClient {
   override def callCounter(counterId: String): Future[Int] =
-    CounterClient.upsert(counterId).increment()
+    CounterClient.upsert(counterId).flatMap(_.increment())
 }
 
 @agentImplementation()

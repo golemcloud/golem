@@ -11,7 +11,8 @@ export const Planner = defineAgent({
       // send now, without waiting for a result:
       await SlackAgent.upsert('ops').post.trigger(facts.summary) //@
       // discover agents, their methods, and available tools:
-      const agents = reflection.getAllAgentTypes().map((a) => //@
+      const types = await reflection.getAllAgentTypes() //@
+      const agents = types.map((a) => //@
         `${a.name}: ${a.methods.map((m) => m.name).join(', ')}`) //@
       const tools = reflection.getAllToolTypes().map((t) => t.name) //@
       return { facts, agents, tools }

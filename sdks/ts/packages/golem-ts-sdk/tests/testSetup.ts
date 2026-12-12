@@ -43,8 +43,8 @@ vi.mock('golem:agent/durable-streams@2.0.0', () => ({
 }));
 
 vi.mock('golem:agent/host@2.0.0', () => ({
-  getAllAgentTypes: vi.fn(() => []),
-  getAgentType: vi.fn((agentTypeName: string) => {
+  getAllAgentTypes: vi.fn(async () => []),
+  getAgentType: vi.fn(async (agentTypeName: string) => {
     if (agentTypeName === 'FooAgent') {
       const agentType = AgentTypeRegistry.get(new AgentClassName('FooAgent'));
       if (!agentType) {
@@ -54,7 +54,7 @@ vi.mock('golem:agent/host@2.0.0', () => ({
     }
     return undefined;
   }),
-  getAgentTypeByAgentId: vi.fn(() => undefined),
+  getAgentTypeByAgentId: vi.fn(async () => undefined),
   lookupAgentId: vi.fn(() => undefined),
   getConfigValue: vi.fn(() => {
     throw new Error('getConfigValue is not mocked in this test setup');
