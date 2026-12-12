@@ -428,20 +428,38 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemContextSpanSetAttributes => {
             pair::<host_functions::GolemContextSpanSetAttributes>(Bare::Neither)
         }
+        HostFunctionName::P3KeyvalueCacheGetAdmission => {
+            pair::<host_functions::P3KeyvalueCacheGetAdmission>(Bare::Neither)
+        }
         HostFunctionName::P3KeyvalueCacheGet => {
             pair::<host_functions::P3KeyvalueCacheGet>(Bare::Neither)
+        }
+        HostFunctionName::P3KeyvalueCacheExistsAdmission => {
+            pair::<host_functions::P3KeyvalueCacheExistsAdmission>(Bare::Neither)
         }
         HostFunctionName::P3KeyvalueCacheExists => {
             pair::<host_functions::P3KeyvalueCacheExists>(Bare::Neither)
         }
+        HostFunctionName::P3KeyvalueCacheSetAdmission => {
+            pair::<host_functions::P3KeyvalueCacheSetAdmission>(Bare::Neither)
+        }
         HostFunctionName::P3KeyvalueCacheSet => {
             pair::<host_functions::P3KeyvalueCacheSet>(Bare::Neither)
+        }
+        HostFunctionName::P3KeyvalueCacheGetOrSetAdmission => {
+            pair::<host_functions::P3KeyvalueCacheGetOrSetAdmission>(Bare::Neither)
         }
         HostFunctionName::P3KeyvalueCacheGetOrSet => {
             pair::<host_functions::P3KeyvalueCacheGetOrSet>(Bare::Neither)
         }
+        HostFunctionName::P3KeyvalueCacheDeleteAdmission => {
+            pair::<host_functions::P3KeyvalueCacheDeleteAdmission>(Bare::Neither)
+        }
         HostFunctionName::P3KeyvalueCacheDelete => {
             pair::<host_functions::P3KeyvalueCacheDelete>(Bare::Neither)
+        }
+        HostFunctionName::P3KeyvalueCacheVacancyFillAdmission => {
+            pair::<host_functions::P3KeyvalueCacheVacancyFillAdmission>(Bare::Neither)
         }
         HostFunctionName::P3KeyvalueCacheVacancyFill => {
             pair::<host_functions::P3KeyvalueCacheVacancyFill>(Bare::Neither)

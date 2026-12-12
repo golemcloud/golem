@@ -1079,6 +1079,7 @@ pub(super) fn response_has_bounded_encoding_stack<Resp: 'static>() -> bool {
         TypeId::of::<HostResponseKVDelete>(),
         TypeId::of::<HostResponseKVKeys>(),
         TypeId::of::<HostResponseKVUnit>(),
+        TypeId::of::<HostResponseCacheAdmissionUnit>(),
         TypeId::of::<HostResponsePollReady>(),
         TypeId::of::<HostResponsePollResult>(),
         TypeId::of::<HostResponseRandomBytes>(),

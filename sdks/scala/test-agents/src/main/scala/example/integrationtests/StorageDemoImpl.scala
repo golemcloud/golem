@@ -21,43 +21,53 @@ import golem.wasi.{Blobstore, Config, KeyValue}
 
 import scala.annotation.unused
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import golem.concurrent.Implicits.global
 
 @agentImplementation()
 final class StorageDemoImpl(@unused private val name: String) extends StorageDemo {
 
-  override def keyValueDemo(): Future[String] = Future.successful {
+  override def keyValueDemo(): Future[String] = {
     val sb = new StringBuilder
     sb.append("=== KeyValue Demo ===\n")
 
     val bucket: KeyValue.Bucket = KeyValue.Bucket.open("demo-bucket")
 
     val testData = "hello world".getBytes("UTF-8")
-    bucket.set("key1", testData)
-    sb.append("set('key1', 'hello world') done\n")
+    bucket
+      .set("key1", testData)
+      .flatMap { _ =>
+        sb.append("set('key1', 'hello world') done\n")
+        bucket.get("key1")
+      }
+      .flatMap { value =>
+        sb.append(s"get('key1') = ${value.map(b => new String(b, "UTF-8"))}\n")
+        bucket.exists("key1").flatMap { exists =>
+          sb.append(s"exists('key1') = $exists\n")
 
-    val value: Option[Array[Byte]] = bucket.get("key1")
-    sb.append(s"get('key1') = ${value.map(b => new String(b, "UTF-8"))}\n")
+          for {
+            _      <- bucket.set("key2", "value2".getBytes("UTF-8"))
+            _      <- bucket.set("key3", "value3".getBytes("UTF-8"))
+            many   <- bucket.getMany(List("key1", "key2", "missing"))
+            keys   <- bucket.keys()
+            result <- {
+              sb.append(s"keys() = ${keys.mkString(", ")}\n")
 
-    val exists: Boolean = bucket.exists("key1")
-    sb.append(s"exists('key1') = $exists\n")
+              sb.append(
+                s"getMany(['key1','key2','missing']): ${many.map(_.map(_.length).getOrElse(-1)).mkString(", ")}\n"
+              )
 
-    bucket.set("key2", "value2".getBytes("UTF-8"))
-    bucket.set("key3", "value3".getBytes("UTF-8"))
+              bucket.delete("key1").flatMap(_ => bucket.exists("key1")).flatMap { afterDelete =>
+                sb.append(s"delete('key1') done, exists now = $afterDelete\n")
 
-    val keys: List[String] = bucket.keys()
-    sb.append(s"keys() = ${keys.mkString(", ")}\n")
-
-    val many: List[Option[Array[Byte]]] = bucket.getMany(List("key1", "key2", "missing"))
-    sb.append(s"getMany(['key1','key2','missing']): ${many.map(_.map(_.length).getOrElse(-1)).mkString(", ")}\n")
-
-    bucket.delete("key1")
-    sb.append(s"delete('key1') done, exists now = ${bucket.exists("key1")}\n")
-
-    bucket.deleteMany(List("key2", "key3"))
-    sb.append(s"deleteMany(['key2','key3']) done, keys now = ${bucket.keys().mkString(", ")}\n")
-
-    sb.toString()
+                bucket.deleteMany(List("key2", "key3")).flatMap(_ => bucket.keys()).map { remaining =>
+                  sb.append(s"deleteMany(['key2','key3']) done, keys now = ${remaining.mkString(", ")}\n")
+                  sb.toString()
+                }
+              }
+            }
+          } yield result
+        }
+      }
   }
 
   override def blobstoreDemo(): Future[String] = {
@@ -94,12 +104,10 @@ final class StorageDemoImpl(@unused private val name: String) extends StorageDem
       _              <- Blobstore.deleteContainer("demo-container")
     } yield {
       sb.append(s"containerExists('demo-container') = $existsAfter\n")
-
       val src  = Blobstore.ObjectId("demo-container", "src-obj")
       val dest = Blobstore.ObjectId("demo-container", "dest-obj")
       sb.append(s"ObjectId types: src=$src dest=$dest\n")
       sb.append("Container deleted.\n")
-
       sb.toString()
     }
   }
