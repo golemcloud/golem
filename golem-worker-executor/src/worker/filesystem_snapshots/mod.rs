@@ -1407,16 +1407,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return Ok(None);
         }
         let enabled = self.filesystem_snapshots_enabled();
-        let selection = self
-            .with_persisted_exclusions(status, |exclusions| {
-                let exclusions = unavailable
-                    .iter()
-                    .fold(exclusions.clone(), |exclusions, index| {
-                        exclusions.with_unavailable(*index)
-                    });
-                StartSelection::of(status, &exclusions, enabled)
-            })
-            .await?;
+        let selection = self.with_persisted_exclusions(status, |exclusions| {
+            let exclusions = unavailable
+                .iter()
+                .fold(exclusions.clone(), |exclusions, index| {
+                    exclusions.with_unavailable(*index)
+                });
+            StartSelection::of(status, &exclusions, enabled)
+        });
         let periodic = matches!(selection.baseline, SelectedBaseline::Periodic(_));
         let (index, manual_name) = match &selection.baseline {
             SelectedBaseline::Periodic(snapshot)

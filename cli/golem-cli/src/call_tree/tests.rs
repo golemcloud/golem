@@ -683,7 +683,7 @@ impl WorkerClient for FakeServer {
         _: &str,
         _: Option<&Uuid>,
         _: Option<bool>,
-    ) -> Result<(Bytes, http::HeaderMap), golem_client::Error<WorkerError>> {
+    ) -> Result<(Bytes, reqwest::header::HeaderMap), golem_client::Error<WorkerError>> {
         unimplemented!()
     }
 
