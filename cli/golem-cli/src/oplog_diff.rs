@@ -35,9 +35,12 @@
 //! that start on the two pages. When a call on a page is open at the end of the page, the diff
 //! page reads one more oplog page of the operand to find its end. While the end is not found, the
 //! alignment stops at the open call, and the next page goes on looking where this one stopped,
-//! so each page reads a bounded part of each oplog. Until the diff finds the first entry of an
-//! invocation, a page also searches the oplog of its agent for the invocation ID: at most twice
-//! on the first page, and once on a later page. The cursor holds where the next item of each
+//! so each page reads a bounded number of oplog pages of each operand. Until the diff finds the
+//! first entry of an invocation, a page also searches the oplog of its agent for the invocation
+//! ID: at most twice on the first page, and once on a later page. The diff of an invocation also
+//! reads, one by one, the owners of a call that are not on its oplog page, up the chain to the
+//! start of the invocation, as the timeline does. These reads are not bounded by the page size:
+//! they grow with the depth of the chain. The cursor holds where the next item of each
 //! operand starts, as an oplog cursor with the component revision there, so that the size of the
 //! next page does not matter and the worker does not scan the oplog before the item again. It
 //! also holds the last index of an operand whose oplog ended, on a page or in the look-ahead, so
@@ -1660,6 +1663,8 @@ mod tests {
         from_reads: usize,
         /// The agents whose oplogs the caller may not read.
         denied: Vec<AgentId>,
+        /// The indexes of the entries read one by one, outside an oplog page.
+        entries: Vec<OplogIndex>,
     }
 
     impl FakeOplogs {
@@ -1673,6 +1678,7 @@ mod tests {
                 read: 0,
                 from_reads: 0,
                 denied: Vec::new(),
+                entries: Vec::new(),
             }
         }
     }
@@ -1743,6 +1749,7 @@ mod tests {
             operand: &DiffOperand,
             index: OplogIndex,
         ) -> anyhow::Result<Option<PublicOplogEntry>> {
+            self.entries.push(index);
             Ok(self.oplogs[&operand.agent_id]
                 .get(index.as_u64() as usize - 1)
                 .cloned())
@@ -1773,10 +1780,12 @@ mod tests {
         texts.iter().map(|text| item(0xa, text)).collect()
     }
 
-    /// A diff page as `diff_page` reads it, and the entries that the page read.
+    /// A diff page as `diff_page` reads it, the entries that the page read on oplog pages, and
+    /// the indexes of the entries that it read one by one.
     struct ReadPage {
         page: DiffPage,
         read: usize,
+        entries: Vec<OplogIndex>,
     }
 
     /// Follows the cursors of the diff of `a` and `b`, reading the next page with the next of
@@ -1798,6 +1807,7 @@ mod tests {
             pages.push(ReadPage {
                 page,
                 read: oplogs.read,
+                entries: std::mem::take(&mut oplogs.entries),
             });
             between(pages.len(), oplogs);
             match next {
@@ -1846,6 +1856,91 @@ mod tests {
             assert!(
                 page.read <= 2 * 2 * count as usize,
                 "a page reads at most two oplog pages of each operand, but read {}",
+                page.read
+            );
+        }
+    }
+
+    /// A call without an invocation ID belongs to the invocation of its owner: the custom durable
+    /// operation that observes it, or the scope that its host task runs in. An owner that is not
+    /// on the oplog page of the call is read by its index, up the chain to the start of the
+    /// invocation. These reads come on top of the bounded oplog pages of a diff page, and pages
+    /// of any size give the diff of the whole oplogs.
+    #[test]
+    async fn the_calls_of_an_invocation_include_the_calls_of_their_owners_across_pages() {
+        let send = "http::client::send";
+        let entity = "golem::entity::invoke";
+        let owned = |index: u64, function: &str, observer: Option<u64>, scope: Option<u64>| {
+            let (_, mut entry) = start(index, function, "req", None);
+            if let PublicOplogEntry::Start(params) = &mut entry {
+                params.observational_owner = observer.map(at);
+                params.parent_start_index = scope.map(at);
+            }
+            entry
+        };
+        let run = |response: &str| {
+            vec![
+                item(0xc, "in"),
+                start(2, "golem-it::custom", "c", Some(1)).1,
+                end(3, 2, "c").1,
+                owned(4, "golem-it::nested", Some(2), None),
+                end(5, 4, "n").1,
+                owned(6, send, Some(4), None),
+                end(7, 6, response).1,
+                owned(8, entity, None, Some(2)),
+                end(9, 8, "e").1,
+                item(0xb, "other"),
+            ]
+        };
+        let operands = (invocation_operand(1, 0xc), invocation_operand(2, 0xc));
+        let diff = async |count: u64| {
+            let mut oplogs = FakeOplogs::new(vec![(1, run("ok")), (2, run("no"))]);
+            follow(&mut oplogs, &operands.0, &operands.1, |_| count, |_, _| {})
+                .await
+                .unwrap()
+        };
+
+        let whole = diff(100).await;
+        let paged = diff(2).await;
+
+        assert_eq!(
+            result(&whole),
+            (
+                3,
+                vec![
+                    DiffPair {
+                        position: 4,
+                        a: Some(call(6, Some(7), "End", send, "req", Some("ok"))),
+                        b: Some(call(6, Some(7), "End", send, "req", Some("no"))),
+                    },
+                    DiffPair {
+                        position: 5,
+                        a: Some(call(8, Some(9), "End", entity, "req", Some("e"))),
+                        b: Some(call(8, Some(9), "End", entity, "req", Some("e"))),
+                    },
+                ]
+            )
+        );
+        assert_eq!(result(&paged), result(&whole));
+        assert!(
+            whole.iter().all(|page| page.entries.is_empty()),
+            "every owner is on the page"
+        );
+        let owners = [at(1), at(2), at(4)];
+        let entries = paged
+            .iter()
+            .flat_map(|page| page.entries.clone())
+            .collect::<Vec<_>>();
+        assert!(!entries.is_empty(), "an owner is on an earlier page");
+        assert!(
+            entries.iter().all(|index| owners.contains(index)),
+            "only owners are read by their index: {entries:?}"
+        );
+        for page in &paged {
+            assert!(
+                page.read <= 2 * (2 + 2) * 2,
+                "a page reads at most two oplog pages and two search pages of each operand, but \
+                 read {}",
                 page.read
             );
         }
