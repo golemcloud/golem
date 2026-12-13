@@ -36,6 +36,7 @@ pub fn resolve_component_id(
 ///|
 /// Get the agent-id for a given component and agent name.
 /// Returns None when no component for the specified reference exists.
+#alias(resolve_actor_id)
 pub fn resolve_agent_id(
   component_reference : String,
   agent_name : String,
@@ -47,6 +48,7 @@ pub fn resolve_agent_id(
 /// Get the agent-id for a given component and agent name.
 /// Returns None when no component for the specified component-reference or
 /// no agent with the specified agent-name exists.
+#alias(resolve_actor_id_strict)
 pub fn resolve_agent_id_strict(
   component_reference : String,
   agent_name : String,
@@ -67,6 +69,7 @@ pub fn get_self_metadata() -> AgentMetadata {
 
 ///|
 /// Get agent metadata for a specific agent.
+#alias(get_actor_metadata)
 pub fn get_agent_metadata(agent_id : @types.AgentId) -> AgentMetadata? {
   @raw.get_agent_metadata(agent_id)
 }
@@ -75,6 +78,7 @@ pub fn get_agent_metadata(agent_id : @types.AgentId) -> AgentMetadata? {
 /// Initiates an update attempt for the given agent. Returns immediately
 /// once the request has been processed, not waiting for the agent to
 /// get updated.
+#alias(update_actor)
 pub fn update_agent(
   agent_id : @types.AgentId,
   target_revision : UInt64,
@@ -85,6 +89,7 @@ pub fn update_agent(
 
 ///|
 /// Fork an agent to another agent at a given oplog index.
+#alias(fork_actor)
 pub fn fork_agent(
   source_agent_id : @types.AgentId,
   target_agent_id : @types.AgentId,
@@ -95,6 +100,7 @@ pub fn fork_agent(
 
 ///|
 /// Revert an agent to a previous state.
+#alias(revert_actor)
 pub fn revert_agent(
   agent_id : @types.AgentId,
   revert_target : RevertAgentTarget,
@@ -121,6 +127,7 @@ pub(all) struct AgentsPager {
 /// defined in the given component, filtered by the optional conditions.
 /// If `precise` is true, the server will calculate the most recent state
 /// of all returned agents.
+#alias(get_actors)
 pub fn get_agents(
   component_id : @types.ComponentId,
   filter : AgentAnyFilter?,

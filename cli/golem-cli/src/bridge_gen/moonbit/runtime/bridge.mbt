@@ -47,6 +47,7 @@ async fn send(
 
 ///|
 /// Creates (or gets) an agent and returns its identity.
+#alias(create_actor)
 pub async fn create_agent(
   configuration : Configuration,
   agent_type_name : String,
@@ -68,6 +69,7 @@ pub async fn create_agent(
 
 ///|
 /// Invokes a method on a resolved agent.
+#alias(invoke_actor)
 pub async fn invoke_agent(
   resolved : ResolvedAgent,
   method_name : String,

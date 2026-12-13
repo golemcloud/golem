@@ -517,6 +517,7 @@ pub async fn[E : @schema.FromSchema] ToolClient::invoke_and_await_payload_error(
 }
 
 ///|
+#alias(invoke_and_await_function_error)
 pub async fn[E : ToolErrorSchema] ToolClient::invoke_and_await_tool_error(
   self : ToolClient,
   command_path : Array[String],
@@ -527,6 +528,7 @@ pub async fn[E : ToolErrorSchema] ToolClient::invoke_and_await_tool_error(
 }
 
 ///|
+#alias(invoke_and_await_no_function_error)
 pub async fn ToolClient::invoke_and_await_no_tool_error(
   self : ToolClient,
   command_path : Array[String],
@@ -600,6 +602,7 @@ pub async fn[E : @schema.FromSchema] invoke_and_await_payload_error(
 }
 
 ///|
+#alias(invoke_and_await_function_error)
 pub async fn[E : ToolErrorSchema] invoke_and_await_tool_error(
   rpc : @toolHost.ToolRpc,
   command_path : Array[String],
@@ -612,6 +615,7 @@ pub async fn[E : ToolErrorSchema] invoke_and_await_tool_error(
 }
 
 ///|
+#alias(invoke_and_await_no_function_error)
 pub async fn invoke_and_await_no_tool_error(
   rpc : @toolHost.ToolRpc,
   command_path : Array[String],
@@ -796,6 +800,7 @@ fn[E] expect_no_value_with_resource_drops(
 }
 
 ///|
+#alias(function_protocol_error)
 pub fn[E] tool_protocol_error(message : String) -> ToolError[E] {
   ToolError::Rpc(RpcError::Protocol(message))
 }
