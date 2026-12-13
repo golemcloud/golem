@@ -10,8 +10,9 @@ QuickJS-backed WASI Preview 3 components.
 - Agent IDs are opaque UUIDs that the host issues. `AgentId` (a branded string, the lower-case UUID text) is
   the only ID type; `AgentId.parse` checks only the text form. Guest code never derives an ID
   offline and never reads the agent type or constructor input out of an ID.
-- Durable agents expose `client.bindSelf`, `upsert`, `create`, and `getById`; ephemeral agents
-  expose only `upsert`. `upsert(input)` takes no overrides. `create(input, { keyed, config, env })`
+- Durable agents expose `client.bindSelf`, `upsert`, `lookup`, `create`, and `getById`; ephemeral
+  agents expose only `upsert`. `lookup(input)` connects to the keyed agent of the input when it
+  exists and never creates it. `upsert(input)` takes no overrides. `create(input, { keyed, config, env })`
   makes a new agent with a new ID, or with `keyed: true` the keyed agent of the input, which fails
   with a typed `conflict` when the key is current. `getById(id)` never creates: an unknown or
   wrong-type ID is a typed `not-found`. Every durable remote client has an `agentId` Effect that

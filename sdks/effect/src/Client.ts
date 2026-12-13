@@ -1,5 +1,5 @@
 /** Typed, schema-native RPC clients for agent definitions. @since 1.6.0 */
-import { Effect, Result, Schema, Scope } from "effect"
+import { Effect, Option, Result, Schema, Scope } from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as AgentHost from "golem:agent/host@2.0.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
@@ -244,6 +244,18 @@ export interface DurableClient<
     RemoteAgent<M>,
     RemoteCallError | UnsupportedSchemaError,
     RpcClient | Scope.Scope
+  >
+  /**
+   * Connect to the keyed agent of the constructor input when it exists. It never creates an
+   * agent: a missing agent gives `Option.none()`.
+   */
+  readonly lookup: (
+    input: MethodInput<C>,
+    options?: ScopeCardOptions,
+  ) => Effect.Effect<
+    Option.Option<RemoteAgent<M>>,
+    RemoteCallError | UnsupportedSchemaError,
+    RpcClient | AgentHostClient | Scope.Scope
   >
   /**
    * Create an agent and connect to it after its successful initialization.
@@ -714,6 +726,26 @@ export const clientFor = <
         options?.scopeCard,
       )
     })
+  const lookup = (input: MethodInput<C>, options?: ScopeCardOptions) =>
+    Effect.gen(function* () {
+      const codecs = yield* compile
+      const constructorTree = yield* encodeConstructor(codecs, input)
+      const agentHost = yield* AgentHostClient
+      const id = yield* Effect.try({
+        try: () => agentHost.lookupAgentId(def.name, constructorTree),
+        catch: wrapHostThrow,
+      })
+      if (id === undefined) return Option.none<RemoteAgent<Methods>>()
+      const host = yield* RpcClient
+      return Option.some(
+        (yield* connected(
+          Effect.mapError(host.getById(def.name, id), (e) => wrapHostThrow(e.cause)),
+          codecs,
+          false,
+          options?.scopeCard,
+        )) as RemoteAgent<Methods>,
+      )
+    })
   const create = (input: MethodInput<C>, options?: CreateOptions<F>) =>
     Effect.gen(function* () {
       const codecs = yield* compile
@@ -772,6 +804,8 @@ export const clientFor = <
       return buildRemote(rpc, codecs, false, options?.scopeCard) as RemoteAgent<Methods>
     })
   return (
-    (def.mode ?? "durable") === "ephemeral" ? { upsert } : { bindSelf, upsert, create, getById }
+    (def.mode ?? "durable") === "ephemeral"
+      ? { upsert }
+      : { bindSelf, upsert, lookup, create, getById }
   ) as AgentClient<C, Methods, Mode, F>
 }
