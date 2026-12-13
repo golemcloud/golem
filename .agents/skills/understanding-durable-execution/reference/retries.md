@@ -30,6 +30,12 @@ elapsed, and `elapsed >= limit` gives up.
    (`DurableExecutionState::durable_wait`). Longer waits of other calls fall back to
    reconstruction rather than holding an idle Store.
 
+Resolution selects the highest-priority applicable policy, checking its selector and `FilteredOn`
+body filters. Missing-property comparisons do not match: an `Or` can still match another branch,
+while `Not` of a missing comparison remains a non-match. A transport failure has no `status-code`,
+so a status-code-only policy does not prevent inline retry under the default policy. Other
+predicate evaluation errors still fail resolution.
+
 ## Durable backoff wait
 
 A call waits durably when it runs through an accessor with a runtime activity, on a durable

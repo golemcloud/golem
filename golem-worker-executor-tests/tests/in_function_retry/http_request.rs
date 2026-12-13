@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::InlineRetry;
 use super::count_oplog_errors_containing;
 use super::http_servers::{HeldAttemptServer, StatusRetryServer, WithheldRetryServer};
 use crate::Tracing;
@@ -23,6 +24,7 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, assert_pending_for, spin_until, within};
 use golem_test_framework::local_http::{RawHttpServer, read_request_headers};
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
@@ -45,6 +47,215 @@ inherit_test_dep!(Tracing);
 
 /// How long the interrupt test waits for the interrupt and for its effects.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[test]
+#[timeout("2m")]
+async fn transport_retry_skips_status_policy_without_restarting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (errors, mut received) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<()>>();
+    let server = RawHttpServer::serve(errors, {
+        let connections = connections.clone();
+        let requests = requests.clone();
+        move |mut stream| {
+            let attempt = connections.fetch_add(1, Ordering::SeqCst);
+            let requests = requests.clone();
+            async move {
+                if attempt == 0 {
+                    // No HTTP response exists, so this attempt has no status-code property.
+                    drop(stream);
+                    return Ok(());
+                }
+                let mut request = read_request_headers(&mut stream).await?;
+                let header_end = request
+                    .windows(4)
+                    .position(|bytes| bytes == b"\r\n\r\n")
+                    .unwrap()
+                    + 4;
+                let body_received = request.len();
+                request.resize(header_end + 9, 0);
+                stream.read_exact(&mut request[body_received..]).await?;
+                requests.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await?;
+                Ok(())
+            }
+        }
+    })
+    .await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            retry_policies: Some(vec![NamedRetryPolicy {
+                name: "http-busy".into(),
+                priority: 20,
+                predicate: Predicate::PropEq {
+                    property: "status-code".into(),
+                    value: PredicateValue::Integer(503),
+                },
+                policy: RetryPolicy::Never,
+            }]),
+            ..InlineRetry::FAST.overrides()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_key!("HttpClient4");
+    let worker = executor
+        .start_agent_with(&component.id, name.clone(), server.env(), Vec::new())
+        .await?;
+
+    let result = executor
+        .invoke_and_await_agent(&component, &name, "p3_terminal_post", data_value!())
+        .await?;
+
+    assert_eq!(result.into_typed::<String>()?, "200 ok");
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "only the successful attempt delivers a request"
+    );
+    assert!(received.try_recv().is_err(), "the HTTP peer failed");
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let retries: Vec<_> = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Error(error) => Some(error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retries.len(),
+        1,
+        "one transport failure must authorize one retry"
+    );
+    assert!(
+        retries[0].retrying_start_index.is_some(),
+        "the retry must stay inside the host call"
+    );
+    OplogShape::of(&oplog)
+        .forbid("restart or suspension during inline retry", |entry| {
+            matches!(
+                entry,
+                PublicOplogEntry::Restart(_) | PublicOplogEntry::Suspend(_)
+            )
+        })
+        .assert_settled();
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn status_retry_still_selects_status_policy(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (errors, mut received) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<()>>();
+    let server = RawHttpServer::serve(errors, {
+        let requests = requests.clone();
+        move |mut stream| {
+            let requests = requests.clone();
+            async move {
+                let mut request = read_request_headers(&mut stream).await?;
+                let header_end = request.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
+                let body_received = request.len();
+                request.resize(header_end + 9, 0);
+                stream.read_exact(&mut request[body_received..]).await?;
+                let response: &[u8] = if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                stream.write_all(response).await?;
+                Ok(())
+            }
+        }
+    })
+    .await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            retry_policies: Some(vec![
+                NamedRetryPolicy {
+                    name: "http-busy".into(),
+                    priority: 20,
+                    predicate: Predicate::PropEq {
+                        property: "status-code".into(),
+                        value: PredicateValue::Integer(503),
+                    },
+                    policy: RetryPolicy::CountBox {
+                        max_retries: 1,
+                        inner: Box::new(RetryPolicy::Immediate),
+                    },
+                },
+                NamedRetryPolicy {
+                    name: "default".into(),
+                    priority: 0,
+                    predicate: Predicate::True,
+                    policy: RetryPolicy::Never,
+                },
+            ]),
+            ..InlineRetry::FAST.overrides()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_key!("HttpClient4");
+    let worker = executor
+        .start_agent_with(&component.id, name.clone(), server.env(), Vec::new())
+        .await?;
+
+    let result = executor
+        .invoke_and_await_agent(&component, &name, "p3_terminal_post", data_value!())
+        .await?;
+
+    assert_eq!(result.into_typed::<String>()?, "200 ok");
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "503 must select the status policy despite the Never default"
+    );
+    assert!(received.try_recv().is_err(), "the HTTP peer failed");
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Error(error) if error.retrying_start_index.is_some())), 1);
+    OplogShape::of(&oplog)
+        .forbid("restart or suspension during status retry", |entry| {
+            matches!(
+                entry,
+                PublicOplogEntry::Restart(_) | PublicOplogEntry::Suspend(_)
+            )
+        })
+        .assert_settled();
+    Ok(())
+}
 
 #[test]
 #[timeout("2m")]

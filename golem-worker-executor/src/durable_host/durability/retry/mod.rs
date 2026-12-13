@@ -358,19 +358,22 @@ impl InFunctionRetryState {
         let total_attempts = self.retry_count + oplog_retry_count;
 
         let policies = ctx.named_retry_policies().await;
-        let named_policy = match NamedRetryPolicy::resolve(&policies, properties) {
-            Ok(Some(policy)) => policy,
-            Ok(None) => return AsyncRetryDecision::Exhausted,
-            Err(error) => {
-                warn!(
-                    function = function_label,
-                    total_attempts,
-                    ?error,
-                    "Failed resolving semantic retry policy"
-                );
-                return AsyncRetryDecision::Exhausted;
-            }
-        };
+        let named_policy =
+            match NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
+                &policies, properties,
+            ) {
+                Ok(Some(policy)) => policy,
+                Ok(None) => return AsyncRetryDecision::Exhausted,
+                Err(error) => {
+                    warn!(
+                        function = function_label,
+                        total_attempts,
+                        ?error,
+                        "Failed resolving semantic retry policy"
+                    );
+                    return AsyncRetryDecision::Exhausted;
+                }
+            };
 
         self.apply_policy_step(
             ctx,
