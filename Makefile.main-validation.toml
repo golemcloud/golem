@@ -546,6 +546,7 @@ end
 private = true
 script_runner = "@duckscript"
 script = '''
+exec --fail-on-error node .github/scripts/check-model-boundaries.mjs
 failed = exec --get-exit-code node --test .github/scripts/release-channel.test.mjs
 if not eq ${CI} true
     assert_eq ${failed} 0 "Schema and release tooling validation failed"
