@@ -605,6 +605,20 @@ This SDK is designed to be used with [`golemcloud/golem_sdk_tools`](https://moon
 - `wasm-tools` for component model linking
 - `golemcloud/golem_sdk_tools` for code generation
 
+## Maintenance release dependency
+
+The RC1 SDK and tools are published after the maintenance changes merge, as part of the release
+process. Publication is not a prerequisite for merging those changes.
+
+Before shipping the maintenance CLI, publish new versions of `golemcloud/golem_sdk` and
+`golemcloud/golem_sdk_tools` from the maintenance sources. The tools publication must include the
+prebuilt `cmd` Wasm asset required by `moonx`. Update `versions::sdk::MOONBIT` in the CLI to the
+published version used for both modules. The existing `0.6.4` tools release has no such asset and
+cannot run the RC1 generation commands.
+
+Verify the pinned registry command and build a newly generated application without local SDK
+overrides before shipping the CLI. A local tools build does not verify the published asset.
+
 ## Documentation
 
 - [Golem Documentation](https://learn.golem.cloud)

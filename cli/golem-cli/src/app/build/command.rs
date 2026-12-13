@@ -30,11 +30,15 @@ use crate::model::app_raw::{
     GenerateQuickJSCrate, GenerateQuickJSDTS, InjectToPrebuiltQuickJs, PreinitializeJs,
 };
 use crate::model::language::GuestLanguage;
-use crate::process::{CommandExt, normalized_program_name, resolve_command_for_execution, which};
+use crate::process::{
+    CommandExt, ExitStatusExt, normalized_program_name, resolve_command_for_execution, which,
+};
 use anyhow::{Context as AnyhowContext, anyhow};
 use camino::Utf8Path;
 use golem_common::model::component::ComponentName;
 use std::path::Path;
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use wasm_rquickjs::{EmbeddingMode, JsModuleSpec};
 
@@ -340,8 +344,10 @@ pub async fn execute_external_command(
         .map(|dir| base_command_dir.join(dir))
         .unwrap_or_else(|| base_command_dir.to_path_buf());
 
-    let (sources, targets) = {
-        if !command.sources.is_empty() && !command.targets.is_empty() {
+    let (sources, mut targets) = {
+        if !command.sources.is_empty()
+            && (!command.targets.is_empty() || command.moonbit_artifact.is_some())
+        {
             (
                 fs::compile_and_collect_globs_with_expanders(
                     app_root_dir,
@@ -355,6 +361,9 @@ pub async fn execute_external_command(
             (vec![], vec![])
         }
     };
+    if let Some(destination) = &command.moonbit_artifact {
+        targets.push(build_dir.join(destination));
+    }
 
     new_task_up_to_date_check(ctx)
         .with_task_result_marker(ResolvedExternalCommandMarkerHash {
@@ -453,6 +462,11 @@ pub async fn execute_external_command(
                     apply_go_toolchain_env(&mut process, toolchain)?;
                 }
                 configure_external_command_env(&mut process, command_tokens[0].as_str(), ctx);
+
+                if let Some(destination) = &command.moonbit_artifact {
+                    return stage_moonbit_artifact(&mut process, &build_dir.join(destination))
+                        .await;
+                }
 
                 process
                     .stream_and_run(external_command_display_name(&command_tokens[0]))
@@ -600,6 +614,79 @@ async fn run_npm_install(app_root_dir: &Path) -> anyhow::Result<()> {
         .current_dir(app_root_dir)
         .stream_and_run("npm")
         .await
+}
+
+async fn stage_moonbit_artifact(process: &mut Command, destination: &Path) -> anyhow::Result<()> {
+    let mut child = process
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("Failed to start MoonBit artifact build")?;
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut artifact = None;
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message: serde_json::Value = serde_json::from_str(&line)
+            .context("Expected JSON output from moon build --output-json")?;
+        if message["$message_type"] != "artifact" {
+            if let Some(text) = message["message"].as_str() {
+                crate::log::logln(format!(
+                    "moon | {}:{}: {text}",
+                    message["path"].as_str().unwrap_or_default(),
+                    message["loc"].as_str().unwrap_or_default(),
+                ));
+                if let Some(context) = message["context"].as_str() {
+                    crate::log::logln(context);
+                }
+            } else {
+                crate::log::logln(format!("moon | {line}"));
+            }
+            continue;
+        }
+        let path = message["path"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow!("MoonBit artifact message has no path"))?;
+        anyhow::ensure!(
+            path.is_absolute()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "wasm"),
+            "MoonBit build did not report an absolute Wasm artifact path: {}",
+            path.display()
+        );
+        anyhow::ensure!(
+            artifact.is_none(),
+            "MoonBit build reported multiple artifacts; select exactly one package"
+        );
+        artifact = Some(path);
+    }
+    child.wait().await?.check_exit_status()?;
+    let artifact = artifact.ok_or_else(|| anyhow!("MoonBit build reported no Wasm artifact; use --output-json and select a foreign-library package"))?;
+    let source = tokio::fs::canonicalize(&artifact)
+        .await
+        .with_context(|| format!("Failed to locate MoonBit artifact {}", artifact.display()))?;
+    if tokio::fs::canonicalize(destination).await.ok().as_ref() != Some(&source) {
+        let bytes = tokio::fs::read(&source).await?;
+        if !tokio::fs::read(destination)
+            .await
+            .is_ok_and(|existing| existing == bytes)
+        {
+            tokio::fs::create_dir_all(fs::parent_or_err(destination)?).await?;
+            tokio::fs::write(destination, bytes)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to stage MoonBit artifact at {}",
+                        destination.display()
+                    )
+                })?;
+        }
+    }
+    Ok(())
 }
 
 async fn ensure_moon_dependencies(

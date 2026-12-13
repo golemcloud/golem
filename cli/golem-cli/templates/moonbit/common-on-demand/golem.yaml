@@ -11,15 +11,16 @@ componentTemplates:
           dir: "{{ appRootDir }}"
         - command: GOLEM_MOONBIT_BUILD_TOOLS_CMD agents "{{ appRootDir }}" --component-dir "{{ componentDir }}"
           dir: "{{ appRootDir }}"
-        - command: moon build --target wasm --target-dir "{{ appRootDir }}/_build" "{{ componentDir }}"
+        - command: moon build --output-json --target wasm --target-dir "{{ appRootDir }}/_build" "{{ componentDir }}"
+          moonbitArtifact: "{{ appRootDir }}/_build/wasm/debug/staged/{{ moonbitBuildPackagePath }}"
           dir: "{{ appRootDir }}"
-        - command: wasm-tools component embed "GOLEM_MOONBIT_BUILD_SDK_PATH/wit" "{{ appRootDir }}/_build/wasm/debug/build/{{ moonbitBuildPackagePath }}" --world agent-guest --encoding utf16 --output "{{ appRootDir }}/_build/wasm/debug/{{ componentName | to_snake_case }}.embed.wasm"
+        - command: wasm-tools component embed "GOLEM_MOONBIT_BUILD_SDK_PATH/wit" "{{ appRootDir }}/_build/wasm/debug/staged/{{ moonbitBuildPackagePath }}" --world agent-guest --encoding utf16 --output "{{ appRootDir }}/_build/wasm/debug/{{ componentName | to_snake_case }}.embed.wasm"
           dir: "{{ appRootDir }}"
           mkdirs:
           - "{{ appRootDir }}/_build/wasm/debug"
           sources:
           - "GOLEM_MOONBIT_BUILD_SDK_PATH/wit"
-          - "{{ appRootDir }}/_build/wasm/debug/build/{{ moonbitBuildPackagePath }}"
+          - "{{ appRootDir }}/_build/wasm/debug/staged/{{ moonbitBuildPackagePath }}"
           targets:
           - "{{ appRootDir }}/_build/wasm/debug/{{ componentName | to_snake_case }}.embed.wasm"
         - command: wasm-tools component new "{{ appRootDir }}/_build/wasm/debug/{{ componentName | to_snake_case }}.embed.wasm" --output "{{ appRootDir }}/_build/wasm/debug/{{ componentName | to_snake_case }}.agent.wasm"
@@ -34,15 +35,16 @@ componentTemplates:
           dir: "{{ appRootDir }}"
         - command: GOLEM_MOONBIT_BUILD_TOOLS_CMD agents "{{ appRootDir }}" --component-dir "{{ componentDir }}"
           dir: "{{ appRootDir }}"
-        - command: moon build --target wasm --release --target-dir "{{ appRootDir }}/_build" "{{ componentDir }}"
+        - command: moon build --output-json --target wasm --release --target-dir "{{ appRootDir }}/_build" "{{ componentDir }}"
+          moonbitArtifact: "{{ appRootDir }}/_build/wasm/release/staged/{{ moonbitBuildPackagePath }}"
           dir: "{{ appRootDir }}"
-        - command: wasm-tools component embed "GOLEM_MOONBIT_BUILD_SDK_PATH/wit" "{{ appRootDir }}/_build/wasm/release/build/{{ moonbitBuildPackagePath }}" --world agent-guest --encoding utf16 --output "{{ appRootDir }}/_build/wasm/release/{{ componentName | to_snake_case }}.embed.wasm"
+        - command: wasm-tools component embed "GOLEM_MOONBIT_BUILD_SDK_PATH/wit" "{{ appRootDir }}/_build/wasm/release/staged/{{ moonbitBuildPackagePath }}" --world agent-guest --encoding utf16 --output "{{ appRootDir }}/_build/wasm/release/{{ componentName | to_snake_case }}.embed.wasm"
           dir: "{{ appRootDir }}"
           mkdirs:
           - "{{ appRootDir }}/_build/wasm/release"
           sources:
           - "GOLEM_MOONBIT_BUILD_SDK_PATH/wit"
-          - "{{ appRootDir }}/_build/wasm/release/build/{{ moonbitBuildPackagePath }}"
+          - "{{ appRootDir }}/_build/wasm/release/staged/{{ moonbitBuildPackagePath }}"
           targets:
           - "{{ appRootDir }}/_build/wasm/release/{{ componentName | to_snake_case }}.embed.wasm"
         - command: wasm-tools component new "{{ appRootDir }}/_build/wasm/release/{{ componentName | to_snake_case }}.embed.wasm" --output "{{ appRootDir }}/_build/wasm/release/{{ componentName | to_snake_case }}.agent.wasm"
