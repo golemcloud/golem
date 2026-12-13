@@ -927,7 +927,7 @@ mod tests {
                 read_only: None,
             })
             .collect();
-        let generator = TypeScriptBridgeGenerator::new_guest_with_extra_reserved_names(
+        let mut generator = TypeScriptBridgeGenerator::new_guest_with_extra_reserved_names(
             schema,
             Utf8Path::new("unused"),
             true,
@@ -950,6 +950,14 @@ mod tests {
         assert!(external.contains("get actorId2()"), "{external}");
         assert!(external.contains("readonly actorId:"), "{external}");
         assert!(external.contains("readonly actorId1:"), "{external}");
+        generator.agent_type.mode = AgentMode::Ephemeral;
+        let mut writer = TsWriter::new();
+        generator.generate_ts_class(&mut writer, "config").unwrap();
+        let ephemeral = writer.finish_string();
+        assert!(!ephemeral.contains("get agentId()"), "{ephemeral}");
+        assert!(!ephemeral.contains("get actorId"), "{ephemeral}");
+        assert!(ephemeral.contains("readonly actorId:"), "{ephemeral}");
+        assert!(ephemeral.contains("readonly actorId1:"), "{ephemeral}");
     }
 
     fn assert_presented_tool_package(target: &Utf8Path, effect: bool) {

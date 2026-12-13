@@ -1947,15 +1947,6 @@ impl TypeScriptBridgeGenerator {
         let mut get_agent_id = writer.begin_method("get agentId");
         get_agent_id.result("base.AgentId");
         get_agent_id.write_line("return this._agentId;");
-        drop(get_agent_id);
-        let mut names = self.external_member_names();
-        for method in &self.agent_type.methods {
-            names.fresh(self.to_js_ident(&method.name));
-        }
-        let actor_id_name = names.fresh("actorId");
-        let mut getter = writer.begin_method(&format!("get {actor_id_name}"));
-        getter.result("base.AgentId");
-        getter.write_line("return this.agentId;");
     }
 
     /// Generates a public static method to access the current configuration
@@ -1984,6 +1975,12 @@ impl TypeScriptBridgeGenerator {
         for method_def in &self.agent_type.methods {
             let name = names.fresh(self.to_js_ident(&method_def.name));
             self.generate_ts_remote_method(writer, method_def, &name)?;
+        }
+        if self.agent_type.mode == AgentMode::Durable {
+            let actor_id_name = names.fresh("actorId");
+            let mut getter = writer.begin_method(&format!("get {actor_id_name}"));
+            getter.result("base.AgentId");
+            getter.write_line("return this.agentId;");
         }
         Ok(())
     }
