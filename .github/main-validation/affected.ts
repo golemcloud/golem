@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { join, posix, relative, sep } from "node:path"
 import { parseArgs } from "node:util"
+import { discoveryReport } from "./discovery.ts"
 
 function run(cwd: string, ...cmd: string[]): string {
   const result = Bun.spawnSync(cmd, {
@@ -241,8 +242,10 @@ export function report(paths: readonly string[], cwd = process.cwd()): string {
 
 if (import.meta.main) {
   try {
-    const { values } = parseArgs({ options: { base: { type: "string" } } })
-    console.log(report(changedPaths(values.base)))
+    const { values } = parseArgs({ options: { base: { type: "string" }, discovery: { type: "string" } } })
+    const paths = changedPaths(values.base)
+    console.log(report(paths))
+    console.log(discoveryReport(paths, values.discovery))
   } catch (error) {
     console.error(`affected: ${error instanceof Error ? error.message : error}`)
     process.exitCode = 1
