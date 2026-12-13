@@ -79,7 +79,7 @@ impl RustToolBridgeGenerator {
             .ok_or_else(|| anyhow!("tool command tree must contain a root command"))?;
         let plan = ToolPlan::new(tool, "child command index out of bounds")?;
         let (clients, error_names, reserved) = collect_names(&plan, &tool_name);
-        let synthetic = synthetic_agent_type(&plan.tool, &tool_name)?;
+        let synthetic = synthetic_agent_type(&plan, &tool_name)?;
         let inner = RustBridgeGenerator::new_guest_with_extra_reserved_names(
             synthetic,
             target_path,

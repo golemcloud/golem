@@ -79,7 +79,7 @@ impl ScalaToolBridgeGenerator {
             .ok_or_else(|| anyhow!("tool command tree must contain a root command"))?;
         let plan = ToolPlan::new(tool, "child command index out of bounds")?;
         let (clients, error_names, reserved) = collect_names(&plan, &tool_name);
-        let mut synthetic = synthetic_agent_type(&plan.tool, &tool_name)?;
+        let mut synthetic = synthetic_agent_type(&plan, &tool_name)?;
         synthetic.type_name = golem_common::model::agent::AgentTypeName(rpc_tool_name.clone());
         let inner = ScalaBridgeGenerator::new_guest_with_extra_reserved_names(
             synthetic,

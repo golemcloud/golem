@@ -34,7 +34,7 @@ pub mod rust;
 pub mod scala;
 #[cfg(test)]
 mod schema_graph_test_fixture;
-pub mod tool_common;
+mod tool_common;
 #[cfg(test)]
 mod tool_test_fixture;
 pub mod type_naming;

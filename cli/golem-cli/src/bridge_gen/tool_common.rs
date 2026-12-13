@@ -102,13 +102,27 @@ impl ToolPlan {
         &self.commands[index].path
     }
 
+    pub fn reachable_path(&self, index: usize) -> anyhow::Result<&[String]> {
+        let path = self.path(index);
+        if path.is_empty() {
+            bail!("command node {index} is not reachable from root");
+        }
+        Ok(path)
+    }
+
+    pub fn parent_of(&self, index: usize) -> anyhow::Result<usize> {
+        self.commands[index]
+            .parent
+            .ok_or_else(|| anyhow!("command node {index} has no parent"))
+    }
+
     pub fn accessor_fields(
         &self,
         index: usize,
         resolve: impl Fn(CanonicalSurfaceRef) -> anyhow::Result<CanonicalInputField>,
     ) -> anyhow::Result<Vec<CanonicalInputField>> {
         let command = &self.commands[index];
-        let parent = command.parent.context("root has no accessor")?;
+        let parent = self.parent_of(index)?;
         command.provided[self.commands[parent].provided.len()..]
             .iter()
             .copied()
@@ -166,10 +180,11 @@ impl ToolPlan {
     }
 }
 
-pub(crate) fn synthetic_agent_type(
-    tool: &Tool,
+pub(super) fn synthetic_agent_type(
+    plan: &ToolPlan,
     tool_name: &str,
 ) -> anyhow::Result<AgentTypeSchema> {
+    let tool = &plan.tool;
     let root_doc = tool
         .commands
         .nodes
@@ -179,7 +194,7 @@ pub(crate) fn synthetic_agent_type(
     let mut methods = Vec::new();
     for (index, node) in tool.commands.nodes.iter().enumerate() {
         let Some(body) = &node.body else { continue };
-        let path = command_path(tool, index)?;
+        let path = plan.reachable_path(index)?;
         let method_name = if index == 0 {
             tool_name.to_string()
         } else {
@@ -241,7 +256,7 @@ pub(crate) fn synthetic_agent_type(
     })
 }
 
-pub(crate) fn global_surfaces(tool: &Tool, command_index: usize) -> Vec<CanonicalSurfaceRef> {
+fn global_surfaces(tool: &Tool, command_index: usize) -> Vec<CanonicalSurfaceRef> {
     tool.canonical_input_surfaces(command_index)
         .into_iter()
         .filter(|surface| {
@@ -278,13 +293,13 @@ pub(crate) fn command_path(tool: &Tool, command_index: usize) -> anyhow::Result<
     }
 }
 
-pub(crate) fn idx_to_usize(index: CommandIndex) -> anyhow::Result<usize> {
+pub(super) fn idx_to_usize(index: CommandIndex) -> anyhow::Result<usize> {
     index
         .as_usize()
         .ok_or_else(|| anyhow!("negative command index {}", index.0))
 }
 
-pub(crate) fn field_names(field: &CanonicalInputField) -> Vec<String> {
+fn field_names(field: &CanonicalInputField) -> Vec<String> {
     std::iter::once(field.name.clone())
         .chain(field.aliases.iter().cloned())
         .collect()

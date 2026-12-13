@@ -79,7 +79,7 @@ impl TypeScriptToolBridgeGenerator {
             .clone();
         let plan = ToolPlan::new(tool, "child out of bounds")?;
         let (clients, error_names, reserved) = collect_names(&plan);
-        let synthetic = synthetic_agent_type(&plan.tool, &tool_name)?;
+        let synthetic = synthetic_agent_type(&plan, &tool_name)?;
         let inner = TypeScriptBridgeGenerator::new_guest_with_extra_reserved_names(
             synthetic,
             target_path,
