@@ -3028,6 +3028,15 @@ async fn cancellation_closes_queued_output_without_starting_the_guest(
     // must remain readable without either preparation or guest execution.
     agent.user.simulated_crash(&gated.worker).await?;
     assert_cancelled_output(agent, &path).await?;
+    // The session never started, and it is closed because its invocation ended.
+    let manifest = agent.get(&session_path).send().await?;
+    assert_eq!(manifest.status(), StatusCode::OK);
+    let manifest = manifest.json::<Value>().await?;
+    assert_eq!(manifest["closed"], true, "{manifest}");
+    assert_eq!(manifest["streams"], serde_json::json!([]), "{manifest}");
+    let head = agent.head(&session_path).send().await?;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(header(head.headers(), "stream-closed"), "true");
     agent
         .user
         .complete_promise(&agent.env_id, &gated.release, Vec::new())

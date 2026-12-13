@@ -1019,6 +1019,31 @@ mod tests {
             );
             assert!(body["streams"][0].get("terminal").is_none());
         }
+
+        // A queued session has no slots: it is open while it waits, and closed once its
+        // cancellation was requested or its invocation ended without starting.
+        for (closed, outcome) in [
+            (false, None),
+            (true, None),
+            (true, failed(WorkerExecutorError::InvocationCancelled)),
+        ] {
+            let session = ReadStreamSlotSuccess {
+                queued: true,
+                closed,
+                outcome,
+                invocation_key: Some(Uuid::from_u128(1).into()),
+                agent_fingerprint: Some(Uuid::from_u128(2).into()),
+                ..Default::default()
+            };
+            harness
+                .durable_stream_reads
+                .lock()
+                .unwrap()
+                .extend([Some(session.clone()), Some(session)]);
+            let body = describe().await;
+            assert_eq!(body["closed"], closed, "{body}");
+            assert_eq!(body["streams"], serde_json::json!([]));
+        }
         assert!(harness.durable_stream_reads.lock().unwrap().is_empty());
     }
 

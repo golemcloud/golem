@@ -462,7 +462,9 @@ impl DurableStreamsHandler {
             read
         };
         let mut streams = Vec::new();
-        let mut closed = !read.queued;
+        // A queued session has no slots yet; it is closed once its invocation ended or its
+        // cancellation was requested.
+        let mut closed = !read.queued || read.closed;
         for slot in &read.slots {
             let declared_slot = behaviour
                 .durable_streams
