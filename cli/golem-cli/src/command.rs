@@ -2096,11 +2096,11 @@ pub mod worker {
             path: String,
             /// Local (host) path (including filename) to save the file contents
             /// to. Use `-` to write the raw bytes to stdout. If omitted, the file
-            /// is saved in the current directory under the file name of PATH as
-            /// given, by the path rules of the local OS and without unescaping:
-            /// on Linux and macOS `/logs/a\*b.log` saves as `a\*b.log`. On
-            /// Windows, use `--output` for an escaped name. If PATH has no file
-            /// name, the file is saved as output.bin.
+            /// is saved in the current directory under the escaped text after the
+            /// last `/` of PATH, on every OS: `/logs/a\*b.log` saves as
+            /// `a\*b.log`. On Windows a backslash separates paths, so a name with
+            /// one fails and needs `--output`. If PATH has no file name, the file
+            /// is saved as output.bin.
             #[arg(long)]
             output: Option<String>,
             /// Read the live file: load an unloaded agent that can run instead of reading its

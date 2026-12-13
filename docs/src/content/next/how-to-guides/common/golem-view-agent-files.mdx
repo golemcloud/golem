@@ -59,7 +59,7 @@ A loaded agent gives its live file. An unloaded or failed agent gives the file o
 |----------|-------------|
 | `<AGENT_ID>` | The agent to inspect, e.g. `CounterAgent("c1")` |
 | `<PATH>` | Absolute file path inside the agent filesystem, e.g. `/data/log.txt` |
-| `--output <LOCAL_FILE>` | Local host path to write. Use `-` to stream raw bytes to stdout. If omitted, the file is saved in the current directory under the file name of `<PATH>` as given, by the path rules of the local OS and without unescaping: on Linux and macOS `/logs/a\*b.log` saves as `a\*b.log`. On Windows, use `--output` for an escaped name. If `<PATH>` has no file name, the file is saved as `output.bin`. |
+| `--output <LOCAL_FILE>` | Local host path to write. Use `-` to stream raw bytes to stdout. If omitted, the file is saved in the current directory under the escaped text after the last `/` of `<PATH>`, on every OS: `/logs/a\*b.log` saves as `a\*b.log`. On Windows a backslash separates paths, so a name with one fails and needs `--output`. If `<PATH>` has no file name, the file is saved as `output.bin`. |
 | `--latest` | Load an unloaded agent and read its live file instead of its newest snapshot. A failed or never-live agent still gives the file of its newest snapshot. |
 
 ### Examples
