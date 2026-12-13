@@ -21,6 +21,7 @@ harness = false
 golem-worker-executor = { workspace = true, features = ["test-utils"] }
 golem-api-grpc = { workspace = true }
 golem-common = { workspace = true, default-features = true }
+golem-component-analysis = { workspace = true }
 golem-human-approval = { workspace = true }
 golem-mcp-import = { workspace = true }
 golem-schema = { workspace = true, features = ["host", "protobuf"] }

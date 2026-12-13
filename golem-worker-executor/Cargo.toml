@@ -158,6 +158,7 @@ criterion = { workspace = true }
 axum = { workspace = true }
 figment = { workspace = true, features = ["test"] }
 futures-concurrency = { workspace = true }
+golem-component-analysis = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 pretty_assertions = { workspace = true, features = [ "unstable" ] }

@@ -31,6 +31,7 @@ harness = false
 golem-api-grpc = { workspace = true }
 golem-async-trait = { workspace = true }
 golem-common = { workspace = true, default-features = true }
+golem-component-analysis = { workspace = true }
 golem-mcp-import = { workspace = true }
 golem-native-tool = { workspace = true }
 golem-package = { workspace = true }

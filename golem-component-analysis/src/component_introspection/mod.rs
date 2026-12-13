@@ -17,7 +17,7 @@
 //! This module isolates the WASM-file parsing surface (reading exported
 //! interface/function names, linear memories, producers, and root package
 //! metadata). It does not depend on the legacy value/type machinery: it only
-//! reads the structural information needed to build [`crate::base_model::component_metadata::KnownExports`]
+//! reads the structural information needed to build [`golem_common::model::component_metadata::KnownExports`]
 //! and the rest of `ComponentMetadata`.
 
 pub mod error;

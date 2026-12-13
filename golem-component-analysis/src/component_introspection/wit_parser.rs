@@ -25,7 +25,7 @@ use wit_parser::{Interface, WorldItem};
 /// A single top-level export of a component, identified by name only.
 ///
 /// The component-metadata path only needs the exported interface/function
-/// *names* (to build [`crate::base_model::component_metadata::KnownExports`]);
+/// *names* (to build [`golem_common::model::component_metadata::KnownExports`]);
 /// the full type information of the exports is intentionally not analysed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopLevelExport {

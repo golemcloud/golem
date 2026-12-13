@@ -120,8 +120,7 @@ pub struct LinearMemory {
 }
 
 impl LinearMemory {
-    #[allow(dead_code)]
-    pub(crate) const PAGE_SIZE: u64 = 65536;
+    pub const PAGE_SIZE: u64 = 65536;
 }
 
 #[derive(Clone, Default)]

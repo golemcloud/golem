@@ -620,7 +620,7 @@ mod tests {
             ),
         ] {
             let bytes = wat::parse_str(format!("(component (core module {memory}))")).unwrap();
-            let metadata = ComponentMetadata::analyse_component(
+            let metadata = golem_component_analysis::analyse_component(
                 &bytes,
                 Vec::new(),
                 Default::default(),

@@ -1,5 +1,7 @@
-use golem_common::component_introspection::metadata::{Producers, ProducersField, VersionedName};
-use golem_common::component_introspection::wit_parser::WitAnalysisContext;
+use golem_component_analysis::component_introspection::metadata::{
+    Producers, ProducersField, VersionedName,
+};
+use golem_component_analysis::component_introspection::wit_parser::WitAnalysisContext;
 use pretty_assertions::assert_eq;
 use test_r::test;
 
@@ -7,7 +9,7 @@ test_r::enable!();
 
 #[test]
 fn get_all_producers_shopping_cart_component() {
-    let source_bytes = include_bytes!("../wasm/shopping-cart.wasm");
+    let source_bytes = include_bytes!("../../golem-common/wasm/shopping-cart.wasm");
     let context = WitAnalysisContext::new(source_bytes).unwrap();
     let producers = context.producers();
 

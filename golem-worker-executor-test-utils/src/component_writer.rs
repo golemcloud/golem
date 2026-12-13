@@ -23,9 +23,7 @@ use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::extraction::extract_agent_type_schemas;
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::component::{ComponentDto, ComponentId, ComponentName, ComponentRevision};
-use golem_common::model::component_metadata::{
-    ComponentMetadata, LinearMemory, RawComponentMetadata,
-};
+use golem_common::model::component_metadata::{ComponentMetadata, LinearMemory};
 use golem_common::model::diff::{Hash, Hashable};
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::schema::agent::AgentTypeSchema;
@@ -245,7 +243,8 @@ impl FileSystemComponentWriter {
         path: &Path,
     ) -> anyhow::Result<(Vec<LinearMemory>, KnownExports)> {
         let component_bytes = &tokio::fs::read(path).await?;
-        let raw_component_metadata = RawComponentMetadata::analyse_component(component_bytes)?;
+        let raw_component_metadata =
+            golem_component_analysis::analyse_raw_component(component_bytes)?;
 
         Ok((
             raw_component_metadata.memories,

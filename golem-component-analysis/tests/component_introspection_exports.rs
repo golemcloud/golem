@@ -1,5 +1,5 @@
-use golem_common::component_introspection::wit_parser::WitAnalysisContext;
-use golem_common::component_introspection::{ExportedInstance, TopLevelExport};
+use golem_component_analysis::component_introspection::wit_parser::WitAnalysisContext;
+use golem_component_analysis::component_introspection::{ExportedInstance, TopLevelExport};
 use test_r::test;
 
 test_r::enable!();
@@ -16,7 +16,7 @@ fn instance(exports: &[TopLevelExport]) -> &ExportedInstance {
 
 #[test]
 fn exports_shopping_cart_component() {
-    let source_bytes = include_bytes!("../wasm/shopping-cart.wasm");
+    let source_bytes = include_bytes!("../../golem-common/wasm/shopping-cart.wasm");
 
     let exports = WitAnalysisContext::new(source_bytes)
         .unwrap()
@@ -40,7 +40,7 @@ fn exports_shopping_cart_component() {
 
 #[test]
 fn exports_file_service_component() {
-    let source_bytes = include_bytes!("../wasm/file-service.wasm");
+    let source_bytes = include_bytes!("../../golem-common/wasm/file-service.wasm");
 
     let exports = WitAnalysisContext::new(source_bytes)
         .unwrap()
@@ -71,7 +71,7 @@ fn exports_file_service_component() {
 
 #[test]
 fn exports_auction_registry_composed_component() {
-    let source_bytes = include_bytes!("../wasm/auction_registry_composed.wasm");
+    let source_bytes = include_bytes!("../../golem-common/wasm/auction_registry_composed.wasm");
 
     let exports = WitAnalysisContext::new(source_bytes)
         .unwrap()
@@ -92,7 +92,7 @@ fn exports_auction_registry_composed_component() {
 
 #[test]
 fn exports_shopping_cart_resource_component() {
-    let source_bytes = include_bytes!("../wasm/shopping-cart-resource.wasm");
+    let source_bytes = include_bytes!("../../golem-common/wasm/shopping-cart-resource.wasm");
     let exports = WitAnalysisContext::new(source_bytes)
         .unwrap()
         .get_top_level_exports()
@@ -116,7 +116,8 @@ fn exports_shopping_cart_resource_component() {
 
 #[test]
 fn exports_shopping_cart_resource_versioned_component() {
-    let source_bytes = include_bytes!("../wasm/shopping-cart-resource-versioned.wasm");
+    let source_bytes =
+        include_bytes!("../../golem-common/wasm/shopping-cart-resource-versioned.wasm");
     let exports = WitAnalysisContext::new(source_bytes)
         .unwrap()
         .get_top_level_exports()

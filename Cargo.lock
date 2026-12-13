@@ -4339,13 +4339,24 @@ dependencies = [
  "urlencoding",
  "uuid",
  "walkdir",
- "wasm-metadata 0.251.0",
  "wasm-rquickjs",
  "wasm-wave 0.251.0",
- "wasmparser 0.251.0",
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-http",
+]
+
+[[package]]
+name = "golem-component-analysis"
+version = "0.0.0"
+dependencies = [
+ "golem-common",
+ "pretty_assertions",
+ "test-r",
+ "thiserror 2.0.21",
+ "tracing",
+ "wasm-metadata 0.251.0",
+ "wasmparser 0.251.0",
  "wit-component 0.251.0",
  "wit-parser 0.251.0",
 ]
@@ -4528,6 +4539,7 @@ dependencies = [
  "golem-api-grpc",
  "golem-async-trait",
  "golem-common",
+ "golem-component-analysis",
  "golem-mcp-import",
  "golem-native-tool",
  "golem-package",
@@ -4958,6 +4970,7 @@ dependencies = [
  "golem-api-grpc",
  "golem-async-trait",
  "golem-common",
+ "golem-component-analysis",
  "golem-mcp-import",
  "golem-native-tool",
  "golem-schema",
@@ -5054,6 +5067,7 @@ dependencies = [
  "futures",
  "golem-api-grpc",
  "golem-common",
+ "golem-component-analysis",
  "golem-native-tool",
  "golem-schema",
  "golem-service-base",
@@ -5104,6 +5118,7 @@ dependencies = [
  "goldenfile",
  "golem-api-grpc",
  "golem-common",
+ "golem-component-analysis",
  "golem-human-approval",
  "golem-mcp-import",
  "golem-schema",
