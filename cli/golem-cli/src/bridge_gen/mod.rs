@@ -26,6 +26,7 @@
 //! encode/decode code; there is no longer any dependency on the legacy
 //! `AnalysedType` / `IntoValue` / `FromValue` surface.
 
+mod agent_plan;
 pub mod effect;
 pub mod go;
 pub mod moonbit;
