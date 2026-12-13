@@ -6,8 +6,14 @@ Golem is a distributed computing platform built in Rust. It uses `cargo-make` fo
 
 ## Backward Compatibility
 
-Golem development currently makes no backward-compatibility guarantees. Until this section is
-explicitly revised, **do not perform backward-compatibility work**.
+Golem development currently makes no backward-compatibility guarantees. Except for the terminology
+synonyms below, **do not perform backward-compatibility work**.
+
+- On `1.6.x`, additive public CLI and SDK synonyms for Golem agents → actors and tools → functions
+  are permitted. Keep existing names, behavior, type/value identity, and registration paths. Include
+  the corresponding macros, annotations, module paths, and generated clients. Keep record fields,
+  enum cases, wire/ABI contracts, user-defined names, messages, docs, and skills unchanged. This
+  exception permits terminology synonyms only, not protocol fallbacks or other compatibility work.
 
 - Make breaking changes directly and update every in-tree producer, consumer, test, fixture,
   generated artifact, and document to the new contract in the same change.
