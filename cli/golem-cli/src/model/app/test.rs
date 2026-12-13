@@ -1717,14 +1717,14 @@ fn rust_bridge_configuration_requires_agents_for_both_modes() {
 app: configured-{mode}
 environments:
   local:
-server: local
+    server: local
 components:
   app:main:
-componentWasm: main.wasm
+    componentWasm: main.wasm
 bridge:
   rust:
-{mode}:
-  additionalDerives: [".*=Clone"]
+    {mode}:
+      additionalDerives: [".*=Clone"]
 "#,
         ));
         assert!(
