@@ -594,16 +594,38 @@ fn an_allow_names_the_card_whose_grant_allowed() {
 }
 
 #[test]
-fn a_simulated_crash_is_answered_by_todays_interrupt() {
+fn a_simulated_crash_is_answered_by_todays_simulate_crash() {
     let simulate_crash = v2::Verb::Agent(v2::AgentVerb::SimulateCrash);
     assert!(check_belongs_to_part(
         simulate_crash,
-        &check("agent", "interrupt", "")
+        &check("agent", "simulate-crash", "")
     ));
     assert!(!check_belongs_to_part(
         simulate_crash,
         &check("agent", "resume", "")
     ));
+    // No caller can interrupt an agent, so today's checks answer no interrupt part.
+    assert!(!check_belongs_to_part(
+        v2::Verb::Agent(v2::AgentVerb::Interrupt),
+        &check("agent", "simulate-crash", "")
+    ));
+}
+
+/// Today's `simulate-crash` verb took the place of `interrupt`: a stored card that granted
+/// `interrupt` decodes as a `simulate-crash` grant, and the text `interrupt` names no verb.
+#[test]
+fn todays_simulate_crash_verb_has_the_place_of_interrupt() {
+    assert_eq!(
+        desert_rust::serialize_to_byte_vec(&AgentVerb::SimulateCrash).unwrap(),
+        vec![0, 3, 0]
+    );
+    assert!(
+        parse_permission(&format!(
+            "agent({OWNER}/{}) @ acme : interrupt : ",
+            agent_id()
+        ))
+        .is_err()
+    );
 }
 
 #[test]

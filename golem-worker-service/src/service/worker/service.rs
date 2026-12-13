@@ -2135,7 +2135,6 @@ impl WorkerService {
         surface: Surface,
         origin: RequestOrigin,
     ) -> WorkerResult<()> {
-        // Today's card check of a simulated crash is the interrupt check.
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2143,7 +2142,7 @@ impl WorkerService {
                 &auth_ctx,
                 &AgentAccess::agent(
                     CatalogOperation::SimulateCrash,
-                    AgentVerb::Interrupt,
+                    AgentVerb::SimulateCrash,
                     AgentResourcePattern::Empty,
                 )
                 .with_origin(&origin),
@@ -15200,13 +15199,13 @@ mod tests {
         .unwrap();
         let access = super::AgentAccess::agent(
             golem_common::model::authority::CatalogOperation::SimulateCrash,
-            AgentVerb::Interrupt,
+            AgentVerb::SimulateCrash,
             AgentResourcePattern::Empty,
         );
         for grant in [
-            "agent(acme/shop/prod/cart/*) @ acme : interrupt :",
+            "agent(acme/shop/prod/cart/*) @ acme : simulate-crash :",
             "agent(acme/shop/prod/cart/*) @ acme : view :",
-            "agent(acme/shop/prod/billing/*) @ acme : interrupt :",
+            "agent(acme/shop/prod/billing/*) @ acme : simulate-crash :",
         ] {
             let surface = EffectiveSurface::from_grants(
                 &[parse_permission(grant).unwrap()],
@@ -15222,8 +15221,11 @@ mod tests {
                 surface,
             );
             let today = auth.authorize_permission(
-                &super::AgentPermission::Agent(AgentVerb::Interrupt, AgentResourcePattern::Empty)
-                    .target(owner.clone()),
+                &super::AgentPermission::Agent(
+                    AgentVerb::SimulateCrash,
+                    AgentResourcePattern::Empty,
+                )
+                .target(owner.clone()),
             );
             let typeless = super::authorize_typeless_owner_with_1_6_check(&auth, &owner, &access);
             assert_eq!(typeless.is_ok(), today.is_ok(), "{grant}");
@@ -15389,7 +15391,7 @@ mod tests {
             let agent_id = harness.keyed_agent_id();
             let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
                 &agent_id,
-                AgentVerb::Interrupt,
+                AgentVerb::SimulateCrash,
                 AgentResourcePattern::Empty,
             )]);
 
@@ -15425,10 +15427,9 @@ mod tests {
                 .worker_client
                 .set_metadata_component_revision(ComponentRevision::INITIAL);
             let agent_id = harness.keyed_agent_id();
-            // Today's check of a simulated crash is the interrupt check.
             let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
                 &agent_id,
-                AgentVerb::Interrupt,
+                AgentVerb::SimulateCrash,
                 AgentResourcePattern::Empty,
             )]);
 
@@ -16294,7 +16295,7 @@ mod tests {
             ),
             (
                 "simulate a crash",
-                agent(Op::SimulateCrash, AgentVerb::Interrupt, R::Empty),
+                agent(Op::SimulateCrash, AgentVerb::SimulateCrash, R::Empty),
             ),
             (
                 "resume",
