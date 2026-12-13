@@ -155,7 +155,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// [`Self::complete_access`] that runs `on_delivered` when the guest receives the result
     /// (see [`CompletionDelivery::deliver_at_accessor_terminal_with_delivered`]).
     pub(crate) async fn complete_access_with_delivered<T, D, Ctx>(
-        mut self,
+        self,
         store: &Accessor<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: Pair::Resp,
@@ -167,14 +167,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ctx: WorkerCtx,
     {
         let context = self.trap_context();
-        if let Err(err) = drain_dropped_call_events_access(store, get_ctx).await {
-            self.abandon_for_trap();
-            return Err(err);
-        }
-        let (response, delivery) = self
-            .complete_access_impl(store, get_ctx, response)
-            .await
-            .map_err(|source| TerminalCallError::new(source, context))?;
+        let (response, delivery) = self.complete_access_deferred(store, get_ctx, response).await?;
         // Non-deferred boundary: no fallible guest-facing work follows the host return, so hand
         // the token to Wasmtime's terminal observer synchronously (no tear window exists between
         // the impl returning and this call) — the observer settles it when the guest actually
@@ -432,7 +425,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     }
 
     pub async fn complete_access_deferred_with_span<T, D, Ctx>(
-        mut self,
+        self,
         store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: Pair::Resp,
@@ -443,78 +436,15 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        let context = self.trap_context();
-        if let Err(err) = drain_dropped_call_events_context(store, get_ctx).await {
-            self.abandon_for_trap();
-            return Err(err);
-        }
-        self.complete_access_impl_with_span(store, get_ctx, response, Some(span_finished))
-            .await
-            .map_err(|source| TerminalCallError::new(source, context))
-    }
-
-    async fn complete_access_impl<T, D, Ctx>(
-        self,
-        store: &Accessor<T, D>,
-        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-        response: Pair::Resp,
-    ) -> Result<(Pair::Resp, CompletionDelivery), WorkerExecutorError>
-    where
-        T: 'static,
-        D: HasData + ?Sized,
-        Ctx: WorkerCtx,
-    {
-        self.complete_access_impl_with_span(store, get_ctx, response, None)
-            .await
-    }
-
-    async fn complete_access_impl_with_span<T, D, Ctx>(
-        self,
-        store: &impl DurableAccess<T, D>,
-        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-        response: Pair::Resp,
-        span_finished: Option<golem_common::model::oplog::SpanFinished>,
-    ) -> Result<(Pair::Resp, CompletionDelivery), WorkerExecutorError>
-    where
-        T: 'static,
-        D: HasData + ?Sized,
-        Ctx: WorkerCtx,
-    {
-        let (response, mut guard) = self
-            .complete_access_terminal(
-                store,
-                get_ctx,
-                response,
-                span_finished,
-                AccessResultDestination::Guest,
-            )
-            .await?;
-        Ok((response, guard.take_completion_delivery()))
-    }
-
-    pub(super) async fn complete_access_terminal<T, D, Ctx>(
-        self,
-        store: &impl DurableAccess<T, D>,
-        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-        response: Pair::Resp,
-        span_finished: Option<golem_common::model::oplog::SpanFinished>,
-        destination: AccessResultDestination,
-    ) -> Result<(Pair::Resp, AccessTerminalGuard<P>), WorkerExecutorError>
-    where
-        T: 'static,
-        D: HasData + ?Sized,
-        Ctx: WorkerCtx,
-    {
-        self.complete_terminal(
+        self.complete_deferred_drained(
             &mut AccessorContext::new(store, get_ctx),
             response,
-            span_finished,
-            destination,
+            Some(span_finished),
         )
         .await
     }
 
-    async fn complete_terminal<Ctx: WorkerCtx>(
+    pub(super) async fn complete_terminal<Ctx: WorkerCtx>(
         mut self,
         access: &mut impl DurableContext<Ctx>,
         response: Pair::Resp,

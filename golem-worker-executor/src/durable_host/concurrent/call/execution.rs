@@ -824,9 +824,8 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
         let context = call.trap_context();
         let (response, mut guard) = call
-            .complete_access_terminal(
-                store,
-                get_ctx,
+            .complete_terminal(
+                &mut AccessorContext::new(store, get_ctx),
                 response,
                 None,
                 AccessResultDestination::Host,
