@@ -138,6 +138,10 @@ export class InvalidSnapshotError {
  */
 export class SnapshotDatabaseNotDeclaredError {
   readonly _tag = "SnapshotDatabaseNotDeclaredError"
+  /** Actor name associated with the failure. @since 1.6.0 @category models */
+  get actorName() {
+    return this.agentName
+  }
   readonly message: string
   constructor(
     readonly agentName: string,
@@ -157,6 +161,10 @@ export class SnapshotDatabaseNotDeclaredError {
  * @category errors
  */
 export class SnapshotDatabaseMissingPartError {
+  /** Actor name associated with the failure. @since 1.6.0 @category models */
+  get actorName() {
+    return this.agentName
+  }
   readonly _tag = "SnapshotDatabaseMissingPartError"
   readonly message: string
   constructor(
@@ -187,6 +195,10 @@ export class SnapshotDatabaseMissingPartError {
  * @category errors
  */
 export class SnapshotDatabaseUnknownPartError {
+  /** Actor name associated with the failure. @since 1.6.0 @category models */
+  get actorName() {
+    return this.agentName
+  }
   readonly _tag = "SnapshotDatabaseUnknownPartError"
   readonly message: string
   constructor(
@@ -205,6 +217,10 @@ export class SnapshotDatabaseUnknownPartError {
  * @category errors
  */
 export class SnapshotDatabaseNotInAutocommitError {
+  /** Actor name associated with the failure. @since 1.6.0 @category models */
+  get actorName() {
+    return this.agentName
+  }
   readonly _tag = "SnapshotDatabaseNotInAutocommitError"
   readonly message: string
   constructor(
@@ -223,6 +239,10 @@ export class SnapshotDatabaseNotInAutocommitError {
  * @category errors
  */
 export class SnapshotDatabaseHasAttachmentsError {
+  /** Actor name associated with the failure. @since 1.6.0 @category models */
+  get actorName() {
+    return this.agentName
+  }
   readonly _tag = "SnapshotDatabaseHasAttachmentsError"
   readonly message: string
   constructor(
@@ -355,8 +375,12 @@ export interface SnapshotRestorationContext<
   readonly principal: AgentCommon.Principal
   readonly phantomId: CoreTypes.Uuid | undefined
   readonly agentId: CoreTypes.AgentId
+  /** Restored actor identity. @since 1.6.0 @category models */
+  readonly actorId: CoreTypes.AgentId
   /** Complete host-parsed agent id string, including any phantom identity. */
   readonly parsedAgentId: string
+  /** Host-parsed actor identity. @since 1.6.0 @category models */
+  readonly parsedActorId: string
   readonly config: Config
 }
 

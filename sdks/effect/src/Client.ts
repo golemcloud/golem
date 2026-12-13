@@ -237,6 +237,8 @@ export type FullClient<
   F extends ConfigFields = never,
 > = ClientDefinition<C, Methods, Mode, F> & {
   readonly client: AgentClient<C, Methods, Mode, F>
+  /** Identity constructor using actor vocabulary. @since 1.6.0 @category constructors */
+  readonly actorId: FullClient<C, Methods, Mode, F>["agentId"]
   readonly agentId: Mode extends "ephemeral"
     ? (
         input: CallerInput<C>,
@@ -632,7 +634,16 @@ export function defineAgentClient(definition: {
         ...(phantomId === undefined ? {} : { phantomId }),
       })
     })
-  return Object.freeze({ ...canonical, client, agentId, ...binding, bindWithConfig })
+  return Object.freeze({
+    ...canonical,
+    client,
+    agentId,
+    get actorId() {
+      return agentId
+    },
+    ...binding,
+    bindWithConfig,
+  })
 }
 
 /** Bind a parsed identity through a method-only, full, definition-owned, or reflected client. @since 1.6.0 @category constructors */
@@ -818,3 +829,11 @@ const clientForCompiled = <
       : { get, getPhantom, newPhantom }
   ) as AgentClient<C, Methods, Mode, F>
 }
+/** Actor client synonyms. @since 1.6.0 @category models */
+export {
+  defineAgentClient as defineActorClient,
+  type RemoteAgent as RemoteActor,
+  type EphemeralRemoteAgent as EphemeralRemoteActor,
+  type PhantomRemoteAgent as PhantomRemoteActor,
+  type AgentClient as ActorClient,
+} from "./Client.js"

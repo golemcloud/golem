@@ -59,6 +59,8 @@ export interface DynamicMethod {
 /** @since 1.6.0 @category models */
 export interface DynamicAgentClient {
   readonly agentId: string
+  /** Bound actor identity. @since 1.6.0 @category models */
+  readonly actorId: string
   readonly method: (name: string) => DynamicMethod
 }
 
@@ -90,6 +92,13 @@ export const bind = (
     )
     return Object.freeze({
       agentId: identity.encoded,
+      get actorId() {
+        return this.agentId
+      },
       method: (name: string) => dynamicMethod(rpc, name),
     })
   })
+/** Actor identity failure; retains its original tag. @since 1.6.0 @category errors */
+export { AgentIdentityError as ActorIdentityError } from "./internal/agentIdentityError.js"
+/** Schema-native actor client. @since 1.6.0 @category models */
+export type { DynamicAgentClient as DynamicActorClient } from "./DynamicClient.js"

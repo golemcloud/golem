@@ -477,6 +477,8 @@ describe("typed tool middleware", () => {
       parameters: Schema.Struct({}),
       handler: (invocation, underlying) =>
         Effect.gen(function* () {
+          expect(invocation.functionName).toBe(invocation.toolName)
+          expect(invocation.function).toBe(invocation.tool)
           const scope = yield* Scope.make()
           const started = yield* underlying
             .start([], invocation.input, invocation.stdin)

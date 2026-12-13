@@ -413,6 +413,8 @@ export type AgentSpec<
   S extends SnapshotDef = never,
 > = AgentMetadata<C, Methods, M, F, S> & {
   readonly client: AgentClient<C, Methods, M, F>
+  /** Actor identity constructor. @since 1.6.0 @category constructors */
+  readonly actorId: AgentSpec<C, Methods, M, F, S>["agentId"]
   readonly agentId: M extends "ephemeral"
     ? (
         input: CallerInput<C>,
@@ -469,6 +471,8 @@ export type ImplementedAgent<
 > = AgentMetadata<C, Methods, M, F, S> & {
   readonly client: AgentClient<C, Methods, M, F>
   readonly agentId: AgentSpec<C, Methods, M, F, S>["agentId"]
+  /** Actor identity constructor. @since 1.6.0 @category constructors */
+  readonly actorId: AgentSpec<C, Methods, M, F, S>["agentId"]
   readonly [bindIdentity]: IdentityBinding<RemoteAgent<Methods>>[typeof bindIdentity]
   readonly spec: AgentSpec<C, Methods, M, F, S>
 }
@@ -644,6 +648,9 @@ export const defineAgent = <
       ...canonical,
       client: sharedClient,
       agentId,
+      get actorId() {
+        return agentId
+      },
       [bindIdentity]: sharedBinding[bindIdentity],
       spec,
     }) as unknown as ImplementedAgent<C, Methods, M, F, S>
@@ -656,6 +663,9 @@ export const defineAgent = <
     ...canonical,
     client: sharedClient,
     agentId,
+    get actorId() {
+      return agentId
+    },
     [bindIdentity]: sharedBinding[bindIdentity],
     implement,
   }) as unknown as AgentSpec<C, Methods, M, F, S>
@@ -1084,6 +1094,12 @@ const initAgentInstance = async (
               phantomId: restoration.phantomId,
               agentId: await runUserPromise(SelfAgentId),
               parsedAgentId: restoration.parsedAgentId,
+              get actorId() {
+                return this.agentId
+              },
+              get parsedActorId() {
+                return this.parsedAgentId
+              },
               config: configShape as never,
             })
     let program = Effect.gen(function* () {

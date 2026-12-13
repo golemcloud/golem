@@ -24,6 +24,18 @@ import { freezeSchemaGraph, SchemaRef, SchemaRenderError, type JsonValue } from 
 
 export { AgentIdentityError } from "./internal/agentIdentityError.js"
 
+/** Actor identity failure. @since 1.6.0 @category errors */
+export { AgentIdentityError as ActorIdentityError } from "./internal/agentIdentityError.js"
+/** Actor reflection models and discovery. @since 1.6.0 @category models */
+export {
+  type AgentMethod as ActorMethod,
+  type AgentType as ActorType,
+  type ReflectedAgentClient as ReflectedActorClient,
+  getAllAgentTypes as getAllActorTypes,
+  getAgentType as getActorType,
+  getAgentTypeByAgentId as getActorTypeByActorId,
+} from "./Reflection.js"
+
 /** A reflected method and its concrete input/output schema roots. @since 1.6.0 @category models */
 export interface AgentMethod {
   readonly name: string
@@ -52,6 +64,10 @@ export type ReflectionError =
 /** A method name absent from the reflected type. @since 1.6.0 @category errors */
 export class UnknownMethodError {
   readonly _tag = "UnknownMethodError"
+  /** Reflected actor type name. @since 1.6.0 @category models */
+  get actorType() {
+    return this.agentType
+  }
   constructor(
     readonly agentType: string,
     readonly method: string,
@@ -115,6 +131,8 @@ export interface ReflectedAgentClient {
 /** Durable phantom allocation result. @since 1.6.0 @category models */
 export interface ReflectedPhantomClient {
   readonly agentId: AgentIdentity.Identity
+  /** Allocated actor identity. @since 1.6.0 @category models */
+  readonly actorId: AgentIdentity.Identity
   readonly phantomId: string
   readonly client: ReflectedAgentClient
 }
@@ -251,6 +269,10 @@ export type AgentType = AgentTypeMetadata &
     | {
         readonly mode: "durable"
         readonly client: DurableClientFactory
+        /** Actor identity constructor. @since 1.6.0 @category constructors */
+        readonly actorId: Extract<AgentType, { mode: "durable" }>["agentId"]
+        /** Schema-native actor identity constructor. @since 1.6.0 @category constructors */
+        readonly actorIdValue: Extract<AgentType, { mode: "durable" }>["agentIdValue"]
         readonly agentId: (
           input: JsonValue,
           phantomId?: string,
@@ -263,6 +285,10 @@ export type AgentType = AgentTypeMetadata &
     | {
         readonly mode: "ephemeral"
         readonly client: EphemeralClientFactory
+        /** Actor identity constructor. @since 1.6.0 @category constructors */
+        readonly actorId: Extract<AgentType, { mode: "ephemeral" }>["agentId"]
+        /** Schema-native actor identity constructor. @since 1.6.0 @category constructors */
+        readonly actorIdValue: Extract<AgentType, { mode: "ephemeral" }>["agentIdValue"]
         readonly agentId: (
           input: JsonValue,
           phantomId: string,
@@ -456,7 +482,14 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
       const phantomId = uuidToString(uuid)
       const agentId = yield* agentIdValue(input, phantomId)
       const client = yield* bind(input, phantomId, undefined, configEntries)
-      return Object.freeze({ agentId, phantomId, client })
+      return Object.freeze({
+        agentId,
+        get actorId() {
+          return agentId
+        },
+        phantomId,
+        client,
+      })
     })
   const factoryBase = {
     newPhantom: (input: JsonValue, entries: ReadonlyArray<ReflectedConfigJsonEntry> = []) =>
@@ -471,7 +504,14 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
             const phantomId = uuidToString(uuid)
             const agentId = yield* agentIdValue(value, phantomId)
             const client = yield* bind(value, phantomId, undefined, configEntries)
-            return Object.freeze({ agentId, phantomId, client })
+            return Object.freeze({
+              agentId,
+              get actorId() {
+                return agentId
+              },
+              phantomId,
+              client,
+            })
           }),
         ),
       ),
@@ -571,6 +611,8 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
       })
       return yield* bind(identity.constructorValue, undefined, phantom, configEntries)
     })
+  const makeAgentId = (input: JsonValue, phantomId?: string) =>
+    Effect.flatMap(pack(constructorInput, input), (value) => agentIdValue(value, phantomId))
   const result: AgentType = Object.freeze({
     name: raw.typeName,
     description: raw.description,
@@ -595,9 +637,14 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
       Effect.flatMap(packConfigJson(entries), (configEntries) =>
         bindExisting(identity, configEntries),
       ),
-    agentId: (input: JsonValue, phantomId?: string) =>
-      Effect.flatMap(pack(constructorInput, input), (value) => agentIdValue(value, phantomId)),
+    agentId: makeAgentId,
     agentIdValue,
+    get actorId() {
+      return makeAgentId
+    },
+    get actorIdValue() {
+      return agentIdValue
+    },
     [bindIdentity]: (identity: AgentIdentity.Identity) => bindExisting(identity, []),
   })
   return result

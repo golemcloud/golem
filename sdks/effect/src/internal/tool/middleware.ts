@@ -168,20 +168,35 @@ export interface MiddlewareInvocation<Parameters> {
   readonly parameters: Parameters
 }
 
+/** SDK-produced callback metadata with forwarding function aliases. @since 1.6.0 @category models */
+export interface MiddlewareInvocationView<Parameters> extends MiddlewareInvocation<Parameters> {
+  readonly functionName: string
+  readonly function: Common.Tool
+}
+
 /** Universal middleware handler. @since 1.6.0 @category models */
-export type UniversalHandler<Parameters, R = never> = (
-  invocation: MiddlewareInvocation<Parameters>,
+export type UniversalHandler<
+  Parameters,
+  R = never,
+  Invocation extends MiddlewareInvocation<Parameters> = MiddlewareInvocation<Parameters>,
+> = (
+  invocation: Invocation,
   underlying: Underlying,
 ) => Effect.Effect<Common.InvocationResult, MiddlewareError, R>
 
 /** Universal middleware declaration. @since 1.6.0 @category models */
-export interface MiddlewareOptions<N extends string, S extends Schema.Top, R = never> {
+export interface MiddlewareOptions<
+  N extends string,
+  S extends Schema.Top,
+  R = never,
+  Invocation extends MiddlewareInvocation<S["Type"]> = MiddlewareInvocation<S["Type"]>,
+> {
   readonly name: N
   readonly version?: string
   readonly aliases?: readonly string[]
   readonly doc?: string | Partial<Common.Doc>
   readonly parameters: S
-  readonly handler: UniversalHandler<S["Type"], R>
+  readonly handler: UniversalHandler<S["Type"], R, Invocation>
   readonly layer?: Layer.Layer<R>
 }
 
@@ -193,7 +208,7 @@ export interface ImplementedMiddleware<N extends string = string> {
 interface Entry {
   readonly wire: Common.ToolMiddleware
   readonly parameters: CompiledWitCodec<Schema.Top>
-  readonly handler: UniversalHandler<any, any>
+  readonly handler: UniversalHandler<any, any, MiddlewareInvocationView<any>>
   readonly layer?: Layer.Layer<any>
 }
 const entries = new Map<string, Entry>()
@@ -226,7 +241,7 @@ const assertStaticParameterSchema = (parameters: CompiledWitCodec<Schema.Top>): 
 }
 
 const register = <N extends string, S extends Schema.Top, R>(
-  options: MiddlewareOptions<N, S, R>,
+  options: MiddlewareOptions<N, S, R, MiddlewareInvocationView<S["Type"]>>,
   scope: Common.ToolMiddlewareScope,
 ): ImplementedMiddleware<N> => {
   if (entries.has(options.name))
@@ -253,7 +268,7 @@ const register = <N extends string, S extends Schema.Top, R>(
 
 /** Define universal transparent middleware. @since 1.6.0 @category constructors */
 export const universal = <N extends string, S extends Schema.Top, R = never>(
-  options: MiddlewareOptions<N, S, R>,
+  options: MiddlewareOptions<N, S, R, MiddlewareInvocationView<S["Type"]>>,
 ) => register(options, { tag: "universal" })
 
 /** Empty installation parameters for middleware that has no configuration. @since 1.6.0 @category schemas */
@@ -819,6 +834,12 @@ export const toolMiddlewareGuest = {
         {
           toolName,
           tool,
+          get functionName() {
+            return this.toolName
+          },
+          get function() {
+            return this.tool
+          },
           commandPath,
           input,
           stdin: middlewareStdin,

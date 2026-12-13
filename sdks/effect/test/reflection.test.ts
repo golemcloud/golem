@@ -207,6 +207,7 @@ describe("reflection", () => {
         Effect.gen(function* () {
           const phantom = yield* durable.client.newPhantom({ name: "unique" })
           expect(phantom.agentId.encoded).toBe("durable-phantom")
+          expect(phantom.actorId).toBe(phantom.agentId)
           expect(phantom.phantomId).toBe("00000000-0000-0001-0000-000000000007")
         }),
       )
@@ -278,6 +279,8 @@ describe("reflection", () => {
       )
       expect(connections).toHaveLength(2)
       expect(connections[0]?.[0]?.path).toEqual(["greeting"])
+      expect(reflected.actorId).toBe(reflected.agentId)
+      expect(reflected.actorIdValue).toBe(reflected.agentIdValue)
       const identity = yield* reflected.agentId({ name: "one" })
       yield* Effect.scoped(
         reflected.bindWithJsonConfig(identity, [{ path: ["greeting"], value: "bound" }]),
@@ -366,6 +369,7 @@ describe("reflection", () => {
           Effect.gen(function* () {
             const identity = yield* parse("opaque-id")
             const client = yield* bindDynamic(identity)
+            expect(client.actorId).toBe(client.agentId)
             return yield* client.method("walk").invoke({ root: 0, valueNodes: [] })
           }),
         ).pipe(Effect.provide(Layer.mergeAll(host, rpc)), Effect.forkChild)

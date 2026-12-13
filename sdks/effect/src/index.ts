@@ -14,6 +14,13 @@
 // new module must follow.
 // ---------------------------------------------------------------------------
 
+/** Actor definition machinery. @since 1.6.0 @category modules */
+export * as Actor from "./Actor.js"
+/** Parsed actor identities. @since 1.6.0 @category modules */
+export * as ActorIdentity from "./ActorIdentity.js"
+/** Actor management. @since 1.6.0 @category modules */
+export * as Actors from "./Actors.js"
+
 /**
  * Agent definition machinery. Public surface includes `defineAgent` (also
  * re-exported as a flat alias below), `registerAgent`, and the dispatcher
@@ -53,6 +60,9 @@ export * as Blobstore from "./Blobstore.js"
  * @category modules
  */
 export * as Bridge from "./Bridge.js"
+
+/** Generated function client runtime. @since 1.6.0 @category modules */
+export * as BridgeFunction from "./BridgeFunction.js"
 
 /**
  * Effect runtime for canonical generated tool clients.
@@ -118,6 +128,11 @@ export * as DynamicClient from "./DynamicClient.js"
  * @category modules
  */
 export * as Element from "./Element.js"
+
+/** Function definitions and clients. @since 1.6.0 @category modules */
+export * as Function from "./Function.js"
+/** Function reflection. @since 1.6.0 @category modules */
+export * as FunctionReflection from "./FunctionReflection.js"
 
 /** Effect workflows (`effect/workflow`) on Golem durable agents. @since 1.6.0 @category modules */
 export * as GolemWorkflow from "./GolemWorkflow.js"
@@ -259,6 +274,9 @@ export * as Schema from "./Schema.js"
 /** Runtime schema references used by reflection. @since 1.6.0 @category modules */
 export * as SchemaRef from "./SchemaRef.js"
 
+/** Running actor identity. @since 1.6.0 @category modules */
+export * as SelfActorId from "./SelfActorId.js"
+
 /**
  * Accessors for the running agent's own identity (`SelfAgentId`).
  *
@@ -363,6 +381,11 @@ export { defineAgent } from "./Agent.js"
 /** Define a method-only or full client without registering an agent. @since 1.6.0 @category dsl */
 export { defineAgentClient } from "./Client.js"
 
+/** Declare an actor type. @since 1.6.0 @category dsl */
+export { defineActor } from "./Actor.js"
+/** Declare an actor client without registration. @since 1.6.0 @category dsl */
+export { defineActorClient } from "./Client.js"
+
 /**
  * Declare an agent's host-managed configuration. See {@link Config} for the
  * full surface.
@@ -403,3 +426,6 @@ export { toolGuest as golemTool010Guest } from "./internal/tool/runtime.js"
  * @category internal
  */
 export { toolMiddlewareGuest } from "./internal/tool/middleware.js"
+
+/** Function middleware runtime hooks. @since 1.6.0 @category internal */
+export { toolMiddlewareGuest as functionMiddlewareGuest } from "./internal/tool/middleware.js"

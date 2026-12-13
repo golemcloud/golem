@@ -356,6 +356,8 @@ export interface ScopeCardOptions {
 /** Definition-independent generated guest RPC handle. @since 1.6.0 @category clients */
 export interface RemoteAgentHandle {
   readonly agentId: string
+  /** Bound actor identity. @since 1.6.0 @category models */
+  readonly actorId: string
   readonly invokeAndAwait: <A>(
     name: string,
     input: SchemaValue,
@@ -456,6 +458,9 @@ const remote = (rpc: RpcConnection, agentId: string): RemoteAgentHandle => {
     )
   return {
     agentId,
+    get actorId() {
+      return this.agentId
+    },
     invokeAndAwait: (name, input, decode, options) =>
       Effect.map(awaitWithMetadata(name, input, decode, options), ({ value }) => value),
     invokeAndAwaitWithMetadata: awaitWithMetadata,
@@ -517,3 +522,13 @@ export const generatePhantomId: Effect.Effect<string, RemoteCallError, Durabilit
       catch: wrapHostThrow,
     })
   })
+/** Actor bridge models and stream helpers. @since 1.6.0 @category models */
+export {
+  type AgentText as ActorText,
+  type AgentBinary as ActorBinary,
+  agentStreamToHandle as actorStreamToHandle,
+  agentStreamFromHandle as actorStreamFromHandle,
+  type AgentConfigEntry as ActorConfigEntry,
+  type RemoteAgentHandle as RemoteActorHandle,
+  resolveRemoteAgent as resolveRemoteActor,
+} from "./Bridge.js"
