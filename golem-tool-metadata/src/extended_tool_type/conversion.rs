@@ -311,6 +311,26 @@ fn native_command_node(
 }
 
 impl ExtendedToolType {
+    pub fn function_name(&self) -> &str {
+        self.tool_name()
+    }
+
+    #[cfg(feature = "guest")]
+    pub fn to_function(&self) -> golem_schema::schema::tool::wit::wire::Tool {
+        self.to_tool()
+    }
+
+    #[cfg(feature = "guest")]
+    pub fn try_to_function(
+        &self,
+    ) -> Result<golem_schema::schema::tool::wit::wire::Tool, ToolBuildError> {
+        self.try_to_tool()
+    }
+
+    pub fn try_to_native_function(&self) -> Result<native::Tool, ToolBuildError> {
+        self.try_to_native_tool()
+    }
+
     pub fn tool_name(&self) -> &str {
         self.commands.first().map(|c| c.name.as_str()).unwrap_or("")
     }

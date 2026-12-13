@@ -41,7 +41,19 @@ macro_rules! export_golem_component {
     };
 }
 
+pub use self::{
+    AgentAllFilter as ActorAllFilter, AgentAnyFilter as ActorAnyFilter,
+    AgentConfigVarsFilter as ActorConfigVarsFilter, AgentCreatedAtFilter as ActorCreatedAtFilter,
+    AgentEnvFilter as ActorEnvFilter, AgentMetadata as ActorMetadata,
+    AgentNameFilter as ActorNameFilter, AgentOperationError as ActorOperationError,
+    AgentPropertyFilter as ActorPropertyFilter, AgentStatus as ActorStatus,
+    AgentStatusFilter as ActorStatusFilter, AgentVersionFilter as ActorVersionFilter,
+    GetAgents as GetActors, get_agent_metadata as get_actor_metadata,
+    resolve_agent_id as resolve_actor_id, resolve_agent_id_strict as resolve_actor_id_strict,
+    update_agent as update_actor,
+};
 pub use golem_schema;
+pub use golem_schema::AgentId as ActorId;
 pub use golem_schema::schema;
 pub use golem_schema::schema::wit::direct::{FromWire, IntoWire, WireSchema};
 pub use golem_schema::schema::{
@@ -435,6 +447,9 @@ pub mod permissions;
 pub mod quota;
 pub mod secrets;
 pub mod tool;
+#[cfg(feature = "export_golem_agentic")]
+pub use agentic as actor;
+pub use tool as function;
 mod transaction;
 
 use bindings::golem::api::host as host_api;

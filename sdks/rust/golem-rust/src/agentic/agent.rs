@@ -228,6 +228,10 @@ pub trait BaseAgent {
     /// phantom ID.
     fn get_agent_id(&self) -> String;
 
+    fn get_actor_id(&self) -> String {
+        self.get_agent_id()
+    }
+
     /// Dynamically performs a method invocation on this agent
     async fn invoke(
         &mut self,
