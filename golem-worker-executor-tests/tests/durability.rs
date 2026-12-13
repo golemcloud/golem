@@ -2987,11 +2987,23 @@ async fn periodic_snapshot_save_refuses_write_http_and_rpc(
             .start_agent(&component.id, agent_id.clone())
             .await?;
         let mut events = executor.capture_output(&worker_id).await?;
+        let mut server_log = crate::snapshot_save_logs::subscribe(&worker_id.agent_id);
         let incremented = executor
             .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
             .await?;
         assert_eq!(incremented.into_typed::<u64>()?, 1);
         let failure = periodic_snapshot_save_failure(&mut events).await;
+        let server_failure = within(
+            SNAPSHOT_TIMEOUT,
+            "the periodic save server warning",
+            server_log.error(),
+        )
+        .await
+        .expect("the server warning must have an explicit agent_id and error")?;
+        assert_eq!(
+            server_failure, failure,
+            "{mode}: the server and agent report the same error"
+        );
         assert!(
             failure.contains(&format!(
                 "Read-only agent method 'save-snapshot' attempted side effect via '{host_function}'"

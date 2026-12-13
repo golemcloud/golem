@@ -632,7 +632,11 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 Err(err) => format!("Periodic snapshot save invocation error: {err}"),
                 _ => unreachable!(),
             };
-            warn!("{message}; restarting worker to recover the store");
+            warn!(
+                agent_id = %self.owned_agent_id.agent_id,
+                error = %message,
+                "Periodic snapshot save function failed; restarting worker to recover the store"
+            );
             // The agent's event stream says why the period wrote no snapshot.
             or_return!(self.store.exclusive_ref(), |error| Err(
                 self.invocation_failure_recovery(&error)
