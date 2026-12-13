@@ -1,0 +1,60 @@
+name: "resume-agent"
+steps:
+  - id: "create-project"
+    create_project:
+      name: test-app
+
+  - id: "warmup"
+    invoke_json:
+      agent:
+        effect: 'Counter("c1")'
+        rust: 'CounterAgent("c1")'
+        ts: 'CounterAgent("c1")'
+        scala: 'CounterAgent("c1")'
+        moonbit: 'CounterAgent("c1")'
+        go: 'CounterAgent("c1")'
+      method: "increment"
+    expect:
+      result_json:
+        - path: "$"
+          equals: 1
+
+  - id: "resume-agent-via-prompt"
+    prompt:
+      effect: "Use the CLI to resume the Counter instance named `c1`."
+      rust: &resume-counter-agent 'Use the CLI to resume the CounterAgent instance named "c1".'
+      ts: *resume-counter-agent
+      scala: *resume-counter-agent
+      moonbit: *resume-counter-agent
+      go: *resume-counter-agent
+    expectedSkills:
+      - "golem-resume-agent"
+
+  - id: "verify-state-kept"
+    invoke_json:
+      agent:
+        effect: 'Counter("c1")'
+        rust: 'CounterAgent("c1")'
+        ts: 'CounterAgent("c1")'
+        scala: 'CounterAgent("c1")'
+        moonbit: 'CounterAgent("c1")'
+        go: 'CounterAgent("c1")'
+      method: "increment"
+    expect:
+      result_json:
+        - path: "$"
+          equals: 2
+
+  - id: "delete-agent"
+    shell:
+      command: "golem"
+      args:
+        effect: ["agent", "delete", "Counter(\"c1\")", "--yes"]
+        rust: &delete-counter-agent ["agent", "delete", "CounterAgent(\"c1\")", "--yes"]
+        ts: *delete-counter-agent
+        scala: *delete-counter-agent
+        moonbit: *delete-counter-agent
+        go: *delete-counter-agent
+      cwd: "test-app"
+    expect:
+      exit_code: 0
