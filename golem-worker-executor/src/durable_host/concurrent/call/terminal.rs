@@ -541,7 +541,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         result
     }
 
-    /// Persistence stage of [`Self::complete_access_impl`]: wait for the (possibly deferred)
+    /// Persistence stage of [`Self::complete_terminal`]: wait for the (possibly deferred)
     /// request upload, upload the response payload, hand the terminal `End` append to an owned
     /// task via [`AccessTerminalGuard::cleanup_after_terminal`], and join it before returning.
     ///
