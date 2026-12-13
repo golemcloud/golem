@@ -20,12 +20,14 @@
 //! `NamedRetryPolicy`) require manual flattening into the WIT node-list
 //! representation, so their conversions live here.
 
-use super::{NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy, duration_to_nanos};
-use crate::schema::agent::bindings::golem::api::retry::{
+use crate::bindings::golem::api::retry::{
     AddDelayConfig, ClampConfig, CountBoxConfig, ExponentialConfig, FibonacciConfig,
     FilteredConfig, JitterConfig, NamedRetryPolicy as WitNamedRetryPolicy, PolicyNode,
     PredicateNode, PredicateValue as WitPredicateValue, PropertyComparison, PropertyPattern,
     PropertySetCheck, RetryPolicy as WitRetryPolicy, RetryPredicate, TimeBoxConfig,
+};
+use golem_common::model::retry_policy::{
+    NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy, duration_to_nanos,
 };
 use std::time::Duration;
 
@@ -474,7 +476,9 @@ fn push_policy_node_wit(policy: RetryPolicy, nodes: &mut Vec<PolicyNode>) -> i32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::retry_policy::{FixedRng, RetryPolicyState, RetryProperties, RetryVerdict};
+    use golem_common::model::retry_policy::{
+        FixedRng, RetryPolicyState, RetryProperties, RetryVerdict,
+    };
     use test_r::test;
 
     fn nested_exponential(factor: f64) -> WitRetryPolicy {

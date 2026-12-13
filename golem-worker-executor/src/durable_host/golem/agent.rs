@@ -45,7 +45,6 @@ use golem_common::model::oplog::{
     HostResponseGolemAgentWebhookUrl,
 };
 use golem_common::model::{AgentId, PromiseId};
-use golem_common::schema::agent::wit::{encode_registered_agent_type, wire};
 use golem_common::schema::agent::{AgentTypeSchema, RegisteredAgentTypeSchema};
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::graph::TypedSchemaValue;
@@ -53,6 +52,7 @@ use golem_common::schema::schema_type::{NamedFieldType, SchemaType};
 use golem_common::schema::schema_value::{SchemaValue, SecretValuePayload};
 use golem_common::schema::validation::subtyping::is_equivalent_cross_graph;
 use golem_common::schema::validation::value::validate_value;
+use golem_component_host::agent::{encode_registered_agent_type, wire};
 use golem_schema::schema::wit::wire as core_wire;
 use golem_schema::schema::wit::{decode_graph, decode_value_with, encode_value, encode_value_with};
 
@@ -706,10 +706,13 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         &mut self,
         agent_id: core_wire::AgentId,
     ) -> anyhow::Result<Option<wire::RegisteredAgentType>> {
-        DurableWorkerCtx::get_agent_type_by_agent_id(self, agent_id.into())
-            .await?
-            .map(encode_registered_agent_type_wire)
-            .transpose()
+        DurableWorkerCtx::get_agent_type_by_agent_id(
+            self,
+            golem_component_host::agent::decode_agent_id(agent_id),
+        )
+        .await?
+        .map(encode_registered_agent_type_wire)
+        .transpose()
     }
 
     async fn lookup_agent_id(
@@ -724,7 +727,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         &mut self,
         promise_id: core_wire::PromiseId,
     ) -> anyhow::Result<Result<String, WebhookError>> {
-        let promise_id: PromiseId = promise_id.into();
+        let promise_id: PromiseId = golem_component_host::agent::decode_promise_id(promise_id);
         let begun = DurableCallSession::<GolemAgentCreateWebhook, NotCancellable>::begin(
             self,
             DurableFunctionType::ReadRemote,

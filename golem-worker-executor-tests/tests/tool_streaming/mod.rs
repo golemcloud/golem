@@ -41,7 +41,6 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
-use golem_common::model::agent::extraction::extract_component_metadata;
 use golem_common::model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::application::ApplicationId;
@@ -88,6 +87,7 @@ use golem_common::{
     data_value,
     model::{AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PromiseId},
 };
+use golem_component_host::extraction::extract_component_metadata;
 use golem_mcp_import::tool::{Limits, ProjectedTool};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component as ComponentMetadata;

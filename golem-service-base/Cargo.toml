@@ -16,7 +16,7 @@ harness = false
 
 [features]
 default = []
-worker-executor = [ "dep:wasmtime", "dep:wasmtime-wasi" ]
+worker-executor = [ "golem-common/engine", "dep:wasmtime", "dep:wasmtime-wasi" ]
 
 [dependencies]
 golem-api-grpc = { workspace = true }

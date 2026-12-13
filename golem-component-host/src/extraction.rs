@@ -12,17 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::model::agent::{AgentError, ExtractedComponentMetadata};
-use crate::model::parsed_function_name::ParsedFunctionName;
-use crate::schema::agent::AgentTypeSchema;
-use crate::schema::agent::wit::{decode_agent_error_rejecting_quota_with, decode_agent_type, wire};
-use crate::schema::tool::validation::{validate_tool, validate_tool_middleware};
-use crate::schema::tool::wit::tool_middleware_from_wit;
-use crate::schema::tool::wit::wire as tool_wire;
-use crate::schema::tool::{Tool, ToolMiddleware};
-use crate::wasmtime_config::create_wasmtime_config;
+use crate::agent::{decode_agent_error_rejecting_quota_with, decode_agent_type, wire};
 use anyhow::anyhow;
+use golem_common::model::agent::{AgentError, ExtractedComponentMetadata};
+use golem_common::model::parsed_function_name::ParsedFunctionName;
+use golem_common::schema::agent::AgentTypeSchema;
+use golem_common::schema::tool::validation::{validate_tool, validate_tool_middleware};
+use golem_common::schema::tool::{Tool, ToolMiddleware};
+use golem_common::wasmtime_config::create_wasmtime_config;
 use golem_schema::schema::SchemaValueStreamHandleRep;
+use golem_schema::schema::tool::wit::tool_middleware_from_wit;
+use golem_schema::schema::tool::wit::wire as tool_wire;
 use golem_schema::schema::wit::{
     PermissionCardHandleDropper, PermissionCardHandleRep, QuotaTokenHandleDropper,
     QuotaTokenHandleRep, SecretHandleDropper, SecretHandleRep,

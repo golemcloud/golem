@@ -22,7 +22,7 @@ before (value) {}
     Create { override (oplog::OplogEntry::Create(params)) => Ok(Self::CreateProjection {
         timestamp: timestamp_from_datetime(params.timestamp),
         parameters: Box::new(golem_common::model::oplog::CreateProjectionParameters {
-            agent_id: golem_common::model::AgentId::from(params.agent_id),
+            agent_id: golem_component_host::agent::decode_agent_id(params.agent_id),
             agent_type_name: params.agent_type_name.map(golem_common::model::agent::AgentTypeName),
             owner_kind: match params.owner_kind {
                 oplog::OwnerKind::ComponentAgent => {
@@ -57,7 +57,7 @@ before (value) {}
                     params.created_by.uuid.low_bits,
                 ),
             ),
-            parent: params.parent.map(golem_common::model::AgentId::from),
+            parent: params.parent.map(golem_component_host::agent::decode_agent_id),
             component_size: params.component_size,
             initial_total_linear_memory_size: params.initial_total_linear_memory_size,
             initial_active_plugins: params
@@ -411,7 +411,7 @@ before (value) {}
             uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
         source_component_revision: params.source_component_revision.try_into()?,
-        target_agent_id: golem_common::model::AgentId::from(params.target_agent_id),
+        target_agent_id: golem_component_host::agent::decode_agent_id(params.target_agent_id),
         confirmed_up_to: golem_common::model::OplogIndex::from_u64(
             params.confirmed_up_to,
         ),
@@ -569,7 +569,7 @@ before (value) {}
     RpcWaiterRegistered { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
-        waiter_agent_id: golem_common::model::AgentId::from(params.waiter_agent_id),
+        waiter_agent_id: golem_component_host::agent::decode_agent_id(params.waiter_agent_id),
         waiter_environment_id: EnvironmentId::from(uuid::Uuid::from_u64_pair(
             params.waiter_environment_id.uuid.high_bits,
             params.waiter_environment_id.uuid.low_bits,
@@ -630,7 +630,7 @@ before (value) {}
                     } = *parameters;
                     Ok(Self::Create(oplog::RawCreateParameters {
                         timestamp: timestamp.into(),
-                        agent_id: agent_id.into(),
+                        agent_id: golem_component_host::agent::encode_agent_id(agent_id),
                         agent_type_name: agent_type_name.map(|name| name.0),
                         owner_kind: match owner_kind {
                             golem_common::model::agent::OwnerKind::ComponentAgent => {
@@ -652,8 +652,8 @@ before (value) {}
                         component_revision: component_revision.into(),
                         env,
                         environment_id: environment_id.into(),
-                        created_by: created_by.into(),
-                        parent: parent.map(|id| id.into()),
+                        created_by: golem_component_host::agent::encode_account_id(created_by),
+                        parent: parent.map(golem_component_host::agent::encode_agent_id),
                         component_size,
                         initial_total_linear_memory_size,
                         initial_active_plugins: initial_active_plugins
@@ -910,7 +910,7 @@ before (value) {}
         timestamp: timestamp.into(),
         installation_id: installation_id.into(),
         source_component_revision: source_component_revision.into(),
-        target_agent_id: target_agent_id.into(),
+        target_agent_id: golem_component_host::agent::encode_agent_id(target_agent_id),
         confirmed_up_to: confirmed_up_to.into(),
         sending_up_to: sending_up_to.into(),
         last_batch_start: last_batch_start.into(),
@@ -1073,7 +1073,7 @@ before (value) {}
     RpcWaiterRegistered { record () => RpcWaiterRegisteredParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
-        waiter_agent_id: waiter_agent_id.into(),
+        waiter_agent_id: golem_component_host::agent::encode_agent_id(waiter_agent_id),
         waiter_environment_id: waiter_environment_id.into(),
         waiter_fingerprint: waiter_fingerprint.0.into(),
     } }

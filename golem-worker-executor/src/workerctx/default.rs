@@ -956,7 +956,7 @@ impl AgentHost for Context {
     async fn get_all_agent_types(
         &mut self,
     ) -> anyhow::Result<
-        Vec<golem_common::schema::agent::bindings::golem::agent::common::RegisteredAgentType>,
+        Vec<golem_component_host::bindings::golem::agent::common::RegisteredAgentType>,
     > {
         AgentHost::get_all_agent_types(&mut self.durable_ctx).await
     }
@@ -965,7 +965,7 @@ impl AgentHost for Context {
         &mut self,
         agent_type_name: String,
     ) -> anyhow::Result<
-        Option<golem_common::schema::agent::bindings::golem::agent::common::RegisteredAgentType>,
+        Option<golem_component_host::bindings::golem::agent::common::RegisteredAgentType>,
     > {
         AgentHost::get_agent_type(&mut self.durable_ctx, agent_type_name).await
     }
@@ -974,7 +974,7 @@ impl AgentHost for Context {
         &mut self,
         agent_id: golem_schema::schema::wit::wire::AgentId,
     ) -> anyhow::Result<
-        Option<golem_common::schema::agent::bindings::golem::agent::common::RegisteredAgentType>,
+        Option<golem_component_host::bindings::golem::agent::common::RegisteredAgentType>,
     > {
         AgentHost::get_agent_type_by_agent_id(&mut self.durable_ctx, agent_id).await
     }

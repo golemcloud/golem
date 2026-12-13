@@ -1222,7 +1222,10 @@ fn registered_component_tool_converts_to_discovery_wit_record() {
         Tool::try_from(&wit.definition).unwrap(),
         expected_definition
     );
-    assert_eq!(ComponentId::from(wit.implemented_by), component_id);
+    assert_eq!(
+        golem_component_host::agent::decode_component_id(wit.implemented_by),
+        component_id
+    );
     assert_eq!(wit.lookup_name, "search");
 }
 

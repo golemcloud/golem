@@ -160,10 +160,10 @@ end
 private = true
 script_runner = "@duckscript"
 script = '''
-exec --fail-on-error cargo build --profile dev-ci --workspace --bins --tests
+exec --fail-on-error cargo build --profile dev-ci --workspace --features golem-common/engine --bins --tests
 mkdir ${CARGO_MAKE_CRATE_TARGET_DIRECTORY}/main-validation
 # nextest invokes cargo test: --bins would force test builds of test=false servers.
-metadata = exec --fail-on-error cargo nextest list --cargo-profile dev-ci --workspace --tests --list-type binaries-only --message-format json
+metadata = exec --fail-on-error cargo nextest list --cargo-profile dev-ci --workspace --features golem-common/engine --tests --list-type binaries-only --message-format json
 echo ${metadata.stderr}
 writefile ${CARGO_MAKE_CRATE_TARGET_DIRECTORY}/main-validation/general.json ${metadata.stdout}
 # Existing source generators consume debug paths.
@@ -187,8 +187,8 @@ script = '''
 rm ${MAIN_VALIDATION_REPORT_DIR}/executor-selection.digest
 rm ${MAIN_VALIDATION_REPORT_DIR}/executor-selection.json
 rm ${MAIN_VALIDATION_REPORT_DIR}/executor-executables.sha256
-exec --fail-on-error cargo build --profile dev-ci --tests -p golem-worker-executor -p golem-worker-executor-tests -p golem-common -p golem-component-analysis -p golem-size-analysis
-metadata = exec --fail-on-error cargo nextest list --cargo-profile dev-ci --tests -p golem-worker-executor -p golem-worker-executor-tests -p golem-common -p golem-component-analysis -p golem-size-analysis --list-type binaries-only --message-format json
+exec --fail-on-error cargo build --profile dev-ci --tests -p golem-worker-executor -p golem-worker-executor-tests -p golem-component-analysis -p golem-component-host -p golem-size-analysis
+metadata = exec --fail-on-error cargo nextest list --cargo-profile dev-ci --tests -p golem-worker-executor -p golem-worker-executor-tests -p golem-component-analysis -p golem-component-host -p golem-size-analysis --list-type binaries-only --message-format json
 assert_eq ${metadata.code} 0 "Executor metadata production failed: ${metadata.stderr}"
 echo ${metadata.stderr}
 writefile ${MAIN_VALIDATION_REPORT_DIR}/executor-produced-binaries.json ${metadata.stdout}

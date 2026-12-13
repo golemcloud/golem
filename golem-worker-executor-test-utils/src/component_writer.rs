@@ -20,13 +20,13 @@ use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, 
 use golem_common::model::account::AccountEmail;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::extraction::extract_agent_type_schemas;
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::component::{ComponentDto, ComponentId, ComponentName, ComponentRevision};
 use golem_common::model::component_metadata::{ComponentMetadata, LinearMemory};
 use golem_common::model::diff::{Hash, Hashable};
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::schema::agent::AgentTypeSchema;
+use golem_component_host::extraction::extract_agent_type_schemas;
 use golem_service_base::model::component::Component;
 use golem_test_framework::dsl::default_test_agent_initial_permissions_for_account;
 use serde::{Deserialize, Serialize};

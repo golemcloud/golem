@@ -4116,6 +4116,7 @@ dependencies = [
  "golem-api-grpc",
  "golem-client",
  "golem-common",
+ "golem-component-host",
  "golem-mcp-import",
  "golem-model-mock",
  "golem-native-tool",
@@ -4261,7 +4262,6 @@ dependencies = [
  "bit-vec 0.10.2",
  "blake3",
  "bytes",
- "camino",
  "combine",
  "console-subscriber",
  "criterion",
@@ -4338,8 +4338,6 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
- "walkdir",
- "wasm-rquickjs",
  "wasm-wave 0.251.0",
  "wasmtime",
  "wasmtime-wasi",
@@ -4394,6 +4392,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "golem-component-host"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "assert2",
+ "camino",
+ "desert_rust",
+ "golem-api-grpc",
+ "golem-common",
+ "golem-schema",
+ "http",
+ "jiff 1.0.3",
+ "proptest",
+ "prost-types",
+ "serde_json",
+ "test-r",
+ "tokio",
+ "tracing",
+ "uuid",
+ "walkdir",
+ "wasm-rquickjs",
+ "wasmtime",
+ "wasmtime-wasi",
+ "wasmtime-wasi-http",
+]
+
+[[package]]
 name = "golem-human-approval"
 version = "0.0.0"
 dependencies = [
@@ -4414,6 +4439,7 @@ dependencies = [
  "anyhow",
  "camino",
  "golem-common",
+ "golem-component-host",
  "tempfile",
  "test-r",
  "tokio",
@@ -4540,6 +4566,7 @@ dependencies = [
  "golem-async-trait",
  "golem-common",
  "golem-component-analysis",
+ "golem-component-host",
  "golem-mcp-import",
  "golem-native-tool",
  "golem-package",
@@ -4881,6 +4908,7 @@ dependencies = [
  "golem-api-grpc",
  "golem-client",
  "golem-common",
+ "golem-component-host",
  "golem-model-mock",
  "golem-schema",
  "golem-service-base",
@@ -4971,6 +4999,7 @@ dependencies = [
  "golem-async-trait",
  "golem-common",
  "golem-component-analysis",
+ "golem-component-host",
  "golem-mcp-import",
  "golem-native-tool",
  "golem-schema",
@@ -5068,6 +5097,7 @@ dependencies = [
  "golem-api-grpc",
  "golem-common",
  "golem-component-analysis",
+ "golem-component-host",
  "golem-native-tool",
  "golem-schema",
  "golem-service-base",
@@ -5119,6 +5149,7 @@ dependencies = [
  "golem-api-grpc",
  "golem-common",
  "golem-component-analysis",
+ "golem-component-host",
  "golem-human-approval",
  "golem-mcp-import",
  "golem-schema",

@@ -76,7 +76,7 @@ impl<Ctx: WorkerCtx> HostInvocation for DurableWorkerCtx<Ctx> {
             }
         };
         let id = OwnedInvocationId::new(
-            golem_common::model::AgentId::from(agent_id),
+            golem_component_host::agent::decode_agent_id(agent_id),
             InvocationId(id.id.into()),
         );
         Ok(self.table().push(InvocationEntry { id })?)
@@ -295,7 +295,9 @@ pub fn wire_invocation_id(id: &OwnedInvocationId) -> core_wire::InvocationId {
     core_wire::InvocationId {
         owner: match id.owner() {
             golem_common::model::InvocationOwner::Agent(agent) => {
-                core_wire::InvocationOwner::Agent((*agent).into())
+                core_wire::InvocationOwner::Agent(golem_component_host::agent::encode_agent_id(
+                    *agent,
+                ))
             }
             golem_common::model::InvocationOwner::Tool(tool) => {
                 core_wire::InvocationOwner::Tool(tool.to_string())

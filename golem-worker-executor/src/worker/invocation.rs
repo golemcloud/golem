@@ -46,12 +46,12 @@ use golem_common::model::{
 use golem_common::schema::SchemaValue;
 #[cfg(test)]
 use golem_common::schema::agent::InputSchema;
-use golem_common::schema::agent::wit::decode_agent_error_rejecting_quota_with;
 use golem_common::schema::agent::{AgentMethodSchema, AgentTypeSchema};
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::graph::TypedSchemaValue;
 use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::validation::value::validate_value;
+use golem_component_host::agent::decode_agent_error_rejecting_quota_with;
 use golem_schema::schema::wit::wire as core_wire;
 use golem_schema::schema::wit::{decode_value_with, encode_value_with, encode_value_with_streams};
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
@@ -5017,9 +5017,10 @@ pub fn lower_invocation(
             caller,
             ..
         } => {
-            let agent_id: core_wire::AgentId = metadata.agent_id.into();
+            let agent_id: core_wire::AgentId =
+                golem_component_host::agent::encode_agent_id(metadata.agent_id);
             let account_info = oplog_processor_exports::AccountInfo {
-                account_id: account_id.into(),
+                account_id: golem_component_host::agent::encode_account_id(account_id),
             };
             let metadata = metadata.into();
             let entries = entries

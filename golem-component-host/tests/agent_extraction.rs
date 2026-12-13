@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use assert2::assert;
-use golem_common::model::agent::extraction::{
-    extract_agent_type_schemas, extract_component_metadata_from_bytes,
-};
 use golem_common::schema::agent::{AgentTypeKind, AgentTypeSchema};
 use golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache;
+use golem_component_host::extraction::{
+    extract_agent_type_schemas, extract_component_metadata_from_bytes,
+};
 use golem_schema::http::FileMapping;
 use std::path::PathBuf;
 use std::str::FromStr;

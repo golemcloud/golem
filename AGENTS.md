@@ -86,7 +86,7 @@ component again, causing a severe cold-start regression. When changing the Wasmt
 configuration, run:
 
 ```shell
-cargo test -p golem-common precompiled_components_are_compatible_across_engines -- --report-time
+cargo test -p golem-common --features engine precompiled_components_are_compatible_across_engines -- --report-time
 ```
 
 Minimal Wasmtime engines in unit tests may use a local configuration only when they exercise an
@@ -308,6 +308,7 @@ their own workspace manifests.
 - `golem-worker-executor/` - Worker execution engine
 - `golem-worker-service/` - Worker management service
 - `golem-component-compilation-service/` - Component compiler
+- `golem-component-host/` - Component discovery, shared host bindings, and optional JavaScript initialization
 - `golem-shard-manager/` - Distributed shard management
 - `golem-registry-service/` - Component registry
 - `golem-common/` - Shared types and utilities

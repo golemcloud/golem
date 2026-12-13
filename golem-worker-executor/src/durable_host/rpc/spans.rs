@@ -37,9 +37,11 @@ pub fn invocation_metadata(
         WorkerExecutorError::runtime("agent RPC has a tool-owned target invocation ID")
     })?;
     Ok(InvocationMetadata {
-        agent_id: agent_id.into(),
+        agent_id: golem_component_host::agent::encode_agent_id(agent_id),
         invocation_id: golem_schema::schema::wit::wire::InvocationId {
-            owner: golem_schema::schema::wit::wire::InvocationOwner::Agent(agent_id.into()),
+            owner: golem_schema::schema::wit::wire::InvocationOwner::Agent(
+                golem_component_host::agent::encode_agent_id(agent_id),
+            ),
             id: invocation_id.uuid().into(),
         },
     })

@@ -17,6 +17,7 @@ members = [
     "golem-rust-macro",
     "golem-service-base",
     "golem-component-compilation-service",
+    "golem-component-host",
     "golem-registry-service",
     "golem-test-framework",
     "golem-js-guest-tests",
@@ -58,6 +59,7 @@ golem-common = { version = "=0.0.0", path = "golem-common", default-features = f
 golem-component-analysis = { path = "golem-component-analysis" }
 golem-human-approval = { version = "=0.0.0", path = "test-components/human-approval-service" }
 golem-component-compilation-service = { path = "golem-component-compilation-service" }
+golem-component-host = { path = "golem-component-host" }
 golem-mcp-import = { version = "=0.0.0", path = "golem-mcp-import" }
 golem-model-mock = { version = "=0.0.0", path = "golem-model-mock" }
 golem-native-tool = { version = "=0.0.0", path = "golem-native-tool" }

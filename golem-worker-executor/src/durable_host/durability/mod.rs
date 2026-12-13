@@ -183,7 +183,7 @@ impl TryFrom<PersistedDurableFunctionInvocation>
         let response = value.response.into_typed_schema_value().map_err(|e| {
             anyhow::anyhow!("Failed to render persisted durable function response: {e}")
         })?;
-        let response = golem_common::schema::wit::encode_typed(&response).map_err(|e| {
+        let response = golem_schema::schema::wit::encode_typed(&response).map_err(|e| {
             anyhow::anyhow!("Failed to encode persisted durable function response: {e}")
         })?;
         Ok(durability::PersistedDurableFunctionInvocation {

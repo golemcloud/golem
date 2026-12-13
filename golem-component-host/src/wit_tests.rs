@@ -12,21 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::schema::graph::{SchemaGraph, SchemaTypeDef, TypedSchemaValue};
-use crate::schema::metadata::TypeId;
-use crate::schema::proptest_strategies as strategies;
-use crate::schema::schema_type::SchemaType;
-use crate::schema::schema_value::{
+use golem_common::schema::graph::{SchemaGraph, SchemaTypeDef, TypedSchemaValue};
+use golem_common::schema::metadata::TypeId;
+use golem_common::schema::proptest_strategies as strategies;
+use golem_common::schema::schema_type::SchemaType;
+use golem_common::schema::schema_value::{
     PermissionCardValuePayload, QuotaTokenValuePayload, SchemaValue, SecretValuePayload,
 };
-use crate::schema::wit::{
+use golem_schema::model::EnvironmentId;
+use golem_schema::schema::wit::{
     DecodeError, EncodeError, PermissionCardHandleRep, PermissionCardResolver, QuotaTokenHandleRep,
     QuotaTokenResolver, SchemaValueStreamResolver, SecretHandleRep, SecretResolver, decode_graph,
     decode_typed, decode_typed_rejecting_quota_with, decode_value,
     decode_value_rejecting_quota_with, decode_value_with, encode_graph, encode_typed, encode_value,
     encode_value_with, encode_value_with_streams, wire,
 };
-use golem_schema::model::EnvironmentId;
 use golem_schema::schema::{SchemaValueStream, SchemaValueStreamHandleRep};
 use jiff::Timestamp as JiffTimestamp;
 use proptest::prelude::*;
@@ -51,7 +51,7 @@ proptest! {
 
     /// Encoding and then decoding any schema value yields a value
     /// bitwise-equal to the original (with `NaN`-tolerant comparison for
-    /// floats, see [`crate::schema::proptest_strategies::schema_values_eq`]).
+    /// floats, see [`golem_common::schema::proptest_strategies::schema_values_eq`]).
     #[test]
     fn value_round_trip(value in transportable_schema_value_strategy()) {
         let wire = encode_value(&value).expect("encode");
@@ -112,7 +112,7 @@ fn unknown_ref_is_rejected_on_encode() {
 /// exactly.
 #[test]
 fn numeric_restrictions_wit_golden_round_trip() {
-    for (label, ty) in crate::schema::tests::golden_numeric_schema_types() {
+    for (label, ty) in golem_common::schema::golden_numeric_schema_types() {
         let graph = SchemaGraph::anonymous(ty);
         let wire = encode_graph(&graph).expect("encode");
         let back = decode_graph(&wire).expect("decode");
@@ -125,7 +125,7 @@ fn numeric_restrictions_wit_golden_round_trip() {
 /// carrying an empty-string `unit`.
 #[test]
 fn numeric_empty_restrictions_normalize_to_none_wit() {
-    use crate::schema::schema_type::{NumericRestrictions, SchemaType};
+    use golem_common::schema::schema_type::{NumericRestrictions, SchemaType};
 
     // Native Some(empty) encodes as some(empty wire) and decodes back to None.
     let graph = SchemaGraph::anonymous(SchemaType::U32 {
@@ -231,7 +231,7 @@ fn empty_typed_schema_value_round_trips() {
     // A minimal smoke check: an anonymous `Bool` paired with `Bool(false)`.
     let typed = TypedSchemaValue::new(
         SchemaGraph::anonymous(SchemaType::bool()),
-        crate::schema::schema_value::SchemaValue::Bool(false),
+        golem_common::schema::schema_value::SchemaValue::Bool(false),
     );
     let wire = encode_typed(&typed).expect("encode");
     let back = decode_typed(&wire).expect("decode");
@@ -890,7 +890,7 @@ fn typed_reject_decoder_drains_handle_before_decoding_invalid_graph() {
 fn tool_wit_uses_directional_started_stream_contract() {
     let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("golem-common is a workspace member");
+        .expect("golem-component-host is a workspace member");
     let tool_wit = workspace_root.join("wit/deps/golem-tool");
     let common = std::fs::read_to_string(tool_wit.join("common.wit"))
         .expect("failed to read canonical tool common WIT");
@@ -966,7 +966,7 @@ fn tool_wit_uses_directional_started_stream_contract() {
 fn secrets_types_and_reveal_interfaces_are_imported_by_host_and_sdk_worlds() {
     let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("golem-common is a workspace member");
+        .expect("golem-component-host is a workspace member");
     let world_files = [
         "wit/host.wit",
         "sdks/rust/golem-rust/wit/golem-rust.wit",
@@ -1028,18 +1028,16 @@ fn agent_error_reject_decoder_drains_secret_handle() {
     ))
     .expect("encode valid typed");
     let secret = resolver.secret_handle();
-    let wire_err =
-        crate::schema::agent::wit::wire::AgentError::CustomError(wire::TypedSchemaValue {
-            graph: valid.graph,
-            value: wire::SchemaValueTree {
-                value_nodes: vec![wire::SchemaValueNode::SecretValue(secret)],
-                root: 0,
-            },
-        });
+    let wire_err = crate::agent::wire::AgentError::CustomError(wire::TypedSchemaValue {
+        graph: valid.graph,
+        value: wire::SchemaValueTree {
+            value_nodes: vec![wire::SchemaValueNode::SecretValue(secret)],
+            root: 0,
+        },
+    });
 
-    let err =
-        crate::schema::agent::wit::decode_agent_error_rejecting_quota_with(wire_err, &mut resolver)
-            .expect_err("custom errors must not carry secret handles");
+    let err = crate::agent::decode_agent_error_rejecting_quota_with(wire_err, &mut resolver)
+        .expect_err("custom errors must not carry secret handles");
     assert!(err.to_string().contains("secret"));
     assert_eq!(
         resolver.live, 0,
@@ -1096,8 +1094,8 @@ fn every_part_kind() -> Vec<golem_schema::schema::multimodal::StandardPart> {
 /// A value round-trips unchanged through WIT, the binary codec and canonical
 /// JSON, and validates against its schema.
 fn assert_round_trips(typed: TypedSchemaValue) {
-    use crate::schema::render::{from_json_value, to_json_value};
-    use crate::schema::validation::validate_value;
+    use golem_common::schema::render::{from_json_value, to_json_value};
+    use golem_common::schema::validation::validate_value;
 
     let graph = typed.graph().clone();
     validate_value(&graph, &graph.root, typed.value()).expect("valid");

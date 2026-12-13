@@ -21,7 +21,6 @@ mod protobuf;
 mod serde;
 #[cfg(test)]
 mod tests;
-mod wit;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;

@@ -59,7 +59,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
 {
     Create { record CreateParams => CreateParameters {
         timestamp: timestamp.into(),
-        agent_id: agent_id.into(),
+        agent_id: golem_component_host::agent::encode_agent_id(agent_id),
         agent_type_name: agent_type_name.map(|name| name.0),
         owner_kind: match owner_kind {
             golem_common::model::agent::OwnerKind::ComponentAgent => {
@@ -78,9 +78,9 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         },
         component_revision: component_revision.into(),
         env: env.into_iter().collect(),
-        created_by: created_by.into(),
+        created_by: golem_component_host::agent::encode_account_id(created_by),
         environment_id: environment_id.into(),
-        parent: parent.map(|id| id.into()),
+        parent: parent.map(golem_component_host::agent::encode_agent_id),
         component_size: component_size,
         initial_total_linear_memory_size: initial_total_linear_memory_size,
         initial_active_plugins: initial_active_plugins
@@ -339,14 +339,14 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         plugin: plugin.into(),
         source_component_revision: source_component_revision.into(),
-        target_agent_id: target_agent_id.into(),
+        target_agent_id: golem_component_host::agent::encode_agent_id(target_agent_id),
         confirmed_up_to: confirmed_up_to.into(),
         sending_up_to: sending_up_to.into(),
         last_batch_start: last_batch_start.into(),
     } }
     SetRetryPolicy { override (PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams { timestamp, invocation_id, policy })) => Ok({
                     let named: golem_common::model::retry_policy::NamedRetryPolicy = policy.into();
-                    let wit_named: golem_common::schema::agent::bindings::golem::api::retry::NamedRetryPolicy = named.into();
+                    let wit_named: golem_component_host::bindings::golem::api::retry::NamedRetryPolicy = named.into();
                     Self::SetRetryPolicy(oplog::SetRetryPolicyParameters {
                         timestamp: timestamp.into(),
                         invocation_id: invocation_id.map(durable_invocation_id_to_wit),
@@ -466,7 +466,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     RpcWaiterRegistered { record RpcWaiterRegisteredParams => RpcWaiterRegisteredParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
-        waiter_agent_id: waiter_agent_id.into(),
+        waiter_agent_id: golem_component_host::agent::encode_agent_id(waiter_agent_id),
         waiter_environment_id: waiter_environment_id.into(),
         waiter_fingerprint: waiter_fingerprint.0.into(),
     } }
@@ -521,7 +521,7 @@ fn public_principal_to_wit(principal: PublicPrincipal) -> oplog::PublicPrincipal
         PublicPrincipal::Account(account) => {
             oplog::PublicPrincipal::Account(oplog::PublicAccountPrincipal {
                 pair: public_pair_to_wit(account.pair),
-                account_id: account.account_id.into(),
+                account_id: golem_component_host::agent::encode_account_id(account.account_id),
                 authentication: match account.authentication {
                     AccountAuthentication::ApiToken => oplog::PublicAccountAuthentication::ApiToken,
                     AccountAuthentication::BootstrapToken => {
@@ -534,7 +534,7 @@ fn public_principal_to_wit(principal: PublicPrincipal) -> oplog::PublicPrincipal
         PublicPrincipal::Agent(agent) => {
             oplog::PublicPrincipal::Agent(oplog::PublicAgentPrincipal {
                 pair: public_pair_to_wit(agent.pair),
-                agent_id: agent.agent_id.into(),
+                agent_id: golem_component_host::agent::encode_agent_id(agent.agent_id),
                 agent_type: agent.agent_type,
                 environment_id: agent.environment_id.into(),
             })

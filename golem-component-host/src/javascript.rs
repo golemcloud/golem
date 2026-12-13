@@ -1,10 +1,10 @@
 // Copyright 2024-2026 Golem Cloud
 // Licensed under the Golem Source License v1.1 (http://license.golem.cloud/LICENSE).
 
-use crate::model::component::ComponentName;
-use crate::wasmtime_config::create_wasmtime_config_without_fs_cache;
 use anyhow::{Context, anyhow};
 use camino::Utf8Path;
+use golem_common::model::component::ComponentName;
+use golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::Path;

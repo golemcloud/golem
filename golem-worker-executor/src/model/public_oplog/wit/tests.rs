@@ -643,7 +643,7 @@ fn wit_projection_preserves_invocation_wallet_pins() {
             };
             assert_eq!(agent.agent_type, "TestAgent");
             assert_eq!(
-                golem_common::model::AgentId::from(agent.agent_id),
+                golem_component_host::agent::decode_agent_id(agent.agent_id),
                 golem_common::model::AgentId::from_parts(7, 0xc0)
             );
             assert_eq!(agent.pair.issuer, crate::test_callers::TEST_ISSUER);
@@ -990,11 +990,11 @@ fn raw_create_conversions_flatten_parameters_without_swapping_fields() {
         assert_eq!(encoded.timestamp.seconds, 1_700_000_123);
         assert_eq!(encoded.timestamp.nanoseconds, 456_000_000);
         assert_eq!(
-            golem_common::model::AgentId::from(encoded.agent_id),
+            golem_component_host::agent::decode_agent_id(encoded.agent_id),
             agent_id
         );
         assert_eq!(
-            golem_common::model::AgentId::from(encoded.parent.unwrap()),
+            golem_component_host::agent::decode_agent_id(encoded.parent.unwrap()),
             parent
         );
         assert!(matches!(
@@ -1565,7 +1565,10 @@ fn rpc_waiter_entries_survive_raw_wit_roundtrip_and_encode_publicly() {
         panic!("expected rpc-waiter-registered");
     };
     assert_eq!(Uuid::from(registered.invocation_id), invocation_id.0);
-    assert_eq!(AgentId::from(registered.waiter_agent_id), waiter_agent_id);
+    assert_eq!(
+        golem_component_host::agent::decode_agent_id(registered.waiter_agent_id),
+        waiter_agent_id
+    );
     assert_eq!(
         Uuid::from_u64_pair(
             registered.waiter_environment_id.uuid.high_bits,

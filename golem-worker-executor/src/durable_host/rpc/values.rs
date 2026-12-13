@@ -53,7 +53,7 @@ where
 }
 
 pub fn discard_owned_rpc_config<D>(
-    config: Vec<golem_common::schema::agent::bindings::golem::agent::common::TypedAgentConfigValue>,
+    config: Vec<golem_component_host::bindings::golem::agent::common::TypedAgentConfigValue>,
     dropper: &mut D,
 ) where
     D: QuotaTokenHandleDropper + SecretHandleDropper + PermissionCardHandleDropper,

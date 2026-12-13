@@ -21,9 +21,7 @@ use axum::routing::post;
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::{
-    ExtractedComponentMetadata, extraction::extract_component_metadata,
-};
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
 };
@@ -49,6 +47,7 @@ use golem_common::schema::tool::compatibility::{
 };
 use golem_common::schema::tool::{Tool, ToolMiddleware, ToolMiddlewareScope};
 use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
+use golem_component_host::extraction::extract_component_metadata;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
 use golem_test_framework::local_http::LocalHttpServer;

@@ -1,6 +1,5 @@
 use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::extraction::extract_component_metadata_from_bytes;
 use golem_common::model::application::ApplicationName;
 use golem_common::model::component::{ComponentName, ComponentRevision};
 use golem_common::model::environment::EnvironmentName;
@@ -8,6 +7,7 @@ use golem_common::model::tool::{ToolName, ToolSource};
 use golem_common::model::tool_middleware::{ToolMiddlewareName, ToolMiddlewareSource};
 use golem_common::model::tool_middleware_release::ToolMiddlewareRelease;
 use golem_common::model::tool_release::ToolRelease;
+use golem_component_host::extraction::extract_component_metadata_from_bytes;
 use golem_registry_service::bootstrap::Services;
 use golem_registry_service::config::{
     BuiltinArtifactsConfig, ComponentCompilationConfig, LoginConfig, RegistryServiceConfig,

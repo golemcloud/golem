@@ -18,9 +18,8 @@ use crate::config::{BuiltinArtifactsConfig, ResolvedBuiltinArtifact};
 use crate::startup::{BuiltinArtifactKind, StartupPhase, StartupProgress};
 use anyhow::{Context, anyhow};
 use fd_lock::RwLock;
-use golem_common::model::agent::{
-    ExtractedComponentMetadata, extraction::extract_component_metadata_from_bytes,
-};
+use golem_common::model::agent::ExtractedComponentMetadata;
+use golem_component_host::extraction::extract_component_metadata_from_bytes;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;

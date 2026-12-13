@@ -1,6 +1,5 @@
 use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::account::{AccountEmail, AccountSummary};
-use golem_common::model::agent::extraction::extract_component_metadata_from_bytes;
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::component::{
     AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation, ComponentCreation, ComponentName,
@@ -14,6 +13,7 @@ use golem_common::model::tool::{
 };
 use golem_common::model::tool_middleware::ToolMiddlewareMergeMode;
 use golem_common::model::tool_release::{ToolReleaseById, ToolReleaseReference};
+use golem_component_host::extraction::extract_component_metadata_from_bytes;
 use golem_registry_service::bootstrap::Services;
 use golem_registry_service::config::{
     ComponentCompilationConfig, LoginConfig, PrecreatedAccount, RegistryServiceConfig,
