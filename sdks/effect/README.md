@@ -1073,6 +1073,35 @@ npm run check:artifacts
 `build-agent-template` creates/checks `agent_guest.wasm`. `check:artifacts` compares
 committed/generated provenance and fails on stale artifacts.
 
+### Effect linting and service boundaries
+
+The SDK and its fixtures pin Effect `4.2.1`. Keep that version aligned with the shared
+Effect runtime in the generated WASM templates.
+
+`npm run lint` runs ESLint and the official [Effect Oxlint plugin](https://github.com/Effect-TS/tsgo)
+through `@effect/tsgo`. `npm run lint:effect` runs only the Effect check. The wrapper does not
+patch the installed TypeScript compiler. The gate uses the official correctness preset,
+unsafe-channel checks, and selected effect/layer execution checks. It does not enable all
+style recommendations. Intentional unstable integrations are listed in `tsconfig.json`.
+
+Dynamic codec internals use erased error and service types, so the blanket
+`any-unknown-in-error-context` rule is disabled. Negative type tests also disable rules that
+reject their deliberately invalid assignments. Other exceptions stay next to the relevant code
+and explain the boundary, including service-free static defaults and config service identity.
+
+Config getters, override encoding, and secret decoding retain their schema services. A client's
+`create` effect requires the config's encoding services when its options can contain config
+overrides. Calls without config overrides, including env-only calls, do not require those services;
+`upsert` does not encode overrides.
+The agent dispatcher supplies host services to constructor, method, and snapshot codecs, including
+asynchronous snapshot encoders. Metadata schemas still erase arbitrary user-service requirements;
+the dispatcher does not supply those services. Provide them inside a schema transformation.
+
+`AgentStream` is an opaque carrier under raw Effect Schema validation. That predicate cannot
+prove a producer's element, error, or service channels. Use the WIT codec for untrusted stream
+boundaries; it owns lazy item validation, context capture, and failure normalization. The carrier
+must retain received endpoint identity so direct forwarding preserves affine ownership.
+
 Canonical WIT dependencies live at repository-root `wit/deps`; never edit `sdks/effect/wit/deps`
 by hand. From the repository root:
 

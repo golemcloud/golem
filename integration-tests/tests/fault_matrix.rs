@@ -109,7 +109,7 @@ mod rows {
         // Two executors, so a streaming RPC row can kill the callee's executor alone.
         let deps = EnvBasedTestDependencies::new(EnvBasedTestDependenciesConfig {
             worker_executor_cluster_size: 2,
-            db_type: DbType::Sqlite,
+            db_type: DbType::Postgres,
             ..EnvBasedTestDependenciesConfig::new()
         })
         .await

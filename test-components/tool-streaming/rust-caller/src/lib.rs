@@ -33,6 +33,7 @@ use std::io::{Read, Write};
 use streaming_tool_guest_client::{StreamSummary, StreamingClient, StreamingRunError};
 use typed_output_stream_tool_guest_client::TypedOutputStreamClient;
 
+mod call_tree;
 mod wallet_recovery;
 
 #[allow(dead_code)]

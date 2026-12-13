@@ -41,6 +41,27 @@ const roundTrip = async <S extends Schema.Top>(schema: S, values: readonly S["Ty
 
 describe("stream item schemas", () => {
   it.each<StreamFailure>([
+    { tag: "cancelled" },
+    { tag: "trapped", val: "producer trap" },
+    {
+      tag: "failed",
+      val: { graph: { defs: new Map(), root: t.string() }, value: v.string("declared failure") },
+    },
+  ])("decodes the StreamError schema for $tag", (failure) => {
+    const decoded = Schema.decodeUnknownSync(StreamError)({ _tag: "StreamError", failure })
+    expect(decoded).toBeInstanceOf(StreamError)
+    expect(decoded.failure).toEqual(failure)
+    expect(decoded.name).toBe(failure.tag === "cancelled" ? "AbortError" : "StreamError")
+    expect(decoded.message).toBe(
+      failure.tag === "cancelled"
+        ? "agent stream cancelled"
+        : failure.tag === "trapped"
+          ? "producer trap"
+          : "declared failure",
+    )
+  })
+
+  it.each<StreamFailure>([
     {
       tag: "failed",
       val: { graph: { defs: new Map(), root: t.string() }, value: v.string("declared failure") },

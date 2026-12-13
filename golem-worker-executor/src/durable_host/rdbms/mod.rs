@@ -1104,11 +1104,16 @@ mod tests {
     }
 
     #[test]
-    fn sql_cast_admission_and_execution_require_actual_builtin_text_parameters() {
+    fn sql_trusted_dispatch_admission_and_execution_require_actual_builtin_text_parameters() {
         use crate::services::rdbms::postgres::types::{Composite, DbValue, Domain};
         use golem_common::model::card::owner::EnvironmentOwnerPattern;
 
-        for sql in ["SELECT now(), $1::regclass", "SELECT $1::uuid"] {
+        for sql in [
+            "SELECT now(), $1::regclass",
+            "SELECT $1::uuid",
+            "SELECT 1 AS found WHERE to_regclass($1) IS NOT NULL",
+            "SELECT $1, pg_catalog.to_regclass($1)",
+        ] {
             let analysis = rdbms_sql_analysis(
                 EnvironmentOwnerPattern::parse("a@b.com/app/prod").unwrap(),
                 RdbmsEngine::Postgres,
@@ -1129,6 +1134,23 @@ mod tests {
                 execution_statement::<PostgresType>(RdbmsEngine::Postgres, sql, &text),
                 sql
             );
+            let request = RdbmsRequest::<PostgresType>::new(
+                RdbmsPoolKey::from("postgres://user@localhost/postgres").unwrap(),
+                sql.to_string(),
+                text.clone(),
+                None,
+            );
+            let stream = RdbmsResultStreamEntry::new(
+                request,
+                false,
+                None,
+                OplogIndex::INITIAL,
+                RdbmsEngine::Postgres,
+            );
+            assert_eq!(stream.request.params, text);
+            let serialized: golem_common::model::oplog::types::SerializableRdbmsRequest =
+                stream.request.into();
+            assert_eq!(serialized.statement, sql);
             for params in [
                 vec![],
                 vec![DbValue::Null],

@@ -21,15 +21,17 @@ use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{LogLevel, OplogEntry, OplogIndex};
 use golem_common::model::type_id::TypeId;
-use golem_common::model::{AgentId, OwnedAgentId, RetryConfig, ScanCursor};
+use golem_common::model::{AgentFingerprint, AgentId, OwnedAgentId, RetryConfig, ScanCursor};
 use golem_service_base::config::{S3BlobStorageConfig, S3BlobStorageCredentialsConfig};
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_service_base::storage::blob::{
     BlobMetadata, BlobRangeStream, BlobStorage, BlobStorageNamespace, ExistsResult, ListedBlob,
-    NormalizedBlobPath, agent_path_segment, s3,
+    NormalizedBlobPath, s3,
 };
 use golem_test_framework::components::s3::{DockerRustFs, S3Server};
-use golem_worker_executor::services::oplog::{BlobOplogArchiveService, OplogArchiveService};
+use golem_worker_executor::services::oplog::{
+    ArchiveIncarnations, BlobOplogArchiveService, OplogArchiveService, incarnation_directory,
+};
 use golem_worker_executor::storage::indexed::IndexedStorage;
 use golem_worker_executor::storage::indexed::memory::InMemoryIndexedStorage;
 use golem_worker_executor_test_utils::{
@@ -43,6 +45,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep};
 use tokio::sync::Mutex;
+
+const FINGERPRINT: AgentFingerprint = AgentFingerprint(uuid::Uuid::from_u128(0x7e57));
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 
@@ -188,6 +192,47 @@ async fn create_buckets(s3_server: &dyn S3Server, config: &S3BlobStorageConfig) 
     }
 }
 
+/// A RustFS container with one bucket that every namespace shares under its own key prefix.
+pub struct SharedBucketS3 {
+    /// Keeps the container running.
+    pub server: DockerRustFs,
+    /// The blob storage configuration of an executor on the container.
+    pub config: S3BlobStorageConfig,
+}
+
+/// Starts a RustFS container with one bucket that every namespace shares under its own key
+/// prefix.
+pub async fn shared_bucket_s3() -> SharedBucketS3 {
+    let s3_server = DockerRustFs::new().await;
+    let bucket = "golem".to_string();
+    let config = S3BlobStorageConfig {
+        retries: Default::default(),
+        region: "us-east-1".to_string(),
+        object_prefix: String::new(),
+        namespace_prefixes: true,
+        aws_endpoint_url: Some(s3_server.endpoint()),
+        aws_credentials: Some(S3BlobStorageCredentialsConfig::new(
+            s3_server.access_key_id(),
+            s3_server.secret_access_key(),
+            "test",
+        )),
+        aws_path_style: Some(true),
+        compilation_cache_bucket: bucket.clone(),
+        custom_data_bucket: bucket.clone(),
+        oplog_payload_bucket: bucket.clone(),
+        compressed_oplog_buckets: vec![bucket.clone(), bucket.clone()],
+        initial_agent_files_bucket: bucket.clone(),
+        components_bucket: bucket.clone(),
+        filesystem_snapshots_bucket: bucket,
+    };
+    config.validate().unwrap();
+    create_buckets(&s3_server, &config).await;
+    SharedBucketS3 {
+        server: s3_server,
+        config,
+    }
+}
+
 pub(crate) fn new_s3_test() -> S3Test {
     S3Test {
         s3_servers: Mutex::new(Vec::new()),
@@ -221,7 +266,7 @@ async fn append_worker(
     agent_mode: AgentMode,
 ) {
     let archive = service
-        .open(owned_agent_id, agent_mode, None)
+        .open(owned_agent_id, agent_mode, FINGERPRINT, None)
         .await
         .unwrap();
     archive
@@ -240,10 +285,11 @@ async fn drain(
     let mut cursor = ScanCursor::default();
     let mut acc: Vec<OwnedAgentId> = Vec::new();
     loop {
-        let (next_cursor, ids) = service
+        let page = service
             .scan_for_type(environment_id, type_id, modes, cursor, page_size)
             .await
             .unwrap();
+        let (next_cursor, ids) = (page.cursor, page.agent_ids);
         assert!(ids.len() as u64 <= page_size);
         acc.extend(ids);
         if next_cursor.is_finished() {
@@ -334,8 +380,8 @@ async fn blob_archive_scan_for_type_filters_by_mode(
     );
 }
 
-/// Counts the calls that read the S3 storage it decorates: reads of a blob or of its metadata,
-/// `exists`, and listings.
+/// Counts the calls that read a blob of the S3 storage it decorates: reads of a blob or of its
+/// metadata, and `exists`. Listings are not counted.
 #[derive(Debug, Default)]
 struct ReadCounter {
     reads: AtomicUsize,
@@ -440,7 +486,6 @@ impl BlobStorageDecorator<s3::S3BlobStorage> for ReadCounter {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Vec<PathBuf>> {
-        self.read();
         BlobStorageInner::list_dir_at(inner, target_label, op_label, namespace, path).await
     }
 
@@ -452,7 +497,6 @@ impl BlobStorageDecorator<s3::S3BlobStorage> for ReadCounter {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Box<[ListedBlob]>> {
-        self.read();
         BlobStorageInner::list_blobs_below_at(inner, target_label, op_label, namespace, path).await
     }
 
@@ -481,10 +525,10 @@ impl BlobStorageDecorator<s3::S3BlobStorage> for ReadCounter {
     }
 }
 
-/// The blob oplog archive finds its chunks through the manifest in the indexed storage and never
-/// lists a directory, so on S3 too an object in the segment of the agent that the manifest does
-/// not name is never read. The same rule holds on the local backends in the unit tests of the
-/// archive.
+/// The blob oplog archive finds its chunks by the names and sizes a listing gives, so on S3 too an
+/// object whose name is not a chunk key, a zero-byte reservation and a retired reservation are
+/// never read. The same rule holds on the local backends in the unit tests of the archive. The
+/// counter does not count listings.
 #[test]
 async fn an_unlisted_blob_object_is_never_read_on_s3() {
     // The test keeps the RustFS container of the storage until it ends.
@@ -496,21 +540,27 @@ async fn an_unlisted_blob_object_is_never_read_on_s3() {
     let owned_agent_id = crate::fresh_owned_agent_id();
     let environment_id = owned_agent_id.environment_id;
     let agent_id = owned_agent_id.agent_id;
-    storage
-        .put_raw(
-            "blob_oplog",
-            "test",
-            BlobStorageNamespace::CompressedOplog {
-                environment_id,
-                type_tag: agent_id.type_tag(),
-                agent_mode: AgentMode::Durable,
-                level: 0,
-            },
-            &Path::new(&agent_path_segment(&agent_id)).join("2"),
-            b"not-an-oplog-chunk",
-        )
-        .await
-        .unwrap();
+    for (name, bytes) in [
+        ("2".to_string(), &b"not-an-oplog-chunk"[..]),
+        (format!("chunk-1-2-{}", uuid::Uuid::new_v4()), &b""[..]),
+        (format!("chunk-1-2-{}", uuid::Uuid::new_v4()), &b"r"[..]),
+    ] {
+        storage
+            .put_raw(
+                "blob_oplog",
+                "test",
+                BlobStorageNamespace::CompressedOplog {
+                    environment_id,
+                    type_tag: agent_id.type_tag(),
+                    agent_mode: AgentMode::Durable,
+                    level: 0,
+                },
+                &Path::new(&incarnation_directory(&agent_id, FINGERPRINT)).join(name),
+                bytes,
+            )
+            .await
+            .unwrap();
+    }
     let service = archive_service(storage.clone(), Arc::new(InMemoryIndexedStorage::new()), 0);
 
     let exists = service
@@ -518,7 +568,7 @@ async fn an_unlisted_blob_object_is_never_read_on_s3() {
         .await
         .unwrap();
     let archive = service
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, FINGERPRINT, None)
         .await
         .unwrap();
     let length = archive.length().await.unwrap();
@@ -533,7 +583,7 @@ async fn an_unlisted_blob_object_is_never_read_on_s3() {
         .await
         .unwrap();
     let appended = service
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, FINGERPRINT, None)
         .await
         .unwrap()
         .read_source(OplogIndex::INITIAL, 2)
@@ -555,10 +605,10 @@ async fn an_unlisted_blob_object_is_never_read_on_s3() {
             reads_before_a_chunk: 0,
             appended: 2,
         },
-        "the unlisted object is neither found nor read, and an append after it is read back"
+        "no object that is not a chunk is found or read, and an append after them is read back"
     );
-    // The chunk that the manifest names is read through the same storage, so the count of zero
-    // above is a count of the reads of the archive.
+    // The published chunk is read through the same storage, so the count of zero above is a
+    // count of the reads of the archive.
     assert!(storage.reads.load(Ordering::SeqCst) > 0);
 }
 
@@ -612,14 +662,14 @@ async fn each_level_of_the_compressed_oplog_keeps_its_own_chunks(
     let (first, second) = (level(0), level(1));
     let owned_agent_id = crate::fresh_owned_agent_id();
     first
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, FINGERPRINT, None)
         .await
         .unwrap()
         .append(&[(OplogIndex::INITIAL, log_entry("first"))])
         .await
         .unwrap();
     second
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, FINGERPRINT, None)
         .await
         .unwrap()
         .append(&[
@@ -634,7 +684,12 @@ async fn each_level_of_the_compressed_oplog_keeps_its_own_chunks(
         durable_entries(&second, &owned_agent_id, 2).await,
     );
     first
-        .delete(&owned_agent_id, AgentMode::Durable)
+        .delete(
+            &owned_agent_id,
+            AgentMode::Durable,
+            ArchiveIncarnations::Only(FINGERPRINT),
+            None,
+        )
         .await
         .unwrap();
     let after_delete = (

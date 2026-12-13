@@ -425,12 +425,22 @@ pub const INVOCATION_CANCEL: &str = "Examples:
   # Cancel by invocation ID
   golem-cli invocation cancel '<component UUID>/CounterAgent(\"my-counter\").<UUID>'";
 
+pub const INVOCATION_TRACE: &str = "Examples:
+  # Show the call tree below an invocation
+  golem-cli invocation trace '<agent ID>.<UUID>'
+
+  # Read at most 20 invocations of the tree
+  golem-cli invocation trace '<agent ID>.<UUID>' --max-nodes 20";
+
 pub const AGENT_FILES: &str = "Examples:
   # List the agent's root filesystem
   golem-cli agent files 'CounterAgent(\"c1\")'
 
   # List a specific directory
   golem-cli agent files 'CounterAgent(\"c1\")' /data
+
+  # Load an unloaded agent and list its live directory instead of its newest snapshot
+  golem-cli agent files 'CounterAgent(\"c1\")' /data --latest
 
   # Machine-readable output
   golem-cli agent files 'CounterAgent(\"c1\")' --format json";
@@ -444,6 +454,9 @@ pub const AGENT_FILE_CONTENTS: &str = "Examples:
 
   # Stream the raw file bytes to stdout
   golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output -
+
+  # Load an unloaded agent and read its live file instead of its newest snapshot
+  golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --latest
 
   # Machine-readable metadata about the saved file
   golem-cli --format json agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";

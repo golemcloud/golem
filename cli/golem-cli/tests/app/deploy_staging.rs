@@ -16,9 +16,18 @@ use crate::Tracing;
 use crate::app::{Output, TestContext, cmd, flag};
 use golem_cli::{fs, versions};
 use indoc::formatdoc;
+use serde::Deserialize;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(Tracing);
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeployPlanView {
+    #[serde(rename = "$type")]
+    kind: String,
+    deployment_version: Option<String>,
+}
 
 #[cfg(not(windows))]
 mod platform {
@@ -1267,6 +1276,41 @@ async fn deploy_rejects_an_existing_version_before_it_changes_the_staging_area()
     assert!(output_contains(&plan, STAGE_IS_SAME));
 
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+}
+
+#[test]
+#[timeout("10 minutes")]
+async fn plan_reports_the_version_resolved_from_a_git_tag() {
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    deploy_app_with_api_deployments(&mut ctx, false).await;
+    // Without the API deployments, the plan has deployment changes, so it reports the version.
+    write_manifest(&ctx, r#"{ git: { tagPattern: "v*" } }"#, false, false);
+
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+            .args(args)
+            .current_dir(ctx.cwd_path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "commit"]);
+    git(&["tag", "v2.0.0"]);
+
+    let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
+    assert!(plan.success_or_dump());
+    let plan = plan
+        .stdout_json::<DeployPlanView>()
+        .into_iter()
+        .find(|document| document.kind == "deploy.plan")
+        .unwrap();
+    assert_eq!(plan.deployment_version.as_deref(), Some("v2.0.0"));
 }
 
 #[test]

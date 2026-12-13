@@ -41,7 +41,7 @@ use golem_common::model::component::{
 use golem_common::model::component_metadata::ComponentMetadata;
 use golem_common::model::diff::Hash;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
-use golem_common::model::filesystem::FileByteSelection;
+use golem_common::model::filesystem::{FileByteSelection, FileReadMode};
 use golem_common::model::oplog::{OplogCursor, OplogIndex};
 use golem_common::model::type_id::{TypeId, TypeIdKind};
 use golem_common::model::{
@@ -423,6 +423,7 @@ pub(crate) struct FileReadCall {
     pub target: RoutedTarget,
     pub path: String,
     pub selection: FileByteSelection,
+    pub mode: FileReadMode,
     pub environment_id: EnvironmentId,
     pub account_id: AccountId,
     pub auth: AuthCtx,
@@ -637,6 +638,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: bool,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Option<Caller>,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -685,6 +687,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: bool,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -750,10 +753,14 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         _: &AgentId,
         _: CanonicalFilePath,
+        _: golem_common::model::filesystem::FileReadMode,
         _: EnvironmentId,
         _: AccountId,
         _: AuthCtx,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+    ) -> WorkerResult<(
+        golem_common::model::filesystem::FileReadSource,
+        Vec<ComponentFileSystemNode>,
+    )> {
         unimplemented!()
     }
 
@@ -772,6 +779,7 @@ impl WorkerClient for RecordingWorkerClient {
         target: &RoutedTarget,
         path: CanonicalFilePath,
         selection: FileByteSelection,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth: AuthCtx,
@@ -781,6 +789,7 @@ impl WorkerClient for RecordingWorkerClient {
             target: target.clone(),
             path: path.to_string(),
             selection,
+            mode,
             environment_id,
             account_id,
             auth,
@@ -801,6 +810,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: PluginPriority,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -812,6 +822,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: PluginPriority,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -839,6 +850,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: Option<ResolvedRevert>,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -859,6 +871,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: &AgentId,
         _: &golem_common::model::InvocationId,
         _: EnvironmentId,
+        _: Option<Caller>,
         _: AuthCtx,
         _: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {
