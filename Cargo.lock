@@ -11440,8 +11440,7 @@ dependencies = [
 [[package]]
 name = "test-r"
 version = "3.0.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22f02019b816d7fb30f18bd8ab81361273859a06d074a4501994067d915bd6ef"
+source = "git+https://github.com/vigoo/test-r.git?rev=28605fbfc0f9175cfc699faf5c87d028e286c2c2#28605fbfc0f9175cfc699faf5c87d028e286c2c2"
 dependencies = [
  "ctor",
  "test-r-core",
@@ -11452,8 +11451,7 @@ dependencies = [
 [[package]]
 name = "test-r-core"
 version = "13.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d68c77cba28737717a37b50ece6a782bdd732df07c76ad3118c8dba57ce92f7f"
+source = "git+https://github.com/vigoo/test-r.git?rev=28605fbfc0f9175cfc699faf5c87d028e286c2c2#28605fbfc0f9175cfc699faf5c87d028e286c2c2"
 dependencies = [
  "anstream",
  "anstyle",
@@ -11480,8 +11478,7 @@ dependencies = [
 [[package]]
 name = "test-r-macro"
 version = "1.4.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26bfc55e063ee27811817ab6da918f2691553e264696ee7a243f0673cccf0335"
+source = "git+https://github.com/vigoo/test-r.git?rev=28605fbfc0f9175cfc699faf5c87d028e286c2c2#28605fbfc0f9175cfc699faf5c87d028e286c2c2"
 dependencies = [
  "darling 0.21.3",
  "fundu",
