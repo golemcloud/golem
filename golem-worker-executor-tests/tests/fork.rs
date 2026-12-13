@@ -2349,6 +2349,100 @@ async fn expiry_after_start_cancels_session_streams(
     Ok(())
 }
 
+/// A creation that names an agent fingerprint creates the session only on that incarnation: a
+/// missing agent or another incarnation fails as not found and creates nothing.
+#[test]
+#[timeout("120s")]
+async fn session_creation_with_an_expected_fingerprint_requires_that_incarnation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        local_resume(WorkerServiceOptions::default()).await?,
+    )
+    .await?;
+    let refused = |request: CreateStreamSessionRequest| {
+        let executor = &executor;
+        async move {
+            let result = executor
+                .client
+                .clone()
+                .create_stream_session(request)
+                .await?
+                .into_inner()
+                .result;
+            anyhow::ensure!(
+                matches!(
+                    result,
+                    Some(create_stream_session_response::Result::Failure(_))
+                ) && format!("{result:?}").contains("AgentNotFound"),
+                "{result:?}"
+            );
+            Ok(())
+        }
+    };
+    let with_fingerprint = |mut request: CreateStreamSessionRequest, fingerprint: Uuid| {
+        request
+            .invocation
+            .as_mut()
+            .unwrap()
+            .expected_callee_fingerprint = Some(fingerprint.into());
+        request
+    };
+
+    let missing = executor.keyed_agent_id(
+        component.environment_id,
+        &agent_key!("DurableStreamAgent", "expected-fingerprint-missing"),
+    )?;
+    let slot = SlotSession {
+        agent: missing.agent_id,
+        environment_id: component.environment_id,
+        session: Uuid::new_v4().to_string(),
+    };
+    refused(with_fingerprint(
+        slot.create(&executor, &component, None)?,
+        Uuid::new_v4(),
+    ))
+    .await?;
+    assert_eq!(executor.get_worker_metadata_opt(&missing).await?, None);
+
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "expected-fingerprint-existing"),
+        )
+        .await?;
+    let fingerprint = executor.get_worker_metadata(&agent).await?.fingerprint;
+    let slot = SlotSession {
+        agent: agent.agent_id,
+        environment_id: component.environment_id,
+        session: Uuid::new_v4().to_string(),
+    };
+    refused(with_fingerprint(
+        slot.create(&executor, &component, None)?,
+        Uuid::new_v4(),
+    ))
+    .await?;
+    assert!(executor.stream_session_records(&agent).await?.is_empty());
+
+    create_session(
+        &executor,
+        with_fingerprint(slot.create(&executor, &component, None)?, fingerprint.0),
+    )
+    .await?;
+    assert!(!executor.stream_session_records(&agent).await?.is_empty());
+    Ok(())
+}
+
 /// A session that expires while its invocation is queued never starts: once the agent is free,
 /// it cancels the pending invocation.
 #[test]

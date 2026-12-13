@@ -203,11 +203,11 @@ impl DurableStreamsHandler {
         session: &str,
         expiry_policy: Option<StreamSessionExpiryPolicy>,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
-        let start = self
+        let mut start = self
             .invocation_start(request, route, behaviour, target, session)
             .await?;
         if let Some(denied) = self
-            .decide_start(request, route, behaviour, &target.agent_id)
+            .decide_start(request, route, behaviour, &target.agent_id, &mut start)
             .await?
         {
             return Ok(denied);
@@ -280,8 +280,12 @@ impl DurableStreamsHandler {
                     return Ok(response(StatusCode::CONFLICT));
                 }
                 if args_from_url {
+                    let mut start = self
+                        .invocation_start(request, route, behaviour, target, session)
+                        .await?;
+                    start.expected_callee_fingerprint = metadata.agent_fingerprint;
                     let created = self
-                        .create(request, route, behaviour, target, session, expiry_policy)
+                        .create_started(request, route, target, session, expiry_policy, start)
                         .await?;
                     let Some(metadata) = self
                         .read_slot_admitted(
@@ -336,11 +340,11 @@ impl DurableStreamsHandler {
             self.create(request, route, behaviour, target, session, expiry_policy)
                 .await?
         } else {
-            let start = self
+            let mut start = self
                 .invocation_start(request, route, behaviour, target, session)
                 .await?;
             if let Some(denied) = self
-                .decide_start(request, route, behaviour, agent_id)
+                .decide_start(request, route, behaviour, agent_id, &mut start)
                 .await?
             {
                 return Ok(denied);

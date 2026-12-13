@@ -3902,6 +3902,58 @@ async fn each_durable_stream_request_decides_its_own_operation_and_target() {
 }
 
 #[test]
+async fn an_allowed_durable_stream_start_names_the_decided_agent_fingerprint() {
+    let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    let session_path = format!("/stream/invocations/{session}");
+    let (handler, harness) = request_handler_and_harness();
+    let start = || async {
+        harness.durable_stream_creations.lock().unwrap().push_back(
+            golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess {
+                invocation_key: Some(uuid::Uuid::from_u128(0x1a).into()),
+                ..Default::default()
+            },
+        );
+        let response = handler
+            .handle_request(
+                durable_stream_request(http::Method::PUT, &session_path)
+                    .content_type("application/json")
+                    .body("{}"),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+        let start = harness
+            .native_sessions
+            .lock()
+            .unwrap()
+            .starts
+            .pop()
+            .unwrap();
+        start.expected_callee_fingerprint
+    };
+
+    // A start on a missing agent names no incarnation.
+    assert_eq!(start().await, None);
+
+    // A start on an existing agent names the incarnation that the decision saw.
+    let agent_id = *harness.metadata_reads.lock().unwrap().last().unwrap();
+    let key = golem_common::model::agent::AgentKey::new(
+        AgentTypeName("oracle-agent".into()),
+        golem_common::schema::TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::record(vec![])),
+            golem_common::schema::SchemaValue::Record { fields: vec![] },
+        ),
+    )
+    .unwrap();
+    let keyed = harness.add_keyed_agent(&key);
+    let mut metadata = harness.metadata.lock().unwrap().remove(&keyed).unwrap();
+    metadata.agent_id = agent_id;
+    let fingerprint = metadata.fingerprint;
+    harness.metadata.lock().unwrap().insert(agent_id, metadata);
+    assert_eq!(start().await, Some(fingerprint.0.into()));
+}
+
+#[test]
 async fn an_allowed_durable_stream_read_touches_only_the_decided_invocation() {
     use golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission;
 

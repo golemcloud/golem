@@ -336,8 +336,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let resolved = self.resolve_request_target(&request).await?;
         let id = resolved.owned_agent_id.clone();
         self.ensure_worker_belongs_to_this_executor(&id)?;
+        // An expected fingerprint names the incarnation that the caller's decision allowed. A
+        // missing agent or another incarnation fails as not found before anything is created.
+        let expected_fingerprint = request
+            .expected_callee_fingerprint
+            .map(|fingerprint| golem_common::model::AgentFingerprint(fingerprint.into()));
         let (worker, _response_lease) = match self
-            .get_or_create_pending_for_lookup(&request, &resolved, None)
+            .get_or_create_pending_for_lookup(&request, &resolved, expected_fingerprint)
             .await?
         {
             Some(worker) => worker,

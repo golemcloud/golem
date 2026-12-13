@@ -14,6 +14,7 @@ use super::super::route_resolver::ResolvedRouteEntry;
 use super::super::{RichRequest, RouteExecutionResult};
 use super::{DurableStreamsHandler, response};
 use crate::denials::StreamReadDenials;
+use golem_api_grpc::proto::golem::worker::InvocationStart;
 use golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess;
 use golem_common::model::authority::{
     AgentTarget, AuthorizationRequest, CatalogOperation, DesignatedKind, InvocationOwner,
@@ -27,27 +28,37 @@ use http::{HeaderValue, StatusCode};
 
 impl DurableStreamsHandler {
     /// Decides whether the route caller may start the route's method on the agent that the route
-    /// selects. Returns the answer of a denial.
+    /// selects. An allow binds `start` to the agent fingerprint that the decision used, so the
+    /// executor refuses the start when the agent changed after the decision. A decision on a
+    /// missing agent names no fingerprint, so only a grant that covers every incarnation of the
+    /// agent allows it, and the start then accepts whichever incarnation exists. Returns the
+    /// answer of a denial.
     pub(super) async fn decide_start(
         &self,
         request: &RichRequest,
         route: &ResolvedRouteEntry,
         behaviour: &CallAgentBehaviour,
         agent_id: &AgentId,
+        start: &mut InvocationStart,
     ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
         let fingerprint = self
             .worker_service
             .current_agent_fingerprint(agent_id, route.route.environment_id)
             .await?;
         let agent = agent_target(route, behaviour, agent_id, fingerprint);
-        self.decide(
-            request,
-            CatalogOperation::InvokeAgent,
-            Resource::Method(behaviour.method_name.clone()),
-            Target::Agent(agent),
-            vec![UnknownId::new(DesignatedKind::Agent, agent_id)],
-        )
-        .await
+        let denied = self
+            .decide(
+                request,
+                CatalogOperation::InvokeAgent,
+                Resource::Method(behaviour.method_name.clone()),
+                Target::Agent(agent),
+                vec![UnknownId::new(DesignatedKind::Agent, agent_id)],
+            )
+            .await?;
+        if denied.is_none() {
+            start.expected_callee_fingerprint = fingerprint.map(|fingerprint| fingerprint.0.into());
+        }
+        Ok(denied)
     }
 
     /// Decides whether the route caller may read what `resolved` describes: its stream, or its
