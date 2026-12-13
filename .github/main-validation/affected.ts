@@ -146,6 +146,24 @@ export function report(paths: readonly string[], cwd = process.cwd()): string {
       if (match) {
         const { workspace, name } = match
         rootRust ||= !workspace
+        if (!workspace && (name === "golem-common" || name === "golem-schema" || name === "golem-component-host")) {
+          const features = name === "golem-common" ?
+            ["", "client", "full", "engine", "full,engine"] :
+            name === "golem-schema"
+            ? ["", "host", "guest"]
+            : ["", "javascript"]
+          suggest(
+            [
+              "Check each feature set separately to avoid workspace feature unification:",
+              ...features.map((f) => `cargo check -p ${name} --no-default-features${f ? ` --features ${f}` : ""}`)
+            ].join("\n  ")
+          )
+        }
+        if (path.startsWith("cli/golem-cli/src/bridge_gen/")) {
+          suggest(
+            "Run cargo test -p golem-cli --lib -- bridge_gen:: --report-time and cargo make component-size-report. Build and invoke a generated client for each affected language."
+          )
+        }
         const scope = `${workspace ? ` --manifest-path ${workspace}/Cargo.toml` : ""} -p ${
           name ?? "<affected-package>"
         }`
@@ -158,6 +176,11 @@ export function report(paths: readonly string[], cwd = process.cwd()): string {
           }`
         ].join("\n  "))
       }
+    }
+    if (path.startsWith("test-components/")) {
+      suggest(
+        "Use an unfiltered --discovery report for reverse candidates, then discover the filtered run. Check SDK templates and bindings before rebuilding. Keep manifest migrations."
+      )
     }
     if (path.endsWith(".wit") || path.includes("wit/deps/")) {
       if (!mirrors) {
