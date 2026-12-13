@@ -1092,6 +1092,33 @@ fn http_api_deployment_requires_explicit_scheme_for_custom_server() {
 }
 
 #[test]
+fn conflicting_domain_fields_also_report_the_invalid_subdomain_and_source() {
+    let errors = load_app_errors(indoc! { r#"
+        app: hello-app
+        environments:
+          local:
+            server: local
+        httpApi:
+          deployments:
+            local:
+              - domain: api.example.com
+                subdomain: bad.label
+    "# });
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors.iter().all(|error| error.contains("golem.yaml")));
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("cannot define both domain and subdomain"))
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("Invalid deployment subdomain bad.label"))
+    );
+}
+
+#[test]
 fn deployment_entries_require_exactly_one_domain_field() {
     let source = indoc! { r#"
         app: hello-app
