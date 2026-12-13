@@ -31,6 +31,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
 use tracing::{Instrument, info, info_span};
 
@@ -393,6 +394,8 @@ struct LeaseEntry {
 struct LeaseInner {
     waiters: Vec<Waiter>,
     lease: TrackedLease,
+    next_demand: Option<Instant>,
+    demand_task: Option<AbortOnDropHandle<()>>,
 }
 
 impl LeaseInner {
@@ -437,6 +440,7 @@ fn needs_periodic_renewal(now: Instant, expires_at: Instant, threshold: Duration
 }
 
 pub struct GrpcQuotaService {
+    weak_self: Weak<Self>,
     client: Arc<dyn ShardManager>,
     endpoint: ExecutorEndpoint,
     renewal_threshold: Duration,
@@ -470,7 +474,8 @@ impl GrpcQuotaService {
         renewal_threshold: Duration,
         inline_wait_threshold: Duration,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak_self| Self {
+            weak_self: weak_self.clone(),
             client,
             endpoint,
             renewal_threshold,
@@ -588,6 +593,10 @@ impl GrpcQuotaService {
 
     fn process_waiters(&self, slot: &mut LeaseInner, key: &ResourceKey) {
         info!("processing quota waiters");
+        slot.waiters.retain(|w| !w.tx.is_closed());
+        if !matches!(slot.lease, TrackedLease::Bounded(_)) {
+            self.schedule_demand(slot, key, None);
+        }
         let lease = match &mut slot.lease {
             TrackedLease::Bounded(b) => b,
             TrackedLease::Unlimited(lease) => {
@@ -609,13 +618,11 @@ impl GrpcQuotaService {
         let total_available = lease.total_available_amount;
         let resource_limit = lease.resource_limit.clone();
         let resource_definition_id = lease.resource_definition_id;
-        let live_at_selection = can_grant_reservation(Instant::now(), lease.expires_at);
 
         // sort by descending priority, computed fresh at dispatch time so
         // that time spent waiting is correctly reflected in ordering.
         let waiters: Vec<Waiter> = std::mem::take(&mut slot.waiters)
             .into_iter()
-            .filter(|w| !live_at_selection || !w.tx.is_closed())
             .map(|w| (w.priority(), w))
             .sorted_unstable_by(|(a, _), (b, _)| b.total_cmp(a))
             .map(|(_, w)| w)
@@ -660,14 +667,66 @@ impl GrpcQuotaService {
         }
 
         slot.waiters = remaining_waiters;
+        let next_demand = if let ResourceLimit::Rate(rate) = &resource_limit {
+            slot.waiters
+                .iter()
+                .filter_map(|w| Self::estimated_wait(w.amount, total_available, &resource_limit))
+                .filter(|wait| *wait < self.inline_wait_threshold)
+                // A zero estimate still needs a refill rather than a busy RPC loop.
+                .map(|wait| Instant::now() + wait.max(rate.period.duration()))
+                .min()
+                .map(|next| slot.next_demand.map_or(next, |old| old.min(next)))
+        } else {
+            None
+        };
+        self.schedule_demand(slot, key, next_demand);
+    }
+
+    fn schedule_demand(&self, slot: &mut LeaseInner, key: &ResourceKey, at: Option<Instant>) {
+        if slot.next_demand == at {
+            return;
+        }
+        slot.next_demand = at;
+        slot.demand_task = at.map(|at| {
+            let weak_self = self.weak_self.clone();
+            let key = key.clone();
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                tokio::time::sleep_until(at).await;
+                let Some(svc) = weak_self.upgrade() else {
+                    return;
+                };
+                let Some(entry) = svc.get_slot(&key).await else {
+                    return;
+                };
+                let mut slot = entry.inner.lock().await;
+                if slot.next_demand != Some(at) {
+                    return;
+                }
+                // The in-flight renewal must survive cancellation of its waiters.
+                if let Some(task) = slot.demand_task.take() {
+                    drop(task.detach());
+                }
+                slot.next_demand = None;
+                slot.waiters.retain(|w| !w.tx.is_closed());
+                if !slot.waiters.is_empty() && matches!(slot.lease, TrackedLease::Bounded(_)) {
+                    async {
+                        svc.notify_demand(&key, &mut slot).await;
+                        // Periodic renewal is gated by lease expiry. Keep transient
+                        // failures from moving inline demand back behind that gate.
+                        svc.process_waiters(&mut slot, &key);
+                    }
+                    .instrument(info_span!("quota_demand_renewal"))
+                    .await;
+                }
+            }))
+        });
     }
 
     /// Notify the shard manager of pending demand immediately.
     ///
-    /// Called from `try_reserve` while still holding the slot lock, so the
-    /// renewal sees the complete waiter list. The renewed lease is applied
-    /// and `process_waiters` is called so the waiter may be served
-    /// before `rx.await` is even reached.
+    /// Called with the slot lock held, both for a new reservation and at a
+    /// retained waiter's refill deadline. The renewal sees the complete waiter
+    /// list and dispatches the new allocation before releasing the lock.
     async fn notify_demand(&self, key: &ResourceKey, slot: &mut LeaseInner) {
         let (environment_id, resource_name) = key;
         match &slot.lease {
@@ -718,6 +777,7 @@ impl GrpcQuotaService {
             pending_reservations: slot
                 .waiters
                 .iter()
+                .filter(|w| !w.tx.is_closed())
                 .map(|w| PendingReservation {
                     amount: w.amount,
                     priority: w.priority(),
@@ -864,6 +924,7 @@ impl GrpcQuotaService {
                         pending_reservations: slot
                             .waiters
                             .iter()
+                            .filter(|w| !w.tx.is_closed())
                             .map(|w| PendingReservation {
                                 amount: w.amount,
                                 priority: w.priority(),
@@ -1079,6 +1140,8 @@ impl QuotaService for GrpcQuotaService {
                     inner: Mutex::new(LeaseInner {
                         waiters: Vec::new(),
                         lease: TrackedLease::Lost,
+                        next_demand: None,
+                        demand_task: None,
                     }),
                 });
                 vac.insert_entry(entry);
