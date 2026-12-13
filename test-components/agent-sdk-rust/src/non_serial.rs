@@ -75,14 +75,20 @@ pub trait SharedTally {
 
     /// Spawns background work and returns at once. The background work waits on a local
     /// channel that only `wake_waiters` completes. Once woken, it does `action`: `set-policy`
-    /// sets the named retry policy `woken`, `custom` runs a root custom durable invocation, and
-    /// `http` sends a `POST` with a guest-written body to `url`. Then it adds 1 and commits the
-    /// oplog.
+    /// sets the named retry policy `woken`, `custom` runs a root custom durable invocation,
+    /// `http` sends a `POST` with a guest-written body to `url`, and `print` writes the line
+    /// `woken line` to stdout and completes the channels of `wake_until_woken_line`. Then it adds
+    /// 1 and commits the oplog.
     async fn leave_worker(&self, action: String, url: String) -> String;
 
     /// Completes the channels of the background work that `leave_waiter` left, and returns how
     /// many it completed.
     fn wake_waiters(&self) -> u64;
+
+    /// Writes the line `waking line` to stdout, wakes the waiters as `wake_waiters` does, and
+    /// returns how many it woke only after a woken `print` work of `leave_worker` wrote its line,
+    /// so that line is written while this invocation runs.
+    async fn wake_until_woken_line(&self) -> u64;
 
     /// Waits on a local channel that only `wake_waiters` completes, so until then the invocation
     /// waits on in-guest state alone, then adds `amount` and returns the new total.
@@ -159,6 +165,7 @@ struct SharedTallyImpl {
     additions: Rc<RefCell<Vec<u64>>>,
     spins: Rc<Cell<u64>>,
     waiters: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
+    woken_line_waiters: Rc<RefCell<Vec<futures::channel::oneshot::Sender<()>>>>,
     directory_counts: RefCell<Vec<u64>>,
     file_lengths: RefCell<Vec<u64>>,
 }
@@ -179,6 +186,7 @@ impl SharedTally for SharedTallyImpl {
             additions: Rc::default(),
             spins: Rc::default(),
             waiters: RefCell::default(),
+            woken_line_waiters: Rc::default(),
             directory_counts: RefCell::default(),
             file_lengths: RefCell::default(),
         }
@@ -326,6 +334,7 @@ impl SharedTally for SharedTallyImpl {
         self.waiters.borrow_mut().push(wake);
         let total = self.total.clone();
         let additions = self.additions.clone();
+        let woken_line_waiters = self.woken_line_waiters.clone();
         spawn_local(async move {
             let _ = woken.await;
             match action.as_str() {
@@ -361,6 +370,12 @@ impl SharedTally for SharedTallyImpl {
                         .await
                         .expect("the response body is read");
                 }
+                "print" => {
+                    println!("woken line");
+                    for waiter in std::mem::take(&mut *woken_line_waiters.borrow_mut()) {
+                        let _ = waiter.send(());
+                    }
+                }
                 other => panic!("unknown action {other}"),
             }
             Self::add(&total, &additions, 1);
@@ -376,6 +391,15 @@ impl SharedTally for SharedTallyImpl {
             let _ = waiter.send(());
         }
         count
+    }
+
+    async fn wake_until_woken_line(&self) -> u64 {
+        println!("waking line");
+        let (written, woken_line) = futures::channel::oneshot::channel::<()>();
+        self.woken_line_waiters.borrow_mut().push(written);
+        let woken = self.wake_waiters();
+        let _ = woken_line.await;
+        woken
     }
 
     async fn wait_local(&self, amount: u64) -> u64 {

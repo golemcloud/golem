@@ -1910,10 +1910,13 @@ pub mod worker {
         /// Read the agent's recorded output: its stdout, stderr and log channels as its oplog
         /// recorded them, from the retained start of the oplog. The read never loads the agent,
         /// so it also reads an unloaded or failed agent. Use `agent stream` to follow the live
-        /// output. Structured formats emit one `agent.log` document per recorded write or log
-        /// record; with `--page`, one `agent.log-page` document with one page of entries and the
-        /// cursor of the next page. An entry larger than an oplog page holds is shown as omitted,
-        /// with its oplog index; `agent oplog --from <index>` reads it.
+        /// output. Each entry names the invocation that wrote it: background work that an
+        /// invocation left running names that invocation, also when it writes while another
+        /// invocation runs and `agent stream` showed the write with the other one. Structured
+        /// formats emit one `agent.log` document per recorded write or log record; with
+        /// `--page`, one `agent.log-page` document with one page of entries and the cursor of the
+        /// next page. An entry larger than an oplog page holds is shown as omitted, with its
+        /// oplog index; `agent oplog --from <index>` reads it.
         #[command(after_help = crate::command_examples::AGENT_LOG)]
         Log {
             #[command(flatten)]

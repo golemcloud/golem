@@ -330,22 +330,20 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub fn guest_stream_observation(
         &self,
     ) -> golem_common::model::durable_stream::StreamConsumerObservation {
-        let parent_start_index = self.entity_parent_start_index();
         golem_common::model::durable_stream::StreamConsumerObservation::Guest {
-            parent_start_index,
-            invocation: parent_start_index
-                .is_none()
-                .then(|| self.numbering_anchor())
-                .flatten(),
+            parent_start_index: self.entity_parent_start_index(),
+            invocation: self.primary_invocation_anchor(),
         }
     }
 
-    /// The `AgentInvocationStarted` of the agent invocation that runs code of this Store with no
-    /// enclosing entity `Start`.
+    /// The `AgentInvocationStarted` of the agent invocation that code of this Store with no
+    /// enclosing entity `Start` belongs to: its [`Self::numbering_anchor`], so work of an
+    /// invocation that closed names that invocation, not the invocation the loop runs. A guest
+    /// read and a log line record it next to [`Self::entity_parent_start_index`].
     fn primary_invocation_anchor(&self) -> Option<OplogIndex> {
         self.entity_parent_start_index()
             .is_none()
-            .then(|| self.invocation_anchor())
+            .then(|| self.numbering_anchor())
             .flatten()
     }
 
