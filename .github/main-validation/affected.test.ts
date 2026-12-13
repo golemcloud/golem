@@ -52,6 +52,17 @@ test("local paths include both rename sides, staged reversions and untracked nam
   expect(() => changedPaths("HEAD^{tree}", cwd)).toThrow("--base")
 })
 
+test("unusual workspace names never become shell arguments", () => {
+  for (const dir of ["space here", "single'quote", "$(example)"]) {
+    mkdirSync(join(cwd, dir, "src"), { recursive: true })
+    writeFileSync(join(cwd, dir, "Cargo.toml"), "[workspace]\n[package]\nname=\"example\"\nversion=\"0.1.0\"\n")
+    writeFileSync(join(cwd, dir, "src/lib.rs"), "")
+    const checks = report([`${dir}/src/lib.rs`], cwd)
+    expect(checks).toContain("Select Cargo checks manually")
+    expect(checks).not.toContain("--manifest-path")
+  }
+})
+
 test("Cargo metadata distinguishes root members from independent workspaces", () => {
   const checks = report(["test-components/human-approval-service/src/lib.rs", "golem-common/src/lib.rs"], root)
   expect(checks).toContain("cargo fmt -p golem-human-approval")

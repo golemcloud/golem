@@ -5,7 +5,7 @@ import { resolveFixtureOwners } from "./fixture-owners.ts"
 interface Discovery {
   format: string
   version: number
-  harness: { framework: string; executable: string }
+  harness: { framework: string; executable: string | null }
   selection: {
     filters: string[]
     skip: string[]
@@ -51,10 +51,10 @@ export function discoveryReport(paths: readonly string[], file?: string, root = 
     selection.exclude_should_panic
   const lines = [
     `${cases.length} cases in ${
-      JSON.stringify(harness.executable)
+      harness.executable === null ? "an unknown executable" : JSON.stringify(harness.executable)
     }. Partial: only declared fixtures in this binary; freshness is not guaranteed.`
   ]
-  const binary = statSync(harness.executable, { throwIfNoEntry: false })
+  const binary = harness.executable && statSync(harness.executable, { throwIfNoEntry: false })
   if (
     !binary || binary.mtimeMs > statSync(file).mtimeMs || paths.some((p) => /(?:\.rs|Cargo\.(?:toml|lock))$/.test(p))
   ) lines.push("Possibly stale discovery. Regenerate from the current trusted binary.")

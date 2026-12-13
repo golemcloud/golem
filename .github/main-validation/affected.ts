@@ -146,6 +146,10 @@ export function report(paths: readonly string[], cwd = process.cwd()): string {
       if (match) {
         const { workspace, name } = match
         rootRust ||= !workspace
+        if (workspace && !/^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$/.test(workspace)) {
+          warnings.add(`Select Cargo checks manually for workspace ${JSON.stringify(workspace)}.`)
+          continue
+        }
         if (!workspace && (name === "golem-common" || name === "golem-schema" || name === "golem-component-host")) {
           const features = name === "golem-common" ?
             ["", "client", "full", "engine", "full,engine"] :

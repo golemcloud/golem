@@ -17,7 +17,7 @@ function run(
       JSON.stringify({
         format: "test-r-discovery",
         version: 1,
-        harness: { framework: "test-r", executable: join(dir, "missing") },
+        harness: { framework: "test-r", executable: null },
         selection: {
           filters,
           skip: [],
@@ -48,6 +48,7 @@ test("preserve all case and companion reasons but suggest a single app build", (
   expect(text.match(/--app agent-rpc/g)).toHaveLength(1)
   expect(text.match(/"rpc1", "rpc2"/g)).toHaveLength(2)
   expect(text).toContain("Possibly stale")
+  expect(text).toContain("unknown executable")
   expect(text).not.toContain("reverse candidates:")
   expect(run(cases, outputs, [])).toContain("reverse candidates: \"rpc1\", \"rpc2\"")
 })

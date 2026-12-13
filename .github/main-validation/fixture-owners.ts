@@ -130,7 +130,7 @@ export function resolveFixtureOwners(root: string, exports: string[]) {
     } else if (matches.length > 1) {
       const kind = new Set(matches.map((m) => m.app)).size === 1 ? "conflict" : "ambiguous"
       issues.push({ output, kind, detail: matches.map((m) => `${m.app}:${m.preset}`).join(", ") })
-    } else if (matches[0]) {
+    } else if (matches[0] && !unsupported.has(output)) {
       owners.push(matches[0])
     } else if (unsupported.has(output) || /^(retention_|benchmark_)|_debug$|[^\w-]/.test(output)) {
       issues.push({ output, kind: "unsupported", detail: unsupported.get(output) ?? "Not a normal application export" })
