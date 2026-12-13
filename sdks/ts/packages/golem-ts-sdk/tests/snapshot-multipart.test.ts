@@ -223,6 +223,7 @@ describe('explicit multipart snapshots', () => {
             loads++;
             expect(saved.state.revision).toBe(17);
             expect(ctx.principal).toMatchObject({ sub: principal.val.sub });
+            expect(ctx.actorId).toBe(ctx.agentId);
             loadedBytes = sdk.Snapshot.requirePart(
               saved.parts,
               'index',

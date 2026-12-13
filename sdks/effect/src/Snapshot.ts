@@ -375,13 +375,20 @@ export interface SnapshotRestorationContext<
   readonly principal: AgentCommon.Principal
   readonly phantomId: CoreTypes.Uuid | undefined
   readonly agentId: CoreTypes.AgentId
-  /** Restored actor identity. @since 1.6.0 @category models */
-  readonly actorId: CoreTypes.AgentId
   /** Complete host-parsed agent id string, including any phantom identity. */
   readonly parsedAgentId: string
+  readonly config: Config
+}
+
+/** SDK-produced restoration context with forwarding actor aliases. @since 1.6.0 @category models */
+export interface SnapshotRestorationContextView<
+  Id = Readonly<Record<string, unknown>>,
+  Config = unknown,
+> extends SnapshotRestorationContext<Id, Config> {
+  /** Restored actor identity. @since 1.6.0 @category models */
+  readonly actorId: CoreTypes.AgentId
   /** Host-parsed actor identity. @since 1.6.0 @category models */
   readonly parsedActorId: string
-  readonly config: Config
 }
 
 /**
@@ -399,12 +406,13 @@ export interface Strategy<
   R = never,
   Id = Readonly<Record<string, unknown>>,
   Config = unknown,
+  RestoreContext extends SnapshotRestorationContext<Id, Config> = SnapshotRestorationContext<
+    Id,
+    Config
+  >,
 > {
   readonly save: (state: State) => Effect.Effect<Saved, unknown, R>
-  readonly restore: (
-    saved: Saved,
-    context: SnapshotRestorationContext<Id, Config>,
-  ) => Effect.Effect<State, unknown, R>
+  readonly restore: (saved: Saved, context: RestoreContext) => Effect.Effect<State, unknown, R>
   readonly databases?: (state: State) => Readonly<Record<string, AttachableDatabase>>
 }
 

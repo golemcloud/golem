@@ -109,6 +109,7 @@ export type {
   IdRecord,
   InitContext,
   SnapshotRestoreContext,
+  SnapshotRestoreContextView,
   MethodsRecord,
 } from './defineAgent';
 export { Secret } from './secret';

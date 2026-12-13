@@ -16,6 +16,11 @@ import {
   type AgentId,
   type ActorMetadata,
   type AgentMetadata,
+  type AgentDefinition,
+  type AgentImplementation,
+  type SnapshotRestoreContext,
+  type SnapshotRestoreContextView,
+  type StandardSchemaV1,
 } from '../dist/index.mjs';
 import { FunctionInvokeError as MiddlewareError } from '../dist/middleware.mjs';
 import { ActorType, AgentType } from '../dist/reflection.mjs';
@@ -55,6 +60,60 @@ const ephemeral = defineActorClient({
 ephemeral.actorId({ key: 'value' });
 const actorIdentity: typeof ephemeral.agentId = ephemeral.actorId;
 
+declare const snapshotContext: SnapshotRestoreContext<{}>;
+const oldSnapshotContext: SnapshotRestoreContext<{}> = {
+  id: {},
+  principal: snapshotContext.principal,
+  phantomId: undefined,
+  agentId: snapshotContext.agentId,
+  config: {},
+};
+declare const implementation: AgentImplementation<{}, {}, {}, object, true>;
+implementation.snapshot?.load?.(new Uint8Array(), oldSnapshotContext);
+// @ts-expect-error Caller-created contexts do not guarantee SDK-produced aliases.
+const snapshotView: SnapshotRestoreContextView<{}> = oldSnapshotContext;
+declare const snapshotDefinition: AgentDefinition<{}, {}, {}, StandardSchemaV1, 'durable', true>;
+snapshotDefinition.implement(implementation);
+snapshotDefinition.implement({
+  init: () => ({}),
+  methods: {},
+  snapshot: {
+    load(_bytes, context) {
+      const view: SnapshotRestoreContextView<{}> = context;
+      const identity: ParsedActorId = context.actorId;
+      // @ts-expect-error The callback alias must retain its identity type.
+      const invalid: number = context.actorId;
+      void [view, identity, invalid];
+      return {};
+    },
+  },
+});
+
+declare const multipartImplementation: AgentImplementation<{}, {}, {}, object, z.ZodString>;
+multipartImplementation.snapshot.load({ state: 'saved', parts: new Map() }, oldSnapshotContext);
+declare const multipartDefinition: AgentDefinition<
+  {},
+  {},
+  {},
+  StandardSchemaV1,
+  'durable',
+  z.ZodString
+>;
+multipartDefinition.implement(multipartImplementation);
+multipartDefinition.implement({
+  init: () => ({}),
+  methods: {},
+  snapshot: {
+    save: () => ({ state: 'saved', parts: new Map() }),
+    load(saved, context) {
+      const state: string = saved.state;
+      const view: SnapshotRestoreContextView<{}> = context;
+      void [state, view];
+      return {};
+    },
+  },
+});
+
 void [
   oldSpec,
   oldDefinition,
@@ -67,4 +126,5 @@ void [
   middlewareConstructor,
   oldAuthoring,
   actorIdentity,
+  snapshotView,
 ];

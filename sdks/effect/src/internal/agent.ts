@@ -49,6 +49,7 @@ import {
   type BoundSnapshot,
   type CompiledSnapshot,
   type SnapshotDef,
+  type SnapshotRestorationContextView,
   type Strategy as SnapshotStrategy,
 } from "../Snapshot.js"
 import {
@@ -318,7 +319,8 @@ type StateStrategy<
     SavedState<S>,
     Scope.Scope | Principal | HostServices | CfgTagOf<F>,
     MethodInput<C>,
-    CfgTagOf<F>
+    CfgTagOf<F>,
+    SnapshotRestorationContextView<MethodInput<C>, CfgTagOf<F>>
   >
 >
 

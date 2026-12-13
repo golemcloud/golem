@@ -68,6 +68,7 @@ import type {
   IdRecord,
   MethodsRecord,
   SnapshotPolicy,
+  SnapshotRestoreContextView,
   SnapshottingSpec,
 } from './defineAgent';
 import { MethodSpec, ReadOnlyOption } from './method';
@@ -918,7 +919,8 @@ export function registerAgentInitiator(
     MethodsRecord,
     ConfigSpec,
     object,
-    boolean | StandardSchemaV1
+    boolean | StandardSchemaV1,
+    SnapshotRestoreContextView<IdRecord, ConfigSpec>
   >,
 ): void {
   if (AgentInitiatorRegistry.exists(reg.name)) {
@@ -1054,7 +1056,8 @@ export function registerAgentInitiator(
               MethodsRecord,
               ConfigSpec,
               object,
-              StandardSchemaV1
+              StandardSchemaV1,
+              SnapshotRestoreContextView<IdRecord, ConfigSpec>
             >['snapshot']
           ).load;
           state = await load(
@@ -1079,7 +1082,14 @@ export function registerAgentInitiator(
           }
           if (impl.snapshot?.load) {
             const snapshot = impl.snapshot as NonNullable<
-              AgentImplementation<IdRecord, MethodsRecord, ConfigSpec, object, boolean>['snapshot']
+              AgentImplementation<
+                IdRecord,
+                MethodsRecord,
+                ConfigSpec,
+                object,
+                boolean,
+                SnapshotRestoreContextView<IdRecord, ConfigSpec>
+              >['snapshot']
             >;
             const load = snapshot.load;
             state = await load(bytes, {
