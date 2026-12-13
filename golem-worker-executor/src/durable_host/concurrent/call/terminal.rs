@@ -327,8 +327,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             self.abandon_for_trap();
             return Err(err);
         }
-        self.ensure_accessor_terminal_supported("complete_access_deferred_with_effect")
-            .map_err(|err| TerminalCallError::new(err, context))?;
         if !self.state.is_recorded_execution() {
             return Err(TerminalCallError::new(
                 WorkerExecutorError::runtime(
@@ -523,7 +521,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         span_finished: Option<golem_common::model::oplog::SpanFinished>,
         destination: AccessResultDestination,
     ) -> Result<(Pair::Resp, AccessTerminalGuard<P>), WorkerExecutorError> {
-        self.ensure_accessor_terminal_supported("complete_access")?;
         if !self.is_live() {
             return Err(WorkerExecutorError::runtime(
                 "complete_access called on a replay handle; use replay_access first",

@@ -46,7 +46,6 @@ impl AccessCallIdentity {
         store: &(impl DurableAccess<T, D> + ?Sized),
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         host_function: &str,
-        function_type: &DurableFunctionType,
         claim_options: &AccessClaimOptions,
     ) -> Result<Self, WorkerExecutorError>
     where
@@ -55,11 +54,6 @@ impl AccessCallIdentity {
         Ctx: WorkerCtx,
     {
         let custom_invocation_scope = store.custom_invocation_scope()?;
-        if !is_accessor_supported_function_type(function_type) {
-            return Err(WorkerExecutorError::runtime(format!(
-                "p3 accessor durable call path supports only ReadLocal/WriteLocal/ReadRemote/WriteRemote, got {function_type:?}"
-            )));
-        }
         let invocation_id = resolve_access_invocation_id(
             store,
             get_ctx,
@@ -702,13 +696,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ctx: WorkerCtx,
         E: DurableCallTrapError + Send + 'static,
     {
-        let identity = AccessCallIdentity::capture(
-            store,
-            get_ctx,
-            Pair::FQFN,
-            &function_type,
-            &claim_options,
-        )?;
+        let identity = AccessCallIdentity::capture(store, get_ctx, Pair::FQFN, &claim_options)?;
         let owner = store.with(|mut access| get_ctx(access.data_mut()).host_initiations.clone());
         if let Some(owner) = owner.filter(|_| {
             store.has_guest_visible_subtask() && claim_options.host_internal_owner.is_none()
@@ -1086,13 +1074,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         // Capture the immutable task-context snapshot synchronously, before the first await. The
         // store window of the start validates it against worker state and moves the owner into
         // the call's execution scope.
-        let identity = AccessCallIdentity::capture(
-            store,
-            get_ctx,
-            Pair::FQFN,
-            &function_type,
-            &claim_options,
-        )?;
+        let identity = AccessCallIdentity::capture(store, get_ctx, Pair::FQFN, &claim_options)?;
         Self::start_identified(
             store,
             get_ctx,
@@ -1189,13 +1171,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        let identity = AccessCallIdentity::capture(
-            store,
-            get_ctx,
-            Pair::FQFN,
-            &function_type,
-            &claim_options,
-        )?;
+        let identity = AccessCallIdentity::capture(store, get_ctx, Pair::FQFN, &claim_options)?;
         let prepared = store.with(|mut access| {
             Self::prepare_access_start(
                 get_ctx(access.data_mut()),
@@ -1220,8 +1196,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        let identity =
-            AccessCallIdentity::capture(store, get_ctx, Pair::FQFN, &function_type, &options)?;
+        let identity = AccessCallIdentity::capture(store, get_ctx, Pair::FQFN, &options)?;
         Self::claim_replay_identified(store, get_ctx, identity, function_type, options).await
     }
 
@@ -1240,13 +1215,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        let identity = AccessCallIdentity::capture(
-            store,
-            get_ctx,
-            Pair::FQFN,
-            &function_type,
-            &claim_options,
-        )?;
+        let identity = AccessCallIdentity::capture(store, get_ctx, Pair::FQFN, &claim_options)?;
         let owner = store.with(|mut access| get_ctx(access.data_mut()).host_initiations.clone());
         // A claim made by the guest runs in an owned task for the reason a start does; see
         // [`Self::start_access_with_options`]. Cutoff-enabled bodies retain it outside the Store.

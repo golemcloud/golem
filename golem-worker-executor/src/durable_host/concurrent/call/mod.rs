@@ -823,20 +823,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     pub(crate) fn close_span_on_cancellation(&mut self, span_id: SpanId) {
         self.cancellation_span_id = Some(span_id);
     }
-
-    fn ensure_accessor_terminal_supported(
-        &self,
-        operation: &str,
-    ) -> Result<(), WorkerExecutorError> {
-        if is_accessor_terminal_supported_function_type(self.retry.function_type()) {
-            Ok(())
-        } else {
-            Err(WorkerExecutorError::runtime(format!(
-                "{operation} supports only ReadLocal/WriteLocal/ReadRemote/WriteRemote durable calls, got {:?}",
-                self.retry.function_type()
-            )))
-        }
-    }
 }
 
 /// The recorded response payload a replayed delivery decodes.
@@ -911,21 +897,6 @@ async fn download_recorded_request(
 
 #[cfg(test)]
 mod response_encoding_tests;
-
-fn is_accessor_supported_function_type(function_type: &DurableFunctionType) -> bool {
-    matches!(
-        function_type,
-        DurableFunctionType::ReadLocal
-            | DurableFunctionType::WriteLocal
-            | DurableFunctionType::ReadRemote
-            | DurableFunctionType::WriteRemote
-    )
-}
-
-fn is_accessor_terminal_supported_function_type(function_type: &DurableFunctionType) -> bool {
-    is_accessor_supported_function_type(function_type)
-        || matches!(function_type, DurableFunctionType::WriteRemote)
-}
 
 #[cfg(test)]
 mod tests;

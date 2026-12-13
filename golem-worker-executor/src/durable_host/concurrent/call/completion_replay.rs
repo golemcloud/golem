@@ -193,7 +193,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        self.ensure_accessor_terminal_supported("replay_access")?;
         self.reproduce_refusal_for_claimed_start(&mut AccessorContext::new(store, get_ctx))
             .await?;
         let function_type = self.retry.function_type().clone();
@@ -447,7 +446,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        self.ensure_accessor_terminal_supported("replay_reconstruction_access")?;
         let function_type = self.retry.function_type().clone();
         let (replay_state, oplog, completion_marker_recorder) = store.with(|mut access| {
             let ctx = get_ctx(access.data_mut());
@@ -556,7 +554,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         replay_state: ReplayState,
         oplog: Arc<dyn Oplog>,
     ) -> Result<(Pair::Resp, bool), WorkerExecutorError> {
-        self.ensure_accessor_terminal_supported("resolve_completed_reconstruction")?;
         let (replay, pending_call) = self.take_replay_call()?.begin_resolution();
         let outcome = replay_state.await_resolution_outcome(replay).await?;
         match classify_replay_resolution(outcome) {
@@ -649,7 +646,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         access: &mut impl DurableContext<Ctx>,
         destination: AccessResultDestination,
     ) -> Result<DeferredCallReplayOutcome<Pair, P>, WorkerExecutorError> {
-        self.ensure_accessor_terminal_supported("replay_access_deferred")?;
         self.reproduce_refusal_for_claimed_start(access).await?;
         let function_type = self.retry.function_type().clone();
         let (replay_state, oplog, completion_marker_recorder) = access.with_ctx(|ctx| {
