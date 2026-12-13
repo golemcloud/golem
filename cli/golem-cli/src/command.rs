@@ -1969,8 +1969,9 @@ pub mod worker {
         },
         /// Simulates a crash on an agent for testing purposes.
         ///
-        /// The agent starts recovering and resuming immediately. Use `-Y/--yes` to skip the
-        /// interactive confirmation.
+        /// A durable agent recovers from its oplog and continues its running invocation. An
+        /// ephemeral agent cannot recover, so the invocation that it runs fails. Use `-Y/--yes` to
+        /// skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_SIMULATE_CRASH)]
         SimulateCrash {
             #[command(flatten)]

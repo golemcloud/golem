@@ -11,7 +11,7 @@ The `<AGENT_ID>` format depends on the agent's language — refer to the languag
 
 ## `agent simulate-crash` — Simulate a Crash
 
-Simulates a crash on an agent for testing purposes. The agent starts recovering and resuming immediately by replaying its operation log.
+Simulates a crash on an agent for testing purposes. A durable agent recovers at once by replaying its operation log and continues its running invocation. An ephemeral agent cannot recover, so the invocation that it runs fails.
 
 This is useful for verifying that an agent's durable state is correctly persisted and that it can recover from unexpected failures without data loss.
 
@@ -24,8 +24,10 @@ Simulating a crash asks for interactive confirmation; pass `--yes` (`-Y`) when r
 ### What Happens
 
 1. The agent's execution is interrupted (simulating a process crash)
-2. The agent immediately begins recovery by replaying its operation log
-3. Once recovery completes, the agent resumes normal operation
+2. A durable agent immediately begins recovery by replaying its operation log
+3. Once recovery completes, the durable agent resumes normal operation
+
+For an ephemeral agent, the invocation that it runs fails instead, because an ephemeral agent cannot restart in process.
 
 > **Replay is slow? Don't try to skip oplog writes.** Durable agents always write to the oplog by design — there is no way to opt out of persistence for a durable agent. If recovery is slow because the oplog has grown large (long-running agents, frequent state changes, heartbeats, polling loops, recurring tasks), the correct fix is **snapshot-based recovery**: enable periodic snapshotting so recovery starts from the latest snapshot instead of replaying the full history. See the language-specific `golem-custom-snapshot-*` skill.
 

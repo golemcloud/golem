@@ -352,7 +352,7 @@ pub const AGENT_RESUME: &str = "Examples:
   golem-cli agent resume 'staging/CounterAgent(\"my-counter\")'";
 
 pub const AGENT_SIMULATE_CRASH: &str = "Examples:
-  # Simulate a crash on an agent (it recovers automatically)
+  # Simulate a crash on an agent (a durable agent recovers automatically)
   golem-cli agent simulate-crash 'CounterAgent(\"my-counter\")'
 
   # Skip the interactive confirmation, for example in a script
