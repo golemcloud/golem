@@ -111,7 +111,7 @@ A page can end early when the server's scan budget ends the read, so a page with
 
 ### Text Output
 
-The text output shows the recorded output as `agent stream` shows it. It joins the writes of an invocation to stdout, and to stderr, into lines, and shows each line with the invocation that wrote it. Background work that an invocation left running keeps that invocation: a line that it writes after the invocation returned names that invocation, also while another invocation runs. `agent stream` shows each write with the invocation that runs at that moment, so a recorded line can name a different invocation than the live stdout of the same moment. A line shows when a write ends it, so it can show after output that the agent wrote later. A line that no write ends shows before an omitted entry and at the end of the read. With `--page`, the command joins only the writes of the page.
+The text output shows the recorded output as `agent stream` shows it. It joins the writes of an invocation to stdout, and to stderr, into lines, and shows each line with the invocation that wrote it. Background work that an invocation left running keeps that invocation: a line that it writes after the invocation returned names that invocation, also while another invocation runs or while none runs. `agent stream` shows each write with the invocation that runs at that moment, or with none, so a recorded line can name a different invocation than the live stdout of the same moment. A line shows when a write ends it, so it can show after output that the agent wrote later. A line that no write ends shows before an omitted entry and at the end of the read. With `--page`, the command joins only the writes of the page.
 
 ### Structured Output
 

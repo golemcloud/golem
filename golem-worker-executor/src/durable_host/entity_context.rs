@@ -349,11 +349,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// The writer anchor that a log line of this Store records next to
     /// [`Self::entity_parent_start_index`]: the [`Self::primary_invocation_anchor`] of code that
-    /// runs with an invocation ID. Code without one, such as a snapshot hook or agent-level work,
-    /// records none, although its entry keeps the start index of the invocation before it.
+    /// runs with an invocation ID, or of work of a closed invocation, which keeps that
+    /// invocation's numbering ([`Self::numbering_root`]) whichever entry the loop focuses. Other
+    /// code, such as a snapshot hook or agent-level work, records none, although its entry keeps
+    /// the start index of the invocation before it.
     pub(crate) fn log_invocation_anchor(&self) -> Option<OplogIndex> {
-        self.current_invocation_id()
-            .and_then(|_| self.primary_invocation_anchor())
+        let closed_writer = self
+            .state
+            .invocations
+            .closed_numbering(self.attribution.resolve())
+            .is_some();
+        (closed_writer || self.current_invocation_id().is_some())
+            .then(|| self.primary_invocation_anchor())
+            .flatten()
     }
 
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {

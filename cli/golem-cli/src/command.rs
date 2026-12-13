@@ -1911,8 +1911,9 @@ pub mod worker {
         /// recorded them, from the retained start of the oplog. The read never loads the agent,
         /// so it also reads an unloaded or failed agent. Use `agent stream` to follow the live
         /// output. Each entry names the invocation that wrote it: background work that an
-        /// invocation left running names that invocation, also when it writes while another
-        /// invocation runs and `agent stream` showed the write with the other one. Structured
+        /// invocation left running names that invocation, also when it writes after that
+        /// invocation ended and `agent stream` showed the write with another invocation or with
+        /// none. Structured
         /// formats emit one `agent.log` document per recorded write or log record; with
         /// `--page`, one `agent.log-page` document with one page of entries and the cursor of the
         /// next page. An entry larger than an oplog page holds is shown as omitted, with its

@@ -76,9 +76,10 @@ pub trait SharedTally {
     /// Spawns background work and returns at once. The background work waits on a local
     /// channel that only `wake_waiters` completes. Once woken, it does `action`: `set-policy`
     /// sets the named retry policy `woken`, `custom` runs a root custom durable invocation,
-    /// `http` sends a `POST` with a guest-written body to `url`, and `print` writes the line
-    /// `woken line` to stdout and completes the channels of `wake_until_woken_line`. Then it adds
-    /// 1 and commits the oplog.
+    /// `http` sends a `POST` with a guest-written body to `url`, `print` writes the line
+    /// `woken line` to stdout and completes the channels of `wake_until_woken_line`, and
+    /// `print-later` waits one second on a timer and then writes the line `late woken line` to
+    /// stdout. Then it adds 1 and commits the oplog.
     async fn leave_worker(&self, action: String, url: String) -> String;
 
     /// Completes the channels of the background work that `leave_waiter` left, and returns how
@@ -375,6 +376,10 @@ impl SharedTally for SharedTallyImpl {
                     for waiter in std::mem::take(&mut *woken_line_waiters.borrow_mut()) {
                         let _ = waiter.send(());
                     }
+                }
+                "print-later" => {
+                    golem_rust::wasip3::clocks::monotonic_clock::wait_for(1_000_000_000).await;
+                    println!("late woken line");
                 }
                 other => panic!("unknown action {other}"),
             }
