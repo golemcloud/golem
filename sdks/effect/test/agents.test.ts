@@ -70,6 +70,7 @@ describe("Agents — metadata", () => {
       AgentHostClient.of({
         getAgentType: (async () => undefined) as never,
         getAgentTypeByAgentId: (async () => undefined) as never,
+        lookupAgentId: (async () => undefined) as never,
         getAllAgentTypes: (async () => []) as never,
         getSelfMetadata: async () => {
           throw new Error("nope")

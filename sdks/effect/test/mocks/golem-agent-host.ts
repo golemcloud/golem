@@ -15,7 +15,7 @@ export const getAgentTypeByAgentId = (_agentId: any): any => registered[0]
 
 let lookupAgentIdImpl: (agentTypeName: string, input: any) => any = () => undefined
 
-export const lookupAgentId = (agentTypeName: string, input: any): any =>
+export const lookupAgentId = async (agentTypeName: string, input: any): Promise<any> =>
   lookupAgentIdImpl(agentTypeName, input)
 
 export const __setLookupAgentIdImpl = (fn: (agentTypeName: string, input: any) => any): void => {
