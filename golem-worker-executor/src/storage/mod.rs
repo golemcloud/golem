@@ -15,3 +15,13 @@
 pub mod indexed;
 pub mod keyvalue;
 pub mod scheduler;
+
+use std::time::Duration;
+
+/// The number of databases that one multi-SQLite storage keeps open. Each SQLite connection runs
+/// on its own OS thread, so this bound, and not the number of agents, limits the threads of the
+/// storage.
+const MULTI_SQLITE_MAX_OPEN_DATABASES: usize = 64;
+
+/// A multi-SQLite storage closes a database that had no access for this duration.
+const MULTI_SQLITE_IDLE_DATABASE_TTL: Duration = Duration::from_secs(60);

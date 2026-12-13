@@ -16,6 +16,7 @@ use crate::storage::keyvalue::sqlite::SqliteKeyValueStorage;
 use crate::storage::keyvalue::{
     KeyValueStorage, KeyValueStorageError, KeyValueStorageNamespace, run_expiry_sweep_loop,
 };
+use crate::storage::{MULTI_SQLITE_IDLE_DATABASE_TTL, MULTI_SQLITE_MAX_OPEN_DATABASES};
 use async_trait::async_trait;
 use bytes::Bytes;
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
@@ -45,10 +46,10 @@ impl MultiSqliteKeyValueStorage {
         }
         Self {
             cache: Cache::new(
-                Some(1024),
+                Some(MULTI_SQLITE_MAX_OPEN_DATABASES),
                 FullCacheEvictionMode::LeastRecentlyUsed(1),
                 BackgroundEvictionMode::OlderThan {
-                    ttl: Duration::from_secs(21600),
+                    ttl: MULTI_SQLITE_IDLE_DATABASE_TTL,
                     period: Duration::from_secs(60),
                 },
                 "multi-sqlite-kvs",
