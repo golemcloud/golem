@@ -41,7 +41,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     DurableStreamSegmentReadRequest, ExportStreamControlResult, ForkWorkerRequest,
     InterruptWorkerRequest, ProcessOplogEntriesRequest, ReadStreamSlotRequest,
     ReadStreamSlotSuccess, ResolveRevertLastInvocationsRequest, ResumeWorkerRequest,
-    RevertWorkerRequest, SearchOplogResponse, UpdateWorkerRequest,
+    RevertWorkerRequest, SearchOplogResponse, SimulateCrashRequest, UpdateWorkerRequest,
 };
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::RetryConfig;
@@ -713,13 +713,22 @@ pub trait WorkerClient: Send + Sync {
         auth_ctx: AuthCtx,
     ) -> WorkerResult<bool>;
 
+    /// Interrupts the agent as Golem's own work. No caller asks for it.
     async fn interrupt(
         &self,
         agent_id: &AgentId,
-        recover_immediately: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
-        requester: Option<Caller>,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<()>;
+
+    /// Simulates a crash of the agent, with `requester` as the requester of its `SimulatedCrash`.
+    async fn simulate_crash(
+        &self,
+        agent_id: &AgentId,
+        environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -1692,10 +1701,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
     async fn interrupt(
         &self,
         agent_id: &AgentId,
-        recover_immediately: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
-        requester: Option<Caller>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -1707,11 +1714,9 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                 Box::pin(
                     worker_executor_client.interrupt_worker(InterruptWorkerRequest {
                         agent_id: Some(agent_id.into()),
-                        recover_immediately,
                         environment_id: Some(environment_id.into()),
                         expected_fingerprint: Some(expected_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        caller: requester.clone().map(Into::into),
                     }),
                 )
             },
@@ -1724,6 +1729,44 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         Some(workerexecutor::v1::interrupt_worker_response::Result::Failure(err)),
                 } => Err(err.into()),
                 workerexecutor::v1::InterruptWorkerResponse { .. } => Err("Empty response".into()),
+            },
+            WorkerServiceError::InternalCallError,
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    async fn simulate_crash(
+        &self,
+        agent_id: &AgentId,
+        environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
+        requester: Caller,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<()> {
+        let agent_id = *agent_id;
+        self.call_worker_executor(
+            agent_id,
+            "simulate_crash",
+            move |worker_executor_client| {
+                let agent_id = agent_id;
+                Box::pin(worker_executor_client.simulate_crash(SimulateCrashRequest {
+                    agent_id: Some(agent_id.into()),
+                    environment_id: Some(environment_id.into()),
+                    expected_fingerprint: Some(expected_fingerprint.0.into()),
+                    auth_ctx: Some(auth_ctx.clone().into()),
+                    caller: Some(requester.clone().into()),
+                }))
+            },
+            |response| match response.into_inner() {
+                workerexecutor::v1::SimulateCrashResponse {
+                    result: Some(workerexecutor::v1::simulate_crash_response::Result::Success(_)),
+                } => Ok(()),
+                workerexecutor::v1::SimulateCrashResponse {
+                    result: Some(workerexecutor::v1::simulate_crash_response::Result::Failure(err)),
+                } => Err(err.into()),
+                workerexecutor::v1::SimulateCrashResponse { .. } => Err("Empty response".into()),
             },
             WorkerServiceError::InternalCallError,
         )
@@ -4643,6 +4686,7 @@ mod rejection_mapping_tests {
         delete_sharding_error: bool,
         cancel_requests: Arc<std::sync::Mutex<Vec<CancelInvocationRequest>>>,
         interrupt_requests: Arc<std::sync::Mutex<Vec<InterruptWorkerRequest>>>,
+        simulate_crash_requests: Arc<std::sync::Mutex<Vec<SimulateCrashRequest>>>,
         handle_requests: Arc<std::sync::Mutex<Vec<InvocationHandleRequest>>>,
         handle_responses: Arc<
             std::sync::Mutex<std::collections::VecDeque<Result<InvocationHandleResponse, Status>>>,
@@ -4814,6 +4858,22 @@ mod rejection_mapping_tests {
             Ok(Response::new(InterruptWorkerResponse {
                 result: Some(
                     golem_api_grpc::proto::golem::workerexecutor::v1::interrupt_worker_response::Result::Success(
+                        Default::default(),
+                    ),
+                ),
+            }))
+        }
+        async fn simulate_crash(
+            &self,
+            request: Request<SimulateCrashRequest>,
+        ) -> Result<Response<SimulateCrashResponse>, Status> {
+            self.simulate_crash_requests
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            Ok(Response::new(SimulateCrashResponse {
+                result: Some(
+                    golem_api_grpc::proto::golem::workerexecutor::v1::simulate_crash_response::Result::Success(
                         Default::default(),
                     ),
                 ),
@@ -6104,24 +6164,35 @@ mod rejection_mapping_tests {
     /// the worker service's own work, which has no requester, sends none.
     #[test]
     #[test_r::timeout("30s")]
-    async fn interrupt_and_cancel_requests_carry_exactly_their_requester() {
+    async fn controls_reach_the_executor_call_of_their_kind_with_exactly_their_requester() {
         let executor = RejectingExecutor::default();
         let interrupts = executor.interrupt_requests.clone();
+        let crashes = executor.simulate_crash_requests.clone();
         let cancels = executor.cancel_requests.clone();
         let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
         let requester = Caller::anonymous();
+        let fingerprint = || golem_common::model::AgentFingerprint(uuid::Uuid::new_v4());
+
+        client
+            .interrupt(
+                &agent_id,
+                EnvironmentId::new(),
+                fingerprint(),
+                AuthCtx::system(),
+            )
+            .await
+            .unwrap();
+        client
+            .simulate_crash(
+                &agent_id,
+                EnvironmentId::new(),
+                fingerprint(),
+                requester.clone(),
+                AuthCtx::system(),
+            )
+            .await
+            .unwrap();
         for sent in [Some(requester.clone()), None] {
-            client
-                .interrupt(
-                    &agent_id,
-                    false,
-                    EnvironmentId::new(),
-                    golem_common::model::AgentFingerprint(uuid::Uuid::new_v4()),
-                    sent.clone(),
-                    AuthCtx::system(),
-                )
-                .await
-                .unwrap();
             client
                 .cancel_invocation(
                     &agent_id,
@@ -6134,18 +6205,19 @@ mod rejection_mapping_tests {
                 .await
                 .unwrap();
         }
+
         let decoded = |caller: Option<golem_api_grpc::proto::golem::component::Caller>| {
             caller.map(|caller| Caller::try_from(caller).expect("a decodable caller"))
         };
-        let expected = vec![Some(requester), None];
+        assert_eq!(interrupts.lock().unwrap().len(), 1);
         assert_eq!(
-            interrupts
+            crashes
                 .lock()
                 .unwrap()
                 .iter()
                 .map(|request| decoded(request.caller.clone()))
                 .collect::<Vec<_>>(),
-            expected
+            vec![Some(requester.clone())]
         );
         assert_eq!(
             cancels
@@ -6154,7 +6226,7 @@ mod rejection_mapping_tests {
                 .iter()
                 .map(|request| decoded(request.caller.clone()))
                 .collect::<Vec<_>>(),
-            expected
+            vec![Some(requester), None]
         );
     }
 

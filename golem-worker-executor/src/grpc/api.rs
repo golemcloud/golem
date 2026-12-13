@@ -275,6 +275,45 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
     }
 
+    async fn simulate_crash(
+        &self,
+        request: Request<golem::workerexecutor::v1::SimulateCrashRequest>,
+    ) -> Result<Response<golem::workerexecutor::v1::SimulateCrashResponse>, Status> {
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "simulate_crash",
+            agent_id = proto_agent_id_string(&request.agent_id),
+        );
+
+        match self
+            .simulate_crash_internal(request)
+            .instrument(record.span.clone())
+            .await
+        {
+            Ok(_) => record.succeed(Ok(Response::new(
+                golem::workerexecutor::v1::SimulateCrashResponse {
+                    result: Some(
+                        golem::workerexecutor::v1::simulate_crash_response::Result::Success(
+                            golem_schema::proto::golem::common::Empty {},
+                        ),
+                    ),
+                },
+            ))),
+            Err(mut err) => record.fail(
+                Ok(Response::new(
+                    golem::workerexecutor::v1::SimulateCrashResponse {
+                        result: Some(
+                            golem::workerexecutor::v1::simulate_crash_response::Result::Failure(
+                                err.clone().into(),
+                            ),
+                        ),
+                    },
+                )),
+                &mut err,
+            ),
+        }
+    }
+
     async fn revoke_shards(
         &self,
         request: Request<golem::workerexecutor::v1::RevokeShardsRequest>,

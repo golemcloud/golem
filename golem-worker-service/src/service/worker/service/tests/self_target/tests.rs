@@ -60,7 +60,7 @@ impl Control {
     fn effect(self) -> &'static str {
         match self {
             Control::Delete => "delete",
-            Control::SimulateCrash => "interrupt",
+            Control::SimulateCrash => "simulate-crash",
             _ => "revert",
         }
     }
@@ -360,7 +360,7 @@ async fn a_simulated_crash_for_an_invocation_gives_its_caller_as_the_requester()
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         take_control_requesters(&harness),
-        vec![("interrupt", caller)]
+        vec![("simulate-crash", caller)]
     );
 }
 

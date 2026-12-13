@@ -384,9 +384,7 @@ async fn an_internal_interrupt_names_no_requester(
         .interrupt_worker(InterruptWorkerRequest {
             agent_id: Some(worker_id.agent_id.into()),
             environment_id: Some(worker_id.environment_id.into()),
-            recover_immediately: false,
             auth_ctx: Some(AuthCtx::System.into()),
-            caller: None,
             expected_fingerprint: None,
         })
         .await?
@@ -447,7 +445,7 @@ async fn a_simulated_crash_without_a_caller_is_refused(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        InterruptWorkerRequest, interrupt_worker_response,
+        SimulateCrashRequest, simulate_crash_response,
     };
     use golem_service_base::error::worker_executor::WorkerExecutorError;
     use golem_service_base::model::auth::AuthCtx;
@@ -464,17 +462,16 @@ async fn a_simulated_crash_without_a_caller_is_refused(
             let response = executor
                 .client
                 .clone()
-                .interrupt_worker(InterruptWorkerRequest {
+                .simulate_crash(SimulateCrashRequest {
                     agent_id: Some(worker_id.agent_id.into()),
                     environment_id: Some(worker_id.environment_id.into()),
-                    recover_immediately: true,
                     auth_ctx: Some(AuthCtx::System.into()),
                     caller: None,
                     expected_fingerprint: None,
                 })
                 .await?
                 .into_inner();
-            let Some(interrupt_worker_response::Result::Failure(failure)) = response.result else {
+            let Some(simulate_crash_response::Result::Failure(failure)) = response.result else {
                 anyhow::bail!("a simulated crash without a caller was accepted: {response:?}");
             };
             let error = WorkerExecutorError::try_from(failure).map_err(anyhow::Error::msg)?;

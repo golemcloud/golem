@@ -2114,10 +2114,8 @@ impl WorkerService {
         self.worker_client
             .interrupt(
                 &agent_id.agent_id,
-                false,
                 agent_id.environment_id,
                 existing.metadata.fingerprint,
-                None,
                 AuthCtx::System,
             )
             .await?;
@@ -2151,12 +2149,11 @@ impl WorkerService {
             .await?;
 
         self.worker_client
-            .interrupt(
+            .simulate_crash(
                 &agent_id.agent_id,
-                true,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
-                Some(agent.requester),
+                agent.requester,
                 auth_ctx,
             )
             .await?;
@@ -7292,25 +7289,29 @@ mod tests {
         async fn interrupt(
             &self,
             _: &AgentId,
-            recover_immediately: bool,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
-            requester: Option<Caller>,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
-            let effect = if recover_immediately {
-                "simulate-crash"
-            } else {
-                "interrupt"
-            };
-            self.effects.lock().unwrap().push(effect);
-            if let Some(requester) = requester {
-                self.control_requesters
-                    .lock()
-                    .unwrap()
-                    .push((effect, requester));
-            }
+            self.effects.lock().unwrap().push("interrupt");
+            Ok(())
+        }
+
+        async fn simulate_crash(
+            &self,
+            _: &AgentId,
+            _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
+            requester: Caller,
+            _: AuthCtx,
+        ) -> WorkerResult<()> {
+            assert_eq!(expected_fingerprint, self.fingerprint);
+            self.effects.lock().unwrap().push("simulate-crash");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("simulate-crash", requester));
             Ok(())
         }
 

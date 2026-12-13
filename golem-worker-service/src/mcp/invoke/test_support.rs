@@ -632,10 +632,19 @@ impl WorkerClient for RecordingWorkerClient {
     async fn interrupt(
         &self,
         _: &AgentId,
-        _: bool,
         _: EnvironmentId,
         _: AgentFingerprint,
-        _: Option<Caller>,
+        _: AuthCtx,
+    ) -> WorkerResult<()> {
+        unimplemented!()
+    }
+
+    async fn simulate_crash(
+        &self,
+        _: &AgentId,
+        _: EnvironmentId,
+        _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
