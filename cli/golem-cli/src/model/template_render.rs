@@ -177,15 +177,25 @@ impl<C: Serialize> TemplateRender<C> for app_raw::GenerateQuickJSCrate {
         Ok(app_raw::GenerateQuickJSCrate {
             generate_quickjs_crate: self.generate_quickjs_crate.render(env, ctx)?,
             wit: self.wit.render(env, ctx)?,
-            js_modules: HashMap::from_iter(
-                self.js_modules
-                    .iter()
-                    .map(|(k, v)| {
-                        k.render(env, ctx)
-                            .and_then(|k| v.render(env, ctx).map(|v| (k, v)))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
+            js_modules: {
+                let mut sources = self.js_modules.iter().collect::<Vec<_>>();
+                sources.sort();
+                let mut rendered = HashMap::with_capacity(sources.len());
+                let mut rendered_from = HashMap::<String, &String>::with_capacity(sources.len());
+                for (key, value) in sources {
+                    let name = key.render(env, ctx)?;
+                    if let Some(previous) = rendered_from.insert(name.clone(), key) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidOperation,
+                            format!(
+                                "jsModules keys '{previous}' and '{key}' both render to module name '{name}'"
+                            ),
+                        ));
+                    }
+                    rendered.insert(name, value.render(env, ctx)?);
+                }
+                rendered
+            },
             world: self.world.render(env, ctx)?,
         })
     }

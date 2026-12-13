@@ -7416,10 +7416,12 @@ mod test {
         let component_name = parse_component_name("app:main");
         let component = app.component(&component_name);
         let app_root = fs::path_to_str(app.app_root_dir()).unwrap();
+        let golem_temp_dir = app.app_root_dir().join(super::TEMP_DIR);
+        let golem_temp = fs::path_to_str(&golem_temp_dir).unwrap();
 
         assert_eq!(
             component.custom_commands()["copy"][0].command,
-            format!("cp \"{app_root}/golem-temp/app_main.wasm\" \"{app_root}/out.wasm\"")
+            format!("cp \"{golem_temp}/app_main.wasm\" \"{app_root}/out.wasm\"")
         );
         let shell = &component.custom_commands()["shell"][0];
         assert_eq!(shell.command, r#"sh -c 'printf "%s" "${#NAME}"'"#);
@@ -7485,6 +7487,34 @@ mod test {
             errors.iter().any(|error| error
                 .contains("Failed to render clean from template:tpl:common")
                 && error.contains("unknownVariable")),
+            "unexpected errors: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_colliding_rendered_js_module_names_are_rejected() {
+        let errors = load_app_errors(indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+
+            components:
+              app:main:
+                componentWasm: main.wasm
+                build:
+                  - generateQuickjsCrate: crate
+                    wit: wit
+                    jsModules:
+                      entry: first.js
+                      "{{ 'entry' }}": second.js
+        "# });
+
+        assert!(
+            errors.iter().any(|error| error.contains(
+                "Failed to render build from component:app:main:common: invalid operation: jsModules keys 'entry' and '{{ 'entry' }}' both render to module name 'entry'"
+            )),
             "unexpected errors: {errors:?}"
         );
     }
