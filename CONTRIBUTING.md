@@ -184,8 +184,8 @@ The report reads Git, the WIT mirror rules and locked offline Cargo metadata. It
 To find test components, run a trusted test binary separately. Discovery runs registration and test generators, so use the same checkout, features and environment as the test run. Choose a new absolute file path each time. For example:
 
 ```shell
-cargo test -p golem-worker-executor-tests --test integration -- --discover-to "$PWD/selection.json" auto_update_on_idle_after_manual_update
-cargo make affected --discovery selection.json
+cargo test -p golem-worker-executor-tests --test integration -- --discover-to "$PWD/target/selection.json" auto_update_on_idle_after_manual_update
+cargo make affected --discovery target/selection.json
 ```
 
 Omit the filter to find candidate tests for changed inputs in that binary. Then discover again with the filters you intend to run. The report only knows declared dependencies. A present export can be stale. Build the suggested apps separately, keep any manifest migrations, and run the selected tests without `--discover-to`.

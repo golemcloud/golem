@@ -37,8 +37,8 @@ export function discoveryReport(paths: readonly string[], file?: string, root = 
   if (!file) {
     return [
       "No compiled test selection. Run a trusted harness separately (registration and generators run):",
-      "  cargo test -p golem-worker-executor-tests --test integration -- --discover-to \"$PWD/selection.json\" FILTER",
-      "Use a fresh absolute destination. Omit FILTER for reverse candidates. Then run cargo make affected --discovery selection.json."
+      "  cargo test -p golem-worker-executor-tests --test integration -- --discover-to \"$PWD/target/selection.json\" FILTER",
+      "Use a fresh absolute destination. Omit FILTER for reverse candidates. Then run cargo make affected --discovery target/selection.json."
     ].join("\n")
   }
   const data: Discovery = JSON.parse(readFileSync(file, "utf8"))
