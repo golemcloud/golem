@@ -300,7 +300,9 @@ export async function invokeMonomorphicToolMiddleware(
 
 export async function invokeUniversalToolMiddleware(
   source: UniversalToolMiddlewareSource,
-  invocation: UniversalToolMiddlewareInvocation & { readonly parameters: WireTypedSchemaValue },
+  invocation: UniversalToolMiddlewareInvocation & {
+    readonly parameters: WireTypedSchemaValue;
+  },
   raw: RawUnderlyingTool,
 ): Promise<WireInvocationResult> {
   try {
@@ -314,18 +316,22 @@ export async function invokeUniversalToolMiddleware(
           throw new ToolInvokeError({ tag: 'invalid-input', val: errorMessage(error) });
         }
         return source.invoke(
-          stdin === undefined
-            ? invocation
-            : {
-                toolName: invocation.toolName,
-                toolMetadata: invocation.toolMetadata,
-                commandPath: invocation.commandPath,
-                input: invocation.input,
-                stdin,
-                stdout: invocation.stdout,
-                stderr: invocation.stderr,
-                principal: invocation.principal,
-              },
+          {
+            toolName: invocation.toolName,
+            toolMetadata: invocation.toolMetadata,
+            get functionName() {
+              return invocation.toolName;
+            },
+            get functionMetadata() {
+              return invocation.toolMetadata;
+            },
+            commandPath: invocation.commandPath,
+            input: invocation.input,
+            stdin,
+            stdout: invocation.stdout,
+            stderr: invocation.stderr,
+            principal: invocation.principal,
+          },
           {
             underlying,
             parameters: decodeMiddlewareParameters(

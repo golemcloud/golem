@@ -17,6 +17,42 @@ import './schema/valibot';
 import './schema/arktype';
 import './schema/effect';
 
+export {
+  toolDefinition as functionDefinition,
+  universalToolMiddleware as universalFunctionMiddleware,
+  ToolInvokeError as FunctionInvokeError,
+} from './tool';
+export type {
+  ImplementedToolMiddleware as ImplementedFunctionMiddleware,
+  ToolBodyModel as FunctionBodyModel,
+  ToolClient as FunctionClient,
+  ToolClientErrors as FunctionClientErrors,
+  ToolClientMethod as FunctionClientMethod,
+  ToolCommandModel as FunctionCommandModel,
+  ToolCommandModelOf as FunctionCommandModelOf,
+  ToolConstraint as FunctionConstraint,
+  ToolDefinition as FunctionDefinition,
+  ToolErr as FunctionErr,
+  ToolHelpError as FunctionHelpError,
+  ToolHelpResult as FunctionHelpResult,
+  ToolInvokeErrorCause as FunctionInvokeErrorCause,
+  ToolMiddlewareHandler as FunctionMiddlewareHandler,
+  ToolMiddlewareImplementation as FunctionMiddlewareImplementation,
+  ToolMiddlewareInvocationContext as FunctionMiddlewareInvocationContext,
+  ToolMiddlewareOptions as FunctionMiddlewareOptions,
+  ToolOk as FunctionOk,
+  ToolSubtreeModel as FunctionSubtreeModel,
+  ToolUnderlying as FunctionUnderlying,
+  ToolUnderlyingErrors as FunctionUnderlyingErrors,
+  UniversalToolMiddlewareContext as UniversalFunctionMiddlewareContext,
+  UniversalToolMiddlewareInvocation as UniversalFunctionMiddlewareInvocation,
+  UniversalToolMiddlewareInvocationView as UniversalFunctionMiddlewareInvocationView,
+  UniversalToolMiddlewareInvoke as UniversalFunctionMiddlewareInvoke,
+  UniversalToolMiddlewareOptions as UniversalFunctionMiddlewareOptions,
+  UniversalToolUnderlying as UniversalFunctionUnderlying,
+  UniversalToolUnderlyingInvoke as UniversalFunctionUnderlyingInvoke,
+} from './tool';
+
 export type { Principal } from './principal';
 export type { StandardSchemaV1 } from './schema/standardSchema';
 export { Bytes, KeyValue, Path, Quantity, s } from './schema/markers';
@@ -79,6 +115,7 @@ export type {
   ToolUnderlyingErrors,
   UniversalToolMiddlewareContext,
   UniversalToolMiddlewareInvocation,
+  UniversalToolMiddlewareInvocationView,
   UniversalToolMiddlewareInvoke,
   UniversalToolMiddlewareOptions,
   UniversalToolUnderlying,

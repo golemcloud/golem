@@ -1062,6 +1062,9 @@ export function registerAgentInitiator(
             {
               id: idRecord as never,
               agentId: resolved.val.agentId,
+              get actorId() {
+                return resolved.val.agentId;
+              },
               principal: sdkPrincipal,
               phantomId,
               config,
@@ -1082,6 +1085,9 @@ export function registerAgentInitiator(
             state = await load(bytes, {
               id: idRecord as never,
               agentId: resolved.val.agentId,
+              get actorId() {
+                return resolved.val.agentId;
+              },
               principal: sdkPrincipal,
               phantomId,
               config,

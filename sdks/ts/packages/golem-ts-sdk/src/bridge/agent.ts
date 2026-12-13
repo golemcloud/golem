@@ -229,6 +229,7 @@ function returnUnsentWitResources(tree: SchemaValueTree): void {
 
 export interface RemoteAgentHandle<Value = SchemaValue> {
   readonly agentId: string;
+  readonly actorId: string;
   /**
    * Invoke `method` and await its result. A `scopeCard` is borrowed for the
    * call: the callee holds its authority until the invocation ends, and the
@@ -424,6 +425,9 @@ function remoteTransport<Value>(
   };
   return {
     agentId,
+    get actorId() {
+      return this.agentId;
+    },
     invokeAndAwait: async (method, params, signal, scopeCard) =>
       (await awaitInvocation(method, params, signal, scopeCard)).value,
     invokeAndAwaitWithMetadata: awaitInvocation,

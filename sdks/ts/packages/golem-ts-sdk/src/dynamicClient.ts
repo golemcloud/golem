@@ -21,6 +21,7 @@ export interface DynamicInvocation<T> {
 
 export interface DynamicAgentClientSurface {
   readonly agentId: ParsedAgentId;
+  readonly actorId: ParsedAgentId;
   method(name: string): DynamicAgentMethodSurface;
 }
 
@@ -39,6 +40,10 @@ export interface DynamicAgentMethodSurface {
 export class DynamicAgentClient implements DynamicAgentClientSurface {
   readonly agentId: ParsedAgentId;
   private readonly remote: RemoteAgentHandle;
+
+  get actorId(): ParsedAgentId {
+    return this.agentId;
+  }
 
   constructor(agentId: ParsedAgentId) {
     this.agentId = agentId;

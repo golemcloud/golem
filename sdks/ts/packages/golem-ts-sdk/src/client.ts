@@ -157,6 +157,7 @@ export type RemoteClient<
 export interface PhantomClientDetails<Methods extends MethodsRecord> {
   readonly client: RemoteClient<Methods>;
   readonly agentId: ParsedAgentId;
+  readonly actorId: ParsedAgentId;
   readonly phantomId: Uuid;
 }
 
@@ -672,6 +673,7 @@ export function buildAgentClientSurface<
   agentId: Mode extends 'ephemeral'
     ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
     : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId;
+  actorId: FullAgentClientDefinition<Id, Methods, Config, Mode>['agentId'];
   [bindAgentClient](
     agentId: ParsedAgentId,
     config?: ConfigOverrides<Config>,
@@ -721,9 +723,13 @@ export function buildAgentClientSurface<
       return createClient(id, undefined, config, options) as RemoteClient<Methods, 'ephemeral'>;
     }
     const phantomId = Uuid.generate();
+    const agentId = createAgentId(id, phantomId);
     return {
       client: createClient(id, phantomId, config, options) as RemoteClient<Methods>,
-      agentId: createAgentId(id, phantomId),
+      agentId,
+      get actorId() {
+        return agentId;
+      },
       phantomId,
     };
   };
@@ -752,6 +758,9 @@ export function buildAgentClientSurface<
     agentId: createAgentId as Mode extends 'ephemeral'
       ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
       : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId,
+    get actorId() {
+      return this.agentId;
+    },
     [bindAgentClient](agentId, config, options) {
       const entries = config
         ? encodeConfigOverrides(configDecls, config as Record<string, unknown>)

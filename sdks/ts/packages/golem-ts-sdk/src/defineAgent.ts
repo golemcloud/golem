@@ -165,6 +165,7 @@ export interface SnapshotRestoreContext<
   Config extends ConfigSpec = {},
 > extends InitContext<Id, Config> {
   readonly agentId: ParsedAgentId;
+  readonly actorId: ParsedAgentId;
 }
 
 export type AgentImplementation<
@@ -249,6 +250,7 @@ export interface FullAgentClientDefinition<
   readonly agentId: Mode extends 'ephemeral'
     ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
     : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId;
+  readonly actorId: FullAgentClientDefinition<Id, Methods, Config, Mode>['agentId'];
   /** A client factory compiled from this definition's local schemas. */
   readonly client: FullAgentClientFactory<Id, Methods, Config, Mode>;
   [bindAgentClient](
@@ -490,6 +492,9 @@ export function defineAgent<
   return {
     ...clientDefinition,
     get agentId() {
+      return getSurface().agentId;
+    },
+    get actorId() {
       return getSurface().agentId;
     },
     get client() {

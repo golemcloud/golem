@@ -163,6 +163,33 @@ impl TypeScriptToolBridgeGenerator {
         let mut types = TsWriter::new();
         self.inner.generate_ts_type_definitions(&mut types)?;
         body.push_str(&types.finish_string());
+        let mut used = ParameterNaming::new();
+        used.reserve_many(["protocol", "ToolInputStream", EFFECT_RESULT_ALIAS]);
+        for client in self.clients.values() {
+            used.reserve(&client.class_name);
+        }
+        used.reserve_many(self.error_names.values().cloned());
+        for (_, name) in self.inner.type_naming.types() {
+            used.reserve(name.to_string());
+            used.reserve(format!("encode{name}"));
+            used.reserve(format!("decode{name}"));
+        }
+        used.reserve(self.schema_graphs.borrow().name());
+        for (index, old_name) in self
+            .clients
+            .iter()
+            .map(|(index, client)| (*index, &client.class_name))
+            .chain(self.error_names.iter().map(|(index, name)| (*index, name)))
+        {
+            let stem = std::iter::once(self.tool_name.clone())
+                .chain(command_path(&self.tool, index)?)
+                .map(|part| part.to_upper_camel_case())
+                .collect::<String>();
+            if stem.is_empty() || !stem.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                let synonym = used.fresh(old_name.replacen("Tool", "Function", 1));
+                body.push_str(&format!("export {{ {old_name} as {synonym} }};\n"));
+            }
+        }
         let schema_graphs = self.schema_graphs.borrow().definitions();
         if !schema_graphs.is_empty() {
             out.push('\n');
@@ -859,6 +886,70 @@ mod tests {
             },
             schema: SchemaGraph::empty(),
         }
+    }
+
+    #[test]
+    fn fallback_function_names_alias_the_existing_generated_clients() {
+        let mut tool = presented_tool();
+        tool.commands.nodes[0].name = "123".to_string();
+        let mut generator =
+            TypeScriptToolBridgeGenerator::new(tool, Utf8Path::new("unused"), true).unwrap();
+        let source = generator.source().unwrap();
+        assert!(source.contains("export class Tool123Client"), "{source}");
+        assert!(
+            source.contains("export { Tool123Client as Function123Client };"),
+            "{source}"
+        );
+        let source =
+            TypeScriptToolBridgeGenerator::new(presented_tool(), Utf8Path::new("unused"), true)
+                .unwrap()
+                .source()
+                .unwrap();
+        assert!(!source.contains(" as Function"), "{source}");
+    }
+
+    #[test]
+    fn actor_id_getters_preserve_preexisting_method_names() {
+        use golem_common::model::agent::AgentMode;
+        use golem_common::schema::{AgentMethodSchema, InputSchema, OutputSchema};
+
+        let mut schema = synthetic_agent_type(&presented_tool(), "IdentityFixture").unwrap();
+        schema.mode = AgentMode::Durable;
+        schema.methods = ["actorId", "actorId1", "agentId"]
+            .into_iter()
+            .map(|name| AgentMethodSchema {
+                name: name.to_string(),
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::parameters(vec![]),
+                output_schema: OutputSchema::Unit,
+                http_endpoint: vec![],
+                read_only: None,
+            })
+            .collect();
+        let generator = TypeScriptBridgeGenerator::new_guest_with_extra_reserved_names(
+            schema,
+            Utf8Path::new("unused"),
+            true,
+            vec![],
+        )
+        .unwrap();
+        let mut writer = TsWriter::new();
+        generator.generate_guest_ts_class(&mut writer).unwrap();
+        let guest = writer.finish_string();
+        assert!(guest.contains("get agentId()"), "{guest}");
+        assert!(guest.contains("get actorId2()"), "{guest}");
+        assert!(guest.contains("readonly actorId:"), "{guest}");
+        assert!(guest.contains("readonly actorId1:"), "{guest}");
+        let mut writer = TsWriter::new();
+        generator.generate_ts_agent_id_getter(&mut writer);
+        generator
+            .generate_ts_remote_methods(&mut writer, "IdentityFixture")
+            .unwrap();
+        let external = writer.finish_string();
+        assert!(external.contains("get actorId2()"), "{external}");
+        assert!(external.contains("readonly actorId:"), "{external}");
+        assert!(external.contains("readonly actorId1:"), "{external}");
     }
 
     fn assert_presented_tool_package(target: &Utf8Path, effect: bool) {
