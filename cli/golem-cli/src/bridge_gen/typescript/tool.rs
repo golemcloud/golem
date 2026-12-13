@@ -77,7 +77,7 @@ impl TypeScriptToolBridgeGenerator {
             .context("tool command tree must contain a root command")?
             .name
             .clone();
-        let plan = ToolPlan::new(tool, "child out of bounds")?;
+        let plan = ToolPlan::new(tool, |_| anyhow!("child out of bounds"))?;
         let (clients, error_names, reserved) = collect_names(&plan);
         let synthetic = synthetic_agent_type(&plan, &tool_name)?;
         let inner = TypeScriptBridgeGenerator::new_guest_with_extra_reserved_names(

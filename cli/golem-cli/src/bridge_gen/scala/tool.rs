@@ -77,7 +77,7 @@ impl ScalaToolBridgeGenerator {
             .name()
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("tool command tree must contain a root command"))?;
-        let plan = ToolPlan::new(tool, "child command index out of bounds")?;
+        let plan = ToolPlan::new(tool, |_| anyhow!("child command index out of bounds"))?;
         let (clients, error_names, reserved) = collect_names(&plan, &tool_name);
         let mut synthetic = synthetic_agent_type(&plan, &tool_name)?;
         synthetic.type_name = golem_common::model::agent::AgentTypeName(rpc_tool_name.clone());
@@ -360,7 +360,7 @@ impl ScalaToolBridgeGenerator {
             None => "_root_.scala.None".to_string(),
         };
         let result_ty = self.result_type(body)?;
-        let path_expr = self.command_path_expr(command_index)?;
+        let path_expr = self.command_path_expr(command_index);
         let error_type = self.error_type_ref(command_index, body);
         let has_stdout = body.stdout.is_some();
         let has_stderr = body.stderr.is_some();
@@ -632,7 +632,7 @@ impl ScalaToolBridgeGenerator {
             .collect()
     }
 
-    fn command_path_expr(&self, command_index: usize) -> anyhow::Result<String> {
+    fn command_path_expr(&self, command_index: usize) -> String {
         let segments = self
             .plan
             .path(command_index)
@@ -640,7 +640,7 @@ impl ScalaToolBridgeGenerator {
             .skip(1)
             .map(|segment| scala_string_literal(segment))
             .collect::<Vec<_>>();
-        Ok(format!("{LIST}({})", segments.join(", ")))
+        format!("{LIST}({})", segments.join(", "))
     }
 
     fn client_package_segment(&self) -> String {

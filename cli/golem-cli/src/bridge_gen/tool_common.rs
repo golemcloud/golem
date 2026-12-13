@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{anyhow, bail};
 use golem_common::model::agent::{AgentMode, AgentTypeName, Snapshotting};
 use golem_common::schema::agent::{
     AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, InputSchema, NamedField,
@@ -47,7 +47,7 @@ pub(super) struct LeafFields {
 }
 
 impl ToolPlan {
-    pub fn new(tool: Tool, invalid_child: &'static str) -> anyhow::Result<Self> {
+    pub fn new(tool: Tool, invalid_child: impl Fn(usize) -> anyhow::Error) -> anyhow::Result<Self> {
         let mut plan = Self {
             commands: tool
                 .commands
@@ -60,7 +60,12 @@ impl ToolPlan {
         };
         let mut pending = vec![(0, None::<usize>)];
         while let Some((index, parent)) = pending.pop() {
-            let node = plan.tool.commands.nodes.get(index).context(invalid_child)?;
+            let node = plan
+                .tool
+                .commands
+                .nodes
+                .get(index)
+                .ok_or_else(|| invalid_child(index))?;
             if !plan.commands[index].path.is_empty() {
                 bail!("command node {index} visited more than once");
             }
@@ -148,8 +153,7 @@ impl ToolPlan {
         let mut remaining = Vec::new();
         for surface in self.tool.canonical_input_surfaces(index) {
             let field = resolve(surface)?;
-            if !provided.contains(&surface)
-                && !field_names(&field).iter().any(|name| names.contains(name))
+            if !provided.contains(&surface) && !field_names(&field).any(|name| names.contains(name))
             {
                 remaining.push(field);
             }
@@ -268,47 +272,21 @@ fn global_surfaces(tool: &Tool, command_index: usize) -> Vec<CanonicalSurfaceRef
         .collect()
 }
 
-pub(crate) fn command_path(tool: &Tool, command_index: usize) -> anyhow::Result<Vec<String>> {
-    fn visit(nodes: &[CommandNode], current: usize, target: usize, path: &mut Vec<String>) -> bool {
-        path.push(nodes[current].name.clone());
-        if current == target {
-            return true;
-        }
-        for child in &nodes[current].subcommands {
-            if let Some(child) = child.as_usize()
-                && child < nodes.len()
-                && visit(nodes, child, target, path)
-            {
-                return true;
-            }
-        }
-        path.pop();
-        false
-    }
-    let mut path = Vec::new();
-    if !tool.commands.nodes.is_empty() && visit(&tool.commands.nodes, 0, command_index, &mut path) {
-        Ok(path)
-    } else {
-        bail!("command node {command_index} is not reachable from root")
-    }
-}
-
 pub(super) fn idx_to_usize(index: CommandIndex) -> anyhow::Result<usize> {
     index
         .as_usize()
         .ok_or_else(|| anyhow!("negative command index {}", index.0))
 }
 
-fn field_names(field: &CanonicalInputField) -> Vec<String> {
-    std::iter::once(field.name.clone())
-        .chain(field.aliases.iter().cloned())
-        .collect()
+fn field_names(field: &CanonicalInputField) -> impl Iterator<Item = &str> {
+    std::iter::once(field.name.as_str()).chain(field.aliases.iter().map(String::as_str))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bridge_gen::tool_test_fixture::{body, grep_tool, node};
+    use anyhow::Context;
     use test_r::test;
 
     #[test]
@@ -319,7 +297,7 @@ mod tests {
         group.subcommands = vec![CommandIndex(1)];
         tool.commands.nodes[0].subcommands = vec![CommandIndex(2)];
         tool.commands.nodes.push(group);
-        let plan = ToolPlan::new(tool, "invalid child").unwrap();
+        let plan = ToolPlan::new(tool, |_| anyhow!("invalid child")).unwrap();
         assert_eq!(
             plan.preorder().map(|(i, _, _)| i).collect::<Vec<_>>(),
             [0, 2, 1]
@@ -362,7 +340,7 @@ mod tests {
         let mut group = node("edit");
         group.subcommands = vec![CommandIndex(1)];
         tool.commands.nodes.push(group);
-        let plan = ToolPlan::new(tool, "invalid child").unwrap();
+        let plan = ToolPlan::new(tool, |_| anyhow!("invalid child")).unwrap();
         let fields = plan
             .leaf_fields(1, |s| {
                 plan.tool

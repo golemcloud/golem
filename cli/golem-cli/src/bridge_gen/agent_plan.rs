@@ -43,7 +43,7 @@ mod tests {
 
     #[test]
     fn stream_detection_follows_input_and_output_references_in_method_order() {
-        let tool = ToolPlan::new(grep_tool(), "invalid child").unwrap();
+        let tool = ToolPlan::new(grep_tool(), |_| anyhow::anyhow!("invalid child")).unwrap();
         let mut agent = synthetic_agent_type(&tool, "grep").unwrap();
         assert!(!AgentPlan::new(&agent).has_streams);
         let def = &mut agent.schema.defs[0];

@@ -102,7 +102,7 @@ impl GoToolBridgeGenerator {
             .name()
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("tool command tree must contain a root command"))?;
-        let plan = ToolPlan::new(tool, "missing command node")?;
+        let plan = ToolPlan::new(tool, |index| anyhow!("missing command node {index}"))?;
         let names = ToolNames::new(&plan)?;
         let synthetic = synthetic_agent_type(&plan, &tool_name)?;
         let inner = GoBridgeGenerator::new_tool_guest(
@@ -912,6 +912,31 @@ mod tests {
     use golem_common::schema::schema_type::SchemaType;
     use golem_common::schema::tool::{CommandNode, CommandTree, Doc, Globals, Tool};
     use test_r::test;
+
+    #[test]
+    fn mixed_group_embeds_globals_in_ancestor_order_even_when_the_leaf_precedes_it() {
+        use crate::bridge_gen::tool_test_fixture::{body, grep_tool, node};
+        use golem_common::schema::tool::CommandIndex;
+
+        let mut tool = grep_tool();
+        let mut group = node("edit");
+        group.body = Some(body());
+        group.subcommands = vec![CommandIndex(1)];
+        let root = &mut tool.commands.nodes[0];
+        group.globals.flags = std::mem::take(&mut root.globals.flags);
+        root.subcommands = vec![CommandIndex(2)];
+        tool.commands.nodes.push(group);
+        let generator = GoToolBridgeGenerator::new(tool, Utf8Path::new("grep"), true).unwrap();
+        let source = generator.client_file().unwrap();
+        for expected in [
+            "type EditArgs struct {\n\tRootGlobals\n\tEditGlobals\n}",
+            "type EditReplaceArgs struct {\n\tRootGlobals\n\tEditGlobals\n\tPattern",
+            "var Edit = editGroup.Body[",
+            "var EditReplace = editGroup.OutputCommand[",
+        ] {
+            assert!(source.contains(expected), "missing {expected}:\n{source}");
+        }
+    }
 
     #[test]
     fn presented_tool_generation_keeps_rpc_lookup_identity() {
