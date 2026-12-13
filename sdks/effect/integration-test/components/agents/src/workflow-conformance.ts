@@ -1030,6 +1030,66 @@ const PlainNameWorkflow = Workflow.make("ConfNameCollide", {
 })
 GolemWorkflow.implement(PlainNameWorkflow, () => Effect.succeed("plain"))
 
+// Tags that differ only in letter case run on distinct agents, also after the registry turns the
+// agent type names into kebab case.
+const UpperNameWorkflow = Workflow.make("ConfNameCase", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+GolemWorkflow.implement(UpperNameWorkflow, () => Effect.succeed("upper"))
+
+const LowerNameWorkflow = Workflow.make("confNameCase", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+GolemWorkflow.implement(LowerNameWorkflow, () => Effect.succeed("lower"))
+
+// ---------------------------------------------------------------------------
+// Golem: more callers of one execution than the agent's bound of running invocations
+// ---------------------------------------------------------------------------
+
+const ManyCallersGate = DurableDeferred.make("ManyCallersGate")
+
+const ManyCallersWorkflow = Workflow.make("ConfManyCallers", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+GolemWorkflow.implement(ManyCallersWorkflow, () =>
+  Effect.as(DurableDeferred.await(ManyCallersGate), "done"),
+)
+
+// ---------------------------------------------------------------------------
+// Golem: an activity that completes a deferred of its own execution, across a crash
+// ---------------------------------------------------------------------------
+
+const SelfReady = DurableDeferred.make("SelfReady", { success: Schema.String })
+
+const SelfDeferredWorkflow = Workflow.make("ConfSelfDeferred", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+// The run waits for the harness to set the `release` flag after the activity completed, so the
+// harness can crash the workflow agent between the activity and the await of its deferred.
+GolemWorkflow.implement(SelfDeferredWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    yield* Activity.make({
+      name: "complete-own-deferred",
+      execute: Effect.gen(function* () {
+        const token = yield* DurableDeferred.token(SelfReady)
+        yield* DurableDeferred.succeed(SelfReady, { token, value: "ready" })
+      }),
+    })
+    yield* flagsOf(id).set("activity-done", true)
+    yield* Effect.orDie(waitFlag(id, "release", 300))
+    return yield* DurableDeferred.await(SelfReady)
+  }),
+)
+
 // ---------------------------------------------------------------------------
 // WorkflowProxy: the workflows as an Effect HttpApi group, served by a Golem HTTP router
 // ---------------------------------------------------------------------------
@@ -1659,6 +1719,42 @@ const scenarios = {
       )
     }),
 
+  // Golem: `ConfNameCase` and `confNameCase` run on distinct agents.
+  "distinct-case-names": (id: string) =>
+    Effect.gen(function* () {
+      yield* expectEqual(yield* UpperNameWorkflow.execute({ id }), "upper", "ConfNameCase")
+      yield* expectEqual(yield* LowerNameWorkflow.execute({ id }), "lower", "confNameCase")
+    }),
+
+  // Golem: 40 callers execute one waiting execution, more than the agent's default bound of 32
+  // running invocations. They wait outside the workflow agent, so the deferred still completes
+  // the execution, and every caller gets its result.
+  "many-callers": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* ManyCallersWorkflow.execute({ id }, { discard: true })
+      yield* Effect.sleep("2 seconds")
+      // Forked one by one from this fiber, so that they live until this scenario ends.
+      const callers = yield* Effect.forEach(Array.from({ length: 40 }), () =>
+        Effect.forkChild(ManyCallersWorkflow.execute({ id })),
+      )
+      yield* Effect.sleep("3 seconds")
+      yield* DurableDeferred.succeed(ManyCallersGate, {
+        token: DurableDeferred.tokenFromExecutionId(ManyCallersGate, {
+          workflow: ManyCallersWorkflow,
+          executionId,
+        }),
+        value: void 0,
+      })
+      const results = yield* Effect.forEach(callers, Fiber.join, { concurrency: "unbounded" }).pipe(
+        Effect.timeout("90 seconds"),
+      )
+      yield* expectEqual(
+        results.filter((result) => result === "done").length,
+        40,
+        "callers with the result",
+      )
+    }),
+
   // Golem: `ConfName/Collide` and `ConfNameCollide` run on distinct agents.
   "distinct-agent-names": (id: string) =>
     Effect.gen(function* () {
@@ -1682,6 +1778,28 @@ const scenarios = {
       const executionId = yield* FanOutWorkflow.execute({ id }, { discard: true })
       for (const index of [0, 1, 2]) yield* waitFlag(id, `start-${index}`)
       return executionId
+    }),
+
+  // Golem: starts an execution whose activity completes the execution's own deferred, and
+  // returns once the activity completed.
+  "self-deferred-start": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* SelfDeferredWorkflow.execute({ id }, { discard: true })
+      yield* waitFlag(id, "activity-done")
+      return executionId
+    }),
+
+  // Golem: lets the run await the deferred, after the harness crashed the workflow agent. The
+  // replay returns the activity's recorded result without running its body, and the deferred is
+  // complete because Golem replays the `deferredDone` invocation that the activity scheduled.
+  "self-deferred-check": (id: string) =>
+    Effect.gen(function* () {
+      yield* flagsOf(id).set("release", true)
+      const executionId = yield* SelfDeferredWorkflow.executionId({ id })
+      yield* expectComplete(
+        yield* pollUntil(SelfDeferredWorkflow, executionId, "Complete", 60),
+        "ready",
+      )
     }),
 
   // Golem: lets the fan-out activities finish, after the harness crashed the workflow agent.
@@ -1752,7 +1870,11 @@ defineAgent({
   init: () => Effect.void,
   methods: () => ({
     scenarios: () =>
-      Effect.succeed(Object.keys(scenarios).filter((name) => !name.startsWith("fan-out-"))),
+      Effect.succeed(
+        Object.keys(scenarios).filter(
+          (name) => !name.startsWith("fan-out-") && !name.startsWith("self-deferred-"),
+        ),
+      ),
     run: ({ scenario, id }) => {
       const body = (scenarios as Record<string, (typeof scenarios)[keyof typeof scenarios]>)[
         scenario
