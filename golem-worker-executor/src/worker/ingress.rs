@@ -1419,7 +1419,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         async {
             self.accept_ephemeral_invocation(&invocation)?;
-            let instance_guard = self.lock_non_stopping_worker().await;
+            let instance_guard = self.lock_non_stopping_worker_owned().await;
 
             if instance_guard.ensure_not_deleting().is_err() {
                 return Err(WorkerExecutorError::invalid_request(
@@ -1566,12 +1566,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             } else {
                 // A keyless update has no key to look up after a failed report, so the stored
                 // entry is reported as stored, and the loop is woken for it.
-                self.add_and_commit_stored(
-                    caller_instance_guard.as_ref().unwrap(),
-                    entry,
-                    Some(WorkerCommand::WorkAvailable),
-                )
-                .await?
+                self.state_actor
+                    .append_manual_update(entry, caller_instance_guard.take().unwrap())
+                    .await
+                    .inspect_err(|error| {
+                        self.retire_if_shard_lost(error);
+                    })?
             };
             if let StoredAppend::Unreported(_) = stored {
                 return Ok(EnqueueInvocationOutcome::Appended {

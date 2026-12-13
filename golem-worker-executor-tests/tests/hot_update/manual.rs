@@ -19,6 +19,7 @@ use golem_common::model::InterruptKind;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::{AgentInvocation, AgentInvocationResult, IdempotencyKey, InvocationId};
 use golem_common::schema::SchemaValue;
+use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::{assert_pending, within};
 use golem_worker_executor::worker::ResultOrSubscription;
 use golem_worker_executor_test_utils::Teardown;
@@ -66,6 +67,265 @@ const BLOCKING_STABLE_HOLD: u64 = 2117;
 const DEADLOCK_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the interrupt gets to reach the worker lifecycle lock that the held enqueue keeps.
 const STOP_REACHES_LOCK_WINDOW: Duration = Duration::from_millis(200);
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_racing_a_terminal_failure_is_rejected_without_pending_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (method, terminal_status) in [
+        ("suffix_trap", AgentStatus::Failed),
+        ("suffix_exit", AgentStatus::Exited),
+    ] {
+        let context = TestContext::new(last_unique_id);
+        let outage = Arc::new(ComponentServiceOutage::default());
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides::default().with_component_service_outage(&outage),
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_update_v2)
+            .store()
+            .await?;
+        let UpdateAgent {
+            agent_id,
+            worker_id,
+        } = start_snapshot_update_agent(&executor, &component, HashMap::new()).await?;
+        let target = executor.update_component(&component.id, V1).await?;
+        let FetchGate { entered, release } = outage.gate_metadata(target.revision);
+        let mut update = {
+            let executor = executor.clone();
+            let worker_id = worker_id.clone();
+            spawn(async move {
+                executor
+                    .manual_update_worker(&worker_id, target.revision, true)
+                    .await
+            })
+        };
+        // Target validation follows the initial healthy status read, before admission.
+        within(
+            STATUS_TIMEOUT,
+            "the update's target metadata fetch",
+            entered,
+        )
+        .await??;
+        let (failure_entered, failure_release) = executor
+            .gate_next_invocation_outcome_append(&worker_id.agent_id)
+            .await;
+        let invocation = {
+            let executor = executor.clone();
+            let component = component.clone();
+            spawn(async move {
+                executor
+                    .invoke_and_await_agent(&component, &agent_id, method, data_value!())
+                    .await
+            })
+        };
+        within(
+            STATUS_TIMEOUT,
+            "the terminal failure append",
+            failure_entered,
+        )
+        .await??;
+        release.send(()).unwrap();
+        // Failure publication must finish before the actor can admit the manual update.
+        assert_pending(&mut update, "manual admission behind a terminal failure").await;
+        failure_release.send(false).unwrap();
+        assert!(
+            within(STATUS_TIMEOUT, "the failed invocation", invocation)
+                .await??
+                .is_err()
+        );
+        let error = within(STATUS_TIMEOUT, "the refused manual update", update)
+            .await??
+            .expect_err("the initial healthy status cannot authorize work after a failure");
+        let expected = if terminal_status == AgentStatus::Failed {
+            "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
+        } else {
+            "Cannot update an exited worker"
+        };
+        assert!(
+            matches!(error.downcast_ref::<WorkerExecutorError>(),
+            Some(WorkerExecutorError::InvalidRequest { details }) if details == expected),
+            "{error:?}"
+        );
+        let after = executor.get_worker_metadata(&worker_id).await?;
+        assert_eq!(after.status, terminal_status);
+        assert_eq!(after.component_revision, component.revision);
+        assert_eq!(after.pending_invocation_count, 0);
+        assert_eq!(UpdateCounts::of(&after), UpdateCounts::new(0, 0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_of_a_failed_agent_is_rejected_without_pending_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let UpdateAgent {
+        agent_id,
+        worker_id,
+    } = start_snapshot_update_agent(&executor, &component, HashMap::new()).await?;
+    let failure = executor
+        .invoke_and_await_agent(&component, &agent_id, "suffix_trap", data_value!())
+        .await
+        .expect_err("the source invocation traps");
+    assert_worker_error!(failure, WorkerExecutorError::InvocationFailed { .. });
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Failed, STATUS_TIMEOUT)
+        .await?;
+    let target = executor.update_component(&component.id, V1).await?;
+    let before = executor.get_worker_metadata(&worker_id).await?;
+
+    for disable_wakeup in [false, true] {
+        let error = within(
+            STATUS_TIMEOUT,
+            "the manual update is rejected",
+            executor.manual_update_worker(&worker_id, target.revision, disable_wakeup),
+        )
+        .await?
+        .expect_err("a failed agent cannot save a snapshot for a manual update");
+
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::InvalidRequest { details })
+                    if details == "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
+            ),
+            "{error:?}"
+        );
+        let after = executor.get_worker_metadata(&worker_id).await?;
+        assert_eq!(after.status, AgentStatus::Failed);
+        assert_eq!(after.component_revision, component.revision);
+        assert_eq!(
+            after.pending_invocation_count,
+            before.pending_invocation_count
+        );
+        assert_eq!(UpdateCounts::of(&after), UpdateCounts::new(0, 0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_of_an_exited_agent_is_rejected_without_pending_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let UpdateAgent {
+        agent_id,
+        worker_id,
+    } = start_snapshot_update_agent(&executor, &component, HashMap::new()).await?;
+    let failure = executor
+        .invoke_and_await_agent(&component, &agent_id, "suffix_exit", data_value!())
+        .await
+        .expect_err("the source invocation exits");
+    assert_worker_error!(
+        failure,
+        WorkerExecutorError::Runtime { details } if details == "Process exited"
+    );
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Exited, STATUS_TIMEOUT)
+        .await?;
+    let target = executor.update_component(&component.id, V1).await?;
+    let before = executor.get_worker_metadata(&worker_id).await?;
+
+    for disable_wakeup in [false, true] {
+        let error = within(
+            STATUS_TIMEOUT,
+            "the manual update is rejected",
+            executor.manual_update_worker(&worker_id, target.revision, disable_wakeup),
+        )
+        .await?
+        .expect_err("an exited agent cannot run a manual update");
+
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::InvalidRequest { details })
+                    if details == "Cannot update an exited worker"
+            ),
+            "{error:?}"
+        );
+        let after = executor.get_worker_metadata(&worker_id).await?;
+        assert_eq!(after.status, AgentStatus::Exited);
+        assert_eq!(after.component_revision, component.revision);
+        assert_eq!(
+            after.pending_invocation_count,
+            before.pending_invocation_count
+        );
+        assert_eq!(UpdateCounts::of(&after), UpdateCounts::new(0, 0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_automatic_update_of_a_failed_agent_recovers_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let UpdateAgent {
+        agent_id,
+        worker_id,
+    } = start_snapshot_update_agent(&executor, &component, HashMap::new()).await?;
+    let failure = executor
+        .invoke_and_await_agent(&component, &agent_id, "suffix_trap", data_value!())
+        .await
+        .expect_err("the source invocation traps");
+    assert_worker_error!(failure, WorkerExecutorError::InvocationFailed { .. });
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Failed, STATUS_TIMEOUT)
+        .await?;
+    let target = executor.update_component(&component.id, V1).await?;
+
+    executor
+        .auto_update_worker(&worker_id, target.revision, false)
+        .await?;
+    let recovered = executor
+        .wait_for_update_counts(&worker_id, ONE_SUCCEEDED, SETTLE_TIMEOUT)
+        .await?;
+
+    assert_eq!(recovered.component_revision, target.revision);
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&target, &agent_id, "stable_value", data_value!())
+            .await?,
+        7
+    );
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    Ok(())
+}
 
 #[test]
 #[timeout("120s")]
