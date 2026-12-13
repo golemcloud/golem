@@ -1,0 +1,105 @@
+import { afterEach, beforeEach, expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { join, resolve } from "node:path"
+import { changedPaths, report } from "./affected.ts"
+
+const root = resolve(import.meta.dir, "../..")
+const scratch = join(root, ".amp/in/orb-backup")
+let cwd: string
+beforeEach(() => {
+  mkdirSync(scratch, { recursive: true })
+  cwd = mkdtempSync(join(scratch, "affected-"))
+})
+afterEach(() => rmSync(cwd, { recursive: true }))
+
+test("local paths include both rename sides, staged reversions and untracked names without splitting lines", () => {
+  const git = (...args: string[]) =>
+    execFileSync("git", [
+      "-c",
+      "user.name=Tester",
+      "-c",
+      "user.email=test@example.org",
+      "-c",
+      "commit.gpgSign=false",
+      ...args
+    ], { cwd })
+  const write = (path: string, text = path) => writeFileSync(join(cwd, path), text)
+  git("init", "-q", "-b", "base")
+  for (const name of ["old", "revert", "unstaged", "before"]) write(name)
+  write(".gitignore", "ignored\n")
+  git("add", ".")
+  git("commit", "-qm", "initial")
+  git("branch", "topic")
+  write("base-only")
+  git("add", ".")
+  git("commit", "-qm", "base advanced")
+  git("switch", "-q", "topic")
+  git("mv", "before", "after")
+  git("commit", "-qm", "rename")
+  expect(changedPaths(undefined, cwd)).toEqual([])
+  git("mv", "old", "new name")
+  write("revert", "staged")
+  git("add", "revert")
+  write("revert")
+  write("unstaged", "edited")
+  write("ignored")
+  write("space\tand\nnewline")
+  const expected = ["new name", "old", "revert", "space\tand\nnewline", "unstaged"]
+  expect(changedPaths(undefined, cwd)).toEqual(expected)
+  expect(changedPaths("base", cwd)).toEqual(["after", "before", ...expected])
+  expect(() => changedPaths("missing", cwd)).toThrow("--base")
+  expect(() => changedPaths("HEAD^{tree}", cwd)).toThrow("--base")
+})
+
+test("Cargo metadata distinguishes root members from independent workspaces", () => {
+  const checks = report(["test-components/human-approval-service/src/lib.rs", "golem-common/src/lib.rs"], root)
+  expect(checks).toContain("cargo fmt -p golem-human-approval")
+  expect(checks).toContain("cargo test -p golem-common -- <filter> --report-time")
+  expect(checks).toContain("cargo make check-clippy")
+  expect(checks).toContain("real caller tests")
+  const nested = report(["sdks/rust/golem-rust/src/lib.rs", "dev-tools/dir-mirror/src/main.rs"], root)
+  expect(nested).toContain("--manifest-path sdks/rust/Cargo.toml -p golem-rust")
+  expect(nested).toContain("--manifest-path dev-tools/Cargo.toml -p dir-mirror")
+  expect(nested).not.toContain("cargo make check-clippy")
+})
+
+test("missing inputs and unknown paths give partial advice without writing lockfiles or generated artifacts", () => {
+  writeFileSync(join(cwd, "Cargo.toml"), "invalid")
+  const checks = report(["src/lib.rs", "wit/deps/custom/a.wit", "unknown", "sdks/ts/index.ts"], cwd)
+  for (const text of ["partial", "cargo metadata", "Makefile.toml", "Unmapped", "validate-sdk-ts"]) {
+    expect(checks).toContain(text)
+  }
+  expect(readdirSync(cwd)).toEqual(["Cargo.toml"])
+})
+
+test("WIT destination rules come from the local Makefile and work in reverse", () => {
+  writeFileSync(
+    join(cwd, "Makefile.toml"),
+    `[tasks.wit-custom]\nargs = ["--src", "wit/deps/custom", "--dst", "other/wit/deps/pkg"]`
+  )
+  expect(report(["other/wit/deps/pkg/a.wit"], cwd)).toContain("Canonical \"wit/deps/custom/a.wit\"")
+  const checks = report(["wit/deps/golem-tool/common.wit"], root)
+  expect(checks).toContain("golem-schema/wit/deps/golem-tool/common.wit")
+  expect(checks).toContain("golem-common/wit/deps/golem-tool/common.wit")
+  expect(checks).not.toContain("cli/golem-cli/wit/deps/golem-tool")
+  expect(checks).toContain("clean committed checkout")
+  for (const sdk of ["rust-check", "scala", "ts", "go", "moonbit", "effect"]) {
+    expect(checks).toContain(`validate-sdk-${sdk}`)
+  }
+})
+
+test("REST and CLI output suggestions distinguish generated outputs from handwritten sources", () => {
+  const checks = report(["golem-worker-service/src/api/worker.rs", "cli/golem-cli/src/model/cli_output/mod.rs"], root)
+  for (
+    const text of [
+      "generate-openapi",
+      "generate-docs-openapi",
+      "rest-api/*.mdx",
+      "golem-client",
+      "handwritten",
+      "check-cli-output-schema",
+      "temporary review summary"
+    ]
+  ) expect(checks).toContain(text)
+})
