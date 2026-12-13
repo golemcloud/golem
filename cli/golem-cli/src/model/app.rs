@@ -2856,64 +2856,60 @@ impl Layer for ComponentLayer {
         ctx: &Self::ApplyContext,
         value: &mut Self::Value,
     ) -> Result<(), Self::ApplyError> {
-        fn render<T: TemplateRender<minijinja::Value>>(
-            ctx: &ComponentLayerApplyContext,
-            template_ctx: &minijinja::Value,
+        fn failure(
             field: &str,
+            (err, origin): (minijinja::Error, Option<PropertyOrigin<'_, ComponentLayer>>),
+        ) -> String {
+            let location = match origin {
+                Some(PropertyOrigin {
+                    id,
+                    selection: Some(preset),
+                }) => format!(" from {id} in preset '{preset}'"),
+                Some(PropertyOrigin {
+                    id,
+                    selection: None,
+                }) => format!(" from {id}"),
+                None => String::new(),
+            };
+            format!("Failed to render {field}{location}: {err}")
+        }
+
+        let env = ctx.template_env();
+        let template_ctx = &ctx.template_context();
+        fn render<T: TemplateRender<minijinja::Value>>(
+            env: &minijinja::Environment<'_>,
+            template_ctx: &minijinja::Value,
             value: &mut T,
-            origin: Option<PropertyOrigin<'_, ComponentLayer>>,
-        ) -> Result<(), String> {
-            *value = value
-                .render(ctx.template_env(), template_ctx)
-                .map_err(|err| {
-                    let location = match origin {
-                        Some(PropertyOrigin {
-                            id,
-                            selection: Some(preset),
-                        }) => format!(" from {id} in preset '{preset}'"),
-                        Some(PropertyOrigin {
-                            id,
-                            selection: None,
-                        }) => format!(" from {id}"),
-                        None => String::new(),
-                    };
-                    format!("Failed to render {field}{location}: {err}")
-                })?;
+        ) -> Result<(), minijinja::Error> {
+            *value = value.render(env, template_ctx)?;
             Ok(())
         }
 
-        let template_ctx = &ctx.template_context();
         let properties = &mut value.properties;
         properties
             .component_wasm
-            .try_for_each_value_with_origin_mut(|value, origin| {
-                render(ctx, template_ctx, "componentWasm", value, origin)
-            })?;
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("componentWasm", err))?;
         properties
             .dependency_agents
-            .try_for_each_value_with_origin_mut(|value, origin| {
-                render(ctx, template_ctx, "dependencies", value, origin)
-            })?;
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("dependencies", err))?;
         properties
             .dependency_tools
-            .try_for_each_value_with_origin_mut(|value, origin| {
-                render(ctx, template_ctx, "dependencies", value, origin)
-            })?;
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("dependencies", err))?;
         properties
             .build
-            .try_for_each_value_with_origin_mut(|value, origin| {
-                render(ctx, template_ctx, "build", value, origin)
-            })?;
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("build", err))?;
         properties
             .custom_commands
-            .try_for_each_value_with_origin_mut(|_, value, origin| {
-                render(ctx, template_ctx, "customCommands", value, origin)
-            })?;
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("customCommands", err))?;
         properties
             .clean
-            .try_for_each_value_with_origin_mut(|value, origin| {
-                render(ctx, template_ctx, "clean", value, origin)
-            })
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("clean", err))
     }
 }
 
@@ -7515,6 +7511,39 @@ mod test {
             errors.iter().any(|error| error.contains(
                 "Failed to render build from component:app:main:common: invalid operation: jsModules keys 'entry' and '{{ 'entry' }}' both render to module name 'entry'"
             )),
+            "unexpected errors: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_render_error_names_the_origin_after_a_prepend() {
+        let errors = load_app_errors_with_selector(
+            indoc! { r#"
+                app: hello-app
+
+                environments:
+                  local:
+                    server: local
+
+                components:
+                  app:main:
+                    componentWasm: main.wasm
+                    presets:
+                      first:
+                        build:
+                          - command: "{{ unknownVariable }}"
+                      second:
+                        buildMergeMode: prepend
+                        build:
+                          - command: echo valid
+            "# },
+            &selector("local", &["first", "second"]),
+        );
+
+        assert!(
+            errors.iter().any(|error| error.contains(
+                "Failed to render build from component:app:main:custom-presets in preset 'first'"
+            ) && error.contains("unknownVariable")),
             "unexpected errors: {errors:?}"
         );
     }

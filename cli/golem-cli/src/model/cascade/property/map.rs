@@ -108,41 +108,48 @@ impl<L: Layer, K: Serialize, V: Serialize> MapProperty<L, K, V> {
         }
     }
 
-    /// Visits each resolved entry with the layer that last set it. Entries that the property
-    /// held before its first layer have no origin.
-    pub fn try_for_each_value_with_origin_mut<E>(
+    /// Visits each resolved entry. When a visit fails, the error carries the layer that last
+    /// set the entry, or no origin if the property held it before its first layer.
+    pub fn try_for_each_resolved_value_mut<E>(
         &mut self,
-        mut visit: impl FnMut(&K, &mut V, Option<PropertyOrigin<'_, L>>) -> Result<(), E>,
-    ) -> Result<(), E>
+        mut visit: impl FnMut(&mut V) -> Result<(), E>,
+    ) -> Result<(), (E, Option<PropertyOrigin<'_, L>>)>
     where
         K: Eq + Hash,
     {
+        let mut failed = None;
         for (key, value) in &mut self.value {
-            let origin = self.trace.iter().rev().find_map(|element| match element {
-                MapPropertyTraceElem::Upsert {
-                    id,
-                    selection,
-                    inserted_entries,
-                    updated_entries,
-                } if inserted_entries.contains_key(key) || updated_entries.contains_key(key) => {
-                    Some(PropertyOrigin {
-                        id,
-                        selection: selection.as_ref(),
-                    })
-                }
-                MapPropertyTraceElem::Replace {
-                    id,
-                    selection,
-                    new_entries,
-                } if new_entries.contains_key(key) => Some(PropertyOrigin {
+            if let Err(err) = visit(value) {
+                failed = Some((key, err));
+                break;
+            }
+        }
+        let Some((key, err)) = failed else {
+            return Ok(());
+        };
+        let origin = self.trace.iter().rev().find_map(|element| match element {
+            MapPropertyTraceElem::Upsert {
+                id,
+                selection,
+                inserted_entries,
+                updated_entries,
+            } if inserted_entries.contains_key(key) || updated_entries.contains_key(key) => {
+                Some(PropertyOrigin {
                     id,
                     selection: selection.as_ref(),
-                }),
-                _ => None,
-            });
-            visit(key, value, origin)?;
-        }
-        Ok(())
+                })
+            }
+            MapPropertyTraceElem::Replace {
+                id,
+                selection,
+                new_entries,
+            } if new_entries.contains_key(key) => Some(PropertyOrigin {
+                id,
+                selection: selection.as_ref(),
+            }),
+            _ => None,
+        });
+        Err((err, origin))
     }
 
     pub fn new(map: IndexMap<K, V>) -> Self {

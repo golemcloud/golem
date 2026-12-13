@@ -87,86 +87,63 @@ impl<L: Layer, T: Serialize> VecProperty<L, T> {
         }
     }
 
-    /// Visits each resolved element with the layer that contributed it. Elements that the
-    /// property held before its first layer have no origin.
-    pub fn try_for_each_value_with_origin_mut<E>(
+    /// Visits each resolved element. When a visit fails, the error carries the layer that
+    /// contributed the element, or no origin if the property held it before its first layer.
+    pub fn try_for_each_resolved_value_mut<E>(
         &mut self,
-        mut visit: impl FnMut(&mut T, Option<PropertyOrigin<'_, L>>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let replaced = self
-            .trace
-            .iter()
-            .any(|element| matches!(element, VecPropertyTraceElem::Replace { .. }));
-        let contributed: usize = self
-            .trace
-            .iter()
-            .map(|element| match element {
-                VecPropertyTraceElem::Append { appended_elems, .. } => appended_elems.len(),
-                VecPropertyTraceElem::Prepend {
-                    prepended_elems, ..
-                } => prepended_elems.len(),
-                VecPropertyTraceElem::Replace { .. } => 0,
-            })
-            .sum();
-        let initial = if replaced {
-            0
-        } else {
-            self.value.len().saturating_sub(contributed)
-        };
+        mut visit: impl FnMut(&mut T) -> Result<(), E>,
+    ) -> Result<(), (E, Option<PropertyOrigin<'_, L>>)> {
+        for index in 0..self.value.len() {
+            if let Err(err) = visit(&mut self.value[index]) {
+                return Err((err, self.origin_of(index)));
+            }
+        }
+        Ok(())
+    }
 
-        let mut origins: Vec<Option<PropertyOrigin<'_, L>>> = vec![None; initial];
-        for element in &self.trace {
+    /// Walks the trace backward from the resolved vector to find the layer that contributed
+    /// the element at `index`.
+    fn origin_of(&self, mut index: usize) -> Option<PropertyOrigin<'_, L>> {
+        let mut len = self.value.len();
+        for element in self.trace.iter().rev() {
             match element {
                 VecPropertyTraceElem::Append {
                     id,
                     selection,
                     appended_elems,
-                } => origins.extend(std::iter::repeat_n(
-                    Some(PropertyOrigin {
-                        id,
-                        selection: selection.as_ref(),
-                    }),
-                    appended_elems.len(),
-                )),
+                } => {
+                    let len_before = len.checked_sub(appended_elems.len())?;
+                    if index >= len_before {
+                        return Some(PropertyOrigin {
+                            id,
+                            selection: selection.as_ref(),
+                        });
+                    }
+                    len = len_before;
+                }
                 VecPropertyTraceElem::Prepend {
                     id,
                     selection,
                     prepended_elems,
                 } => {
-                    origins.splice(
-                        0..0,
-                        std::iter::repeat_n(
-                            Some(PropertyOrigin {
-                                id,
-                                selection: selection.as_ref(),
-                            }),
-                            prepended_elems.len(),
-                        ),
-                    );
-                }
-                VecPropertyTraceElem::Replace {
-                    id,
-                    selection,
-                    new_elems,
-                } => {
-                    origins = vec![
-                        Some(PropertyOrigin {
+                    if index < prepended_elems.len() {
+                        return Some(PropertyOrigin {
                             id,
                             selection: selection.as_ref(),
                         });
-                        new_elems.len()
-                    ]
+                    }
+                    index -= prepended_elems.len();
+                    len = len.checked_sub(prepended_elems.len())?;
+                }
+                VecPropertyTraceElem::Replace { id, selection, .. } => {
+                    return Some(PropertyOrigin {
+                        id,
+                        selection: selection.as_ref(),
+                    });
                 }
             }
         }
-        if origins.len() != self.value.len() {
-            origins = vec![None; self.value.len()];
-        }
-
-        for (value, origin) in self.value.iter_mut().zip(origins) {
-            visit(value, origin)?;
-        }
-        Ok(())
+        None
     }
 
     pub fn new(vec: Vec<T>) -> Self {

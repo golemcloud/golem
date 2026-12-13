@@ -60,22 +60,25 @@ impl<L: Layer, V> OptionalProperty<L, V> {
         }
     }
 
-    /// Visits the resolved value with the layer whose override it is.
-    pub fn try_for_each_value_with_origin_mut<E>(
+    /// Visits the resolved value. When the visit fails, the error carries the layer whose
+    /// override the value is.
+    pub fn try_for_each_resolved_value_mut<E>(
         &mut self,
-        mut visit: impl FnMut(&mut V, Option<PropertyOrigin<'_, L>>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let origin = self.trace.iter().rev().find_map(|element| match element {
-            OptionalPropertyTraceElem::Override { id, selection, .. } => Some(PropertyOrigin {
-                id,
-                selection: selection.as_ref(),
-            }),
-            OptionalPropertyTraceElem::Skip { .. } => None,
-        });
-        match &mut self.value {
-            Some(value) => visit(value, origin),
-            None => Ok(()),
-        }
+        visit: impl FnOnce(&mut V) -> Result<(), E>,
+    ) -> Result<(), (E, Option<PropertyOrigin<'_, L>>)> {
+        let Some(value) = &mut self.value else {
+            return Ok(());
+        };
+        visit(value).map_err(|err| {
+            let origin = self.trace.iter().rev().find_map(|element| match element {
+                OptionalPropertyTraceElem::Override { id, selection, .. } => Some(PropertyOrigin {
+                    id,
+                    selection: selection.as_ref(),
+                }),
+                OptionalPropertyTraceElem::Skip { .. } => None,
+            });
+            (err, origin)
+        })
     }
 
     pub fn new(value: Option<V>) -> Self {
