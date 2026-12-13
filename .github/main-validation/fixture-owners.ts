@@ -96,9 +96,12 @@ export function resolveFixtureOwners(root: string, exports: string[]) {
           const output = destination(command, component)
           if (!output) {
             // Shell-generated variants are not literal exports. Don't expand shell variables.
-            const prefix = /\.\.\/([\w-]*)\$/.exec(command)?.[1]
+            const dynamic = /\.\.\/([\w-]*)\$\{\w+\}([\w-]*)\.wasm/.exec(command)
             for (const name of requested) {
-              if (command.includes(`/${name}.wasm`) || (prefix && name.startsWith(prefix))) unsupported.set(name, app)
+              if (
+                command.includes(`/${name}.wasm`) ||
+                (dynamic && name.startsWith(dynamic[1]!) && name.slice(dynamic[1]!.length).endsWith(dynamic[2]!))
+              ) unsupported.set(name, app)
             }
             continue
           }

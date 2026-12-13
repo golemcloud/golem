@@ -92,13 +92,14 @@ test("special producers and dynamic variants are never guessed", () => {
   const { owners, issues } = resolveFixtureOwners(root, [
     "missing",
     "retention_empty",
+    "it_agent_initializer_release",
     "it_agent_initializer_key-value_release",
     "../builtin-tools/bash",
     "otlp-exporter",
     "concurrent_runtime_events",
     "concurrent_delivery_order"
   ])
-  expect(owners).toEqual([])
+  expect(owners.map((o) => o.app)).toEqual(["agent-initializer"])
   expect(issues.map((i) => i.kind)).toEqual([
     "unknown",
     "unsupported",
