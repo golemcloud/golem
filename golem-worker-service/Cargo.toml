@@ -136,4 +136,3 @@ tempfile.workspace = true
 test-r = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }
-tryhard = { workspace = true }

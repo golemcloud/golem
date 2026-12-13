@@ -23,7 +23,6 @@ golem-worker-executor = { workspace = true, features = ["test-utils"] }
 golem-xfs-quotad = { workspace = true }
 
 anyhow = { workspace = true }
-applying = { workspace = true }
 async-lock = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
