@@ -16,8 +16,10 @@ use crate::Tracing;
 
 // P3-specific retry and streaming regression coverage retained from the
 // pre-split integration test module.
-use golem_common::model::RetryConfig;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::{
+    AgentStatus, NamedRetryPolicy, Predicate, PredicateValue, RetryConfig, RetryPolicy,
+};
 use golem_common::schema::SchemaValue;
 use golem_common::{agent_id, data_value};
 use golem_test_framework::dsl::TestDsl;
@@ -30,7 +32,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use test_r::{inherit_test_dep, test};
+use test_r::{inherit_test_dep, test, timeout};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::spawn;
 use tracing::Instrument;
@@ -709,6 +711,173 @@ async fn start_status_code_retry_http_server(
     );
 
     (port, counter, idempotency_keys)
+}
+
+async fn check_http_retry_policy_selection(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    http_tests: &PrecompiledComponent,
+    status_failure: bool,
+) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let port = listener.local_addr()?.port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server = tokio_util::task::AbortOnDropHandle::new(spawn({
+        let connections = connections.clone();
+        let requests = requests.clone();
+        async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await?;
+                connections.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 && !status_failure {
+                    // Drop before reading a request: a transport failure has no status code.
+                    drop(stream);
+                    continue;
+                }
+                anyhow::ensure!(
+                    !read_raw_http_request(&mut stream).await.is_empty(),
+                    "the HTTP peer received no request"
+                );
+                requests.fetch_add(1, Ordering::SeqCst);
+                let (status, reason, body) = if attempt == 0 {
+                    (503, "Service Unavailable", "")
+                } else {
+                    (200, "OK", "ok")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream.write_all(response.as_bytes()).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+        .in_current_span()
+    }));
+    let context = TestContext::new(last_unique_id);
+    let retry_config = RetryConfig {
+        max_attempts: 5,
+        min_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(5),
+        multiplier: 1.0,
+        max_jitter_factor: None,
+    };
+    let fallback = if status_failure {
+        RetryPolicy::Never
+    } else {
+        RetryPolicy::from(retry_config.clone())
+    };
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(move |config| {
+                config.retry = retry_config.clone();
+                config.max_in_function_retry_delay = Duration::from_secs(1);
+            })),
+            retry_policies: Some(vec![
+                NamedRetryPolicy {
+                    name: "http-busy".into(),
+                    priority: 20,
+                    predicate: Predicate::PropEq {
+                        property: "status-code".into(),
+                        value: PredicateValue::Integer(503),
+                    },
+                    policy: if status_failure {
+                        RetryPolicy::CountBox {
+                            max_retries: 1,
+                            inner: Box::new(RetryPolicy::Immediate),
+                        }
+                    } else {
+                        RetryPolicy::Never
+                    },
+                },
+                NamedRetryPolicy {
+                    name: "default".into(),
+                    priority: 0,
+                    predicate: Predicate::True,
+                    policy: fallback,
+                },
+            ]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_id!("HttpClient4");
+    let worker = executor
+        .start_agent_with(
+            &component.id,
+            name.clone(),
+            HashMap::from([("PORT".into(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+
+    let (result, ()) = tokio::try_join!(
+        executor.invoke_and_await_agent(&component, &name, "p3_terminal_post", data_value!()),
+        async { server.await? },
+    )?;
+
+    assert_eq!(result.into_typed::<String>()?, "200 ok");
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        if status_failure { 2 } else { 1 }
+    );
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, Duration::from_secs(10))
+        .await?;
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_)))
+            .count(),
+        1,
+        "one failure must authorize one inline retry, with no recovery error"
+    );
+    assert_eq!(
+        count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
+        1,
+        "the retry must stay inside the host call"
+    );
+    assert!(
+        !oplog.iter().any(|entry| matches!(
+            &entry.entry,
+            PublicOplogEntry::Restart(_) | PublicOplogEntry::Suspend(_)
+        )),
+        "the agent must not restart or replay"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn http_transport_retry_skips_status_policy_without_restarting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_http_retry_policy_selection(last_unique_id, deps, http_tests, false).await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn http_status_retry_still_selects_status_policy(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_http_retry_policy_selection(last_unique_id, deps, http_tests, true).await
 }
 
 #[test]

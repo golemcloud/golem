@@ -29,6 +29,12 @@ elapsed, and `elapsed >= limit` gives up.
 3. The delay is at most `max_in_function_retry_delay`. Longer waits fall back to reconstruction
    rather than holding an idle Store.
 
+Resolution selects the highest-priority applicable policy, checking its selector and `FilteredOn`
+body filters. Missing-property comparisons do not match: an `Or` can still match another branch,
+while `Not` of a missing comparison remains a non-match. A transport failure has no `status-code`,
+so a status-code-only policy does not prevent inline retry under the default policy. Other
+predicate evaluation errors still fail resolution.
+
 An exhausted or absent policy does not authorize an unsafe effect. The failure is persisted and
 returned when the host path has no applicable retry. External peers must deduplicate ambiguous
 remote writes; there is no guest idempotence mode.
