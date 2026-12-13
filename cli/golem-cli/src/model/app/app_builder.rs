@@ -29,8 +29,8 @@ use crate::log::LogColorize;
 use crate::model::app::{
     APP_ENV_PRESET_PREFIX, Application, ApplicationPreload, BridgeSdks, ComponentDependency,
     ComponentLayer, ComponentLayerApplyContext, ComponentLayerId, ComponentLayerPropertiesKind,
-    ComponentPresetSelector, ComponentProperties, PartitionedComponentPresets,
-    ResolvedComponentLayers, SubjectSource, TEMP_DIR, WithSource,
+    ComponentPresetSelector, ComponentProperties, PartitionedPresets, ResolvedComponentLayers,
+    SubjectSource, TEMP_DIR, WithSource,
 };
 use crate::model::app_raw;
 use crate::model::cascade::error::StoreGetValueError;
@@ -1085,7 +1085,7 @@ impl AppBuilder {
                 }
 
                 self.record_selectable_presets(template.presets.keys());
-                let presets = PartitionedComponentPresets::new(template.presets);
+                let presets = PartitionedPresets::for_component(template.presets);
 
                 if let Some(err) = self
                     .component_layer_store
@@ -1165,7 +1165,7 @@ impl AppBuilder {
                 }
 
                 self.record_selectable_presets(component.presets.keys());
-                let presets = PartitionedComponentPresets::new(component.presets);
+                let presets = PartitionedPresets::for_component(component.presets);
 
                 if let Some(err) = self
                     .component_layer_store

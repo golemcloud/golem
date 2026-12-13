@@ -1622,7 +1622,9 @@ impl Application {
                 latest_parent_id = template_id;
             }
 
-            let partitioned = PartitionedAgentPresets::new(agent.presets.clone());
+            let partitioned = PartitionedPresets::new(agent.presets.clone(), |preset| {
+                (preset.default, preset.into_agent_layer_properties())
+            });
 
             let common_id = AgentLayerId::AgentCommon(agent_type_name.clone());
             agent_layer_store
@@ -1859,7 +1861,9 @@ impl Application {
             })
             .map_err(|error| anyhow!(error.to_string()))?;
 
-        let presets = PartitionedToolPresets::new(declaration.value.presets.clone());
+        let presets = PartitionedPresets::new(declaration.value.presets.clone(), |preset| {
+            (preset.default, preset.into_tool_layer_properties())
+        });
         let environment_id = ToolLayerId::ToolEnvironmentPresets(tool_name.clone());
         store
             .add_layer(ToolLayer {
@@ -2174,104 +2178,56 @@ pub struct ComponentPresetSelector {
     pub presets: Vec<ComponentPresetName>,
 }
 
-#[derive(Debug, Clone)]
-struct PartitionedComponentPresets {
-    custom_presets: IndexMap<String, ComponentLayerInput>,
-    default_custom_preset: Option<String>,
-
-    env_presets: IndexMap<String, ComponentLayerInput>,
-}
-
-#[derive(Debug, Clone)]
-struct PartitionedAgentPresets {
-    custom_presets: IndexMap<String, app_raw::AgentLayerProperties>,
-    default_custom_preset: Option<String>,
-    env_presets: IndexMap<String, app_raw::AgentLayerProperties>,
-}
-
-#[derive(Debug, Clone)]
-struct PartitionedToolPresets {
-    custom_presets: IndexMap<String, app_raw::ToolLayerProperties>,
-    default_custom_preset: Option<String>,
-    env_presets: IndexMap<String, app_raw::ToolLayerProperties>,
-}
-
-impl PartitionedToolPresets {
-    fn new(presets: IndexMap<String, app_raw::ToolPreset>) -> Self {
-        let mut default_custom_preset = None;
-        let mut custom_presets = IndexMap::new();
-        let mut env_presets = IndexMap::new();
-
-        for (preset_name, preset) in presets {
-            match preset_name.strip_prefix(APP_ENV_PRESET_PREFIX) {
-                Some(env_name) => {
-                    env_presets.insert(env_name.to_string(), preset.into_tool_layer_properties());
-                }
-                None => {
-                    if preset.default == Some(app_raw::Marker) || default_custom_preset.is_none() {
-                        default_custom_preset = Some(preset_name.clone());
-                    }
-                    custom_presets.insert(preset_name, preset.into_tool_layer_properties());
-                }
-            }
-        }
-
-        Self {
-            custom_presets,
-            default_custom_preset,
-            env_presets,
-        }
+impl ComponentPresetSelector {
+    fn matching_presets<'a, T>(&self, presets: &'a IndexMap<String, T>) -> Vec<(&'a T, &'a str)> {
+        self.presets
+            .iter()
+            .filter_map(|name| {
+                presets
+                    .get_key_value(&name.0)
+                    .map(|(key, value)| (value, key.as_str()))
+            })
+            .collect()
     }
 }
 
-impl PartitionedAgentPresets {
-    fn new(presets: IndexMap<String, app_raw::AgentPreset>) -> Self {
-        let mut default_custom_preset = None;
-        let mut custom_presets = IndexMap::new();
-        let mut env_presets = IndexMap::new();
+struct PartitionedPresets<T> {
+    custom_presets: IndexMap<String, T>,
+    default_custom_preset: Option<String>,
+    env_presets: IndexMap<String, T>,
+}
 
-        for (preset_name, preset) in presets {
-            match preset_name.strip_prefix(APP_ENV_PRESET_PREFIX) {
-                Some(env_name) => {
-                    env_presets.insert(env_name.to_string(), preset.into_agent_layer_properties());
-                }
-                None => {
-                    if preset.default == Some(app_raw::Marker) || default_custom_preset.is_none() {
-                        default_custom_preset = Some(preset_name.clone());
-                    }
-                    custom_presets.insert(preset_name, preset.into_agent_layer_properties());
-                }
-            }
-        }
-
-        Self {
-            custom_presets,
-            default_custom_preset,
-            env_presets,
-        }
+impl PartitionedPresets<ComponentLayerInput> {
+    fn for_component(presets: IndexMap<String, app_raw::ComponentPreset>) -> Self {
+        Self::new(presets, |preset| {
+            (
+                preset.default,
+                preset.into_component_layer_properties().into(),
+            )
+        })
     }
 }
 
-impl PartitionedComponentPresets {
-    fn new(presets: IndexMap<String, app_raw::ComponentPreset>) -> Self {
+impl<T> PartitionedPresets<T> {
+    fn new<P>(
+        presets: IndexMap<String, P>,
+        convert: impl Fn(P) -> (Option<app_raw::Marker>, T),
+    ) -> Self {
         let mut default_custom_preset = None;
         let mut custom_presets = IndexMap::new();
         let mut env_presets = IndexMap::new();
 
         for (preset_name, preset) in presets {
+            let (default, properties) = convert(preset);
             match preset_name.strip_prefix(APP_ENV_PRESET_PREFIX) {
                 Some(env_name) => {
-                    env_presets.insert(
-                        env_name.to_string(),
-                        preset.into_component_layer_properties().into(),
-                    );
+                    env_presets.insert(env_name.to_string(), properties);
                 }
                 None => {
-                    if preset.default == Some(app_raw::Marker) || default_custom_preset.is_none() {
+                    if default.is_some() || default_custom_preset.is_none() {
                         default_custom_preset = Some(preset_name.clone());
                     }
-                    custom_presets
-                        .insert(preset_name, preset.into_component_layer_properties().into());
+                    custom_presets.insert(preset_name, properties);
                 }
             }
         }
@@ -2657,24 +2613,17 @@ impl Layer for ComponentLayer {
                             .collect(),
                         Some(format!("app-env:{}", selector.environment.0)),
                     )
-                } else if selector.presets.is_empty() {
-                    select_default_preset()?
                 } else {
-                    let mut selected_presets = Vec::new();
-                    let mut selected_properties = Vec::new();
-                    for preset in &selector.presets {
-                        if let Some(properties) = presets.get(&preset.0) {
-                            selected_presets.push(preset);
-                            selected_properties.push((properties, Some(preset.0.clone())));
-                        }
-                    }
-
-                    if selected_presets.is_empty() {
+                    let selected = selector.matching_presets(presets);
+                    if selected.is_empty() {
                         select_default_preset()?
                     } else {
                         (
-                            selected_properties,
-                            Some(selected_presets.iter().map(|p| &p.0).join(", ")),
+                            selected
+                                .iter()
+                                .map(|(properties, name)| (*properties, Some((*name).to_owned())))
+                                .collect(),
+                            Some(selected.iter().map(|(_, name)| *name).join(", ")),
                         )
                     }
                 }
@@ -3517,15 +3466,7 @@ impl Layer for ToolLayer {
                         Some(format!("{APP_ENV_PRESET_PREFIX}{}", selector.environment.0)),
                     )
                 } else {
-                    let selected = selector
-                        .presets
-                        .iter()
-                        .filter_map(|preset_name| {
-                            presets
-                                .get(preset_name.0.as_str())
-                                .map(|preset| (preset, preset_name.0.as_str()))
-                        })
-                        .collect::<Vec<_>>();
+                    let selected = selector.matching_presets(presets);
                     if selected.is_empty() {
                         (
                             presets.get(default_preset).into_iter().collect(),
@@ -3835,15 +3776,7 @@ impl Layer for AgentLayer {
                         Some(format!("{APP_ENV_PRESET_PREFIX}{}", selector.environment.0)),
                     )
                 } else {
-                    let selected = selector
-                        .presets
-                        .iter()
-                        .filter_map(|preset_name| {
-                            presets
-                                .get(preset_name.0.as_str())
-                                .map(|preset| (preset, preset_name.0.as_str()))
-                        })
-                        .collect::<Vec<_>>();
+                    let selected = selector.matching_presets(presets);
 
                     if selected.is_empty() {
                         (

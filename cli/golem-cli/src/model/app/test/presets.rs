@@ -24,6 +24,38 @@ use serde_json::json;
 use test_r::test;
 
 #[test]
+fn component_presets_use_last_custom_default_or_selector_order() {
+    let source = indoc! { r#"
+        app: hello-app
+        environments:
+          local:
+            server: local
+        components:
+          app:main:
+            presets:
+              first:
+                default: true
+                componentWasm: first.wasm
+              second:
+                default: true
+                componentWasm: second.wasm
+              third:
+                componentWasm: third.wasm
+              app-env:local:
+                default: true
+                componentWasm: environment.wasm
+    "# };
+    for (selected, expected) in [
+        (&[][..], "second.wasm"),
+        (&["third", "first"][..], "first.wasm"),
+    ] {
+        let (app, dir) = load_app_for_env(source, "local", selected);
+        let name = parse_component_name("app:main");
+        assert_eq!(app.component(&name).wasm(), dir.path().join(expected));
+    }
+}
+
+#[test]
 fn test_layer_non_matching_defaults() {
     let source = indoc! { r#"
         app: hello-app
