@@ -183,7 +183,14 @@ const makeRuntime = (
         agentId: createdAgentId,
       })),
   })
+  const lookups: Array<{ agentType: string; input: CoreTypes.SchemaValueTree }> = []
   const host = Layer.succeed(AgentHostClient, {
+    lookupAgentId: async (agentType: string, input: CoreTypes.SchemaValueTree) => {
+      lookups.push({ agentType, input })
+      return input.valueNodes.some((node) => node.tag === "f64-value" && node.val === 1)
+        ? hostAgentIdFor("existing")
+        : undefined
+    },
     getAgentTypeByAgentId: async () =>
       options.registered === undefined
         ? undefined
@@ -196,6 +203,7 @@ const makeRuntime = (
   } as never)
   return {
     layer: Layer.mergeAll(rpc, host),
+    lookups,
     calls,
     opens,
     lifecycle,
@@ -637,6 +645,26 @@ describe("Client 1.6 durable lifecycle", () => {
         failure: { _tag: "InvalidUuidError", value: "bad" },
       })
       expect(runtime.lifecycle.connectionOpen).toBe(4)
+    }),
+  )
+
+  it.effect("looks up the keyed agent of an input without creating it", () =>
+    Effect.gen(function* () {
+      const runtime = makeRuntime()
+      const [found, missing] = yield* Effect.gen(function* () {
+        const found = yield* Counter.client.lookup({ initial: 1 })
+        const missing = yield* Counter.client.lookup({ initial: 2 })
+        return [
+          Option.isSome(found) ? yield* found.value.agentId : undefined,
+          Option.isNone(missing),
+        ]
+      }).pipe(Effect.scoped, Effect.provide(runtime.layer))
+      expect(runtime.lookups.map(({ agentType }) => agentType)).toEqual(["Counter", "Counter"])
+      expect(runtime.opens).toEqual([
+        { agentType: "Counter", target: { kind: "getById", agentId: hostAgentIdFor("existing") } },
+      ])
+      expect(found).toBe(agentIdFor("existing"))
+      expect(missing).toBe(true)
     }),
   )
 
