@@ -95,10 +95,10 @@ in `~/.cargo/config.toml`. For other options and possibilities check [the cargo 
 
 Tests are using the [test-r library](https://test-r.vigoo.dev).
 
-During development you can run the involved tests in the usual ways: from the IDE, or using `cargo test` command selecting a specific crate and test module, for example:
+Run a specific test from the IDE or pass its filter after `--`. Check that at least one test ran:
 
 ```shell
-cargo test -p golem-worker-executor api::promise -- --report-time
+cargo test -p golem-common -- precompiled_components_are_compatible_across_engines --report-time
 ```
 
 #### Running all unit tests
@@ -176,6 +176,11 @@ cargo make generate-configs
 ```
 
 ### Preparing the pull request
+
+From the repository root, use `cargo make affected` with Bun installed to see suggested checks for staged, unstaged and non-ignored untracked paths. `cargo make affected --base origin/main` also includes changes committed since the merge base with that local ref. The command does not fetch. A missing ref or merge base is an error.
+
+The report reads Git, the WIT mirror rules and locked offline Cargo metadata. It runs no builds, generators or tests. A partial report lists paths or inputs that need manual review. Even when every path maps, choose tests that exercise the actual change and its callers.
+
 Run the format, lint and tests for the affected packages before opening a pull request. For example, for a root Rust package:
 
 ```shell
