@@ -244,8 +244,9 @@ pub fn register_collector(
 fn check_collector(collector: &dyn Collector) -> Result<(), String> {
     for desc in collector.desc() {
         let name = &desc.fq_name;
-        let def = find(name)
-            .ok_or_else(|| format!("{name} is not declared in golem_common::metrics::catalog"))?;
+        let def = find(name).ok_or_else(|| {
+            format!("{name} is not declared in golem_service_support::metrics::catalog")
+        })?;
         if !desc.variable_labels.iter().eq(def.labels.iter()) {
             return Err(format!(
                 "{name} has the labels {:?}, the catalog declares {:?}",
@@ -255,8 +256,9 @@ fn check_collector(collector: &dyn Collector) -> Result<(), String> {
     }
     for family in collector.collect() {
         let name = family.name();
-        let def = find(name)
-            .ok_or_else(|| format!("{name} is not declared in golem_common::metrics::catalog"))?;
+        let def = find(name).ok_or_else(|| {
+            format!("{name} is not declared in golem_service_support::metrics::catalog")
+        })?;
         let metric_type = match family.get_field_type() {
             prometheus::proto::MetricType::COUNTER => MetricType::Counter,
             prometheus::proto::MetricType::GAUGE => MetricType::Gauge,
@@ -295,7 +297,7 @@ pub fn register_process_metrics(registry: &Registry) {
             .all(|desc| desc.fq_name.starts_with(PROCESS.prefix))
     );
     if let Err(err) = registry.register(Box::new(collector)) {
-        tracing::warn!("Failed to register the process metrics: {err}");
+        tracing::warn!(target: "golem_common::metrics::catalog", "Failed to register the process metrics: {err}");
     }
 }
 
@@ -1334,7 +1336,7 @@ catalog! {
 /// Renders the `operate/metrics` documentation page from the catalog.
 pub fn render_docs_page() -> String {
     let mut page = String::from(
-        "{/* This page is generated from golem-common/src/metrics/catalog.rs by \
+        "{/* This page is generated from golem-service-support/src/metrics/catalog.rs by \
          `cargo make generate-docs-metrics`. Do not edit it by hand. */}\n\n\
          # Metrics\n\n\
          ## Overview\n\n\

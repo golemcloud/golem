@@ -15,9 +15,9 @@
 use desert_rust::BinaryCodec;
 use golem_api_grpc::proto::golem;
 use golem_common::SafeDisplay;
-use golem_common::metrics::api::ApiErrorDetails;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::error::ApiErrorDetails;
 use golem_common::model::oplog::{AgentError, ReplayDivergence};
 use golem_common::model::quota::ResourceName;
 use golem_common::model::{

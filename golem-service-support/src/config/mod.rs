@@ -15,11 +15,11 @@
 pub mod byte_size;
 pub mod server_settings;
 
-use crate::SafeDisplay;
-use crate::model::RetryConfig;
 use figment::Figment;
 use figment::providers::{Env, Format, Serialized, Toml};
 use figment::value::Value;
+use golem_common::SafeDisplay;
+use golem_common::model::RetryConfig;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -251,6 +251,7 @@ fn visit_dump<'a>(
     }
 }
 
+#[allow(clippy::print_stdout, reason = "Config dumps write to standard output")]
 pub(crate) mod dump {
     use crate::config::{ENV_VAR_NESTED_SEPARATOR, ENV_VAR_PREFIX};
     use figment::Metadata;
@@ -444,44 +445,6 @@ impl Default for RedisConfig {
             username: None,
             password: None,
             tls: false,
-        }
-    }
-}
-
-impl Default for RetryConfig {
-    fn default() -> Self {
-        Self::max_attempts_5()
-    }
-}
-
-impl RetryConfig {
-    pub fn max_attempts_3() -> RetryConfig {
-        Self {
-            max_attempts: 3,
-            min_delay: Duration::from_millis(100),
-            max_delay: Duration::from_secs(1),
-            multiplier: 3.0,
-            max_jitter_factor: Some(0.15),
-        }
-    }
-
-    pub fn max_attempts_5() -> RetryConfig {
-        Self {
-            max_attempts: 5,
-            min_delay: Duration::from_millis(100),
-            max_delay: Duration::from_secs(2),
-            multiplier: 2.0,
-            max_jitter_factor: Some(0.15),
-        }
-    }
-
-    pub fn no_retries() -> RetryConfig {
-        Self {
-            max_attempts: 0,
-            min_delay: Duration::from_millis(0),
-            max_delay: Duration::from_millis(0),
-            multiplier: 1.0,
-            max_jitter_factor: None,
         }
     }
 }

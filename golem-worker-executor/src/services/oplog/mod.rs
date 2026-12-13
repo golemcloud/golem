@@ -30,7 +30,6 @@ pub use compressed::{CompressedOplogArchive, CompressedOplogArchiveService, Comp
 use desert_rust::BinaryCodec;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::agent::AgentMode;
 use golem_common::model::card::InvocationWalletPin;
 use golem_common::model::component::ComponentRevision;
@@ -53,6 +52,9 @@ use golem_common::model::{
 use golem_common::retries::get_delay;
 use golem_common::serialization::serialize;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use serde::{Deserialize, Serialize};
 
 pub use ephemeral::EphemeralOplog;

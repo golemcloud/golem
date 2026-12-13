@@ -185,6 +185,7 @@ pub mod caching {
 
 pub mod api {
     use crate::metrics::catalog;
+    use golem_common::model::error::ApiErrorDetails;
     use lazy_static::lazy_static;
     use prometheus::{Gauge, HistogramVec};
     use std::fmt::Debug;
@@ -233,14 +234,6 @@ pub mod api {
         pub span: Span,
     }
 
-    pub trait ApiErrorDetails {
-        fn trace_error_kind(&self) -> &'static str;
-
-        fn is_expected(&self) -> bool;
-
-        fn take_cause(&mut self) -> Option<anyhow::Error>;
-    }
-
     impl RecordedApiRequest {
         pub fn new(api_name: &'static str, api_type: &'static str, span: Span) -> Self {
             Self {
@@ -276,7 +269,7 @@ pub mod api {
             if let Some(start) = self.start_time.take() {
                 self.span.in_scope(|| {
                     let elapsed = start.elapsed();
-                    debug!(elapsed_ms = elapsed.as_millis(), "API request succeeded");
+                    debug!(target: "golem_common::metrics::api", elapsed_ms = elapsed.as_millis(), "API request succeeded");
 
                     record_api_success(self.api_name, self.api_type, elapsed);
                 })
@@ -292,13 +285,13 @@ pub mod api {
                         // expected error, no need to display cause.
                         // TODO: make this nicer
                         error.take_cause();
-                        debug!(
+                        debug!(target: "golem_common::metrics::api",
                             elapsed_ms = elapsed.as_millis(),
                             error = format!("{:?}", error),
                             "API request failed",
                         );
                     } else {
-                        error!(
+                        error!(target: "golem_common::metrics::api",
                             elapsed_ms = elapsed.as_millis(),
                             error = format!("{:?}", error),
                             "API request failed",

@@ -1,7 +1,6 @@
 use crate::api::make_open_api_service;
 use crate::bootstrap::Services;
 use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
-use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::card::owner::EmptyOwnerPattern;
 use golem_common::model::card::recipient::RecipientPattern;
@@ -25,6 +24,7 @@ use golem_service_base::db::PoolApi;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::repo::{Blob, SqlDateTime};
+use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use poem::http::StatusCode;
 use poem::test::TestClient;
 use serde_json::json;

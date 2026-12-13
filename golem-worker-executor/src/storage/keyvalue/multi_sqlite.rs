@@ -18,8 +18,10 @@ use crate::storage::keyvalue::{
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
-use golem_common::config::DbSqliteConfig;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
+use golem_service_support::config::DbSqliteConfig;
 use std::fmt::{Debug, Formatter};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

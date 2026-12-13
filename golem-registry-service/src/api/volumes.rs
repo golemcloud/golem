@@ -20,11 +20,12 @@ use crate::services::{
 use golem_common::base_model::volume::{
     Volume, VolumeCreation, VolumeId, VolumeRevision, VolumeUpdate,
 };
-use golem_common::metrics::api::{ApiErrorDetails, RecordedApiRequest};
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::error::ApiErrorDetails;
 use golem_common::model::poem::NoContentResponse;
-use golem_common::recorded_http_api_request;
 use golem_service_base::{api_tags::ApiTags, model::auth::GolemSecurityScheme};
+use golem_service_support::metrics::api::RecordedApiRequest;
+use golem_service_support::recorded_http_api_request;
 use poem::http::StatusCode;
 use poem::{Endpoint, EndpointExt, IntoEndpoint, IntoResponse, Response};
 use poem_openapi::{

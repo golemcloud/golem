@@ -14,8 +14,10 @@ members = [
     "golem-model-mock",
     "golem-native-tool",
     "golem-package",
+    "golem-redis",
     "golem-rust-macro",
     "golem-service-base",
+    "golem-service-support",
     "golem-component-compilation-service",
     "golem-component-host",
     "golem-registry-service",
@@ -65,11 +67,13 @@ golem-model-mock = { version = "=0.0.0", path = "golem-model-mock" }
 golem-native-tool = { version = "=0.0.0", path = "golem-native-tool" }
 golem-openapi-client-generator = { version = "=0.0.0", path = "golem-openapi-client-generator" }
 golem-package = { version = "=0.0.0", path = "golem-package" }
+golem-redis = { version = "=0.0.0", path = "golem-redis" }
 golem-registry-service = { path = "golem-registry-service" }
 golem-rust-macro = { version = "=0.0.0", path = "golem-rust-macro" }
 golem-schema = { version = "=0.0.0", path = "golem-schema", default-features = false }
 golem-schema-derive = { version = "=0.0.0", path = "golem-schema-derive" }
 golem-service-base = { version = "=0.0.0", path = "golem-service-base" }
+golem-service-support = { version = "=0.0.0", path = "golem-service-support" }
 golem-shard-manager = { path = "golem-shard-manager" }
 golem-size-analysis = { version = "=0.0.0", path = "golem-size-analysis", default-features = false }
 golem-test-framework = { version = "=0.0.0", path = "golem-test-framework" }

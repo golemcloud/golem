@@ -1,4 +1,3 @@
-use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::account::AccountId;
 use golem_common::model::application::ApplicationName;
 use golem_common::model::component::{ComponentName, ComponentRevision};
@@ -21,6 +20,7 @@ use golem_registry_service::startup::{StartupPhase, StartupProgress};
 use golem_schema::Empty;
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use test_r::{test, timeout};

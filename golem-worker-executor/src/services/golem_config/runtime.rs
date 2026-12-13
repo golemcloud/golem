@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use golem_common::SafeDisplay;
-use golem_common::config::byte_size;
 use golem_common::model::{
     DEFAULT_INVOCATION_RESULT_BLOOM_BITS, DEFAULT_INVOCATION_RESULT_BLOOM_HASHES,
     DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY, InvocationResultMembership,
 };
+use golem_service_support::config::byte_size;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::num::{NonZeroU64, NonZeroUsize};

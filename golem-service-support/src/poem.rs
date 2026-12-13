@@ -1,6 +1,6 @@
-use crate::base_model::api;
 use crate::metrics::catalog;
-use crate::model::error::ErrorBody;
+use golem_common::base_model::api;
+use golem_common::model::error::ErrorBody;
 use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::{FutureExt, Span, SpanKind, TraceContextExt, Tracer};
 use opentelemetry::{Context, Key, KeyValue, global};
@@ -351,7 +351,7 @@ impl<E: Endpoint> Endpoint for CliClientInfoEndpoint<E> {
         req.set_data(client_info.clone());
 
         if has_client_headers {
-            let span = tracing::info_span!(
+            let span = tracing::info_span!(target: "golem_common::poem",
                 "cli_client",
                 client_version = client_info.client_version.as_deref().unwrap_or(""),
                 client_platform = client_info.client_platform.as_deref().unwrap_or(""),

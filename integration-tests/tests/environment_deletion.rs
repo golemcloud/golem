@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
+use golem_service_support::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_test_framework::config::{
     DbType, EnvBasedTestDependencies, EnvBasedTestDependenciesConfig, TestDependencies,
 };
@@ -122,7 +122,6 @@ mod tests {
         WorkerClientLive, WorkerError,
     };
     use golem_client::model::GetOplogResponse;
-    use golem_common::config::DbPostgresConfig;
     use golem_common::model::api::error_code;
     use golem_common::model::component::ComponentDto;
     use golem_common::model::environment::Environment;
@@ -132,6 +131,7 @@ mod tests {
     };
     use golem_common::serialization::{deserialize, serialize};
     use golem_common::{agent_key, data_value};
+    use golem_service_support::config::DbPostgresConfig;
     use golem_test_framework::components::rdb::DbInfo;
     use golem_test_framework::config::dsl_impl::TestUserContext;
     use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until, within};

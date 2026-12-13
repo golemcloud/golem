@@ -37,7 +37,7 @@ use crate::service::limit::{LimitService, RemoteLimitService};
 use crate::service::worker::{WorkerClient, WorkerExecutorWorkerClient, WorkerService};
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient;
 use golem_common::model::golem_issuer::GolemIssuer;
-use golem_common::redis::RedisPool;
+use golem_redis::RedisPool;
 use golem_service_base::clients::registry::{GrpcRegistryService, RegistryService};
 use golem_service_base::clients::shard_manager::{GrpcShardManager, ShardManager};
 use golem_service_base::config::BlobStorageConfig;

@@ -15,7 +15,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use golem_cli::fs;
-use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
+use golem_service_support::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use std::path::{Path, PathBuf};
 use std::sync::{Once, OnceLock};
 use test_r::{tag_suite, test_dep};

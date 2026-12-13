@@ -38,7 +38,6 @@ use golem_client::model::{
     AgentFilesSourceKind, AgentKeyRequest, CompleteParameters, CreateAgentRequest,
     UpdateWorkerRequest, WorkersMetadataRequest,
 };
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::{
@@ -73,6 +72,9 @@ use golem_common::model::{
 use golem_common::schema::{ExternalSchemaValue, TypedSchemaValue};
 use golem_component_host::extraction::extract_component_metadata;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;

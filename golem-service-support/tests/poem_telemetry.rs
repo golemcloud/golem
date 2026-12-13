@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use golem_common::poem::{HttpMetrics, OpenTelemetryTracing, PrometheusExporter};
+use golem_service_support::poem::{HttpMetrics, OpenTelemetryTracing, PrometheusExporter};
 use opentelemetry::trace::{SpanId, TracerProvider};
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::propagation::TraceContextPropagator;

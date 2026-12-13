@@ -44,6 +44,44 @@ pub struct RetryConfig {
     pub max_jitter_factor: Option<f64>,
 }
 
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self::max_attempts_5()
+    }
+}
+
+impl RetryConfig {
+    pub fn max_attempts_3() -> RetryConfig {
+        Self {
+            max_attempts: 3,
+            min_delay: Duration::from_millis(100),
+            max_delay: Duration::from_secs(1),
+            multiplier: 3.0,
+            max_jitter_factor: Some(0.15),
+        }
+    }
+
+    pub fn max_attempts_5() -> RetryConfig {
+        Self {
+            max_attempts: 5,
+            min_delay: Duration::from_millis(100),
+            max_delay: Duration::from_secs(2),
+            multiplier: 2.0,
+            max_jitter_factor: Some(0.15),
+        }
+    }
+
+    pub fn no_retries() -> RetryConfig {
+        Self {
+            max_attempts: 0,
+            min_delay: Duration::from_millis(0),
+            max_delay: Duration::from_millis(0),
+            multiplier: 1.0,
+            max_jitter_factor: None,
+        }
+    }
+}
+
 impl SafeDisplay for RetryConfig {
     fn to_safe_string(&self) -> String {
         let mut result = String::new();

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(test)]
+test_r::enable!();
+
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, atomic};
@@ -25,8 +28,8 @@ use fred::types::config::TlsConnector;
 use fred::types::{InfoKind, Limit, Map, MultipleKeys, MultipleValues};
 use tracing::{Level, debug};
 
-use crate::metrics::redis::{record_redis_failure, record_redis_success};
-use crate::serialization::{deserialize, serialize};
+use golem_common::serialization::{deserialize, serialize};
+use golem_service_support::metrics::redis::{record_redis_failure, record_redis_success};
 
 // Re-export fred Error
 pub use fred::prelude::Error as RedisError;
@@ -50,7 +53,9 @@ impl RedisPool {
         }
     }
 
-    pub async fn configured(config: &crate::config::RedisConfig) -> Result<RedisPool, RedisError> {
+    pub async fn configured(
+        config: &golem_service_support::config::RedisConfig,
+    ) -> Result<RedisPool, RedisError> {
         let mut redis_config = Config::from_url(config.url().as_str())?;
         redis_config.tracing = TracingConfig::new(config.tracing);
         redis_config.tracing.default_tracing_level = Level::DEBUG;
@@ -891,7 +896,7 @@ return 1
         )?;
         let info: HashMap<&str, &str> =
             HashMap::from_iter(info.lines().filter_map(|line| line.trim().split_once(':')));
-        debug!(info = format!("{:?}", info), "Redis replication info");
+        debug!(target: "golem_common::redis", info = format!("{:?}", info), "Redis replication info");
         let connected_slaves = info
             .get("connected_slaves")
             .and_then(|s| s.parse().ok())

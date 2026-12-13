@@ -99,7 +99,6 @@ use crate::services::volume::VolumeService;
 use crate::startup::StartupProgress;
 use anyhow::{Context, anyhow};
 use golem_common::IntoAnyhow;
-use golem_common::config::DbConfig;
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::db;
@@ -113,6 +112,7 @@ use golem_service_base::storage::blob::s3::{
     ConfiguredS3BlobStorageFactory, S3BlobStorageFactory, S3StartupNamespace,
 };
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
+use golem_service_support::config::DbConfig;
 use include_dir::include_dir;
 use std::sync::Arc;
 

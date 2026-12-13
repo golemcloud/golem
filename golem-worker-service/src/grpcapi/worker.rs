@@ -54,11 +54,11 @@ use golem_common::model::{
     AgentFingerprint, AgentId, IdempotencyKey, IdempotencyScope, InvocationId,
     InvocationRequestKey, OwnedAgentId, PromiseId,
 };
-use golem_common::recorded_grpc_api_request;
 use golem_schema::proto::golem::common::Empty;
 use golem_service_base::grpc::proto_agent_id_string;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::surface::Surface;
+use golem_service_support::recorded_grpc_api_request;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use tracing::Instrument;

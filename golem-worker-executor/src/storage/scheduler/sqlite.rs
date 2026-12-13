@@ -19,12 +19,12 @@ use super::{
 use async_trait::async_trait;
 
 use futures::FutureExt;
-use golem_common::config::DbSqliteConfig;
 use golem_common::model::{ScheduleId, ShardAssignment, ShardId};
 use golem_common::serialization::decode;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{Pool, PoolApi};
 use golem_service_base::migration::{IncludedMigrationsDir, Migrations};
+use golem_service_support::config::DbSqliteConfig;
 use include_dir::include_dir;
 use std::time::Duration;
 use uuid::Uuid;

@@ -1,4 +1,3 @@
-use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::account::{AccountEmail, AccountSummary};
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::component::{
@@ -23,6 +22,7 @@ use golem_registry_service::services::native_tool_catalog::NativeToolDescriptor;
 use golem_schema::Empty;
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use test_r::{test, timeout};
 use tokio::task::JoinSet;

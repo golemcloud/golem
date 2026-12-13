@@ -36,35 +36,22 @@ full = [
     "serde_json/unbounded_depth",
     "dep:golem-api-grpc",
     "dep:applying",
-    "dep:console-subscriber",
-    "dep:figment",
-    "dep:fred",
     "dep:heck",
-    "dep:humanize-rs",
     "dep:itertools",
     "dep:lazy_static",
     "dep:mac_address",
     "dep:nonempty-collections",
     "dep:openidconnect",
-    "dep:opentelemetry",
-    "dep:opentelemetry_sdk",
-    "dep:opentelemetry-otlp",
     "dep:poem",
     "dep:poem-openapi",
-    "dep:prometheus",
     "dep:prost",
     "dep:prost-types",
-    "dep:scc",
     "dep:serde_yaml",
     "dep:similar",
     "dep:sqlx",
     "dep:stacker",
     "dep:tokio",
-    "dep:toml",
     "dep:tonic",
-    "dep:tracing-opentelemetry",
-    "dep:tracing-subscriber",
-    "dep:tracing-serde",
     "dep:wasm-wave",
     "dep:semver"
 ]
@@ -84,16 +71,12 @@ bit-vec = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 combine = { workspace = true }
-console-subscriber = { workspace = true, optional = true }
 data-encoding = { workspace = true }
 derive_more = { workspace = true }
 desert_rust = { workspace = true, optional = true }
-figment = { workspace = true, optional = true }
-fred = { workspace = true, optional = true }
 glob-match = { workspace = true }
 heck = { workspace = true, optional = true }
 http = { workspace = true }
-humanize-rs = { workspace = true, optional = true }
 humantime = { workspace = true }
 humantime-serde = { workspace = true }
 ident-mash = { workspace = true }
@@ -106,19 +89,14 @@ lazy_static = { workspace = true, optional = true }
 mac_address = { workspace = true, optional = true }
 nonempty-collections = { workspace = true, optional = true }
 openidconnect = { workspace = true, optional = true }
-opentelemetry = { workspace = true, optional = true }
-opentelemetry_sdk = { workspace = true, optional = true }
-opentelemetry-otlp = { workspace = true, optional = true }
 poem = { workspace = true, optional = true }
 poem-openapi = { workspace = true, optional = true }
-prometheus = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 prost-types = { workspace = true, optional = true }
 rand = { workspace = true }
 range-set-blaze = { workspace = true }
 regex = { workspace = true }
 rustix = { workspace = true }
-scc = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true, optional = true }
@@ -131,13 +109,9 @@ strum = { workspace = true }
 strum_macros = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
-toml = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
 tracing = { workspace = true }
-tracing-opentelemetry = { workspace = true, optional = true }
-tracing-subscriber = { workspace = true, optional = true }
-tracing-serde = { workspace = true, optional = true }
 typed-path = { workspace = true }
 url = { workspace = true }
 urlencoding = { workspace = true }
@@ -145,10 +119,6 @@ uuid = { workspace = true }
 wasmtime = { workspace = true, optional = true }
 wasm-wave = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
-
-[[test]]
-name = "poem_telemetry"
-harness = false
 
 [[bench]]
 name = "structural_format"
@@ -162,17 +132,13 @@ harness = false
 anyhow = { workspace = true }
 assert2 = { workspace = true }
 criterion = { workspace = true }
-figment = { workspace = true, features = ["test"] }
-futures = { workspace = true }
 golem-schema = { workspace = true, features = ["proptest"] }
 goldenfile = { workspace = true }
 indoc = { workspace = true }
 jsonschema = { workspace = true }
 pretty_assertions = { workspace = true, features = ["unstable"] }
 proptest = { workspace = true }
-tempfile = { workspace = true }
 test-r = { workspace = true }
-tracing-test = { workspace = true }
 quote = { workspace = true }
 syn = { workspace = true, features = ["full", "parsing"] }
 

@@ -35,9 +35,9 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use crate::SafeDisplay;
 use crate::config::env_config_provider;
 use crate::tracing::format::JsonFlattenSpanFormatter;
+use golem_common::SafeDisplay;
 
 pub use origin::TraceOrigin;
 
@@ -749,7 +749,7 @@ where
 
     std::panic::set_hook({
         Box::new(|panic_info| {
-            error!(panic_info = %panic_info, panic_backtrace=%Backtrace::force_capture() , "panic");
+            error!(target: "golem_common::tracing", panic_info = %panic_info, panic_backtrace=%Backtrace::force_capture() , "panic");
         })
     });
 
@@ -757,14 +757,14 @@ where
     if otlp_filter_env.as_ref().map(|(_, name)| *name) == Some(DEPRECATED_OTLP_FILTER_VAR)
         && !config.dtor_friendly
     {
-        warn!(
+        warn!(target: "golem_common::tracing",
             "{DEPRECATED_OTLP_FILTER_VAR} is deprecated and will be removed; \
              set {OTLP_FILTER_VAR} instead. It filters traces, not logs."
         );
     }
 
     if !config.dtor_friendly {
-        info!(
+        info!(target: "golem_common::tracing",
             // NOTE: intentionally logged as string and not as structured
             tracing_config = serde_json::to_string(&config).expect("cannot serialize log config"),
             // What `GOLEM_OTLP_FILTER` resolves to, and where it came from, so an

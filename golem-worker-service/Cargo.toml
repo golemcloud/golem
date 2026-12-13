@@ -39,6 +39,8 @@ harness = false
 golem-api-grpc = { workspace = true }
 golem-async-trait = { workspace = true }
 golem-common = { workspace = true, default-features = true }
+golem-redis = { workspace = true }
+golem-service-support = { workspace = true }
 golem-schema = { workspace = true, features = ["protobuf"] }
 golem-service-base = { workspace = true }
 

@@ -78,7 +78,6 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::Wo
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetRunningWorkersMetadataRequest, get_running_workers_metadata_response,
 };
-use golem_common::config::{DbSqliteConfig, RedisConfig};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, AgentTypeName, ParsedAgentKey, ResolvedOwnerContext};
 use golem_common::model::application::ApplicationId;
@@ -106,6 +105,7 @@ use golem_common::model::oplog::{
     types::SerializableP3HttpBodyChunk, types::SerializableToolOperationTerminal,
 };
 use golem_common::model::regions::OplogRegion;
+use golem_service_support::config::{DbSqliteConfig, RedisConfig};
 mod oplog_fixture;
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentConfigEntryDto, AgentMetadataDto};

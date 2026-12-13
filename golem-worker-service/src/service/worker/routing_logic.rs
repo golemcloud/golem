@@ -19,12 +19,12 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::Wo
 use golem_common::SafeDisplay;
 use golem_common::model::RetryConfig;
 use golem_common::model::{AgentId, Pod, ShardId};
-use golem_common::retriable_error::{IsRetriableError, is_grpc_message_size_limit};
 use golem_common::retries::get_delay;
 use golem_service_base::clients::shard_manager::ShardManagerError;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::grpc::client::MultiTargetGrpcClient;
 use golem_service_base::service::routing_table::HasRoutingTableService;
+use golem_service_support::retriable_error::{IsRetriableError, is_grpc_message_size_limit};
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::future::Future;
@@ -780,7 +780,7 @@ impl RetrySpan {
 #[cfg(test)]
 mod tests {
     use super::{CallWorkerExecutorError, not_replayed};
-    use golem_common::retriable_error::IsRetriableError;
+    use golem_service_support::retriable_error::IsRetriableError;
     use test_r::test;
     use tonic::{Code, Status};
 

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::AgentId;
 use golem_common::model::agent::{
     AgentTypeName, RegisteredAgentType, RegisteredAgentTypeImplementer,
@@ -23,6 +22,9 @@ use golem_service_base::clients::registry::{RegistryService, RegistryServiceErro
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::service::type_id_resolution::{
     InvalidationGenerations, TypeIdResolutionCache,
+};
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
 };
 use std::sync::Arc;
 use std::time::Duration;

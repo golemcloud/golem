@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::{ConfigError, ConfigLoader, LoadOrDump, dump_config, server_settings};
-use crate::SafeDisplay;
 use figment::Figment;
 use figment::providers::{Format, Toml};
+use golem_common::SafeDisplay;
 use serde::{Deserialize, Serialize};
 use test_r::test;
 
@@ -407,7 +407,7 @@ fn server_settings_preserve_typed_error_origins_and_advanced_precedence() {
     #[derive(Debug, Default, Serialize, Deserialize)]
     struct Settings {
         tracing: crate::tracing::TracingConfig,
-        issuers: Vec<crate::model::golem_issuer::GolemIssuer>,
+        issuers: Vec<golem_common::model::golem_issuer::GolemIssuer>,
     }
 
     impl SafeDisplay for Settings {

@@ -5477,7 +5477,7 @@ async fn durable_stream_producer_recovers_from_sqlite_storage_restart(_tracing: 
     use golem_schema::schema::SchemaFingerprintV1;
 
     let tempdir = tempfile::TempDir::new().expect("Cannot create temp dir");
-    let config = golem_common::config::DbSqliteConfig {
+    let config = golem_service_support::config::DbSqliteConfig {
         database: tempdir
             .path()
             .join("durable-stream.db")
@@ -11223,7 +11223,7 @@ async fn an_unlisted_blob_object_is_never_read_on_the_filesystem_backend(_tracin
 #[test]
 async fn an_unlisted_blob_object_is_never_read_on_the_sqlite_backend(_tracing: &Tracing) {
     let root = tempfile::TempDir::new().unwrap();
-    let pool = SqlitePool::configured(&golem_common::config::DbSqliteConfig {
+    let pool = SqlitePool::configured(&golem_service_support::config::DbSqliteConfig {
         database: root
             .path()
             .join("blob_storage.db")
@@ -13829,7 +13829,7 @@ async fn concurrent_get_or_open_does_not_cause_unique_key_violation(_tracing: &T
         .join("indexed.db")
         .to_string_lossy()
         .into_owned();
-    let config = golem_common::config::DbSqliteConfig {
+    let config = golem_service_support::config::DbSqliteConfig {
         database,
         max_connections: 10,
         foreign_keys: false,
@@ -15489,7 +15489,7 @@ async fn reserved_start_through_production_stack_smoke(_tracing: &Tracing) {
 
 /// The fence, end to end through the real oplog service, on SQLite.
 async fn fencing_oplog_service(tempdir: &tempfile::TempDir, name: &str) -> PrimaryOplogService {
-    let config = golem_common::config::DbSqliteConfig {
+    let config = golem_service_support::config::DbSqliteConfig {
         database: tempdir
             .path()
             .join(format!("{name}.db"))
@@ -16610,7 +16610,7 @@ async fn a_stale_create_of_an_oplog_the_owner_already_created_is_fenced_not_fata
 async fn archive_storages(
     tempdir: &tempfile::TempDir,
 ) -> Vec<(&'static str, Arc<dyn IndexedStorage + Send + Sync>)> {
-    let config = golem_common::config::DbSqliteConfig {
+    let config = golem_service_support::config::DbSqliteConfig {
         database: tempdir
             .path()
             .join("archive.db")

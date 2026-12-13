@@ -18,7 +18,7 @@ mod etcd_secured;
 mod fake_registry;
 mod shard_management;
 
-use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
+use golem_service_support::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_test_framework::components::etcd::docker_etcd::DockerEtcd;
 use std::sync::{Arc, Once};
 use test_r::{sequential_suite, test, test_dep};

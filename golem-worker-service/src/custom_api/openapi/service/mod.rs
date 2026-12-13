@@ -19,7 +19,6 @@ use crate::service::worker::{AgentBinding, WorkerService};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
 use golem_common::model::AgentInvocationResult;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::caller::Caller;
@@ -29,6 +28,7 @@ use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_service_base::custom_api::MountTarget;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::surface::Surface;
+use golem_service_support::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
 use serde_json::Value;
 use std::sync::Arc;
 

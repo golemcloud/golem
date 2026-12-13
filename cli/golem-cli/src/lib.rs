@@ -15,8 +15,8 @@
 #![recursion_limit = "512"]
 
 use clap_verbosity_flag::Verbosity;
-use golem_common::tracing::directive;
-use golem_common::tracing::directive::{debug, warn};
+use golem_service_support::tracing::directive;
+use golem_service_support::tracing::directive::{debug, warn};
 use shadow_rs::shadow;
 use std::future::Future;
 use std::io::Write;
@@ -95,7 +95,7 @@ pub fn version() -> &'static str {
 pub const LOG_FILTER_ENV_VAR: &str = "GOLEM_LOG_FILTER";
 
 pub fn init_tracing(verbosity: Verbosity, pretty_mode: bool) {
-    let mut layers = vec![golem_common::tracing::propagation_layer().boxed()];
+    let mut layers = vec![golem_service_support::tracing::propagation_layer().boxed()];
     if let Some(level) = verbosity.tracing_level() {
         let subscriber = tracing_subscriber::fmt::layer();
 

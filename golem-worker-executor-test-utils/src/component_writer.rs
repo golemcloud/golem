@@ -16,7 +16,6 @@ use anyhow::{Context, anyhow};
 use golem_common::base_model::component_metadata::{
     AgentTypeProvisionConfig, ComponentProvisionConfig, ConfigBinding, KnownExports,
 };
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::account::AccountEmail;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
@@ -28,6 +27,9 @@ use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::schema::agent::AgentTypeSchema;
 use golem_component_host::extraction::extract_agent_type_schemas;
 use golem_service_base::model::component::Component;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use golem_test_framework::dsl::default_test_agent_initial_permissions_for_account;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};

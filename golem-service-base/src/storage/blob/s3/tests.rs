@@ -1318,7 +1318,7 @@ fn missing_error(error: anyhow::Error) -> Option<BlobMissingError> {
 struct LogLines(Arc<Mutex<Vec<u8>>>);
 
 impl LogLines {
-    /// Gives the `op_label` of each event of the retry loop of `golem_common::retries`, in the
+    /// Gives the `op_label` of each event of the retry loop of `golem_service_support::retries`, in the
     /// order of the events.
     fn retry_ops(&self) -> Vec<String> {
         String::from_utf8(self.0.lock().unwrap().clone())
