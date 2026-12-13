@@ -119,7 +119,7 @@ export * as DynamicClient from "./DynamicClient.js"
  */
 export * as Element from "./Element.js"
 
-/** Effect workflows (`effect/workflow`) on Golem durable agents. @since 1.6.0 @category modules */
+/** Effect workflows (`effect/workflow`) on Golem durable agents. @since 2.0.0 @category modules */
 export * as GolemWorkflow from "./GolemWorkflow.js"
 
 /**

@@ -1,7 +1,8 @@
 /**
  * Workflow conformance case — runs the engine-neutral scenarios of Effect 4.2.1's own workflow
- * test suites on Golem (see `components/agents/src/workflow-conformance.ts`), and one Golem
- * scenario that crashes a workflow agent while three activities run concurrently.
+ * test suites on Golem (see `components/agents/src/workflow-conformance.ts`), and two Golem
+ * scenarios that crash a workflow agent: one while three activities run concurrently, and one
+ * after an activity completed a deferred of its own execution.
  *
  * `ConformanceDriver.run` returns `ok` or the first difference from the expected result. Every
  * scenario runs on its own driver agent, six at a time, and the case reports every failure.
@@ -83,6 +84,35 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
         : release.answer === "ok"
           ? { ...(yield* runScenario("fan-out-check", fanOutId)), scenario: "fan-out-crash" }
           : { scenario: "fan-out-crash", answer: `fail: fan-out-release: ${release.answer}` },
+    )
+  }
+
+  // An activity that completes its own execution's deferred, across a crash of the workflow agent.
+  const selfDeferredId = `self-deferred-${session.stamp}`
+  const selfDeferred = yield* runScenario("self-deferred-start", selfDeferredId)
+  const selfExecutionId = /^ok:([0-9a-f]{32})$/.exec(selfDeferred.answer)?.[1]
+  if (selfExecutionId === undefined)
+    results.push({
+      scenario: "self-deferred-crash",
+      answer: `fail: self-deferred-start: ${selfDeferred.answer}`,
+    })
+  else {
+    const workflowAgent = `ConfSelfDeferredWorkflow(${JSON.stringify(selfExecutionId)})`
+    yield* liftCliError(cli.run(["--local", "agent", "simulate-crash", workflowAgent]))
+    // The run waits for `release`, so it must still run at the crash.
+    const entries = yield* oplogEntries(workflowAgent)
+    const count = (type: string) => entries.filter((entry) => entry?.type === type).length
+    const running = count("AgentInvocationStarted") - count("AgentInvocationFinished")
+    results.push(
+      running !== 1
+        ? {
+            scenario: "self-deferred-crash",
+            answer: `fail: expected 1 running invocation at the crash, got ${running}`,
+          }
+        : {
+            ...(yield* runScenario("self-deferred-check", selfDeferredId)),
+            scenario: "self-deferred-crash",
+          },
     )
   }
 
