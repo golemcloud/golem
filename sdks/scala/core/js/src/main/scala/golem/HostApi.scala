@@ -34,6 +34,57 @@ import scala.scalajs.js.typedarray.Uint8Array
  */
 object HostApi {
 
+  type ActorIdLiteral       = AgentIdLiteral
+  type ActorStatus          = AgentStatus
+  type ActorMetadata        = AgentMetadata
+  type RevertActorTarget    = RevertAgentTarget
+  type RegisteredActorType  = RegisteredAgentType
+  type ActorPropertyFilter  = AgentPropertyFilter
+  type ActorNameFilter      = AgentNameFilter
+  type ActorStatusFilter    = AgentStatusFilter
+  type ActorVersionFilter   = AgentVersionFilter
+  type ActorCreatedAtFilter = AgentCreatedAtFilter
+  type ActorEnvFilter       = AgentEnvFilter
+  type ActorConfigFilter    = AgentConfigFilter
+  type ActorAllFilter       = AgentAllFilter
+  type ActorAnyFilter       = AgentAnyFilter
+  type GetActorsHandle      = GetAgentsHandle
+  type ActorIdParts         = AgentIdParts
+  lazy val ActorIdLiteral: AgentIdLiteral.type             = AgentIdLiteral
+  lazy val ActorStatus: AgentStatus.type                   = AgentStatus
+  lazy val ActorMetadata: AgentMetadata.type               = AgentMetadata
+  lazy val RevertActorTarget: RevertAgentTarget.type       = RevertAgentTarget
+  lazy val RegisteredActorType: RegisteredAgentType.type   = RegisteredAgentType
+  lazy val ActorPropertyFilter: AgentPropertyFilter.type   = AgentPropertyFilter
+  lazy val ActorNameFilter: AgentNameFilter.type           = AgentNameFilter
+  lazy val ActorStatusFilter: AgentStatusFilter.type       = AgentStatusFilter
+  lazy val ActorVersionFilter: AgentVersionFilter.type     = AgentVersionFilter
+  lazy val ActorCreatedAtFilter: AgentCreatedAtFilter.type = AgentCreatedAtFilter
+  lazy val ActorEnvFilter: AgentEnvFilter.type             = AgentEnvFilter
+  lazy val ActorConfigFilter: AgentConfigFilter.type       = AgentConfigFilter
+  lazy val ActorAllFilter: AgentAllFilter.type             = AgentAllFilter
+  lazy val ActorAnyFilter: AgentAnyFilter.type             = AgentAnyFilter
+  lazy val ActorIdParts: AgentIdParts.type                 = AgentIdParts
+
+  def registeredActorType(typeName: String): Option[RegisteredActorType]                    = registeredAgentType(typeName)
+  def getAllActorTypes(): List[RegisteredActorType]                                         = getAllAgentTypes()
+  def parseActorId(actorId: String): Either[String, ActorIdParts]                           = parseAgentId(actorId)
+  def resolveActorId(componentReference: String, actorName: String): Option[ActorIdLiteral] =
+    resolveAgentId(componentReference, actorName)
+  def resolveActorIdStrict(componentReference: String, actorName: String): Option[ActorIdLiteral] =
+    resolveAgentIdStrict(componentReference, actorName)
+  def getActorMetadata(actorId: ActorIdLiteral): Option[ActorMetadata]                                              = getAgentMetadata(actorId)
+  def getActors(componentId: ComponentIdLiteral, filter: Option[ActorAnyFilter], precise: Boolean): GetActorsHandle =
+    getAgents(componentId, filter, precise)
+  def nextActorBatch(handle: GetActorsHandle): Option[List[ActorMetadata]]                = nextAgentBatch(handle)
+  def updateActor(actorId: ActorIdLiteral, targetVersion: BigInt, mode: UpdateMode): Unit =
+    updateAgent(actorId, targetVersion, mode)
+  def updateActorRaw(actorId: ActorIdLiteral, targetVersion: ComponentVersion, mode: UpdateMode): Unit =
+    updateAgentRaw(actorId, targetVersion, mode)
+  def forkActor(sourceActorId: ActorIdLiteral, targetActorId: ActorIdLiteral, cutOff: OplogIndex): Unit =
+    forkAgent(sourceActorId, targetActorId, cutOff)
+  def revertActor(actorId: ActorIdLiteral, target: RevertActorTarget): Unit = revertAgent(actorId, target)
+
   // ----- Oplog persistence -----------------------------------------------------------------
 
   type OplogIndex = BigInt
@@ -75,7 +126,11 @@ object HostApi {
     agentName: String,
     componentId: ComponentIdLiteral,
     environmentId: JsEnvironmentId
-  )
+  ) {
+    def actorId: AgentIdLiteral = agentId
+    def actorType: String       = agentType
+    def actorName: String       = agentName
+  }
   type UpdateMode        = AgentHostApi.UpdateMode
   type RevertAgentTarget = AgentHostApi.RevertAgentTarget
 
@@ -121,7 +176,9 @@ object HostApi {
    * @param phantom
    *   Optional phantom UUID (for pre-provisioned instances)
    */
-  final case class AgentIdParts(agentTypeName: String, phantom: Option[UUID])
+  final case class AgentIdParts(agentTypeName: String, phantom: Option[UUID]) {
+    def actorTypeName: String = agentTypeName
+  }
   val AgentIdLiteral: AgentHostApi.AgentIdLiteral.type     = AgentHostApi.AgentIdLiteral
   val PromiseIdLiteral: AgentHostApi.PromiseIdLiteral.type = AgentHostApi.PromiseIdLiteral
 

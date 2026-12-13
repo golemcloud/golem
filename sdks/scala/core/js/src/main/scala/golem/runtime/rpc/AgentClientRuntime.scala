@@ -32,6 +32,11 @@ import scala.scalajs.js
 import scala.util.control.NonFatal
 
 object AgentClientRuntime {
+  type ResolvedActor[Trait] = ResolvedAgent[Trait]
+  val ResolvedActor: ResolvedAgent.type = ResolvedAgent
+  type WireResolvedActor[Trait] = WireResolvedAgent[Trait]
+  val WireResolvedActor: WireResolvedAgent.type = WireResolvedAgent
+
   private var remoteResolverOverride: Option[(String, JsSchemaValueTree) => Either[String, RemoteAgentClient]] =
     None
 
@@ -235,7 +240,9 @@ object AgentClientRuntime {
     client: RemoteAgentClient,
     scopeCard: Option[ScopeCard] = None
   ) {
-    def agentId: String = client.agentId
+    def agentId: String                  = client.agentId
+    def actorId: String                  = agentId
+    def actorType: AgentType[Trait, Any] = agentType
 
     /**
      * A view of this agent whose awaited invocations borrow `card` as the scope
@@ -405,7 +412,9 @@ object AgentClientRuntime {
     client: RemoteAgentClient,
     scopeCard: Option[ScopeCard] = None
   ) {
-    def agentId: String = client.agentId
+    def agentId: String                          = client.agentId
+    def actorId: String                          = agentId
+    def actorType: WireAgentClientType[Trait, ?] = agentType
 
     /**
      * A view of this agent whose awaited invocations borrow `card` as the scope

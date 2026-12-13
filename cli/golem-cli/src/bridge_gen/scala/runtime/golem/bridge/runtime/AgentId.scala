@@ -22,7 +22,9 @@ import golem.bridge.runtime.json.Json
  * Identity of a resolved agent: the component it belongs to and its agent id
  * string. Mirrors the server's `AgentId`.
  */
-final case class AgentId(componentId: String, agentId: String)
+final case class AgentId(componentId: String, agentId: String) {
+  def actorId: String = agentId
+}
 
 object AgentId {
   def fromJson(json: Json): Either[String, AgentId] =

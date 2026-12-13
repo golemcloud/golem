@@ -123,6 +123,9 @@ sealed trait GolemReflectError extends Product with Serializable {
 }
 
 object GolemReflectError {
+  type FunctionRpc = ToolRpc
+  val FunctionRpc: ToolRpc.type = ToolRpc
+
   final case class Discovery(message: String)     extends GolemReflectError
   final case class Identity(message: String)      extends GolemReflectError
   final case class SchemaEncode(message: String)  extends GolemReflectError
@@ -138,6 +141,9 @@ object GolemReflectError {
 
 sealed trait AgentRpcError extends Product with Serializable { def message: String }
 object AgentRpcError {
+  type InvalidActorId = InvalidAgentId
+  val InvalidActorId: InvalidAgentId.type = InvalidAgentId
+
   final case class Protocol(detail: String)       extends AgentRpcError { val message = s"protocol-error: $detail" }
   final case class Denied(detail: String)         extends AgentRpcError { val message = s"denied: $detail"         }
   final case class NotFound(detail: String)       extends AgentRpcError { val message = s"not-found: $detail"      }
@@ -185,6 +191,12 @@ final class AgentType private[reflection] (
 
   def agentIdValue(input: SchemaValue, phantomId: Option[UUID] = None): Either[GolemReflectError, ParsedAgentId] =
     validate(constructorInput, input).flatMap(_ => ParsedAgentId.create(name, input, phantomId))
+
+  def actorId(input: Json, phantomId: Option[UUID] = None): Either[GolemReflectError, ParsedAgentId] =
+    agentId(input, phantomId)
+
+  def actorIdValue(input: SchemaValue, phantomId: Option[UUID] = None): Either[GolemReflectError, ParsedAgentId] =
+    agentIdValue(input, phantomId)
 
   def bind(
     agentId: ParsedAgentId,
@@ -241,6 +253,12 @@ final case class ReflectedConfigDeclaration(path: List[String], source: String, 
 final case class ReflectedConfigJson(path: List[String], value: Json)
 
 object Reflection {
+  def getAllFunctionTypes(): Either[GolemReflectError, List[ToolType]]                      = getAllToolTypes()
+  def getFunctionType(name: String): Either[GolemReflectError, ToolType]                    = getToolType(name)
+  def getAllActorTypes(): Either[GolemReflectError, List[AgentType]]                        = getAllAgentTypes()
+  def getActorType(name: String): Either[GolemReflectError, Option[AgentType]]              = getAgentType(name)
+  def getActorTypeFor(actorId: ParsedAgentId): Either[GolemReflectError, Option[AgentType]] = getAgentTypeFor(actorId)
+
   def getAllToolTypes(): Either[GolemReflectError, List[ToolType]] =
     try sequence(ToolHostApi.getAllTools().map(ToolType.fromRegistered))
     catch { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
@@ -333,7 +351,9 @@ object Reflection {
     }
 }
 
-final case class ReflectedPhantomClient(agentId: ParsedAgentId, phantomId: UUID, client: ReflectedAgentClient)
+final case class ReflectedPhantomClient(agentId: ParsedAgentId, phantomId: UUID, client: ReflectedAgentClient) {
+  def actorId: ParsedAgentId = agentId
+}
 
 final class ReflectedAgentClientFactory private[reflection] (agentType: AgentType) {
   def get(input: Json, config: List[ReflectedConfigJson] = Nil): Either[GolemReflectError, ReflectedAgentClient] =
@@ -492,15 +512,20 @@ final class ReflectedAgentMethod private[reflection] (val definition: AgentMetho
     )
 }
 
-final case class InvocationMetadata(agentId: ParsedAgentId, idempotencyKey: String)
+final case class InvocationMetadata(agentId: ParsedAgentId, idempotencyKey: String) {
+  def actorId: ParsedAgentId = agentId
+}
 final case class Invocation[+A](metadata: InvocationMetadata, value: Option[A])
 final case class ScheduledInvocation(metadata: InvocationMetadata, cancellationToken: CancellationToken)
 
 final class DynamicAgentClient private (transport: Transport, val agentId: Option[ParsedAgentId]) {
+  def actorId: Option[ParsedAgentId]           = agentId
   def method(name: String): DynamicAgentMethod = new DynamicAgentMethod(name, transport)
 }
 
 object DynamicAgentClient {
+  def fromActorId(actorId: ParsedAgentId): Either[GolemReflectError, DynamicAgentClient] = fromAgentId(actorId)
+
   def fromAgentId(agentId: ParsedAgentId): Either[GolemReflectError, DynamicAgentClient] =
     agentId.parts
       .flatMap(parts => Transport.create(parts.typeName, parts.constructorValue, parts.phantomId))

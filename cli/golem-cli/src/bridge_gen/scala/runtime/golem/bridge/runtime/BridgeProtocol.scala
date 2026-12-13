@@ -32,10 +32,14 @@ final case class CreateAgentRequest(
   parameters: SchemaValue,
   phantomId: Option[String],
   config: List[AgentConfigEntry]
-)
+) {
+  def actorTypeName: String = agentTypeName
+}
 
 /** Response of a `POST /v1/agents/create-agent` request. */
-final case class CreateAgentResponse(agentId: AgentId, componentRevision: Option[BigInt])
+final case class CreateAgentResponse(agentId: AgentId, componentRevision: Option[BigInt]) {
+  def actorId: AgentId = agentId
+}
 
 /** Body of a `POST /v1/agents/invoke-agent` request. */
 final case class AgentInvocationRequest(
@@ -50,7 +54,9 @@ final case class AgentInvocationRequest(
   mode: String,
   scheduleAt: Option[String],
   idempotencyKey: Option[String]
-)
+) {
+  def actorTypeName: String = agentTypeName
+}
 
 /** Response of a `POST /v1/agents/invoke-agent` request. */
 final case class AgentInvocationResult(
@@ -58,7 +64,9 @@ final case class AgentInvocationResult(
   idempotencyKey: String,
   result: Option[SchemaValue],
   componentRevision: Option[BigInt]
-)
+) {
+  def actorId: AgentId = agentId
+}
 
 /**
  * A resolved agent: everything a generated `XRemote` needs to issue method
@@ -73,10 +81,17 @@ final case class ResolvedAgent(
   phantomId: Option[String],
   config: List[AgentConfigEntry],
   agentId: Option[AgentId]
-)
+) {
+  def actorId: Option[AgentId] = agentId
+  def actorTypeName: String = agentTypeName
+}
 
-final case class InvocationResult[+A](agentId: AgentId, idempotencyKey: String, value: A)
-final case class InvocationReceipt(agentId: AgentId, idempotencyKey: String)
+final case class InvocationResult[+A](agentId: AgentId, idempotencyKey: String, value: A) {
+  def actorId: AgentId = agentId
+}
+final case class InvocationReceipt(agentId: AgentId, idempotencyKey: String) {
+  def actorId: AgentId = agentId
+}
 
 /**
  * JSON (de)serialization of the bridge REST protocol. The wire shapes mirror
@@ -85,6 +100,13 @@ final case class InvocationReceipt(agentId: AgentId, idempotencyKey: String)
  * contract the Rust and TypeScript bridges use.
  */
 object BridgeProtocol {
+
+  def encodeCreateActorRequest(request: CreateActorRequest): Json = encodeCreateAgentRequest(request)
+  def encodeActorInvocationRequest(request: ActorInvocationRequest): Json = encodeAgentInvocationRequest(request)
+  def renderCreateActorRequest(request: CreateActorRequest): String = renderCreateAgentRequest(request)
+  def renderActorInvocationRequest(request: ActorInvocationRequest): String = renderAgentInvocationRequest(request)
+  def decodeCreateActorResponse(json: Json): Either[String, CreateActorResponse] = decodeCreateAgentResponse(json)
+  def decodeActorInvocationResult(json: Json): Either[String, ActorInvocationResult] = decodeAgentInvocationResult(json)
 
   def encodeCreateAgentRequest(request: CreateAgentRequest): Json =
     Json.obj(createFields(request)(Json.string, SchemaValueCodec.toJson, encodeConfig))
