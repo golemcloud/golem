@@ -81,7 +81,7 @@ All messages below have level **WARN**. Search for the exact message text. These
 - `The check of the agent filesystem failed: the snapshot writes no record, and an update fails`
   - On an executor without filesystem snapshots, the file check failed. Inspect `error`, for example `agent filesystem has an open call`. This check waits a fixed 5 seconds, which no setting changes. No snapshot record is written; a manual update fails.
 - `Periodic snapshot save function failed; restarting worker to recover the store`
-  - The agent's snapshot code failed. The agent restarts and replays its oplog.
+  - The `agent_id` field identifies the agent. The `error` field contains the guest error and captured stderr, or an executor invocation error. The agent restarts and replays its oplog. Its event stream also receives the error at Warn level with the `save-snapshot` context.
 - `Failed to make the periodic snapshot record`
   - Record creation failed, for example because the application snapshot upload failed. The executor writes no record and discards the capture; the agent continues.
 - `Failed to append the periodic snapshot record`

@@ -7,6 +7,40 @@ use std::sync::atomic::{AtomicU32, Ordering};
 static CONSTRUCTOR_CALLS: AtomicU32 = AtomicU32::new(0);
 static LOAD_CALLS: AtomicU32 = AtomicU32::new(0);
 
+#[agent_definition(snapshotting = "enabled")]
+trait SnapshotSaveFailure {
+    fn new() -> Self;
+    fn increment(&mut self) -> u32;
+}
+
+struct SnapshotSaveFailureImpl {
+    count: u32,
+}
+
+#[agent_implementation]
+impl SnapshotSaveFailure for SnapshotSaveFailureImpl {
+    fn new() -> Self {
+        Self { count: 0 }
+    }
+
+    fn increment(&mut self) -> u32 {
+        self.count += 1;
+        self.count
+    }
+
+    async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        eprintln!("snapshot save stderr detail");
+        panic!("snapshot save exploded");
+    }
+
+    async fn load_snapshot(
+        _bytes: Vec<u8>,
+        _context: SnapshotRestoreContext,
+    ) -> Result<Self, String> {
+        Err("the failing save writes no snapshot".to_string())
+    }
+}
+
 #[derive(ConfigSchema)]
 pub struct SnapshotLoadProbeConfig {
     pub marker: String,

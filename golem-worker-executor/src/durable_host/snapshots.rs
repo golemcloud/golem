@@ -14,6 +14,14 @@
 
 use super::*;
 
+/// The guest error and captured stderr from a failed snapshot hook.
+pub(crate) fn snapshot_hook_error_text(
+    error: &golem_common::model::oplog::AgentError,
+    stderr: &str,
+) -> String {
+    error.to_string(stderr)
+}
+
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Best-effort mid-invocation clean status checkpoint. Called from `end_durable_function` after
     /// it commits, so the worker's `last_known_status` reflects the committed tip. Writes a

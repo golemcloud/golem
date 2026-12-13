@@ -2124,6 +2124,91 @@ async fn automatic_snapshot_periodic_takes_pending_snapshot_after_restart(
 }
 
 #[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn periodic_snapshot_failure_reports_error_and_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_snapshot_policy(
+        deps,
+        &context,
+        SnapshotPolicy::Periodic {
+            period: Duration::from_millis(500),
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent_id = phantom_agent_id!("SnapshotSaveFailure", uuid::Uuid::new_v4());
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    let mut server_log = crate::snapshot_save_logs::subscribe(&worker_id);
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        1
+    );
+    let warning = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.recv().await {
+            if let Ok(AgentEvent::Log {
+                level: golem_common::model::LogLevel::Warn,
+                context,
+                message,
+                ..
+            }) = AgentEvent::try_from(event)
+                && context == "save-snapshot"
+            {
+                return message;
+            }
+        }
+        panic!("the agent stream ended before the snapshot warning");
+    })
+    .await;
+    let server_warning = tokio::time::timeout(Duration::from_secs(10), server_log.error())
+        .await
+        .expect("the server warning must have an explicit agent_id and error")?;
+    assert!(server_warning.contains("unreachable"), "{server_warning}");
+    assert!(
+        server_warning.contains("snapshot save exploded"),
+        "{server_warning}"
+    );
+    assert!(
+        server_warning.contains("snapshot save stderr detail"),
+        "{server_warning}"
+    );
+    let warning = warning.expect("the periodic save must emit a save-snapshot warning");
+    assert!(warning.contains("unreachable"), "{warning}");
+    assert!(warning.contains("snapshot save exploded"), "{warning}");
+    assert!(warning.contains("snapshot save stderr detail"), "{warning}");
+    assert!(
+        !executor
+            .get_oplog(&worker_id, OplogIndex::INITIAL)
+            .await?
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        2
+    );
+    assert!(executor.instance_load_count(&worker_id) >= 2);
+    Ok(())
+}
+
+#[test]
 #[tracing::instrument]
 async fn snapshot_based_recovery(
     last_unique_id: &LastUniqueId,
