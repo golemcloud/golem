@@ -14,6 +14,7 @@
 
 use crate::model::ExecutionStatus;
 use crate::model::event::InternalWorkerEvent;
+use crate::read_only_lock;
 use crate::services::activity::{ActivityGate, ActivityGuard};
 use crate::services::component::ComponentService;
 use crate::services::oplog::{
@@ -46,7 +47,6 @@ use golem_common::model::{
     AgentId, AgentInvocation, AgentMetadata, AgentStatusRecord, InvocationId, InvocationStatus,
     OwnedAgentId, ScanCursor, ShardId,
 };
-use golem_common::read_only_lock;
 use golem_common::related_span;
 use golem_common::tracing::TraceOrigin;
 use golem_service_base::error::worker_executor::WorkerExecutorError;

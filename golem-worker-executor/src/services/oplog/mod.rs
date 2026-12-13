@@ -15,6 +15,7 @@
 use crate::durable_host::durable_stream::SessionError;
 use crate::metrics::oplog::record_oplog_epoch_fence;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::services::stream_session_index::StreamSessionIndexService;
 use crate::storage::indexed::{
@@ -49,7 +50,6 @@ use golem_common::model::{
     AgentMetadata, AgentStatusRecord, DurableStreamSessionStatus, InvocationRequestOperation,
     OwnedAgentId, ScanCursor, ShardEpoch, StoredAgentInvocationPayload, Timestamp,
 };
-use golem_common::read_only_lock;
 use golem_common::retries::get_delay;
 use golem_common::serialization::serialize;
 use golem_service_base::error::worker_executor::WorkerExecutorError;

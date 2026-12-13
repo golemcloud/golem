@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::read_only_lock;
 use crate::services::oplog::{DurableStreamOplogRecord, OplogFence};
 use golem_common::base_model::component_metadata::KnownExports;
 use golem_common::model::InvocationId;
@@ -27,7 +28,6 @@ use golem_common::model::diff;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::{AgentFingerprint, OplogProcessorCheckpointState, Timestamp};
-use golem_common::read_only_lock;
 use golem_service_base::model::component::Component;
 use test_r::test;
 

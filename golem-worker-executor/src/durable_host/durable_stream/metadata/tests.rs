@@ -16,6 +16,7 @@ use super::*;
 use crate::durable_host::durable_stream::registration::registered_stream;
 use crate::durable_host::durable_stream::tests::{TestIdentity, identity, registration};
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::golem_config::GolemConfig;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::tests::{ReadCountingBlobStorage, ReadCountingIndexedStorage};
@@ -32,7 +33,6 @@ use golem_common::model::durable_stream::{
     StreamRegistrationInvocation, StreamRootKind, StreamSessionMappingUpdateRecord,
 };
 use golem_common::model::{AgentMetadata, AgentStatusRecord, RetryConfig, Timestamp};
-use golem_common::read_only_lock;
 use golem_schema::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use test_r::{test, timeout};
 

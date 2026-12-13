@@ -24,9 +24,7 @@ pub mod std {
 
     impl<T> ReadOnlyLock<T> {
         pub fn new(underlying: Arc<RwLock<T>>) -> Self {
-            Self {
-                inner: underlying.clone(),
-            }
+            Self { inner: underlying }
         }
 
         pub fn read(&self) -> RwLockReadGuard<'_, T> {
@@ -66,37 +64,6 @@ pub mod arc_swap {
     }
 
     impl<T> Clone for ReadOnlyView<T> {
-        fn clone(&self) -> Self {
-            Self {
-                inner: self.inner.clone(),
-            }
-        }
-    }
-}
-
-pub mod tokio {
-    use std::sync::Arc;
-    use tokio::sync::{RwLock, RwLockReadGuard};
-
-    /// Version of tokio::sync::RwLock that only allows read access to the underlying data.
-    /// Useful if you want to limit which parts of the code are allowed to modify certain data.
-    pub struct ReadOnlyLock<T> {
-        inner: Arc<RwLock<T>>,
-    }
-
-    impl<T> ReadOnlyLock<T> {
-        pub fn new(underlying: Arc<RwLock<T>>) -> Self {
-            Self {
-                inner: underlying.clone(),
-            }
-        }
-
-        pub async fn read(&self) -> RwLockReadGuard<'_, T> {
-            self.inner.read().await
-        }
-    }
-
-    impl<T> Clone for ReadOnlyLock<T> {
         fn clone(&self) -> Self {
             Self {
                 inner: self.inner.clone(),

@@ -797,7 +797,7 @@ async fn idle_over_limit_update_publishes_suspend_only_after_cleanup() {
 fn complete_stopping(final_state: FinalWorkerState) -> FinalWorkerState {
     let (final_state, notify) = complete_stopping_worker(
         StoppingWorker {
-            notify: golem_common::one_shot::OneShotEvent::new(),
+            notify: crate::one_shot::OneShotEvent::new(),
             final_state: FinalWorkerState::Unloaded {
                 startup_failure: None,
             },

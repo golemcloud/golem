@@ -18,6 +18,7 @@ use golem_common::model::InvocationId;
 
 use super::*;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::component::ComponentService;
 use crate::services::oplog::{
     CommitLevel, CompressedOplogArchiveService, DurableStreamOplogRecord, MultiLayerOplog,
@@ -57,7 +58,6 @@ use golem_common::model::oplog::OplogPayload;
 use golem_common::model::{
     AgentFingerprint, AgentMetadata, DurableStreamPublicBinding, DurableStreamSessionIndex,
 };
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::OplogFailure;
 use golem_service_base::model::component::Component;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;

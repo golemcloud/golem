@@ -125,6 +125,8 @@ use crate::durable_host::{
 use crate::filesystem::sandbox::{SandboxFilesystem, SandboxFilesystemAdapter};
 use crate::metrics::workers::AdmissionPhase;
 use crate::model::{AgentConfig, ExecutionStatus, HydratedUpdate, LookupResult, TrapType};
+use crate::one_shot::OneShotEvent;
+use crate::read_only_lock;
 use crate::services::active_agents::{
     ActiveAgent, MemoryGrant, RegisteredConcurrentAccount, WorkerComponentCharge,
 };
@@ -233,8 +235,6 @@ use golem_common::model::{
     PendingUpdateRef, RetryPolicyState, ShardAssignment, ShardEpoch, ShardId,
     StoredAgentInvocationPayload, Timestamp,
 };
-use golem_common::one_shot::OneShotEvent;
-use golem_common::read_only_lock;
 use golem_common::related_span;
 use golem_common::retries::get_delay;
 use golem_common::schema::TypedSchemaValue;

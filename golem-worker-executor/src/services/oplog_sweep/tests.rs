@@ -17,6 +17,7 @@ use golem_common::model::InvocationId;
 use super::*;
 use crate::model::ExecutionStatus;
 
+use crate::read_only_lock;
 use crate::services::oplog::OplogArchiveResult;
 use crate::services::oplog::{
     ArchiveClaim, BlobOplogArchiveService, CommitLevel, CompressedOplogArchiveService,
@@ -36,7 +37,6 @@ use golem_common::model::{
     AgentFingerprint, AgentMetadata, AgentStatusRecord, RetryConfig, ShardEpoch,
     ShardLeaseRevision, Timestamp,
 };
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use nonempty_collections::nev;

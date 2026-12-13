@@ -51,11 +51,7 @@ pub mod metrics;
 #[cfg(feature = "full")]
 pub mod model;
 #[cfg(feature = "full")]
-pub mod one_shot;
-#[cfg(feature = "full")]
 pub mod poem;
-#[cfg(feature = "full")]
-pub mod read_only_lock;
 #[cfg(feature = "full")]
 pub mod redis;
 #[cfg(feature = "full")]
