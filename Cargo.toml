@@ -297,7 +297,7 @@ tap = "1.0.1"
 tar = "0.4.46"
 tempfile = "3.18.0"
 terminal_size = "0.4.2"
-test-r = { git = "https://github.com/vigoo/test-r.git", rev = "28605fbfc0f9175cfc699faf5c87d028e286c2c2" }
+test-r = { git = "https://github.com/vigoo/test-r.git", rev = "10e0c88756e4d8f25b348408b1db43328c162dbf" }
 testcontainers = { version = "0.27.1" }
 testcontainers-modules = { version = "0.15.0", features = ["postgres", "redis", "mysql", ] }
 textwrap = { version = "0.16.1", default-features = false, features = ["unicode-linebreak", "unicode-width"] }

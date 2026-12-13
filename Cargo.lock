@@ -11440,7 +11440,7 @@ dependencies = [
 [[package]]
 name = "test-r"
 version = "3.0.16"
-source = "git+https://github.com/vigoo/test-r.git?rev=28605fbfc0f9175cfc699faf5c87d028e286c2c2#28605fbfc0f9175cfc699faf5c87d028e286c2c2"
+source = "git+https://github.com/vigoo/test-r.git?rev=10e0c88756e4d8f25b348408b1db43328c162dbf#10e0c88756e4d8f25b348408b1db43328c162dbf"
 dependencies = [
  "ctor",
  "test-r-core",
@@ -11451,7 +11451,7 @@ dependencies = [
 [[package]]
 name = "test-r-core"
 version = "13.0.1"
-source = "git+https://github.com/vigoo/test-r.git?rev=28605fbfc0f9175cfc699faf5c87d028e286c2c2#28605fbfc0f9175cfc699faf5c87d028e286c2c2"
+source = "git+https://github.com/vigoo/test-r.git?rev=10e0c88756e4d8f25b348408b1db43328c162dbf#10e0c88756e4d8f25b348408b1db43328c162dbf"
 dependencies = [
  "anstream",
  "anstyle",
@@ -11478,7 +11478,7 @@ dependencies = [
 [[package]]
 name = "test-r-macro"
 version = "1.4.16"
-source = "git+https://github.com/vigoo/test-r.git?rev=28605fbfc0f9175cfc699faf5c87d028e286c2c2#28605fbfc0f9175cfc699faf5c87d028e286c2c2"
+source = "git+https://github.com/vigoo/test-r.git?rev=10e0c88756e4d8f25b348408b1db43328c162dbf#10e0c88756e4d8f25b348408b1db43328c162dbf"
 dependencies = [
  "darling 0.21.3",
  "fundu",
