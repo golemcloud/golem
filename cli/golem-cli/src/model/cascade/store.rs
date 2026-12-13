@@ -48,6 +48,20 @@ impl<L: Layer> Store<L> {
         selector: &L::Selector,
         ctx: &L::ApplyContext,
     ) -> Result<L::Value, StoreGetValueError<L>> {
+        let mut value = self.value_internal(ctx, id, selector)?;
+        L::finish_value(ctx, &mut value)
+            .map_err(|err| StoreGetValueError::FinishError(id.clone(), err))?;
+        Ok(value)
+    }
+
+    /// Returns the merged value without [`Layer::finish_value`], for a caller that reads only
+    /// properties the finish step does not complete.
+    pub fn unfinished_value(
+        &self,
+        id: &L::Id,
+        selector: &L::Selector,
+        ctx: &L::ApplyContext,
+    ) -> Result<L::Value, StoreGetValueError<L>> {
         self.value_internal(ctx, id, selector)
     }
 
@@ -84,8 +98,6 @@ impl<L: Layer> Store<L> {
                 .apply_onto_parent(ctx, selector, &mut value)
                 .map_err(|err| StoreGetValueError::LayerApplyError(layer.id().clone(), err))
         })?;
-        L::finish_value(ctx, &mut value)
-            .map_err(|err| StoreGetValueError::FinishError(id.clone(), err))?;
         Ok(value)
     }
 

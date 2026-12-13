@@ -1573,7 +1573,7 @@ impl Application {
                     ComponentLayerId::TemplateCustomPresets(template_name.clone());
                 let template_layer_props = self
                     .component_layer_store
-                    .value(
+                    .unfinished_value(
                         &template_layer_id,
                         &self.component_preset_selector,
                         &template_apply_ctx,
@@ -1821,7 +1821,7 @@ impl Application {
                 ComponentLayerId::TemplateCustomPresets(template_name.clone());
             let template = self
                 .component_layer_store
-                .value(
+                .unfinished_value(
                     &component_template_id,
                     &self.component_preset_selector,
                     &template_apply_context,
@@ -7549,6 +7549,96 @@ mod test {
     }
 
     #[test]
+    fn test_render_error_names_the_origin_behind_a_prepend() {
+        let errors = load_app_errors_with_selector(
+            indoc! { r#"
+                app: hello-app
+
+                environments:
+                  local:
+                    server: local
+
+                componentTemplates:
+                  tpl:
+                    build:
+                      - command: "{{ unknownVariable }}"
+
+                components:
+                  app:main:
+                    templates: tpl
+                    componentWasm: main.wasm
+                    presets:
+                      first:
+                        build:
+                          - command: echo appended
+                      second:
+                        buildMergeMode: prepend
+                        build:
+                          - command: echo prepended
+            "# },
+            &selector("local", &["first", "second"]),
+        );
+
+        assert!(
+            errors.iter().any(|error| error
+                .contains("Failed to render build from template:tpl:common:")
+                && error.contains("unknownVariable")),
+            "unexpected errors: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_provisioning_does_not_render_template_build_fields() {
+        let source = indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+
+            componentTemplates:
+              tpl:
+                componentWasm: "{{ unknownVariable }}"
+                env:
+                  FROM_TEMPLATE: template
+
+            components:
+              app:main:
+                templates: tpl
+                componentWasm: main.wasm
+
+            agents:
+              FooAgent:
+                templates: tpl
+
+            tools:
+              grep:
+                templates: tpl
+        "# };
+
+        let (app, app_tmp_dir) = load_app_for_env(source, "local", &[]);
+
+        let component_name = parse_component_name("app:main");
+        assert_eq!(
+            app.component(&component_name).wasm(),
+            app_tmp_dir.path().join("main.wasm")
+        );
+        with_resolved_agent(&app, "app:main", "FooAgent", |agent| {
+            assert_eq!(
+                agent.env().get("FROM_TEMPLATE").map(String::as_str),
+                Some("template")
+            );
+        });
+        let tool = app
+            .resolve_tool_provision(&ToolName::try_from("grep").unwrap(), &component_name)
+            .unwrap();
+        assert_eq!(
+            tool.properties.env.get("FROM_TEMPLATE").map(String::as_str),
+            Some("template")
+        );
+    }
+
+    #[test]
     fn test_overridden_template_expressions_are_not_rendered() {
         let source = indoc! { r#"
             app: hello-app
@@ -10101,40 +10191,6 @@ bridge:
             error.contains("app:provider")
                 && error.contains("cannot depend on its own guest bridge SDK")
         }));
-    }
-
-    #[test]
-    fn remote_tool_template_rejects_component_bound_variables() {
-        let source = indoc! { r#"
-            app: hello-app
-            environments:
-              local:
-                server: local
-            componentTemplates:
-              component-build:
-                componentWasm: "{{ componentDir }}/tool.wasm"
-            tools:
-              remote-tool:
-                release:
-                  account: publisher@example.com
-                  name: remote-tool
-                  version: "1.0.0"
-                templates: component-build
-        "# };
-
-        let (app, _) = load_app_for_env(source, "local", &[]);
-        let error = format!(
-            "{:#}",
-            app.resolve_remote_tool_provision(&ToolName::try_from("remote-tool").unwrap())
-                .unwrap_err()
-        );
-
-        for expected in ["componentDir", "component-build", "remote-tool"] {
-            assert!(
-                error.contains(expected),
-                "missing {expected:?} in {error:?}"
-            );
-        }
     }
 
     #[test]
