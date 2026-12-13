@@ -151,7 +151,7 @@ impl DurableStreamsHandler {
                         0,
                         0,
                         StreamSlotReadAdmission::TouchingOriginGet,
-                        None,
+                        resolved.invocation_key,
                     )
                     .await?
                 else {
@@ -193,7 +193,7 @@ impl DurableStreamsHandler {
                     } else {
                         StreamSlotReadAdmission::TouchingOriginGet
                     },
-                    pinned_invocation_key,
+                    pinned_invocation_key.or(resolved.invocation_key),
                 )
                 .await?
             {

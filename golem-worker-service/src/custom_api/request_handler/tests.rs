@@ -3713,7 +3713,13 @@ async fn a_denied_durable_stream_request_answers_as_a_never_created_session() {
     assert_eq!(answer(manifest).await, unknown);
     assert!(harness.durable_stream_reads.lock().unwrap().is_empty());
     assert_eq!(
-        *harness.durable_stream_read_admissions.lock().unwrap(),
+        harness
+            .durable_stream_read_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|read| read.admission)
+            .collect::<Vec<_>>(),
         vec![StreamSlotReadAdmission::Head as i32]
     );
     let records = sink.records();
@@ -3879,7 +3885,10 @@ async fn each_durable_stream_request_decides_its_own_operation_and_target() {
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
         assert!(harness.durable_stream_reads.lock().unwrap().is_empty());
         assert_eq!(
-            std::mem::take(&mut *harness.durable_stream_read_admissions.lock().unwrap()),
+            std::mem::take(&mut *harness.durable_stream_read_requests.lock().unwrap())
+                .iter()
+                .map(|read| read.admission)
+                .collect::<Vec<_>>(),
             vec![StreamSlotReadAdmission::Head as i32],
             "{method} {path}"
         );
@@ -3890,4 +3899,42 @@ async fn each_durable_stream_request_decides_its_own_operation_and_target() {
         );
     }
     assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+}
+
+#[test]
+async fn an_allowed_durable_stream_read_touches_only_the_decided_invocation() {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission;
+
+    let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    let session_path = format!("/stream/invocations/{session}");
+    let slot_path = format!("{session_path}/streams/responses");
+    let (handler, harness) = request_handler_and_harness();
+    let decided = resolved_session(Some(uuid::Uuid::from_u128(0x5)));
+    for path in [&session_path, &slot_path] {
+        let touched = golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
+            element_schema: Some(SchemaGraph::anonymous(SchemaType::string()).into()),
+            ..decided.clone()
+        };
+        harness.script_durable_stream_reads(vec![Some(decided.clone()), Some(touched)]);
+        let response = handler
+            .handle_request(durable_stream_request(http::Method::GET, path).finish())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let reads = std::mem::take(&mut *harness.durable_stream_read_requests.lock().unwrap())
+            .into_iter()
+            .map(|read| (read.admission, read.invocation_key))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reads,
+            vec![
+                (StreamSlotReadAdmission::Head as i32, None),
+                (
+                    StreamSlotReadAdmission::TouchingOriginGet as i32,
+                    decided.invocation_key
+                ),
+            ],
+            "{path}"
+        );
+    }
 }

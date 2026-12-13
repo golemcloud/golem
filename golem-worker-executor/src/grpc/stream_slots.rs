@@ -91,10 +91,17 @@ impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
             wait_millis: request.wait_millis,
             expected_method: request.expected_method,
             admission: match proto::StreamSlotReadAdmission::try_from(request.admission) {
-                Ok(proto::StreamSlotReadAdmission::TouchingOriginGet)
-                    if request.invocation_key.is_none() =>
-                {
-                    worker::StreamSlotReadAdmission::TouchingOriginGet
+                Ok(proto::StreamSlotReadAdmission::TouchingOriginGet) => {
+                    worker::StreamSlotReadAdmission::TouchingOriginGet(
+                        request
+                            .invocation_key
+                            .ok_or_else(|| {
+                                WorkerExecutorError::invalid_request(
+                                    "a touching stream read requires an invocation key",
+                                )
+                            })?
+                            .into(),
+                    )
                 }
                 Ok(proto::StreamSlotReadAdmission::Head) if request.invocation_key.is_none() => {
                     worker::StreamSlotReadAdmission::Head
@@ -529,11 +536,35 @@ mod tests {
         assert_eq!(
             worker::ReadStreamSlotRequest::try_from(proto::ReadStreamSlotRequest {
                 from_offset: vec![],
-                ..request
+                ..request.clone()
             })
             .unwrap()
             .from_offset,
             None
+        );
+
+        // A touching read names the invocation it was decided on; a HEAD names none.
+        let key = golem_common::model::InvocationId(uuid::Uuid::from_u128(0x1a));
+        let touching = proto::ReadStreamSlotRequest {
+            admission: proto::StreamSlotReadAdmission::TouchingOriginGet as i32,
+            ..request.clone()
+        };
+        assert!(worker::ReadStreamSlotRequest::try_from(touching.clone()).is_err());
+        assert!(matches!(
+            worker::ReadStreamSlotRequest::try_from(proto::ReadStreamSlotRequest {
+                invocation_key: Some(key.0.into()),
+                ..touching
+            })
+            .unwrap()
+            .admission,
+            worker::StreamSlotReadAdmission::TouchingOriginGet(decided) if decided == key
+        ));
+        assert!(
+            worker::ReadStreamSlotRequest::try_from(proto::ReadStreamSlotRequest {
+                invocation_key: Some(key.0.into()),
+                ..request
+            })
+            .is_err()
         );
     }
 

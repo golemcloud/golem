@@ -92,7 +92,9 @@ pub struct ReadStreamSlotRequest {
 }
 
 pub enum StreamSlotReadAdmission {
-    TouchingOriginGet,
+    /// A read that refreshes the session's sliding expiry. It reads only the session whose
+    /// invocation is the given one, the invocation that the caller decided on.
+    TouchingOriginGet(InvocationId),
     Head,
     WaitReady,
     Continuation(InvocationId),
@@ -1258,7 +1260,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let requested_wait_millis = request.wait_millis;
         let touching = matches!(
             &request.admission,
-            StreamSlotReadAdmission::TouchingOriginGet
+            StreamSlotReadAdmission::TouchingOriginGet(_)
         );
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(if touching {
@@ -1281,7 +1283,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await?;
         }
         let binding = match &request.admission {
-            StreamSlotReadAdmission::TouchingOriginGet
+            StreamSlotReadAdmission::TouchingOriginGet(_)
             | StreamSlotReadAdmission::Head
             | StreamSlotReadAdmission::WaitReady => {
                 let Some(binding) = self
@@ -1294,6 +1296,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 else {
                     return Ok(None);
                 };
+                // The session URL now names another invocation than the one the caller
+                // decided on, so the read finds nothing and refreshes nothing.
+                if let StreamSlotReadAdmission::TouchingOriginGet(decided) = &request.admission
+                    && *decided != binding.invocation_key
+                {
+                    return Ok(None);
+                }
                 binding
             }
             StreamSlotReadAdmission::Continuation(invocation_key) => {

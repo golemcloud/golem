@@ -600,6 +600,18 @@ impl SlotSession {
         })
     }
 
+    /// A read of the `input` slot that refreshes the session's expiry, decided on the
+    /// invocation `invocation_key`.
+    fn touching_read(
+        &self,
+        invocation_key: Option<golem_schema::proto::golem::common::Uuid>,
+    ) -> ReadStreamSlotRequest {
+        ReadStreamSlotRequest {
+            invocation_key,
+            ..self.read(StreamSlotReadAdmission::TouchingOriginGet)
+        }
+    }
+
     /// A read of the `input` slot with `admission`, which returns no items.
     fn read(&self, admission: StreamSlotReadAdmission) -> ReadStreamSlotRequest {
         ReadStreamSlotRequest {
@@ -893,11 +905,7 @@ async fn create_and_read_phase(
         ));
     }
     tokio::time::sleep(CLOCK_TICK).await;
-    let touched = read_success(
-        executor,
-        slot.read(StreamSlotReadAdmission::TouchingOriginGet),
-    )
-    .await?;
+    let touched = read_success(executor, slot.touching_read(created.invocation_key)).await?;
     let touched_deadline = touched.expiry_deadline_millis.unwrap();
     assert_eq!(touched_deadline, initial_deadline);
     tokio::time::sleep(CLOCK_TICK).await;
@@ -1768,18 +1776,23 @@ async fn sliding_expiry_refreshes_are_coalesced(
         assert_eq!(response.expiry_deadline_millis, Some(initial_deadline));
     }
 
-    let touched = read_success(
-        &executor,
-        slot.read(StreamSlotReadAdmission::TouchingOriginGet),
-    )
-    .await?;
+    // A touching read decided on another invocation finds nothing and refreshes nothing.
+    let stale = slot.touching_read(Some(Uuid::new_v4().into()));
+    assert!(matches!(
+        read_slot(&executor, stale).await?,
+        read_stream_slot_response::Result::NotFound(_)
+    ));
+    let head = read_success(&executor, slot.read(StreamSlotReadAdmission::Head)).await?;
+    assert_eq!(
+        head.expiry_deadline_millis,
+        Some(initial_deadline),
+        "a touching read of another invocation must not refresh the session"
+    );
+
+    let touched = read_success(&executor, slot.touching_read(created.invocation_key)).await?;
     let touched_deadline = touched.expiry_deadline_millis.unwrap();
     assert!(touched_deadline > initial_deadline);
-    let suppressed = read_success(
-        &executor,
-        slot.read(StreamSlotReadAdmission::TouchingOriginGet),
-    )
-    .await?;
+    let suppressed = read_success(&executor, slot.touching_read(created.invocation_key)).await?;
     assert_eq!(suppressed.expiry_deadline_millis, Some(touched_deadline));
 
     let append = slot.append("refresh", 0)?;

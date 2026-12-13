@@ -453,7 +453,7 @@ impl DurableStreamsHandler {
                     0,
                     0,
                     StreamSlotReadAdmission::TouchingOriginGet,
-                    None,
+                    resolved.invocation_key,
                 )
                 .await?
             else {

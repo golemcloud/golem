@@ -924,6 +924,9 @@ message ReadStreamSlotRequest {
   // Restricts the session to the method authorized by the HTTP route.
   string expected_method = 10;
   StreamSlotReadAdmission admission = 11;
+  // The session's invocation. A touching read and a continuation require it, and a touching
+  // read of a session whose invocation is another one finds nothing and touches nothing, so it
+  // reads only the invocation that the route decided on. A HEAD and a wait-ready read must omit it.
   optional golem.common.UUID invocation_key = 12;
   string route_scope = 13;
 }
