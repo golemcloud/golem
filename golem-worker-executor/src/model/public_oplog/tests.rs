@@ -5333,10 +5333,6 @@ async fn control_records_public_forms_show_the_requester() {
         end: OplogIndex::from_u64(3),
     };
     for entry in [
-        OplogEntry::Interrupted {
-            timestamp: at,
-            requester: Some(Box::new(requester.clone())),
-        },
         OplogEntry::Resumed {
             timestamp: at,
             requester: Some(Box::new(requester.clone())),
@@ -5360,7 +5356,7 @@ async fn control_records_public_forms_show_the_requester() {
             restored_revision: ComponentRevision::INITIAL,
             requester: Box::new(requester.clone()),
         },
-        OplogEntry::Interrupted {
+        OplogEntry::Resumed {
             timestamp: at,
             requester: None,
         },
@@ -5395,10 +5391,6 @@ async fn control_records_public_forms_show_the_requester() {
             let wit = oplog::PublicOplogEntry::try_from(entry.entry.clone())
                 .unwrap_or_else(|error| panic!("{:?}: {error}", entry.entry));
             let (name, public, wit_requester) = match (&entry.entry, wit) {
-                (
-                    PublicOplogEntry::Interrupted(params),
-                    oplog::PublicOplogEntry::Interrupted(wit),
-                ) => ("interrupted", params.requester.clone(), wit.requester),
                 (PublicOplogEntry::Resumed(params), oplog::PublicOplogEntry::Resumed(wit)) => {
                     ("resumed", params.requester.clone(), wit.requester)
                 }
@@ -5457,13 +5449,12 @@ async fn control_records_public_forms_show_the_requester() {
         assert_eq!(
             seen,
             vec![
-                ("interrupted", true),
                 ("resumed", true),
                 ("simulated crash", true),
                 ("resume requested", true),
                 ("cancel", true),
                 ("revert", true),
-                ("interrupted", false),
+                ("resumed", false),
             ]
         );
     }

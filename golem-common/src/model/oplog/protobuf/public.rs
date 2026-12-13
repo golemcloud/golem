@@ -369,7 +369,6 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .timestamp
                         .ok_or("Missing timestamp field")?
                         .into(),
-                    requester: interrupted.requester.map(TryInto::try_into).transpose()?,
                 }))
             }
             oplog_entry::Entry::Exited(exited) => Ok(PublicOplogEntry::Exited(ExitedParams {
@@ -1179,9 +1178,8 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
             PublicOplogEntry::Interrupted(interrupted) => {
                 golem_api_grpc::proto::golem::worker::OplogEntry {
                     entry: Some(oplog_entry::Entry::Interrupted(
-                        golem_api_grpc::proto::golem::worker::InterruptedParameters {
+                        golem_api_grpc::proto::golem::worker::TimestampParameter {
                             timestamp: Some(interrupted.timestamp.into()),
-                            requester: interrupted.requester.map(Into::into),
                         },
                     )),
                 }
@@ -2337,17 +2335,9 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::RecoverySucceeded(p) => Ok(OplogEntry::RecoverySucceeded {
                 timestamp: p.timestamp,
             }),
-            // The public form of a requester has no tokens to rebuild the recorded caller from.
-            PublicOplogEntry::Interrupted(p) if p.requester.is_none() => {
-                Ok(OplogEntry::Interrupted {
-                    timestamp: p.timestamp,
-                    requester: None,
-                })
-            }
-            PublicOplogEntry::Interrupted(_) => Err(
-                "Cannot convert Interrupted with a requester from public to raw oplog entry"
-                    .to_string(),
-            ),
+            PublicOplogEntry::Interrupted(p) => Ok(OplogEntry::Interrupted {
+                timestamp: p.timestamp,
+            }),
             PublicOplogEntry::Exited(p) => Ok(OplogEntry::Exited {
                 timestamp: p.timestamp,
             }),

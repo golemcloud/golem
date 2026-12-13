@@ -1256,7 +1256,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                                 self.parent.add_and_commit_oplog(OplogEntry::suspend()).await.map(|_| ())
                                             }
                                             InterruptKind::Interrupt(_) => {
-                                                self.parent.add_and_commit_oplog(OplogEntry::interrupted(None)).await.map(|_| ())
+                                                self.parent.add_and_commit_oplog(OplogEntry::interrupted()).await.map(|_| ())
                                             }
                                             InterruptKind::Restart
                                             | InterruptKind::Jump

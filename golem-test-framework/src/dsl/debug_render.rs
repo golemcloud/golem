@@ -236,9 +236,6 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
         PublicOplogEntry::Interrupted(params) => {
             let _ = writeln!(result, "INTERRUPTED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
-            if let Some(requester) = &params.requester {
-                write_requester(&mut result, pad, requester);
-            }
         }
         PublicOplogEntry::Exited(params) => {
             let _ = writeln!(result, "EXITED");

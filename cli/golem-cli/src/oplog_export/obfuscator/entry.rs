@@ -1351,13 +1351,10 @@ impl Walker<'_, '_> {
                 .build(),
             PublicOplogEntry::Suspend(SuspendParams { timestamp: _ })
             | PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: _ })
+            | PublicOplogEntry::Interrupted(InterruptedParams { timestamp: _ })
             | PublicOplogEntry::Exited(ExitedParams { timestamp: _ })
             | PublicOplogEntry::Restart(RestartParams { timestamp: _ }) => Fields::new().build(),
-            PublicOplogEntry::Interrupted(InterruptedParams {
-                timestamp: _,
-                requester,
-            })
-            | PublicOplogEntry::Resumed(ResumedParams {
+            PublicOplogEntry::Resumed(ResumedParams {
                 timestamp: _,
                 requester,
             }) => {

@@ -8276,12 +8276,7 @@
     },
     "PublicOplogEntrySuspend": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Suspend" } } }] },
     "PublicOplogEntryRecoverySucceeded": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "RecoverySucceeded" } } }] },
-    "PublicOplogEntryInterrupted": {
-      "type": "object",
-      "required": ["type", "timestamp", "requester"],
-      "properties": { "type": { "const": "Interrupted" }, "timestamp": { "type": "string" }, "requester": { "oneOf": [{ "$ref": "#/definitions/PublicCaller" }, { "type": "null" }] } },
-      "additionalProperties": false
-    },
+    "PublicOplogEntryInterrupted": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Interrupted" } } }] },
     "PublicOplogEntryExited": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Exited" } } }] },
     "PublicOplogEntryRestart": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Restart" } } }] },
     "PublicOplogEntryResumed": {

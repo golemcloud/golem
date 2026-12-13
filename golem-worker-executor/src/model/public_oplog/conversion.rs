@@ -725,13 +725,11 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::RecoverySucceeded { timestamp } => Ok(PublicOplogEntry::RecoverySucceeded(
                 RecoverySucceededParams { timestamp },
             )),
-            OplogEntry::Interrupted {
-                timestamp,
-                requester,
-            } => Ok(PublicOplogEntry::Interrupted(InterruptedParams {
-                timestamp,
-                requester: requester.map(|requester| PublicCaller::new(&requester, claims)),
-            })),
+            OplogEntry::Interrupted { timestamp } => {
+                Ok(PublicOplogEntry::Interrupted(InterruptedParams {
+                    timestamp,
+                }))
+            }
             OplogEntry::Exited { timestamp } => {
                 Ok(PublicOplogEntry::Exited(ExitedParams { timestamp }))
             }

@@ -3533,7 +3533,6 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Interrupted(InterruptedParams {
             timestamp: timestamp(),
-            requester: Some(relayed_caller()),
         }),
         PublicOplogEntry::Exited(ExitedParams {
             timestamp: timestamp(),

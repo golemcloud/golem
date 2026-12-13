@@ -434,15 +434,6 @@ object OplogApi {
   )
 
   /**
-   * An interrupt. The requester is who asked for it, and is empty for an
-   * internal interrupt.
-   */
-  final case class InterruptedParameters(
-    timestamp: ContextApi.DateTime,
-    requester: Option[PublicCaller]
-  )
-
-  /**
    * A start that continues an interrupted invocation. The requester is who
    * asked for it with a management resume, and is empty for a start that no
    * resume asked for.
@@ -536,8 +527,8 @@ object OplogApi {
     final case class RecoverySucceeded(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class Interrupted(params: InterruptedParameters) extends OplogEntry {
-      def timestamp: ContextApi.DateTime = params.timestamp
+    final case class Interrupted(ts: ContextApi.DateTime) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
     }
     final case class Exited(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
@@ -741,7 +732,7 @@ object OplogApi {
         case "suspend"            => Suspend(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "error"              => Error(parseErrorParameters(v.asInstanceOf[JsErrorParameters]))
         case "recovery-succeeded" => RecoverySucceeded(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
-        case "interrupted"        => Interrupted(parseInterruptedParameters(v.asInstanceOf[JsInterruptedParameters]))
+        case "interrupted"        => Interrupted(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "exited"             => Exited(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "set-retry-policy"   =>
           SetRetryPolicy(parseSetRetryPolicyParameters(v.asInstanceOf[JsSetRetryPolicyParameters]))
@@ -1375,12 +1366,6 @@ object OplogApi {
       end = BigInt(raw.droppedRegion.end.toString),
       restoredRevision = BigInt(raw.restoredRevision.toString),
       requester = parsePublicCaller(raw.requester)
-    )
-
-  private def parseInterruptedParameters(raw: JsInterruptedParameters): InterruptedParameters =
-    InterruptedParameters(
-      timestamp = parseDateTime(raw.timestamp),
-      requester = raw.requester.toOption.map(parsePublicCaller)
     )
 
   private def parseResumedParameters(raw: JsResumedParameters): ResumedParameters =

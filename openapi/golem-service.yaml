@@ -29021,8 +29021,6 @@ components:
         timestamp:
           type: string
           format: date-time
-        requester:
-          $ref: '#/components/schemas/PublicCaller'
       required:
       - timestamp
     r#LogParams:

@@ -13903,8 +13903,6 @@ components:
         timestamp:
           type: string
           format: date-time
-        requester:
-          $ref: '#/components/schemas/PublicCaller'
     r#LogParams:
       type: object
       title: r#LogParams

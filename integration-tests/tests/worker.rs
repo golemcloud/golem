@@ -2005,7 +2005,6 @@ async fn rest_controls_record_the_requesting_user(
         .await?
         .into_iter()
         .filter_map(|entry| match entry.entry {
-            PublicOplogEntry::Interrupted(params) => params.requester.map(|r| ("interrupted", r)),
             PublicOplogEntry::Resumed(params) => params.requester.map(|r| ("resumed", r)),
             PublicOplogEntry::CancelPendingInvocation(params) => {
                 params.requester.map(|r| ("cancel-pending-invocation", r))

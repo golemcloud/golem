@@ -203,7 +203,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    /// Interrupts the agent as Golem's own work. Its `Interrupted` names no requester.
+    /// Interrupts the agent as Golem's own work. Its `Interrupted` records only its time.
     pub async fn interrupt<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,

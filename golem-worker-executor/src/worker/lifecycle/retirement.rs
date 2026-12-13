@@ -392,7 +392,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 unreachable!("entity cancellation cannot interrupt the owner")
             }
             InterruptKind::Suspend(_) => OplogEntry::suspend(),
-            InterruptKind::Interrupt(_) => OplogEntry::interrupted(None),
+            InterruptKind::Interrupt(_) => OplogEntry::interrupted(),
             InterruptKind::Restart
             | InterruptKind::Jump
             | InterruptKind::ShardLost

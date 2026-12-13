@@ -90,7 +90,7 @@ Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled
 | `SET RETRY POLICY` / `REMOVE RETRY POLICY` | Retry policy changes |
 | `RESTART` | Agent restart |
 | `RESUMED` | A start that continues an interrupted invocation; shows who requested the resume, none for a start that no resume asked for |
-| `INTERRUPTED` / `EXITED` | Agent interrupted by Golem, or exited; an interrupt names no requester |
+| `INTERRUPTED` / `EXITED` | Agent interrupted by Golem, or exited |
 | `CARD INSTALLED` / `CARD DERIVED` / `CARD REVOKED` / `CARD EXPIRED` / `CARD TRANSFER STARTED` / … | Permission card lifecycle |
 | `STREAM REGISTERED` / `STREAM ITEMS` / `STREAM END` / `STREAM CANCEL` / `STREAM SESSION` | Streaming invocation events |
 | `ENQUEUED EXTERNAL TOOL` / `INVOKE EXTERNAL TOOL` | External tool invocations on the agent |
@@ -113,7 +113,7 @@ Search for specific entries:
 golem agent oplog <AGENT_ID> --query "error"
 ```
 
-Find every control and update request, with who requested it (`requester.original:<subject>` narrows it to one actor). A control is found on the entry of its effect; an interrupt that never reaches a terminal write leaves no entry:
+Find every control and update request, with who requested it (`requester.original:<subject>` narrows it to one actor). A control is found on the entry of its effect:
 ```shell
 golem agent oplog <AGENT_ID> --query "requester:/.+/"
 ```

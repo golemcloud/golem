@@ -94,8 +94,8 @@ pub(crate) fn process_entries_from(
                     &mut metrics,
                 );
             }
-            OplogEntry::Interrupted(params) => {
-                let time_ns = datetime_to_nanos(&params.timestamp);
+            OplogEntry::Interrupted(ts) => {
+                let time_ns = timestamp_to_nanos(&ts);
                 state.terminal_error = Some(("interrupted".to_string(), time_ns));
                 metrics.push(counter_metric(
                     "golem.interruption.count",
@@ -1139,8 +1139,8 @@ mod tests {
     use golem_rust::bindings::golem::api::oplog::{
         EnvironmentId, LocalSpanData, OplogErrorKind, OplogPayload, OplogRegion,
         RawAgentInvocationSettledParameters, RawCreateResourceParameters, RawErrorParameters,
-        RawInterruptedParameters, RawInvocationRequestOperation, RawInvocationWalletPin,
-        RawRevertParameters, RawSpanClosedParameters, ResourceTypeId, SpanLink, WalletVersionToken,
+        RawInvocationRequestOperation, RawInvocationWalletPin, RawRevertParameters,
+        RawSpanClosedParameters, ResourceTypeId, SpanLink, Timestamp, WalletVersionToken,
         WorkerError, WrappedFunctionType,
     };
     use golem_rust::schema::wit::wire::{AccountId, AgentId, Uuid};
@@ -2183,9 +2183,8 @@ mod tests {
                     "trace-b",
                     vec![local_span("implicit-b", Some("caller-rpc"), false)],
                 ),
-                OplogEntry::Interrupted(RawInterruptedParameters {
+                OplogEntry::Interrupted(Timestamp {
                     timestamp: instant(18, 0),
-                    requester: None,
                 }),
                 invocation_finished(),
                 OplogEntry::End(RawEndParameters {

@@ -33,7 +33,7 @@ message RawOplogEntry {
     RawAgentInvocationReturnedParameters agent_invocation_returned = 73;
     RawTimestampOnly suspend = 6;
     RawErrorParameters error = 7;
-    RawInterruptedParameters interrupted = 10;
+    RawTimestampOnly interrupted = 10;
     RawTimestampOnly exited = 11;
     RawPendingAgentInvocationParameters pending_agent_invocation = 16;
     RawPendingUpdateParameters pending_update = 17;
@@ -492,11 +492,6 @@ message RawRevertParameters {
   uint64 restored_revision = 2;
   // Who requested the revert. Required.
   golem.component.Caller requester = 3;
-}
-
-message RawInterruptedParameters {
-  // Who asked for the interrupt. Absent for an internal interrupt.
-  optional golem.component.Caller requester = 1;
 }
 
 message RawResumedParameters {

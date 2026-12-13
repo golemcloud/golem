@@ -665,14 +665,6 @@ sealed trait JsRevertParameters extends js.Object {
   def requester: JsPublicCaller    = js.native
 }
 
-// --- InterruptedParameters ---
-
-@js.native
-sealed trait JsInterruptedParameters extends js.Object {
-  def timestamp: JsDatetime                 = js.native
-  def requester: js.UndefOr[JsPublicCaller] = js.native
-}
-
 // --- ResumedParameters ---
 
 @js.native

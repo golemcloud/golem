@@ -181,10 +181,9 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     RecoverySucceeded { override (PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp })) => Ok({
                     Self::RecoverySucceeded(timestamp.into())
                 }) }
-    Interrupted { record InterruptedParams => InterruptedParameters {
-        timestamp: timestamp.into(),
-        requester: requester.map(public_caller_to_wit),
-    } }
+    Interrupted { override (PublicOplogEntry::Interrupted(InterruptedParams { timestamp })) => Ok({
+                    Self::Interrupted(timestamp.into())
+                }) }
     Exited { override (PublicOplogEntry::Exited(ExitedParams { timestamp })) => Ok(Self::Exited(timestamp.into())) }
     PendingAgentInvocation { record PendingAgentInvocationParams => PendingAgentInvocationParameters {
         timestamp: timestamp.into(),

@@ -344,18 +344,12 @@ oplog_entry! {
     },
     /// Indicates that the worker has been interrupted at this point.
     /// Only used to recompute the worker's (cached) status, has no effect on execution.
-    /// `requester` is who asked for the interrupt with a management interrupt; an internal
-    /// interrupt has none.
     Interrupted {
         hint: true
-        wit_raw_type: "raw-interrupted-parameters"
-        wit_public_type: "interrupted-parameters"
-        raw {
-            requester: Option<Box<Caller>>,
-        }
-        public {
-            requester: Option<PublicCaller>,
-        }
+        wit_raw_type: "timestamp"
+        wit_public_type: "timestamp"
+        raw {}
+        public {}
     },
     /// Indicates that the worker has been exited using WASI's exit function.
     Exited {

@@ -15,7 +15,7 @@
 //! The requesters of the management controls on the entries that record their effects:
 //! `Resumed`, `CancelPendingInvocation`, `SimulatedCrash` and `Revert`, across restarts and
 //! forks, for management and internal effects, and for requests with no effect. An interrupt is
-//! always Golem's own work, so its `Interrupted` names no requester.
+//! always Golem's own work, and its `Interrupted` records only its time.
 
 use crate::Tracing;
 use golem_common::model::agent::RevertWorkerTarget;
@@ -59,7 +59,7 @@ fn requesters(oplog: &[OplogEntry]) -> Vec<(usize, &'static str, Option<Caller>)
         .enumerate()
         .filter_map(|(index, entry)| {
             let (name, requester) = match entry {
-                OplogEntry::Interrupted { requester, .. } => ("Interrupted", requester.as_deref()),
+                OplogEntry::Interrupted { .. } => ("Interrupted", None),
                 OplogEntry::Resumed { requester, .. } => ("Resumed", requester.as_deref()),
                 OplogEntry::CancelPendingInvocation { requester, .. } => {
                     ("CancelPendingInvocation", requester.as_deref())
@@ -258,9 +258,9 @@ async fn every_control_records_its_requester_on_its_effect_across_a_restart(
 }
 
 /// An interrupt of a running agent is recorded by live execution, and an interrupt of a
-/// suspended agent by the retirement fallback. No `Interrupted` names a requester, also when the
-/// interrupt request names a caller. The resume of the suspended, interrupted agent continues its
-/// invocation, so startup writes `Resumed` with the requester of the resume.
+/// suspended agent by the retirement fallback, and neither records a requester. The resume of the
+/// suspended, interrupted agent continues its invocation, so startup writes `Resumed` with the
+/// requester of the resume.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]

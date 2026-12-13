@@ -33,7 +33,7 @@ message OplogEntry {
     AgentInvocationReturnedParameters AgentInvocationReturned = 74;
     TimestampParameter Suspend = 5;
     ErrorParameters Error = 6;
-    InterruptedParameters Interrupted = 9;
+    TimestampParameter Interrupted = 9;
     TimestampParameter Exited = 10;
     PendingAgentInvocationParameters PendingAgentInvocation = 16;
     PendingUpdateParameters PendingUpdate = 17;
@@ -854,12 +854,6 @@ message RevertParameters {
   uint64 restored_revision = 4;
   // Who requested the revert. Required.
   golem.component.PublicCaller requester = 5;
-}
-
-message InterruptedParameters {
-  google.protobuf.Timestamp timestamp = 1;
-  // Who asked for the interrupt. Absent for an internal interrupt.
-  optional golem.component.PublicCaller requester = 2;
 }
 
 message ResumedParameters {
