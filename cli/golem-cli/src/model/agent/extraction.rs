@@ -15,7 +15,7 @@
 use crate::log::{eprint_line, print_line};
 use crate::model::text_format::format_stderr;
 use anyhow::anyhow;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use itertools::Itertools;
 use std::path::Path;
 use wasmtime_wasi::p2::pipe;

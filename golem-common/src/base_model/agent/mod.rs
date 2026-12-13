@@ -20,6 +20,7 @@ use crate::base_model::deployment::{CurrentDeploymentRevision, DeploymentRevisio
 use crate::base_model::diff::Hash as DiffHash;
 use crate::base_model::environment::EnvironmentId;
 use crate::schema::AgentTypeSchema;
+use crate::schema::tool::{Tool, ToolMiddleware};
 use golem_schema::Empty;
 pub use golem_schema::http::{
     DurableStreamInputSlotSource, DurableStreamOutputSlotSource, DurableStreamRouteLoadOptions,
@@ -31,6 +32,16 @@ use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 use uuid::Uuid;
+
+/// Agent, tool, and middleware metadata discovered in a single component
+/// instantiation. A list is empty when its discovery interface is absent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExtractedComponentMetadata {
+    pub agent_types: Vec<AgentTypeSchema>,
+    pub tools: Vec<Tool>,
+    pub tool_middlewares: Vec<ToolMiddleware>,
+}
 
 /// Authoritative kind of an execution owner.
 ///
@@ -874,6 +885,53 @@ mod tests {
         AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, InputSchema, OutputSchema,
     };
     use crate::schema::graph::SchemaGraph;
+
+    #[test]
+    fn deserializes_component_metadata_object() {
+        let metadata: ExtractedComponentMetadata =
+            serde_json::from_str(r#"{"agentTypes": [], "tools": [], "toolMiddlewares": []}"#)
+                .unwrap();
+        assert!(metadata.agent_types.is_empty());
+        assert!(metadata.tools.is_empty());
+        assert!(metadata.tool_middlewares.is_empty());
+    }
+
+    #[test]
+    fn rejects_incomplete_component_metadata() {
+        assert!(
+            serde_json::from_str::<ExtractedComponentMetadata>(r#"{"agentTypes": []}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_agent_type_array() {
+        assert!(serde_json::from_str::<ExtractedComponentMetadata>("[]").is_err());
+    }
+
+    #[test]
+    fn rejects_empty_object() {
+        assert!(serde_json::from_str::<ExtractedComponentMetadata>("{}").is_err());
+    }
+
+    #[test]
+    fn rejects_object_with_wrong_field_casing() {
+        assert!(
+            serde_json::from_str::<ExtractedComponentMetadata>(r#"{"agent_types": []}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn serializes_as_camel_case_object() {
+        let metadata = ExtractedComponentMetadata {
+            agent_types: Vec::new(),
+            tools: Vec::new(),
+            tool_middlewares: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&metadata).unwrap(),
+            r#"{"agentTypes":[],"tools":[],"toolMiddlewares":[]}"#
+        );
+    }
 
     fn mock_method(name: &str, read_only: Option<ReadOnlyConfig>) -> AgentMethodSchema {
         AgentMethodSchema {

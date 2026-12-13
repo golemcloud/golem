@@ -96,7 +96,7 @@ pub struct BuildContext<'a> {
     resolved_tool_middleware_grants: Option<&'a ResolvedToolMiddlewareGrants>,
     environment_tools: Option<&'a ResolvedEnvironmentTools>,
     pub(crate) extracted_metadata: std::sync::Mutex<
-        BTreeMap<ComponentName, golem_common::model::agent::extraction::ExtractedComponentMetadata>,
+        BTreeMap<ComponentName, golem_common::model::agent::ExtractedComponentMetadata>,
     >,
 }
 
@@ -1672,12 +1672,11 @@ mod tests {
                     format!("{name}:tool").parse().unwrap(),
                     PackageComponent {
                         wasm,
-                        metadata:
-                            golem_common::model::agent::extraction::ExtractedComponentMetadata {
-                                agent_types: vec![],
-                                tools: vec![],
-                                tool_middlewares: vec![],
-                            },
+                        metadata: golem_common::model::agent::ExtractedComponentMetadata {
+                            agent_types: vec![],
+                            tools: vec![],
+                            tool_middlewares: vec![],
+                        },
                         provision: Default::default(),
                         agents: BTreeMap::new(),
                         tools: tools
@@ -1837,7 +1836,7 @@ mod tests {
             package: PackageIdentity { name: "sample".into(), version: "1.0.0".into(), calls: BTreeSet::new() },
             components: BTreeMap::from([(component_name, PackageComponent {
                 wasm: wasm.clone(),
-                metadata: golem_common::model::agent::extraction::ExtractedComponentMetadata {
+                metadata: golem_common::model::agent::ExtractedComponentMetadata {
                     agent_types: vec![AgentTypeSchema {
                         kind: AgentTypeKind::Regular,
                         type_name: agent_name.clone(),

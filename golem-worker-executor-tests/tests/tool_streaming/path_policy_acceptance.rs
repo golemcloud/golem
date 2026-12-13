@@ -22,7 +22,7 @@ use super::*;
 use crate::agent::invoke_and_await_agent_by_id;
 use crate::fork::start_with_local_resume_and;
 use golem_common::model::AgentId;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::component::ComponentDto;
 use golem_common::schema::tool::Tool;
 use golem_test_framework::dsl::poll_until;

@@ -21,8 +21,8 @@ use axum::routing::post;
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::extraction::{
-    ExtractedComponentMetadata, extract_component_metadata,
+use golem_common::model::agent::{
+    ExtractedComponentMetadata, extraction::extract_component_metadata,
 };
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,

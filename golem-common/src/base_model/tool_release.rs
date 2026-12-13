@@ -22,6 +22,15 @@ use std::fmt::{Display, Formatter};
 
 newtype_uuid!(ToolReleaseId);
 
+#[cfg(feature = "tool-digest")]
+pub fn tool_metadata_digest(metadata_version: &str, definition: &Tool) -> anyhow::Result<Hash> {
+    let mut input = Vec::from(b"golem:tool-metadata:v1\0".as_slice());
+    input.extend_from_slice(metadata_version.as_bytes());
+    input.push(0);
+    input.extend_from_slice(&desert_rust::serialize_to_byte_vec(definition)?);
+    Ok(blake3::hash(&input).into())
+}
+
 pub type ToolReleaseSource = ToolSource;
 
 declare_enums! {

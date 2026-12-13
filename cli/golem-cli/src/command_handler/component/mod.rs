@@ -2040,7 +2040,7 @@ impl ComponentCommandHandler {
         &self,
         app_ctx: &crate::app::context::ApplicationContext,
         component_name: &ComponentName,
-        extracted_metadata: golem_common::model::agent::extraction::ExtractedComponentMetadata,
+        extracted_metadata: golem_common::model::agent::ExtractedComponentMetadata,
         resolved_agents: &crate::model::app::Agents,
         deploy: bool,
     ) -> anyhow::Result<ComponentDeployProperties> {

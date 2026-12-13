@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::model::agent::AgentError;
+use crate::model::agent::{AgentError, ExtractedComponentMetadata};
 use crate::model::parsed_function_name::ParsedFunctionName;
 use crate::schema::agent::AgentTypeSchema;
 use crate::schema::agent::wit::{decode_agent_error_rejecting_quota_with, decode_agent_type, wire};
@@ -27,7 +27,6 @@ use golem_schema::schema::wit::{
     PermissionCardHandleDropper, PermissionCardHandleRep, QuotaTokenHandleDropper,
     QuotaTokenHandleRep, SecretHandleDropper, SecretHandleRep,
 };
-use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -54,16 +53,6 @@ const MIDDLEWARE_FUNCTION_NAME: &str = "discover-tool-middlewares";
 enum ComponentSource<'a> {
     Path(&'a Path),
     Bytes(&'a [u8]),
-}
-
-/// Agent, tool, and middleware metadata discovered in a single component
-/// instantiation. A list is empty when its discovery interface is absent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ExtractedComponentMetadata {
-    pub agent_types: Vec<AgentTypeSchema>,
-    pub tools: Vec<Tool>,
-    pub tool_middlewares: Vec<ToolMiddleware>,
 }
 
 /// Extracts the agent types, tools, and middleware implemented by a WASM component
@@ -778,56 +767,3 @@ fn dynamic_import(
 
 #[allow(unused)]
 struct ResourceEntry;
-
-#[cfg(test)]
-mod tests {
-    use super::ExtractedComponentMetadata;
-    use test_r::test;
-
-    #[test]
-    fn deserializes_component_metadata_object() {
-        let metadata: ExtractedComponentMetadata =
-            serde_json::from_str(r#"{"agentTypes": [], "tools": [], "toolMiddlewares": []}"#)
-                .unwrap();
-        assert!(metadata.agent_types.is_empty());
-        assert!(metadata.tools.is_empty());
-        assert!(metadata.tool_middlewares.is_empty());
-    }
-
-    #[test]
-    fn rejects_incomplete_component_metadata() {
-        assert!(
-            serde_json::from_str::<ExtractedComponentMetadata>(r#"{"agentTypes": []}"#).is_err()
-        );
-    }
-
-    #[test]
-    fn rejects_agent_type_array() {
-        assert!(serde_json::from_str::<ExtractedComponentMetadata>("[]").is_err());
-    }
-
-    #[test]
-    fn rejects_empty_object() {
-        assert!(serde_json::from_str::<ExtractedComponentMetadata>("{}").is_err());
-    }
-
-    #[test]
-    fn rejects_object_with_wrong_field_casing() {
-        assert!(
-            serde_json::from_str::<ExtractedComponentMetadata>(r#"{"agent_types": []}"#).is_err()
-        );
-    }
-
-    #[test]
-    fn serializes_as_camel_case_object() {
-        let metadata = ExtractedComponentMetadata {
-            agent_types: Vec::new(),
-            tools: Vec::new(),
-            tool_middlewares: Vec::new(),
-        };
-        assert_eq!(
-            serde_json::to_string(&metadata).unwrap(),
-            r#"{"agentTypes":[],"tools":[],"toolMiddlewares":[]}"#
-        );
-    }
-}

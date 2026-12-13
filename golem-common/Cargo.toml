@@ -18,6 +18,7 @@ harness = false
 default = ["full"]
 
 client = ["golem-schema/native-stream"]
+tool-digest = ["dep:desert_rust", "golem-schema/full"]
 javascript = ["dep:camino", "dep:tokio", "dep:walkdir", "dep:wasm-rquickjs", "dep:wasmtime"]
 # Exposes `schema::proptest_strategies` (proptest generators for SchemaType /
 # SchemaValue / SchemaGraph) to downstream crates' test code.
@@ -27,7 +28,7 @@ full = [
     "golem-schema/bigdecimal",
     "golem-schema/bit_vec",
     "golem-schema/jiff",
-    "golem-schema/full",
+    "tool-digest",
     "golem-schema/host",
     "golem-schema/mac_address",
     "golem-schema/nonempty_collections",
@@ -37,7 +38,6 @@ full = [
     "dep:golem-api-grpc",
     "dep:applying",
     "dep:console-subscriber",
-    "dep:desert_rust",
     "dep:figment",
     "dep:fred",
     "dep:heck",
