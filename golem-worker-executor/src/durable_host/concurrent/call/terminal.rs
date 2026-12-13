@@ -167,7 +167,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ctx: WorkerCtx,
     {
         let context = self.trap_context();
-        let (response, delivery) = self.complete_access_deferred(store, get_ctx, response).await?;
+        let (response, delivery) = self
+            .complete_access_deferred(store, get_ctx, response)
+            .await?;
         // Non-deferred boundary: no fallible guest-facing work follows the host return, so hand
         // the token to Wasmtime's terminal observer synchronously (no tear window exists between
         // the impl returning and this call) — the observer settles it when the guest actually

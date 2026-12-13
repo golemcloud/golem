@@ -821,23 +821,8 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        let context = self.trap_context();
-        if self.is_live() {
-            self.complete_access_deferred(store, get_ctx, response())
-                .await
-        } else {
-            match self
-                .replay_access_deferred(store, get_ctx)
-                .await
-                .map_err(|source| TerminalCallError::new(source, context))?
-            {
-                DeferredCallReplayOutcome::Replayed(recorded, delivery) => Ok((recorded, delivery)),
-                DeferredCallReplayOutcome::Incomplete(call) => {
-                    call.complete_access_deferred(store, get_ctx, response())
-                        .await
-                }
-            }
-        }
+        self.finish_access_deferred_inner(store, get_ctx, || (response(), None))
+            .await
     }
 
     pub(crate) async fn finish_access_deferred_with_span<T, D, Ctx>(
@@ -851,25 +836,46 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        let context = self.trap_context();
-        if self.is_live() {
+        self.finish_access_deferred_inner(store, get_ctx, || {
             let (response, span_finished) = response();
-            self.complete_access_deferred_with_span(store, get_ctx, response, span_finished)
-                .await
+            (response, Some(span_finished))
+        })
+        .await
+    }
+
+    async fn finish_access_deferred_inner<T, D, Ctx>(
+        self,
+        store: &impl DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        fallback: impl FnOnce() -> (Pair::Resp, Option<golem_common::model::oplog::SpanFinished>),
+    ) -> Result<(Pair::Resp, CompletionDelivery), TerminalCallError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
+        let call = if self.is_live() {
+            self
         } else {
+            let context = self.trap_context();
             match self
                 .replay_access_deferred(store, get_ctx)
                 .await
                 .map_err(|source| TerminalCallError::new(source, context))?
             {
-                DeferredCallReplayOutcome::Replayed(recorded, delivery) => Ok((recorded, delivery)),
-                DeferredCallReplayOutcome::Incomplete(call) => {
-                    let (response, span_finished) = response();
-                    call.complete_access_deferred_with_span(store, get_ctx, response, span_finished)
-                        .await
+                DeferredCallReplayOutcome::Replayed(recorded, delivery) => {
+                    return Ok((recorded, delivery));
                 }
+                DeferredCallReplayOutcome::Incomplete(call) => call,
             }
-        }
+        };
+        let (response, span_finished) = fallback();
+        call.complete_deferred_drained(
+            &mut AccessorContext::new(store, get_ctx),
+            response,
+            span_finished,
+        )
+        .await
     }
 
     /// Replays a call whose protocol requires a recorded terminal rather than live repair.
