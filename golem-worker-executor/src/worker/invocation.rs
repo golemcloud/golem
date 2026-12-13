@@ -5055,13 +5055,14 @@ pub(crate) fn decode_method_input(
     method: &AgentMethodSchema,
     prepared: Option<&TypedSchemaValue>,
 ) -> Result<SchemaValue, WorkerExecutorError> {
-    use crate::grpc::stream_element_schema;
     use golem_common::model::agent::AgentMethodInput;
     use golem_common::model::invocation_session_public::PublicErrorCode;
     use golem_common::schema::public_json::{
         PublicSchemaValueError, PublicStreamReferencePolicy, decode_public_schema_value,
     };
-    use golem_common::schema::streaming::encode_recursive_stream_value_with_schema;
+    use golem_common::schema::streaming::{
+        encode_recursive_stream_value_with_schema, input_stream_element_schema,
+    };
     use golem_common::schema::{FieldSource, NamedFieldType};
     use golem_schema::schema::fingerprint::schema_fingerprint_v1;
 
@@ -5088,7 +5089,8 @@ pub(crate) fn decode_method_input(
             prepared.graph(),
             prepared.root_type(),
             |stream, path| {
-                let element = stream_element_schema(prepared.graph(), prepared.root_type(), path)?;
+                let element =
+                    input_stream_element_schema(prepared.graph(), prepared.root_type(), path)?;
                 let fingerprint = schema_fingerprint_v1(prepared.graph(), element)
                     .map_err(|error| error.to_string())?;
                 let ordinal = bindings.len() as u64;
@@ -5149,7 +5151,7 @@ pub(crate) fn decode_method_input(
     if !bindings.is_empty() {
         let mut ordinal = 0;
         encode_recursive_stream_value_with_schema(&value, &graph, &graph.root, |_, path| {
-            let element = stream_element_schema(&graph, &graph.root, path)?;
+            let element = input_stream_element_schema(&graph, &graph.root, path)?;
             let fingerprint =
                 schema_fingerprint_v1(&graph, element).map_err(|error| error.to_string())?;
             if bindings.get(ordinal).map(|(_, fingerprint)| *fingerprint) != Some(fingerprint) {
