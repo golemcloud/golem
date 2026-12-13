@@ -33,6 +33,7 @@ async fn assert_manual_snapshot_load_failure_fails_the_start_and_keeps_the_basel
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     failure: ManualSnapshotLoadFailure,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -55,7 +56,7 @@ async fn assert_manual_snapshot_load_failure_fails_the_start_and_keeps_the_basel
         .await?;
     assert_eq!(initial, 0);
 
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, updated_component.revision, false)
         .await?;
@@ -220,12 +221,14 @@ async fn manual_snapshot_invalid_entry_fails_the_start_and_keeps_the_baseline(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     assert_manual_snapshot_load_failure_fails_the_start_and_keeps_the_baseline(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         ManualSnapshotLoadFailure::InvalidEntry,
     )
     .await
@@ -238,12 +241,14 @@ async fn manual_snapshot_download_failure_fails_the_start_and_keeps_the_baseline
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     assert_manual_snapshot_load_failure_fails_the_start_and_keeps_the_baseline(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         ManualSnapshotLoadFailure::PayloadDownload,
     )
     .await

@@ -25,6 +25,7 @@ async fn assert_promoted_automatic_snapshot_load_failure_retries_required_baseli
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     failure: AutomaticSnapshotLoadFailure,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -50,7 +51,7 @@ async fn assert_promoted_automatic_snapshot_load_failure_retries_required_baseli
         .await?;
     assert_eq!(initial_revision, 0);
 
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
@@ -135,12 +136,14 @@ async fn automatic_snapshot_invalid_entry_retries_promoted_baseline(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     assert_promoted_automatic_snapshot_load_failure_retries_required_baseline(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         AutomaticSnapshotLoadFailure::InvalidEntry,
     )
     .await
@@ -153,12 +156,14 @@ async fn automatic_snapshot_download_failure_retries_promoted_baseline(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     assert_promoted_automatic_snapshot_load_failure_retries_required_baseline(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         AutomaticSnapshotLoadFailure::PayloadDownload,
     )
     .await

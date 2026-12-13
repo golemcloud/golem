@@ -25,6 +25,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(UpdateV2);
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
@@ -68,6 +69,7 @@ async fn manual_update_with_periodic_snapshot(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
 ) -> anyhow::Result<PeriodicSnapshotAfterUpdate> {
     let component = executor
         .component_dep(&context.default_environment_id, agent_update_v1)
@@ -87,7 +89,7 @@ async fn manual_update_with_periodic_snapshot(
         .await?;
     assert_eq!(initial, 0);
 
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, updated_component.revision, false)
         .await?;
