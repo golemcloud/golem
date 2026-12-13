@@ -114,8 +114,8 @@ use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, AgentInvocationOutput, AgentStatusRecord,
-    IdempotencyKey, OplogIndex, OwnedAgentId, RdbmsPoolKey, RetryConfig, ShardAssignment,
-    ShardDeliveryOutcome, ShardEpoch, ShardId, ShardLeaseRevision, TransactionId,
+    IdempotencyKey, OplogIndex, OwnedAgentId, RdbmsPoolKey, ShardAssignment, ShardDeliveryOutcome,
+    ShardEpoch, ShardId, ShardLeaseRevision, TransactionId,
 };
 use golem_common::resource_runtime::ResourceTypeId;
 use golem_common::schema::{FromSchema, IntoTypedSchemaValue, SchemaValue, TypedSchemaValue};
@@ -3394,7 +3394,7 @@ pub async fn start(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
 ) -> anyhow::Result<TestWorkerExecutor> {
-    start_customized(deps, context, None, None, None, None, None).await
+    start_with_overrides(deps, context, TestExecutorOverrides::default()).await
 }
 
 pub async fn start_with_snapshot_policy(
@@ -3402,7 +3402,10 @@ pub async fn start_with_snapshot_policy(
     context: &TestContext,
     snapshot_policy: SnapshotPolicy,
 ) -> anyhow::Result<TestWorkerExecutor> {
-    start_customized(deps, context, None, None, Some(snapshot_policy), None, None).await
+    let overrides = TestExecutorOverrides::configured(move |config| {
+        config.oplog.default_snapshotting = snapshot_policy.clone();
+    });
+    start_with_overrides(deps, context, overrides).await
 }
 
 pub async fn start_with_http_client_config(
@@ -3410,7 +3413,10 @@ pub async fn start_with_http_client_config(
     context: &TestContext,
     http_client: HttpClientConfig,
 ) -> anyhow::Result<TestWorkerExecutor> {
-    start_customized(deps, context, None, None, None, Some(http_client), None).await
+    let overrides = TestExecutorOverrides::configured(move |config| {
+        config.http_client = http_client.clone();
+    });
+    start_with_overrides(deps, context, overrides).await
 }
 
 pub async fn start_with_oplog_config(
@@ -3418,7 +3424,12 @@ pub async fn start_with_oplog_config(
     context: &TestContext,
     oplog_config_override: Option<OplogConfig>,
 ) -> anyhow::Result<TestWorkerExecutor> {
-    start_customized(deps, context, None, None, None, None, oplog_config_override).await
+    let overrides = TestExecutorOverrides::configured(move |config| {
+        if let Some(oplog) = &oplog_config_override {
+            config.oplog = oplog.clone();
+        }
+    });
+    start_with_overrides(deps, context, overrides).await
 }
 
 pub async fn start_with_redis_cache(
@@ -3679,7 +3690,7 @@ pub fn scheduler_sqlite_storage_config(
 /// its next oplog write is refused: this is the zombie side of a shard move.
 ///
 /// Reaches the storage of executors started with the SQLite storage config (`start`,
-/// `start_with_overrides`, `start_customized`), whose indexed storage lives in its own file next to
+/// `start_with_overrides`), whose indexed storage lives in its own file next to
 /// the key-value one.
 pub async fn take_agent_oplog_over_at_epoch(
     deps: &WorkerExecutorTestDependencies,
@@ -3788,7 +3799,7 @@ pub async fn remove_cached_status_and_result_index(
 }
 
 /// The indexed storage of executors started with the SQLite storage config (`start`,
-/// `start_with_overrides`, `start_customized`, `start_with_oplog_config`).
+/// `start_with_overrides`, `start_with_oplog_config`).
 async fn sqlite_indexed_storage(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
@@ -4191,46 +4202,6 @@ pub async fn start_with_overrides(
 
     let mut executor = start_executor_with_config(deps, context, config, overrides.clone()).await?;
     executor.started_with = Some(restart::StartedWith::Overrides(Box::new(overrides)));
-    Ok(executor)
-}
-
-pub async fn start_customized(
-    deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
-    system_memory_override: Option<u64>,
-    retry_override: Option<RetryConfig>,
-    snapshot_policy_override: Option<SnapshotPolicy>,
-    http_client_override: Option<HttpClientConfig>,
-    oplog_config_override: Option<OplogConfig>,
-) -> anyhow::Result<TestWorkerExecutor> {
-    let mut config = make_base_test_config(deps);
-    apply_sqlite_storage_config(&mut config, deps, context);
-    config.memory = MemoryConfig {
-        system_memory_override,
-        ..Default::default()
-    };
-    if let Some(retry) = retry_override.clone() {
-        config.retry = retry;
-    }
-    if let Some(snapshot_policy) = snapshot_policy_override.clone() {
-        config.oplog.default_snapshotting = snapshot_policy;
-    }
-    if let Some(http_client) = http_client_override.clone() {
-        config.http_client = http_client;
-    }
-    if let Some(oplog_config) = oplog_config_override.clone() {
-        config.oplog = oplog_config;
-    }
-
-    let mut executor =
-        start_executor_with_config(deps, context, config, TestExecutorOverrides::default()).await?;
-    executor.started_with = Some(restart::StartedWith::Customized {
-        system_memory_override,
-        retry_override,
-        snapshot_policy_override,
-        http_client_override,
-        oplog_config_override: Box::new(oplog_config_override),
-    });
     Ok(executor)
 }
 

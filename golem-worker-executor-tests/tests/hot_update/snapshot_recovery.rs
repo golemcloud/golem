@@ -535,7 +535,7 @@ async fn assert_manual_periodic_snapshot_rejection(
         default_snapshotting: EVERY_SECOND_INVOCATION,
         ..Default::default()
     };
-    let executor = start_customized(deps, &context, None, None, None, None, Some(config)).await?;
+    let executor = start_with_oplog_config(deps, &context, Some(config)).await?;
     let PeriodicSnapshotAfterUpdate {
         component,
         agent_id,
@@ -696,7 +696,7 @@ async fn manual_periodic_snapshot_failed_manual_baseline_returns_error_without_l
         default_snapshotting: EVERY_SECOND_INVOCATION,
         ..Default::default()
     };
-    let executor = start_customized(deps, &context, None, None, None, None, Some(config)).await?;
+    let executor = start_with_oplog_config(deps, &context, Some(config)).await?;
     let PeriodicSnapshotAfterUpdate {
         component,
         agent_id,
@@ -896,8 +896,7 @@ async fn assert_promoted_automatic_snapshot_load_failure_retries_required_baseli
         default_snapshotting: EVERY_INVOCATION,
         ..Default::default()
     };
-    let executor =
-        start_customized(deps, &context, None, None, None, None, Some(oplog_config)).await?;
+    let executor = start_with_oplog_config(deps, &context, Some(oplog_config)).await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_update_v1)
