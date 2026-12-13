@@ -306,7 +306,7 @@ fn tool_attachment_read_rejects_invalid_observation_schema() {
     };
     assert!(OplogEntry::try_from(raw_proto).is_err());
     let raw = oplog::OplogEntry::ToolAttachmentRead(oplog::RawToolAttachmentReadParameters {
-        timestamp: Timestamp::now_utc().into(),
+        timestamp: crate::wasi_oplog::time::timestamp_to_instant(Timestamp::now_utc()),
         entity_parent_start_index: None,
         observation: golem_schema::schema::wit::encode_typed(&invalid).unwrap(),
         payload: None,

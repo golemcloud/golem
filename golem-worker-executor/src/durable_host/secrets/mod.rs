@@ -103,7 +103,9 @@ fn secret_metadata(entry: &SecretEntry) -> SecretMetadata {
     SecretMetadata {
         config_key: entry.config_key.clone(),
         version: None,
-        resolved_at: SerializableDateTime::from(entry.resolved_at).into(),
+        resolved_at: crate::wasi_oplog::time::replay_instant(SerializableDateTime::from(
+            entry.resolved_at,
+        )),
         category: entry.category.clone(),
     }
 }

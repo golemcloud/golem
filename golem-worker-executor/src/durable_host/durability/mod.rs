@@ -187,7 +187,7 @@ impl TryFrom<PersistedDurableFunctionInvocation>
             anyhow::anyhow!("Failed to encode persisted durable function response: {e}")
         })?;
         Ok(durability::PersistedDurableFunctionInvocation {
-            timestamp: value.timestamp.into(),
+            timestamp: crate::wasi_oplog::time::timestamp_to_instant(value.timestamp),
             function_name: value.function_name,
             response,
             function_type: value.function_type.into(),

@@ -236,7 +236,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
         linked_trace_id.to_string()
     );
     let expected_started_at: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant =
-        started_at.into();
+        super::timestamp_to_instant(started_at);
     assert_eq!(
         projected_start.started_at.seconds,
         expected_started_at.seconds
@@ -253,7 +253,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
         finished_span_id.to_string()
     );
     let expected_finished_at: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant =
-        finished_at.into();
+        super::timestamp_to_instant(finished_at);
     assert_eq!(
         end.span_finished.as_ref().unwrap().finished_at.seconds,
         expected_finished_at.seconds
@@ -274,7 +274,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
         cancelled_span_id.to_string()
     );
     let expected_cancelled_at: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant =
-        cancelled_at.into();
+        super::timestamp_to_instant(cancelled_at);
     assert_eq!(
         cancelled
             .span_finished
@@ -855,7 +855,7 @@ fn log_conversions_keep_asymmetric_fields_and_omit_the_raw_parent() {
 
     let decoded = golem_common::model::oplog::OplogEnrichmentEntry::try_from(
         oplog::OplogEntry::Log(oplog::LogParameters {
-            timestamp: Timestamp::from(1_800_000_321_654).into(),
+            timestamp: super::timestamp_to_instant(Timestamp::from(1_800_000_321_654)),
             level: oplog::LogLevel::Debug,
             context: "decoded context".to_string(),
             message: "decoded message".to_string(),
@@ -906,7 +906,7 @@ fn timestamp_payload_conversions_and_trace_validation_keep_their_contract() {
     assert_eq!(
         golem_common::model::oplog::OplogEnrichmentEntry::try_from(oplog::OplogEntry::Suspend(
             oplog::Timestamp {
-                timestamp: Timestamp::from(1_800_000_321_654).into(),
+                timestamp: super::timestamp_to_instant(Timestamp::from(1_800_000_321_654)),
             }
         ))
         .unwrap(),
@@ -918,7 +918,7 @@ fn timestamp_payload_conversions_and_trace_validation_keep_their_contract() {
 
     let error = golem_common::model::oplog::OplogEnrichmentEntry::try_from(oplog::OplogEntry::Log(
         oplog::LogParameters {
-            timestamp: timestamp.into(),
+            timestamp: super::timestamp_to_instant(timestamp),
             level: oplog::LogLevel::Info,
             context: String::new(),
             message: String::new(),
@@ -1146,7 +1146,7 @@ fn attachment_observation_rejection_drops_owned_secret() {
     let secret = dropper.table.push(SecretHandleRep::new(())).unwrap();
     let probe = Resource::<SecretHandleRep>::new_borrow(secret.rep());
     let entry = oplog::OplogEntry::ToolAttachmentRead(oplog::RawToolAttachmentReadParameters {
-        timestamp: Timestamp::from(1_000).into(),
+        timestamp: super::timestamp_to_instant(Timestamp::from(1_000)),
         entity_parent_start_index: None,
         observation: raw_typed_value(vec![
             wire::SchemaValueNode::BoolValue(false),
@@ -1180,13 +1180,13 @@ fn attachment_rejection_still_drains_transition_and_later_entries() {
     let secret_probe = Resource::<SecretHandleRep>::new_borrow(secret.rep());
     let entry =
         oplog::OplogEntry::ToolAttachmentControl(oplog::RawToolAttachmentControlParameters {
-            timestamp: Timestamp::from(1_000).into(),
+            timestamp: super::timestamp_to_instant(Timestamp::from(1_000)),
             entity_parent_start_index: None,
             attachment: raw_typed_value(vec![wire::SchemaValueNode::PermissionCardHandle(card)]),
             transition: raw_typed_value(vec![wire::SchemaValueNode::QuotaTokenHandle(quota)]),
         });
     let later = oplog::OplogEntry::ToolAttachmentRead(oplog::RawToolAttachmentReadParameters {
-        timestamp: Timestamp::from(1_000).into(),
+        timestamp: super::timestamp_to_instant(Timestamp::from(1_000)),
         entity_parent_start_index: None,
         observation: raw_typed_value(vec![wire::SchemaValueNode::SecretValue(secret)]),
         payload: None,
@@ -1220,7 +1220,7 @@ fn attachment_transition_rejection_drops_owned_stream() {
     let probe = Resource::<SchemaValueStreamHandleRep>::new_borrow(stream.rep());
     let entry =
         oplog::OplogEntry::ToolAttachmentControl(oplog::RawToolAttachmentControlParameters {
-            timestamp: Timestamp::from(1_000).into(),
+            timestamp: super::timestamp_to_instant(Timestamp::from(1_000)),
             entity_parent_start_index: None,
             attachment: raw_typed_value(vec![wire::SchemaValueNode::BoolValue(false)]),
             transition: raw_typed_value(vec![wire::SchemaValueNode::StreamValue(stream)]),
@@ -1326,7 +1326,7 @@ fn failed_update_divergence_requests_drop_their_owned_handles() {
     };
     let failed_update = |expected, actual| {
         oplog::OplogEntry::FailedUpdate(oplog::FailedUpdateParameters {
-            timestamp: Timestamp::from(1_000).into(),
+            timestamp: super::timestamp_to_instant(Timestamp::from(1_000)),
             target_revision: 2,
             details: None,
             snapshot_assisted_details: None,

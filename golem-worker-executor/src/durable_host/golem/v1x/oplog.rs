@@ -1434,7 +1434,7 @@ mod tests {
     fn failed_update(divergence_index: Option<u64>) -> golem_api_1_x::oplog::OplogEntry {
         use golem_api_1_x::oplog;
         golem_api_1_x::oplog::OplogEntry::FailedUpdate(oplog::FailedUpdateParameters {
-            timestamp: Timestamp::from(1_000).into(),
+            timestamp: crate::wasi_oplog::time::timestamp_to_instant(Timestamp::from(1_000)),
             target_revision: 2,
             details: None,
             snapshot_assisted_details: None,

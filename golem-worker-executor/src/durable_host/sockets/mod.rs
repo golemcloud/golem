@@ -85,7 +85,7 @@ impl SocketEntry {
 
     /// The unspecified address of the socket's family, with port 0.
     pub fn unspecified_address(&self) -> SerializableP3IpSocketAddress {
-        match self.family {
+        crate::wasi_oplog::sockets::record_p3_address(match self.family {
             IpAddressFamily::Ipv4 => IpSocketAddress::Ipv4(Ipv4SocketAddress {
                 address: (0, 0, 0, 0),
                 port: 0,
@@ -96,8 +96,7 @@ impl SocketEntry {
                 flow_info: 0,
                 scope_id: 0,
             }),
-        }
-        .into()
+        })
     }
 
     /// The UDP local address after a disconnect. Linux keeps only the address and port that an

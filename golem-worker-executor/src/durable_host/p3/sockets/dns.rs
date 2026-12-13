@@ -18,10 +18,11 @@ use crate::durable_host::durability::{ClassifiedHostError, GuestTaskContext, Hos
 use crate::durable_host::p3::{
     DurableP3, DurableP3View, durable_worker_ctx, run_deniable_access_classified, wasi_sockets_view,
 };
+use crate::wasi_oplog::sockets as wire;
 use crate::workerctx::WorkerCtx;
 use golem_common::model::RetryContext;
 use golem_common::model::oplog::host_functions::P3SocketsIpNameLookupResolveAddresses;
-use golem_common::model::oplog::types::{SerializableIpAddresses, SerializableP3IpNameLookupError};
+use golem_common::model::oplog::types::SerializableP3IpNameLookupError;
 use golem_common::model::oplog::{
     DurableFunctionType, HostRequestP3SocketsResolveName, HostResponseP3SocketsResolveName,
 };
@@ -100,8 +101,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> ip_name_lookup::HostWithStore<U> for Dur
 
                 Ok(HostResponseP3SocketsResolveName {
                     result: result
-                        .map(SerializableIpAddresses::from)
-                        .map_err(Into::into),
+                        .map(wire::record_p3_ips)
+                        .map_err(wire::record_lookup_error),
                 })
             },
         )
@@ -109,8 +110,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> ip_name_lookup::HostWithStore<U> for Dur
 
         Ok(response
             .result
-            .map(Vec::<types::IpAddress>::from)
-            .map_err(Into::into))
+            .map(wire::replay_p3_ips)
+            .map_err(wire::replay_lookup_error))
     }
 }
 

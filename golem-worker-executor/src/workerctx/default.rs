@@ -23,6 +23,7 @@ use crate::model::{AgentConfig, ExecutionStatus, HydratedUpdate, LastError, Trap
 use crate::preview2::golem::agent::host::{
     Host as AgentHost, HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
 };
+use crate::resource_runtime::{ResourceStore, Uri};
 use crate::services::active_agents::ActiveAgents;
 use crate::services::agent_types::AgentTypesService;
 use crate::services::agent_webhooks::AgentWebhooksService;
@@ -75,8 +76,7 @@ use golem_common::model::regions::OplogRegion;
 use golem_common::model::{
     AgentId, AgentInvocationOutput, AgentStatusRecord, InvocationId, OwnedAgentId,
 };
-use golem_common::resource_runtime::Uri;
-use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
+use golem_common::resource_runtime::ResourceTypeId;
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component;

@@ -43,10 +43,12 @@ pub mod native_tool;
 mod one_shot;
 pub mod preview2;
 pub mod read_only_lock;
+pub mod resource_runtime;
 pub mod services;
 pub mod storage;
 pub(crate) mod wasi_filesystem;
 pub mod wasi_host;
+pub mod wasi_oplog;
 pub mod worker;
 pub mod workerctx;
 
