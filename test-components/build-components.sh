@@ -22,6 +22,17 @@ GO_CHUNKS=1   # Number of chunks to split go apps into for parallel CI builds
 # - rust / ts / scala / moonbit / benchmarks: build only the specified group
 # - rust-N / ts-N: build only the Nth chunk of that group (for parallel CI)
 # - list-groups: print available group names for CI matrix generation
+# - list-apps: print group and application directory, tab-separated
+# - --app NAME: select one normal test application, without benchmarks or retention fixtures
+
+list_apps() {
+  printf 'rust\t%s\n' "${rust_test_apps[@]}"
+  printf 'ts\t%s\n' "${ts_test_apps[@]}"
+  printf 'effect\t%s\n' "${effect_test_apps[@]}"
+  printf 'scala\t%s\n' "${scala_test_apps[@]}"
+  printf 'moonbit\t%s\n' "${moonbit_test_apps[@]}"
+  printf 'go\t%s\n' "${go_test_apps[@]}"
+}
 
 # Slice an array into a chunk and assign the result to an output array variable.
 # Usage: get_chunk output_var source_array_var chunk_index total_chunks
@@ -86,7 +97,16 @@ rebuild=false
 check_only=false
 single_group=false
 group=""
-for arg in "$@"; do
+selected_app=""
+if [ "$#" -eq 1 ]; then
+  case "$1" in
+    list-groups) print_groups_json; exit 0 ;;
+    list-apps) list_apps; exit 0 ;;
+  esac
+fi
+while [ "$#" -gt 0 ]; do
+  arg=$1
+  shift
   case "$arg" in
     clean)
       clean_only=true
@@ -97,22 +117,40 @@ for arg in "$@"; do
     check)
       check_only=true
       ;;
-    rust|ts|effect|scala|moonbit|go|benchmarks)
-      single_group=true
-      group="$arg"
-      ;;
-    rust-*|ts-*|go-*)
-      if [[ "$arg" =~ ^(rust|ts|go)-([0-9]+)$ ]]; then
-        single_group=true
-        group="$arg"
-      else
-        echo "Unknown argument: $arg" >&2
+    --app|rust|ts|effect|scala|moonbit|go|benchmarks|rust-*|ts-*|go-*)
+      if [ "$single_group" = true ]; then
+        echo "Select only one group or --app NAME" >&2
         exit 1
       fi
-      ;;
-    list-groups)
-      print_groups_json
-      exit 0
+      single_group=true
+      if [ "$arg" = --app ]; then
+        selected_app=${1:-}
+        while read -r language name; do
+          if [ "$name" = "$selected_app" ]; then
+            group=$language
+            break
+          fi
+        done < <(list_apps)
+        if [ -z "$group" ]; then
+          echo "Unknown application: $selected_app (see list-apps)" >&2
+          exit 1
+        fi
+        shift
+      else
+        group="$arg"
+        if [[ "$arg" == *-* ]]; then
+          chunk_idx=${arg#*-}
+          if [[ ! "$chunk_idx" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid chunk index: $chunk_idx" >&2
+            exit 1
+          fi
+          case "$arg" in
+            rust-*) get_chunk chunk_apps rust_test_apps "$chunk_idx" "$RUST_CHUNKS" ;;
+            ts-*) get_chunk chunk_apps ts_test_apps "$chunk_idx" "$TS_CHUNKS" ;;
+            go-*) get_chunk chunk_apps go_test_apps "$chunk_idx" "$GO_CHUNKS" ;;
+          esac
+        fi
+      fi
       ;;
     *)
       echo "Unknown argument: $arg" >&2
@@ -470,15 +508,19 @@ build_sdk_apps() {
   done
 }
 
+if [ -n "$selected_app" ]; then
+  case "$group" in
+    rust) rust_test_apps=("$selected_app") ;;
+    ts) ts_test_apps=("$selected_app") ;;
+    effect) effect_test_apps=("$selected_app") ;;
+    scala) scala_test_apps=("$selected_app") ;;
+    moonbit) moonbit_test_apps=("$selected_app") ;;
+    go) go_test_apps=("$selected_app") ;;
+  esac
+fi
+
 # Handle chunk groups (rust-N, ts-N) or full groups
-if [[ "$group" =~ ^rust-([0-9]+)$ ]]; then
-  chunk_idx="${BASH_REMATCH[1]}"
-  if [ "$chunk_idx" -lt 1 ] || [ "$chunk_idx" -gt "$RUST_CHUNKS" ]; then
-    echo "Invalid rust chunk: $chunk_idx (expected 1..$RUST_CHUNKS)" >&2
-    exit 1
-  fi
-  chunk_apps=()
-  get_chunk chunk_apps rust_test_apps "$chunk_idx" "$RUST_CHUNKS"
+if [[ "$group" == rust-* ]]; then
   echo "Rust chunk $chunk_idx/$RUST_CHUNKS: ${chunk_apps[*]}"
   build_rust_apps "${chunk_apps[@]}"
   if [ "$chunk_idx" -eq 1 ]; then
@@ -486,16 +528,12 @@ if [[ "$group" =~ ^rust-([0-9]+)$ ]]; then
   fi
 elif [ "$single_group" = "false" ] || [ "$group" = "rust" ]; then
   build_rust_apps "${rust_test_apps[@]}"
-  build_retention_fixtures
+  if [ -z "$selected_app" ]; then
+    build_retention_fixtures
+  fi
 fi
 
-if [[ "$group" =~ ^ts-([0-9]+)$ ]]; then
-  chunk_idx="${BASH_REMATCH[1]}"
-  if [ "$chunk_idx" -lt 1 ] || [ "$chunk_idx" -gt "$TS_CHUNKS" ]; then
-    echo "Invalid ts chunk: $chunk_idx (expected 1..$TS_CHUNKS)" >&2
-    exit 1
-  fi
-  get_chunk chunk_apps ts_test_apps "$chunk_idx" "$TS_CHUNKS"
+if [[ "$group" == ts-* ]]; then
   echo "TS chunk $chunk_idx/$TS_CHUNKS: ${chunk_apps[*]}"
   NODE_GROUP_LABEL="TS" build_node_apps "${chunk_apps[@]}"
 elif [ "$single_group" = "false" ] || [ "$group" = "ts" ]; then
@@ -527,13 +565,7 @@ if [ "$single_group" = "false" ] || [ "$group" = "moonbit" ]; then
   build_sdk_apps "MoonBit" "${moonbit_test_apps[@]}"
 fi
 
-if [[ "$group" =~ ^go-([0-9]+)$ ]]; then
-  chunk_idx="${BASH_REMATCH[1]}"
-  if [ "$chunk_idx" -lt 1 ] || [ "$chunk_idx" -gt "$GO_CHUNKS" ]; then
-    echo "Invalid go chunk: $chunk_idx (expected 1..$GO_CHUNKS)" >&2
-    exit 1
-  fi
-  get_chunk chunk_apps go_test_apps "$chunk_idx" "$GO_CHUNKS"
+if [[ "$group" == go-* ]]; then
   echo "Go chunk $chunk_idx/$GO_CHUNKS: ${chunk_apps[*]}"
   build_go_apps "${chunk_apps[@]}"
 elif [ "$single_group" = "false" ] || [ "$group" = "go" ]; then
