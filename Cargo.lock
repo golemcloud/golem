@@ -4340,8 +4340,6 @@ dependencies = [
  "uuid",
  "wasm-wave 0.251.0",
  "wasmtime",
- "wasmtime-wasi",
- "wasmtime-wasi-http",
 ]
 
 [[package]]
