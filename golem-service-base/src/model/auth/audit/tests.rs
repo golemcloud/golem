@@ -538,7 +538,7 @@ fn invocations_and_host_calls_are_recorded_only_when_denied() {
         CatalogOperation::InspectToolConfig,
         CatalogOperation::InspectToolEnvVars,
         CatalogOperation::ReadAgentOplog,
-        CatalogOperation::InterruptAgent,
+        CatalogOperation::SimulateCrash,
         CatalogOperation::ReadFile,
         CatalogOperation::ViewTool,
         CatalogOperation::ViewHostedTool,

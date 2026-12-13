@@ -604,11 +604,6 @@ fn a_simulated_crash_is_answered_by_todays_simulate_crash() {
         simulate_crash,
         &check("agent", "resume", "")
     ));
-    // No caller can interrupt an agent, so today's checks answer no interrupt part.
-    assert!(!check_belongs_to_part(
-        v2::Verb::Agent(v2::AgentVerb::Interrupt),
-        &check("agent", "simulate-crash", "")
-    ));
 }
 
 /// Today's `simulate-crash` verb took the place of `interrupt`: a stored card that granted
