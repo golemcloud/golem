@@ -761,7 +761,7 @@ impl WorkerService {
     /// The canonical form of `command_path` in the tool named `tool_name` as `owner` of
     /// `component` sees it. Invocation IDs are derived from the canonical form, so an alias and
     /// the name of a command give the same ID.
-    async fn canonical_tool_command_path(
+    pub(super) async fn canonical_tool_command_path(
         &self,
         component: &Component,
         owner: &ToolBindingOwner,

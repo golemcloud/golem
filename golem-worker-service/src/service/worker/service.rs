@@ -83,7 +83,6 @@ use golem_common::model::filesystem::{
     unescape_file_read_path, validate_file_read_path,
 };
 use golem_common::model::golem_issuer::GolemIssuer;
-use golem_common::model::invocation_session_public::validate_env_overlay;
 use golem_common::model::invocation_session_public::{
     InvocationSelector, JsonMethodInput, PublicAgentTarget, PublicConfigEntry, PublicErrorCode,
     PublicNativeToolTarget, PublicTypedValue,
