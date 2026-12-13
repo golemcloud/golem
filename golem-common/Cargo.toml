@@ -52,7 +52,6 @@ full = [
     "dep:stacker",
     "dep:tokio",
     "dep:tonic",
-    "dep:wasm-wave",
     "dep:semver"
 ]
 
@@ -114,10 +113,8 @@ tonic = { workspace = true, optional = true }
 tracing = { workspace = true }
 typed-path = { workspace = true }
 url = { workspace = true }
-urlencoding = { workspace = true }
 uuid = { workspace = true }
 wasmtime = { workspace = true, optional = true }
-wasm-wave = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
 
 [[bench]]
