@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::model::cascade::layer::Layer;
-use crate::model::cascade::property::Property;
+use crate::model::cascade::property::{Property, PropertyOrigin};
 use indexmap::IndexMap;
 use serde::Serialize;
 use serde_derive::Deserialize;
@@ -106,6 +106,43 @@ impl<L: Layer, K: Serialize, V: Serialize> MapProperty<L, K, V> {
                 }
             }
         }
+    }
+
+    /// Visits each resolved entry with the layer that last set it. Entries that the property
+    /// held before its first layer have no origin.
+    pub fn try_for_each_value_with_origin_mut<E>(
+        &mut self,
+        mut visit: impl FnMut(&K, &mut V, Option<PropertyOrigin<'_, L>>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        K: Eq + Hash,
+    {
+        for (key, value) in &mut self.value {
+            let origin = self.trace.iter().rev().find_map(|element| match element {
+                MapPropertyTraceElem::Upsert {
+                    id,
+                    selection,
+                    inserted_entries,
+                    updated_entries,
+                } if inserted_entries.contains_key(key) || updated_entries.contains_key(key) => {
+                    Some(PropertyOrigin {
+                        id,
+                        selection: selection.as_ref(),
+                    })
+                }
+                MapPropertyTraceElem::Replace {
+                    id,
+                    selection,
+                    new_entries,
+                } if new_entries.contains_key(key) => Some(PropertyOrigin {
+                    id,
+                    selection: selection.as_ref(),
+                }),
+                _ => None,
+            });
+            visit(key, value, origin)?;
+        }
+        Ok(())
     }
 
     pub fn new(map: IndexMap<K, V>) -> Self {

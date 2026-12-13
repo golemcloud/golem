@@ -84,6 +84,8 @@ impl<L: Layer> Store<L> {
                 .apply_onto_parent(ctx, selector, &mut value)
                 .map_err(|err| StoreGetValueError::LayerApplyError(layer.id().clone(), err))
         })?;
+        L::finish_value(ctx, &mut value)
+            .map_err(|err| StoreGetValueError::FinishError(id.clone(), err))?;
         Ok(value)
     }
 

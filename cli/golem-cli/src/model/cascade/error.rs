@@ -20,6 +20,10 @@ pub enum StoreGetValueError<L: Layer> {
     LayerNotFound(L::Id),
     #[error("layer ({0}) apply error: {1}")]
     LayerApplyError(L::Id, L::ApplyError),
+    /// Completing the value of the requested layer failed. The error names the layer that
+    /// contributed the failing value.
+    #[error("{1}")]
+    FinishError(L::Id, L::ApplyError),
     #[error("circular parent layers detected: {0:?}")]
     CircularParents(Vec<L::Id>),
     /// A layer is reachable through multiple parent paths (diamond inheritance). Both paths start

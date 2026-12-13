@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::model::cascade::layer::Layer;
-use crate::model::cascade::property::Property;
+use crate::model::cascade::property::{Property, PropertyOrigin};
 use serde::Serialize;
 use serde_derive::Deserialize;
 
@@ -85,6 +85,88 @@ impl<L: Layer, T: Serialize> VecProperty<L, T> {
                 visit(value);
             }
         }
+    }
+
+    /// Visits each resolved element with the layer that contributed it. Elements that the
+    /// property held before its first layer have no origin.
+    pub fn try_for_each_value_with_origin_mut<E>(
+        &mut self,
+        mut visit: impl FnMut(&mut T, Option<PropertyOrigin<'_, L>>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let replaced = self
+            .trace
+            .iter()
+            .any(|element| matches!(element, VecPropertyTraceElem::Replace { .. }));
+        let contributed: usize = self
+            .trace
+            .iter()
+            .map(|element| match element {
+                VecPropertyTraceElem::Append { appended_elems, .. } => appended_elems.len(),
+                VecPropertyTraceElem::Prepend {
+                    prepended_elems, ..
+                } => prepended_elems.len(),
+                VecPropertyTraceElem::Replace { .. } => 0,
+            })
+            .sum();
+        let initial = if replaced {
+            0
+        } else {
+            self.value.len().saturating_sub(contributed)
+        };
+
+        let mut origins: Vec<Option<PropertyOrigin<'_, L>>> = vec![None; initial];
+        for element in &self.trace {
+            match element {
+                VecPropertyTraceElem::Append {
+                    id,
+                    selection,
+                    appended_elems,
+                } => origins.extend(std::iter::repeat_n(
+                    Some(PropertyOrigin {
+                        id,
+                        selection: selection.as_ref(),
+                    }),
+                    appended_elems.len(),
+                )),
+                VecPropertyTraceElem::Prepend {
+                    id,
+                    selection,
+                    prepended_elems,
+                } => {
+                    origins.splice(
+                        0..0,
+                        std::iter::repeat_n(
+                            Some(PropertyOrigin {
+                                id,
+                                selection: selection.as_ref(),
+                            }),
+                            prepended_elems.len(),
+                        ),
+                    );
+                }
+                VecPropertyTraceElem::Replace {
+                    id,
+                    selection,
+                    new_elems,
+                } => {
+                    origins = vec![
+                        Some(PropertyOrigin {
+                            id,
+                            selection: selection.as_ref(),
+                        });
+                        new_elems.len()
+                    ]
+                }
+            }
+        }
+        if origins.len() != self.value.len() {
+            origins = vec![None; self.value.len()];
+        }
+
+        for (value, origin) in self.value.iter_mut().zip(origins) {
+            visit(value, origin)?;
+        }
+        Ok(())
     }
 
     pub fn new(vec: Vec<T>) -> Self {

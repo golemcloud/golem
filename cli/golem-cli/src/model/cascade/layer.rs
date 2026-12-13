@@ -34,4 +34,12 @@ pub trait Layer {
         selector: &Self::Selector,
         value: &mut Self::Value,
     ) -> Result<(), Self::ApplyError>;
+
+    /// Completes a value after every layer applied, so it sees only what survived the cascade.
+    fn finish_value(
+        _ctx: &Self::ApplyContext,
+        _value: &mut Self::Value,
+    ) -> Result<(), Self::ApplyError> {
+        Ok(())
+    }
 }

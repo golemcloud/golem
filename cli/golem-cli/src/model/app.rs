@@ -23,12 +23,12 @@ use crate::model::app::app_builder::{build_application, build_application_preloa
 use crate::model::app_raw;
 use crate::model::cascade::error::StoreGetValueError;
 use crate::model::cascade::layer::Layer;
-use crate::model::cascade::property::Property;
 use crate::model::cascade::property::json::JsonProperty;
 use crate::model::cascade::property::map::{MapMergeMode, MapProperty};
 use crate::model::cascade::property::optional::{OptionalProperty, OptionalPropertyTraceElem};
 use crate::model::cascade::property::tool_bindings::{ToolBindingState, ToolBindingsProperty};
 use crate::model::cascade::property::vec::{VecMergeMode, VecProperty};
+use crate::model::cascade::property::{Property, PropertyOrigin};
 use crate::model::cascade::store::Store;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::config::resolver::{ConfigFieldPlan, ConfigLayer, ConfigSchemaResolution};
@@ -2611,7 +2611,7 @@ impl Layer for ComponentLayer {
 
     fn apply_onto_parent(
         &self,
-        ctx: &Self::ApplyContext,
+        _ctx: &Self::ApplyContext,
         selector: &Self::Selector,
         value: &mut Self::Value,
     ) -> Result<(), Self::ApplyError> {
@@ -2690,12 +2690,9 @@ impl Layer for ComponentLayer {
 
         for (input, preset) in property_layers_to_apply {
             let properties = &input.properties;
-            let template_env = ctx.template_env();
-            let template_ctx = &ctx.template_context();
-            let render_location = preset
-                .as_deref()
-                .map(|preset| format!(" in preset '{preset}'"))
-                .unwrap_or_default();
+            // Each preset of a layer is traced on its own, so a value names the preset it came from.
+            let preset_selection = preset.clone();
+            let selection = preset_selection.as_ref();
 
             if let (Some(current), Some(declared)) = (
                 value.guest_language.value(),
@@ -2727,13 +2724,7 @@ impl Layer for ComponentLayer {
             value.component_wasm.apply_layer(
                 id,
                 selection,
-                properties
-                    .component_wasm
-                    .value()
-                    .render(template_env, template_ctx)
-                    .map_err(|err| {
-                        format!("Failed to render componentWasm{render_location}: {}", err)
-                    })?,
+                properties.component_wasm.value().clone(),
             );
 
             value.dependency_agents.apply_layer(
@@ -2741,13 +2732,7 @@ impl Layer for ComponentLayer {
                 selection,
                 (
                     VecMergeMode::Append,
-                    properties
-                        .dependency_agents
-                        .value()
-                        .render(template_env, template_ctx)
-                        .map_err(|err| {
-                            format!("Failed to render dependencies{render_location}: {}", err)
-                        })?,
+                    properties.dependency_agents.value().clone(),
                 ),
             );
 
@@ -2756,13 +2741,7 @@ impl Layer for ComponentLayer {
                 selection,
                 (
                     VecMergeMode::Append,
-                    properties
-                        .dependency_tools
-                        .value()
-                        .render(template_env, template_ctx)
-                        .map_err(|err| {
-                            format!("Failed to render dependencies{render_location}: {}", err)
-                        })?,
+                    properties.dependency_tools.value().clone(),
                 ),
             );
 
@@ -2771,13 +2750,7 @@ impl Layer for ComponentLayer {
                 selection,
                 (
                     properties.build_merge_mode.unwrap_or_default(),
-                    properties
-                        .build
-                        .value()
-                        .render(template_env, template_ctx)
-                        .map_err(|err| {
-                            format!("Failed to render build{render_location}: {}", err)
-                        })?,
+                    properties.build.value().clone(),
                 ),
             );
 
@@ -2786,29 +2759,14 @@ impl Layer for ComponentLayer {
                 selection,
                 (
                     MapMergeMode::Upsert,
-                    properties
-                        .custom_commands
-                        .value()
-                        .render(template_env, template_ctx)
-                        .map_err(|err| {
-                            format!("Failed to render customCommands{render_location}: {}", err)
-                        })?,
+                    properties.custom_commands.value().clone(),
                 ),
             );
 
             value.clean.apply_layer(
                 id,
                 selection,
-                (
-                    VecMergeMode::Append,
-                    properties
-                        .clean
-                        .value()
-                        .render(template_env, template_ctx)
-                        .map_err(|err| {
-                            format!("Failed to render clean{render_location}: {}", err)
-                        })?,
-                ),
+                (VecMergeMode::Append, properties.clean.value().clone()),
             );
 
             let owner_path = [
@@ -2892,6 +2850,70 @@ impl Layer for ComponentLayer {
         }
 
         Ok(())
+    }
+
+    fn finish_value(
+        ctx: &Self::ApplyContext,
+        value: &mut Self::Value,
+    ) -> Result<(), Self::ApplyError> {
+        fn render<T: TemplateRender<minijinja::Value>>(
+            ctx: &ComponentLayerApplyContext,
+            template_ctx: &minijinja::Value,
+            field: &str,
+            value: &mut T,
+            origin: Option<PropertyOrigin<'_, ComponentLayer>>,
+        ) -> Result<(), String> {
+            *value = value
+                .render(ctx.template_env(), template_ctx)
+                .map_err(|err| {
+                    let location = match origin {
+                        Some(PropertyOrigin {
+                            id,
+                            selection: Some(preset),
+                        }) => format!(" from {id} in preset '{preset}'"),
+                        Some(PropertyOrigin {
+                            id,
+                            selection: None,
+                        }) => format!(" from {id}"),
+                        None => String::new(),
+                    };
+                    format!("Failed to render {field}{location}: {err}")
+                })?;
+            Ok(())
+        }
+
+        let template_ctx = &ctx.template_context();
+        let properties = &mut value.properties;
+        properties
+            .component_wasm
+            .try_for_each_value_with_origin_mut(|value, origin| {
+                render(ctx, template_ctx, "componentWasm", value, origin)
+            })?;
+        properties
+            .dependency_agents
+            .try_for_each_value_with_origin_mut(|value, origin| {
+                render(ctx, template_ctx, "dependencies", value, origin)
+            })?;
+        properties
+            .dependency_tools
+            .try_for_each_value_with_origin_mut(|value, origin| {
+                render(ctx, template_ctx, "dependencies", value, origin)
+            })?;
+        properties
+            .build
+            .try_for_each_value_with_origin_mut(|value, origin| {
+                render(ctx, template_ctx, "build", value, origin)
+            })?;
+        properties
+            .custom_commands
+            .try_for_each_value_with_origin_mut(|_, value, origin| {
+                render(ctx, template_ctx, "customCommands", value, origin)
+            })?;
+        properties
+            .clean
+            .try_for_each_value_with_origin_mut(|value, origin| {
+                render(ctx, template_ctx, "clean", value, origin)
+            })
     }
 }
 
@@ -7435,10 +7457,122 @@ mod test {
         );
 
         assert!(
+            errors.iter().any(|error| error.contains(
+                "Failed to render componentWasm from component:app:main:custom-presets in preset 'second'"
+            ) && error.contains("unknownVariable")),
+            "unexpected errors: {errors:?}"
+        );
+
+        let errors = load_app_errors(indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+
+            componentTemplates:
+              tpl:
+                clean:
+                  - "{{ unknownVariable }}"
+
+            components:
+              app:main:
+                templates: tpl
+                componentWasm: main.wasm
+        "# });
+
+        assert!(
             errors.iter().any(|error| error
-                .contains("Failed to render componentWasm in preset 'second'")
+                .contains("Failed to render clean from template:tpl:common")
                 && error.contains("unknownVariable")),
             "unexpected errors: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_overridden_template_expressions_are_not_rendered() {
+        let source = indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+                componentPresets: release
+
+            components:
+              app:main:
+                componentWasm: "{{ unknownVariable }}"
+                build:
+                  - command: "{{ unknownVariable }}"
+                customCommands:
+                  copy:
+                    - command: "{{ unknownVariable }}"
+                presets:
+                  release:
+                    componentWasm: release.wasm
+                    buildMergeMode: replace
+                    build:
+                      - command: echo built
+                    customCommands:
+                      copy:
+                        - command: echo copied
+        "# };
+
+        let (app, app_tmp_dir) = load_app_for_env(source, "local", &["release"]);
+
+        let component_name = parse_component_name("app:main");
+        let component = app.component(&component_name);
+        assert_eq!(component.wasm(), app_tmp_dir.path().join("release.wasm"));
+        assert!(matches!(
+            component.build_commands().as_slice(),
+            [app_raw::BuildCommand::External(command)] if command.command == "echo built"
+        ));
+        assert_eq!(
+            component.custom_commands()["copy"][0].command,
+            "echo copied"
+        );
+    }
+
+    #[test]
+    fn test_surviving_template_values_render_once() {
+        let source = indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+                componentPresets: release
+
+            componentTemplates:
+              tpl:
+                build:
+                  - command: echo {{ "{{ componentName }}" }} {{ componentName }}
+
+            components:
+              app:main:
+                templates: tpl
+                componentWasm: main.wasm
+                presets:
+                  release:
+                    build:
+                      - command: echo {{ "{{ appRootDir }}" }}
+        "# };
+
+        let (app, _app_tmp_dir) = load_app_for_env(source, "local", &["release"]);
+
+        let component_name = parse_component_name("app:main");
+        let component = app.component(&component_name);
+        let commands = component
+            .build_commands()
+            .iter()
+            .map(|command| match command {
+                app_raw::BuildCommand::External(command) => command.command.as_str(),
+                other => panic!("unexpected build command: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            commands,
+            vec!["echo {{ componentName }} app:main", "echo {{ appRootDir }}"]
         );
     }
 
