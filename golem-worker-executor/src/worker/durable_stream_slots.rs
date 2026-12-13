@@ -1158,6 +1158,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }))
     }
 
+    /// Admits a public read under the session lock. With `commit_due_expiry`, it commits the
+    /// expiry of a session whose deadline passed after the read's own check.
     async fn admit_public_stream_read(
         self: &Arc<Self>,
         producer: &Arc<DurableStreamStore>,
@@ -1283,9 +1285,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .map_err(WorkerExecutorError::invalid_request)?;
         // A head read is the lookup that runs before the caller's access decision, so it changes
         // nothing: it treats a due session as absent and leaves the expiry to the scheduler or
-        // to a decided operation.
+        // to a decided operation. A touching read commits a due expiry only once the session
+        // names the invocation that the caller decided on.
         let head = matches!(request.admission, StreamSlotReadAdmission::Head);
-        if !head && !matches!(request.admission, StreamSlotReadAdmission::Continuation(_)) {
+        if matches!(request.admission, StreamSlotReadAdmission::WaitReady) {
             self.expire_public_stream_session_if_due(
                 &request.route_scope,
                 &request.session,
@@ -1308,7 +1311,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     return Ok(None);
                 };
                 // The session URL now names another invocation than the one the caller
-                // decided on, so the read finds nothing and refreshes nothing.
+                // decided on, so the read finds nothing and changes nothing.
                 if let StreamSlotReadAdmission::TouchingOriginGet(decided) = &request.admission
                     && *decided != binding.invocation_key
                 {
@@ -1316,14 +1319,35 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
                 // The same rule as the expiry itself: a session is due once its deadline is not
                 // after now.
-                if head
-                    && binding
-                        .expiry_deadline_millis
-                        .is_some_and(|deadline| deadline <= Timestamp::now_utc().to_millis())
-                {
+                let due = binding
+                    .expiry_deadline_millis
+                    .is_some_and(|deadline| deadline <= Timestamp::now_utc().to_millis());
+                if head && due {
                     return Ok(None);
                 }
-                binding
+                if touching && due {
+                    self.expire_public_stream_session_if_due(
+                        &request.route_scope,
+                        &request.session,
+                        &request.expected_method,
+                    )
+                    .await?;
+                    match self
+                        .resolve_public_stream_session_binding(
+                            &request.route_scope,
+                            &request.session,
+                            &request.expected_method,
+                        )
+                        .await?
+                    {
+                        Some(current) if current.invocation_key == binding.invocation_key => {
+                            current
+                        }
+                        _ => return Ok(None),
+                    }
+                } else {
+                    binding
+                }
             }
             StreamSlotReadAdmission::Continuation(invocation_key) => {
                 let Some(status) = self.durable_stream_session_status(invocation_key).await? else {

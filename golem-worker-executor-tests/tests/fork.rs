@@ -2350,10 +2350,11 @@ async fn expiry_after_start_cancels_session_streams(
 }
 
 /// A head read is the lookup before the caller's access decision: it answers a due session as
-/// not found and writes nothing, while a decided touching read commits the expiry.
+/// not found and writes nothing. A touching read decided on another invocation also writes
+/// nothing, while a touching read decided on the session's invocation commits the expiry.
 #[test]
 #[timeout("120s")]
-async fn a_head_read_of_a_due_session_commits_no_expiry(
+async fn only_a_decided_read_commits_a_due_expiry(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
@@ -2420,6 +2421,17 @@ async fn a_head_read_of_a_due_session_commits_no_expiry(
     assert_eq!(
         expiry_records(executor.stream_session_records(&agent).await?),
         0
+    );
+
+    let stale = read_slot(&executor, slot.touching_read(Some(Uuid::new_v4().into()))).await?;
+    assert!(
+        matches!(stale, read_stream_slot_response::Result::NotFound(_)),
+        "{stale:?}"
+    );
+    assert_eq!(
+        expiry_records(executor.stream_session_records(&agent).await?),
+        0,
+        "a read decided on another invocation committed the expiry"
     );
 
     let touched = read_slot(&executor, slot.touching_read(created.invocation_key)).await?;
