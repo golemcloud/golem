@@ -45,6 +45,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::SafeDisplay;
 use golem_common::base_model::json::NormalizedJsonValue;
+use golem_common::base_model::path::escape_file_path;
 use golem_common::model::AgentInvocationOutput;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
@@ -2707,6 +2708,10 @@ impl WorkerService {
         if path.chars().any(|c| c.is_control() || c == '\\') {
             return Err(FileReadError::InvalidTarget.into());
         }
+        // The access names the file by its escaped form, as a REST read does, so an asterisk in
+        // the name is not a wildcard.
+        let escaped = CanonicalFilePath::from_abs_str(&escape_file_path(path.as_bytes()))
+            .map_err(|_| FileReadError::InvalidTarget)?;
         let path =
             CanonicalFilePath::from_abs_str(path).map_err(|_| FileReadError::InvalidTarget)?;
         let (registered, component) = self
@@ -2753,8 +2758,8 @@ impl WorkerService {
                 &AuthCtx::System,
                 &AgentAccess::new(
                     CatalogOperation::ReadFile,
-                    Resource::Path(path.as_abs_str().to_string()),
-                    [AgentPermission::filesystem(FilesystemVerb::Read, &path)?],
+                    Resource::Path(escaped.as_abs_str().to_string()),
+                    [AgentPermission::filesystem(FilesystemVerb::Read, &escaped)?],
                 ),
                 surface,
             )
@@ -10161,6 +10166,62 @@ mod tests {
                 assert!(harness.worker_client.invoked_targets().is_empty());
             }
         }
+    }
+
+    #[test]
+    async fn a_mounted_read_decides_on_the_escaped_path_and_sends_the_raw_path() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        *harness.worker_client.metadata_canonical_key.lock().unwrap() =
+            Some(harness.agent_key().to_string());
+        let constructor = harness.constructor();
+        // A mounted route takes the raw path, so its asterisk is file name text. The
+        // permission of the read names the file by its escaped form, in which the asterisk is
+        // not a wildcard.
+        let paths = ["/public/a*b.log", "/public/*", "/public/plain.txt"];
+
+        for raw in paths {
+            harness
+                .worker_service
+                .read_mounted_file(
+                    harness.component_id,
+                    &harness.agent_type_name,
+                    Some(&constructor),
+                    AgentBinding::Constructor,
+                    raw,
+                    FileByteSelection::Full,
+                    harness.environment_id,
+                    AccountId::new(),
+                    Surface::HttpRoute,
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            *harness.worker_client.file_paths.lock().unwrap(),
+            paths.map(str::to_string)
+        );
+        let decided = harness
+            .worker_service
+            .decisions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.operation.name()
+                    == golem_common::model::authority::CatalogOperation::ReadFile
+            })
+            .flat_map(|request| request.operation.parts().to_vec())
+            .map(|part| part.resource)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decided,
+            ["/public/a\\*b.log", "/public/\\*", "/public/plain.txt"]
+                .map(|escaped| golem_common::model::authority::Resource::Path(escaped.to_string()))
+        );
     }
 
     #[test]
