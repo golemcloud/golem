@@ -2349,6 +2349,88 @@ async fn expiry_after_start_cancels_session_streams(
     Ok(())
 }
 
+/// A head read is the lookup before the caller's access decision: it answers a due session as
+/// not found and writes nothing, while a decided touching read commits the expiry.
+#[test]
+#[timeout("120s")]
+async fn a_head_read_of_a_due_session_commits_no_expiry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    // The scheduler does not run during the test, so only a read can commit the expiry.
+    let overrides = TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.scheduler.refresh_interval = Duration::from_secs(3600);
+        })),
+        ..local_resume(WorkerServiceOptions::default()).await?
+    };
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, component, overrides).await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "head-read-of-due-session"),
+        )
+        .await?;
+    let slot = SlotSession {
+        agent: agent.agent_id,
+        environment_id: component.environment_id,
+        session: Uuid::new_v4().to_string(),
+    };
+    let created = create_session(
+        &executor,
+        slot.create(
+            &executor,
+            &component,
+            Some(ExpiryKind::TtlSeconds(EXPIRED_TTL_SECONDS)),
+        )?,
+    )
+    .await?;
+    let key: InvocationId = created.invocation_key.unwrap().into();
+    let expiry_records = |records: Vec<StreamSessionRecord>| {
+        records
+            .into_iter()
+            .filter(|record| {
+                matches!(record, StreamSessionRecord::Expired(record) if record.session_key == key)
+                    || matches!(record, StreamSessionRecord::CancelRequested(record)
+                        if record.session_key.idempotency_key() == &key)
+            })
+            .count()
+    };
+
+    for name in ["input", ""] {
+        let head = read_slot(
+            &executor,
+            ReadStreamSlotRequest {
+                slot: name.into(),
+                ..slot.read(StreamSlotReadAdmission::Head)
+            },
+        )
+        .await?;
+        assert!(
+            matches!(head, read_stream_slot_response::Result::NotFound(_)),
+            "{name}: {head:?}"
+        );
+    }
+    assert_eq!(
+        expiry_records(executor.stream_session_records(&agent).await?),
+        0
+    );
+
+    let touched = read_slot(&executor, slot.touching_read(created.invocation_key)).await?;
+    assert!(
+        matches!(touched, read_stream_slot_response::Result::NotFound(_)),
+        "{touched:?}"
+    );
+    wait_session_expired(&executor, &agent, key).await?;
+    Ok(())
+}
+
 /// A creation that names an agent fingerprint creates the session only on that incarnation: a
 /// missing agent or another incarnation fails as not found and creates nothing.
 #[test]

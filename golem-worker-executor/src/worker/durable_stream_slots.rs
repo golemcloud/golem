@@ -815,7 +815,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return Ok(None);
         };
         let Some(admitted) = self
-            .admit_public_stream_read(&producer, session.to_owned(), binding, false)
+            .admit_public_stream_read(&producer, session.to_owned(), binding, false, true)
             .await?
         else {
             return Ok(None);
@@ -1161,6 +1161,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         public_session_id: String,
         expected: PublicStreamSessionBinding,
         refresh_sliding_expiry: bool,
+        commit_due_expiry: bool,
     ) -> Result<Option<PublicStreamSessionBinding>, WorkerExecutorError> {
         let content_key = self
             .stream_session_content_key(&expected.invocation_key)
@@ -1193,6 +1194,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .expiry_deadline_millis
                     .is_some_and(|deadline| deadline <= now_millis)
                 {
+                    if !commit_due_expiry {
+                        return Ok((None, false));
+                    }
                     let deadline = current
                         .expiry_deadline_millis
                         .expect("checked stream expiry deadline");
@@ -1274,7 +1278,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         })?;
         validate_durable_stream_session_id(&request.session)
             .map_err(WorkerExecutorError::invalid_request)?;
-        if !matches!(request.admission, StreamSlotReadAdmission::Continuation(_)) {
+        // A head read is the lookup that runs before the caller's access decision, so it changes
+        // nothing: it treats a due session as absent and leaves the expiry to the scheduler or
+        // to a decided operation.
+        let head = matches!(request.admission, StreamSlotReadAdmission::Head);
+        if !head && !matches!(request.admission, StreamSlotReadAdmission::Continuation(_)) {
             self.expire_public_stream_session_if_due(
                 &request.route_scope,
                 &request.session,
@@ -1300,6 +1308,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 // decided on, so the read finds nothing and refreshes nothing.
                 if let StreamSlotReadAdmission::TouchingOriginGet(decided) = &request.admission
                     && *decided != binding.invocation_key
+                {
+                    return Ok(None);
+                }
+                // The same rule as the expiry itself: a session is due once its deadline is not
+                // after now.
+                if head
+                    && binding
+                        .expiry_deadline_millis
+                        .is_some_and(|deadline| deadline <= Timestamp::now_utc().to_millis())
                 {
                     return Ok(None);
                 }
@@ -1557,7 +1574,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if !matches!(request.admission, StreamSlotReadAdmission::Continuation(_)) {
             let refresh = touching && (!response.tombstoned || request.slot.is_empty());
             let Some(admitted) = self
-                .admit_public_stream_read(&producer, request.session.clone(), binding, refresh)
+                .admit_public_stream_read(
+                    &producer,
+                    request.session.clone(),
+                    binding,
+                    refresh,
+                    !head,
+                )
                 .await?
             else {
                 return Ok(None);
@@ -1621,7 +1644,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return Ok(ExportStreamControlResult::NotFound);
         };
         let Some(admitted) = self
-            .admit_public_stream_read(&producer, request.session.clone(), binding, false)
+            .admit_public_stream_read(&producer, request.session.clone(), binding, false, true)
             .await?
         else {
             return Ok(ExportStreamControlResult::NotFound);
