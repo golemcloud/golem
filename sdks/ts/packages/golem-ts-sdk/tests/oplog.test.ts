@@ -162,12 +162,8 @@ describe('oplog checkpoint enrichment', () => {
       raw.map((entry) => ({ attribution: { tag: 'agent' as const }, entry })),
     );
 
-    const [interrupted, internal, resumed, cancel, crash, resumeRequested, revert] = enrichOplogEntries(
-      environmentId,
-      agentId,
-      [],
-      99n,
-    ).map((attributed) => attributed.entry);
+    const [interrupted, internal, resumed, cancel, crash, resumeRequested, revert] =
+      enrichOplogEntries(environmentId, agentId, [], 99n).map((attributed) => attributed.entry);
     if (
       interrupted?.tag !== 'interrupted' ||
       internal?.tag !== 'interrupted' ||
