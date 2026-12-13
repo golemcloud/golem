@@ -68,7 +68,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use test_r::inherit_test_dep;
+use test_r::{inherit_test_dep, test_dep};
 use tokio::spawn;
 use tracing::{Instrument, debug};
 
@@ -118,9 +118,16 @@ const V1: &str = "it_agent_update_v1_release";
 const V2: &str = "it_agent_update_v2_release";
 const V3: &str = "it_agent_update_v3_release";
 const V4: &str = "it_agent_update_v4_release";
-/// The wasm names of the revisions of the counters component.
 const COUNTERS: &str = "it_agent_counters_release";
-const COUNTERS_V2: &str = "it_agent_counters_v2_release";
+
+/// `update_component` takes the file stem and performs the analysis on first use.
+#[derive(Debug)]
+struct CountersV2(&'static str);
+
+#[test_dep(scope = Shared, label("golem.wasm", "it_agent_counters_v2_release"))]
+fn counters_v2_wasm() -> CountersV2 {
+    CountersV2("it_agent_counters_v2_release")
+}
 
 const EVERY_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 1 };
 const EVERY_SECOND_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };

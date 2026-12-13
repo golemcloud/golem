@@ -28,6 +28,7 @@ use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(CountersV2);
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
@@ -1858,6 +1859,7 @@ async fn auto_update_on_idle_after_manual_update(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1879,7 +1881,7 @@ async fn auto_update_on_idle_after_manual_update(
         .await?;
 
     let migrated = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .manual_update_worker(&worker_id, migrated.revision, false)
@@ -1890,7 +1892,7 @@ async fn auto_update_on_idle_after_manual_update(
 
     // Same build again, so nothing after the snapshot can diverge.
     let later = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .auto_update_worker(&worker_id, later.revision, false)
