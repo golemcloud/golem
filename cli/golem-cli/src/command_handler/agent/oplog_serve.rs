@@ -29,10 +29,11 @@ use crate::model::agent::oplog_html::{
 use crate::oplog_export::export::{OplogExportError, OplogExportOptions, OplogExportSession};
 use crate::oplog_export::model::{OplogExportCoverage, ReportEntry};
 use crate::oplog_export::obfuscator::TokenKey;
+use anyhow::Context as _;
 use golem_client::api::WorkerClient;
-use golem_common::model::AgentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{OplogCursor, OplogInclude, PublicOplogPageEntry};
+use golem_common::model::{AgentFingerprint, AgentId};
 use poem::http::StatusCode;
 use poem::listener::{Acceptor, Listener, TcpListener};
 use poem::web::{Data, Html, Json, Query};
@@ -106,6 +107,44 @@ pub async fn oplog_page_entry_view(
     }
 }
 
+/// The output view of an oplog page entry in full. The function reads in full an entry that the
+/// page omitted, from the incarnation of the agent that has `fingerprint`. It gives an error when
+/// that read fails.
+pub async fn oplog_page_entry_in_full(
+    ctx: &Context,
+    environment_id: &EnvironmentId,
+    agent_id: &AgentId,
+    page_entry: PublicOplogPageEntry,
+    show_claims: bool,
+    fingerprint: &AgentFingerprint,
+) -> anyhow::Result<AgentOplogEntryView> {
+    let omitted = match page_entry {
+        PublicOplogPageEntry::Included(entry) => return Ok(entry.into()),
+        PublicOplogPageEntry::Omitted(omitted) => omitted,
+    };
+    let entry = ctx
+        .golem_clients()
+        .await?
+        .worker
+        .get_oplog_entry(
+            &environment_id.0,
+            &agent_id.0,
+            omitted.oplog_index.as_u64(),
+            Some(omitted.component_revision.into()),
+            oplog_include(show_claims).as_ref(),
+            Some(&fingerprint.0),
+        )
+        .await
+        .map_service_error()
+        .with_context(|| {
+            format!(
+                "Failed to read oplog entry {} ({}, {} bytes)",
+                omitted.oplog_index, omitted.entry_type, omitted.size
+            )
+        })?;
+    Ok(entry.into())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OplogPageQuery {
@@ -115,6 +154,16 @@ struct OplogPageQuery {
     cursor_query_hash: Option<String>,
     count: Option<u64>,
     query: Option<String>,
+}
+
+impl OplogPageQuery {
+    fn take_cursor(&mut self) -> Option<OplogCursor> {
+        Some(OplogCursor {
+            next_oplog_index: self.cursor_index?,
+            current_component_revision: self.cursor_revision?,
+            query_hash: self.cursor_query_hash.take().unwrap_or_default(),
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -153,16 +202,9 @@ async fn viewer_page(server: Data<&Arc<OplogViewerServer>>) -> Html<String> {
 #[handler]
 async fn oplog_page(
     server: Data<&Arc<OplogViewerServer>>,
-    Query(params): Query<OplogPageQuery>,
+    Query(mut params): Query<OplogPageQuery>,
 ) -> poem::Result<Json<OplogPage>> {
-    let cursor = match (params.cursor_index, params.cursor_revision) {
-        (Some(next_oplog_index), Some(current_component_revision)) => Some(OplogCursor {
-            next_oplog_index,
-            current_component_revision,
-            query_hash: params.cursor_query_hash.unwrap_or_default(),
-        }),
-        _ => None,
-    };
+    let cursor = params.take_cursor();
     let count = params
         .count
         .unwrap_or(server.page_size)
@@ -404,9 +446,32 @@ pub fn open_in_browser(url: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{OplogPage, OplogPageResponse, oplog_include};
-    use golem_common::model::oplog::OplogInclude;
+    use super::{OplogPage, OplogPageQuery, OplogPageResponse, oplog_include};
+    use golem_common::model::oplog::{OplogCursor, OplogInclude};
+    use poem::web::Query;
+    use poem::{FromRequest, Request, RequestBody};
     use test_r::test;
+
+    #[test]
+    async fn a_viewer_page_request_reconstructs_the_cursor_at_its_actual_position() {
+        let req = Request::builder()
+            .uri("/api/oplog?from=13&query=needle&cursorIndex=27&cursorRevision=9&cursorQueryHash=abc".parse().unwrap())
+            .finish();
+        let Query(mut params) =
+            Query::<OplogPageQuery>::from_request(&req, &mut RequestBody::default())
+                .await
+                .unwrap();
+        assert_eq!(params.from, Some(13));
+        assert_eq!(params.query.as_deref(), Some("needle"));
+        assert_eq!(
+            params.take_cursor(),
+            Some(OplogCursor {
+                next_oplog_index: 27,
+                current_component_revision: 9,
+                query_hash: "abc".to_string(),
+            })
+        );
+    }
 
     /// A page of the live viewer (`agent oplog --show-claims --serve`) gives the claims of a
     /// caller as a JSON object. An entry that the server gave without claims has none.

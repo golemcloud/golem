@@ -240,6 +240,50 @@ pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> anyhow::Re
     std::fs::write(path, contents).with_context(context)
 }
 
+/// Creates a temporary file next to the export target so the caller can publish it with a rename.
+/// On Unix a new target gets the mode of a plain write under the umask, and an existing target
+/// keeps its mode.
+pub(crate) fn export_temporary_file(path: &Path) -> anyhow::Result<tempfile::NamedTempFile> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+    let file = new_export_temporary_file(parent)
+        .with_context(|| format!("failed to create a temporary file in {}", parent.display()))?;
+    preserve_export_mode(file.as_file(), path)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn new_export_temporary_file(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
+        .tempfile_in(parent)
+}
+
+#[cfg(not(unix))]
+fn new_export_temporary_file(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::NamedTempFile::new_in(parent)
+}
+
+#[cfg(unix)]
+fn preserve_export_mode(file: &std::fs::File, path: &Path) -> anyhow::Result<()> {
+    if let Ok(existing) = std::fs::metadata(path) {
+        file.set_permissions(existing.permissions())
+            .with_context(|| format!("failed to set the mode of {}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn preserve_export_mode(_file: &std::fs::File, _path: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> anyhow::Result<()> {
     let from = from.as_ref();
     let to = to.as_ref();

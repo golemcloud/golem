@@ -2554,7 +2554,7 @@ async fn discard_gated_body_chunk(
 /// The oplog of `worker_id` once every invocation with a recorded result settled. An invocation
 /// can settle after its caller got the result.
 pub(crate) async fn settled_oplog(
-    executor: &(impl TestDsl + Sync),
+    executor: &impl TestDsl,
     worker_id: &OwnedAgentId,
 ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
     within(

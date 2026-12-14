@@ -149,7 +149,7 @@ fn repository_plugin_update(
 /// Finds the oplog processor agents that the plugin checkpoints of the user worker's oplog
 /// name as their targets, so they can be crashed individually.
 async fn find_plugin_workers(
-    user: &(impl TestDsl + Send + Sync + ?Sized),
+    user: &(impl TestDsl + Send + ?Sized),
     user_worker_id: &OwnedAgentId,
 ) -> Vec<OwnedAgentId> {
     let oplog = user
@@ -174,7 +174,7 @@ async fn find_plugin_workers(
 
 /// Crashes the user worker and all discovered plugin workers via simulated_crash.
 async fn crash_user_and_plugin_workers(
-    user: &(impl TestDsl + Send + Sync + ?Sized),
+    user: &(impl TestDsl + Send + ?Sized),
     user_worker_id: &OwnedAgentId,
 ) {
     // Discover plugin workers first (before crashing anything)

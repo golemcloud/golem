@@ -558,6 +558,8 @@ async fn search_oplog(
             query: query.to_string(),
             auth_ctx: Some(executor.auth_ctx().into()),
             claims: ClaimVisibility::Hidden.to_protobuf(),
+            from_oplog_index: None,
+            to_oplog_index: None,
         })
         .await?
         .into_inner()

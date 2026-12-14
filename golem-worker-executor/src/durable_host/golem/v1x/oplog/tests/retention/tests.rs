@@ -24,7 +24,6 @@ async fn only_a_batch_that_read_moves_a_guest_search() {
     use crate::services::oplog::retention::test_oplog::{RetainedOplog, at, dated_entry, idx};
     use futures::StreamExt;
     use golem_common::model::ShardEpoch;
-    use golem_common::model::agent::AgentMode;
 
     let oplog = RetainedOplog::new().await;
     let handle = oplog.create(oplog.create_entry(), ShardEpoch(1)).await;
@@ -53,7 +52,6 @@ async fn only_a_batch_that_read_moves_a_guest_search() {
     .for_each(|result| {
         let mut search = new_search();
         search.apply(&response(result));
-        let oplog = &oplog;
         async move {
             assert!(!search.initialized);
             assert_eq!(search.last_oplog_index, None);
@@ -63,15 +61,8 @@ async fn only_a_batch_that_read_moves_a_guest_search() {
                     search.next_oplog_index,
                     search.continued(),
                     |start| async move {
-                        crate::model::public_oplog::find_component_revision_at(
-                            oplog.service.clone(),
-                            &oplog.owned_agent_id,
-                            AgentMode::Durable,
-                            at(5),
-                            start,
-                        )
-                        .await
-                        .map_err(|error| error.to_string())
+                        assert_eq!(start, idx(5));
+                        Ok(ComponentRevision::INITIAL)
                     },
                 )
                 .await,

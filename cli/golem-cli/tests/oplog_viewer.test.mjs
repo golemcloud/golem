@@ -6,8 +6,8 @@ import { runInNewContext } from 'node:vm';
 
 // Use the Rust embedding list so these tests evaluate the sources the offline page ships.
 // Startup belongs to the HTML shell; evaluating the sources needs no DOM or network.
-const source = new URL('../src/model/agent/', import.meta.url);
-const rust = readFileSync(new URL('oplog_html.rs', source), 'utf8');
+const source = new URL('../src/model/agent/oplog_html/', import.meta.url);
+const rust = readFileSync(new URL('mod.rs', source), 'utf8');
 const assets = rust.match(/const VIEWER_SCRIPTS: &[\s\S]*?= &\[([\s\S]*?)\];/)[1];
 const script = [...assets.matchAll(/include_str!\("([^"]+)"\)/g)]
   .map(([, path]) => readFileSync(new URL(path, source), 'utf8'))

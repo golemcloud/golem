@@ -80,11 +80,7 @@ struct HostApiAgent {
 }
 
 impl HostApiAgent {
-    async fn start(
-        user: &(impl TestDsl + Sync),
-        env: &EnvironmentId,
-        name: &str,
-    ) -> anyhow::Result<Self> {
+    async fn start(user: &impl TestDsl, env: &EnvironmentId, name: &str) -> anyhow::Result<Self> {
         let component = user
             .component(env, "golem_it_host_api_tests_release")
             .name("golem-it:host-api-tests")
@@ -95,7 +91,7 @@ impl HostApiAgent {
         Ok(Self { component, key })
     }
 
-    async fn has_policy(&self, user: &(impl TestDsl + Sync), name: &str) -> anyhow::Result<bool> {
+    async fn has_policy(&self, user: &impl TestDsl, name: &str) -> anyhow::Result<bool> {
         user.invoke_and_await_agent(
             &self.component,
             &self.key,
@@ -106,7 +102,7 @@ impl HostApiAgent {
         .into_typed::<bool>()
     }
 
-    async fn policy_names(&self, user: &(impl TestDsl + Sync)) -> anyhow::Result<Vec<String>> {
+    async fn policy_names(&self, user: &impl TestDsl) -> anyhow::Result<Vec<String>> {
         user.invoke_and_await_agent(
             &self.component,
             &self.key,
@@ -117,7 +113,7 @@ impl HostApiAgent {
         .into_typed::<Vec<String>>()
     }
 
-    async fn policy_count(&self, user: &(impl TestDsl + Sync)) -> anyhow::Result<u64> {
+    async fn policy_count(&self, user: &impl TestDsl) -> anyhow::Result<u64> {
         user.invoke_and_await_agent(
             &self.component,
             &self.key,
@@ -131,7 +127,7 @@ impl HostApiAgent {
     /// Waits until the agent reports `expected` for `has_retry_policy(policy_name)`.
     async fn wait_for_policy_visibility(
         &self,
-        user: &(impl TestDsl + Sync),
+        user: &impl TestDsl,
         policy_name: &str,
         expected: bool,
     ) -> anyhow::Result<()> {
