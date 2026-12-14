@@ -17,7 +17,9 @@
 
 use crate::Tracing;
 use golem_cli::error::service::ServiceError;
-use golem_cli::oplog_diff::{DiffOperand, DiffPage, DiffPair, DiffResult, read_diff_page};
+use golem_cli::oplog_diff::{
+    DiffAlignment, DiffOperand, DiffPage, DiffPair, DiffResult, read_diff_page,
+};
 use golem_client::api::WorkerClientLive;
 use golem_common::model::agent::OwnedAgentId;
 use golem_common::model::oplog::{
@@ -58,10 +60,20 @@ const PARTING_POSITION: u64 =
 /// The items of a run whose responses are all empty.
 const ITEMS: u64 = 2 * ITEMS_AROUND_REQUESTS + REQUESTS * ITEMS_PER_REQUEST;
 
-/// Every page of the diff of `a` and `b`, followed by its cursors: the common part, and every
-/// pair.
+/// Every page of the diff of `a` and `b` aligned by call, followed by its cursors: the common
+/// part, and every pair.
 async fn whole_diff(
     client: &WorkerClientLive,
+    a: &DiffOperand,
+    b: &DiffOperand,
+) -> anyhow::Result<(u64, Vec<DiffPair>)> {
+    whole_diff_aligned(client, DiffAlignment::Call, a, b).await
+}
+
+/// Every page of the diff of `a` and `b` aligned by `alignment`, as [`whole_diff`] reads them.
+async fn whole_diff_aligned(
+    client: &WorkerClientLive,
+    alignment: DiffAlignment,
     a: &DiffOperand,
     b: &DiffOperand,
 ) -> anyhow::Result<(u64, Vec<DiffPair>)> {
@@ -72,7 +84,8 @@ async fn whole_diff(
             common,
             pairs: page,
             cursor: next,
-        } = read_diff_page(client, a, b, cursor.as_ref(), PAGE_SIZE).await?;
+            ..
+        } = read_diff_page(client, a, b, alignment, cursor.as_ref(), PAGE_SIZE).await?;
         pairs.extend(page);
         match next {
             Some(next) => cursor = Some(next),
@@ -373,7 +386,7 @@ async fn a_diff_with_oplog_read_on_only_one_operand_is_denied(
     let (common, pairs) = whole_diff(&client, &readable, &readable).await?;
     assert!(common > 0 && pairs.is_empty(), "an agent equals itself");
     for (a, b) in [(&unreadable, &readable), (&readable, &unreadable)] {
-        let error = read_diff_page(&client, a, b, None, PAGE_SIZE)
+        let error = read_diff_page(&client, a, b, DiffAlignment::Call, None, PAGE_SIZE)
             .await
             .expect_err("a diff with one unreadable operand is denied");
         assert_eq!(service_error(error), denied);
