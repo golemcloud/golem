@@ -15,9 +15,8 @@
 use super::{Bound, Card, CardId, CardIdError, InvocationRef};
 use crate::base_model::caller::Pair;
 use crate::base_model::{AgentFingerprint, Timestamp};
-use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
@@ -148,10 +147,6 @@ impl Delivery {
         self.confinement.as_ref()
     }
 
-    fn ends_with(&self, invocation: &InvocationRef) -> bool {
-        self.confinement.as_ref() == Some(invocation) || self.invocation_bounds.contains(invocation)
-    }
-
     fn invocations(&self) -> impl Iterator<Item = &InvocationRef> {
         self.confinement.iter().chain(&self.invocation_bounds)
     }
@@ -201,23 +196,28 @@ pub enum DeliveryEvent {
 /// remove a delivery: a time bound that ended before a snapshot, or the final outcome of the
 /// invocation that the card is confined or bound to. A revocation or the deletion of another
 /// agent removes nothing; every use of such a card fails its own check.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "DeliveredCardsRecord", into = "DeliveredCardsRecord")]
 pub struct DeliveredCards {
     receiver: Receiver,
-    /// Keyed by card ID, in the order of the first delivery, so a snapshot keeps a fixed order.
-    deliveries: IndexMap<CardId, Delivery>,
-    /// How often the deliveries name each invocation, as confinement or bound, so a final
-    /// outcome that names none of them scans nothing. Rebuilt from the deliveries, never stored.
-    invocations: HashMap<InvocationRef, usize>,
+    /// Each delivered card, with the sequence number of its first delivery.
+    deliveries: HashMap<CardId, (u64, Delivery)>,
+    /// The card IDs in the order of their first delivery, so a snapshot keeps a fixed order.
+    order: BTreeMap<u64, CardId>,
+    /// The cards whose delivery names each invocation, as confinement or bound, so a final
+    /// outcome removes only those cards. Rebuilt from the deliveries, never stored.
+    by_invocation: HashMap<InvocationRef, HashSet<CardId>>,
+    next: u64,
 }
 
 impl DeliveredCards {
     pub fn new(receiver: Receiver) -> Self {
         Self {
             receiver,
-            deliveries: IndexMap::new(),
-            invocations: HashMap::new(),
+            deliveries: HashMap::new(),
+            order: BTreeMap::new(),
+            by_invocation: HashMap::new(),
+            next: 0,
         }
     }
 
@@ -233,8 +233,12 @@ impl DeliveredCards {
         &self.receiver
     }
 
-    pub fn deliveries(&self) -> impl ExactSizeIterator<Item = &Delivery> {
-        self.deliveries.values()
+    /// The deliveries in the order of the first delivery of each card.
+    pub fn deliveries(&self) -> impl Iterator<Item = &Delivery> {
+        self.order
+            .values()
+            .filter_map(|card_id| self.deliveries.get(card_id))
+            .map(|(_, delivery)| delivery)
     }
 
     pub fn len(&self) -> usize {
@@ -256,35 +260,51 @@ impl DeliveredCards {
         match event {
             DeliveryEvent::Delivered(delivery) => {
                 if delivery.receiver == self.receiver {
-                    count(&mut self.invocations, &delivery);
-                    if let Some(replaced) =
-                        self.deliveries.insert(delivery.card_id.clone(), *delivery)
-                    {
-                        uncount(&mut self.invocations, &replaced);
-                    }
+                    self.insert(*delivery);
                 }
             }
             DeliveryEvent::InvocationFinished(invocation) => {
-                if self.invocations.contains_key(&invocation) {
-                    self.remove_where(|delivery| delivery.ends_with(&invocation));
+                for card_id in self.by_invocation.remove(&invocation).unwrap_or_default() {
+                    self.remove(&card_id);
                 }
             }
             DeliveryEvent::Snapshot { at } => {
-                self.remove_where(|delivery| delivery.expired_before(at))
+                let expired: Vec<CardId> = self
+                    .deliveries
+                    .iter()
+                    .filter(|(_, (_, delivery))| delivery.expired_before(at))
+                    .map(|(card_id, _)| card_id.clone())
+                    .collect();
+                for card_id in expired {
+                    self.remove(&card_id);
+                }
             }
         }
     }
 
-    /// Keeps the order of the deliveries that stay.
-    fn remove_where(&mut self, ends: impl Fn(&Delivery) -> bool) {
-        let invocations = &mut self.invocations;
-        self.deliveries.retain(|_, delivery| {
-            let remove = ends(delivery);
-            if remove {
-                uncount(invocations, delivery);
+    fn insert(&mut self, delivery: Delivery) {
+        let card_id = delivery.card_id.clone();
+        let sequence = match self.deliveries.remove(&card_id) {
+            Some((sequence, replaced)) => {
+                unindex(&mut self.by_invocation, &replaced);
+                sequence
             }
-            !remove
-        });
+            None => {
+                let sequence = self.next;
+                self.next += 1;
+                self.order.insert(sequence, card_id.clone());
+                sequence
+            }
+        };
+        index(&mut self.by_invocation, &delivery);
+        self.deliveries.insert(card_id, (sequence, delivery));
+    }
+
+    fn remove(&mut self, card_id: &CardId) {
+        if let Some((sequence, delivery)) = self.deliveries.remove(card_id) {
+            self.order.remove(&sequence);
+            unindex(&mut self.by_invocation, &delivery);
+        }
     }
 
     /// Decides whether a card value becomes a live handle for the running principal. `held` is
@@ -308,6 +328,7 @@ impl DeliveredCards {
                 self.deliveries
                     .get(card_id)
                     .ok_or(HandleRefusal::NotHeldOrDelivered)?
+                    .1
                     .confinement
                     .as_ref()
             }
@@ -321,18 +342,31 @@ impl DeliveredCards {
     }
 }
 
-fn count(invocations: &mut HashMap<InvocationRef, usize>, delivery: &Delivery) {
-    for invocation in delivery.invocations() {
-        *invocations.entry(invocation.clone()).or_default() += 1;
+/// Two sets are equal when they have the same receiver and the same deliveries in the same
+/// order. The sequence numbers are not compared: a decoded set numbers its deliveries again.
+impl PartialEq for DeliveredCards {
+    fn eq(&self, other: &Self) -> bool {
+        self.receiver == other.receiver && self.deliveries().eq(other.deliveries())
     }
 }
 
-fn uncount(invocations: &mut HashMap<InvocationRef, usize>, delivery: &Delivery) {
+impl Eq for DeliveredCards {}
+
+fn index(by_invocation: &mut HashMap<InvocationRef, HashSet<CardId>>, delivery: &Delivery) {
     for invocation in delivery.invocations() {
-        if let Some(n) = invocations.get_mut(invocation) {
-            *n -= 1;
-            if *n == 0 {
-                invocations.remove(invocation);
+        by_invocation
+            .entry(invocation.clone())
+            .or_default()
+            .insert(delivery.card_id.clone());
+    }
+}
+
+fn unindex(by_invocation: &mut HashMap<InvocationRef, HashSet<CardId>>, delivery: &Delivery) {
+    for invocation in delivery.invocations() {
+        if let Some(card_ids) = by_invocation.get_mut(invocation) {
+            card_ids.remove(&delivery.card_id);
+            if card_ids.is_empty() {
+                by_invocation.remove(invocation);
             }
         }
     }
@@ -358,33 +392,31 @@ impl TryFrom<DeliveredCardsRecord> for DeliveredCards {
     type Error = DeliveredCardsError;
 
     fn try_from(record: DeliveredCardsRecord) -> Result<Self, Self::Error> {
-        let mut deliveries = IndexMap::with_capacity(record.deliveries.len());
-        let mut invocations = HashMap::new();
+        let mut cards = Self::new(record.receiver);
         for delivery in record.deliveries {
-            if delivery.receiver != record.receiver {
+            if delivery.receiver != cards.receiver {
                 return Err(DeliveredCardsError::Receiver);
             }
-            count(&mut invocations, &delivery);
-            if deliveries
-                .insert(delivery.card_id.clone(), delivery)
-                .is_some()
-            {
+            if cards.contains(&delivery.card_id) {
                 return Err(DeliveredCardsError::Duplicate);
             }
+            cards.insert(delivery);
         }
-        Ok(Self {
-            receiver: record.receiver,
-            deliveries,
-            invocations,
-        })
+        Ok(cards)
     }
 }
 
 impl From<DeliveredCards> for DeliveredCardsRecord {
     fn from(cards: DeliveredCards) -> Self {
+        let mut deliveries = cards.deliveries;
         Self {
             receiver: cards.receiver,
-            deliveries: cards.deliveries.into_values().collect(),
+            deliveries: cards
+                .order
+                .into_values()
+                .filter_map(|card_id| deliveries.remove(&card_id))
+                .map(|(_, delivery)| delivery)
+                .collect(),
         }
     }
 }

@@ -108,7 +108,6 @@ humantime = { workspace = true }
 humantime-serde = { workspace = true }
 ident-mash = { workspace = true }
 im = { workspace = true }
-indexmap = { workspace = true }
 ipnet = { workspace = true }
 iso8601-timestamp = { workspace = true }
 itertools = { workspace = true, optional = true }

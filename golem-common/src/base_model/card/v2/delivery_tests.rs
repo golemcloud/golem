@@ -394,6 +394,40 @@ fn pruning_uses_only_recorded_facts() {
 }
 
 #[test]
+fn a_card_delivered_again_after_a_final_outcome_goes_to_the_end_once() {
+    let a = agent(1);
+    let bound_twice = card(
+        10,
+        vec![
+            Bound::Invocation(invocation(5)),
+            Bound::Invocation(invocation(6)),
+        ],
+        None,
+    );
+    let permanent = card(11, vec![], None);
+    let unbound_again = card(10, vec![], None);
+    let mut set = DeliveredCards::fold(
+        a.clone(),
+        [
+            delivered(&bound_twice, &a, DeliveryVia::Input),
+            delivered(&permanent, &a, DeliveryVia::Input),
+        ],
+    );
+    set.apply(DeliveryEvent::InvocationFinished(invocation(5)));
+    assert!(!set.contains(&bound_twice.id));
+    set.apply(delivered(&unbound_again, &a, DeliveryVia::Input));
+
+    // The new record names no invocation, so the outcome of invocation 6 keeps it.
+    set.apply(DeliveryEvent::InvocationFinished(invocation(6)));
+    let order: Vec<_> = set.deliveries().map(|d| d.card_id().clone()).collect();
+    assert_eq!(order, vec![permanent.id.clone(), unbound_again.id.clone()]);
+
+    let from_binary: DeliveredCards =
+        desert_rust::deserialize(&desert_rust::serialize_to_byte_vec(&set).unwrap()).unwrap();
+    assert_eq!(from_binary, set);
+}
+
+#[test]
 fn a_snapshot_load_prunes_the_same_deliveries_as_the_live_set() {
     let a = agent(1);
     // The card's end, a snapshot before it, and a snapshot in a later millisecond. The binary
