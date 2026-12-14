@@ -518,6 +518,7 @@ async fn diff_of(
     let start = || OperandPosition::At {
         start: PageStart::RetainedStart,
         scanned: None,
+        progress: CallProgress::default(),
         end: None,
     };
     let page = async |oplog| OperandPage {
@@ -528,7 +529,9 @@ async fn diff_of(
         after: start(),
         end: None,
         scanned: None,
+        progress: CallProgress::default(),
         resolved_from: None,
+        resolved_progress: CallProgress::default(),
     };
     let cursor = DiffCursor {
         alignment: DiffAlignment::Call,
@@ -827,11 +830,16 @@ fn a_cursor_reads_back_as_itself() {
                 query_hash: String::new(),
             }),
             scanned: Some(cursor_at(205)),
+            progress: CallProgress {
+                end: Some(at(150)),
+                body: Some(RequestBody::of(&[7; 100], false)),
+            },
             end: None,
         },
         b: OperandPosition::At {
             start: PageStart::From(at(7)),
             scanned: None,
+            progress: CallProgress::default(),
             end: Some(at(9)),
         },
     };
@@ -846,15 +854,26 @@ fn a_cursor_reads_back_as_itself() {
         }),
         b: OperandPosition::At {
             start: PageStart::RetainedStart,
-            scanned: None,
+            scanned: Some(cursor_at(3)),
+            progress: CallProgress {
+                end: None,
+                body: Some(RequestBody::of(b"", true)),
+            },
             end: None,
         },
     };
 
-    assert_eq!(cursor.to_string(), "call.41.40.c101-2-.c205-0-.n.f7.n.9");
-    assert_eq!(
-        seeking.to_string(),
-        "entry.0.0.s5-0-0123456789abcdef.n.n.r.n.n"
+    let progress = cursor.to_string();
+    assert!(
+        progress.starts_with("call.41.40.c101-2-.c205-0-~150~100-")
+            && progress.ends_with("-n-o.n.f7.n.9"),
+        "{progress}"
+    );
+    let seeking_progress = seeking.to_string();
+    assert!(
+        seeking_progress.starts_with("entry.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~n~0-")
+            && seeking_progress.ends_with("-c.n"),
+        "{seeking_progress}"
     );
     for cursor in [cursor, seeking] {
         assert_eq!(DiffCursor::from_str(&cursor.to_string()), Ok(cursor));
@@ -869,6 +888,10 @@ fn a_cursor_reads_back_as_itself() {
         "call.1.1.r.x.n.r.n.n",
         "call.1.1.r.n.a.r.n.n",
         "call.1.1.s5-0-.c3-0-.n.r.n.n",
+        "call.1.1.r.c3-0-~n.n.r.n.n",
+        "call.1.1.r.c3-0-~x~n.n.r.n.n",
+        "call.1.1.r.c3-0-~n~0-00-zz-n-c.n.r.n.n",
+        "call.1.1.r.c3-0-~n~n~n.n.r.n.n",
     ] {
         assert!(DiffCursor::from_str(invalid).is_err(), "{invalid}");
     }
@@ -1393,6 +1416,71 @@ async fn the_request_body_of_a_send_merges_its_frames_by_offset() {
         let (_, common, pairs) = paged_at(DiffAlignment::Call, &once, other, [ONE_PAGE]).await;
         assert_eq!((common, pairs.len()), (0, 1), "{name}");
     }
+}
+
+/// The request body of a send crosses diff pages: at every page size, the diff gives what one
+/// page gives, also when the `End` of the send and frames of its body lie on earlier pages than
+/// its terminal frame, and the next page looks on after them.
+#[test]
+async fn a_request_body_crosses_diff_pages() {
+    for gap in [0, 9] {
+        let (abcd, abdd) = (post("abcd", gap), post("abdd", gap));
+        for (a, b) in [(&abcd, &abdd), (&abcd, &abcd)] {
+            let whole = paged_at(DiffAlignment::Call, a, b, [ONE_PAGE]).await;
+            assert_eq!(
+                paged_aligned(DiffAlignment::Call, a, b).await,
+                whole,
+                "gap {gap}"
+            );
+        }
+    }
+    let long = "0123456789abcdef".repeat(9);
+    let mut other = long.clone().into_bytes();
+    other[100] = b'x';
+    let other = String::from_utf8(other).unwrap();
+    let whole = paged_at(
+        DiffAlignment::Call,
+        &post(&long, 5),
+        &post(&other, 5),
+        [ONE_PAGE],
+    )
+    .await;
+    assert_eq!(whole.1, 0, "the bodies differ");
+    assert_eq!(
+        paged_aligned(DiffAlignment::Call, &post(&long, 5), &post(&other, 5)).await,
+        whole,
+        "a body of more than one block"
+    );
+
+    // One operand finds the end of its send while the other still looks for it, so the first
+    // aligns nothing and reads the send again from where its look-ahead started. Its trailers
+    // count once.
+    let with_trailers = |gap: usize| {
+        let mut run = post("abcd", gap);
+        let terminal = run.len() - 2;
+        let trailers = SerializableP3HttpRequestBodyFrame::Trailers(Some(HashMap::new()));
+        run.insert(terminal, body_frame(0, 1, trailers));
+        run
+    };
+    let (near, far) = (with_trailers(0), with_trailers(9));
+    let whole = paged_at(DiffAlignment::Call, &near, &far, [ONE_PAGE]).await;
+    assert_eq!(whole.1, 1, "the sends are the same");
+    assert_eq!(
+        paged_aligned(DiffAlignment::Call, &near, &far).await,
+        whole,
+        "the end of one send is found first"
+    );
+    // The oplog of one operand ends before the terminal frame of its body: the send is complete
+    // there, and the next page looks ahead again from where this look-ahead started.
+    let mut ending = near.clone();
+    ending.truncate(near.len() - 2);
+    let whole = paged_at(DiffAlignment::Call, &ending, &far, [ONE_PAGE]).await;
+    assert_eq!(whole.1, 0, "only one body has its terminal frame");
+    assert_eq!(
+        paged_aligned(DiffAlignment::Call, &ending, &far).await,
+        whole,
+        "the oplog of one operand ends first"
+    );
 }
 
 /// A cursor goes on only with the alignment that made it: a cursor of a diff aligned by entry

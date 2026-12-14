@@ -81,6 +81,68 @@ impl RequestBody {
         self.bytes.finalize()
     }
 
+    /// The body as a part of a diff cursor: `<length>-<state>-<tail>-<trailers>-<complete>`.
+    /// The state of the digest, the bytes after its last full block and the chain over the
+    /// trailers are hexadecimal, `n` stands for no trailers, and `c` or `o` for a body that has
+    /// or has not its terminal frame.
+    pub(crate) fn to_cursor(&self) -> String {
+        let state = self
+            .bytes
+            .state
+            .iter()
+            .map(|word| format!("{word:08x}"))
+            .collect::<String>();
+        let trailers = self
+            .trailers
+            .as_ref()
+            .map_or("n".to_string(), |chain| hex(chain));
+        let complete = if self.complete { "c" } else { "o" };
+        format!(
+            "{}-{state}-{}-{trailers}-{complete}",
+            self.bytes.length,
+            hex(&self.bytes.tail)
+        )
+    }
+
+    /// The body that [`RequestBody::to_cursor`] wrote, or `None` when `value` is not one.
+    pub(crate) fn from_cursor(value: &str) -> Option<Self> {
+        let [length, state, tail, trailers, complete] = value.split('-').collect::<Vec<_>>()[..]
+        else {
+            return None;
+        };
+        let length = length.parse::<u64>().ok()?;
+        let state = unhex(state)?;
+        if state.len() != 32 {
+            return None;
+        }
+        let mut words = [0u32; 8];
+        for (word, bytes) in words.iter_mut().zip(state.chunks_exact(4)) {
+            *word = u32::from_be_bytes(bytes.try_into().ok()?);
+        }
+        let tail = unhex(tail)?;
+        if tail.len() as u64 != length % 64 {
+            return None;
+        }
+        let trailers = match trailers {
+            "n" => None,
+            chain => Some(<[u8; 32]>::try_from(unhex(chain)?).ok()?),
+        };
+        let complete = match complete {
+            "c" => true,
+            "o" => false,
+            _ => return None,
+        };
+        Some(Self {
+            bytes: Sha256Stream {
+                state: words,
+                tail,
+                length,
+            },
+            trailers,
+            complete,
+        })
+    }
+
     /// The body of `bytes`, with its terminal frame `End` when `complete`.
     #[cfg(test)]
     pub(crate) fn of(bytes: &[u8], complete: bool) -> Self {
@@ -114,6 +176,16 @@ impl Serialize for RequestBody {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok())
+        .collect()
 }
 
 /// A SHA-256 whose state can be stored, so that a later diff page can go on hashing.

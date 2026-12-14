@@ -62,8 +62,12 @@
 //! next page does not matter and the worker does not scan the oplog before the item again, and
 //! the alignment, so that a cursor goes on only with the alignment that made it. It
 //! also holds the last index of an operand whose oplog ended, on a page or in the look-ahead, so
-//! that an operand that ended stays ended. Each page reads both operands, so a page needs `oplog :
-//! read` on both.
+//! that an operand that ended stays ended. While the look-ahead for an open call goes on, the
+//! cursor also holds what the diff read of the call before the look-ahead: the index of the
+//! entry that ended it and the state of its request body, a resumable SHA-256 of the bytes and
+//! the chain over the other frames. The next page reads the `Start` of the call and that one
+//! entry again, and no entry between them. Each page reads both operands, so a page needs
+//! `oplog : read` on both.
 
 use crate::timeline::{
     Anchors, Owner, PageStart, call_start, operation, owner, read_entry, read_page,
@@ -519,14 +523,40 @@ enum OperandPosition {
         /// Where the look-ahead for the end of the open call at `start` goes on: the oplog
         /// before it does not end the call.
         scanned: Option<OplogCursor>,
+        /// What the diff read of the open call at `start` before `scanned`.
+        progress: CallProgress,
         /// The last index of the oplog when the diff reached its end. The entries after it do
         /// not count, so that an operand that ended stays ended.
         end: Option<OplogIndex>,
     },
 }
 
+/// What a diff read of an open call before where its look-ahead goes on: the index of the entry
+/// that ended the call, and its request body. A page that starts at the call reads its `Start`
+/// again, and takes these instead of the entries between the `Start` and the look-ahead, so the
+/// call keeps its end and every frame of its body.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct CallProgress {
+    end: Option<OplogIndex>,
+    body: Option<RequestBody>,
+}
+
+impl CallProgress {
+    fn of(item: &DiffEntry) -> Self {
+        Self {
+            end: item.end_index,
+            body: item.request_body.clone(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.end.is_none() && self.body.is_none()
+    }
+}
+
 /// The cursor of a diff page. It reads `<alignment>.<position>.<common>.<a>.<b>`, where each
-/// operand is `<start>.<scanned>.<end>`, with `n` for an absent part.
+/// operand is `<start>.<scanned>.<end>`, with `n` for an absent part. A `scanned` part with the
+/// progress of its call reads `c<cursor>~<end>~<body>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffCursor {
     /// How the diff aligns the operands: a cursor goes on only with the same alignment.
@@ -545,6 +575,7 @@ impl Display for DiffCursor {
             OperandPosition::At {
                 start,
                 scanned,
+                progress,
                 end,
             } => {
                 let start = match start {
@@ -552,9 +583,18 @@ impl Display for DiffCursor {
                     PageStart::From(index) => format!("f{index}"),
                     PageStart::RetainedStart => "r".to_string(),
                 };
-                let scanned = scanned
-                    .as_ref()
-                    .map_or("n".to_string(), |cursor| format!("c{cursor}"));
+                let scanned = match scanned {
+                    None => "n".to_string(),
+                    Some(cursor) if progress.is_empty() => format!("c{cursor}"),
+                    Some(cursor) => format!(
+                        "c{cursor}~{}~{}",
+                        progress.end.map_or("n".to_string(), |end| end.to_string()),
+                        progress
+                            .body
+                            .as_ref()
+                            .map_or("n".to_string(), RequestBody::to_cursor)
+                    ),
+                };
                 let end = end.map_or("n".to_string(), |end| end.to_string());
                 format!("{start}.{scanned}.{end}")
             }
@@ -591,9 +631,28 @@ impl FromStr for DiffCursor {
                 Some(("r", "")) => PageStart::RetainedStart,
                 _ => return Err(invalid()),
             };
-            let scanned = match scanned {
-                "n" => None,
-                scanned => Some(cursor(scanned.strip_prefix('c').ok_or_else(invalid)?)?),
+            let (scanned, progress) = match scanned {
+                "n" => (None, CallProgress::default()),
+                scanned => {
+                    let mut parts = scanned.split('~');
+                    let scanned = parts.next().unwrap_or_default();
+                    let scanned = cursor(scanned.strip_prefix('c').ok_or_else(invalid)?)?;
+                    let progress = match (parts.next(), parts.next(), parts.next()) {
+                        (None, _, _) => CallProgress::default(),
+                        (Some(end), Some(body), None) => CallProgress {
+                            end: match end {
+                                "n" => None,
+                                end => Some(OplogIndex::from_u64(number(end)?)),
+                            },
+                            body: match body {
+                                "n" => None,
+                                body => Some(RequestBody::from_cursor(body).ok_or_else(invalid)?),
+                            },
+                        },
+                        _ => return Err(invalid()),
+                    };
+                    (Some(scanned), progress)
+                }
             };
             let end = match end {
                 "n" => None,
@@ -602,6 +661,7 @@ impl FromStr for DiffCursor {
             Ok(OperandPosition::At {
                 start,
                 scanned,
+                progress,
                 end,
             })
         };
@@ -654,27 +714,35 @@ struct OperandPage {
     end: Option<OplogIndex>,
     /// Where the look-ahead for the end of the first open call goes on.
     scanned: Option<OplogCursor>,
+    /// What the diff read of the first open call before `scanned`.
+    progress: CallProgress,
     /// Where the look-ahead that made the first item, an open call, ready started: the look-ahead
     /// that read the end of the call, or the end of the oplog. A page that aligns none of the
     /// items reads that end again from there.
     resolved_from: Option<OplogCursor>,
+    /// What the diff read of the first item before `resolved_from`.
+    resolved_progress: CallProgress,
 }
 
 impl OperandPage {
     /// Where the operand goes on after the diff aligned `consumed` of its items.
     fn advance(self, consumed: usize) -> OperandPosition {
         match self.items.get(consumed) {
-            Some(_) => OperandPosition::At {
-                start: self.starts[consumed].clone(),
-                scanned: if consumed == self.ready {
-                    self.scanned
+            Some(_) => {
+                let (scanned, progress) = if consumed == self.ready {
+                    (self.scanned, self.progress)
                 } else if consumed == 0 {
-                    self.resolved_from
+                    (self.resolved_from, self.resolved_progress)
                 } else {
-                    None
-                },
-                end: self.end,
-            },
+                    (None, CallProgress::default())
+                };
+                OperandPosition::At {
+                    start: self.starts[consumed].clone(),
+                    scanned,
+                    progress,
+                    end: self.end,
+                }
+            }
             None => self.after,
         }
     }
@@ -802,6 +870,7 @@ async fn seek(
         return Ok(OperandPosition::At {
             start: PageStart::RetainedStart,
             scanned: None,
+            progress: CallProgress::default(),
             end: None,
         });
     };
@@ -829,6 +898,7 @@ async fn seek(
             Ok(OperandPosition::At {
                 start,
                 scanned: None,
+                progress: CallProgress::default(),
                 end: None,
             })
         }
@@ -928,22 +998,26 @@ async fn read_operand(
         after: position,
         end: None,
         scanned: None,
+        progress: CallProgress::default(),
         resolved_from: None,
+        resolved_progress: CallProgress::default(),
     };
-    let (start, scanned, end) = match position {
+    let (start, scanned, progress, end) = match position {
         OperandPosition::Seeking(search) => match seek(reads, operand, Some(search)).await? {
             OperandPosition::At {
                 start,
                 scanned,
+                progress,
                 end,
-            } => (start, scanned, end),
+            } => (start, scanned, progress, end),
             seeking_on => return Ok(seeking(seeking_on)),
         },
         OperandPosition::At {
             start,
             scanned,
+            progress,
             end,
-        } => (start, scanned, end),
+        } => (start, scanned, progress, end),
     };
     if let (Some(from), Some(end)) = (start_index(&start), end)
         && from > end
@@ -961,11 +1035,14 @@ async fn read_operand(
             after: OperandPosition::At {
                 start,
                 scanned: None,
+                progress: CallProgress::default(),
                 end: Some(end),
             },
             end: Some(end),
             scanned: None,
+            progress: CallProgress::default(),
             resolved_from: None,
+            resolved_progress: CallProgress::default(),
         });
     }
     let before_start = start_index(&start).map_or(0, |index| index.as_u64().saturating_sub(1));
@@ -1001,13 +1078,30 @@ async fn read_operand(
         .map(|item| resume[&item.oplog_index].clone())
         .collect();
     let mut items = items;
+    // The page holds only the open call at `start`: the entries between its `Start` and
+    // `scanned` count through what the previous page read of them.
+    if scanned.is_some()
+        && let Some(item) = items.first_mut()
+    {
+        if let Some(index) = progress.end
+            && let Some(entry) = reads.entry(operand, index).await?
+            && let Some(start) = call_start(&entry)
+        {
+            fold(std::slice::from_mut(item), start, index, &entry);
+        }
+        if progress.body.is_some() {
+            item.request_body = progress.body;
+        }
+    }
     // Aligned by entry, no item waits for the end of a call.
     let mut ready = match alignment {
         DiffAlignment::Entry => items.len(),
         DiffAlignment::Call => items.iter().position(open).unwrap_or(items.len()),
     };
     let mut scanned_to = None;
+    let mut scanned_progress = CallProgress::default();
     let mut resolved_from = None;
+    let mut resolved_progress = CallProgress::default();
     if !ended
         && ready < items.len()
         && let Some(from) = scanned.clone().or(next.clone())
@@ -1016,6 +1110,7 @@ async fn read_operand(
             .page(operand, &PageStart::Cursor(from.clone()), None, count)
             .await?;
         let first_open = items.first().is_some_and(open);
+        let before = items.first().map(CallProgress::of).unwrap_or_default();
         for (index, entry) in later.iter().filter(|(index, _)| counts(index, end)) {
             if let Some(start) = call_start(entry) {
                 fold(&mut items, start, *index, entry);
@@ -1035,12 +1130,14 @@ async fn read_operand(
         // the oplog with the call still open.
         if first_open && (reached_end || !open(&items[0])) {
             resolved_from = Some(from.clone());
+            resolved_progress = before;
         }
         if reached_end {
             ready = items.len();
         } else {
             ready = items.iter().position(open).unwrap_or(items.len());
             scanned_to = after;
+            scanned_progress = items.get(ready).map(CallProgress::of).unwrap_or_default();
         }
     }
     let after = OperandPosition::At {
@@ -1049,6 +1146,7 @@ async fn read_operand(
             _ => PageStart::From(last.next()),
         },
         scanned: None,
+        progress: CallProgress::default(),
         end,
     };
     Ok(OperandPage {
@@ -1059,7 +1157,9 @@ async fn read_operand(
         after,
         end,
         scanned: scanned_to,
+        progress: scanned_progress,
         resolved_from,
+        resolved_progress,
     })
 }
 
