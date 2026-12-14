@@ -255,8 +255,8 @@ export const WORK: ReadonlyArray<readonly [string, string, (r: Row, p: string) =
   ],
   [
     "Your PRs waiting on others",
-    "nothing to do but nudge the reviewers",
-    (r, p) => r.author === p && ["review", "re-review", "required"].includes(r.action)
+    "nothing to do but nudge the reviewers or wait for CI",
+    (r, p) => r.author === p && ["review", "re-review", "required", "ci-running"].includes(r.action)
   ],
   [
     "First reviews nobody has picked up",
