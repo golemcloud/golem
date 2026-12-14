@@ -584,10 +584,10 @@ async fn accept_without_loading(
     let plugin = InstalledPlugin {
         installation_id: Default::default(),
         installation_name: "test-installation".to_string(),
-        environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+        environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
         priority: PluginPriority(0),
         parameters: [("callback-url".to_string(), callback_url.clone())].into(),
-        plugin_registration_id: PluginRegistrationId::new(),
+        plugin_registration_id: Some(PluginRegistrationId::new()),
         plugin_name: "processor-owner-test".to_string(),
         plugin_version: "1".to_string(),
         oplog_processor_component_id: Some(processor.id),
@@ -734,6 +734,7 @@ async fn recover_accepted_batch(
             auth_ctx: Some(executor.auth_ctx().into()),
             caller: Some(callers::anonymous().into()),
             expected_fingerprint: None,
+            never_live: false,
         })
         .await?
         .into_inner();

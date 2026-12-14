@@ -33,11 +33,11 @@ use crate::services::registry_change_notifier::{
 use crate::services::run_cpu_bound_work;
 use anyhow::Context;
 use golem_common::base_model::component_metadata::{
-    AgentTypeProvisionConfig, ComponentProvisionConfig,
+    AgentTypeProvisionConfig, ComponentProvisionConfig, ConfigBinding, ConfigBindingOrigin,
+    ConfigBindingSource, ConfigBindings,
 };
 use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantWithDetails;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::AgentConfigSource;
 use golem_common::model::agent::TypedAgentConfigEntry;
 use golem_common::model::agent::{AgentFileContentHash, AgentTypeName, InitialAgentFileUpload};
@@ -49,8 +49,9 @@ use golem_common::model::card::{
 };
 use golem_common::model::component::{
     AgentFilePath, ArchiveFilePath, ComponentCreation, ComponentId, ComponentName,
-    ComponentPackageMetadata, ComponentRevision, ComponentUpdate, InitialAgentFile,
-    InstalledPlugin, PluginInstallation, PluginInstallationAction, PluginInstallationId,
+    ComponentPackageMetadata, ComponentRevision, ComponentUpdate, ConfigBindingDto,
+    InitialAgentFile, InstalledPlugin, PluginComponentSource, PluginInstallation,
+    PluginInstallationAction, PluginInstallationId, PluginInstallationSource,
     ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
     ToolProvisionConfigUpdate,
 };
@@ -63,13 +64,12 @@ use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::tool::{ToolDeploymentMetadata, ToolName, ToolProvisionConfig};
 use golem_common::model::tool_middleware::{ToolMiddlewareDeploymentMetadata, ToolMiddlewareName};
 use golem_common::schema::SchemaValue;
-use golem_common::schema::agent::{
-    AgentTypeSchema, ComponentConfigSchema, typed_schema_value_with_projected_defs,
-};
+use golem_common::schema::agent::{AgentTypeSchema, typed_schema_value_with_projected_defs};
+use golem_common::schema::config::{ConfigOrigin, ConfigSchema};
 use golem_common::schema::tool::Tool;
 use golem_common::schema::tool::ToolMiddleware;
 use golem_common::schema::tool::validation::{validate_tool, validate_tool_middleware};
-use golem_common::schema::validation::{is_equivalent_cross_graph, validate_graph, validate_value};
+use golem_common::schema::validation::{is_equivalent_cross_graph, validate_value};
 use golem_schema::schema::render::from_untrusted_json_value;
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use golem_service_base::model::component::Component;
@@ -318,63 +318,39 @@ impl ComponentWriteService {
 
         let component_id = ComponentId::new();
 
-        // Batch-resolve all plugin grants referenced across all agent types in one pass,
-        // so the same grant is only fetched once even if shared by multiple agent types.
-        let all_grant_ids: HashSet<EnvironmentPluginGrantId> = component_creation
+        // Batch-resolve all plugin sources referenced across all agent types in one pass,
+        // so the same grant or processor component is only fetched once even if shared.
+        let all_installations: Vec<&PluginInstallation> = component_creation
             .component_provision_config
             .plugin_installations
             .iter()
-            .map(|p| p.environment_plugin_grant_id)
             .chain(
                 component_creation
                     .agent_type_provision_configs
                     .values()
-                    .flat_map(|c| {
-                        c.plugin_installations
-                            .iter()
-                            .map(|p| p.environment_plugin_grant_id)
-                    })
-                    .chain(
-                        component_creation
-                            .tool_deployment_configs
-                            .values()
-                            .flat_map(|config| {
-                                config
-                                    .provision
-                                    .plugin_installations
-                                    .iter()
-                                    .map(|plugin| plugin.environment_plugin_grant_id)
-                            }),
-                    ),
+                    .flat_map(|c| c.plugin_installations.iter()),
+            )
+            .chain(
+                component_creation
+                    .tool_deployment_configs
+                    .values()
+                    .flat_map(|config| config.provision.plugin_installations.iter()),
             )
             .chain(
                 component_creation
                     .tool_middleware_provision_configs
                     .values()
-                    .flat_map(|config| {
-                        config
-                            .plugin_installations
-                            .iter()
-                            .map(|plugin| plugin.environment_plugin_grant_id)
-                    }),
+                    .flat_map(|config| config.plugin_installations.iter()),
             )
             .collect();
         let resolved_grants = self
-            .resolve_all_plugin_grants(&environment, all_grant_ids, auth)
+            .resolve_plugin_sources(&environment, all_installations, auth)
             .await?;
 
         let mut provision_configs: BTreeMap<AgentTypeName, AgentTypeProvisionConfig> =
             BTreeMap::new();
         let mut cards_to_create = Vec::new();
 
-        validate_component_config_schema(
-            &component_creation.config_schema,
-            &component_creation.agent_types,
-        )?;
-        let component_config = validate_and_transform_component_config_entries(
-            &component_creation.config_schema,
-            component_creation.component_provision_config.config.clone(),
-        )?;
         let component_files = resolve_component_files_for_creation(
             &component_creation.component_provision_config.files,
             &uploaded_files,
@@ -399,7 +375,6 @@ impl ComponentWriteService {
         let component_provision_config = ComponentProvisionConfig {
             initial_permissions: component_initial_permissions,
             env: component_creation.component_provision_config.env.clone(),
-            config: component_config,
             plugins: component_plugins,
             files: component_files,
         };
@@ -459,7 +434,6 @@ impl ComponentWriteService {
             )?;
 
         let component_metadata = analyze_and_validate_component_wasm(
-            component_creation.config_schema,
             component_provision_config,
             component_creation.agent_types,
             wasm.clone(),
@@ -566,7 +540,6 @@ impl ComponentWriteService {
         let ComponentUpdate {
             current_revision,
             package_metadata,
-            config_schema,
             component_provision_config,
             agent_types: agent_type_update,
             agent_type_provision_config_updates,
@@ -593,6 +566,32 @@ impl ComponentWriteService {
             new_wasm.as_deref(),
         )?;
 
+        refuse_self_installation(
+            &component_name,
+            component_provision_config
+                .iter()
+                .flat_map(|config| config.plugin_installations.iter())
+                .chain(
+                    agent_type_provision_config_updates
+                        .iter()
+                        .flat_map(|updates| updates.values())
+                        .flat_map(|update| installs_of(&update.plugin_updates)),
+                )
+                .chain(
+                    tool_deployment_config_updates
+                        .iter()
+                        .flat_map(|updates| updates.values())
+                        .filter_map(|update| update.provision.as_ref())
+                        .flat_map(|update| installs_of(&update.plugin_updates)),
+                )
+                .chain(
+                    tool_middleware_provision_config_updates
+                        .iter()
+                        .flat_map(|updates| updates.values())
+                        .flat_map(|update| installs_of(&update.plugin_updates)),
+                ),
+        )?;
+
         component.revision = component.revision.next()?;
 
         let environment_id = component.environment_id;
@@ -610,9 +609,6 @@ impl ComponentWriteService {
             Some(agent_types) => agent_types,
             None => component.metadata.agent_types().to_vec(),
         };
-        let final_config_schema =
-            config_schema.unwrap_or_else(|| component.metadata.config_schema().clone());
-        validate_component_config_schema(&final_config_schema, &agent_types)?;
         let pending_component_provision_config = component_provision_config;
         let mut final_component_provision_config =
             component.metadata.component_provision_config().clone();
@@ -664,13 +660,8 @@ impl ComponentWriteService {
         };
 
         if let Some(config) = pending_component_provision_config {
-            let grant_ids: HashSet<_> = config
-                .plugin_installations
-                .iter()
-                .map(|plugin| plugin.environment_plugin_grant_id)
-                .collect();
             let grants = self
-                .resolve_all_plugin_grants(&environment, grant_ids, auth)
+                .resolve_plugin_sources(&environment, config.plugin_installations.iter(), auth)
                 .await?;
             let (initial_permissions, card_record) = self
                 .prepare_component_initial_permission_card_record(
@@ -692,8 +683,7 @@ impl ComponentWriteService {
                         .iter()
                         .find(|previous| {
                             previous.installation_name == plugin.installation_name
-                                && previous.environment_plugin_grant_id
-                                    == plugin.environment_plugin_grant_id
+                                && previous.has_same_source(plugin)
                         })
                 {
                     plugin.installation_id = previous.installation_id;
@@ -703,23 +693,9 @@ impl ComponentWriteService {
             final_component_provision_config = ComponentProvisionConfig {
                 initial_permissions,
                 env: config.env,
-                config: validate_and_transform_component_config_entries(
-                    &final_config_schema,
-                    config.config,
-                )?,
                 plugins,
                 files: resolve_component_files_for_creation(&config.files, &uploaded_files)?,
             };
-        } else {
-            final_component_provision_config.config =
-                validate_and_transform_component_config_entries(
-                    &final_config_schema,
-                    final_component_provision_config
-                        .config
-                        .into_iter()
-                        .map(AgentConfigEntryDto::from)
-                        .collect(),
-                )?;
         }
 
         let mut provision_configs_changed = false;
@@ -864,7 +840,6 @@ impl ComponentWriteService {
 
             component.package_metadata = package_metadata;
             let metadata = analyze_and_validate_component_wasm(
-                final_config_schema.clone(),
                 final_component_provision_config.clone(),
                 agent_types,
                 new_wasm.clone(),
@@ -882,7 +857,6 @@ impl ComponentWriteService {
                 .await?;
 
             let metadata = analyze_and_validate_component_wasm(
-                final_config_schema.clone(),
                 final_component_provision_config.clone(),
                 agent_types,
                 Arc::from(old_data),
@@ -895,7 +869,7 @@ impl ComponentWriteService {
         } else {
             component.metadata = component
                 .metadata
-                .with_component_config(final_config_schema, final_component_provision_config);
+                .with_component_provision_config(final_component_provision_config);
             if provision_configs_changed {
                 component.metadata = component
                     .metadata
@@ -1086,17 +1060,30 @@ impl ComponentWriteService {
         Ok(uploaded)
     }
 
-    /// Resolves all plugin grants in a single DB query.
-    /// Deduplicates by grant ID so the same grant is fetched at most once,
-    /// even if referenced by multiple agent types.
-    async fn resolve_all_plugin_grants(
+    /// Resolves the grants of all installations in a single DB query, and the processor
+    /// components that installations name. A processor component is pinned at the revision that
+    /// the environment has staged, so the component must be staged before its installations.
+    async fn resolve_plugin_sources(
         &self,
         environment: &Environment,
-        grant_ids: impl IntoIterator<Item = EnvironmentPluginGrantId>,
+        installations: impl IntoIterator<Item = &PluginInstallation>,
         auth: &AuthCtx,
-    ) -> Result<HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>, ComponentError>
-    {
-        self.environment_plugin_grant_service
+    ) -> Result<ResolvedPluginSources, ComponentError> {
+        let mut grant_ids = HashSet::new();
+        let mut component_names = HashSet::new();
+        for installation in installations {
+            match &installation.source {
+                PluginInstallationSource::Grant(source) => {
+                    grant_ids.insert(source.environment_plugin_grant_id);
+                }
+                PluginInstallationSource::Component(source) => {
+                    component_names.insert(source.component_name.clone());
+                }
+            }
+        }
+
+        let grants = self
+            .environment_plugin_grant_service
             .get_active_by_ids_for_environment(grant_ids, environment, auth)
             .await
             .map_err(|err| match err {
@@ -1104,7 +1091,31 @@ impl ComponentWriteService {
                     ComponentError::EnvironmentPluginNotFound(id)
                 }
                 other => other.into(),
-            })
+            })?;
+
+        let mut processors = HashMap::new();
+        for component_name in component_names {
+            authorize_component_permission(auth, environment, &component_name, ComponentVerb::View)
+                .map_err(|_| ComponentError::ComponentByNameNotFound(component_name.clone()))?;
+            let record = self
+                .component_repo
+                .get_staged_by_name(environment.id.0, &component_name.0)
+                .await?
+                .ok_or_else(|| ComponentError::ComponentByNameNotFound(component_name.clone()))?;
+            let component: Component = record.try_into_model(
+                environment.application_id,
+                environment.owner_account_id,
+                environment.owner_account_email.clone(),
+                environment.application_name.clone(),
+                environment.name.clone(),
+            )?;
+            if !component.metadata.has_oplog_processor() {
+                return Err(ComponentError::InvalidOplogProcessorPlugin);
+            }
+            processors.insert(component_name, component);
+        }
+
+        Ok(ResolvedPluginSources { grants, processors })
     }
 
     async fn update_plugin_installations(
@@ -1149,6 +1160,39 @@ impl ComponentWriteService {
                         plugin.parameters = new_parameters;
                     };
 
+                    if inner.refresh_component {
+                        let component_name = ComponentName(plugin.plugin_name.clone());
+                        if plugin.environment_plugin_grant_id.is_some() {
+                            return Err(ComponentError::InvalidComponentConfig(format!(
+                                "Plugin installation {} installs a granted plugin, not a processor component",
+                                plugin.installation_name
+                            )));
+                        }
+                        let installation = PluginInstallation {
+                            installation_name: plugin.installation_name.clone(),
+                            source: PluginInstallationSource::Component(PluginComponentSource {
+                                component_name,
+                            }),
+                            priority: plugin.priority,
+                            parameters: plugin.parameters.clone(),
+                        };
+                        let sources = self
+                            .resolve_plugin_sources(
+                                environment,
+                                std::iter::once(&installation),
+                                auth,
+                            )
+                            .await?;
+                        // A new revision of the processor is a new installation: its ID names
+                        // the processor worker, which runs one revision. The current
+                        // installation stays when the staged revision is the one that it names.
+                        let refreshed =
+                            sources.installed_plugin(&installation, auth.access_account_id())?;
+                        if !refreshed.has_same_source(plugin) {
+                            *plugin = refreshed;
+                        }
+                    }
+
                     // An update keeps `installed_by`: the account that installed the plugin stays
                     // its installer, whatever account changes the priority or the parameters.
                 }
@@ -1167,39 +1211,10 @@ impl ComponentWriteService {
                         ));
                     };
 
-                    // get the plugin details and ensure the plugin is installed to the environment
-                    let environment_plugin_grant = self
-                        .environment_plugin_grant_service
-                        .get_active_by_id_for_environment(
-                            inner.environment_plugin_grant_id,
-                            environment,
-                            auth,
-                        )
-                        .await
-                        .map_err(|err| match err {
-                            EnvironmentPluginGrantError::EnvironmentPluginGrantNotFound(
-                                grant_id,
-                            ) => ComponentError::EnvironmentPluginNotFound(grant_id),
-                            other => other.into(),
-                        })?;
-
-                    updated.push(InstalledPlugin {
-                        installation_id: PluginInstallationId::new(),
-                        installation_name: inner.installation_name,
-                        environment_plugin_grant_id: environment_plugin_grant.id,
-                        parameters: inner.parameters,
-                        priority: inner.priority,
-                        plugin_registration_id: environment_plugin_grant.plugin.id,
-                        oplog_processor_component_id: environment_plugin_grant
-                            .plugin
-                            .oplog_processor_component_id(),
-                        oplog_processor_component_revision: environment_plugin_grant
-                            .plugin
-                            .oplog_processor_component_revision(),
-                        plugin_name: environment_plugin_grant.plugin.name,
-                        plugin_version: environment_plugin_grant.plugin.version,
-                        installed_by: auth.access_account_id(),
-                    });
+                    let sources = self
+                        .resolve_plugin_sources(environment, std::iter::once(&inner), auth)
+                        .await?;
+                    updated.push(sources.installed_plugin(&inner, auth.access_account_id())?);
                 }
             }
         }
@@ -1581,7 +1596,7 @@ fn resolve_tool_middleware_deployment_metadata_for_creation(
     definitions: Vec<ToolMiddleware>,
     mut configs: BTreeMap<ToolMiddlewareName, ToolProvisionConfigCreation>,
     uploaded_files: &HashMap<ArchiveFilePath, (AgentFileContentHash, u64)>,
-    resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    resolved_grants: &ResolvedPluginSources,
     installed_by: AccountId,
 ) -> Result<BTreeMap<ToolMiddlewareName, ToolMiddlewareDeploymentMetadata>, ComponentError> {
     let definitions = tool_middleware_definitions_by_name(definitions)?;
@@ -1618,7 +1633,7 @@ fn resolve_tool_deployment_metadata_for_creation(
     tools: Vec<Tool>,
     mut configs: BTreeMap<ToolName, ToolDeploymentConfigCreation>,
     uploaded_files: &HashMap<ArchiveFilePath, (AgentFileContentHash, u64)>,
-    resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    resolved_grants: &ResolvedPluginSources,
     installed_by: AccountId,
 ) -> Result<BTreeMap<ToolName, ToolDeploymentMetadata>, ComponentError> {
     let definitions = tool_definitions_by_name(tools)?;
@@ -1658,7 +1673,7 @@ fn resolve_tool_provision_config_for_creation(
     tool_name: &ToolName,
     creation: ToolProvisionConfigCreation,
     uploaded_files: &HashMap<ArchiveFilePath, (AgentFileContentHash, u64)>,
-    resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    resolved_grants: &ResolvedPluginSources,
     installed_by: AccountId,
 ) -> Result<ToolProvisionConfig, ComponentError> {
     Ok(ToolProvisionConfig {
@@ -1872,127 +1887,43 @@ fn resolve_component_files_for_creation(
         .collect()
 }
 
-fn validate_component_config_schema(
-    schema: &ComponentConfigSchema,
-    agent_types: &[AgentTypeSchema],
-) -> Result<(), ComponentError> {
-    validate_graph(&schema.schema).map_err(|errors| {
-        ComponentError::InvalidComponentConfig(
-            errors.into_iter().map(|error| error.to_string()).join("; "),
-        )
-    })?;
-    let mut declarations = BTreeMap::new();
-    for declaration in &schema.declarations {
-        if declaration.path.is_empty()
-            || declaration
-                .path
-                .iter()
-                .any(|segment| segment.is_empty() || segment.contains('.'))
-        {
-            return Err(ComponentError::InvalidComponentConfig(format!(
-                "invalid declaration path '{}'",
-                declaration.path.join(".")
-            )));
-        }
-        let mut graph = schema.schema.clone();
-        graph.root = declaration.value_type.clone();
-        validate_graph(&graph).map_err(|errors| {
-            ComponentError::InvalidComponentConfig(
-                errors.into_iter().map(|error| error.to_string()).join("; "),
-            )
-        })?;
-        if declarations
-            .insert(&declaration.path, declaration)
-            .is_some()
-        {
-            return Err(ComponentError::InvalidComponentConfig(format!(
-                "duplicate declaration path '{}'",
-                declaration.path.join(".")
-            )));
-        }
-        for agent in agent_types {
-            if let Some(agent_declaration) = agent
-                .config
-                .iter()
-                .find(|candidate| candidate.path == declaration.path)
-                && (agent_declaration.source != declaration.source
-                    || !is_equivalent_cross_graph(
-                        &schema.schema,
-                        &declaration.value_type,
-                        &agent.schema,
-                        &agent_declaration.value_type,
-                    ))
-            {
-                return Err(ComponentError::InvalidComponentConfig(format!(
-                    "declaration '{}' conflicts with agent '{}'",
-                    declaration.path.join("."),
-                    agent.type_name
-                )));
-            }
-        }
-    }
-    Ok(())
+fn config_bindings_with_origins(
+    entries: Vec<TypedAgentConfigEntry>,
+    mut origins: HashMap<Vec<String>, Vec<ConfigBindingOrigin>>,
+) -> ConfigBindings {
+    entries
+        .into_iter()
+        .map(|entry| ConfigBinding {
+            origins: origins.remove(&entry.path).unwrap_or_default(),
+            ..ConfigBinding::from(entry)
+        })
+        .collect()
 }
 
-fn validate_and_transform_component_config_entries(
-    schema: &ComponentConfigSchema,
-    config_entries: Vec<AgentConfigEntryDto>,
-) -> Result<Vec<TypedAgentConfigEntry>, ComponentError> {
-    let mut results = Vec::new();
-    let mut seen = HashSet::new();
-    for entry in config_entries {
-        let declaration = schema
-            .declarations
-            .iter()
-            .find(|declaration| declaration.path == entry.path)
-            .ok_or_else(|| {
-                ComponentError::InvalidComponentConfig(format!(
-                    "config '{}' is not declared",
-                    entry.path.join(".")
-                ))
-            })?;
-        if declaration.source != AgentConfigSource::Local {
-            return Err(ComponentError::InvalidComponentConfig(format!(
-                "secret config '{}' cannot be provided locally",
-                entry.path.join(".")
-            )));
-        }
-        if !seen.insert(entry.path.clone()) {
-            return Err(ComponentError::InvalidComponentConfig(format!(
-                "config '{}' was provided more than once",
-                entry.path.join(".")
-            )));
-        }
-        let value =
-            from_untrusted_json_value(&schema.schema, &declaration.value_type, &entry.value.0)
-                .map_err(|error| {
-                    ComponentError::InvalidComponentConfig(format!(
-                        "config '{}': {error}",
-                        entry.path.join(".")
-                    ))
-                })?;
-        validate_value(&schema.schema, &declaration.value_type, &value).map_err(|errors| {
-            ComponentError::InvalidComponentConfig(format!(
-                "config '{}': {}",
-                entry.path.join("."),
-                errors.iter().map(ToString::to_string).join(", ")
-            ))
-        })?;
-        results.push(TypedAgentConfigEntry {
-            path: entry.path,
-            value: typed_schema_value_with_projected_defs(
-                &schema.schema,
-                declaration.value_type.clone(),
-                value,
-            ),
-        });
-    }
-    Ok(results)
+fn apply_config_defaults(
+    graph: &golem_common::schema::SchemaGraph,
+    declarations: &[golem_common::schema::agent::AgentConfigDeclarationSchema],
+    owner: &str,
+    entries: &mut Vec<TypedAgentConfigEntry>,
+) -> Result<(), ComponentError> {
+    let schema = ConfigSchema::from_declarations(
+        graph,
+        declarations,
+        &ConfigOrigin {
+            file: owner.into(),
+            path: vec!["config".into()],
+            layer: "code".into(),
+            package: None,
+        },
+    )
+    .map_err(|error| ComponentError::InvalidComponentConfig(error.to_string()))?;
+    schema.apply_missing_defaults(entries);
+    Ok(())
 }
 
 fn resolve_plugins_for_creation(
     plugin_installations: &[PluginInstallation],
-    resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    sources: &ResolvedPluginSources,
     installed_by: AccountId,
 ) -> Result<Vec<InstalledPlugin>, ComponentError> {
     let mut result: Vec<InstalledPlugin> = Vec::new();
@@ -2022,39 +1953,107 @@ fn resolve_plugins_for_creation(
             ));
         };
 
-        // look up the pre-resolved grant details
-        let grant = resolved_grants
-            .get(&plugin_installation.environment_plugin_grant_id)
-            .ok_or(ComponentError::EnvironmentPluginNotFound(
-                plugin_installation.environment_plugin_grant_id,
-            ))?;
-
-        result.push(InstalledPlugin {
-            installation_id: PluginInstallationId::new(),
-            installation_name: plugin_installation.installation_name.clone(),
-            environment_plugin_grant_id: grant.id,
-            parameters: plugin_installation.parameters.clone(),
-            priority: plugin_installation.priority,
-            plugin_registration_id: grant.plugin.id,
-            oplog_processor_component_id: grant.plugin.oplog_processor_component_id(),
-            oplog_processor_component_revision: grant.plugin.oplog_processor_component_revision(),
-            plugin_name: grant.plugin.name.clone(),
-            plugin_version: grant.plugin.version.clone(),
-            installed_by,
-        });
+        result.push(sources.installed_plugin(plugin_installation, installed_by)?);
     }
 
     result.sort_by_key(|p| p.priority);
     Ok(result)
 }
 
+/// A component revision pins the processor revision that the environment has staged. An update
+/// that installs the updated component as its own processor would pin its previous revision.
+fn refuse_self_installation<'a>(
+    component_name: &ComponentName,
+    installations: impl IntoIterator<Item = &'a PluginInstallation>,
+) -> Result<(), ComponentError> {
+    for installation in installations {
+        if matches!(
+            &installation.source,
+            PluginInstallationSource::Component(source) if &source.component_name == component_name
+        ) {
+            return Err(ComponentError::InvalidComponentConfig(format!(
+                "Plugin installation {} installs component {} as its own oplog processor",
+                installation.installation_name, component_name.0
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn installs_of(updates: &[PluginInstallationAction]) -> impl Iterator<Item = &PluginInstallation> {
+    updates.iter().filter_map(|update| match update {
+        PluginInstallationAction::Install(installation) => Some(installation),
+        _ => None,
+    })
+}
+
+/// The grants and processor components that a set of plugin installations refers to.
+#[derive(Default)]
+struct ResolvedPluginSources {
+    grants: HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    processors: HashMap<ComponentName, Component>,
+}
+
+impl ResolvedPluginSources {
+    fn installed_plugin(
+        &self,
+        installation: &PluginInstallation,
+        installed_by: AccountId,
+    ) -> Result<InstalledPlugin, ComponentError> {
+        let installed = InstalledPlugin {
+            installation_id: PluginInstallationId::new(),
+            installation_name: installation.installation_name.clone(),
+            environment_plugin_grant_id: None,
+            parameters: installation.parameters.clone(),
+            priority: installation.priority,
+            plugin_registration_id: None,
+            plugin_name: String::new(),
+            plugin_version: String::new(),
+            oplog_processor_component_id: None,
+            oplog_processor_component_revision: None,
+            installed_by,
+        };
+        match &installation.source {
+            PluginInstallationSource::Grant(source) => {
+                let grant = self.grants.get(&source.environment_plugin_grant_id).ok_or(
+                    ComponentError::EnvironmentPluginNotFound(source.environment_plugin_grant_id),
+                )?;
+                Ok(InstalledPlugin {
+                    environment_plugin_grant_id: Some(grant.id),
+                    plugin_registration_id: Some(grant.plugin.id),
+                    plugin_name: grant.plugin.name.clone(),
+                    plugin_version: grant.plugin.version.clone(),
+                    oplog_processor_component_id: grant.plugin.oplog_processor_component_id(),
+                    oplog_processor_component_revision: grant
+                        .plugin
+                        .oplog_processor_component_revision(),
+                    ..installed
+                })
+            }
+            PluginInstallationSource::Component(source) => {
+                let component = self.processors.get(&source.component_name).ok_or_else(|| {
+                    ComponentError::ComponentByNameNotFound(source.component_name.clone())
+                })?;
+                Ok(InstalledPlugin {
+                    plugin_name: component.component_name.0.clone(),
+                    plugin_version: component.hash.to_string(),
+                    oplog_processor_component_id: Some(component.id),
+                    oplog_processor_component_revision: Some(component.revision),
+                    ..installed
+                })
+            }
+        }
+    }
+}
+
 fn validate_and_transform_config_entries(
     agent_type: &AgentTypeSchema,
-    config_entries: Vec<AgentConfigEntryDto>,
-) -> Result<Vec<TypedAgentConfigEntry>, ComponentError> {
+    config_entries: Vec<ConfigBindingDto>,
+) -> Result<ConfigBindings, ComponentError> {
     validate_agent_config_declarations(agent_type)?;
 
     let mut results = Vec::new();
+    let mut origins = HashMap::new();
     let mut seen_keys = HashSet::new();
 
     for config_value in config_entries {
@@ -2112,22 +2111,33 @@ fn validate_and_transform_config_entries(
             schema_value,
         );
 
+        origins.insert(
+            config_value.path.clone(),
+            config_value.origins.unwrap_or_default(),
+        );
         results.push(TypedAgentConfigEntry {
             path: config_value.path,
             value,
         });
     }
 
-    Ok(results)
+    apply_config_defaults(
+        &agent_type.schema,
+        &agent_type.config,
+        &agent_type.type_name.0,
+        &mut results,
+    )?;
+    Ok(config_bindings_with_origins(results, origins))
 }
 
 fn check_config_entries_match(
     agent_type: &AgentTypeSchema,
-    config: &[TypedAgentConfigEntry],
+    config: &[ConfigBinding],
 ) -> Result<(), ComponentError> {
     validate_agent_config_declarations(agent_type)?;
 
     for entry in config {
+        let ConfigBindingSource::Static(value) = &entry.value_source;
         let matching_declaration = agent_type
             .config
             .iter()
@@ -2160,8 +2170,8 @@ fn check_config_entries_match(
         // resolves refs through `defs` and never reads `graph.root`, so there is
         // no need to clone the agent's whole `defs` into a temporary graph.
         if !is_equivalent_cross_graph(
-            entry.value.graph(),
-            entry.value.root_type(),
+            value.graph(),
+            value.root_type(),
             &agent_type.schema,
             &matching_declaration.value_type,
         ) {
@@ -2194,7 +2204,6 @@ fn validate_package_metadata(
 }
 
 async fn analyze_and_validate_component_wasm(
-    config_schema: ComponentConfigSchema,
     component_provision_config: ComponentProvisionConfig,
     agent_types: Vec<AgentTypeSchema>,
     wasm: Arc<[u8]>,
@@ -2215,7 +2224,6 @@ async fn analyze_and_validate_component_wasm(
     let component_metadata = run_cpu_bound_work(move || {
         ComponentMetadata::analyse_component_with_config(
             &wasm,
-            config_schema,
             component_provision_config,
             agent_types,
             agent_type_provision_configs,
@@ -2541,8 +2549,8 @@ mod tests {
         resolve_tool_deployment_metadata_for_creation, resolve_tool_files_for_update,
         resolve_tool_middleware_deployment_metadata_for_creation, tool_definitions_by_name,
         tool_middleware_definitions_by_name, tool_middleware_state_for_update,
-        tool_state_for_update, validate_and_transform_component_config_entries,
-        validate_component_config_schema, validate_component_metadata_invariants,
+        tool_state_for_update, validate_and_transform_config_entries,
+        validate_component_metadata_invariants,
     };
     use crate::services::component::ComponentError;
     use golem_common::model::account::AccountId;
@@ -2554,62 +2562,156 @@ mod tests {
     };
     use golem_common::model::component::{
         AgentFileOptions, AgentFilePath, AgentFilePermissions, AgentTypeInitialPermissions,
-        ArchiveFilePath, ToolDeploymentConfigCreation, ToolProvisionConfigCreation,
+        ArchiveFilePath, ConfigBindingDto, ToolDeploymentConfigCreation,
+        ToolProvisionConfigCreation,
     };
-    use golem_common::model::component_metadata::{ComponentMetadata, KnownExports};
+    use golem_common::model::component_metadata::{
+        ComponentMetadata, ConfigBinding, ConfigBindingSource, KnownExports,
+    };
     use golem_common::model::json::NormalizedJsonValue;
     use golem_common::model::tool::{ToolDeploymentMetadata, ToolName, ToolProvisionConfig};
     use golem_common::model::tool_middleware::{
         ToolMiddlewareDeploymentMetadata, ToolMiddlewareName,
     };
-    use golem_common::schema::agent::{AgentConfigDeclarationSchema, ComponentConfigSchema};
+    use golem_common::schema::agent::AgentConfigDeclarationSchema;
     use golem_common::schema::tool::{
         CommandNode, CommandTree, Doc, Globals, Tool, ToolMiddleware, ToolMiddlewareScope,
     };
-    use golem_common::schema::{MetadataEnvelope, SchemaGraph, SchemaType};
+    use golem_common::schema::{SchemaGraph, SchemaType};
     use std::collections::{BTreeMap, HashMap};
     use test_r::test;
 
-    fn bool_component_schema(source: AgentConfigSource) -> ComponentConfigSchema {
-        ComponentConfigSchema {
-            schema: SchemaGraph::empty(),
-            declarations: vec![AgentConfigDeclarationSchema {
-                source,
-                path: vec!["feature".to_string(), "enabled".to_string()],
-                value_type: SchemaType::Bool {
-                    metadata: MetadataEnvelope::default(),
-                },
-            }],
-        }
+    fn binding_value(binding: &ConfigBinding) -> &golem_common::schema::SchemaValue {
+        let ConfigBindingSource::Static(value) = &binding.value_source;
+        value.value()
     }
 
     #[test]
-    fn standalone_component_config_accepts_typed_local_value_without_agents() {
-        let schema = bool_component_schema(AgentConfigSource::Local);
-        validate_component_config_schema(&schema, &[]).unwrap();
-        let values = validate_and_transform_component_config_entries(
+    fn a_component_cannot_install_itself_as_its_oplog_processor() {
+        use super::{ComponentName, refuse_self_installation};
+        use golem_common::model::component::PluginPriority;
+        use golem_common::model::component::{
+            PluginComponentSource, PluginInstallation, PluginInstallationSource,
+        };
+
+        let installation = |processor: &str| PluginInstallation {
+            installation_name: "audit".to_string(),
+            source: PluginInstallationSource::Component(PluginComponentSource {
+                component_name: ComponentName(processor.to_string()),
+            }),
+            priority: PluginPriority(0),
+            parameters: Default::default(),
+        };
+        let component = ComponentName("pkg:processor".to_string());
+
+        assert!(refuse_self_installation(&component, [&installation("pkg:other")]).is_ok());
+        assert!(matches!(
+            refuse_self_installation(&component, [&installation("pkg:processor")]),
+            Err(ComponentError::InvalidComponentConfig(_))
+        ));
+    }
+
+    #[test]
+    fn staged_defaults_preserve_supplied_values_and_required_groups() {
+        use golem_common::model::agent::{AgentMode, Snapshotting};
+        use golem_common::schema::agent::{AgentConstructorSchema, AgentTypeKind, InputSchema};
+        use golem_common::schema::{AgentTypeSchema, SchemaValue};
+        use golem_schema::Empty;
+
+        let mut schema = AgentTypeSchema {
+            kind: AgentTypeKind::Regular,
+            type_name: AgentTypeName("Owner".into()),
+            description: String::new(),
+            source_language: String::new(),
+            serial: true,
+            schema: SchemaGraph::empty(),
+            constructor: AgentConstructorSchema {
+                name: None,
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::parameters([]),
+            },
+            methods: vec![],
+            dependencies: vec![],
+            mode: AgentMode::Durable,
+            http_mount: None,
+            snapshotting: Snapshotting::Disabled(Empty {}),
+            config: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["feature".into(), "enabled".into()],
+                value_type: SchemaType::bool(),
+                default_value: Some(SchemaValue::Bool(false)),
+            }],
+            a2a: None,
+        };
+        let mut supplied = schema.config[0].clone();
+        supplied.path = vec!["feature".into(), "other".into()];
+        supplied.default_value = None;
+        schema.config.push(supplied);
+        assert!(
+            validate_and_transform_config_entries(&schema, vec![])
+                .unwrap()
+                .is_empty()
+        );
+        let entries = validate_and_transform_config_entries(
             &schema,
-            vec![golem_common::model::agent::AgentConfigEntryDto {
-                path: vec!["feature".to_string(), "enabled".to_string()],
+            vec![ConfigBindingDto {
+                path: vec!["feature".into(), "other".into()],
                 value: NormalizedJsonValue::new(serde_json::json!(true)),
+                origins: None,
             }],
         )
         .unwrap();
-        assert_eq!(values.len(), 1);
-    }
+        assert_eq!(entries.len(), 2);
+        let default = entries
+            .iter()
+            .find(|entry| entry.path == schema.config[0].path)
+            .unwrap();
+        assert_eq!(binding_value(default), &SchemaValue::Bool(false));
 
-    #[test]
-    fn standalone_component_secret_cannot_be_supplied_as_local_value() {
-        let schema = bool_component_schema(AgentConfigSource::Secret);
-        let error = validate_and_transform_component_config_entries(
+        // Explicitly resubmitted values take precedence over changed code defaults.
+        schema.config[0].default_value = Some(SchemaValue::Bool(true));
+        let retained = validate_and_transform_config_entries(
             &schema,
-            vec![golem_common::model::agent::AgentConfigEntryDto {
-                path: vec!["feature".to_string(), "enabled".to_string()],
+            entries.into_iter().map(ConfigBindingDto::from).collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            binding_value(
+                retained
+                    .iter()
+                    .find(|entry| entry.path == schema.config[0].path)
+                    .unwrap()
+            ),
+            &SchemaValue::Bool(false)
+        );
+
+        let fresh = validate_and_transform_config_entries(
+            &schema,
+            vec![ConfigBindingDto {
+                path: vec!["feature".into(), "other".into()],
                 value: NormalizedJsonValue::new(serde_json::json!(true)),
+                origins: None,
             }],
         )
-        .unwrap_err();
-        assert!(matches!(error, ComponentError::InvalidComponentConfig(_)));
+        .unwrap();
+        assert_eq!(
+            binding_value(
+                fresh
+                    .iter()
+                    .find(|entry| entry.path == schema.config[0].path)
+                    .unwrap()
+            ),
+            &SchemaValue::Bool(true)
+        );
+
+        schema.config[0].path = vec!["enabled".into()];
+        let reapplied = validate_and_transform_config_entries(&schema, vec![]).unwrap();
+        assert_eq!(reapplied.len(), 1);
+        assert_eq!(binding_value(&reapplied[0]), &SchemaValue::Bool(true));
+
+        schema.config[0].default_value = Some(SchemaValue::String("not a bool".into()));
+        assert!(validate_and_transform_config_entries(&schema, vec![]).is_err());
     }
 
     fn parent_surface(parent_id: CardId) -> DelegationSurface {
@@ -2875,7 +2977,7 @@ mod tests {
             vec![grep.clone()],
             BTreeMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
+            &super::ResolvedPluginSources::default(),
             AccountId::new(),
         )
         .unwrap_err();
@@ -2901,7 +3003,7 @@ mod tests {
                 },
             )]),
             &HashMap::new(),
-            &HashMap::new(),
+            &super::ResolvedPluginSources::default(),
             AccountId::new(),
         )
         .unwrap_err();
@@ -2952,7 +3054,7 @@ mod tests {
                 },
             )]),
             &HashMap::new(),
-            &HashMap::new(),
+            &super::ResolvedPluginSources::default(),
             AccountId::new(),
         )
         .unwrap();

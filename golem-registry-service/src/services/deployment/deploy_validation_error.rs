@@ -28,6 +28,14 @@ use golem_service_base::custom_api::PathSegment;
 #[derive(Debug, Clone, thiserror::Error, PartialEq)]
 pub enum DeployValidationError {
     #[error(
+        "Invalid static config in component {component_name} for agent {agent_type_name}: {message}"
+    )]
+    InvalidStaticConfig {
+        component_name: ComponentName,
+        agent_type_name: AgentTypeName,
+        message: String,
+    },
+    #[error(
         "Agent type {agent_type} changes its constructor in a way that changes the key of existing agents, at {path}: {reason}. Disable the environment's compatibility check to deploy it anyway; existing keyed agents are then no longer reachable by their key"
     )]
     IncompatibleConstructorChange {
@@ -42,6 +50,10 @@ pub enum DeployValidationError {
         index: u32,
         security_scheme: SecuritySchemeName,
     },
+    #[error(
+        "Required agent secret at path {path} is not defined in the environment and has no deployment default"
+    )]
+    AgentSecretReferenceNotFound { path: CanonicalAgentSecretPath },
     #[error(
         "MCP import {index} supplies a tool named '{tool_name}', which is the name of a default tool and of a tool of this deployment; give the import a prefix, or exclude the tool from the import"
     )]

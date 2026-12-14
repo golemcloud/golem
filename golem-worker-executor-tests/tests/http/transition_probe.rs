@@ -16,6 +16,7 @@ const COORDINATED_CALL_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// The function name of the P3 monotonic clock `Start`.
 const CLOCK_NOW: &str = "clocks::monotonic-clock::now";
+const TRAILERS_WRITE: &str = "http::types::request::trailers-write";
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -76,6 +77,13 @@ async fn http_clock_recovery(
         "monotonic-clock::now",
         Stage::AfterDeferredStart,
     );
+    // The replay schedules pause send before it can drive the trailers writer. Keep
+    // that writer's Start and acknowledgement after the cut at the clock Start.
+    let mut trailers_write = executor.gate_next_replay_access_admission(
+        &worker.agent_id,
+        TRAILERS_WRITE,
+        Stage::BeforeLiveStart,
+    );
     let recording = executor.invoke_and_await_agent(
         &component,
         &agent,
@@ -88,6 +96,8 @@ async fn http_clock_recovery(
         before_clock.release();
         issued_clock.entered().await;
         executor.commit_oplog(&worker.agent_id).await?;
+        trailers_write.entered().await;
+        trailers_write.release();
         issued_clock.release();
         release_http.send(()).unwrap();
         anyhow::Ok(())
@@ -107,6 +117,12 @@ async fn http_clock_recovery(
             |entry| matches!(entry, PublicOplogEntry::Start(start) if start.function_name == CLOCK_NOW),
         )
         .expect("recorded P3 clock Start");
+    let trailers = entries
+        .starts_of(TRAILERS_WRITE)
+        .first()
+        .expect("recorded request trailers write")
+        .oplog_index;
+    assert!(clock < trailers, "the cut must exclude the trailers write");
     executor
         .revert(
             &worker,

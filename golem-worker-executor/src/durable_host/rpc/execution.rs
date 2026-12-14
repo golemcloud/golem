@@ -423,6 +423,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
     caller: golem_common::model::caller::Caller,
+    wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
 ) -> RpcTask {
     let retry_params = {
         ctx.state.enrich_retry_properties(&mut retry_properties);
@@ -445,7 +446,8 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
     let activity = ctx.runtime_suspension.as_ref().map(|runtime| {
         runtime.rpc_activity(
             ctx.state.config.suspend.rpc_suspend_after,
-            ctx.state.config.suspend.rpc_resume_after,
+            ctx.state.config.suspend.rpc_poll_after,
+            wake_target,
         )
     });
     spawn_rpc_task_with_retry(
@@ -510,7 +512,8 @@ pub async fn await_streaming_rpc_acceptance(
             Err(
                 error @ (SessionError::Fenced(_)
                 | SessionError::Unreadable(_)
-                | SessionError::IncompleteOutput(_)),
+                | SessionError::IncompleteOutput(_)
+                | SessionError::RecoveryRequired),
             ) => {
                 return Err(error);
             }
@@ -541,6 +544,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
     caller: golem_common::model::caller::Caller,
+    wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
 ) -> RpcTask {
     let rpc = ctx.rpc();
     let created_by = ctx.created_by();
@@ -549,7 +553,8 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
     let activity = ctx.runtime_suspension.as_ref().map(|runtime| {
         runtime.rpc_activity(
             ctx.state.config.suspend.rpc_suspend_after,
-            ctx.state.config.suspend.rpc_resume_after,
+            ctx.state.config.suspend.rpc_poll_after,
+            wake_target,
         )
     });
     let revoker = activity.as_ref().map(|activity| activity.revoker());
@@ -634,7 +639,8 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                                 Err(
                                     error @ (SessionError::Fenced(_)
                                     | SessionError::Unreadable(_)
-                                    | SessionError::IncompleteOutput(_)),
+                                    | SessionError::IncompleteOutput(_)
+                                    | SessionError::RecoveryRequired),
                                 ) => {
                                     return Err(error.into_trap());
                                 }

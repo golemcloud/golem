@@ -189,8 +189,10 @@ The OTLP exporter is a built-in **oplog processor plugin**. Custom oplog process
 Plugins can be installed per-component and activated or deactivated per-agent via the CLI:
 
 ```
-golem agent activate-plugin --plugin-name my-plugin 'MyAgent("my-agent")'
-golem agent deactivate-plugin --plugin-name my-plugin 'MyAgent("my-agent")'
+golem agent activate-processor --processor-name audit 'MyAgent("my-agent")'
+golem agent deactivate-processor --processor-name audit 'MyAgent("my-agent")'
 ```
+
+Activation starts delivery at the activation point. The processor does not receive the entries that the agent recorded while the processor was deactivated, unless a batch was still outstanding at the deactivation and the processor is activated again before it confirms that batch.
 
 For more details on plugin management, see the [How-To Guides](/next/how-to-guides).

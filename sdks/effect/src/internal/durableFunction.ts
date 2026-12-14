@@ -149,11 +149,12 @@ const isSdkInternalError = (error: unknown): error is SdkInternalError =>
   typeof error === "object" &&
   (error as { [key: symbol]: unknown })[sdkErrorBrand] === true
 const sdkErrorsToDefects = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  effect.pipe(Effect.catchIf(isSdkInternalError, (error) => Effect.die(error))) as Effect.Effect<
-    A,
-    Exclude<E, SdkInternalError>,
-    R
-  >
+  effect.pipe(
+    Effect.catchIf(
+      (error: E): error is E & SdkInternalError => isSdkInternalError(error),
+      (error) => Effect.die(error),
+    ),
+  )
 
 const sameFunctionType = (left: DurableFunctionType, right: DurableFunctionType): boolean =>
   left.tag === right.tag

@@ -2932,6 +2932,39 @@ async fn p3_short_timer_blocks_suspension_while_promise_is_pending(
     Ok(())
 }
 
+async fn check_p3_zero_sleep_after_recovery(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let capture = crate::invocation_timings::capture(&worker_id.agent_id, &component.id);
+    let span = tracing::info_span!("p3_recovery_probe", agent_id = %worker_id.agent_id);
+    let start = Instant::now();
+    let result = executor
+        .invoke_and_await_agent(component, agent_id, "sleep_p3", data_value!(0u64))
+        .instrument(span)
+        .await
+        .map(|_| ());
+    // Freeze the measured duration before collecting or printing diagnostics.
+    let elapsed = start.elapsed();
+    let phases = capture.report();
+    info!(
+        agent_id = %worker_id.agent_id,
+        ?elapsed,
+        succeeded = result.is_ok(),
+        %phases,
+        "Zero-length P3 sleep after recovery"
+    );
+    result?;
+    assert!(
+        elapsed.as_secs() < 2,
+        "a zero-length P3 sleep after recovery returns at once, took {elapsed:?}\n\
+         Monotonic offsets from probe observation (oplog submission/receipt, not commit):\n{phases}"
+    );
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 async fn p3_sleep_suspends_and_resumes(
@@ -2968,11 +3001,7 @@ async fn p3_sleep_suspends_and_resumes(
     let duration = start.elapsed();
     assert!(duration.as_secs() >= 25);
 
-    let start = Instant::now();
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "sleep_p3", data_value!(0u64))
-        .await?;
-    assert!(start.elapsed().as_secs() < 2);
+    check_p3_zero_sleep_after_recovery(&executor, &component, &agent_id, &worker_id).await?;
 
     Ok(())
 }
@@ -3148,14 +3177,7 @@ async fn interrupt_while_parked_in_p3_sleep(
         )
         .check();
 
-    let start = Instant::now();
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "sleep_p3", data_value!(0u64))
-        .await?;
-    assert!(
-        start.elapsed().as_secs() < 2,
-        "a zero-length P3 sleep after recovery returns at once"
-    );
+    check_p3_zero_sleep_after_recovery(&executor, &component, &agent_id, &worker_id).await?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
@@ -4392,11 +4414,7 @@ async fn p3_resuming_sleep(
         .wait_for_status(&worker_id, AgentStatus::Idle, LONG_STATUS_TIMEOUT)
         .await?;
 
-    let start = Instant::now();
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "sleep_p3", data_value!(0u64))
-        .await?;
-    assert!(start.elapsed().as_secs() < 2);
+    check_p3_zero_sleep_after_recovery(&executor, &component, &agent_id, &worker_id).await?;
 
     Ok(())
 }
@@ -5903,9 +5921,21 @@ async fn wasi_config_component_update(
                 AgentTypeName("WasiConfig".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     config: Some(vec![
-                        config_entry("k1", "v2"),
-                        config_entry("k3", "v4"),
-                        config_entry("k4", "v4"),
+                        golem_common::model::component::ConfigBindingDto {
+                            path: vec!["k1".to_string()],
+                            value: serde_json::Value::String("v2".to_string()).into(),
+                            origins: None,
+                        },
+                        golem_common::model::component::ConfigBindingDto {
+                            path: vec!["k3".to_string()],
+                            value: serde_json::Value::String("v4".to_string()).into(),
+                            origins: None,
+                        },
+                        golem_common::model::component::ConfigBindingDto {
+                            path: vec!["k4".to_string()],
+                            value: serde_json::Value::String("v4".to_string()).into(),
+                            origins: None,
+                        },
                     ]),
                     ..Default::default()
                 },

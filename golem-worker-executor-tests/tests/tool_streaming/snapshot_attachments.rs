@@ -15,7 +15,7 @@ use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::{GolemConfig, SnapshotPolicy};
 use golem_worker_executor_test_utils::{
     EntityReconstructionBodyGateHandle, IndexedExecutionGateHandle, Teardown,
-    assert_snapshot_recovery_loaded,
+    assert_snapshot_recovery_failed,
 };
 use test_r::test;
 
@@ -387,142 +387,182 @@ async fn replay_with_held_body(
     Ok(())
 }
 
+/// The number of tool `Start` entries of `entries`.
+fn tool_starts(entries: &[PublicOplogEntryWithIndex]) -> usize {
+    entries.count_of(|entry| {
+        matches!(entry,
+            PublicOplogEntry::Start(start) if start.function_name.starts_with("golem::tool::")
+        )
+    })
+}
+
+/// Snapshot after every invocation, and no retries.
+fn no_retry_snapshot_every_invocation(config: &mut GolemConfig) {
+    config.retry.max_attempts = 0;
+    config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
+}
+
+/// The periodic save hook runs read-only, so each tool-attachment constructor in it is refused
+/// before it creates anything, and the save writes no snapshot.
 #[test]
 #[timeout("2m")]
-async fn snapshot_stdin_attachment_constructors_and_reads_are_suppressed(
+async fn snapshot_save_hook_refuses_attachment_constructors(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    snapshot_attachments_are_suppressed(last_unique_id, deps, caller, "stdin").await
+    for (mode, host_function) in [
+        ("stdin", "golem::tool::host::create-stdin"),
+        ("output", "golem::tool::host::create-output"),
+        ("stream", "golem::tool::host::create-stdin-from-stream"),
+    ] {
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides::configured(no_retry_snapshot_every_invocation),
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, caller)
+            .store()
+            .await?;
+        let agent = agent_key!(CALLER_AGENT_TYPE, format!("snapshot-save-{mode}"));
+        let worker = executor
+            .start_agent_with(
+                &component.id,
+                agent.clone(),
+                HashMap::from([("SNAPSHOT_ATTACHMENTS".to_string(), mode.to_string())]),
+                Vec::new(),
+            )
+            .await?;
+        let mut events = executor.capture_output(&worker).await?;
+        assert_eq!(
+            replay_probe(&executor, &component, &agent).await?,
+            "replayed",
+            "{mode}: the invocation before the refused save succeeds"
+        );
+        let failure = crate::durability::periodic_snapshot_save_failure(&mut events).await;
+        assert!(
+            failure.contains(&format!(
+                "Read-only agent method 'save-snapshot' attempted side effect via '{host_function}'"
+            )),
+            "{mode}: {failure}"
+        );
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        assert_eq!(
+            entries.snapshot_indexes(),
+            Vec::<OplogIndex>::new(),
+            "{mode}: the refused save writes no snapshot"
+        );
+        assert_eq!(
+            tool_starts(&entries),
+            0,
+            "{mode}: the refused constructor appends no Start record"
+        );
+        // The start loads the instance once; the restart after the refused save loads it again.
+        poll_until(
+            SETTLE_TIMEOUT,
+            SNAPSHOT_POLL_INTERVAL,
+            "the restart after the refused save",
+            || async {
+                let now = executor.instance_load_count(&worker.agent_id);
+                Ok(if now >= 2 {
+                    Ok(())
+                } else {
+                    Err(format!("{mode}: {now} instance loads"))
+                })
+            },
+        )
+        .await?;
+        executor.delete_worker(&worker).await?;
+    }
+    Ok(())
 }
 
+/// The load hook runs read-only, so each tool-attachment constructor in it is refused before it
+/// creates anything, and the recovery rejects the snapshot and replays the oplog.
 #[test]
 #[timeout("2m")]
-async fn snapshot_output_attachment_constructors_and_reads_are_suppressed(
+async fn snapshot_load_hook_refuses_attachment_constructors(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    snapshot_attachments_are_suppressed(last_unique_id, deps, caller, "output").await
-}
-
-#[test]
-#[timeout("2m")]
-async fn snapshot_retained_attachment_constructors_and_reads_are_suppressed(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    snapshot_attachments_are_suppressed(last_unique_id, deps, caller, "retained").await
-}
-
-/// The caller creates and reads attachments of `mode` in its snapshot code. Two recoveries
-/// from the snapshot load it without appending tool `Start` entries or attachment reads.
-async fn snapshot_attachments_are_suppressed(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    caller: &PrecompiledComponent,
-    mode: &str,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let mut executor = start_with_overrides(
+    let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides::configured(|config| {
-            config.retry.max_attempts = 0;
-            config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
-        }),
+        TestExecutorOverrides::configured(no_retry_snapshot_every_invocation),
     )
     .await?;
     let component = executor
         .component_dep(&context.default_environment_id, caller)
         .store()
         .await?;
-    let agent = agent_key!(CALLER_AGENT_TYPE, format!("snapshot-{mode}"));
-    let worker = executor
-        .start_agent_with(
-            &component.id,
-            agent.clone(),
-            HashMap::from([("SNAPSHOT_ATTACHMENTS".to_string(), mode.to_string())]),
-            Vec::new(),
+    let mut agents = Vec::new();
+    for (mode, host_function) in [
+        ("load-stdin", "golem::tool::host::create-stdin"),
+        ("load-output", "golem::tool::host::create-output"),
+        ("load-stream", "golem::tool::host::create-stdin-from-stream"),
+    ] {
+        let agent = agent_key!(CALLER_AGENT_TYPE, format!("snapshot-{mode}"));
+        let worker = executor
+            .start_agent_with(
+                &component.id,
+                agent.clone(),
+                HashMap::from([("SNAPSHOT_ATTACHMENTS".to_string(), mode.to_string())]),
+                Vec::new(),
+            )
+            .await?;
+        replay_probe(&executor, &component, &agent).await?;
+        poll_until(
+            SETTLE_TIMEOUT,
+            SNAPSHOT_POLL_INTERVAL,
+            "a Snapshot entry",
+            || async {
+                let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+                Ok(if entries.snapshot_indexes().is_empty() {
+                    Err(format!("{mode}: {} entries, no Snapshot", entries.len()))
+                } else {
+                    Ok(())
+                })
+            },
         )
         .await?;
-    replay_probe(&executor, &component, &agent).await?;
-    poll_until(
-        SETTLE_TIMEOUT,
-        SNAPSHOT_POLL_INTERVAL,
-        "a Snapshot entry",
-        || async {
-            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            Ok(if entries.snapshot_indexes().is_empty() {
-                Err(format!("{} entries, no Snapshot", entries.len()))
-            } else {
-                Ok(())
-            })
-        },
-    )
-    .await?;
+        agents.push((mode, host_function, agent, worker));
+    }
 
-    executor = executor
+    let executor = executor
         .restart_with(
             Teardown::Drop,
             TestExecutorOverrides::configured(no_retry_no_snapshots),
         )
         .await?;
-    assert_snapshot_recovery_suppresses_attachments(&executor, &component, &worker, &agent, mode)
-        .await?;
-    executor = executor.restart(Teardown::Drop).await?;
-    assert_snapshot_recovery_suppresses_attachments(&executor, &component, &worker, &agent, mode)
-        .await?;
-    executor.delete_worker(&worker).await?;
-    Ok(())
-}
-
-/// The recovered agent loads its snapshot and answers, and its oplog has no tool `Start` and no
-/// attachment read.
-async fn assert_snapshot_recovery_suppresses_attachments(
-    executor: &TestWorkerExecutor,
-    component: &ComponentDto,
-    worker: &OwnedAgentId,
-    agent: &ParsedAgentKey,
-    mode: &str,
-) -> anyhow::Result<()> {
-    let mut events = executor.capture_output(worker).await?;
-    let method = if mode == "retained" {
-        "wait_retained_stdin_closed"
-    } else {
-        "replay_probe"
-    };
-    let result: String = executor
-        .invoke_and_await_agent(component, agent, method, data_value!())
-        .await?
-        .into_typed()?;
-    assert_snapshot_recovery_loaded(&mut events).await;
-    assert_eq!(
-        result,
-        if mode == "retained" {
-            "ByteStreamCloseCause::Finished"
-        } else {
-            "replayed"
-        }
-    );
-    let entries = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        entries.count_of(|entry| matches!(entry,
-            PublicOplogEntry::Start(start) if start.function_name.starts_with("golem::tool::")
-        )),
-        0,
-        "snapshot attachment operations must not append Start records"
-    );
-    assert_eq!(
-        entries.count_of(|entry| matches!(entry, PublicOplogEntry::ToolAttachmentRead(_))),
-        0,
-        "snapshot reads must not append observations"
-    );
+    for (mode, host_function, agent, worker) in agents {
+        let mut events = executor.capture_output(&worker).await?;
+        let result = replay_probe(&executor, &component, &agent).await?;
+        assert_snapshot_recovery_failed(
+            &mut events,
+            &format!(
+                "Read-only agent method 'load-snapshot' attempted side effect via '{host_function}'"
+            ),
+        )
+        .await;
+        assert_eq!(
+            result, "replayed",
+            "{mode}: the replay without the snapshot completes"
+        );
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        assert_eq!(
+            tool_starts(&entries),
+            0,
+            "{mode}: the refused constructor appends no Start record"
+        );
+        executor.delete_worker(&worker).await?;
+    }
     Ok(())
 }
 

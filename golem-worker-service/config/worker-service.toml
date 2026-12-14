@@ -102,7 +102,6 @@ id = "local-development"
 key = "0udALeSRcimBmmLXm6iKY1jg4+IZNXv6LaFkdIQ4hLA="
 
 [advanced.worker_service.mcp]
-session_idle_timeout = "5m"
 sse_keep_alive_interval = "15s"
 
 [advanced.worker_service.registry_service]

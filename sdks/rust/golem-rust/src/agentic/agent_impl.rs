@@ -270,8 +270,9 @@ impl LoadSnapshotGuest for AgentRuntime {
 }
 
 impl SaveSnapshotGuest for AgentRuntime {
-    async fn save() -> crate::save_snapshot::exports::golem::api::save_snapshot::Snapshot {
-        with_agent_instance_async(|resolved_agent| async move {
+    async fn save()
+    -> Result<crate::save_snapshot::exports::golem::api::save_snapshot::Snapshot, String> {
+        Ok(with_agent_instance_async(|resolved_agent| async move {
             let snapshot_data = resolved_agent
                 .agent
                 .save_snapshot_base()
@@ -306,7 +307,7 @@ impl SaveSnapshotGuest for AgentRuntime {
                 }
             }
         })
-        .await
+        .await)
     }
 }
 

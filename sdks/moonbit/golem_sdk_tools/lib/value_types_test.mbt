@@ -582,3 +582,21 @@ test "golem_schema variant payload rejects a live value" {
   })
   assert_true(result is Err(_))
 }
+
+///|
+test "explicit sum authoring rejects incompatible kinds and missing rules" {
+  for
+    source in [
+      "#derive.golem_schema(kind=\"enum\")\nenum Value { Payload(String) }", "#derive.golem_schema(kind=\"invalid\")\nenum Value { Empty }",
+      "#derive.golem_schema(kind=\"variant\")\nstruct Value { value : String }",
+      "#derive.golem_schema(kind=\"union\")\nenum Value { Payload(String) }", "#derive.golem_schema(kind=\"union\")\nenum Value {\n#derive.union_case(prefix=\"a\")\nEmpty\n}",
+      "#derive.golem_schema\nenum Value {\n#derive.union_case(prefix=\"a\")\nPayload(String)\n}",
+      "#derive.golem_schema(kind=\"union\")\nenum Value {\n#derive.union_case(prefix=\"a\", suffix=\"z\")\nPayload(String)\n}",
+      "#derive.golem_schema(kind=\"union\")\nenum Value {\n#derive.union_case(prefix=\"a\", literal=\"x\")\nPayload(String)\n}",
+    ] {
+    let result = capture_agent_parse_error(fn() raise AgentParseError {
+      parse_value_types([("invalid.mbt", source)]) |> ignore
+    })
+    assert_true(result is Err(_), msg=source)
+  }
+}

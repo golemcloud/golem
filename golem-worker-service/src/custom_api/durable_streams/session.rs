@@ -348,9 +348,10 @@ impl DurableStreamsHandler {
     }
 
     /// `DELETE` on a session or one of its slots, forwarded to the executor as
-    /// an export stream control request.
+    /// an export stream control request with the request's caller.
     pub(super) async fn delete(
         &self,
+        request: &RichRequest,
         route: &ResolvedRouteEntry,
         agent_id: &AgentId,
         session: String,
@@ -369,6 +370,7 @@ impl DurableStreamsHandler {
                         slot,
                         route_scope: super::route_scope(route),
                         expected_method: route_method(route).to_owned(),
+                        caller: Some(caller_from_request(request)?.into()),
                     }),
                     ..Default::default()
                 },

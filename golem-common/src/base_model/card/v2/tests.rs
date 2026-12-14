@@ -15,7 +15,7 @@
 use super::*;
 use crate::base_model::authority::AgentVerb;
 use crate::base_model::caller::Pair;
-use crate::base_model::{AgentFingerprint, AgentId, OplogIndex};
+use crate::base_model::{AgentFingerprint, AgentId, InvocationId, OplogIndex};
 use goldenfile::Mint;
 use std::io::Write;
 use test_r::test;
@@ -182,6 +182,17 @@ fn malformed_and_removed_forms_have_named_errors() {
     ] {
         assert_eq!(text.parse::<Grant>().unwrap_err(), expected, "{text}");
     }
+    let path = |segments: usize| {
+        format!(
+            "filesystem(?agent) @ * : read : /{}x",
+            "**/".repeat(segments - 1)
+        )
+    };
+    assert!(path(256).parse::<Grant>().is_ok());
+    assert_eq!(
+        path(257).parse::<Grant>().unwrap_err(),
+        ParseError::PathTooLong
+    );
     for text in [
         "agent(acme/shop/prod/component/Support(*)) @ * : invoke : *",
         "agent(/acme/-/shop/prod/component/Support(*)) @ * : invoke : *",
@@ -280,6 +291,32 @@ fn typed_card_ids_locate_their_records() {
                 entry: OplogIndex::from_u64(81),
             },
             "card_n_aebqaaaaa4aabaaaqaaaaaaaaaabgaaaaaaaaaaaaaaaaaaaaaaaajiaaaaaaaaaabiq",
+        ),
+        (
+            "card_l_",
+            CardId::Lent {
+                invocation: InvocationRef::Agent {
+                    agent_id: AgentId::from_parts(7, 19),
+                    fingerprint: AgentFingerprint(Uuid::from_u128(37)),
+                    invocation_id: InvocationId(Uuid::from_u128(41)),
+                },
+                ordinal: 2,
+            },
+            "card_l_aecaaaaaaadqaaeaacaaaaaaaaaaaeyaaaaaaaaaaaaaaaaaaaaaaabfaaaaaaaaaaaaaaaaaaaaaaaafeaaaaac",
+        ),
+        (
+            "card_l_",
+            CardId::Lent {
+                invocation: InvocationRef::Tool {
+                    environment_id: crate::base_model::environment::EnvironmentId(Uuid::from_u128(
+                        11,
+                    )),
+                    tool_name: crate::base_model::tool::ToolName::try_from("pdf").unwrap(),
+                    invocation_id: InvocationId(Uuid::from_u128(43)),
+                },
+                ordinal: 0,
+            },
+            "card_l_aecacaaaaaaaaaaaaaaaaaaaaaaaacyaaaaaaaaaaabxazdgaaaaaaaaaaaaaaaaaaaaaaaafmaaaaaa",
         ),
     ];
     // Each expected text encodes, by hand, the version byte, the kind byte and the fields in
@@ -556,6 +593,18 @@ fn card_records_keep_metadata_outside_grant_text() {
             .to_string(),
         "192.0.2.0/24"
     );
+    for (text, printed) in [
+        ("::ffff:10.0.0.5/104", "10.0.0.0/8"),
+        ("::ffff:192.0.2.1/128", "192.0.2.1/32"),
+        ("::fffe:0:0/96", "::fffe:0:0/96"),
+        ("::/0", "::/0"),
+    ] {
+        assert_eq!(
+            text.parse::<SourceNetwork>().unwrap().to_string(),
+            printed,
+            "{text}"
+        );
+    }
     assert!("192.0.2.1/33".parse::<SourceNetwork>().is_err());
     assert!(serde_json::from_str::<Condition>(r#"{"unknown": []}"#).is_err());
 }
@@ -742,6 +791,38 @@ fn star_names_every_verb_except_the_named_only_verbs() {
     assert!(!named.covers_verb(ToolVerb::Invoke.into()));
 }
 
+#[cfg(feature = "full")]
+#[test]
+fn card_takes_a_sealed_webhook_id_as_an_exact_owner() {
+    use crate::base_model::environment::EnvironmentId;
+    use crate::base_model::sealed_id::{SealedId, SealedIdKind, SealedIdOwner, SealingKeyRing};
+    let ring = SealingKeyRing::new([(1, [0x5a; 32])]).unwrap();
+    let owner = SealedIdOwner::Agent {
+        environment_id: EnvironmentId(Uuid::from_u128(5)),
+        agent_id: AgentId::from_parts(7, 19),
+        fingerprint: AgentFingerprint(Uuid::from_u128(37)),
+    };
+    let webhook = ring
+        .seal(&SealedId::new(owner, SealedIdKind::Webhook, 3))
+        .unwrap();
+
+    let text = format!("card({webhook}) @ * : inspect : *");
+    assert_eq!(text.parse::<Grant>().unwrap().to_string(), text);
+
+    for owner in [
+        "hook-1".to_string(),
+        "webhook_hook1".to_string(),
+        webhook[..webhook.len() - 1].to_string(),
+        webhook.replacen("webhook_", "webhook-", 1),
+    ] {
+        let text = format!("card({owner}) @ * : inspect : *");
+        assert!(
+            matches!(text.parse::<Grant>(), Err(ParseError::InvalidOwner(_))),
+            "{text}"
+        );
+    }
+}
+
 fn owner_error(text: &str) -> bool {
     matches!(
         text.parse::<Grant>(),
@@ -899,6 +980,25 @@ fn card_and_domain_resources_have_one_form_per_verb() {
     ] {
         let text = format!("account.domain-registration(/acme) @ * : create : {resource}");
         assert_eq!(text.trim_end().parse::<Grant>().is_ok(), ok, "{text}");
+    }
+    for prefix in [
+        "environment.domain-registration(/acme/**) @ * : create",
+        "domain(/acme/customer-1/**) @ * : publish",
+    ] {
+        for (resource, ok) in [
+            ("api.example.com", true),
+            ("*.shops.acme.com", true),
+            ("localhost:9006", true),
+            ("127.0.0.1", true),
+            ("*", true),
+            ("API.Example.com", false),
+            ("api.example.com.", false),
+            ("localhost:09006", false),
+            ("localhost:99999", false),
+        ] {
+            let text = format!("{prefix} : {resource}");
+            assert_eq!(text.parse::<Grant>().is_ok(), ok, "{text}");
+        }
     }
 }
 

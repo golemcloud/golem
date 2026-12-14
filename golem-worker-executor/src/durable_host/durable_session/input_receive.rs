@@ -231,9 +231,14 @@ impl DurableReadWait {
                 && let Some(activity) = self.activity.get()
                 && let Some(wait) = match wake {
                     SourceWaitWake::OnInput => self.runtime.promise(*activity),
-                    SourceWaitWake::Recheck => {
-                        self.runtime.rpc_wait(*activity, self.grace, self.recheck)
-                    }
+                    SourceWaitWake::Recheck => self.runtime.rpc_wait(
+                        *activity,
+                        self.grace,
+                        crate::worker::suspension::RpcWaitResume::After {
+                            resume_after: self.recheck,
+                            target: None,
+                        },
+                    ),
                 }
             {
                 let source = source.take().unwrap();
@@ -362,11 +367,15 @@ impl PrepareInputObservation {
 }
 
 impl<Ctx: WorkerCtx> DurableInputLiveAdmission<Ctx> {
-    pub(super) async fn run(self, accessor: &Accessor<Ctx>) -> wasmtime::Result<()> {
+    pub async fn run_access<T: 'static, D: wasmtime::component::HasData + ?Sized>(
+        self,
+        accessor: &impl crate::durable_host::concurrent::DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> wasmtime::Result<()> {
         let outcome = async {
             loop {
                 let (operation, rejected, park) = accessor.with(|mut access| {
-                    let ctx = access.get().durable_ctx_mut();
+                    let ctx = get_ctx(access.data_mut());
                     (
                         ctx.entity_tool_operation(),
                         ctx.rejects_live_continuation_at_replay_tail()
@@ -391,7 +400,7 @@ impl<Ctx: WorkerCtx> DurableInputLiveAdmission<Ctx> {
                     .await_natural_tail_end(Some(&self.activity))
                     .await?;
                 let (transition, primary) = accessor.with(|mut access| {
-                    let ctx = access.get().durable_ctx_mut();
+                    let ctx = get_ctx(access.data_mut());
                     (
                         ctx.prepare_live_continuation_at_replay_tail(
                             true,
@@ -408,7 +417,7 @@ impl<Ctx: WorkerCtx> DurableInputLiveAdmission<Ctx> {
                     pending,
                     primary,
                     accessor,
-                    DurableWorkerCtxView::durable_ctx_mut,
+                    get_ctx,
                     Some(self.boundary.clone()),
                 )
                 .await?
@@ -427,19 +436,31 @@ impl DurableInputReceiveAdmission {
         self,
         accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     ) -> wasmtime::Result<()> {
+        self.run_access(accessor, accessor.getter()).await
+    }
+
+    pub async fn run_access<
+        U: 'static,
+        D: wasmtime::component::HasData + ?Sized,
+        Ctx: WorkerCtx,
+    >(
+        self,
+        accessor: &impl crate::durable_host::concurrent::DurableAccess<U, D>,
+        get_ctx: fn(&mut U) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> wasmtime::Result<()> {
         let mut result = self.result;
         let admit = async {
             if self.opens_source {
                 loop {
-                    let operation =
-                        accessor.with(|mut access| access.get().entity_tool_operation());
+                    let operation = accessor
+                        .with(|mut access| get_ctx(access.data_mut()).entity_tool_operation());
                     if let Some(operation) = operation {
                         operation
                             .reject_missing_replay_admission(&self.boundary)
                             .await?;
                     }
                     let state = accessor.with(|mut access| {
-                        let ctx = access.get();
+                        let ctx = get_ctx(access.data_mut());
                         if ctx.is_live() {
                             return Ok(None);
                         }
@@ -468,7 +489,7 @@ impl DurableInputReceiveAdmission {
                     };
                     replay.await_natural_tail_end(Some(&activity)).await?;
                     let (transition, primary) = accessor.with(|mut access| {
-                        let ctx = access.get();
+                        let ctx = get_ctx(access.data_mut());
                         (
                             ctx.prepare_live_continuation_at_replay_tail(
                                 true,
@@ -484,7 +505,7 @@ impl DurableInputReceiveAdmission {
                                 pending,
                                 primary,
                                 accessor,
-                                accessor.getter(),
+                                get_ctx,
                                 Some(self.boundary.clone()),
                             )
                             .await?
@@ -495,7 +516,7 @@ impl DurableInputReceiveAdmission {
                 }
             }
             Ok(accessor.with(|mut access| {
-                let ctx = access.get();
+                let ctx = get_ctx(access.data_mut());
                 ReceiveGuard {
                     _live_call: LiveCallPermit::new(ctx.state.live_host_call_counter()),
                     interrupt: Some(ctx.create_interrupt_signal()),

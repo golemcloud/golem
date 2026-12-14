@@ -178,7 +178,7 @@ components:
 - **Deploy required** — run `golem deploy` after adding the plugin configuration
 - Trace context propagates automatically through HTTP routes and RPC calls
 - Use `context::start_span` from `golem_rust::bindings::golem::api::context` for custom spans
-- Plugin can be activated/deactivated per agent with `golem agent activate-plugin` / `golem agent deactivate-plugin`
+- Plugin can be activated/deactivated per agent with `golem agent activate-processor` / `golem agent deactivate-processor`
 
 ## Related Skills
 

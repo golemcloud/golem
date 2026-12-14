@@ -34,9 +34,10 @@ use golem_common::model::card::{
     EnvironmentResourceDefinitionResourcePattern, EnvironmentResourcePattern,
     EnvironmentRetryPolicyResourcePattern, EnvironmentSecuritySchemeResourcePattern,
     EnvironmentToolGrantResourcePattern, EnvironmentToolMiddlewareGrantResourcePattern,
-    FilesystemResourcePattern, KvResourcePattern, NetworkResourcePattern, OplogResourcePattern,
-    PermissionPattern, PlanResourcePattern, RdbmsResourcePattern, RdbmsVerb, SecretResourcePattern,
-    SystemResourcePattern, SystemVerb, ToolResourcePattern,
+    EnvironmentVolumeResourcePattern, FilesystemResourcePattern, KvResourcePattern,
+    NetworkResourcePattern, OplogResourcePattern, PermissionPattern, PlanResourcePattern,
+    RdbmsResourcePattern, RdbmsVerb, SecretResourcePattern, SystemResourcePattern, SystemVerb,
+    ToolResourcePattern,
 };
 
 pub(super) fn account_root_card_record(
@@ -94,8 +95,10 @@ fn add_own_account_grants(grants: &mut Vec<PermissionPattern>, account_email: &A
         },
     );
 
-    // Every account verb except set-plan: the plan decides what the account may use and what
-    // it pays, so only an administrator or the holder of a set-plan permission share changes it.
+    // Every account verb except set-plan and hold-deletion. The plan decides what the account may
+    // use and what it pays, so only an administrator or the holder of a set-plan permission share
+    // changes it. A deletion hold is the claim of another account, such as the billing account,
+    // that the delete must wait for, so the owner does not place one on the own account.
     grants.extend(OWNER_ACCOUNT_VERBS.map(|verb| {
         PermissionPattern::Account(ClassPermissionPattern {
             verb: Some(verb),
@@ -313,6 +316,12 @@ fn add_account_grants(
             recipient: RecipientPattern::Any,
             resource: EnvironmentRetryPolicyResourcePattern::Any,
         }),
+        PermissionPattern::EnvironmentVolume(ClassPermissionPattern {
+            verb: None,
+            owner: environment_owner.clone(),
+            recipient: RecipientPattern::Any,
+            resource: EnvironmentVolumeResourcePattern::Any,
+        }),
         PermissionPattern::EnvironmentSecurityScheme(ClassPermissionPattern {
             verb: None,
             owner: environment_owner.clone(),
@@ -472,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_root_card_allows_every_account_verb_except_set_plan() {
+    fn owner_root_card_allows_every_account_verb_except_set_plan_and_hold_deletion() {
         let owner = AccountEmail::new("owner@example.com");
         let card = root_card(&owner, &[]);
 
@@ -485,6 +494,7 @@ mod tests {
             assert!(allows(&card, &owner, &owner, verb), "{verb:?}");
         }
         assert!(!allows(&card, &owner, &owner, AccountVerb::SetPlan));
+        assert!(!allows(&card, &owner, &owner, AccountVerb::HoldDeletion));
     }
 
     #[test]

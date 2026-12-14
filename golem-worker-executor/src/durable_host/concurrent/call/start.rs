@@ -14,6 +14,7 @@
 
 use super::*;
 use golem_common::model::oplog::ReplayStep;
+use golem_common::model::oplog::payload::public_egress::host_request_to_public_value;
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// Begins a durable call.
     ///
@@ -241,6 +242,8 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         requires_agent_authority: bool,
         invocation_id: Option<DurableInvocationId>,
     ) -> Result<BegunCall<Pair, P, Ctx>, WorkerExecutorError> {
+        ctx.state
+            .check_never_live_admission(&function_type, &Pair::HOST_FUNCTION_NAME)?;
         ctx.state.refuse_on_bootstrap_cursor(format_args!(
             "the accessor call {}",
             Pair::HOST_FUNCTION_NAME
@@ -507,9 +510,16 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             {
                 Some(match check.targets {
                     Ok(targets) => {
+                        let describe_denial = check.describe_denial;
                         crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation(access, &targets)
                             .await?
-                            .map_err(|error| error.to_safe_string())
+                            .map_err(|error| {
+                                let denial = error.to_safe_string();
+                                match describe_denial {
+                                    Some(describe) => describe(denial),
+                                    None => denial,
+                                }
+                            })
                     }
                     Err(denial) => Err(denial),
                 })
@@ -575,6 +585,8 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let observational_owner = execution_scope.observational_owner;
                 let invocation_id = execution_scope.invocation_id;
                 let denial = prepared.claim_options.denial.clone();
+                let function_name = prepared.claim_options.function_name::<Pair>();
+                let custom = prepared.claim_options.custom_function_name.is_some();
                 let request_denied = denial.is_some();
                 let span_activity = if span_observer.is_some() {
                     Some(
@@ -674,7 +686,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                             &oplog,
                             StartHeader {
                                 parent_start_index,
-                                function_name: Pair::HOST_FUNCTION_NAME,
+                                function_name,
                                 invocation_id,
                                 observational_owner,
                                 durable_function_type: function_type,
@@ -705,7 +717,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                         .await;
                         drop(boundary);
                         let result = result?;
-                        if initiation_type == DurableFunctionType::WriteRemote {
+                        if custom {
+                            worker.commit_oplog_and_update_state(CommitLevel::Always).await?;
+                        } else if initiation_type == DurableFunctionType::WriteRemote {
                             worker
                                 .commit_oplog_and_update_state(CommitLevel::DurableOnly)
                                 .await?;
@@ -1289,10 +1303,74 @@ fn with_actual_request(error: WorkerExecutorError, request: HostRequest) -> Work
                 && call.request.is_none()
                 && call.carries_request
             {
-                call.request = request.into_typed_schema_value().ok().map(Box::new);
+                call.request = host_request_to_public_value(request).ok().map(Box::new);
             }
             WorkerExecutorError::UnexpectedOplogEntry { divergence }
         }
         error => error,
     }
+}
+
+#[cfg(test)]
+#[test_r::test]
+fn actual_replay_request_redacts_substitution_metadata() {
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::model::oplog::payload::types::{
+        SecretSubstitution, SecretSubstitutionLocation, SerializableWebsocketReconstructionPolicy,
+    };
+    use golem_common::model::oplog::{
+        HostRequestWebsocketConnect, ReplayDivergence, ReplayHostCall,
+    };
+    use golem_common::schema::SchemaValue;
+    use golem_common::schema::schema_value::SecretOwner;
+
+    let request = HostRequestWebsocketConnect {
+        url: "wss://example.com/socket".into(),
+        headers: None,
+        reconstruction_policy: SerializableWebsocketReconstructionPolicy::ReportConnectionLoss,
+        substitutions: vec![SecretSubstitution {
+            environment_id: EnvironmentId::new(),
+            owner: SecretOwner::Tool {
+                tool_name: "not-public".into(),
+            },
+            secret_id: uuid::Uuid::from_u128(90),
+            path: vec!["github".into(), "u1".into()],
+            revision: 7_u64.try_into().unwrap(),
+            location: SecretSubstitutionLocation::Header("authorization".into()),
+            auth: None,
+            deployment_revision: Some(12_u64.try_into().unwrap()),
+        }],
+    };
+    let error = WorkerExecutorError::UnexpectedOplogEntry {
+        divergence: Box::new(ReplayDivergence {
+            oplog_index: OplogIndex::INITIAL,
+            expected: ReplayStep::described("other call"),
+            actual: ReplayStep::HostCall(ReplayHostCall {
+                function_name: HostFunctionName::WebsocketClientConnect.to_string(),
+                durable_function_type: DurableFunctionType::WriteRemote.into(),
+                parent_start_index: None,
+                invocation_id: None,
+                observational_owner: None,
+                carries_request: true,
+                request: None,
+            }),
+            mismatched: Vec::new(),
+            replay_start: None,
+        }),
+    };
+    let WorkerExecutorError::UnexpectedOplogEntry { divergence } =
+        with_actual_request(error, request.into())
+    else {
+        panic!("expected a replay divergence")
+    };
+    let ReplayStep::HostCall(call) = divergence.actual else {
+        panic!("expected actual host call")
+    };
+    let actual = call.request.unwrap();
+    assert!(
+        matches!(actual.value(), SchemaValue::Record { fields } if fields.len() == 4
+        && fields[0] == SchemaValue::String("wss://example.com/socket".into())
+        && fields[3] == SchemaValue::List { elements: vec![SchemaValue::String("‹secret github.u1 r7›".into())] })
+    );
+    assert!(!format!("{:?}", actual.graph()).contains("SecretSubstitution"));
 }

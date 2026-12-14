@@ -153,9 +153,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             let state = &mut self.state;
             let key = state.invocations.loop_key();
             if state.invocations.is_open(key) {
-                let (invocations, attribution) = (&state.invocations, &state.attribution);
+                // One snapshot of the invocations with a live task group serves every kept
+                // caller, so the check does not scan the task groups once per caller.
+                let running = state.attribution.task_group_keys();
+                let invocations = &state.invocations;
                 state.invocation_callers.keep(key, caller, |kept| {
-                    invocations.is_open(kept) || attribution.has_task_group(kept)
+                    invocations.is_open(kept) || running.contains(&kept)
                 });
             }
         }
@@ -193,30 +196,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let invocation_id = running
             .then(|| self.state.invocations.loop_key().invocation_id())
             .flatten()
-            .map(|key| {
-                let metadata = self.public_state.worker().get_initial_worker_metadata();
-                let owner = if metadata.owner_kind
-                    == golem_common::model::agent::OwnerKind::StandaloneTool
-                {
-                    golem_common::model::InvocationOwner::Tool(
-                        metadata
-                            .standalone_tool
-                            .as_ref()
-                            .ok_or_else(|| {
-                                WorkerExecutorError::runtime(
-                                    "standalone owner is missing its Create identity",
-                                )
-                            })?
-                            .tool_name
-                            .clone(),
-                    )
-                } else {
-                    golem_common::model::InvocationOwner::Agent(self.state.owned_agent_id.agent_id)
-                };
-                Ok::<_, WorkerExecutorError>(golem_common::model::OwnedInvocationId::new(
-                    owner, key,
-                ))
-            })
+            .map(|key| self.public_state.worker().public_invocation_id(key))
             .transpose()?;
         self.state.loop_invocation_state_mut().invocation_id = invocation_id;
         Ok(())
@@ -312,7 +292,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .worker()
                     .get_initial_worker_metadata()
                     .owner_kind
-                    == golem_common::model::agent::OwnerKind::EphemeralExternalTool;
+                    == golem_common::model::agent::OwnerKind::StandaloneTool;
                 CallingCode::Shell {
                     host: (!standalone).then(|| self.self_principal()),
                 }
@@ -365,23 +345,71 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .filter(|index| *index != OplogIndex::NONE))
     }
 
+    /// The anchor that numbers the guest calls of the running code, with the ordinals they take:
+    /// the invocation anchor and the invocation's ordinals. Work of an invocation that closed
+    /// still belongs to that invocation, so in the primary Store it continues the closed
+    /// invocation's numbering, not the numbering of whichever invocation the loop runs at the
+    /// call, which replay does not reproduce.
+    pub(crate) fn numbering_root(&self) -> Option<(OplogIndex, durability::ImportOrdinals)> {
+        if self.entity_parent_start_index().is_none()
+            && let Some((anchor, ordinals)) = self
+                .state
+                .invocations
+                .closed_numbering(self.attribution.resolve())
+        {
+            return Some((anchor, ordinals.clone()));
+        }
+        self.invocation_anchor()
+            .map(|root| (root, self.state.invocation_state().import_ordinals.clone()))
+    }
+
+    /// The anchor of [`Self::numbering_root`]: the invocation that the guest calls of the running
+    /// code record and that replay reads them under.
+    pub(crate) fn numbering_anchor(&self) -> Option<OplogIndex> {
+        self.numbering_root().map(|(anchor, _)| anchor)
+    }
+
     /// The observation of a guest read of a durable stream that this Store makes: the entity body
     /// that encloses it, or, in the primary Store, the agent invocation that makes it.
     pub fn guest_stream_observation(
         &self,
     ) -> golem_common::model::durable_stream::StreamConsumerObservation {
-        let parent_start_index = self.entity_parent_start_index();
         golem_common::model::durable_stream::StreamConsumerObservation::Guest {
-            parent_start_index,
-            invocation: parent_start_index
-                .is_none()
-                .then(|| self.invocation_anchor())
-                .flatten(),
+            parent_start_index: self.entity_parent_start_index(),
+            invocation: self.primary_invocation_anchor(),
         }
     }
 
+    /// The `AgentInvocationStarted` of the agent invocation that code of this Store with no
+    /// enclosing entity `Start` belongs to: its [`Self::numbering_anchor`], so work of an
+    /// invocation that closed names that invocation, not the invocation the loop runs. A guest
+    /// read and a log line record it next to [`Self::entity_parent_start_index`].
+    fn primary_invocation_anchor(&self) -> Option<OplogIndex> {
+        self.entity_parent_start_index()
+            .is_none()
+            .then(|| self.numbering_anchor())
+            .flatten()
+    }
+
+    /// The writer anchor that a log line of this Store records next to
+    /// [`Self::entity_parent_start_index`]: the [`Self::primary_invocation_anchor`] of code that
+    /// runs with an invocation ID, or of work of a closed invocation, which keeps that
+    /// invocation's numbering ([`Self::numbering_root`]) whichever entry the loop focuses. Other
+    /// code, such as a snapshot hook or agent-level work, records none, although its entry keeps
+    /// the start index of the invocation before it.
+    pub(crate) fn log_invocation_anchor(&self) -> Option<OplogIndex> {
+        let closed_writer = self
+            .state
+            .invocations
+            .closed_numbering(self.attribution.resolve())
+            .is_some();
+        (closed_writer || self.current_invocation_id().is_some())
+            .then(|| self.primary_invocation_anchor())
+            .flatten()
+    }
+
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {
-        self.invocation_anchor()
+        self.numbering_anchor()
             .map(|anchor| replay_state::GuestReadOrder { anchor })
     }
 
@@ -397,11 +425,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 durability::UnidentifiedReason::Snapshotting,
             );
         }
-        match self.invocation_anchor() {
-            Some(root) => durability::ImportNumbering::Under {
+        match self.numbering_root() {
+            Some((root, ordinals)) => durability::ImportNumbering::Under {
                 root,
                 anchor: custom_invocation_scope.map_or(root, |scope| scope.owner_start_index),
-                ordinals: self.state.invocation_state().import_ordinals.clone(),
+                ordinals,
             },
             None => durability::ImportNumbering::Unidentified(
                 durability::UnidentifiedReason::OutsideInvocation,
@@ -427,12 +455,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         if observed_by_custom_invocation {
             return Ok(None);
         }
-        let Some(root) = self.invocation_anchor() else {
+        let Some((root, ordinals)) = self.numbering_root() else {
             return Ok(None);
         };
         Ok(self
             .guest_imports
-            .store_holding_call_identity(root, &self.state.invocation_state().import_ordinals)?
+            .store_holding_call_identity(root, &ordinals)?
             .invocation_id())
     }
 

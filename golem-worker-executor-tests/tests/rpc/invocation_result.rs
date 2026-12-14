@@ -1070,6 +1070,7 @@ async fn session_delete_preserves_the_early_result_and_its_terminal_after_restar
                 slot: None,
                 expected_method: "cancellation_output".into(),
                 route_scope: route.into(),
+                caller: Some(executor.requester().into()),
             }),
             ..Default::default()
         })
@@ -1299,6 +1300,7 @@ async fn a_retained_input_slot_rejects_appends_after_drain_or_existing_slot_dele
                         slot: Some("input".into()),
                         expected_method: "retain_input".into(),
                         route_scope: route.into(),
+                        caller: Some(executor.requester().into()),
                     }),
                     ..Default::default()
                 })

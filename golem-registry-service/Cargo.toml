@@ -75,6 +75,7 @@ sanitize-filename = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true, features = [
     "runtime-tokio",
@@ -118,6 +119,7 @@ figment = { workspace = true, features = ["test"] }
 futures = { workspace = true }
 golem-worker-executor-test-utils = { workspace = true }
 http-body-util = { workspace = true }
+libsqlite3-sys = { workspace = true }
 poem = { workspace = true, features = ["rustls"] }
 tar = { workspace = true }
 testcontainers = { workspace = true }

@@ -1,0 +1,18 @@
+manifestVersion: 2.0.0
+app: benchmark-agent-go
+
+includes:
+- ../../golem-test-components-common.yaml
+
+components:
+  benchmark:agent-go:
+    dir: module
+    templates: go
+    customCommands:
+      copy:
+      - command: cp ../golem-temp/agents/benchmark_agent_go.wasm ../../../benchmark_agent_go.wasm
+
+environments:
+  local:
+    server: local
+    componentPresets: release

@@ -28,9 +28,6 @@ before (value) {}
                 oplog::OwnerKind::ComponentAgent => {
                     golem_common::model::agent::OwnerKind::ComponentAgent
                 }
-                oplog::OwnerKind::EphemeralExternalTool => {
-                    golem_common::model::agent::OwnerKind::EphemeralExternalTool
-                }
                 oplog::OwnerKind::OplogProcessor => {
                     golem_common::model::agent::OwnerKind::OplogProcessor
                 }
@@ -197,8 +194,9 @@ before (value) {}
     RecoverySucceeded { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
     } }
-    Interrupted { record (ts) {
-        timestamp: timestamp_from_datetime(ts.timestamp),
+    Interrupted { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        requester: optional_requester_from_wit(params.requester.as_deref())?,
     } }
     Exited { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
@@ -323,7 +321,12 @@ before (value) {}
     } }
     Log { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
-        parent_start_index: None,
+        parent_start_index: params
+        .parent_start_index
+        .map(golem_common::base_model::OplogIndex::from_u64),
+        invocation: params
+        .invocation
+        .map(golem_common::base_model::OplogIndex::from_u64),
         level: params.level.into(),
         context: params.context,
         message: params.message,
@@ -335,20 +338,23 @@ before (value) {}
     Restart { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
     } }
-    Resumed { record (ts) {
-        timestamp: timestamp_from_datetime(ts.timestamp),
+    Resumed { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        requester: optional_requester_from_wit(params.requester.as_deref())?,
     } }
     ActivatePlugin { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         installation_id: golem_common::base_model::component::PluginInstallationId(
             uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
+        requester: Box::new(requester_from_wit(&params.requester)?),
     } }
     DeactivatePlugin { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         installation_id: golem_common::base_model::component::PluginInstallationId(
             uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
+        requester: Box::new(requester_from_wit(&params.requester)?),
     } }
     Revert { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -356,10 +362,16 @@ before (value) {}
             start: golem_common::model::OplogIndex::from_u64(params.dropped_region.start),
             end: golem_common::model::OplogIndex::from_u64(params.dropped_region.end),
         },
+        restored_revision: params
+        .restored_revision
+        .try_into()
+        .map_err(|e: String| e)?,
+        requester: Box::new(requester_from_wit(&params.requester)?),
     } }
     CancelPendingInvocation { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        requester: optional_requester_from_wit(params.requester.as_deref())?,
     } }
     BeginRemoteTransaction { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -559,6 +571,36 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         mapping: serde_json::from_slice(&params.mapping).map_err(|error| error.to_string())?,
     } }
+    RpcWaiterRegistered { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        waiter_agent_id: golem_common::model::AgentId::from(params.waiter_agent_id),
+        waiter_environment_id: EnvironmentId::from(uuid::Uuid::from_u64_pair(
+            params.waiter_environment_id.uuid.high_bits,
+            params.waiter_environment_id.uuid.low_bits,
+        )),
+        waiter_fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from(params.waiter_fingerprint)),
+    } }
+    RpcWaitersWoken { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+    } }
+    PeriodicSnapshotRejections { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from_u64_pair(
+            params.fingerprint.high_bits,
+            params.fingerprint.low_bits,
+        )),
+        indexes: params.indexes.into_iter().map(golem_common::base_model::OplogIndex::from_u64).collect(),
+    } }
+    SimulatedCrash { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        requester: Box::new(requester_from_wit(&params.requester)?),
+    } }
+    ResumeRequested { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        requester: Box::new(requester_from_wit(&params.requester)?),
+    } }
 });
 
 golem_common::oplog_entry_metadata!(generate_entry_conversion;
@@ -598,9 +640,6 @@ before (value) {}
                         owner_kind: match owner_kind {
                             golem_common::model::agent::OwnerKind::ComponentAgent => {
                                 oplog::OwnerKind::ComponentAgent
-                            }
-                            golem_common::model::agent::OwnerKind::EphemeralExternalTool => {
-                                oplog::OwnerKind::EphemeralExternalTool
                             }
                             golem_common::model::agent::OwnerKind::OplogProcessor => {
                                 oplog::OwnerKind::OplogProcessor
@@ -725,7 +764,10 @@ before (value) {}
         retrying_start_index: retrying_start_index.map(Into::into),
     } }
     RecoverySucceeded { override (M::RecoverySucceeded { timestamp }) => Ok(Self::RecoverySucceeded(timestamp.into())) }
-    Interrupted { override (M::Interrupted { timestamp }) => Ok(Self::Interrupted(timestamp.into())) }
+    Interrupted { record () => RawInterruptedParameters {
+        timestamp: timestamp.into(),
+        requester: optional_requester_to_wit(&requester)?,
+    } }
     Exited { override (M::Exited { timestamp }) => Ok(Self::Exited(timestamp.into())) }
     PendingAgentInvocation { record () => RawPendingAgentInvocationParameters {
         timestamp: timestamp.into(),
@@ -800,33 +842,43 @@ before (value) {}
             owner: resource_type_id.owner,
         },
     } }
-    Log { record (parent_start_index) => LogParameters {
+    Log { record () => RawLogParameters {
         timestamp: timestamp.into(),
+        parent_start_index: parent_start_index.map(|i| i.into()),
+        invocation: invocation.map(|i| i.into()),
         level: level.into(),
         context: context,
         message: message,
         trace_context: trace_context.map(log_trace_context_to_wit),
     } }
     Restart { override (M::Restart { timestamp }) => Ok(Self::Restart(timestamp.into())) }
-    Resumed { override (M::Resumed { timestamp }) => Ok(Self::Resumed(timestamp.into())) }
+    Resumed { record () => RawResumedParameters {
+        timestamp: timestamp.into(),
+        requester: optional_requester_to_wit(&requester)?,
+    } }
     ActivatePlugin { record () => RawActivatePluginParameters {
         timestamp: timestamp.into(),
         installation_id: installation_id.into(),
+        requester: requester_to_wit(&requester)?,
     } }
     DeactivatePlugin { record () => RawDeactivatePluginParameters {
         timestamp: timestamp.into(),
         installation_id: installation_id.into(),
+        requester: requester_to_wit(&requester)?,
     } }
-    Revert { record () => RevertParameters {
+    Revert { record () => RawRevertParameters {
         timestamp: timestamp.into(),
         dropped_region: oplog::OplogRegion {
             start: dropped_region.start.into(),
             end: dropped_region.end.into(),
         },
+        restored_revision: restored_revision.get(),
+        requester: requester_to_wit(&requester)?,
     } }
-    CancelPendingInvocation { record () => CancelPendingInvocationParameters {
+    CancelPendingInvocation { record () => RawCancelPendingInvocationParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
+        requester: optional_requester_to_wit(&requester)?,
     } }
     BeginRemoteTransaction { record () => RawBeginRemoteTransactionParameters {
         timestamp: timestamp.into(),
@@ -1024,5 +1076,29 @@ before (value) {}
     SecretStandInCreated { record () => RawSecretStandInCreatedParameters {
         timestamp: timestamp.into(),
         mapping: serde_json::to_vec(&mapping).map_err(|error| error.to_string())?,
+    } }
+    RpcWaiterRegistered { record () => RpcWaiterRegisteredParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        waiter_agent_id: waiter_agent_id.into(),
+        waiter_environment_id: waiter_environment_id.into(),
+        waiter_fingerprint: waiter_fingerprint.0.into(),
+    } }
+    RpcWaitersWoken { record () => RpcWaitersWokenParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+    } }
+    PeriodicSnapshotRejections { record () => RawPeriodicSnapshotRejectionsParameters {
+        timestamp: timestamp.into(),
+        fingerprint: fingerprint.0.into(),
+        indexes: indexes.into_iter().map(Into::into).collect(),
+    } }
+    SimulatedCrash { record () => RawSimulatedCrashParameters {
+        timestamp: timestamp.into(),
+        requester: requester_to_wit(&requester)?,
+    } }
+    ResumeRequested { record () => RawResumeRequestedParameters {
+        timestamp: timestamp.into(),
+        requester: requester_to_wit(&requester)?,
     } }
 });

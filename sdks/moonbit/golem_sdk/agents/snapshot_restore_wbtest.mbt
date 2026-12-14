@@ -4,6 +4,24 @@ priv struct RestoreTestAgent {
 }
 
 ///|
+test "discovery rejects incomplete registration without trapping initialization" {
+  defer state.declaration_errors.clear()
+  register_declaration_error(
+    "BadAgent",
+    @common.AgentError::InvalidInput("config settings.limit: invalid default"),
+  )
+  try get_all_registered_agents() catch {
+    @common.AgentError::InvalidInput(message) => {
+      assert_true(message.contains("BadAgent"))
+      assert_true(message.contains("settings.limit"))
+    }
+    other => fail(repr(other))
+  } noraise {
+    _ => fail("discovery must not return a partial agent list")
+  }
+}
+
+///|
 impl RawAgent for RestoreTestAgent with fn invoke(
   _self,
   _method_name,

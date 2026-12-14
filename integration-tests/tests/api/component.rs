@@ -27,10 +27,10 @@ use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
     AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentDto, ComponentName,
-    ComponentUpdate, PluginInstallation, PluginInstallationAction, PluginInstallationUpdate,
-    PluginPriority, PluginUninstallation,
+    ComponentUpdate, PluginGrantSource, PluginInstallation, PluginInstallationAction,
+    PluginInstallationSource, PluginInstallationUpdate, PluginPriority, PluginUninstallation,
 };
-use golem_common::model::component_metadata::AgentTypeProvisionConfig;
+use golem_common::model::component_metadata::{AgentTypeProvisionConfig, ConfigBindingSource};
 use golem_common::model::environment::Environment;
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantCreation;
 use golem_common::model::plugin_registration::{
@@ -51,7 +51,7 @@ use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
 use integration_tests::api_error::{assert_api_error, assert_api_status};
-use integration_tests::registry::{ManualDeployEnv, config_entry, grpc_registry};
+use integration_tests::registry::{ManualDeployEnv, config_binding, config_entry, grpc_registry};
 use pretty_assertions::{assert_eq, assert_ne};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -365,7 +365,10 @@ fn config_values(component: &ComponentDto, agent: &str) -> Vec<(Vec<String>, Sch
         .map(|config| config.config.as_slice())
         .unwrap_or_default()
         .iter()
-        .map(|e| (e.path.clone(), e.value.value().clone()))
+        .map(|binding| {
+            let ConfigBindingSource::Static(value) = &binding.value_source;
+            (binding.path.clone(), value.value().clone())
+        })
         .collect()
 }
 
@@ -621,8 +624,8 @@ async fn update_config_vars(deps: &EnvBasedTestDependencies) -> anyhow::Result<(
                 AgentTypeName("CounterAgent".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     config: Some(vec![
-                        config_entry(&["var1"], json!("value11")),
-                        config_entry(&["var2"], json!("value2")),
+                        config_binding(&["var1"], json!("value11")),
+                        config_binding(&["var2"], json!("value2")),
                     ]),
                     ..Default::default()
                 },
@@ -1022,6 +1025,7 @@ async fn create_component_with_plugins_and_update_installations(
                         plugin_updates: vec![PluginInstallationAction::Update(
                             PluginInstallationUpdate {
                                 installation_name: installed_plugin.installation_name.clone(),
+                                refresh_component: false,
                                 new_priority: Some(PluginPriority(1)),
                                 new_parameters: None,
                             },
@@ -1132,7 +1136,9 @@ async fn update_component_with_plugin(deps: &EnvBasedTestDependencies) -> anyhow
                         plugin_updates: vec![PluginInstallationAction::Install(
                             PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: oplog_plugin_grant.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: oplog_plugin_grant.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: plugin_parameters.clone(),
                             },
@@ -1283,7 +1289,6 @@ async fn list_agent_types(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
             &ComponentCreation {
                 package_metadata: None,
                 component_name: ComponentName("it:agent-counters".to_string()),
-                config_schema: Default::default(),
                 component_provision_config: Default::default(),
                 agent_types: vec![agent_type_schema.clone()],
                 agent_type_provision_configs: BTreeMap::from([(
@@ -1348,7 +1353,6 @@ fn duplicate_plugin_creation(
     ComponentCreation {
         package_metadata: None,
         component_name: ComponentName(name.to_string()),
-        config_schema: Default::default(),
         component_provision_config: Default::default(),
         agent_types: Vec::new(),
         agent_type_provision_configs: BTreeMap::from([(
@@ -1445,13 +1449,17 @@ async fn create_component_with_duplicate_plugin_priorities_fails(
                 vec![
                     PluginInstallation {
                         installation_name: "processor".to_string(),
-                        environment_plugin_grant_id: grant_1.id,
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant_1.id,
+                        }),
                         priority: PluginPriority(0),
                         parameters: BTreeMap::new(),
                     },
                     PluginInstallation {
                         installation_name: "other-processor".to_string(),
-                        environment_plugin_grant_id: grant_2.id,
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant_2.id,
+                        }),
                         priority: PluginPriority(0),
                         parameters: BTreeMap::new(),
                     },
@@ -1523,13 +1531,17 @@ async fn create_component_with_duplicate_plugin_installation_names_fails(
                 vec![
                     PluginInstallation {
                         installation_name: "processor".to_string(),
-                        environment_plugin_grant_id: grant.id,
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant.id,
+                        }),
                         priority: PluginPriority(0),
                         parameters: BTreeMap::new(),
                     },
                     PluginInstallation {
                         installation_name: "processor".to_string(),
-                        environment_plugin_grant_id: grant.id,
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant.id,
+                        }),
                         priority: PluginPriority(1),
                         parameters: BTreeMap::new(),
                     },
@@ -1634,13 +1646,17 @@ async fn update_component_with_duplicate_plugin_priorities_fails(
                         plugin_updates: vec![
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant_1.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant_1.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "other-processor".to_string(),
-                                environment_plugin_grant_id: grant_2.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant_2.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
@@ -1716,13 +1732,17 @@ async fn update_component_with_duplicate_plugin_installation_names_fails(
                         plugin_updates: vec![
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant.id,
+                                }),
                                 priority: PluginPriority(1),
                                 parameters: BTreeMap::new(),
                             }),
@@ -1839,8 +1859,8 @@ async fn add_new_agent_config_entry_during_update(
             AgentTypeName("ConfigAgent".to_string()),
             AgentTypeProvisionConfigUpdate {
                 config: Some(vec![
-                    config_entry(&["foo"], json!(2)),
-                    config_entry(&["bar"], json!("value")),
+                    config_binding(&["foo"], json!(2)),
+                    config_binding(&["bar"], json!("value")),
                 ]),
                 ..Default::default()
             },
@@ -1876,8 +1896,8 @@ async fn updating_agent_with_invalid_config_entry_fails_with_409(
                 AgentTypeName("ConfigAgent".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     config: Some(vec![
-                        config_entry(&["foo"], json!(2)),
-                        config_entry(&["bar"], json!(1)),
+                        config_binding(&["foo"], json!(2)),
+                        config_binding(&["bar"], json!(1)),
                     ]),
                     ..Default::default()
                 },

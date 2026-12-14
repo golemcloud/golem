@@ -79,12 +79,14 @@ fn sample() -> (PackageConfig, BTreeMap<String, Vec<u8>>) {
                     }],
                     tool_middlewares: vec![],
                 },
-                config_schema: Default::default(),
                 provision: PackageProvision {
                     config: json!({"setting": name}),
                     ..Default::default()
                 },
-                agents: Default::default(),
+                agents: BTreeMap::from([(
+                    AgentTypeName(format!("{name}Agent")),
+                    PackageProvision::default(),
+                )]),
                 tools: Default::default(),
                 tool_middlewares: Default::default(),
             },
@@ -216,11 +218,9 @@ fn package_rejects_blank_calls_and_provisions_for_unexported_agents() {
 #[test]
 async fn expansion_rejects_duplicate_exported_agent_types_with_both_packages_named() {
     let (mut spec, blobs) = sample();
-    assert!(
-        spec.components
-            .values()
-            .all(|component| component.agents.is_empty())
-    );
+    for component in spec.components.values_mut() {
+        component.agents.clear();
+    }
     let mut effects = MemoryEffects::default();
     let mut pins = Pins::new();
     for name in ["first-package", "second-package"] {
@@ -495,15 +495,17 @@ fn refuses_secret_paths_in_typed_defaults() {
     use golem_common::schema::schema_type::SecretSpec;
     let (mut config, layers) = sample();
     let component = config.components.values_mut().next().unwrap();
-    component.config_schema.declarations.extend([
+    component.metadata.agent_types[0].config.extend([
         AgentConfigDeclarationSchema {
             source: AgentConfigSource::Secret,
             path: vec!["nested".into(), "credential".into()],
+            default_value: None,
             value_type: SchemaType::string(),
         },
         AgentConfigDeclarationSchema {
             source: AgentConfigSource::Local,
             path: vec!["nested".into(), "records".into()],
+            default_value: None,
             value_type: SchemaType::list(SchemaType::record_from_fields([(
                 "credential",
                 SchemaType::secret(SecretSpec::default()),
@@ -514,13 +516,16 @@ fn refuses_secret_paths_in_typed_defaults() {
         json!({"nested":{"credential":"private-key"}}),
         json!({"nested":{"records":[{"credential":"private-key"}]}}),
     ] {
-        config
-            .components
-            .values_mut()
-            .next()
-            .unwrap()
-            .provision
-            .config = value;
+        let component = config.components.values_mut().next().unwrap();
+        component.provision.config = value.clone();
+        component.agents.values_mut().next().unwrap().config = json!({});
+        let error = format!("{:#}", pack(&config, &layers).unwrap_err());
+        assert!(error.contains("secret"), "{error}");
+        assert!(!error.contains("private-key"), "{error}");
+
+        let component = config.components.values_mut().next().unwrap();
+        component.provision.config = json!({});
+        component.agents.values_mut().next().unwrap().config = value;
         let error = format!("{:#}", pack(&config, &layers).unwrap_err());
         assert!(error.contains("secret"), "{error}");
         assert!(!error.contains("private-key"), "{error}");
@@ -530,7 +535,10 @@ fn refuses_secret_paths_in_typed_defaults() {
         .values_mut()
         .next()
         .unwrap()
-        .provision
+        .agents
+        .values_mut()
+        .next()
+        .unwrap()
         .config = json!({"nested":{"records":[]}});
     assert!(pack(&config, &layers).is_ok());
 }
@@ -546,6 +554,7 @@ fn only_the_matching_union_branch_contributes_file_defaults() {
     let declaration = AgentConfigDeclarationSchema {
         source: AgentConfigSource::Local,
         path: vec!["input".into()],
+        default_value: None,
         value_type: SchemaType::union(UnionSpec {
             branches: [("file", file), ("text", SchemaType::string())]
                 .into_iter()
@@ -591,12 +600,12 @@ fn rejects_secret_defaults_only_in_the_selected_union_branch() {
 
     let (mut config, layers) = sample();
     let component = config.components.values_mut().next().unwrap();
-    component
-        .config_schema
-        .declarations
+    component.metadata.agent_types[0]
+        .config
         .push(AgentConfigDeclarationSchema {
             source: AgentConfigSource::Local,
             path: vec!["input".into()],
+            default_value: None,
             value_type: SchemaType::union(UnionSpec {
                 branches: [
                     ("public", SchemaType::string()),
@@ -624,7 +633,10 @@ fn rejects_secret_defaults_only_in_the_selected_union_branch() {
             .values_mut()
             .next()
             .unwrap()
-            .provision
+            .agents
+            .values_mut()
+            .next()
+            .unwrap()
             .config = json!({"input": {"kind": kind, "value": "ordinary text"}});
         match pack(&config, &layers) {
             Ok(_) => assert!(accepted, "accepted a secret default"),
@@ -909,4 +921,32 @@ fn refuses_duplicate_middleware_exports_even_without_provisions() {
     assert!(
         matches!(result, Err(error) if error.to_string().contains("Duplicate tool middleware name or alias example-middleware"))
     );
+}
+
+#[test]
+fn plugin_installation_names_exactly_one_kind_of_source() {
+    let installation =
+        |value: serde_json::Value| -> PluginInstallation { serde_json::from_value(value).unwrap() };
+    let granted = installation(json!({"installationName": "a", "name": "p", "version": "1"}));
+    assert!(matches!(
+        granted.source().unwrap(),
+        PluginSource::Grant {
+            account: None,
+            name: "p",
+            version: "1"
+        }
+    ));
+    let component = installation(json!({"installationName": "a", "component": "pkg:p"}));
+    assert!(matches!(
+        component.source().unwrap(),
+        PluginSource::Component(name) if name.0 == "pkg:p"
+    ));
+    for invalid in [
+        json!({"installationName": "a"}),
+        json!({"installationName": "a", "name": "p"}),
+        json!({"installationName": "a", "component": "pkg:p", "name": "p", "version": "1"}),
+        json!({"installationName": "a", "component": "pkg:p", "account": "x"}),
+    ] {
+        assert!(installation(invalid).source().is_err());
+    }
 }

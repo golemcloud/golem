@@ -152,6 +152,16 @@ pub trait Rpc: Send + Sync {
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError>;
 
+    /// Wakes `waiter`, which registered to wait on an invocation whose completion was just
+    /// published. A hint only: the executor that owns the waiter activates it when it is
+    /// suspended or on its way to a suspension, and leaves every other agent alone. Never creates
+    /// an agent and never reaches another incarnation. A waiter that no longer exists is not an
+    /// error.
+    async fn wake_waiter(
+        &self,
+        waiter: &crate::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), WorkerExecutorError>;
+
     /// Routes acceptance to the target executor, which commits the invocation and deadline in
     /// the expected incarnation's oplog without running guest code, then registers its wake.
     /// The scheduler stores only the wake, not a second invocation payload. `self_agent_id` is
@@ -497,6 +507,9 @@ impl From<WorkerExecutorError> for RpcError {
             },
             WorkerExecutorError::ComponentNotFound { component_id } => RpcError::NotFound {
                 details: format!("Component {component_id} not found"),
+            },
+            error @ WorkerExecutorError::AgentNeverLive { .. } => RpcError::Denied {
+                details: error.to_string(),
             },
             WorkerExecutorError::InvalidAccount => RpcError::Denied {
                 details: "Invalid account".to_string(),

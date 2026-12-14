@@ -35,6 +35,7 @@ use crate::model::oplog::{
     HostRequestEntityInvocation, HostStreamKind, OplogEntry, OplogPayload, PayloadId,
     RawSnapshotData, StandaloneToolInvocation, UpdateDescription,
 };
+use crate::model::regions::OplogRegion;
 use crate::model::tool::{
     CompiledToolBinding, ToolActivationSnapshot, ToolBindingOwner, ToolFilesystemAccess,
     ToolProvisionConfig, ToolRegistration, ToolSource,
@@ -266,6 +267,7 @@ fn tool_call_request(caller: Caller) -> HostRequest {
             position: 0,
         },
         authority_wallet: Vec::new(),
+        env_overlay: Default::default(),
     };
     HostRequest::EntityInvocation(HostRequestEntityInvocation {
         metadata: desert_rust::serialize_to_byte_vec(&metadata).unwrap(),
@@ -450,6 +452,7 @@ fn every_kind_of_invocation_loses_the_users_claims() {
             activation: Box::new(tool_activation()),
             caller: sample_caller(),
             scope_card: None,
+            env_overlay: Default::default(),
         },
         StoredAgentInvocationPayload::LoadSnapshot {
             snapshot: RawSnapshotData {
@@ -551,6 +554,83 @@ fn an_update_requester_reaches_a_processor_without_the_users_claims() {
 }
 
 #[test]
+fn a_control_requester_reaches_a_processor_without_the_users_claims() {
+    let timestamp = Timestamp::now_utc().rounded();
+    let requester = Box::new(sample_caller());
+    let installation_id = PluginInstallationId(Uuid::from_u128(0x77));
+    let entries = [
+        OplogEntry::Interrupted {
+            timestamp,
+            requester: Some(requester.clone()),
+        },
+        OplogEntry::Resumed {
+            timestamp,
+            requester: Some(requester.clone()),
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp,
+            invocation_id: InvocationId::new(),
+            requester: Some(requester.clone()),
+        },
+        OplogEntry::SimulatedCrash {
+            timestamp,
+            requester: requester.clone(),
+        },
+        OplogEntry::ResumeRequested {
+            timestamp,
+            requester: requester.clone(),
+        },
+        OplogEntry::Revert {
+            timestamp,
+            dropped_region: OplogRegion {
+                start: OplogIndex::from_u64(2),
+                end: OplogIndex::from_u64(3),
+            },
+            restored_revision: ComponentRevision::new(4).unwrap(),
+            requester: requester.clone(),
+        },
+        OplogEntry::ActivatePlugin {
+            timestamp,
+            installation_id,
+            requester: requester.clone(),
+        },
+        OplogEntry::DeactivatePlugin {
+            timestamp,
+            installation_id,
+            requester,
+        },
+    ];
+    for entry in entries {
+        assert!(holds_claims(&entry));
+
+        let received = entry.for_oplog_processor().unwrap();
+
+        assert!(!holds_claims(&received), "{received:?}");
+        let (OplogEntry::Interrupted {
+            requester: Some(requester),
+            ..
+        }
+        | OplogEntry::Resumed {
+            requester: Some(requester),
+            ..
+        }
+        | OplogEntry::CancelPendingInvocation {
+            requester: Some(requester),
+            ..
+        }
+        | OplogEntry::SimulatedCrash { requester, .. }
+        | OplogEntry::ResumeRequested { requester, .. }
+        | OplogEntry::Revert { requester, .. }
+        | OplogEntry::ActivatePlugin { requester, .. }
+        | OplogEntry::DeactivatePlugin { requester, .. }) = &received
+        else {
+            panic!("expected a control record, got {received:?}")
+        };
+        assert_same_record(requester, &sample_caller_without_claims());
+    }
+}
+
+#[test]
 fn a_processor_never_receives_the_delivery_state_of_a_processor_installation() {
     let timestamp = Timestamp::now_utc().rounded();
     let checkpoint = |delivery| OplogEntry::OplogProcessorCheckpoint {
@@ -649,13 +729,13 @@ fn pinned_processor(grant: u128, marker: &[u8]) -> InstalledPlugin {
     InstalledPlugin {
         installation_id: Uuid::from_u128(grant).into(),
         installation_name: format!("processor-{grant}"),
-        environment_plugin_grant_id: Uuid::from_u128(grant).into(),
+        environment_plugin_grant_id: Some(Uuid::from_u128(grant).into()),
         priority: PluginPriority(0),
         parameters: BTreeMap::from([(
             "target".to_string(),
             String::from_utf8(marker.to_vec()).unwrap(),
         )]),
-        plugin_registration_id: Uuid::from_u128(0x100).into(),
+        plugin_registration_id: Some(Uuid::from_u128(0x100).into()),
         plugin_name: "processor".to_string(),
         plugin_version: "1.0.0".to_string(),
         oplog_processor_component_id: Some(Uuid::from_u128(0x101).into()),
@@ -773,6 +853,7 @@ fn a_standalone_tool_reaches_a_processor_without_its_pinned_installation_paramet
             activation: Box::new(pinned_activation()),
             caller: Caller::entry(account_principal()),
             scope_card: None,
+            env_overlay: Default::default(),
         },
     ));
 
@@ -881,6 +962,7 @@ fn every_carrier_of_a_tool_activation_reaches_a_processor_without_its_pinned_ins
         activation: Box::new(activation.clone()),
         caller: Caller::entry(account_principal()),
         scope_card: None,
+        env_overlay: Default::default(),
     };
     let frame = |payload| OplogEntry::HostStreamFrame {
         timestamp: Timestamp::now_utc().rounded(),

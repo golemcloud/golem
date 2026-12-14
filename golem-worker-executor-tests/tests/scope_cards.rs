@@ -44,7 +44,9 @@ use golem_common::model::card::{
     PolymorphicPermissionPattern, StoredCard, parse_permission_fields,
     parse_polymorphic_permission,
 };
-use golem_common::model::component::{AgentTypeProvisionConfigCreation, ComponentDto, ComponentId};
+use golem_common::model::component::{
+    AgentTypeProvisionConfigCreation, ComponentDto, ComponentId, ComponentRevision,
+};
 use golem_common::model::entity::{
     AgentEntity, ExecutableTarget, FilesystemCapability, ToolMiddlewareName,
 };
@@ -57,7 +59,8 @@ use golem_common::model::oplog::{
     HostResponseGolemRpcCreate, HostResponseKVUnit, HostResponseP3FileSystemStat,
     HostResponseP3FileSystemWriteAdmission, HostResponseP3SocketsTcpConnect,
     HostResponsePermissionCheck, HostResponseSecretRevealed, OplogEntry, OplogIndex,
-    PublicOplogEntry, PublicOplogEntryWithIndex, PublicQueuedCardEvent,
+    PublicAgentInvocationResult, PublicOplogEntry, PublicOplogEntryWithIndex,
+    PublicQueuedCardEvent,
 };
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
@@ -75,8 +78,8 @@ use golem_test_framework::components::rdb::docker_ignite::DockerIgniteRdb;
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::{
-    CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, WorkerLogEventStream, assert_pending_for,
-    poll_until, within,
+    CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, UpdateCounts, WorkerLogEventStream,
+    assert_pending_for, poll_until, within,
 };
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::durable_host::{
@@ -88,13 +91,18 @@ use golem_worker_executor::services::card::{
 };
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::oplog::OplogOps;
+use golem_worker_executor::services::oplog::retention::OplogRetention;
+use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
+use golem_worker_executor::storage::keyvalue::fault_injecting::{
+    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
 use golem_worker_executor::workerctx::WorkerCtx;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
     AgentInitializationEnqueueGateHandle, LastUniqueId, PrecompiledComponent, Teardown,
     TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    assert_worker_error, initial_card, registry_test_card, start_with_overrides,
-    take_agent_oplog_over_at_epoch,
+    assert_worker_error, force_oplog_retained_start, initial_card, registry_test_card,
+    start_with_overrides, take_agent_oplog_over_at_epoch,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -114,6 +122,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_update_v2")]
     PrecompiledComponent
 );
 inherit_test_dep!(
@@ -6141,7 +6153,10 @@ async fn guest_oplog_search_stops_at_the_granted_window(
         .without_default_host_permissions("GolemHostApi")
         .grant(
             "GolemHostApi",
-            parse_grants(&["oplog(?env/*/*) @ * : read : start=1:end=100"]),
+            parse_grants(&[
+                "oplog(?env/*/*) @ * : read : start=1:end=100",
+                "oplog(?env/*/*) @ * : read : start=51:end=150",
+            ]),
         )
         .store()
         .await?;
@@ -6155,6 +6170,7 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     for index in (tip + 1)..=101 {
         let entry = OplogEntry::Log {
             timestamp: golem_common::model::Timestamp::now_utc(),
+            invocation: None,
             parent_start_index: None,
             level: golem_common::model::oplog::LogLevel::Stderr,
             context: String::new(),
@@ -6194,7 +6210,8 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     // reads the oplog to catch up its invocation-result index) cannot count as a search read.
     let executor = executor.restart(Teardown::Shutdown).await?;
 
-    let reads = executor.oplog_service_call_count(&target.agent_id(), "service_read_exact");
+    let window = (OplogIndex::INITIAL, 100);
+    let reads = executor.oplog_service_reads(&target.agent_id()).len();
     let found = executor
         .invoke_and_await_typed::<Result<Option<Vec<u64>>, String>>(
             &component,
@@ -6206,8 +6223,8 @@ async fn guest_oplog_search_stops_at_the_granted_window(
         .map_err(anyhow::Error::msg)?;
     assert_eq!(found, Some(vec![100]));
     assert_eq!(
-        executor.oplog_service_call_count(&target.agent_id(), "service_read_exact"),
-        reads + 1
+        executor.oplog_service_reads(&target.agent_id())[reads..],
+        [window]
     );
 
     // Lose the End after scanning an empty window, so the executor must scan again on repair.
@@ -6226,8 +6243,8 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     .await?;
     assert_eq!(empty, Ok(Some(vec![])));
     assert_eq!(
-        executor.oplog_service_call_count(&target.agent_id(), "service_read_exact"),
-        reads + 3
+        executor.oplog_service_reads(&target.agent_id())[reads..],
+        [window; 3]
     );
 
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
@@ -6254,8 +6271,8 @@ async fn guest_oplog_search_stops_at_the_granted_window(
         .await?;
     assert_eq!(denied, Err("OplogReadError::PermissionDenied".to_string()));
     assert_eq!(
-        executor.oplog_service_call_count(&target.agent_id(), "service_read_exact"),
-        0
+        executor.oplog_service_reads(&target.agent_id()),
+        Vec::<(OplogIndex, u64)>::new()
     );
 
     let new_search = executor
@@ -6267,6 +6284,949 @@ async fn guest_oplog_search_stops_at_the_granted_window(
         )
         .await?;
     assert_eq!(new_search, Ok(Some(vec![100])));
+    assert_eq!(executor.oplog_service_reads(&target.agent_id()), [window]);
+
+    let read = executor
+        .invoke_and_await_typed::<Result<Option<u64>, String>>(
+            &component,
+            &agent,
+            "read_oplog_batch_size",
+            data_value!(target.agent_id(), 1u64),
+        )
+        .await?;
+    assert_eq!(read, Ok(Some(100)));
+    assert_eq!(
+        executor.oplog_service_reads(&target.agent_id()),
+        [window, window]
+    );
+
+    // The oplog starts at index 1, so a read from 0 reads the same window as a read from 1, and
+    // the grant check of its batch covers exactly that window.
+    let from_zero = executor
+        .invoke_and_await_typed::<Result<Option<u64>, String>>(
+            &component,
+            &agent,
+            "read_oplog_batch_size",
+            data_value!(target.agent_id(), 0u64),
+        )
+        .await?;
+    assert_eq!(from_zero, Ok(Some(100)));
+    assert_eq!(
+        executor.oplog_service_reads(&target.agent_id()),
+        [window; 3]
+    );
+
+    // A read from a later index takes the component revision at its start from the status of
+    // the agent, so it reads no entry before its start.
+    let tip = executor.get_oplog_last_index(&target).await?;
+    let reads = executor.oplog_service_reads(&target.agent_id()).len();
+    let later = executor
+        .invoke_and_await_typed::<Result<Option<u64>, String>>(
+            &component,
+            &agent,
+            "read_oplog_batch_size",
+            data_value!(target.agent_id(), 51u64),
+        )
+        .await?;
+    assert_eq!(
+        executor.oplog_service_reads(&target.agent_id())[reads..],
+        [(OplogIndex::from_u64(51), tip - 50)]
+    );
+    assert_eq!(later, Ok(Some(tip - 50)));
+    Ok(())
+}
+
+/// A guest batch that starts after index 1 decodes its first entries with the component revision
+/// of the last successful update before its start. The target runs `set`, which only the second
+/// revision has, between an update to that revision and an update away from it, so only that
+/// revision decodes the output of `set`. The input of an agent method invocation does not show the
+/// revision, because the public entry gives the original input without the component metadata.
+/// A revert then deletes both updates and `set`. The status no longer holds the first update, so a
+/// batch that starts after it starts with the revision of `Create`, but it still decodes the output
+/// of `set` with the revision that the `AgentInvocationFinished` entry recorded.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn a_later_guest_oplog_batch_decodes_with_the_revision_at_its_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+
+    let updated = executor
+        .component_dep(&context.default_environment_id, agent_update_v2)
+        .store()
+        .await?;
+    let target_agent = agent_key!("UpdateTest");
+    configure_scope_card_root(&authority, &updated, &target_agent)?;
+    let target = executor
+        .start_agent(&updated.id, target_agent.clone())
+        .await?;
+    let wait_for_successful_updates = async |count: usize| {
+        executor
+            .wait_for_update_counts(&target, UpdateCounts::new(0, count, 0), SETTLE_TIMEOUT)
+            .await
+    };
+
+    let with_set = executor
+        .update_component(&updated.id, "it_agent_update_v3_release")
+        .await?;
+    executor
+        .manual_update_worker(&target, with_set.revision, false)
+        .await?;
+    wait_for_successful_updates(1).await?;
+    let set = executor
+        .invoke_and_await_typed::<u64>(&updated, &target_agent, "set", data_value!(7u64))
+        .await?;
+    assert_eq!(set, 7);
+    let without_set = executor
+        .update_component(&updated.id, "it_agent_update_v2_release")
+        .await?;
+    executor
+        .manual_update_worker(&target, without_set.revision, false)
+        .await?;
+    wait_for_successful_updates(2).await?;
+
+    let oplog = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+    let updates = oplog
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::SuccessfulUpdate(_)))
+        .map(|entry| entry.oplog_index)
+        .collect::<Vec<_>>();
+    assert_eq!(updates.len(), 2);
+    let start = updates[0].next();
+
+    let reader = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .without_default_host_permissions("GolemHostApi")
+        .grant(
+            "GolemHostApi",
+            parse_grants(&["oplog(?env/*/*) @ * : read : *"]),
+        )
+        .store()
+        .await?;
+    let reader_agent = agent_key!("GolemHostApi", "later-oplog-batch-reader");
+    // The target keeps its card as the reader's card becomes the root card.
+    authority.add_card(
+        authority
+            .root_card()
+            .expect("the target card is the root card"),
+    );
+    configure_scope_card_root(&authority, &reader, &reader_agent)?;
+    executor
+        .start_agent(&reader.id, reader_agent.clone())
+        .await?;
+    let outputs = executor
+        .invoke_and_await_typed::<Result<Vec<(String, Vec<u64>)>, String>>(
+            &reader,
+            &reader_agent,
+            "read_oplog_method_outputs",
+            data_value!(target.agent_id(), start.as_u64()),
+        )
+        .await?;
+    assert_eq!(outputs, Ok(vec![("set".to_string(), vec![7])]));
+
+    let first_pending_update = oplog
+        .iter()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)))
+        .map(|entry| entry.oplog_index)
+        .expect("the first update is pending before it succeeds");
+    executor
+        .revert(
+            &target,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: first_pending_update.previous(),
+            }),
+        )
+        .await?;
+    let outputs_after_revert = executor
+        .invoke_and_await_typed::<Result<Vec<(String, Vec<u64>)>, String>>(
+            &reader,
+            &reader_agent,
+            "read_oplog_method_outputs",
+            data_value!(target.agent_id(), start.as_u64()),
+        )
+        .await?;
+    assert_eq!(
+        outputs_after_revert,
+        Ok(vec![("set".to_string(), vec![7])]),
+        "a batch that starts in the region the revert deleted decodes the output of `set` with \
+         the revision that recorded it"
+    );
+    Ok(())
+}
+
+/// A `FailedUpdate` in a guest oplog batch shows the expected request of its divergence, which the
+/// recorded `Start` at the divergence index holds. When that index lies outside the batch, the
+/// batch also needs the grant for it, as `enrich-oplog-entries` does: without the grant the batch
+/// is refused and the `Start` is not read, and with it the batch gives the request of the `Start`.
+/// The target holds a failed update at 100, which the first search batch (1 to 100) holds, and
+/// one at 250, which a `get-oplog` batch from 201 holds; both name the `Start` at 150.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn a_guest_oplog_batch_needs_the_grant_for_a_divergence_index_outside_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::{
+        DurableFunctionType, HostRequestMonotonicClockDuration, OplogPayload, ReplayDivergence,
+        ReplayHostCall, ReplayStep, UpdateFailureClass,
+    };
+
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let target_component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let target_agent = agent_key!("GolemHostApi", "divergence-grant-target");
+    configure_scope_card_root(&authority, &target_component, &target_agent)?;
+    let target = executor
+        .start_agent(&target_component.id, target_agent.clone())
+        .await?;
+
+    let divergence_index = OplogIndex::from_u64(150);
+    let function_name = HostFunctionName::Custom("divergent-call".to_string());
+    let tip = executor.get_oplog_last_index(&target).await?;
+    assert!(tip < 99);
+    for index in (tip + 1)..=260 {
+        let entry = match index {
+            100 | 250 => OplogEntry::FailedUpdate {
+                timestamp: golem_common::model::Timestamp::now_utc(),
+                target_revision: target_component.revision,
+                details: None,
+                snapshot_assisted_details: None,
+                update_attempt_index: None,
+                snapshot_fault: None,
+                failure_class: UpdateFailureClass::Divergence,
+                divergence: Some(Box::new(ReplayDivergence {
+                    oplog_index: divergence_index,
+                    expected: ReplayStep::HostCall(ReplayHostCall {
+                        function_name: function_name.to_string(),
+                        durable_function_type: DurableFunctionType::ReadLocal.into(),
+                        parent_start_index: None,
+                        invocation_id: None,
+                        observational_owner: None,
+                        carries_request: true,
+                        request: None,
+                    }),
+                    actual: ReplayStep::EndOfHistory(golem_schema::Empty {}),
+                    mismatched: vec![],
+                    replay_start: None,
+                })),
+            },
+            150 => OplogEntry::Start {
+                timestamp: golem_common::model::Timestamp::now_utc(),
+                parent_start_index: None,
+                function_name: function_name.clone(),
+                invocation_id: None,
+                observational_owner: None,
+                request: Some(OplogPayload::Inline(Box::new(
+                    HostRequestMonotonicClockDuration {
+                        duration_in_nanos: 4242,
+                    }
+                    .into(),
+                ))),
+                durable_function_type: DurableFunctionType::ReadLocal,
+                span_started: None,
+                denial: None,
+            },
+            _ => OplogEntry::Log {
+                timestamp: golem_common::model::Timestamp::now_utc(),
+                parent_start_index: None,
+                level: golem_common::model::oplog::LogLevel::Stderr,
+                context: String::new(),
+                message: "filler".to_string(),
+                trace_context: None,
+                invocation: None,
+            },
+        };
+        let added = executor
+            .add_and_commit_oplog_entry(&target.agent_id(), entry)
+            .await?;
+        assert_eq!(added.as_u64(), index);
+    }
+
+    let mut results = Vec::new();
+    for (name, grants) in [
+        (
+            "divergence-ungranted",
+            &[
+                "oplog(?env/*/*) @ * : read : start=1:end=100",
+                "oplog(?env/*/*) @ * : read : start=201:end=300",
+            ][..],
+        ),
+        (
+            "divergence-granted",
+            &[
+                "oplog(?env/*/*) @ * : read : start=1:end=100",
+                "oplog(?env/*/*) @ * : read : start=201:end=300",
+                "oplog(?env/*/*) @ * : read : start=150:end=150",
+            ][..],
+        ),
+    ] {
+        let reader = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .name(name)
+            .without_default_host_permissions("GolemHostApi")
+            .grant("GolemHostApi", parse_grants(grants))
+            .store()
+            .await?;
+        let reader_agent = agent_key!("GolemHostApi", name);
+        // The target keeps its card as the reader's card becomes the root card.
+        authority.add_card(
+            authority
+                .root_card()
+                .expect("the previous card is the root card"),
+        );
+        configure_scope_card_root(&authority, &reader, &reader_agent)?;
+        executor
+            .start_agent(&reader.id, reader_agent.clone())
+            .await?;
+
+        let reads = executor.oplog_service_reads(&target.agent_id()).len();
+        let search = executor
+            .invoke_and_await_typed::<Result<Option<Vec<(u64, Option<Vec<u64>>)>>, String>>(
+                &reader,
+                &reader_agent,
+                "search_oplog_divergence_requests",
+                data_value!(target.agent_id(), "failed-update"),
+            )
+            .await?;
+        let search_read_the_start = executor.oplog_service_reads(&target.agent_id())[reads..]
+            .contains(&(divergence_index, 1));
+
+        let reads = executor.oplog_service_reads(&target.agent_id()).len();
+        let batch = executor
+            .invoke_and_await_typed::<Result<Option<(u64, Vec<Option<Vec<u64>>>)>, String>>(
+                &reader,
+                &reader_agent,
+                "read_oplog_divergence_requests",
+                data_value!(target.agent_id(), 201u64),
+            )
+            .await?;
+        let batch_read_the_start = executor.oplog_service_reads(&target.agent_id())[reads..]
+            .contains(&(divergence_index, 1));
+        results.push((
+            name,
+            search,
+            search_read_the_start,
+            batch,
+            batch_read_the_start,
+        ));
+    }
+
+    let denied = "OplogReadError::PermissionDenied".to_string();
+    let last = executor.get_oplog_last_index(&target).await?;
+    assert_eq!(
+        results,
+        vec![
+            (
+                "divergence-ungranted",
+                Err(denied.clone()),
+                false,
+                Err(denied),
+                false
+            ),
+            (
+                "divergence-granted",
+                Ok(Some(vec![(100, Some(vec![4242]))])),
+                true,
+                Ok(Some(((last - 200).min(100), vec![Some(vec![4242])]))),
+                true
+            ),
+        ]
+    );
+    Ok(())
+}
+
+/// The attribution of an entry in a guest oplog batch reads the `Start` entries that own the
+/// entry. When an owner lies outside the batch, the batch also needs the grant for it: without the
+/// grant the batch is refused and the owner is not read, and with it the batch reads the owner and
+/// attributes the entry. The target holds a log entry at 250, which a `get-oplog` batch from 201
+/// holds, owned by the custom `Start` at 150, which the agent itself executed.
+///
+/// A guest search has no case here. It starts at index 1 and reads its batches one after the
+/// other, and each batch needs the grant for its whole window. With a grant that does not change,
+/// an owner before a later batch lies in an earlier batch, which the grant already covered, so the
+/// check of the search can refuse an owner only when the grant gets narrower between two batches.
+/// The unit test `entity_attribution_is_nested_page_independent_and_order_preserving` covers the
+/// check of the search.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::{DurableFunctionType, LogLevel};
+
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let target_component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let target_agent = agent_key!("GolemHostApi", "owner-grant-target");
+    configure_scope_card_root(&authority, &target_component, &target_agent)?;
+    let target = executor
+        .start_agent(&target_component.id, target_agent.clone())
+        .await?;
+
+    let owner_index = OplogIndex::from_u64(150);
+    let tip = executor.get_oplog_last_index(&target).await?;
+    assert!(tip < 99);
+    for index in (tip + 1)..=260 {
+        let entry = match index {
+            150 => OplogEntry::Start {
+                timestamp: golem_common::model::Timestamp::now_utc(),
+                parent_start_index: None,
+                function_name: HostFunctionName::Custom("owner-call".to_string()),
+                invocation_id: None,
+                observational_owner: None,
+                request: None,
+                durable_function_type: DurableFunctionType::WriteLocal,
+                span_started: None,
+                denial: None,
+            },
+            _ => OplogEntry::Log {
+                timestamp: golem_common::model::Timestamp::now_utc(),
+                parent_start_index: (index == 250).then_some(owner_index),
+                level: LogLevel::Stderr,
+                context: String::new(),
+                message: match index {
+                    250 => "owned-entry",
+                    _ => "filler",
+                }
+                .to_string(),
+                trace_context: None,
+                invocation: None,
+            },
+        };
+        let added = executor
+            .add_and_commit_oplog_entry(&target.agent_id(), entry)
+            .await?;
+        assert_eq!(added.as_u64(), index);
+    }
+
+    let mut results = Vec::new();
+    for (name, grants) in [
+        (
+            "owner-ungranted",
+            &[
+                "oplog(?env/*/*) @ * : read : start=1:end=100",
+                "oplog(?env/*/*) @ * : read : start=201:end=300",
+            ][..],
+        ),
+        (
+            "owner-granted",
+            &[
+                "oplog(?env/*/*) @ * : read : start=1:end=100",
+                "oplog(?env/*/*) @ * : read : start=201:end=300",
+                "oplog(?env/*/*) @ * : read : start=150:end=150",
+            ][..],
+        ),
+    ] {
+        let reader = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .name(name)
+            .without_default_host_permissions("GolemHostApi")
+            .grant("GolemHostApi", parse_grants(grants))
+            .store()
+            .await?;
+        let reader_agent = agent_key!("GolemHostApi", name);
+        // The target keeps its card as the reader's card becomes the root card.
+        authority.add_card(
+            authority
+                .root_card()
+                .expect("the previous card is the root card"),
+        );
+        configure_scope_card_root(&authority, &reader, &reader_agent)?;
+        executor
+            .start_agent(&reader.id, reader_agent.clone())
+            .await?;
+
+        let reads = executor.oplog_service_reads(&target.agent_id()).len();
+        let batch = executor
+            .invoke_and_await_typed::<Result<Option<u64>, String>>(
+                &reader,
+                &reader_agent,
+                "read_oplog_batch_size",
+                data_value!(target.agent_id(), 201u64),
+            )
+            .await?;
+        let batch_read_the_owner =
+            executor.oplog_service_reads(&target.agent_id())[reads..].contains(&(owner_index, 1));
+        results.push((name, batch, batch_read_the_owner));
+    }
+
+    let denied = "OplogReadError::PermissionDenied".to_string();
+    let last = executor.get_oplog_last_index(&target).await?;
+    assert_eq!(
+        results,
+        vec![
+            ("owner-ungranted", Err(denied), false),
+            ("owner-granted", Ok(Some((last - 200).min(100))), true),
+        ]
+    );
+    Ok(())
+}
+
+/// Whether one of `reads`, the `(start, count)` ranges that the oplog service read, holds `index`.
+fn reads_index(reads: &[(OplogIndex, u64)], index: OplogIndex) -> bool {
+    reads.iter().any(|(start, count)| {
+        (start.as_u64()..start.as_u64().saturating_add(*count)).contains(&index.as_u64())
+    })
+}
+
+/// The public form of an entry can read the entry that holds its result: the `Start` and the
+/// `RemoteResult` session record of an RPC `End`, and the `AgentInvocationReturned` of an
+/// `AgentInvocationFinished`. A `get-oplog` batch from 201 holds such an `End` at 250, whose
+/// `Start` is at 140 and whose session record is at 150, and such an `AgentInvocationFinished` at
+/// 260, whose returned value is at 170. The batch reads each of these entries outside it only with
+/// a grant for its index. A reader without the grant for one of them is refused, and the batch
+/// does not read that entry. A reader with the grant for all of them gets the batch.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn a_guest_oplog_batch_needs_the_grant_for_a_referred_result_outside_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::durable_stream::{
+        DURABLE_STREAM_FORMAT_VERSION, StreamRegistrationInvocation, StreamSessionRecord,
+        StreamSessionRemoteResultRecord,
+    };
+    use golem_common::model::oplog::payload::types::{RecordedRpcResult, RemoteResultReference};
+    use golem_common::model::oplog::{
+        DurableFunctionType, FinishedResult, HostResponseGolemRpcInvokeAndAwait, LogLevel,
+        OplogPayload, ReturnedValue,
+    };
+    use prost::Message;
+
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let target_component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let target_agent = agent_key!("GolemHostApi", "referred-result-target");
+    configure_scope_card_root(&authority, &target_component, &target_agent)?;
+    let target = executor
+        .start_agent(&target_component.id, target_agent.clone())
+        .await?;
+
+    let (rpc_start, session, returned) = (
+        OplogIndex::from_u64(140),
+        OplogIndex::from_u64(150),
+        OplogIndex::from_u64(170),
+    );
+    let value = golem_common::schema::streaming::encode_recursive_stream_value(
+        &SchemaValue::String("the referred result".into()),
+        |_, _| Ok(0),
+    )
+    .map_err(|error| anyhow::anyhow!(error))?
+    .encode_to_vec();
+    let session_key = StreamRegistrationInvocation::Local(uuid::Uuid::new_v4().into());
+    let invocation_id = uuid::Uuid::new_v4().into();
+    let tip = executor.get_oplog_last_index(&target).await?;
+    assert!(tip < 99);
+    for index in (tip + 1)..=260 {
+        let timestamp = golem_common::model::Timestamp::now_utc();
+        let entry = match index {
+            140 => OplogEntry::Start {
+                timestamp,
+                parent_start_index: None,
+                function_name: HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
+                invocation_id: None,
+                observational_owner: None,
+                request: None,
+                durable_function_type: DurableFunctionType::WriteRemote,
+                span_started: None,
+                denial: None,
+            },
+            150 => OplogEntry::StreamSession {
+                timestamp,
+                entity_parent_start_index: None,
+                record: OplogPayload::Inline(Box::new(StreamSessionRecord::RemoteResult(
+                    StreamSessionRemoteResultRecord {
+                        format_version: DURABLE_STREAM_FORMAT_VERSION,
+                        session_key: session_key.clone(),
+                        result: value.clone(),
+                        stream_mappings: vec![],
+                    },
+                ))),
+                summary: None,
+            },
+            170 => OplogEntry::AgentInvocationReturned {
+                timestamp,
+                invocation_id,
+                result: OplogPayload::Inline(Box::new(ReturnedValue {
+                    value: value.clone(),
+                    stream_bindings: vec![],
+                })),
+                method_name: None,
+                component_revision: target_component.revision,
+            },
+            250 => OplogEntry::end(
+                rpc_start,
+                Some(OplogPayload::Inline(Box::new(HostResponse::from(
+                    HostResponseGolemRpcInvokeAndAwait {
+                        result: RecordedRpcResult::Remote(RemoteResultReference {
+                            index: session,
+                            session_key: session_key.clone(),
+                        }),
+                    },
+                )))),
+                false,
+                None,
+                None,
+            ),
+            260 => OplogEntry::AgentInvocationFinished {
+                timestamp,
+                invocation_id,
+                result: FinishedResult::Returned(returned),
+                method_name: None,
+                consumed_fuel: 0,
+                component_revision: target_component.revision,
+                awaits_settlement: false,
+            },
+            _ => OplogEntry::Log {
+                timestamp,
+                parent_start_index: None,
+                invocation: None,
+                level: LogLevel::Stderr,
+                context: String::new(),
+                message: "filler".to_string(),
+                trace_context: None,
+            },
+        };
+        let added = executor
+            .add_and_commit_oplog_entry(&target.agent_id(), entry)
+            .await?;
+        assert_eq!(added.as_u64(), index);
+    }
+    // The stop writes the status of the target now. A later background write would read the oplog
+    // of the target during a batch of the test.
+    executor.stop_when_idle(&target, GATE_TIMEOUT).await?;
+
+    let referred = [rpc_start, session, returned];
+    let mut results = Vec::new();
+    for (name, ungranted) in [
+        ("rpc-start-ungranted", Some(rpc_start)),
+        ("session-ungranted", Some(session)),
+        ("returned-ungranted", Some(returned)),
+        ("referred-granted", None),
+    ] {
+        let grants = std::iter::once("oplog(?env/*/*) @ * : read : start=201:end=300".to_string())
+            .chain(
+                referred
+                    .iter()
+                    .filter(|index| Some(**index) != ungranted)
+                    .map(|index| format!("oplog(?env/*/*) @ * : read : start={index}:end={index}")),
+            )
+            .collect::<Vec<_>>();
+        let reader = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .name(name)
+            .without_default_host_permissions("GolemHostApi")
+            .grant(
+                "GolemHostApi",
+                parse_grants(&grants.iter().map(String::as_str).collect::<Vec<_>>()),
+            )
+            .store()
+            .await?;
+        let reader_agent = agent_key!("GolemHostApi", name);
+        // The target keeps its card as the reader's card becomes the root card.
+        authority.add_card(
+            authority
+                .root_card()
+                .expect("the previous card is the root card"),
+        );
+        configure_scope_card_root(&authority, &reader, &reader_agent)?;
+        executor
+            .start_agent(&reader.id, reader_agent.clone())
+            .await?;
+
+        let reads = executor.oplog_service_reads(&target.agent_id()).len();
+        let batch = executor
+            .invoke_and_await_typed::<Result<Option<u64>, String>>(
+                &reader,
+                &reader_agent,
+                "read_oplog_batch_size",
+                data_value!(target.agent_id(), 201u64),
+            )
+            .await?;
+        let read = executor.oplog_service_reads(&target.agent_id())[reads..].to_vec();
+        let read_referred = referred
+            .iter()
+            .filter(|index| reads_index(&read, **index))
+            .copied()
+            .collect::<Vec<_>>();
+        results.push((name, batch, read_referred));
+    }
+
+    let denied = "OplogReadError::PermissionDenied".to_string();
+    let last = executor.get_oplog_last_index(&target).await?;
+    assert_eq!(
+        results,
+        vec![
+            ("rpc-start-ungranted", Err(denied.clone()), vec![]),
+            ("session-ungranted", Err(denied.clone()), vec![rpc_start]),
+            ("returned-ungranted", Err(denied), vec![rpc_start, session]),
+            (
+                "referred-granted",
+                Ok(Some((last - 200).min(100))),
+                referred.to_vec()
+            ),
+        ]
+    );
+    Ok(())
+}
+
+/// `enrich-oplog-entries` reads the `AgentInvocationReturned` that a raw `AgentInvocationFinished`
+/// refers to, also when the guest does not pass it. A grant for the index of the passed entry
+/// alone refuses a result outside it, and the call does not read that result.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn oplog_enrichment_requires_the_grant_for_a_referred_result(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let reader = TargetOplogReader::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "referred-result",
+        false,
+    )
+    .await?;
+    let returned = OplogIndex::from_u64(2);
+
+    let (enriched, reads) = reader
+        .invoke(
+            "enrich_forged_finished_result",
+            data_value!(reader.target.agent_id(), reader.granted, returned.as_u64()),
+        )
+        .await?;
+    assert_eq!(
+        enriched,
+        Err("agent operation permission denied".to_string())
+    );
+    assert!(
+        !reads_index(&reads, returned),
+        "the call reads no entry outside its grant: {reads:?}"
+    );
+    Ok(())
+}
+
+/// The agent runs the entries of a region that a revert later drops with the revision of the
+/// update in the region, and the entries after the revert with the revision that the revert
+/// restores. The target starts on the revision without `set`. It is updated to the revision with
+/// `set`, runs `set(7)`, and is reverted to the entry before the update. It is updated to the
+/// revision with `set` again, then to a revision without `set`, and is reverted to the entry
+/// before the second update; then it runs `set(9)`. Only the revision with `set` decodes the output
+/// of either call. Every public oplog read, guest and remote, from index 1 and from the first
+/// dropped entry of each revert, decodes both outputs.
+#[test]
+#[timeout("4m")]
+#[tracing::instrument]
+async fn oplog_reads_decode_the_entries_around_a_revert_with_the_revision_that_the_agent_ran_them_with(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v2)
+        .store()
+        .await?;
+    let target_agent = agent_key!("UpdateTest");
+    configure_scope_card_root(&authority, &component, &target_agent)?;
+    let target = executor
+        .start_agent(&component.id, target_agent.clone())
+        .await?;
+    let without_set = component.revision;
+    let with_set = executor
+        .update_component(&component.id, "it_agent_update_v3_release")
+        .await?
+        .revision;
+    let without_set_again = executor
+        .update_component(&component.id, "it_agent_update_v2_release")
+        .await?
+        .revision;
+
+    let update_to = async |revision| {
+        executor
+            .manual_update_worker(&target, revision, false)
+            .await?;
+        executor
+            .wait_for_metadata(
+                &target,
+                SETTLE_TIMEOUT,
+                format!("the target to run revision {revision} with no pending update"),
+                |metadata| {
+                    metadata.component_revision == revision
+                        && UpdateCounts::of(metadata).pending == 0
+                },
+            )
+            .await
+    };
+    let revert_to = async |last_oplog_index: OplogIndex| {
+        executor
+            .revert(
+                &target,
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex { last_oplog_index }),
+            )
+            .await?;
+        anyhow::Ok(
+            executor
+                .get_worker_metadata(&target)
+                .await?
+                .component_revision,
+        )
+    };
+    let set = async |value: u64| {
+        executor
+            .invoke_and_await_typed::<u64>(&component, &target_agent, "set", data_value!(value))
+            .await
+    };
+
+    let before_first_update = OplogIndex::from_u64(executor.get_oplog_last_index(&target).await?);
+    update_to(with_set).await?;
+    assert_eq!(set(7).await?, 7);
+    let after_first_revert = revert_to(before_first_update).await?;
+    update_to(with_set).await?;
+    let before_second_update = OplogIndex::from_u64(executor.get_oplog_last_index(&target).await?);
+    update_to(without_set_again).await?;
+    let after_second_revert = revert_to(before_second_update).await?;
+    assert_eq!(set(9).await?, 9);
+    assert_eq!(
+        (after_first_revert, after_second_revert),
+        (without_set, with_set)
+    );
+
+    let oplog = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+    let restored_revisions = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Revert(revert) => Some(revert.restored_revision),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let starts = [
+        OplogIndex::INITIAL,
+        before_first_update.next(),
+        before_second_update.next(),
+    ];
+
+    let mut remote = Vec::new();
+    for from in starts {
+        let outputs = executor
+            .get_oplog(&target, from)
+            .await?
+            .into_iter()
+            .filter_map(|entry| match entry.entry {
+                PublicOplogEntry::AgentInvocationFinished(finished)
+                    if finished.method_name.as_deref() == Some("set") =>
+                {
+                    match finished.result {
+                        PublicAgentInvocationResult::AgentMethod(output) => {
+                            Some(output.output.into_parts().1)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        remote.push((from, outputs));
+    }
+
+    let reader = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .without_default_host_permissions("GolemHostApi")
+        .grant(
+            "GolemHostApi",
+            parse_grants(&["oplog(?env/*/*) @ * : read : *"]),
+        )
+        .store()
+        .await?;
+    let reader_agent = agent_key!("GolemHostApi", "reverted-oplog-reader");
+    // The target keeps its card as the reader's card becomes the root card.
+    authority.add_card(
+        authority
+            .root_card()
+            .expect("the target card is the root card"),
+    );
+    configure_scope_card_root(&authority, &reader, &reader_agent)?;
+    executor
+        .start_agent(&reader.id, reader_agent.clone())
+        .await?;
+    let mut guest = Vec::new();
+    for from in starts {
+        let outputs = executor
+            .invoke_and_await_typed::<Result<Vec<(String, Vec<u64>)>, String>>(
+                &reader,
+                &reader_agent,
+                "read_oplog_method_outputs",
+                data_value!(target.agent_id(), from.as_u64()),
+            )
+            .await?;
+        guest.push((from, outputs));
+    }
+
+    let output = SchemaValue::U64;
+    let call = |value: u64| ("set".to_string(), vec![value]);
+    assert_eq!(
+        (restored_revisions, remote, guest),
+        (
+            vec![without_set, with_set],
+            vec![
+                (starts[0], vec![output(7), output(9)]),
+                (starts[1], vec![output(7), output(9)]),
+                (starts[2], vec![output(9)]),
+            ],
+            vec![
+                (starts[0], Ok(vec![call(7), call(9)])),
+                (starts[1], Ok(vec![call(7), call(9)])),
+                (starts[2], Ok(vec![call(9)])),
+            ],
+        )
+    );
     Ok(())
 }
 
@@ -6311,6 +7271,854 @@ async fn oplog_enrichment_requires_the_grant_for_the_divergence_index(
             "divergence index {divergence_index:?}: {enriched:?}"
         );
     }
+    Ok(())
+}
+
+/// A target agent, and a reader agent whose grant covers only the last index of the oplog of the
+/// target. With `expire`, the oplog of the target starts at that index, and the executor runs on
+/// storage that keeps the retained start of the target. The reader reads the oplog of another
+/// agent, so the reads of the oplog of the target are the reads of the reader.
+struct TargetOplogReader {
+    executor: TestWorkerExecutor,
+    target: OwnedAgentId,
+    /// The index of the oplog of the target that the grant of the reader covers.
+    granted: u64,
+    reader: ComponentDto,
+    reader_agent: ParsedAgentKey,
+    reader_id: OwnedAgentId,
+}
+
+impl TargetOplogReader {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        host_api_tests: &PrecompiledComponent,
+        name: &str,
+        expire: bool,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let ScopeCardTest {
+            authority,
+            executor,
+            ..
+        } = ScopeCardTest::start_with(deps, context.clone(), |overrides| {
+            overrides.with_agent_sockets()
+        })
+        .await?;
+        let target_component = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .store()
+            .await?;
+        let target_agent = agent_key!("GolemHostApi", format!("{name}-target"));
+        configure_scope_card_root(&authority, &target_component, &target_agent)?;
+        let target = executor
+            .start_agent(&target_component.id, target_agent)
+            .await?;
+        let granted = executor.get_oplog_last_index(&target).await?;
+        assert!(granted > 2);
+        // The stop writes the status of the target now. A later background write would read the
+        // oplog of the target and look up its retention during a call of the test.
+        executor.stop_when_idle(&target, GATE_TIMEOUT).await?;
+        let (authority, executor) = if expire {
+            executor.release().await?;
+            force_oplog_retained_start(deps, &context, &target, OplogIndex::from_u64(granted))
+                .await?;
+            let ScopeCardTest {
+                authority,
+                executor,
+                ..
+            } = ScopeCardTest::start_with(deps, context.clone(), |overrides| {
+                overrides.with_agent_sockets()
+            })
+            .await?;
+            (authority, executor)
+        } else {
+            (authority, executor)
+        };
+        let reader = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .name(&format!("{name}-reader"))
+            .without_default_host_permissions("GolemHostApi")
+            .grant(
+                "GolemHostApi",
+                parse_grants(&[
+                    "agent(?agent) @ * : view : *",
+                    &format!("oplog(?env/*/*) @ * : read : start={granted}:end={granted}"),
+                ]),
+            )
+            .store()
+            .await?;
+        let reader_agent = agent_key!("GolemHostApi", format!("{name}-reader"));
+        let (_, reader_id) =
+            start_card_agent(&executor, &authority, &reader, &reader_agent).await?;
+        Ok(Self {
+            executor,
+            target,
+            granted,
+            reader,
+            reader_agent,
+            reader_id,
+        })
+    }
+
+    /// Invokes `method` of the reader with `parameters`, and returns its result with the reads of
+    /// the oplog of the target that the invocation started.
+    async fn invoke(
+        &self,
+        method: &str,
+        parameters: TypedSchemaValue,
+    ) -> anyhow::Result<(Result<(), String>, Vec<(OplogIndex, u64)>)> {
+        let reads = self
+            .executor
+            .oplog_service_reads(&self.target.agent_id)
+            .len();
+        let result = self
+            .executor
+            .invoke_and_await_typed::<Result<(), String>>(
+                &self.reader,
+                &self.reader_agent,
+                method,
+                parameters,
+            )
+            .await?;
+        let reads = self.executor.oplog_service_reads(&self.target.agent_id)[reads..].to_vec();
+        Ok((result, reads))
+    }
+}
+
+/// `enrich-oplog-entries` does not read the recorded `Start` at a divergence index below the
+/// retained start of the oplog, so the grant need not cover that index. The oplog of the target
+/// starts at its last index. A forged failed update at that index, whose divergence names the
+/// index before it, enriches with a grant for the index of the failed update alone, and the call
+/// does not read the index of the divergence. A divergence at or after the retained start still
+/// needs the grant.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn oplog_enrichment_needs_no_grant_for_a_divergence_below_the_retained_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let reader = TargetOplogReader::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "expired-divergence",
+        true,
+    )
+    .await?;
+    let retained_start = reader.granted;
+
+    let mut results = Vec::new();
+    for divergence_index in [retained_start - 1, retained_start + 1] {
+        let (result, reads) = reader
+            .invoke(
+                "enrich_forged_failed_update_of",
+                data_value!(reader.target.agent_id(), retained_start, divergence_index),
+            )
+            .await?;
+        let read_divergence = reads_index(&reads, OplogIndex::from_u64(divergence_index));
+        results.push((result, read_divergence));
+    }
+    assert_eq!(
+        results,
+        vec![
+            (Ok(()), false),
+            (Err("agent operation permission denied".to_string()), false),
+        ]
+    );
+    Ok(())
+}
+
+/// `enrich-oplog-entries` neither checks the grant for nor reads an `AgentInvocationReturned`
+/// below the retained start of the oplog that a forged `AgentInvocationFinished` refers to, also
+/// at index 1, which the oplog lets a reader read alone. The call fails as expired, not as
+/// refused, although the grant does not cover that index.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn oplog_enrichment_reads_no_referred_result_below_the_retained_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let reader =
+        TargetOplogReader::start(deps, last_unique_id, host_api_tests, "expired-result", true)
+            .await?;
+    let retained_start = reader.granted;
+
+    for returned_index in [1, retained_start - 1] {
+        let (result, reads) = reader
+            .invoke(
+                "enrich_forged_finished_result",
+                data_value!(reader.target.agent_id(), retained_start, returned_index),
+            )
+            .await?;
+        let error = result.expect_err("the referred result is expired");
+        assert!(
+            error.contains(&format!("expired: it starts at index {retained_start}")),
+            "returned index {returned_index}: {error}"
+        );
+        assert!(
+            !reads_index(&reads, OplogIndex::from_u64(returned_index)),
+            "returned index {returned_index}: the call reads no expired entry: {reads:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A retention whose retained start is at `granted`.
+fn retention_at(granted: u64) -> OplogRetention {
+    OplogRetention::at_boundary(OplogIndex::from_u64(granted), ComponentRevision::INITIAL)
+}
+
+/// `enrich-oplog-entries` reads the expected request of a divergence only when the retention that
+/// its grant check read keeps the index. The grant check reads a retained start at the index of a
+/// forged failed update, so it does not name the divergence before it, and the grant covers only
+/// the failed update. The retention lookups after the grant check give the whole oplog, which
+/// holds the divergence. The call enriches the entry and does not read the divergence.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn oplog_enrichment_reads_no_divergence_that_its_grant_check_omitted(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let reader = TargetOplogReader::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "omitted-divergence",
+        false,
+    )
+    .await?;
+    let divergence = reader.granted - 1;
+
+    reader
+        .executor
+        .answer_next_oplog_retention(&reader.target.agent_id, retention_at(reader.granted));
+    let (enriched, reads) = reader
+        .invoke(
+            "enrich_forged_failed_update_of",
+            data_value!(reader.target.agent_id(), reader.granted, divergence),
+        )
+        .await?;
+    assert_eq!(enriched, Ok(()), "the grant check omits the divergence");
+    assert!(
+        !reads_index(&reads, OplogIndex::from_u64(divergence)),
+        "the call reads no divergence that its grant check omitted: {reads:?}"
+    );
+    Ok(())
+}
+
+/// The repair of an incomplete `enrich-oplog-entries` call checks the grant again, and reads the
+/// expected request of a divergence only when the retention that this check read keeps the index,
+/// as the live call does. Both grant checks read a retained start at the index of the forged
+/// failed update, and every later retention lookup gives the whole oplog.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn an_oplog_enrichment_repair_reads_no_divergence_that_its_grant_check_omitted(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let reader = TargetOplogReader::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "omitted-divergence-repair",
+        false,
+    )
+    .await?;
+    let executor = &reader.executor;
+    let target = &reader.target.agent_id;
+    let divergence = reader.granted - 1;
+
+    let reads = executor.oplog_service_reads(target).len();
+    executor.answer_next_oplog_retention(target, retention_at(reader.granted));
+    // Lose the End of the live call, so that the retry repairs it from its Start alone.
+    let enriched = invoke_losing_end(
+        executor,
+        &reader.reader_id.agent_id,
+        HostFunctionName::GolemApiEnrichOplogEntries,
+        executor.invoke_and_await_typed::<Result<(), String>>(
+            &reader.reader,
+            &reader.reader_agent,
+            "enrich_forged_failed_update_of",
+            data_value!(reader.target.agent_id(), reader.granted, divergence),
+        ),
+        || executor.answer_next_oplog_retention(target, retention_at(reader.granted)),
+    )
+    .await?;
+    let reads = executor.oplog_service_reads(target)[reads..].to_vec();
+    assert_eq!(enriched, Ok(()), "the repair of a granted read must enrich");
+    assert!(
+        !reads_index(&reads, OplogIndex::from_u64(divergence)),
+        "neither the call nor its repair reads a divergence that its grant check omitted: \
+         {reads:?}"
+    );
+    Ok(())
+}
+
+/// A target agent whose oplog holds the `Start` of an RPC at 60, its `RemoteResult` session record
+/// at 70, a forged RPC `End` at 120 whose response refers to that record, and a `FailedUpdate` at
+/// 125 whose divergence names the `Start`. Its readers read the `End` with `get-oplog` or
+/// `search-oplog`, or pass it to `enrich-oplog-entries`. The public form of the `End` reads the
+/// `Start` and the session record, which are outside a batch from the `End` and outside the search
+/// window of the `End`. A batch from the `End` and that search window also hold the `FailedUpdate`,
+/// whose details match a search for `End` entries, so their reads check the grant for the
+/// divergence index.
+struct ForgedRpcEnd {
+    context: TestContext,
+    authority: Arc<ScopeCardAuthority>,
+    executor: TestWorkerExecutor,
+    target: OwnedAgentId,
+    response: Vec<u8>,
+}
+
+/// A reader agent of a [`ForgedRpcEnd`].
+struct ForgedRpcEndReader {
+    component: ComponentDto,
+    agent: ParsedAgentKey,
+    id: OwnedAgentId,
+}
+
+/// How a [`ForgedRpcEndReader`] reads the `End` of a [`ForgedRpcEnd`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ForgedRpcEndRead {
+    /// Passes the `End` to `enrich-oplog-entries`.
+    Enrich,
+    /// Passes the `End` to `enrich-oplog-entries`, and loses the `End` of that call, so that the
+    /// retry repairs the call from its `Start`.
+    EnrichRepaired,
+    /// Reads a `get-oplog` batch from the `End`.
+    GetOplog,
+    /// Opens a `search-oplog` search for `End` entries, whose first batch reads the window before
+    /// the `End`, and in a second call reads its other batches.
+    SearchOplog,
+}
+
+impl ForgedRpcEnd {
+    const RPC_START: OplogIndex = OplogIndex::from_u64(60);
+    const SESSION: OplogIndex = OplogIndex::from_u64(70);
+    const END: OplogIndex = OplogIndex::from_u64(120);
+    const FAILED_UPDATE: OplogIndex = OplogIndex::from_u64(125);
+
+    /// Starts an executor with agent sockets and the overrides that `extend` adds, and a target
+    /// agent named after `name` whose oplog holds the `Start`, the session record, the `End` and
+    /// the `FailedUpdate`.
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        host_api_tests: &PrecompiledComponent,
+        name: &str,
+        extend: impl FnOnce(TestExecutorOverrides) -> TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        use golem_common::model::durable_stream::{
+            DURABLE_STREAM_FORMAT_VERSION, StreamRegistrationInvocation, StreamSessionRecord,
+            StreamSessionRemoteResultRecord,
+        };
+        use golem_common::model::oplog::payload::types::{
+            RecordedRpcResult, RemoteResultReference,
+        };
+        use golem_common::model::oplog::{
+            DurableFunctionType, HostResponseGolemRpcInvokeAndAwait, LogLevel, OplogPayload,
+            ReplayDivergence, ReplayHostCall, ReplayStep, UpdateFailureClass,
+        };
+        use prost::Message;
+
+        let ScopeCardTest {
+            context,
+            authority,
+            executor,
+        } = ScopeCardTest::start_with(deps, TestContext::new(last_unique_id), |overrides| {
+            extend(overrides.with_agent_sockets())
+        })
+        .await?;
+        let target_component = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .store()
+            .await?;
+        let target_agent = agent_key!("GolemHostApi", format!("{name}-target"));
+        configure_scope_card_root(&authority, &target_component, &target_agent)?;
+        let target = executor
+            .start_agent(&target_component.id, target_agent)
+            .await?;
+
+        let session_key = StreamRegistrationInvocation::Local(uuid::Uuid::new_v4().into());
+        let response = HostResponse::from(HostResponseGolemRpcInvokeAndAwait {
+            result: RecordedRpcResult::Remote(RemoteResultReference {
+                index: Self::SESSION,
+                session_key: session_key.clone(),
+            }),
+        });
+        let tip = executor.get_oplog_last_index(&target).await?;
+        assert!(tip < Self::RPC_START.as_u64());
+        for index in (tip + 1)..=Self::FAILED_UPDATE.as_u64() {
+            let timestamp = golem_common::model::Timestamp::now_utc();
+            let entry = if index == Self::RPC_START.as_u64() {
+                OplogEntry::Start {
+                    timestamp,
+                    parent_start_index: None,
+                    function_name: HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
+                    invocation_id: None,
+                    observational_owner: None,
+                    request: None,
+                    durable_function_type: DurableFunctionType::WriteRemote,
+                    span_started: None,
+                    denial: None,
+                }
+            } else if index == Self::SESSION.as_u64() {
+                let value = golem_common::schema::streaming::encode_recursive_stream_value(
+                    &SchemaValue::String("the remote result".into()),
+                    |_, _| Ok(0),
+                )
+                .map_err(|error| anyhow::anyhow!(error))?
+                .encode_to_vec();
+                OplogEntry::StreamSession {
+                    timestamp,
+                    entity_parent_start_index: None,
+                    record: OplogPayload::Inline(Box::new(StreamSessionRecord::RemoteResult(
+                        StreamSessionRemoteResultRecord {
+                            format_version: DURABLE_STREAM_FORMAT_VERSION,
+                            session_key: session_key.clone(),
+                            result: value,
+                            stream_mappings: vec![],
+                        },
+                    ))),
+                    summary: None,
+                }
+            } else if index == Self::END.as_u64() {
+                OplogEntry::end(
+                    Self::RPC_START,
+                    Some(OplogPayload::Inline(Box::new(response.clone()))),
+                    false,
+                    None,
+                    None,
+                )
+            } else if index == Self::FAILED_UPDATE.as_u64() {
+                OplogEntry::FailedUpdate {
+                    timestamp,
+                    target_revision: target_component.revision,
+                    details: Some("end".to_string()),
+                    snapshot_assisted_details: None,
+                    update_attempt_index: None,
+                    snapshot_fault: None,
+                    failure_class: UpdateFailureClass::Divergence,
+                    divergence: Some(Box::new(ReplayDivergence {
+                        oplog_index: Self::RPC_START,
+                        expected: ReplayStep::HostCall(ReplayHostCall {
+                            function_name: HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult
+                                .to_string(),
+                            durable_function_type: DurableFunctionType::WriteRemote.into(),
+                            parent_start_index: None,
+                            invocation_id: None,
+                            observational_owner: None,
+                            carries_request: false,
+                            request: None,
+                        }),
+                        actual: ReplayStep::EndOfHistory(golem_schema::Empty {}),
+                        mismatched: vec![],
+                        replay_start: None,
+                    })),
+                }
+            } else {
+                OplogEntry::Log {
+                    timestamp,
+                    parent_start_index: None,
+                    invocation: None,
+                    level: LogLevel::Stderr,
+                    context: String::new(),
+                    message: "filler".to_string(),
+                    trace_context: None,
+                }
+            };
+            let added = executor
+                .add_and_commit_oplog_entry(&target.agent_id(), entry)
+                .await?;
+            assert_eq!(added.as_u64(), index);
+        }
+        // The stop writes the status of the target now. A later background write would read the
+        // oplog of the target and look up its retention during a call of the test.
+        executor.stop_when_idle(&target, GATE_TIMEOUT).await?;
+        let response = golem_common::serialization::serialize(&response)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        Ok(Self {
+            context,
+            authority,
+            executor,
+            target,
+            response,
+        })
+    }
+
+    /// Starts a reader agent named `name`, whose grant covers the indexes of the oplog of the
+    /// target in `windows`.
+    async fn reader(
+        &self,
+        host_api_tests: &PrecompiledComponent,
+        name: &str,
+        windows: &[(OplogIndex, OplogIndex)],
+    ) -> anyhow::Result<ForgedRpcEndReader> {
+        let grants = std::iter::once("agent(?agent) @ * : view : *".to_string())
+            .chain(windows.iter().map(|(start, end)| {
+                format!("oplog(?env/*/*) @ * : read : start={start}:end={end}")
+            }))
+            .collect::<Vec<_>>();
+        let component = self
+            .executor
+            .component_dep(&self.context.default_environment_id, host_api_tests)
+            .name(name)
+            .without_default_host_permissions("GolemHostApi")
+            .grant(
+                "GolemHostApi",
+                parse_grants(&grants.iter().map(String::as_str).collect::<Vec<_>>()),
+            )
+            .store()
+            .await?;
+        let agent = agent_key!("GolemHostApi", name);
+        // The target keeps its card as the reader's card becomes the root card.
+        self.authority.add_card(
+            self.authority
+                .root_card()
+                .expect("the previous card is the root card"),
+        );
+        let (_, id) = start_card_agent(&self.executor, &self.authority, &component, &agent).await?;
+        Ok(ForgedRpcEndReader {
+            component,
+            agent,
+            id,
+        })
+    }
+
+    /// Reads the `End` as `reader` in the way `read` names, and gives `Ok(())` when the read
+    /// succeeds and, for `get-oplog` and `search-oplog`, gives the `End` and the `FailedUpdate`.
+    /// `before` runs before the call that reads the `End`, or for
+    /// [`ForgedRpcEndRead::EnrichRepaired`] while the executor holds the `End` of the call.
+    async fn read(
+        &self,
+        reader: &ForgedRpcEndReader,
+        read: ForgedRpcEndRead,
+        before: impl FnOnce(),
+    ) -> Result<(), String> {
+        let target = self.target.agent_id();
+        let enrich = || {
+            self.executor.invoke_and_await_typed::<Result<(), String>>(
+                &reader.component,
+                &reader.agent,
+                "enrich_forged_end",
+                data_value!(
+                    target.clone(),
+                    Self::END.as_u64(),
+                    Self::RPC_START.as_u64(),
+                    self.response.clone()
+                ),
+            )
+        };
+        let result = match read {
+            ForgedRpcEndRead::Enrich => {
+                before();
+                enrich().await
+            }
+            ForgedRpcEndRead::EnrichRepaired => {
+                invoke_losing_end(
+                    &self.executor,
+                    &reader.id.agent_id,
+                    HostFunctionName::GolemApiEnrichOplogEntries,
+                    enrich(),
+                    before,
+                )
+                .await
+            }
+            ForgedRpcEndRead::GetOplog => {
+                before();
+                self.executor
+                    .invoke_and_await_typed::<Result<Option<u64>, String>>(
+                        &reader.component,
+                        &reader.agent,
+                        "read_oplog_batch_size",
+                        data_value!(target.clone(), Self::END.as_u64()),
+                    )
+                    .await
+                    .map(|batch| match batch {
+                        Ok(Some(size))
+                            if size > Self::FAILED_UPDATE.as_u64() - Self::END.as_u64() =>
+                        {
+                            Ok(())
+                        }
+                        batch => Err(format!(
+                            "the batch does not hold the End and the FailedUpdate: {batch:?}"
+                        )),
+                    })
+            }
+            ForgedRpcEndRead::SearchOplog => {
+                let opened = self
+                    .executor
+                    .invoke_and_await_typed::<Result<Option<Vec<u64>>, String>>(
+                        &reader.component,
+                        &reader.agent,
+                        "search_oplog_result",
+                        data_value!(target.clone(), "end"),
+                    )
+                    .await;
+                match opened {
+                    Ok(Ok(Some(_))) => {
+                        before();
+                        self.executor
+                            .invoke_and_await_typed::<Result<Vec<u64>, String>>(
+                                &reader.component,
+                                &reader.agent,
+                                "continue_kept_oplog_search",
+                                data_value!(5u64),
+                            )
+                            .await
+                            .map(|found| match found {
+                                Ok(found)
+                                    if found.contains(&Self::END.as_u64())
+                                        && found.contains(&Self::FAILED_UPDATE.as_u64()) =>
+                                {
+                                    Ok(())
+                                }
+                                found => Err(format!(
+                                    "the search did not find the End and the FailedUpdate: \
+                                     {found:?}"
+                                )),
+                            })
+                    }
+                    opened => Ok(Err(format!("the search did not open: {opened:?}"))),
+                }
+            }
+        };
+        result.unwrap_or_else(|error| Err(format!("the invocation failed: {error:#}")))
+    }
+}
+
+/// `enrich-oplog-entries` checks the grant for the `Start` of a passed RPC `End` whose response
+/// refers to its remote result, before it reads that `Start`. The reader passes the `End` of a
+/// [`ForgedRpcEnd`]. The attribution of the `End` reads a retained start after the `Start`, so it
+/// neither checks nor reads the `Start`; the grant check and the public form read the whole oplog.
+/// A reader whose grant covers the session record and the `End` but not the `Start` is refused,
+/// and the call does not read the `Start`. A reader whose grant also covers the `Start` gets the
+/// entry.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn oplog_enrichment_checks_the_grant_for_an_rpc_start_that_its_attribution_omitted(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let forged = ForgedRpcEnd::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "omitted-rpc-start",
+        |overrides| overrides,
+    )
+    .await?;
+    let target = forged.target.agent_id();
+    let session_and_end = (ForgedRpcEnd::SESSION, ForgedRpcEnd::END);
+    let start = (ForgedRpcEnd::RPC_START, ForgedRpcEnd::RPC_START);
+
+    let mut results = Vec::new();
+    let mut all_reads = Vec::new();
+    for (name, windows) in [
+        ("rpc-start-ungranted", vec![session_and_end]),
+        ("rpc-start-granted", vec![session_and_end, start]),
+    ] {
+        let reader = forged.reader(host_api_tests, name, &windows).await?;
+        // The grant check, the attribution and the public form each look up the retention once.
+        forged
+            .executor
+            .answer_next_oplog_retention(&target, OplogRetention::FULL);
+        forged.executor.answer_next_oplog_retention(
+            &target,
+            retention_at(ForgedRpcEnd::RPC_START.as_u64() + 1),
+        );
+        let reads = forged.executor.oplog_service_reads(&target).len();
+        let enriched = forged.read(&reader, ForgedRpcEndRead::Enrich, || {}).await;
+        let reads = forged.executor.oplog_service_reads(&target)[reads..].to_vec();
+        results.push((name, enriched, reads_index(&reads, ForgedRpcEnd::RPC_START)));
+        all_reads.push((name, reads));
+    }
+
+    assert_eq!(
+        results,
+        vec![
+            (
+                "rpc-start-ungranted",
+                Err("agent operation permission denied".to_string()),
+                false
+            ),
+            ("rpc-start-granted", Ok(()), true),
+        ],
+        "the call reads the Start of the RPC only with a grant for it: {all_reads:?}"
+    );
+    Ok(())
+}
+
+/// A failure of the grant check backend in a guest oplog read traps the call, which leaves its
+/// `Start` for the retry to repair. The reader reads the `End` of a [`ForgedRpcEnd`] in each way of
+/// [`ForgedRpcEndRead`], with a grant for the whole oplog of the target. The grant checks of the
+/// read set, of the attribution, of the public form and of the divergences read the agent mode of
+/// the target, and so do the reads of the target oplog. Each read of an agent mode in a call fails
+/// once in turn. A failure in a grant check traps the call once, and the retry reads the `End`. A
+/// failure in another read reaches the caller, and the test counts these reads for each way of
+/// reading. No call leaves its `Start` without a terminal.
+#[test]
+#[timeout("10m")]
+#[tracing::instrument]
+async fn a_guest_oplog_read_retries_a_grant_check_that_its_backend_failed(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const AGENT_MODE_READ: &str = "read_cached_agent_mode";
+    const FAILURE: &str = "the key-value storage failed";
+    const READS: [ForgedRpcEndRead; 4] = [
+        ForgedRpcEndRead::Enrich,
+        ForgedRpcEndRead::EnrichRepaired,
+        ForgedRpcEndRead::GetOplog,
+        ForgedRpcEndRead::SearchOplog,
+    ];
+    // A search reads windows of 100 indexes, and a get-oplog batch from the End checks the grant for
+    // a page of 100 indexes from it.
+    let windows = [(OplogIndex::INITIAL, OplogIndex::from_u64(300))];
+
+    /// The `Error` entries of the oplog of `reader`, and its `Start`s without a terminal.
+    async fn reader_oplog(
+        executor: &TestWorkerExecutor,
+        reader: &ForgedRpcEndReader,
+    ) -> anyhow::Result<(usize, Vec<OplogIndex>)> {
+        let oplog = executor.get_oplog(&reader.id, OplogIndex::INITIAL).await?;
+        let errors = oplog
+            .iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
+            .count();
+        let unfinished = oplog
+            .iter()
+            .filter(|entry| {
+                matches!(entry.entry, PublicOplogEntry::Start(_))
+                    && oplog.call(entry.oplog_index).ends.is_empty()
+            })
+            .map(|entry| entry.oplog_index)
+            .collect();
+        Ok((errors, unfinished))
+    }
+
+    let faults = KeyValueStorageFaults::default();
+    let forged = ForgedRpcEnd::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "grant-backend-failure",
+        |overrides| TestExecutorOverrides {
+            wrap_key_value_storage: Some(Arc::new({
+                let faults = faults.clone();
+                move |inner| Arc::new(FaultInjectingKeyValueStorage::new(inner, faults.clone()))
+            })),
+            ..overrides
+        },
+    )
+    .await?;
+
+    // The reads of another reader count the reads of an agent mode in each way of reading, and
+    // the Error entries that a read adds without a failure, such as the loss of an End.
+    let counter = forged
+        .reader(host_api_tests, "grant-backend-failure-counter", &windows)
+        .await?;
+    let mut calls = Vec::new();
+    for read in READS {
+        let (errors_before, _) = reader_oplog(&forged.executor, &counter).await?;
+        let start = std::sync::Mutex::new(0);
+        let result = forged
+            .read(&counter, read, || {
+                *start.lock().unwrap() = faults.calls(AGENT_MODE_READ)
+            })
+            .await;
+        assert_eq!(
+            result,
+            Ok(()),
+            "the reader has every grant that it needs: {read:?}"
+        );
+        let reads = faults.calls(AGENT_MODE_READ) - *start.lock().unwrap();
+        let (errors, _) = reader_oplog(&forged.executor, &counter).await?;
+        calls.push((read, reads, errors - errors_before));
+    }
+
+    let mut outcomes = Vec::new();
+    for (read, reads, base_errors) in calls {
+        for failed in 0..reads {
+            let reader = forged
+                .reader(
+                    host_api_tests,
+                    &format!("grant-backend-failure-{read:?}-{failed}").to_lowercase(),
+                    &windows,
+                )
+                .await?;
+            let result = forged
+                .read(&reader, read, || {
+                    faults.fail_after(
+                        AGENT_MODE_READ,
+                        failed,
+                        1,
+                        KeyValueStorageError::Other(FAILURE.to_string()),
+                    )
+                })
+                .await;
+            faults.clear();
+            let (errors, unfinished) = reader_oplog(&forged.executor, &reader).await?;
+            outcomes.push((read, failed, result, errors - base_errors, unfinished));
+        }
+    }
+
+    let unexpected = outcomes
+        .iter()
+        .filter(|(_, _, result, traps, unfinished)| {
+            let expected = match result {
+                Ok(()) => *traps == 1,
+                Err(error) => error.contains(FAILURE) && *traps == 0,
+            };
+            !expected || !unfinished.is_empty()
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        unexpected.is_empty(),
+        "each failure traps the call once and the retry reads, or it reaches the caller, and each \
+         Start gets a terminal: {unexpected:?} of {outcomes:?}"
+    );
+    // The failures that reach the caller are not in a grant check. The executor resolves the
+    // reader to start the invocation, except in the retry of a repaired call. The call resolves
+    // the target before it reads the target oplog: get-oplog and search-oplog do so for each
+    // batch, and get-oplog also reads the target status for its first batch. The call reports
+    // these failures as read errors. A failure in a grant check that reached the caller would add
+    // to these counts.
+    let caller_failures = READS.map(|read| {
+        let count = outcomes
+            .iter()
+            .filter(|(call_read, _, result, ..)| *call_read == read && result.is_err())
+            .count();
+        (read, count)
+    });
+    assert_eq!(
+        caller_failures,
+        [
+            (ForgedRpcEndRead::Enrich, 2),
+            (ForgedRpcEndRead::EnrichRepaired, 1),
+            (ForgedRpcEndRead::GetOplog, 3),
+            (ForgedRpcEndRead::SearchOplog, 3),
+        ],
+        "only the failures that are not in a grant check reach the caller: {outcomes:?}"
+    );
     Ok(())
 }
 
@@ -7371,6 +9179,12 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
                 ),
                 (format!("SELECT 1 OPERATOR({schema}.##) 2"), 1),
                 (format!("SELECT (1::{schema}.custom_type).value"), 1),
+                (
+                    format!(
+                        "SELECT to_regclass((SELECT '{schema}.allowed' WHERE {schema}.writer() > 0))"
+                    ),
+                    1,
+                ),
             ] {
                 let before: i32 = sqlx::query_scalar(&format!("SELECT value FROM {schema}.secret"))
                     .fetch_one(&pool)
@@ -7411,6 +9225,36 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
                             .fetch_one(&pool)
                             .await?;
                     assert_eq!(before, after, "denied expression must not execute");
+                }
+            }
+
+            for (table, expected) in [("allowed", narrow), ("secret", false)] {
+                let statement = format!(
+                    "SELECT to_regclass('{schema}.allowed') IS NOT NULL FROM {schema}.{table}"
+                );
+                let result = executor
+                    .invoke_and_await_typed::<Result<String, String>>(
+                        &component,
+                        &agent,
+                        "postgres_operation_result",
+                        data_value!(operation, address.clone(), statement.clone()),
+                    )
+                    .await?;
+                if expected {
+                    assert!(
+                        result.is_ok(),
+                        "{case}: {operation}: {statement}: {result:?}"
+                    );
+                } else {
+                    assert_guest_error(
+                        &result,
+                        |error| {
+                            error.contains("RDBMS permission denied")
+                                && !error.contains("cannot safely determine SQL targets")
+                                && !error.contains("explicitly assigned rdbms unanalyzed grant")
+                        },
+                        &format!("{case}: {operation}: {statement} must enforce table grants"),
+                    );
                 }
             }
         }
@@ -7459,6 +9303,41 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
         assert_eq!(
             before, after,
             "qualified guest expressions must not call shadow objects"
+        );
+
+        // An unsupported lookup must execute the original SQL, including its
+        // search-path dispatch, only with explicit unanalyzed authority.
+        let statement = format!(
+            "SELECT to_regclass(CASE WHEN now('fallback') IS NOT NULL THEN '{schema}.allowed' END)"
+        );
+        let result = executor
+            .invoke_and_await_typed::<Result<String, String>>(
+                &component,
+                &agent,
+                "postgres_operation_result",
+                data_value!(
+                    "connection-query",
+                    shadow_address.to_string(),
+                    statement.clone()
+                ),
+            )
+            .await?;
+        if broad {
+            assert_eq!(result, Ok("query".to_string()), "{case}: {statement}");
+        } else {
+            assert_guest_error(
+                &result,
+                |error| error.contains("explicitly assigned rdbms unanalyzed grant"),
+                &format!("{case}: {statement}"),
+            );
+        }
+        let after: i32 = sqlx::query_scalar(&format!("SELECT value FROM {schema}.secret"))
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(
+            after,
+            before + i32::from(broad),
+            "only authorized original SQL must call the shadow now(text)"
         );
     }
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -11409,6 +13288,73 @@ async fn template_transfer_repaired_after_its_derived_child_reuses_the_child(
         )
         .await?;
     assert_eq!(installed.len(), 1);
+    Ok(())
+}
+
+/// A source revokes a card of its wallet through the registry. A never-live fork cut after
+/// the revoke, updated to its own revision, reproduces the recorded revoke result: the registry
+/// sees no further revoke and no card creation, and the update succeeds. Recording the revoked
+/// cards in the local card cache is allowed, since it reaches no peer.
+#[test]
+#[timeout("4m")]
+#[tracing::instrument]
+async fn a_completed_revoke_replays_on_a_never_live_fork_without_a_registry_mutation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        scope_card_overrides(&authority).with_agent_sockets(),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .update_agent_provision_config("ScopeCardAgent", |config| {
+            let positive = &mut config.initial_permissions.lower_bound.positive;
+            positive.extend(scope_card_initial_permissions());
+            positive.push(parse_polymorphic_permission("card(*) @ * : revoke : *").unwrap());
+        })
+        .store()
+        .await?;
+    let source = agent_key!("ScopeCardAgent", "never-live-revoke");
+    configure_scope_card_root(&authority, &component, &source)?;
+    let source_id = executor.start_agent(&component.id, source.clone()).await?;
+    let target_card = registry_test_card();
+    let target_card_id = target_card.card_id();
+    authority.add_card(target_card.clone());
+    executor
+        .queue_card_install(&source_id.agent_id, target_card)
+        .await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &source,
+            "revoke_card_by_id",
+            data_value!(SchemaCardId::from(target_card_id.0)),
+        )
+        .await?;
+    assert_eq!(authority.revoke_card_count(), 1);
+    let created = authority.create_card_count.load(Ordering::SeqCst);
+    let cut = crate::never_live::tip(&executor, &source_id).await?;
+
+    let fork = executor.fork_worker_never_live(&source_id, cut).await?;
+    executor
+        .auto_update_worker(&fork, component.revision, false)
+        .await?;
+    let outcomes =
+        crate::never_live::settled_update_outcomes(&executor, &fork, OplogIndex::NONE).await?;
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert!(
+        matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
+        "{outcomes:?}"
+    );
+    assert_eq!(authority.revoke_card_count(), 1);
+    assert_eq!(authority.create_card_count.load(Ordering::SeqCst), created);
     Ok(())
 }
 

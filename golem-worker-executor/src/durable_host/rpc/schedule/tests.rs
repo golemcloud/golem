@@ -53,6 +53,14 @@ struct ScheduleSession(SessionAnswer);
 
 #[async_trait]
 impl WorkerProxy for ScheduleSession {
+    async fn wake_rpc_waiter(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: golem_common::model::AgentFingerprint,
+    ) -> Result<(), WorkerProxyError> {
+        Ok(())
+    }
+
     async fn invocation_handle(
         &self,
         _: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
@@ -168,7 +176,13 @@ impl WorkerProxy for ScheduleSession {
     ) -> Result<(), WorkerProxyError> {
         unimplemented!()
     }
-    async fn resume(&self, _: &OwnedAgentId, _: bool, _: &AuthCtx) -> Result<(), WorkerProxyError> {
+    async fn resume(
+        &self,
+        _: &OwnedAgentId,
+        _: bool,
+        _: Caller,
+        _: &AuthCtx,
+    ) -> Result<(), WorkerProxyError> {
         unimplemented!()
     }
     async fn fork_worker(
@@ -186,6 +200,7 @@ impl WorkerProxy for ScheduleSession {
         _: &OwnedAgentId,
         _: RevertWorkerTarget,
         _: Option<ResolvedRevert>,
+        _: Caller,
         _: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         unimplemented!()
@@ -203,6 +218,7 @@ impl WorkerProxy for ScheduleSession {
         &self,
         _: &OwnedAgentId,
         _: InvocationId,
+        _: Caller,
         _: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
         unimplemented!()

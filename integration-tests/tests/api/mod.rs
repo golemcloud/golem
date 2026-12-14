@@ -35,8 +35,13 @@ mod revision_reads;
 mod rpc_auth;
 mod security_schemes;
 pub(crate) mod streaming_rpc;
+mod tool_env_overlay;
 
 use golem_test_framework::config::EnvBasedTestDependencies;
 use test_r::inherit_test_dep;
 
 inherit_test_dep!(EnvBasedTestDependencies);
+inherit_test_dep!(
+    #[tagged_as("postgres")]
+    EnvBasedTestDependencies
+);

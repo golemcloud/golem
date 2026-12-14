@@ -61,15 +61,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             },
         };
         if result == Some(false) {
-            self.worker_service()
-                .remove_cached_status(
-                    &self.owned_agent_id,
-                    self.initial_worker_metadata.fingerprint,
-                )
+            // No flush or checkpoint writes between the removal and the next change of the
+            // status, so the archived agent keeps no cached status.
+            self.status_flusher
+                .remove_cached(self.status_checkpointer.remove_cached(
+                    self.worker_service().remove_cached_status(
+                        &self.owned_agent_id,
+                        self.initial_worker_metadata.fingerprint,
+                    ),
+                ))
                 .await?;
         }
         Ok(result)
     }
+    /// Observes the resident status in actor order without repairing it from storage. An actor
+    /// that stopped after the active-agent snapshot no longer contributes a running agent.
+    pub(crate) async fn resident_listing_status(
+        &self,
+    ) -> Result<Option<Arc<AgentStatusRecord>>, WorkerExecutorError> {
+        self.state_actor.observe_status().await
+    }
+
     pub async fn get_latest_worker_metadata(&self) -> AgentMetadata {
         let updated_status = self.state_actor.status().await.as_ref().clone();
         let result = self.get_initial_worker_metadata();

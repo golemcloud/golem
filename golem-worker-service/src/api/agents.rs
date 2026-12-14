@@ -38,7 +38,7 @@ use poem_openapi::types::Type;
 use poem_openapi::{ApiExtractor, ApiExtractorType, ExtractParamOptions};
 use poem_openapi_derive::{ApiResponse, Enum, Object, OpenApi, Union};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tracing::Instrument;
 
@@ -662,7 +662,7 @@ pub struct AgentInvocationResult {
 
 /// Select exactly one target: `agentId` for an existing real owner, or `componentId`
 /// for a fresh owner using that deployed component's baseline without constructing an agent.
-/// Component tools use durable owners; host tools use ephemeral owners. Input is required.
+/// Standalone component and host tools use durable owners. Input is required.
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
 #[oai(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
@@ -674,6 +674,11 @@ pub struct NativeToolInvocationRequest {
     pub input: Option<ExternalTypedSchemaValue>,
     pub mode: NativeToolInvocationMode,
     pub schedule_at: Option<OpenApiTimestamp>,
+    /// Environment variables for the invocation and every tool call it makes. They apply over
+    /// the owner's `env` and never replace Golem's own variables.
+    #[oai(default)]
+    #[serde(default)]
+    pub env_overlay: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]

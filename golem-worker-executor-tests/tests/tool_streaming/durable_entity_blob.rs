@@ -119,6 +119,7 @@ async fn invoke_blob_tool(
             InvocationContextStack::fresh(),
             caller,
             None,
+            Default::default(),
         )
         .await
         .map(|output| output.result)

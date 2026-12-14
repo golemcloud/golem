@@ -105,10 +105,10 @@ fn standalone_tool_activation() -> ToolActivationSnapshot {
     let plugin = |grant, destination: &str| InstalledPlugin {
         installation_id: Uuid::from_u128(grant).into(),
         installation_name: format!("processor-{grant}"),
-        environment_plugin_grant_id: Uuid::from_u128(grant).into(),
+        environment_plugin_grant_id: Some(Uuid::from_u128(grant).into()),
         priority: PluginPriority(0),
         parameters: [("destination".to_string(), destination.to_string())].into(),
-        plugin_registration_id: Uuid::from_u128(20).into(),
+        plugin_registration_id: Some(Uuid::from_u128(20).into()),
         plugin_name: "audit-processor".to_string(),
         plugin_version: "1.0.0".to_string(),
         oplog_processor_component_id: Some(ComponentId(Uuid::from_u128(21))),

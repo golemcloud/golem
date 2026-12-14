@@ -50,15 +50,15 @@ object OplogApi {
   )
 
   enum OwnerKind {
-    case ComponentAgent, EphemeralExternalTool, OplogProcessor
+    case ComponentAgent, OplogProcessor, StandaloneTool
   }
 
   object OwnerKind {
     private[host] def fromJs(raw: String): OwnerKind = raw match {
-      case "component-agent"         => ComponentAgent
-      case "ephemeral-external-tool" => EphemeralExternalTool
-      case "oplog-processor"         => OplogProcessor
-      case other                     => throw new IllegalArgumentException(s"Unknown owner kind: $other")
+      case "component-agent" => ComponentAgent
+      case "oplog-processor" => OplogProcessor
+      case "standalone-tool" => StandaloneTool
+      case other             => throw new IllegalArgumentException(s"Unknown owner kind: $other")
     }
   }
 
@@ -400,31 +400,81 @@ object OplogApi {
 
   final case class LogParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[UUID],
     level: LogLevel,
     context: String,
     message: String,
     traceContext: Option[LogTraceContext]
   )
 
+  /** A plugin activation. The requester is who asked for it. */
   final case class ActivatePluginParameters(
     timestamp: ContextApi.DateTime,
-    plugin: PluginInstallationDescription
+    plugin: PluginInstallationDescription,
+    requester: PublicCaller
   )
 
+  /** A plugin deactivation. The requester is who asked for it. */
   final case class DeactivatePluginParameters(
     timestamp: ContextApi.DateTime,
-    plugin: PluginInstallationDescription
+    plugin: PluginInstallationDescription,
+    requester: PublicCaller
   )
 
+  /**
+   * A revert of the region from `start` to `end`. The requester is who asked
+   * for it.
+   */
   final case class RevertParameters(
     timestamp: ContextApi.DateTime,
     start: OplogIndex,
-    end: OplogIndex
+    end: OplogIndex,
+    restoredRevision: BigInt,
+    requester: PublicCaller
   )
 
+  /**
+   * An interrupt. The requester is who asked for it, and is empty for an
+   * internal interrupt.
+   */
+  final case class InterruptedParameters(
+    timestamp: ContextApi.DateTime,
+    requester: Option[PublicCaller]
+  )
+
+  /**
+   * A start that continues an interrupted invocation. The requester is who
+   * asked for it with a management resume, and is empty for a start that no
+   * resume asked for.
+   */
+  final case class ResumedParameters(
+    timestamp: ContextApi.DateTime,
+    requester: Option[PublicCaller]
+  )
+
+  /** An accepted simulated crash and who requested it. */
+  final case class SimulatedCrashParameters(
+    timestamp: ContextApi.DateTime,
+    requester: PublicCaller
+  )
+
+  /**
+   * An accepted management resume that continues no interrupted invocation, and
+   * who requested it.
+   */
+  final case class ResumeRequestedParameters(
+    timestamp: ContextApi.DateTime,
+    requester: PublicCaller
+  )
+
+  /**
+   * The cancellation of a pending invocation. The requester is who asked for
+   * it, and is empty for internal cleanup.
+   */
   final case class CancelPendingInvocationParameters(
     timestamp: ContextApi.DateTime,
-    invocationId: UUID
+    invocationId: UUID,
+    requester: Option[PublicCaller]
   )
 
   final case class BeginRemoteTransactionParameters(
@@ -486,8 +536,8 @@ object OplogApi {
     final case class RecoverySucceeded(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class Interrupted(ts: ContextApi.DateTime) extends OplogEntry {
-      def timestamp: ContextApi.DateTime = ts
+    final case class Interrupted(params: InterruptedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class Exited(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
@@ -534,8 +584,8 @@ object OplogApi {
     final case class Restart(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class Resumed(ts: ContextApi.DateTime) extends OplogEntry {
-      def timestamp: ContextApi.DateTime = ts
+    final case class Resumed(params: ResumedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class ActivatePlugin(params: ActivatePluginParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
@@ -575,6 +625,9 @@ object OplogApi {
     final case class SnapshotConfirmed(ts: ContextApi.DateTime, filesystemSnapshot: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class PeriodicSnapshotRejections(ts: ContextApi.DateTime, indexes: List[OplogIndex]) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class SecretStandInCreated(ts: ContextApi.DateTime, secret: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
@@ -589,7 +642,25 @@ object OplogApi {
         extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class RpcWaiterRegistered(
+      ts: ContextApi.DateTime,
+      invocationId: UUID,
+      waiterAgentId: AgentId,
+      waiterEnvironmentId: UUID,
+      waiterFingerprint: UUID
+    ) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
+    final case class RpcWaitersWoken(ts: ContextApi.DateTime, invocationId: UUID) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class SimulatedCrash(params: SimulatedCrashParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class ResumeRequested(params: ResumeRequestedParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class Start(params: StartParameters) extends OplogEntry {
@@ -670,7 +741,7 @@ object OplogApi {
         case "suspend"            => Suspend(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "error"              => Error(parseErrorParameters(v.asInstanceOf[JsErrorParameters]))
         case "recovery-succeeded" => RecoverySucceeded(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
-        case "interrupted"        => Interrupted(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
+        case "interrupted"        => Interrupted(parseInterruptedParameters(v.asInstanceOf[JsInterruptedParameters]))
         case "exited"             => Exited(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "set-retry-policy"   =>
           SetRetryPolicy(parseSetRetryPolicyParameters(v.asInstanceOf[JsSetRetryPolicyParameters]))
@@ -695,7 +766,7 @@ object OplogApi {
         case "drop-resource"   => DropResource(parseDropResourceParameters(v.asInstanceOf[JsDropResourceParameters]))
         case "log"             => Log(parseLogParameters(v.asInstanceOf[JsLogParameters]))
         case "restart"         => Restart(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
-        case "resumed"         => Resumed(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
+        case "resumed"         => Resumed(parseResumedParameters(v.asInstanceOf[JsResumedParameters]))
         case "activate-plugin" =>
           ActivatePlugin(parseActivatePluginParameters(v.asInstanceOf[JsActivatePluginParameters]))
         case "deactivate-plugin" =>
@@ -728,6 +799,12 @@ object OplogApi {
         case "snapshot-confirmed" =>
           val sc = v.asInstanceOf[JsSnapshotConfirmedParameters]
           SnapshotConfirmed(ts = parseDateTime(sc.timestamp), filesystemSnapshot = sc.filesystemSnapshot)
+        case "periodic-snapshot-rejections" =>
+          val rejections = v.asInstanceOf[JsPeriodicSnapshotRejectionsParameters]
+          PeriodicSnapshotRejections(
+            parseDateTime(rejections.timestamp),
+            rejections.indexes.toList.map(i => BigInt(i.toString))
+          )
         case "secret-stand-in-created" =>
           val sc = v.asInstanceOf[JsSecretStandInCreatedParameters]
           SecretStandInCreated(ts = parseDateTime(sc.timestamp), secret = sc.secret)
@@ -745,6 +822,18 @@ object OplogApi {
             anchor = BigInt(fp.anchor.toString),
             point = BigInt(fp.point.toString)
           )
+        case "rpc-waiter-registered" =>
+          val rw = v.asInstanceOf[JsRpcWaiterRegisteredParameters]
+          RpcWaiterRegistered(
+            ts = parseDateTime(rw.timestamp),
+            invocationId = JsUuid.toUuid(rw.invocationId),
+            waiterAgentId = parseAgentId(rw.waiterAgentId),
+            waiterEnvironmentId = JsUuid.toUuid(rw.waiterEnvironmentId.uuid),
+            waiterFingerprint = JsUuid.toUuid(rw.waiterFingerprint)
+          )
+        case "rpc-waiters-woken" =>
+          val ww = v.asInstanceOf[JsRpcWaitersWokenParameters]
+          RpcWaitersWoken(ts = parseDateTime(ww.timestamp), invocationId = JsUuid.toUuid(ww.invocationId))
         case "oplog-processor-checkpoint" =>
           val cp = v.asInstanceOf[JsOplogProcessorCheckpointParameters]
           OplogProcessorCheckpoint(
@@ -758,6 +847,10 @@ object OplogApi {
               lastBatchStart = BigInt(cp.lastBatchStart.toString)
             )
           )
+        case "simulated-crash" =>
+          SimulatedCrash(parseSimulatedCrashParameters(v.asInstanceOf[JsSimulatedCrashParameters]))
+        case "resume-requested" =>
+          ResumeRequested(parseResumeRequestedParameters(v.asInstanceOf[JsResumeRequestedParameters]))
         case other =>
           throw new IllegalArgumentException(s"Unknown oplog entry tag: $other")
       }
@@ -969,8 +1062,9 @@ object OplogApi {
   private def parseAgentInvocationStartedParameters(
     raw: JsAgentInvocationStartedParameters
   ): AgentInvocationStartedParameters = {
-    val inv       = raw.invocation
-    val walletPin = parseWalletPin(raw.walletPin)
+    val inv          = raw.invocation
+    val walletPin    = parseWalletPin(raw.walletPin)
+    val invocationId = Some(JsUuid.toUuid(raw.invocationId))
     inv.tag match {
       case "agent-method-invocation" | "exported-function" =>
         val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsAgentMethodInvocationParameters]
@@ -982,7 +1076,7 @@ object OplogApi {
             if (js.isUndefined(fi) || fi == null) Nil
             else List(typedFromJs(fi.asInstanceOf[JsTypedSchemaValue]))
           },
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
@@ -995,7 +1089,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<agent-initialization>",
           request = Nil,
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
@@ -1008,7 +1102,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = p.toolName,
           request = List(typedFromJs(p.input)),
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
@@ -1021,7 +1115,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<save-snapshot>",
           request = Nil,
-          invocationId = None,
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
@@ -1034,7 +1128,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<load-snapshot>",
           request = Nil,
-          invocationId = None,
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
@@ -1047,7 +1141,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<process-oplog-entries>",
           request = Nil,
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
@@ -1059,7 +1153,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = s"<$other>",
           request = Nil,
-          invocationId = None,
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
@@ -1253,6 +1347,7 @@ object OplogApi {
   private def parseLogParameters(raw: JsLogParameters): LogParameters =
     LogParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(JsUuid.toUuid),
       level = LogLevel.fromString(raw.level),
       context = raw.context,
       message = raw.message,
@@ -1262,20 +1357,48 @@ object OplogApi {
   private def parseActivatePluginParameters(raw: JsActivatePluginParameters): ActivatePluginParameters =
     ActivatePluginParameters(
       timestamp = parseDateTime(raw.timestamp),
-      plugin = parsePluginInstallationDescription(raw.plugin)
+      plugin = parsePluginInstallationDescription(raw.plugin),
+      requester = parsePublicCaller(raw.requester)
     )
 
   private def parseDeactivatePluginParameters(raw: JsDeactivatePluginParameters): DeactivatePluginParameters =
     DeactivatePluginParameters(
       timestamp = parseDateTime(raw.timestamp),
-      plugin = parsePluginInstallationDescription(raw.plugin)
+      plugin = parsePluginInstallationDescription(raw.plugin),
+      requester = parsePublicCaller(raw.requester)
     )
 
   private def parseRevertParameters(raw: JsRevertParameters): RevertParameters =
     RevertParameters(
       timestamp = parseDateTime(raw.timestamp),
       start = BigInt(raw.droppedRegion.start.toString),
-      end = BigInt(raw.droppedRegion.end.toString)
+      end = BigInt(raw.droppedRegion.end.toString),
+      restoredRevision = BigInt(raw.restoredRevision.toString),
+      requester = parsePublicCaller(raw.requester)
+    )
+
+  private def parseInterruptedParameters(raw: JsInterruptedParameters): InterruptedParameters =
+    InterruptedParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = raw.requester.toOption.map(parsePublicCaller)
+    )
+
+  private def parseResumedParameters(raw: JsResumedParameters): ResumedParameters =
+    ResumedParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = raw.requester.toOption.map(parsePublicCaller)
+    )
+
+  private def parseSimulatedCrashParameters(raw: JsSimulatedCrashParameters): SimulatedCrashParameters =
+    SimulatedCrashParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = parsePublicCaller(raw.requester)
+    )
+
+  private def parseResumeRequestedParameters(raw: JsResumeRequestedParameters): ResumeRequestedParameters =
+    ResumeRequestedParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = parsePublicCaller(raw.requester)
     )
 
   private def parseCancelPendingInvocationParameters(
@@ -1283,7 +1406,8 @@ object OplogApi {
   ): CancelPendingInvocationParameters =
     CancelPendingInvocationParameters(
       timestamp = parseDateTime(raw.timestamp),
-      invocationId = JsUuid.toUuid(raw.invocationId)
+      invocationId = JsUuid.toUuid(raw.invocationId),
+      requester = raw.requester.toOption.map(parsePublicCaller)
     )
 
   private def parseBeginRemoteTransactionParameters(
@@ -1301,17 +1425,129 @@ object OplogApi {
     )
 
   // ---------------------------------------------------------------------------
+  // Attribution
+  // ---------------------------------------------------------------------------
+
+  enum AgentEntityKind {
+    case Tool, ToolMiddleware
+  }
+
+  enum EntityCallMode {
+    case Synchronous, Asynchronous, FireAndForget
+  }
+
+  /** An entity that runs inside an agent. */
+  final case class AgentEntity(kind: AgentEntityKind, name: String)
+
+  /** The tool command that an entity invocation ran. */
+  final case class ToolInvocationOperation(
+    commandPath: List[String],
+    hasStdin: Boolean,
+    hasStdout: Boolean,
+    declaresStdout: Boolean,
+    hasStderr: Boolean,
+    declaresStderr: Boolean
+  )
+
+  /** One entity invocation; `startIndex` is the index of its `start` entry. */
+  final case class EntityInvocation(
+    entity: AgentEntity,
+    startIndex: OplogIndex,
+    callMode: EntityCallMode,
+    operation: Option[ToolInvocationOperation]
+  )
+
+  /**
+   * The entity invocation that executed an entry. `ancestors` are ordered from
+   * the root entity invocation to the immediate parent of `invocation`.
+   */
+  final case class EntityInvocationContext(invocation: EntityInvocation, ancestors: List[EntityInvocation])
+
+  /**
+   * What executed an oplog entry: the agent itself, or an entity that runs
+   * inside it.
+   */
+  sealed trait Attribution extends Product with Serializable
+  object Attribution {
+    case object Agent                                         extends Attribution
+    final case class Entity(context: EntityInvocationContext) extends Attribution
+
+    private[host] def fromJs(raw: js.Any): Attribution = {
+      val dyn = raw.asInstanceOf[js.Dynamic]
+      dyn.tag.asInstanceOf[String] match {
+        case "agent"  => Agent
+        case "entity" =>
+          val context = dyn.selectDynamic("val")
+          Entity(
+            EntityInvocationContext(
+              invocation = parseEntityInvocation(context.invocation),
+              ancestors = context.ancestors.asInstanceOf[js.Array[js.Dynamic]].toList.map(parseEntityInvocation)
+            )
+          )
+        case other => throw new IllegalArgumentException(s"Unknown oplog entry attribution: $other")
+      }
+    }
+
+    private def parseEntityInvocation(raw: js.Dynamic): EntityInvocation = {
+      val entity    = raw.entity
+      val operation = raw.operation
+      EntityInvocation(
+        entity = AgentEntity(
+          kind = entity.kind.asInstanceOf[String] match {
+            case "tool"            => AgentEntityKind.Tool
+            case "tool-middleware" => AgentEntityKind.ToolMiddleware
+            case other             => throw new IllegalArgumentException(s"Unknown agent entity kind: $other")
+          },
+          name = entity.name.asInstanceOf[String]
+        ),
+        startIndex = BigInt(raw.startIndex.toString),
+        callMode = raw.callMode.asInstanceOf[String] match {
+          case "synchronous"     => EntityCallMode.Synchronous
+          case "asynchronous"    => EntityCallMode.Asynchronous
+          case "fire-and-forget" => EntityCallMode.FireAndForget
+          case other             => throw new IllegalArgumentException(s"Unknown entity call mode: $other")
+        },
+        operation =
+          if (js.isUndefined(operation) || operation == null) None
+          else {
+            val tool = operation.selectDynamic("val")
+            Some(
+              ToolInvocationOperation(
+                commandPath = tool.commandPath.asInstanceOf[js.Array[String]].toList,
+                hasStdin = tool.hasStdin.asInstanceOf[Boolean],
+                hasStdout = tool.hasStdout.asInstanceOf[Boolean],
+                declaresStdout = tool.declaresStdout.asInstanceOf[Boolean],
+                hasStderr = tool.hasStderr.asInstanceOf[Boolean],
+                declaresStderr = tool.declaresStderr.asInstanceOf[Boolean]
+              )
+            )
+          }
+      )
+    }
+  }
+
+  /** An oplog entry with what executed it. */
+  final case class AttributedOplogEntry(attribution: Attribution, entry: OplogEntry)
+
+  object AttributedOplogEntry {
+    private[host] def fromJs(raw: js.Any): AttributedOplogEntry = {
+      val dyn = raw.asInstanceOf[js.Dynamic]
+      AttributedOplogEntry(Attribution.fromJs(dyn.attribution), OplogEntry.fromJs(dyn.entry))
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // GetOplog resource
   // ---------------------------------------------------------------------------
 
   final class GetOplog private (private val handle: JsGetOplog) {
 
-    def getNext(): Option[List[OplogEntry]] = {
+    def getNext(): Option[List[AttributedOplogEntry]] = {
       val batch = handle.getNext()
       if (js.isUndefined(batch) || batch == null) None
       else {
         val arr = batch.asInstanceOf[js.Array[js.Any]]
-        Some(arr.toList.map(OplogEntry.fromJs))
+        Some(arr.toList.map(AttributedOplogEntry.fromJs))
       }
     }
   }
@@ -1330,14 +1566,14 @@ object OplogApi {
 
   final class SearchOplog private (private val handle: JsSearchOplog) {
 
-    def getNext(): Option[List[(OplogIndex, OplogEntry)]] = {
+    def getNext(): Option[List[(OplogIndex, AttributedOplogEntry)]] = {
       val batch = handle.getNext()
       if (js.isUndefined(batch) || batch == null) None
       else {
         val arr = batch.asInstanceOf[js.Array[js.Tuple2[js.Any, js.Any]]]
         Some(arr.toList.map { t =>
           val idx   = BigInt(t._1.toString)
-          val entry = OplogEntry.fromJs(t._2)
+          val entry = AttributedOplogEntry.fromJs(t._2)
           (idx, entry)
         })
       }

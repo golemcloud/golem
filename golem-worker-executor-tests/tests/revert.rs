@@ -121,10 +121,10 @@ async fn revert_validates_delivery_snapshots_only_in_its_retained_prefix(
                 let plugin = InstalledPlugin {
                     installation_id,
                     installation_name: "delivery-cut".to_string(),
-                    environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+                    environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
                     priority: PluginPriority(0),
                     parameters: Default::default(),
-                    plugin_registration_id: PluginRegistrationId::new(),
+                    plugin_registration_id: Some(PluginRegistrationId::new()),
                     plugin_name: "delivery-cut".into(),
                     plugin_version: "1".into(),
                     oplog_processor_component_id: Some(component.id),
@@ -540,7 +540,7 @@ async fn a_repeated_count_based_revert_of_the_same_resolution_writes_nothing(
             ),
             environment_id: Some(context.default_environment_id.into()),
             auth_ctx: Some(executor.auth_ctx().into()),
-            caller: Some(callers::anonymous().into()),
+            caller: Some(callers::user("https://idp.example", "alice").into()),
             resolved_revert: Some(resolved),
             expected_fingerprint: None,
         };
@@ -570,6 +570,21 @@ async fn a_repeated_count_based_revert_of_the_same_resolution_writes_nothing(
         before.last().map(|entry| entry.oplog_index),
         after.last().map(|entry| entry.oplog_index),
         "the repeated revert wrote an oplog entry"
+    );
+    let reverts = after
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Revert(params) => Some(params.requester.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reverts.len(), 1, "one revert, with its requester");
+    assert_eq!(
+        reverts[0],
+        golem_common::model::caller::PublicCaller::new(
+            &callers::user("https://idp.example", "alice"),
+            golem_common::model::caller::ClaimVisibility::Hidden
+        )
     );
 
     let value = executor

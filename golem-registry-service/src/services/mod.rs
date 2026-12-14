@@ -26,6 +26,7 @@ pub mod builtin_artifact;
 pub mod builtin_plugin_provisioner;
 pub mod builtin_tool_provisioner;
 pub mod card;
+pub mod card_store;
 pub mod component;
 pub mod component_compilation;
 pub mod component_object_store;
@@ -58,6 +59,7 @@ pub mod security_scheme;
 pub mod token;
 pub mod tool_middleware_release;
 pub mod tool_release;
+pub mod volume;
 
 pub(crate) async fn capture_http_routing_epoch_before_snapshot<
     E,

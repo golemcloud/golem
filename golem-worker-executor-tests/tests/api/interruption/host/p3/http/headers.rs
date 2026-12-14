@@ -1,11 +1,14 @@
 use super::*;
-use anyhow::ensure;
+use anyhow::{Context as _, ensure};
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
+use golem_common::model::oplog::payload::types::SerializableP3HttpWriteOutcome;
 use golem_common::model::oplog::public_oplog_entry::StartParams;
 use golem_common::model::oplog::{
-    OplogEntry, PublicDurableFunctionType, PublicOplogEntryWithIndex,
+    HostRequestP3HttpRequestBodyWrite, OplogEntry, PublicDurableFunctionType,
+    PublicOplogEntryWithIndex,
 };
+use golem_common::schema::FromSchema;
 use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, spin_until, within};
 use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::golem_config::{HttpClientConfig, HttpClientEnabledConfig};
@@ -22,6 +25,7 @@ use crate::api::interruption::support::{
 
 const METHOD: &str = "get_for_quota_wait";
 const SEND: &str = "http::client::send";
+const TRAILERS_WRITE: &str = "http::types::request::trailers-write";
 
 macro_rules! pending_case {
     ($name:ident, Storage, $mode:ident) => {
@@ -133,6 +137,47 @@ fn starts_at(
             PublicOplogEntry::Start(start) => Some(start),
             _ => None,
         })
+}
+
+/// Receiving the request headers does not mean the guest has received its trailer-write acknowledgement.
+fn trailer_write_delivered(entries: &[PublicOplogEntryWithIndex]) -> anyhow::Result<bool> {
+    let writes = entries.starts_of(TRAILERS_WRITE);
+    let [write] = writes.as_slice() else {
+        ensure!(
+            writes.is_empty(),
+            "duplicate trailer write: {}",
+            entries.describe()
+        );
+        return Ok(false);
+    };
+    let PublicOplogEntry::Start(start) = &write.entry else {
+        unreachable!("starts_of selects Start entries")
+    };
+    let request = start
+        .request
+        .as_ref()
+        .context("missing trailer-write request")?;
+    let write_request = HostRequestP3HttpRequestBodyWrite::from_value(request.value())?;
+    ensure!(
+        write_request.offered == 1
+            && write_request.outcome == SerializableP3HttpWriteOutcome::Completed(1),
+        "unexpected trailer write: {write_request:?}"
+    );
+    let call = entries.call(write.oplog_index);
+    ensure!(
+        call.cancellations.is_empty() && call.discards.is_empty(),
+        "trailer write cancelled or discarded: {}",
+        entries.describe()
+    );
+    match (call.ends.as_slice(), call.deliveries.as_slice()) {
+        ([], []) | ([_], []) => Ok(false),
+        ([end], [delivery])
+            if write.oplog_index < end.oplog_index && end.oplog_index < delivery.oplog_index =>
+        {
+            Ok(true)
+        }
+        _ => anyhow::bail!("invalid trailer acknowledgement: {}", entries.describe()),
+    }
 }
 
 /// A P3 HTTP send whose request the peer accepted without response headers while a monthly
@@ -274,16 +319,18 @@ impl PendingHeaders {
         let stored_key = &self.stored_key;
         let start = spin_until(
             OPEN_CALL_TIMEOUT,
-            "committed open send under unfinished method",
+            "committed open send with delivered request trailer write under unfinished method",
             move || async move {
                 let entries = executor.committed_oplog(owned).await?;
                 if !entries.starts_of(SEND).is_empty() {
-                    let start = send_start(&entries, 0)?;
                     assert_invocation(&entries, stored_key, 0)?;
                     ensure!(
                         count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL) == (2, 1)
                     );
-                    return Ok(Ok(start));
+                    if !trailer_write_delivered(&entries)? {
+                        return Ok(Err(entries.describe()));
+                    }
+                    return Ok(Ok(send_start(&entries, 0)?));
                 }
                 Ok(Err("no send Start yet".to_string()))
             },

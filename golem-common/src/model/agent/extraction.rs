@@ -45,6 +45,7 @@ use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView, default_hoo
 
 const AGENT_INTERFACE_NAME: &str = "golem:agent/guest@2.0.0";
 const AGENT_FUNCTION_NAME: &str = "discover-agent-types";
+const OPLOG_PROCESSOR_INTERFACE_PREFIX: &str = "golem:api/oplog-processor";
 const TOOL_INTERFACE_NAME: &str = "golem:tool/guest@0.1.0";
 const TOOL_FUNCTION_NAME: &str = "discover-tools";
 const MIDDLEWARE_INTERFACE_NAME: &str = "golem:tool/tool-middleware-guest@0.1.0";
@@ -260,7 +261,14 @@ async fn extract_component_metadata_impl(
         })
         .flatten();
 
+    // An oplog processor declares no agent types, tools or middlewares.
+    let is_oplog_processor = component_type.exports(&engine).any(|(name, _)| {
+        name == OPLOG_PROCESSOR_INTERFACE_PREFIX
+            || name.starts_with(&format!("{OPLOG_PROCESSOR_INTERFACE_PREFIX}@"))
+    });
+
     if fail_on_missing_discover_method
+        && !is_oplog_processor
         && agent_discover.is_none()
         && tool_discover.is_none()
         && middleware_discover.is_none()

@@ -1134,7 +1134,14 @@ async fn the_stream_session_suffix_fold_needs_the_fork_marker_in_the_index() {
     )
     .into_inline_entry();
     oplog
-        .add_pair(OplogEntry::revert(region), Box::new(move |_| marker))
+        .add_pair(
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+            Box::new(move |_| marker),
+        )
         .await
         .unwrap();
     let marker = oplog.current_oplog_index().await;
@@ -1813,7 +1820,14 @@ async fn recovery_cache_refolds_a_cut_committed_after_its_snapshot() {
     )
     .into_inline_entry();
     oplog
-        .add_pair(OplogEntry::revert(region), Box::new(move |_| marker))
+        .add_pair(
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+            Box::new(move |_| marker),
+        )
         .await
         .unwrap();
     // An uncommitted cut must fail closed, rather than repeatedly reloading an old index.
@@ -1920,7 +1934,14 @@ async fn reverted_session_is_absent_from_warm_and_cold_indexes_across_empty_chun
             let marker_entry =
                 DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
             oplog
-                .add_pair(OplogEntry::revert(region), Box::new(move |_| marker_entry))
+                .add_pair(
+                    OplogEntry::revert(
+                        region,
+                        ComponentRevision::INITIAL,
+                        Box::new(golem_common::model::caller::Caller::anonymous()),
+                    ),
+                    Box::new(move |_| marker_entry),
+                )
                 .await
                 .unwrap();
             oplog.commit(CommitLevel::Always).await.unwrap();
@@ -2146,7 +2167,14 @@ async fn self_revert_retains_foreign_consumer_prefix_across_partial_page_and_rep
     });
     let marker = DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
     oplog
-        .add_pair(OplogEntry::revert(region), Box::new(move |_| marker))
+        .add_pair(
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+            Box::new(move |_| marker),
+        )
         .await
         .unwrap();
     oplog.commit(CommitLevel::Always).await.unwrap();
@@ -2382,7 +2410,14 @@ async fn concurrent_index_services_refold_same_paired_revert_without_stale_rows(
     });
     let marker = DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
     oplog
-        .add_pair(OplogEntry::revert(region), Box::new(move |_| marker))
+        .add_pair(
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+            Box::new(move |_| marker),
+        )
         .await
         .unwrap();
     oplog.commit(CommitLevel::Always).await.unwrap();
@@ -3985,7 +4020,14 @@ async fn self_revert_preserves_retained_public_binding_in_warm_and_cold_indexes(
     )
     .into_inline_entry();
     oplog
-        .add_pair(OplogEntry::revert(region), Box::new(move |_| marker))
+        .add_pair(
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+            Box::new(move |_| marker),
+        )
         .await
         .unwrap();
     oplog.commit(CommitLevel::Always).await.unwrap();
@@ -4790,7 +4832,7 @@ async fn raw_session_cache_uses_the_oplog_owner_fingerprint_in_both_modes() {
 }
 
 #[test]
-async fn stale_mode_hint_accepts_a_same_mode_recreated_fingerprint() {
+async fn identity_resolution_finds_the_fingerprint_of_a_recreated_agent() {
     let (service, _kv, oplog_service) = service_with_oplog().await;
     let id = owned_agent("same-mode-recreation");
     let first_fingerprint = AgentFingerprint(uuid::Uuid::from_u128(101));
@@ -4813,6 +4855,7 @@ async fn stale_mode_hint_accepts_a_same_mode_recreated_fingerprint() {
             &mut oplog_service.lock_lifecycle(&id.agent_id).await,
             &id,
             AgentMode::Durable,
+            crate::services::oplog::tests::TEST_FINGERPRINT,
             None,
         )
         .await
@@ -4825,17 +4868,10 @@ async fn stale_mode_hint_accepts_a_same_mode_recreated_fingerprint() {
     let identity = service.resolve_agent_identity(&id).await.unwrap().unwrap();
     assert_eq!(identity.agent_mode, AgentMode::Durable);
     assert_eq!(identity.fingerprint, second_fingerprint);
-    assert_eq!(
-        service.read_cached_agent_mode(&id).await.unwrap(),
-        Some(CachedAgentMode {
-            agent_mode: AgentMode::Durable,
-            fingerprint: second_fingerprint,
-        })
-    );
 }
 
 #[test]
-async fn stale_durable_hint_falls_back_to_current_ephemeral_create_and_is_removed() {
+async fn identity_resolution_finds_an_ephemeral_create_after_the_durable_probe() {
     let indexed = Arc::new(InMemoryIndexedStorage::new());
     let blobs = Arc::new(InMemoryBlobStorage::new());
     let primary = Arc::new(
@@ -4870,18 +4906,7 @@ async fn stale_durable_hint_falls_back_to_current_ephemeral_create_and_is_remove
         Arc::new(GolemConfig::default()),
     );
     let id = owned_agent("cross-mode-recreation");
-    let stale_fingerprint = AgentFingerprint(uuid::Uuid::from_u128(201));
     let current_fingerprint = AgentFingerprint(uuid::Uuid::from_u128(202));
-    service
-        .write_cached_agent_mode(
-            &id,
-            &CachedAgentMode {
-                agent_mode: AgentMode::Durable,
-                fingerprint: stale_fingerprint,
-            },
-        )
-        .await
-        .unwrap();
     let oplog = create_oplog_with_identity(
         oplog_service.as_ref(),
         &id,
@@ -4893,12 +4918,11 @@ async fn stale_durable_hint_falls_back_to_current_ephemeral_create_and_is_remove
     let identity = service.resolve_agent_identity(&id).await.unwrap().unwrap();
     assert_eq!(identity.agent_mode, AgentMode::Ephemeral);
     assert_eq!(identity.fingerprint, current_fingerprint);
-    assert_eq!(service.read_cached_agent_mode(&id).await.unwrap(), None);
     drop(oplog);
 }
 
 #[test]
-async fn warm_durable_identity_resolution_reads_only_the_hinted_create() {
+async fn durable_identity_resolution_reads_one_create_and_writes_nothing() {
     let indexed = Arc::new(InMemoryIndexedStorage::new());
     let oplog_service = Arc::new(
         PrimaryOplogService::new(
@@ -4929,35 +4953,23 @@ async fn warm_durable_identity_resolution_reads_only_the_hinted_create() {
     let fingerprint = AgentFingerprint(uuid::Uuid::from_u128(301));
     let oplog = create_oplog_with_fingerprint(oplog_service.as_ref(), &id, fingerprint).await;
     oplog.commit(CommitLevel::Always).await.unwrap();
-    service.resolve_agent_identity(&id).await.unwrap().unwrap();
     let reads = indexed.read_count();
-    let writes = faults.calls("write_cached_agent_mode");
 
     let identity = service.resolve_agent_identity(&id).await.unwrap().unwrap();
     assert_eq!(identity.fingerprint, fingerprint);
     assert_eq!(indexed.read_count(), reads + 1);
-    assert_eq!(faults.calls("write_cached_agent_mode"), writes);
-
-    inner_kv
-        .with_entity("test", "corrupt_hint", "agent_mode")
-        .set_raw(
-            KeyValueStorageNamespace::Worker {
-                owned_agent_id: id.clone(),
-            },
-            &DefaultWorkerService::agent_mode_key(&id),
-            &[],
-        )
-        .await
-        .unwrap();
     assert_eq!(
-        service
-            .resolve_agent_identity(&id)
+        inner_kv
+            .with("test", "worker_keys")
+            .keys(KeyValueStorageNamespace::Worker {
+                owned_agent_id: id.clone(),
+            })
             .await
-            .unwrap()
-            .unwrap()
-            .fingerprint,
-        fingerprint
+            .unwrap(),
+        Vec::<String>::new(),
+        "a cold identity resolution writes nothing"
     );
+    drop(faults);
 }
 
 #[test]
@@ -5564,7 +5576,14 @@ async fn stream_free_results_skip_session_reads_and_control_rows_across_chunks()
     )
     .into_inline_entry();
     oplog
-        .add_pair(OplogEntry::revert(region), Box::new(move |_| marker))
+        .add_pair(
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+            Box::new(move |_| marker),
+        )
         .await
         .unwrap();
     oplog.commit(CommitLevel::Always).await.unwrap();
@@ -6738,6 +6757,7 @@ async fn a_stream_index_rebuild_over_an_undecodable_later_chunk_keeps_the_unread
         &CompressedOplogChunk {
             count: 2,
             compressed_data: zstd::encode_all(&encoded[..encoded.len() / 2], 0).unwrap(),
+            pin: 0,
         },
     )
     .await;
@@ -6866,6 +6886,7 @@ async fn store_undecodable_chunk(
         &crate::services::oplog::CompressedOplogChunk {
             count,
             compressed_data: zstd::encode_all(&encoded[..encoded.len() / 2], 0).unwrap(),
+            pin: 0,
         },
     )
     .await;

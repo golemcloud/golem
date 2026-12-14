@@ -7,6 +7,7 @@
 import { beforeEach, expect, layer } from "@effect/vitest"
 import { Cause, Effect, Exit, Layer, Stream } from "effect"
 import { ConnectionError, SqlError, SqlSyntaxError, UnknownError } from "effect/sql/SqlError"
+import { vi } from "vitest"
 import { IgniteHostClient } from "../src/host/IgniteHostClient.js"
 import { Ignite, IgniteClient } from "../src/Ignite/IgniteClient.js"
 import * as MockIg from "./mocks/golem-rdbms-ignite2.js"
@@ -44,6 +45,7 @@ const IgniteStub = Layer.succeed(
 )
 
 beforeEach(() => {
+  vi.restoreAllMocks()
   __resetIgniteMock()
 })
 
@@ -185,6 +187,19 @@ layer(IgniteStub)("IgniteClient (mocked golem:rdbms/ignite2@1.5.0)", (it) => {
         }),
       )
       expect(out).toBe(42)
+    }),
+  )
+
+  it.effect("a failed begin releases the lock for the next transaction", () =>
+    Effect.gen(function* () {
+      const sql = yield* IgniteClient.make({ connectionAddress: ADDR })
+      vi.spyOn(MockIg.DbConnection.prototype, "beginTransaction").mockRejectedValueOnce({
+        tag: "query-execution-failure",
+        val: "begin failed",
+      })
+      const exit = yield* Effect.exit(sql.withTransaction(Effect.void))
+      expect(failureValue(exit)).toBeInstanceOf(SqlError)
+      expect(yield* sql.withTransaction(Effect.succeed("ok"))).toBe("ok")
     }),
   )
 

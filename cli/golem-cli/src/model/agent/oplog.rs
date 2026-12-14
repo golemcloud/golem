@@ -272,6 +272,16 @@ fn render_oplog_attribution_lines(attribution: &PublicOplogEntryAttribution) -> 
                 lines.push(format_entity_invocation(pad, ancestor, false));
             }
             lines.push(format_entity_invocation(pad, &context.invocation, true));
+            if let Some(env_overlay) = &context.invocation.env_overlay {
+                lines.push(format!(
+                    "{pad}env overlay:       {}",
+                    env_overlay
+                        .iter()
+                        .map(|(name, value)| format!("{name}={value}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+            }
             if let Some(PublicEntityInvocationOperation::Tool(tool)) = &context.invocation.operation
             {
                 lines.push(format!(
@@ -612,6 +622,9 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}at:                {}",
                     format_id(&params.timestamp)
                 ));
+                for line in render_optional_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
             }
             PublicOplogEntry::Exited(params) => {
                 logln(format_message_highlight("EXITED"));
@@ -722,6 +735,12 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}at:                {}",
                     format_id(&params.timestamp)
                 ));
+                if let Some(invocation_id) = &params.invocation_id {
+                    logln(format!(
+                        "{pad}invocation id:     {}",
+                        format_id(invocation_id)
+                    ));
+                }
                 logln(format!(
                     "{pad}level:             {}",
                     format_id(&format!("{:?}", params.level)),
@@ -741,6 +760,9 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}at:                {}",
                     format_id(&params.timestamp)
                 ));
+                for line in render_optional_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
             }
             PublicOplogEntry::ActivatePlugin(params) => {
                 logln(format_message_highlight("ACTIVATE PLUGIN"));
@@ -753,6 +775,9 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.plugin.plugin_priority.0),
                 ));
                 log_plugin_description(pad, &params.plugin);
+                for line in render_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
             }
             PublicOplogEntry::DeactivatePlugin(params) => {
                 logln(format_message_highlight("DEACTIVATE PLUGIN"));
@@ -765,6 +790,9 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.plugin.plugin_priority.0),
                 ));
                 log_plugin_description(pad, &params.plugin);
+                for line in render_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
             }
             PublicOplogEntry::Revert(params) => {
                 logln(format_message_highlight("REVERT"));
@@ -776,6 +804,33 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}to oplog index:    {}",
                     format_id(&params.dropped_region.start.previous()),
                 ));
+                logln(format!(
+                    "{pad}restored revision: {}",
+                    format_id(&params.restored_revision),
+                ));
+                for line in render_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
+            }
+            PublicOplogEntry::SimulatedCrash(params) => {
+                logln(format_message_highlight("SIMULATED CRASH"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                for line in render_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
+            }
+            PublicOplogEntry::ResumeRequested(params) => {
+                logln(format_message_highlight("RESUME REQUESTED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                for line in render_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
             }
             PublicOplogEntry::CancelPendingInvocation(params) => {
                 logln(format_message_highlight("CANCEL INVOCATION"));
@@ -787,6 +842,9 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}invocation id:     {}",
                     format_id(&params.invocation_id),
                 ));
+                for line in render_optional_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
             }
             PublicOplogEntry::BeginRemoteTransaction(params) => {
                 logln(format_message_highlight("BEGIN REMOTE TRANSACTION"));
@@ -871,6 +929,21 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.filesystem_snapshot)
                 ));
             }
+            PublicOplogEntry::PeriodicSnapshotRejections(params) => {
+                logln(format_message_highlight("PERIODIC SNAPSHOT REJECTIONS"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}indexes:           {:?}",
+                    params
+                        .indexes
+                        .iter()
+                        .map(|index| index.as_u64())
+                        .collect::<Vec<_>>()
+                ));
+            }
             PublicOplogEntry::SpanClosed(params) => {
                 logln(format_message_highlight("SPAN CLOSED"));
                 logln(format!(
@@ -883,6 +956,40 @@ impl TextOutput for PublicOplogEntry {
                 logln(format!(
                     "{pad}span finished:     {:?}",
                     params.span_finished
+                ));
+            }
+            PublicOplogEntry::RpcWaiterRegistered(params) => {
+                logln(format_message_highlight("RPC WAITER REGISTERED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
+                ));
+                logln(format!(
+                    "{pad}waiter:            {}",
+                    format_id(&params.waiter_agent_id)
+                ));
+                logln(format!(
+                    "{pad}waiter env:        {}",
+                    format_id(&params.waiter_environment_id)
+                ));
+                logln(format!(
+                    "{pad}waiter fingerprint: {}",
+                    format_id(&params.waiter_fingerprint)
+                ));
+            }
+            PublicOplogEntry::RpcWaitersWoken(params) => {
+                logln(format_message_highlight("RPC WAITERS WOKEN"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
                 ));
             }
             PublicOplogEntry::OplogProcessorCheckpoint(params) => {
@@ -1406,11 +1513,21 @@ fn render_pending_update_lines(pad: &str, params: &PendingUpdateParams) -> Vec<S
     lines
 }
 
-/// The requester of an update: the caller of the update request, with its role and token lines.
+/// The requester of a control or an update: the caller of the request, with its role and token
+/// lines.
 fn render_requester_lines(pad: &str, requester: &PublicCaller) -> Vec<String> {
     let mut lines = vec![format!("{pad}requested by:")];
     lines.extend(render_caller_lines(&format!("{pad}  "), requester));
     lines
+}
+
+/// The requester of an effect that a control or internal work caused: no lines for internal work,
+/// which has no requester.
+fn render_optional_requester_lines(pad: &str, requester: &Option<PublicCaller>) -> Vec<String> {
+    requester
+        .as_ref()
+        .map(|requester| render_requester_lines(pad, requester))
+        .unwrap_or_default()
 }
 
 /// The role lines of a caller, its tokens, and the claims of its users when the entry holds them
@@ -1657,6 +1774,7 @@ pub(crate) mod test_support {
         });
         let entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(0),
+            invocation_id: InvocationId(uuid::Uuid::from_u128(2)),
             invocation: PublicAgentInvocation::AgentMethodInvocation(
                 AgentMethodInvocationParameters {
                     invocation_id: InvocationId(uuid::Uuid::from_u128(2)),
@@ -2098,6 +2216,7 @@ mod tests {
                 name: "authorize".to_string(),
             },
             start_index: golem_common::model::OplogIndex::from_u64(7),
+            env_overlay: None,
             call_mode: PublicEntityCallMode::Synchronous,
             operation: None,
         };
@@ -2107,6 +2226,10 @@ mod tests {
                 name: "filesystem".to_string(),
             },
             start_index: golem_common::model::OplogIndex::from_u64(11),
+            env_overlay: Some(std::collections::BTreeMap::from([
+                ("COLUMNS".to_string(), "132".to_string()),
+                ("TERM".to_string(), "xterm".to_string()),
+            ])),
             call_mode: PublicEntityCallMode::Asynchronous,
             operation: Some(PublicEntityInvocationOperation::Tool(
                 PublicToolInvocationOperation {
@@ -2135,6 +2258,7 @@ mod tests {
                 "entity chain:",
                 "tool middleware authorize (start #7, synchronous)",
                 "tool filesystem (start #11, asynchronous) [current]",
+                "env overlay:       COLUMNS=132 TERM=xterm",
                 "tool command:      files lookup",
                 "stdin requested:   true",
                 "stdout requested:  false",
@@ -2437,6 +2561,26 @@ mod tests {
             rendered.contains(r#"      claims:            {"email":"bob@mail.example"}"#),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn an_effect_renders_its_requester_under_requested_by_and_internal_work_renders_none() {
+        let rendered = strip_ansi_escapes::strip_str(
+            render_optional_requester_lines("    ", &Some(caller())).join("\n"),
+        );
+        assert_eq!(
+            rendered,
+            [
+                "    requested by:",
+                "      original caller:   user bob (http://test-idp.com)",
+                "      immediate caller:  agent Relay 00000007-0000-8000-8000-0000000000c0 (env 00000000-0000-0000-0000-0000000000e0)",
+                "      tokens:",
+                r#"        - 00000000-0000-0000-0000-0000000070c1 made by ("https://golem.example","account:1")"#,
+                "        - 00000000-0000-0000-0000-0000000070c2 (no maker)",
+            ]
+            .join("\n")
+        );
+        assert!(render_optional_requester_lines("    ", &None).is_empty());
     }
 
     #[test]

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://dprint.dev/schemas/v0.json",
+  "includes": ["**/*.ts", "*.json"],
+  "excludes": ["node_modules", "dist", "release", ".data", "pnpm-lock.yaml"],
+  "indentWidth": 2,
+  "lineWidth": 100,
+  "newLineKind": "lf",
+  "typescript": {
+    "semicolons": "asi",
+    "quoteStyle": "alwaysDouble",
+    "trailingCommas": "never",
+    "operatorPosition": "maintain",
+    "arrowFunction.useParentheses": "force"
+  },
+  "plugins": [
+    "https://plugins.dprint.dev/typescript-0.104.2.wasm",
+    "https://plugins.dprint.dev/json-0.28.3.wasm"
+  ]
+}

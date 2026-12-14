@@ -93,7 +93,10 @@ fn metadata_strategy() -> impl Strategy<Value = MetadataEnvelope> {
             |(doc, aliases, examples, deprecated, role)| MetadataEnvelope {
                 doc,
                 aliases,
-                examples,
+                examples: examples
+                    .iter()
+                    .map(|text| serde_json::to_string(text).unwrap())
+                    .collect(),
                 deprecated,
                 role,
             },

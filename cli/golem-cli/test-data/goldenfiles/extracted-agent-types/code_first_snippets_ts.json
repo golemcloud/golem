@@ -30,28 +30,28 @@
                   "value": {
                     "cases": [
                       {
-                        "name": "case0",
+                        "name": "number",
                         "payload": {
                           "kind": "f64",
                           "value": {}
                         }
                       },
                       {
-                        "name": "case1",
+                        "name": "text",
                         "payload": {
                           "kind": "string",
                           "value": {}
                         }
                       },
                       {
-                        "name": "case2",
+                        "name": "boolean",
                         "payload": {
                           "kind": "bool",
                           "value": {}
                         }
                       },
                       {
-                        "name": "case3",
+                        "name": "object",
                         "payload": {
                           "kind": "record",
                           "value": {
@@ -167,28 +167,28 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case2",
+                              "name": "boolean",
                               "payload": {
                                 "kind": "bool",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case3",
+                              "name": "object",
                               "payload": {
                                 "kind": "record",
                                 "value": {
@@ -386,28 +386,28 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "number",
                       "payload": {
                         "kind": "f64",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "text",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case2",
+                      "name": "boolean",
                       "payload": {
                         "kind": "bool",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case3",
+                      "name": "object",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -451,28 +451,28 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "number",
                       "payload": {
                         "kind": "f64",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "text",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case2",
+                      "name": "boolean",
                       "payload": {
                         "kind": "bool",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case3",
+                      "name": "complex",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -535,28 +535,28 @@
                                 "value": {
                                   "cases": [
                                     {
-                                      "name": "case0",
+                                      "name": "number",
                                       "payload": {
                                         "kind": "f64",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case1",
+                                      "name": "text",
                                       "payload": {
                                         "kind": "string",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case2",
+                                      "name": "boolean",
                                       "payload": {
                                         "kind": "bool",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case3",
+                                      "name": "object",
                                       "payload": {
                                         "kind": "record",
                                         "value": {
@@ -745,34 +745,34 @@
                       }
                     },
                     {
-                      "name": "case4",
+                      "name": "union",
                       "payload": {
                         "kind": "variant",
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case2",
+                              "name": "boolean",
                               "payload": {
                                 "kind": "bool",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case3",
+                              "name": "object",
                               "payload": {
                                 "kind": "record",
                                 "value": {
@@ -807,7 +807,7 @@
                       }
                     },
                     {
-                      "name": "case5",
+                      "name": "tuple",
                       "payload": {
                         "kind": "tuple",
                         "value": {
@@ -829,7 +829,7 @@
                       }
                     },
                     {
-                      "name": "case6",
+                      "name": "complexTuple",
                       "payload": {
                         "kind": "tuple",
                         "value": {
@@ -875,7 +875,7 @@
                       }
                     },
                     {
-                      "name": "case7",
+                      "name": "simple",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -892,7 +892,7 @@
                       }
                     },
                     {
-                      "name": "case8",
+                      "name": "map",
                       "payload": {
                         "kind": "map",
                         "value": {
@@ -908,7 +908,7 @@
                       }
                     },
                     {
-                      "name": "case9",
+                      "name": "list",
                       "payload": {
                         "kind": "list",
                         "value": {
@@ -920,7 +920,7 @@
                       }
                     },
                     {
-                      "name": "case10",
+                      "name": "objects",
                       "payload": {
                         "kind": "list",
                         "value": {
@@ -1165,18 +1165,11 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "okay",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "string",
@@ -1189,18 +1182,11 @@
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "error",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "option",
@@ -1271,14 +1257,14 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
@@ -1333,14 +1319,14 @@
                             "value": {
                               "cases": [
                                 {
-                                  "name": "case0",
+                                  "name": "text",
                                   "payload": {
                                     "kind": "string",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case1",
+                                  "name": "number",
                                   "payload": {
                                     "kind": "f64",
                                     "value": {}
@@ -1375,14 +1361,14 @@
                             "value": {
                               "cases": [
                                 {
-                                  "name": "case0",
+                                  "name": "text",
                                   "payload": {
                                     "kind": "string",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case1",
+                                  "name": "number",
                                   "payload": {
                                     "kind": "f64",
                                     "value": {}
@@ -1452,28 +1438,28 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case2",
+                          "name": "boolean",
                           "payload": {
                             "kind": "bool",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case3",
+                          "name": "object",
                           "payload": {
                             "kind": "record",
                             "value": {
@@ -1519,171 +1505,56 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "a",
                       "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
+                        "kind": "string",
+                        "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "b",
                       "payload": {
-                        "kind": "record",
+                        "kind": "f64",
+                        "value": {}
+                      }
+                    },
+                    {
+                      "name": "c",
+                      "payload": {
+                        "kind": "bool",
+                        "value": {}
+                      }
+                    },
+                    {
+                      "name": "d",
+                      "payload": {
+                        "kind": "variant",
                         "value": {
-                          "fields": [
+                          "cases": [
                             {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
+                              "name": "number",
+                              "payload": {
                                 "kind": "f64",
                                 "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case2",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              }
                             },
                             {
-                              "body": {
+                              "name": "text",
+                              "payload": {
+                                "kind": "string",
+                                "value": {}
+                              }
+                            },
+                            {
+                              "name": "boolean",
+                              "payload": {
                                 "kind": "bool",
                                 "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case3",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              }
                             },
                             {
-                              "body": {
-                                "kind": "variant",
-                                "value": {
-                                  "cases": [
-                                    {
-                                      "name": "case0",
-                                      "payload": {
-                                        "kind": "f64",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case1",
-                                      "payload": {
-                                        "kind": "string",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case2",
-                                      "payload": {
-                                        "kind": "bool",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case3",
-                                      "payload": {
-                                        "kind": "record",
-                                        "value": {
-                                          "fields": [
-                                            {
-                                              "body": {
-                                                "kind": "string",
-                                                "value": {}
-                                              },
-                                              "name": "a"
-                                            },
-                                            {
-                                              "body": {
-                                                "kind": "f64",
-                                                "value": {}
-                                              },
-                                              "name": "b"
-                                            },
-                                            {
-                                              "body": {
-                                                "kind": "bool",
-                                                "value": {}
-                                              },
-                                              "name": "c"
-                                            }
-                                          ]
-                                        }
-                                      }
-                                    }
-                                  ]
-                                }
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case4",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
+                              "name": "object",
+                              "payload": {
                                 "kind": "record",
                                 "value": {
                                   "fields": [
@@ -1710,15 +1581,14 @@
                                     }
                                   ]
                                 }
-                              },
-                              "name": "val"
+                              }
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case5",
+                      "name": "e",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -1728,130 +1598,82 @@
                                 "kind": "string",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "a"
                             },
                             {
                               "body": {
-                                "kind": "list",
-                                "value": {
-                                  "element": {
-                                    "kind": "string",
-                                    "value": {}
-                                  }
-                                }
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case6",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
+                                "kind": "f64",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "b"
                             },
                             {
                               "body": {
-                                "kind": "tuple",
-                                "value": {
-                                  "elements": [
-                                    {
-                                      "kind": "string",
-                                      "value": {}
-                                    },
-                                    {
-                                      "kind": "f64",
-                                      "value": {}
-                                    },
-                                    {
-                                      "kind": "bool",
-                                      "value": {}
-                                    }
-                                  ]
-                                }
+                                "kind": "bool",
+                                "value": {}
                               },
-                              "name": "val"
+                              "name": "c"
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case7",
+                      "name": "f",
                       "payload": {
-                        "kind": "record",
+                        "kind": "list",
                         "value": {
-                          "fields": [
+                          "element": {
+                            "kind": "string",
+                            "value": {}
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "name": "g",
+                      "payload": {
+                        "kind": "tuple",
+                        "value": {
+                          "elements": [
                             {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              "kind": "string",
+                              "value": {}
                             },
                             {
-                              "body": {
-                                "kind": "record",
-                                "value": {
-                                  "fields": [
-                                    {
-                                      "body": {
-                                        "kind": "f64",
-                                        "value": {}
-                                      },
-                                      "name": "n"
-                                    }
-                                  ]
-                                }
-                              },
-                              "name": "val"
+                              "kind": "f64",
+                              "value": {}
+                            },
+                            {
+                              "kind": "bool",
+                              "value": {}
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case8",
+                      "name": "h",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
                             {
                               "body": {
-                                "kind": "string",
+                                "kind": "f64",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "n"
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case9",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            }
-                          ]
-                        }
-                      }
+                      "name": "i"
+                    },
+                    {
+                      "name": "j"
                     }
                   ]
                 }
@@ -2568,28 +2390,28 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case2",
+                              "name": "boolean",
                               "payload": {
                                 "kind": "bool",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case3",
+                              "name": "object",
                               "payload": {
                                 "kind": "record",
                                 "value": {
@@ -2847,28 +2669,28 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case2",
+                          "name": "boolean",
                           "payload": {
                             "kind": "bool",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case3",
+                          "name": "object",
                           "payload": {
                             "kind": "record",
                             "value": {
@@ -3146,14 +2968,14 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
@@ -3208,14 +3030,14 @@
                             "value": {
                               "cases": [
                                 {
-                                  "name": "case0",
+                                  "name": "text",
                                   "payload": {
                                     "kind": "string",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case1",
+                                  "name": "number",
                                   "payload": {
                                     "kind": "f64",
                                     "value": {}
@@ -3250,14 +3072,14 @@
                             "value": {
                               "cases": [
                                 {
-                                  "name": "case0",
+                                  "name": "text",
                                   "payload": {
                                     "kind": "string",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case1",
+                                  "name": "number",
                                   "payload": {
                                     "kind": "f64",
                                     "value": {}
@@ -3327,28 +3149,28 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case2",
+                          "name": "boolean",
                           "payload": {
                             "kind": "bool",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case3",
+                          "name": "object",
                           "payload": {
                             "kind": "record",
                             "value": {
@@ -3405,14 +3227,14 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
@@ -3446,14 +3268,14 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
@@ -3475,14 +3297,14 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
@@ -3528,28 +3350,28 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case2",
+                              "name": "boolean",
                               "payload": {
                                 "kind": "bool",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case3",
+                              "name": "object",
                               "payload": {
                                 "kind": "record",
                                 "value": {
@@ -3691,7 +3513,7 @@
               "schema": {
                 "kind": "ref",
                 "value": {
-                  "id": "rec:122"
+                  "id": "rec:83"
                 }
               },
               "source": {
@@ -3706,7 +3528,7 @@
           "value": {
             "kind": "ref",
             "value": {
-              "id": "rec:122"
+              "id": "rec:83"
             }
           }
         }
@@ -3723,18 +3545,11 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "ok",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "string",
@@ -3747,18 +3562,11 @@
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "err",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "string",
@@ -3787,18 +3595,11 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "ok",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "string",
@@ -3811,18 +3612,11 @@
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "err",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "string",
@@ -3851,18 +3645,11 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "okay",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "string",
@@ -3875,18 +3662,11 @@
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "error",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "option",
@@ -3920,18 +3700,11 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "okay",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "string",
@@ -3944,18 +3717,11 @@
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "error",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "option",
@@ -3989,18 +3755,11 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "ok",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "record",
@@ -4015,18 +3774,11 @@
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "err",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "record",
@@ -4057,18 +3809,11 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "ok",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "record",
@@ -4083,18 +3828,11 @@
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "err",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "record",
@@ -4231,171 +3969,56 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "a",
                       "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
+                        "kind": "string",
+                        "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "b",
                       "payload": {
-                        "kind": "record",
+                        "kind": "f64",
+                        "value": {}
+                      }
+                    },
+                    {
+                      "name": "c",
+                      "payload": {
+                        "kind": "bool",
+                        "value": {}
+                      }
+                    },
+                    {
+                      "name": "d",
+                      "payload": {
+                        "kind": "variant",
                         "value": {
-                          "fields": [
+                          "cases": [
                             {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
+                              "name": "number",
+                              "payload": {
                                 "kind": "f64",
                                 "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case2",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              }
                             },
                             {
-                              "body": {
+                              "name": "text",
+                              "payload": {
+                                "kind": "string",
+                                "value": {}
+                              }
+                            },
+                            {
+                              "name": "boolean",
+                              "payload": {
                                 "kind": "bool",
                                 "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case3",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              }
                             },
                             {
-                              "body": {
-                                "kind": "variant",
-                                "value": {
-                                  "cases": [
-                                    {
-                                      "name": "case0",
-                                      "payload": {
-                                        "kind": "f64",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case1",
-                                      "payload": {
-                                        "kind": "string",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case2",
-                                      "payload": {
-                                        "kind": "bool",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case3",
-                                      "payload": {
-                                        "kind": "record",
-                                        "value": {
-                                          "fields": [
-                                            {
-                                              "body": {
-                                                "kind": "string",
-                                                "value": {}
-                                              },
-                                              "name": "a"
-                                            },
-                                            {
-                                              "body": {
-                                                "kind": "f64",
-                                                "value": {}
-                                              },
-                                              "name": "b"
-                                            },
-                                            {
-                                              "body": {
-                                                "kind": "bool",
-                                                "value": {}
-                                              },
-                                              "name": "c"
-                                            }
-                                          ]
-                                        }
-                                      }
-                                    }
-                                  ]
-                                }
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case4",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
+                              "name": "object",
+                              "payload": {
                                 "kind": "record",
                                 "value": {
                                   "fields": [
@@ -4422,15 +4045,14 @@
                                     }
                                   ]
                                 }
-                              },
-                              "name": "val"
+                              }
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case5",
+                      "name": "e",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -4440,130 +4062,82 @@
                                 "kind": "string",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "a"
                             },
                             {
                               "body": {
-                                "kind": "list",
-                                "value": {
-                                  "element": {
-                                    "kind": "string",
-                                    "value": {}
-                                  }
-                                }
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case6",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
+                                "kind": "f64",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "b"
                             },
                             {
                               "body": {
-                                "kind": "tuple",
-                                "value": {
-                                  "elements": [
-                                    {
-                                      "kind": "string",
-                                      "value": {}
-                                    },
-                                    {
-                                      "kind": "f64",
-                                      "value": {}
-                                    },
-                                    {
-                                      "kind": "bool",
-                                      "value": {}
-                                    }
-                                  ]
-                                }
+                                "kind": "bool",
+                                "value": {}
                               },
-                              "name": "val"
+                              "name": "c"
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case7",
+                      "name": "f",
                       "payload": {
-                        "kind": "record",
+                        "kind": "list",
                         "value": {
-                          "fields": [
+                          "element": {
+                            "kind": "string",
+                            "value": {}
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "name": "g",
+                      "payload": {
+                        "kind": "tuple",
+                        "value": {
+                          "elements": [
                             {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              "kind": "string",
+                              "value": {}
                             },
                             {
-                              "body": {
-                                "kind": "record",
-                                "value": {
-                                  "fields": [
-                                    {
-                                      "body": {
-                                        "kind": "f64",
-                                        "value": {}
-                                      },
-                                      "name": "n"
-                                    }
-                                  ]
-                                }
-                              },
-                              "name": "val"
+                              "kind": "f64",
+                              "value": {}
+                            },
+                            {
+                              "kind": "bool",
+                              "value": {}
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case8",
+                      "name": "h",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
                             {
                               "body": {
-                                "kind": "string",
+                                "kind": "f64",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "n"
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case9",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            }
-                          ]
-                        }
-                      }
+                      "name": "i"
+                    },
+                    {
+                      "name": "j"
                     }
                   ]
                 }
@@ -4582,171 +4156,56 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "a",
                   "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "val"
-                        }
-                      ]
-                    }
+                    "kind": "string",
+                    "value": {}
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "b",
                   "payload": {
-                    "kind": "record",
+                    "kind": "f64",
+                    "value": {}
+                  }
+                },
+                {
+                  "name": "c",
+                  "payload": {
+                    "kind": "bool",
+                    "value": {}
+                  }
+                },
+                {
+                  "name": "d",
+                  "payload": {
+                    "kind": "variant",
                     "value": {
-                      "fields": [
+                      "cases": [
                         {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
-                        {
-                          "body": {
+                          "name": "number",
+                          "payload": {
                             "kind": "f64",
                             "value": {}
-                          },
-                          "name": "val"
-                        }
-                      ]
-                    }
-                  }
-                },
-                {
-                  "name": "case2",
-                  "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
+                          }
                         },
                         {
-                          "body": {
+                          "name": "text",
+                          "payload": {
+                            "kind": "string",
+                            "value": {}
+                          }
+                        },
+                        {
+                          "name": "boolean",
+                          "payload": {
                             "kind": "bool",
                             "value": {}
-                          },
-                          "name": "val"
-                        }
-                      ]
-                    }
-                  }
-                },
-                {
-                  "name": "case3",
-                  "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
+                          }
                         },
                         {
-                          "body": {
-                            "kind": "variant",
-                            "value": {
-                              "cases": [
-                                {
-                                  "name": "case0",
-                                  "payload": {
-                                    "kind": "f64",
-                                    "value": {}
-                                  }
-                                },
-                                {
-                                  "name": "case1",
-                                  "payload": {
-                                    "kind": "string",
-                                    "value": {}
-                                  }
-                                },
-                                {
-                                  "name": "case2",
-                                  "payload": {
-                                    "kind": "bool",
-                                    "value": {}
-                                  }
-                                },
-                                {
-                                  "name": "case3",
-                                  "payload": {
-                                    "kind": "record",
-                                    "value": {
-                                      "fields": [
-                                        {
-                                          "body": {
-                                            "kind": "string",
-                                            "value": {}
-                                          },
-                                          "name": "a"
-                                        },
-                                        {
-                                          "body": {
-                                            "kind": "f64",
-                                            "value": {}
-                                          },
-                                          "name": "b"
-                                        },
-                                        {
-                                          "body": {
-                                            "kind": "bool",
-                                            "value": {}
-                                          },
-                                          "name": "c"
-                                        }
-                                      ]
-                                    }
-                                  }
-                                }
-                              ]
-                            }
-                          },
-                          "name": "val"
-                        }
-                      ]
-                    }
-                  }
-                },
-                {
-                  "name": "case4",
-                  "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
-                        {
-                          "body": {
+                          "name": "object",
+                          "payload": {
                             "kind": "record",
                             "value": {
                               "fields": [
@@ -4773,15 +4232,14 @@
                                 }
                               ]
                             }
-                          },
-                          "name": "val"
+                          }
                         }
                       ]
                     }
                   }
                 },
                 {
-                  "name": "case5",
+                  "name": "e",
                   "payload": {
                     "kind": "record",
                     "value": {
@@ -4791,130 +4249,82 @@
                             "kind": "string",
                             "value": {}
                           },
-                          "name": "tag"
+                          "name": "a"
                         },
                         {
                           "body": {
-                            "kind": "list",
-                            "value": {
-                              "element": {
-                                "kind": "string",
-                                "value": {}
-                              }
-                            }
-                          },
-                          "name": "val"
-                        }
-                      ]
-                    }
-                  }
-                },
-                {
-                  "name": "case6",
-                  "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
+                            "kind": "f64",
                             "value": {}
                           },
-                          "name": "tag"
+                          "name": "b"
                         },
                         {
                           "body": {
-                            "kind": "tuple",
-                            "value": {
-                              "elements": [
-                                {
-                                  "kind": "string",
-                                  "value": {}
-                                },
-                                {
-                                  "kind": "f64",
-                                  "value": {}
-                                },
-                                {
-                                  "kind": "bool",
-                                  "value": {}
-                                }
-                              ]
-                            }
+                            "kind": "bool",
+                            "value": {}
                           },
-                          "name": "val"
+                          "name": "c"
                         }
                       ]
                     }
                   }
                 },
                 {
-                  "name": "case7",
+                  "name": "f",
                   "payload": {
-                    "kind": "record",
+                    "kind": "list",
                     "value": {
-                      "fields": [
+                      "element": {
+                        "kind": "string",
+                        "value": {}
+                      }
+                    }
+                  }
+                },
+                {
+                  "name": "g",
+                  "payload": {
+                    "kind": "tuple",
+                    "value": {
+                      "elements": [
                         {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
+                          "kind": "string",
+                          "value": {}
                         },
                         {
-                          "body": {
-                            "kind": "record",
-                            "value": {
-                              "fields": [
-                                {
-                                  "body": {
-                                    "kind": "f64",
-                                    "value": {}
-                                  },
-                                  "name": "n"
-                                }
-                              ]
-                            }
-                          },
-                          "name": "val"
+                          "kind": "f64",
+                          "value": {}
+                        },
+                        {
+                          "kind": "bool",
+                          "value": {}
                         }
                       ]
                     }
                   }
                 },
                 {
-                  "name": "case8",
+                  "name": "h",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
                         {
                           "body": {
-                            "kind": "string",
+                            "kind": "f64",
                             "value": {}
                           },
-                          "name": "tag"
+                          "name": "n"
                         }
                       ]
                     }
                   }
                 },
                 {
-                  "name": "case9",
-                  "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        }
-                      ]
-                    }
-                  }
+                  "name": "i"
+                },
+                {
+                  "name": "j"
                 }
               ]
             }
@@ -5159,28 +4569,28 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "number",
                       "payload": {
                         "kind": "f64",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "text",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case2",
+                      "name": "boolean",
                       "payload": {
                         "kind": "bool",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case3",
+                      "name": "complex",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -5243,28 +4653,28 @@
                                 "value": {
                                   "cases": [
                                     {
-                                      "name": "case0",
+                                      "name": "number",
                                       "payload": {
                                         "kind": "f64",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case1",
+                                      "name": "text",
                                       "payload": {
                                         "kind": "string",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case2",
+                                      "name": "boolean",
                                       "payload": {
                                         "kind": "bool",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case3",
+                                      "name": "object",
                                       "payload": {
                                         "kind": "record",
                                         "value": {
@@ -5453,34 +4863,34 @@
                       }
                     },
                     {
-                      "name": "case4",
+                      "name": "union",
                       "payload": {
                         "kind": "variant",
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case2",
+                              "name": "boolean",
                               "payload": {
                                 "kind": "bool",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case3",
+                              "name": "object",
                               "payload": {
                                 "kind": "record",
                                 "value": {
@@ -5515,7 +4925,7 @@
                       }
                     },
                     {
-                      "name": "case5",
+                      "name": "tuple",
                       "payload": {
                         "kind": "tuple",
                         "value": {
@@ -5537,7 +4947,7 @@
                       }
                     },
                     {
-                      "name": "case6",
+                      "name": "complexTuple",
                       "payload": {
                         "kind": "tuple",
                         "value": {
@@ -5583,7 +4993,7 @@
                       }
                     },
                     {
-                      "name": "case7",
+                      "name": "simple",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -5600,7 +5010,7 @@
                       }
                     },
                     {
-                      "name": "case8",
+                      "name": "map",
                       "payload": {
                         "kind": "map",
                         "value": {
@@ -5616,7 +5026,7 @@
                       }
                     },
                     {
-                      "name": "case9",
+                      "name": "list",
                       "payload": {
                         "kind": "list",
                         "value": {
@@ -5628,7 +5038,7 @@
                       }
                     },
                     {
-                      "name": "case10",
+                      "name": "objects",
                       "payload": {
                         "kind": "list",
                         "value": {
@@ -5680,28 +5090,28 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "number",
                   "payload": {
                     "kind": "f64",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "text",
                   "payload": {
                     "kind": "string",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case2",
+                  "name": "boolean",
                   "payload": {
                     "kind": "bool",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case3",
+                  "name": "complex",
                   "payload": {
                     "kind": "record",
                     "value": {
@@ -5764,28 +5174,28 @@
                             "value": {
                               "cases": [
                                 {
-                                  "name": "case0",
+                                  "name": "number",
                                   "payload": {
                                     "kind": "f64",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case1",
+                                  "name": "text",
                                   "payload": {
                                     "kind": "string",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case2",
+                                  "name": "boolean",
                                   "payload": {
                                     "kind": "bool",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case3",
+                                  "name": "object",
                                   "payload": {
                                     "kind": "record",
                                     "value": {
@@ -5974,34 +5384,34 @@
                   }
                 },
                 {
-                  "name": "case4",
+                  "name": "union",
                   "payload": {
                     "kind": "variant",
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case2",
+                          "name": "boolean",
                           "payload": {
                             "kind": "bool",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case3",
+                          "name": "object",
                           "payload": {
                             "kind": "record",
                             "value": {
@@ -6036,7 +5446,7 @@
                   }
                 },
                 {
-                  "name": "case5",
+                  "name": "tuple",
                   "payload": {
                     "kind": "tuple",
                     "value": {
@@ -6058,7 +5468,7 @@
                   }
                 },
                 {
-                  "name": "case6",
+                  "name": "complexTuple",
                   "payload": {
                     "kind": "tuple",
                     "value": {
@@ -6104,7 +5514,7 @@
                   }
                 },
                 {
-                  "name": "case7",
+                  "name": "simple",
                   "payload": {
                     "kind": "record",
                     "value": {
@@ -6121,7 +5531,7 @@
                   }
                 },
                 {
-                  "name": "case8",
+                  "name": "map",
                   "payload": {
                     "kind": "map",
                     "value": {
@@ -6137,7 +5547,7 @@
                   }
                 },
                 {
-                  "name": "case9",
+                  "name": "list",
                   "payload": {
                     "kind": "list",
                     "value": {
@@ -6149,7 +5559,7 @@
                   }
                 },
                 {
-                  "name": "case10",
+                  "name": "objects",
                   "payload": {
                     "kind": "list",
                     "value": {
@@ -6201,28 +5611,28 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "number",
                       "payload": {
                         "kind": "f64",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "text",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case2",
+                      "name": "boolean",
                       "payload": {
                         "kind": "bool",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case3",
+                      "name": "object",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -6269,28 +5679,28 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "number",
                   "payload": {
                     "kind": "f64",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "text",
                   "payload": {
                     "kind": "string",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case2",
+                  "name": "boolean",
                   "payload": {
                     "kind": "bool",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case3",
+                  "name": "object",
                   "payload": {
                     "kind": "record",
                     "value": {
@@ -6337,28 +5747,28 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "lit1",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "lit2",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case2",
+                      "name": "lit3",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case3",
+                      "name": "boolean",
                       "payload": {
                         "kind": "bool",
                         "value": {}
@@ -6381,28 +5791,28 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "lit1",
                   "payload": {
                     "kind": "string",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "lit2",
                   "payload": {
                     "kind": "string",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case2",
+                  "name": "lit3",
                   "payload": {
                     "kind": "string",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case3",
+                  "name": "boolean",
                   "payload": {
                     "kind": "bool",
                     "value": {}
@@ -6604,7 +6014,7 @@
                       "element": {
                         "kind": "ref",
                         "value": {
-                          "id": "rec:122"
+                          "id": "rec:83"
                         }
                       }
                     }
@@ -6614,7 +6024,7 @@
               ]
             }
           },
-          "id": "rec:122"
+          "id": "rec:83"
         }
       ],
       "root": {
@@ -6724,28 +6134,28 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case2",
+                              "name": "boolean",
                               "payload": {
                                 "kind": "bool",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case3",
+                              "name": "object",
                               "payload": {
                                 "kind": "record",
                                 "value": {
@@ -6943,28 +6353,28 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "number",
                       "payload": {
                         "kind": "f64",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "text",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case2",
+                      "name": "boolean",
                       "payload": {
                         "kind": "bool",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case3",
+                      "name": "object",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -7008,28 +6418,28 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "number",
                       "payload": {
                         "kind": "f64",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "text",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case2",
+                      "name": "boolean",
                       "payload": {
                         "kind": "bool",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case3",
+                      "name": "complex",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -7092,28 +6502,28 @@
                                 "value": {
                                   "cases": [
                                     {
-                                      "name": "case0",
+                                      "name": "number",
                                       "payload": {
                                         "kind": "f64",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case1",
+                                      "name": "text",
                                       "payload": {
                                         "kind": "string",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case2",
+                                      "name": "boolean",
                                       "payload": {
                                         "kind": "bool",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case3",
+                                      "name": "object",
                                       "payload": {
                                         "kind": "record",
                                         "value": {
@@ -7302,34 +6712,34 @@
                       }
                     },
                     {
-                      "name": "case4",
+                      "name": "union",
                       "payload": {
                         "kind": "variant",
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case2",
+                              "name": "boolean",
                               "payload": {
                                 "kind": "bool",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case3",
+                              "name": "object",
                               "payload": {
                                 "kind": "record",
                                 "value": {
@@ -7364,7 +6774,7 @@
                       }
                     },
                     {
-                      "name": "case5",
+                      "name": "tuple",
                       "payload": {
                         "kind": "tuple",
                         "value": {
@@ -7386,7 +6796,7 @@
                       }
                     },
                     {
-                      "name": "case6",
+                      "name": "complexTuple",
                       "payload": {
                         "kind": "tuple",
                         "value": {
@@ -7432,7 +6842,7 @@
                       }
                     },
                     {
-                      "name": "case7",
+                      "name": "simple",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -7449,7 +6859,7 @@
                       }
                     },
                     {
-                      "name": "case8",
+                      "name": "map",
                       "payload": {
                         "kind": "map",
                         "value": {
@@ -7465,7 +6875,7 @@
                       }
                     },
                     {
-                      "name": "case9",
+                      "name": "list",
                       "payload": {
                         "kind": "list",
                         "value": {
@@ -7477,7 +6887,7 @@
                       }
                     },
                     {
-                      "name": "case10",
+                      "name": "objects",
                       "payload": {
                         "kind": "list",
                         "value": {
@@ -7722,18 +7132,11 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "okay",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "string",
@@ -7746,18 +7149,11 @@
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "error",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "option",
@@ -7828,14 +7224,14 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
@@ -7890,14 +7286,14 @@
                             "value": {
                               "cases": [
                                 {
-                                  "name": "case0",
+                                  "name": "text",
                                   "payload": {
                                     "kind": "string",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case1",
+                                  "name": "number",
                                   "payload": {
                                     "kind": "f64",
                                     "value": {}
@@ -7932,14 +7328,14 @@
                             "value": {
                               "cases": [
                                 {
-                                  "name": "case0",
+                                  "name": "text",
                                   "payload": {
                                     "kind": "string",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case1",
+                                  "name": "number",
                                   "payload": {
                                     "kind": "f64",
                                     "value": {}
@@ -8009,28 +7405,28 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case2",
+                          "name": "boolean",
                           "payload": {
                             "kind": "bool",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case3",
+                          "name": "object",
                           "payload": {
                             "kind": "record",
                             "value": {
@@ -8076,171 +7472,56 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "a",
                       "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
+                        "kind": "string",
+                        "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "b",
                       "payload": {
-                        "kind": "record",
+                        "kind": "f64",
+                        "value": {}
+                      }
+                    },
+                    {
+                      "name": "c",
+                      "payload": {
+                        "kind": "bool",
+                        "value": {}
+                      }
+                    },
+                    {
+                      "name": "d",
+                      "payload": {
+                        "kind": "variant",
                         "value": {
-                          "fields": [
+                          "cases": [
                             {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
+                              "name": "number",
+                              "payload": {
                                 "kind": "f64",
                                 "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case2",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              }
                             },
                             {
-                              "body": {
+                              "name": "text",
+                              "payload": {
+                                "kind": "string",
+                                "value": {}
+                              }
+                            },
+                            {
+                              "name": "boolean",
+                              "payload": {
                                 "kind": "bool",
                                 "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case3",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              }
                             },
                             {
-                              "body": {
-                                "kind": "variant",
-                                "value": {
-                                  "cases": [
-                                    {
-                                      "name": "case0",
-                                      "payload": {
-                                        "kind": "f64",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case1",
-                                      "payload": {
-                                        "kind": "string",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case2",
-                                      "payload": {
-                                        "kind": "bool",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case3",
-                                      "payload": {
-                                        "kind": "record",
-                                        "value": {
-                                          "fields": [
-                                            {
-                                              "body": {
-                                                "kind": "string",
-                                                "value": {}
-                                              },
-                                              "name": "a"
-                                            },
-                                            {
-                                              "body": {
-                                                "kind": "f64",
-                                                "value": {}
-                                              },
-                                              "name": "b"
-                                            },
-                                            {
-                                              "body": {
-                                                "kind": "bool",
-                                                "value": {}
-                                              },
-                                              "name": "c"
-                                            }
-                                          ]
-                                        }
-                                      }
-                                    }
-                                  ]
-                                }
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case4",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
+                              "name": "object",
+                              "payload": {
                                 "kind": "record",
                                 "value": {
                                   "fields": [
@@ -8267,15 +7548,14 @@
                                     }
                                   ]
                                 }
-                              },
-                              "name": "val"
+                              }
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case5",
+                      "name": "e",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -8285,130 +7565,82 @@
                                 "kind": "string",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "a"
                             },
                             {
                               "body": {
-                                "kind": "list",
-                                "value": {
-                                  "element": {
-                                    "kind": "string",
-                                    "value": {}
-                                  }
-                                }
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case6",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
+                                "kind": "f64",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "b"
                             },
                             {
                               "body": {
-                                "kind": "tuple",
-                                "value": {
-                                  "elements": [
-                                    {
-                                      "kind": "string",
-                                      "value": {}
-                                    },
-                                    {
-                                      "kind": "f64",
-                                      "value": {}
-                                    },
-                                    {
-                                      "kind": "bool",
-                                      "value": {}
-                                    }
-                                  ]
-                                }
+                                "kind": "bool",
+                                "value": {}
                               },
-                              "name": "val"
+                              "name": "c"
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case7",
+                      "name": "f",
                       "payload": {
-                        "kind": "record",
+                        "kind": "list",
                         "value": {
-                          "fields": [
+                          "element": {
+                            "kind": "string",
+                            "value": {}
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "name": "g",
+                      "payload": {
+                        "kind": "tuple",
+                        "value": {
+                          "elements": [
                             {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              "kind": "string",
+                              "value": {}
                             },
                             {
-                              "body": {
-                                "kind": "record",
-                                "value": {
-                                  "fields": [
-                                    {
-                                      "body": {
-                                        "kind": "f64",
-                                        "value": {}
-                                      },
-                                      "name": "n"
-                                    }
-                                  ]
-                                }
-                              },
-                              "name": "val"
+                              "kind": "f64",
+                              "value": {}
+                            },
+                            {
+                              "kind": "bool",
+                              "value": {}
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case8",
+                      "name": "h",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
                             {
                               "body": {
-                                "kind": "string",
+                                "kind": "f64",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "n"
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case9",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            }
-                          ]
-                        }
-                      }
+                      "name": "i"
+                    },
+                    {
+                      "name": "j"
                     }
                   ]
                 }
@@ -9249,28 +8481,28 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case2",
+                              "name": "boolean",
                               "payload": {
                                 "kind": "bool",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case3",
+                              "name": "object",
                               "payload": {
                                 "kind": "record",
                                 "value": {
@@ -9528,28 +8760,28 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case2",
+                          "name": "boolean",
                           "payload": {
                             "kind": "bool",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case3",
+                          "name": "object",
                           "payload": {
                             "kind": "record",
                             "value": {
@@ -9827,14 +9059,14 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
@@ -9889,14 +9121,14 @@
                             "value": {
                               "cases": [
                                 {
-                                  "name": "case0",
+                                  "name": "text",
                                   "payload": {
                                     "kind": "string",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case1",
+                                  "name": "number",
                                   "payload": {
                                     "kind": "f64",
                                     "value": {}
@@ -9931,14 +9163,14 @@
                             "value": {
                               "cases": [
                                 {
-                                  "name": "case0",
+                                  "name": "text",
                                   "payload": {
                                     "kind": "string",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case1",
+                                  "name": "number",
                                   "payload": {
                                     "kind": "f64",
                                     "value": {}
@@ -10008,28 +9240,28 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case2",
+                          "name": "boolean",
                           "payload": {
                             "kind": "bool",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case3",
+                          "name": "object",
                           "payload": {
                             "kind": "record",
                             "value": {
@@ -10086,14 +9318,14 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
@@ -10127,14 +9359,14 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
@@ -10156,14 +9388,14 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
@@ -10209,28 +9441,28 @@
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case2",
+                              "name": "boolean",
                               "payload": {
                                 "kind": "bool",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case3",
+                              "name": "object",
                               "payload": {
                                 "kind": "record",
                                 "value": {
@@ -10372,7 +9604,7 @@
               "schema": {
                 "kind": "ref",
                 "value": {
-                  "id": "rec:122"
+                  "id": "rec:83"
                 }
               },
               "source": {
@@ -10387,7 +9619,7 @@
           "value": {
             "kind": "ref",
             "value": {
-              "id": "rec:122"
+              "id": "rec:83"
             }
           }
         }
@@ -10404,18 +9636,11 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "ok",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "string",
@@ -10428,18 +9653,11 @@
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "err",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "string",
@@ -10468,18 +9686,11 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "ok",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "string",
@@ -10492,18 +9703,11 @@
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "err",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "string",
@@ -10532,18 +9736,11 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "okay",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "string",
@@ -10556,18 +9753,11 @@
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "error",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "option",
@@ -10601,18 +9791,11 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "okay",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "string",
@@ -10625,18 +9808,11 @@
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "error",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "option",
@@ -10670,18 +9846,11 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "ok",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "record",
@@ -10696,18 +9865,11 @@
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "err",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
                             {
                               "body": {
                                 "kind": "record",
@@ -10738,18 +9900,11 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "ok",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "record",
@@ -10764,18 +9919,11 @@
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "err",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
                         {
                           "body": {
                             "kind": "record",
@@ -10832,171 +9980,56 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "a",
                       "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
+                        "kind": "string",
+                        "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "b",
                       "payload": {
-                        "kind": "record",
+                        "kind": "f64",
+                        "value": {}
+                      }
+                    },
+                    {
+                      "name": "c",
+                      "payload": {
+                        "kind": "bool",
+                        "value": {}
+                      }
+                    },
+                    {
+                      "name": "d",
+                      "payload": {
+                        "kind": "variant",
                         "value": {
-                          "fields": [
+                          "cases": [
                             {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
+                              "name": "number",
+                              "payload": {
                                 "kind": "f64",
                                 "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case2",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              }
                             },
                             {
-                              "body": {
+                              "name": "text",
+                              "payload": {
+                                "kind": "string",
+                                "value": {}
+                              }
+                            },
+                            {
+                              "name": "boolean",
+                              "payload": {
                                 "kind": "bool",
                                 "value": {}
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case3",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              }
                             },
                             {
-                              "body": {
-                                "kind": "variant",
-                                "value": {
-                                  "cases": [
-                                    {
-                                      "name": "case0",
-                                      "payload": {
-                                        "kind": "f64",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case1",
-                                      "payload": {
-                                        "kind": "string",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case2",
-                                      "payload": {
-                                        "kind": "bool",
-                                        "value": {}
-                                      }
-                                    },
-                                    {
-                                      "name": "case3",
-                                      "payload": {
-                                        "kind": "record",
-                                        "value": {
-                                          "fields": [
-                                            {
-                                              "body": {
-                                                "kind": "string",
-                                                "value": {}
-                                              },
-                                              "name": "a"
-                                            },
-                                            {
-                                              "body": {
-                                                "kind": "f64",
-                                                "value": {}
-                                              },
-                                              "name": "b"
-                                            },
-                                            {
-                                              "body": {
-                                                "kind": "bool",
-                                                "value": {}
-                                              },
-                                              "name": "c"
-                                            }
-                                          ]
-                                        }
-                                      }
-                                    }
-                                  ]
-                                }
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case4",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            },
-                            {
-                              "body": {
+                              "name": "object",
+                              "payload": {
                                 "kind": "record",
                                 "value": {
                                   "fields": [
@@ -11023,15 +10056,14 @@
                                     }
                                   ]
                                 }
-                              },
-                              "name": "val"
+                              }
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case5",
+                      "name": "e",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -11041,130 +10073,82 @@
                                 "kind": "string",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "a"
                             },
                             {
                               "body": {
-                                "kind": "list",
-                                "value": {
-                                  "element": {
-                                    "kind": "string",
-                                    "value": {}
-                                  }
-                                }
-                              },
-                              "name": "val"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "name": "case6",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
+                                "kind": "f64",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "b"
                             },
                             {
                               "body": {
-                                "kind": "tuple",
-                                "value": {
-                                  "elements": [
-                                    {
-                                      "kind": "string",
-                                      "value": {}
-                                    },
-                                    {
-                                      "kind": "f64",
-                                      "value": {}
-                                    },
-                                    {
-                                      "kind": "bool",
-                                      "value": {}
-                                    }
-                                  ]
-                                }
+                                "kind": "bool",
+                                "value": {}
                               },
-                              "name": "val"
+                              "name": "c"
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case7",
+                      "name": "f",
                       "payload": {
-                        "kind": "record",
+                        "kind": "list",
                         "value": {
-                          "fields": [
+                          "element": {
+                            "kind": "string",
+                            "value": {}
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "name": "g",
+                      "payload": {
+                        "kind": "tuple",
+                        "value": {
+                          "elements": [
                             {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
+                              "kind": "string",
+                              "value": {}
                             },
                             {
-                              "body": {
-                                "kind": "record",
-                                "value": {
-                                  "fields": [
-                                    {
-                                      "body": {
-                                        "kind": "f64",
-                                        "value": {}
-                                      },
-                                      "name": "n"
-                                    }
-                                  ]
-                                }
-                              },
-                              "name": "val"
+                              "kind": "f64",
+                              "value": {}
+                            },
+                            {
+                              "kind": "bool",
+                              "value": {}
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case8",
+                      "name": "h",
                       "payload": {
                         "kind": "record",
                         "value": {
                           "fields": [
                             {
                               "body": {
-                                "kind": "string",
+                                "kind": "f64",
                                 "value": {}
                               },
-                              "name": "tag"
+                              "name": "n"
                             }
                           ]
                         }
                       }
                     },
                     {
-                      "name": "case9",
-                      "payload": {
-                        "kind": "record",
-                        "value": {
-                          "fields": [
-                            {
-                              "body": {
-                                "kind": "string",
-                                "value": {}
-                              },
-                              "name": "tag"
-                            }
-                          ]
-                        }
-                      }
+                      "name": "i"
+                    },
+                    {
+                      "name": "j"
                     }
                   ]
                 }
@@ -11183,171 +10167,56 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "a",
                   "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "val"
-                        }
-                      ]
-                    }
+                    "kind": "string",
+                    "value": {}
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "b",
                   "payload": {
-                    "kind": "record",
+                    "kind": "f64",
+                    "value": {}
+                  }
+                },
+                {
+                  "name": "c",
+                  "payload": {
+                    "kind": "bool",
+                    "value": {}
+                  }
+                },
+                {
+                  "name": "d",
+                  "payload": {
+                    "kind": "variant",
                     "value": {
-                      "fields": [
+                      "cases": [
                         {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
-                        {
-                          "body": {
+                          "name": "number",
+                          "payload": {
                             "kind": "f64",
                             "value": {}
-                          },
-                          "name": "val"
-                        }
-                      ]
-                    }
-                  }
-                },
-                {
-                  "name": "case2",
-                  "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
+                          }
                         },
                         {
-                          "body": {
+                          "name": "text",
+                          "payload": {
+                            "kind": "string",
+                            "value": {}
+                          }
+                        },
+                        {
+                          "name": "boolean",
+                          "payload": {
                             "kind": "bool",
                             "value": {}
-                          },
-                          "name": "val"
-                        }
-                      ]
-                    }
-                  }
-                },
-                {
-                  "name": "case3",
-                  "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
+                          }
                         },
                         {
-                          "body": {
-                            "kind": "variant",
-                            "value": {
-                              "cases": [
-                                {
-                                  "name": "case0",
-                                  "payload": {
-                                    "kind": "f64",
-                                    "value": {}
-                                  }
-                                },
-                                {
-                                  "name": "case1",
-                                  "payload": {
-                                    "kind": "string",
-                                    "value": {}
-                                  }
-                                },
-                                {
-                                  "name": "case2",
-                                  "payload": {
-                                    "kind": "bool",
-                                    "value": {}
-                                  }
-                                },
-                                {
-                                  "name": "case3",
-                                  "payload": {
-                                    "kind": "record",
-                                    "value": {
-                                      "fields": [
-                                        {
-                                          "body": {
-                                            "kind": "string",
-                                            "value": {}
-                                          },
-                                          "name": "a"
-                                        },
-                                        {
-                                          "body": {
-                                            "kind": "f64",
-                                            "value": {}
-                                          },
-                                          "name": "b"
-                                        },
-                                        {
-                                          "body": {
-                                            "kind": "bool",
-                                            "value": {}
-                                          },
-                                          "name": "c"
-                                        }
-                                      ]
-                                    }
-                                  }
-                                }
-                              ]
-                            }
-                          },
-                          "name": "val"
-                        }
-                      ]
-                    }
-                  }
-                },
-                {
-                  "name": "case4",
-                  "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        },
-                        {
-                          "body": {
+                          "name": "object",
+                          "payload": {
                             "kind": "record",
                             "value": {
                               "fields": [
@@ -11374,15 +10243,14 @@
                                 }
                               ]
                             }
-                          },
-                          "name": "val"
+                          }
                         }
                       ]
                     }
                   }
                 },
                 {
-                  "name": "case5",
+                  "name": "e",
                   "payload": {
                     "kind": "record",
                     "value": {
@@ -11392,130 +10260,82 @@
                             "kind": "string",
                             "value": {}
                           },
-                          "name": "tag"
+                          "name": "a"
                         },
                         {
                           "body": {
-                            "kind": "list",
-                            "value": {
-                              "element": {
-                                "kind": "string",
-                                "value": {}
-                              }
-                            }
-                          },
-                          "name": "val"
-                        }
-                      ]
-                    }
-                  }
-                },
-                {
-                  "name": "case6",
-                  "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
+                            "kind": "f64",
                             "value": {}
                           },
-                          "name": "tag"
+                          "name": "b"
                         },
                         {
                           "body": {
-                            "kind": "tuple",
-                            "value": {
-                              "elements": [
-                                {
-                                  "kind": "string",
-                                  "value": {}
-                                },
-                                {
-                                  "kind": "f64",
-                                  "value": {}
-                                },
-                                {
-                                  "kind": "bool",
-                                  "value": {}
-                                }
-                              ]
-                            }
+                            "kind": "bool",
+                            "value": {}
                           },
-                          "name": "val"
+                          "name": "c"
                         }
                       ]
                     }
                   }
                 },
                 {
-                  "name": "case7",
+                  "name": "f",
                   "payload": {
-                    "kind": "record",
+                    "kind": "list",
                     "value": {
-                      "fields": [
+                      "element": {
+                        "kind": "string",
+                        "value": {}
+                      }
+                    }
+                  }
+                },
+                {
+                  "name": "g",
+                  "payload": {
+                    "kind": "tuple",
+                    "value": {
+                      "elements": [
                         {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
+                          "kind": "string",
+                          "value": {}
                         },
                         {
-                          "body": {
-                            "kind": "record",
-                            "value": {
-                              "fields": [
-                                {
-                                  "body": {
-                                    "kind": "f64",
-                                    "value": {}
-                                  },
-                                  "name": "n"
-                                }
-                              ]
-                            }
-                          },
-                          "name": "val"
+                          "kind": "f64",
+                          "value": {}
+                        },
+                        {
+                          "kind": "bool",
+                          "value": {}
                         }
                       ]
                     }
                   }
                 },
                 {
-                  "name": "case8",
+                  "name": "h",
                   "payload": {
                     "kind": "record",
                     "value": {
                       "fields": [
                         {
                           "body": {
-                            "kind": "string",
+                            "kind": "f64",
                             "value": {}
                           },
-                          "name": "tag"
+                          "name": "n"
                         }
                       ]
                     }
                   }
                 },
                 {
-                  "name": "case9",
-                  "payload": {
-                    "kind": "record",
-                    "value": {
-                      "fields": [
-                        {
-                          "body": {
-                            "kind": "string",
-                            "value": {}
-                          },
-                          "name": "tag"
-                        }
-                      ]
-                    }
-                  }
+                  "name": "i"
+                },
+                {
+                  "name": "j"
                 }
               ]
             }
@@ -11716,28 +10536,28 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "number",
                       "payload": {
                         "kind": "f64",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "text",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case2",
+                      "name": "boolean",
                       "payload": {
                         "kind": "bool",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case3",
+                      "name": "complex",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -11800,28 +10620,28 @@
                                 "value": {
                                   "cases": [
                                     {
-                                      "name": "case0",
+                                      "name": "number",
                                       "payload": {
                                         "kind": "f64",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case1",
+                                      "name": "text",
                                       "payload": {
                                         "kind": "string",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case2",
+                                      "name": "boolean",
                                       "payload": {
                                         "kind": "bool",
                                         "value": {}
                                       }
                                     },
                                     {
-                                      "name": "case3",
+                                      "name": "object",
                                       "payload": {
                                         "kind": "record",
                                         "value": {
@@ -12010,34 +10830,34 @@
                       }
                     },
                     {
-                      "name": "case4",
+                      "name": "union",
                       "payload": {
                         "kind": "variant",
                         "value": {
                           "cases": [
                             {
-                              "name": "case0",
+                              "name": "number",
                               "payload": {
                                 "kind": "f64",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case1",
+                              "name": "text",
                               "payload": {
                                 "kind": "string",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case2",
+                              "name": "boolean",
                               "payload": {
                                 "kind": "bool",
                                 "value": {}
                               }
                             },
                             {
-                              "name": "case3",
+                              "name": "object",
                               "payload": {
                                 "kind": "record",
                                 "value": {
@@ -12072,7 +10892,7 @@
                       }
                     },
                     {
-                      "name": "case5",
+                      "name": "tuple",
                       "payload": {
                         "kind": "tuple",
                         "value": {
@@ -12094,7 +10914,7 @@
                       }
                     },
                     {
-                      "name": "case6",
+                      "name": "complexTuple",
                       "payload": {
                         "kind": "tuple",
                         "value": {
@@ -12140,7 +10960,7 @@
                       }
                     },
                     {
-                      "name": "case7",
+                      "name": "simple",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -12157,7 +10977,7 @@
                       }
                     },
                     {
-                      "name": "case8",
+                      "name": "map",
                       "payload": {
                         "kind": "map",
                         "value": {
@@ -12173,7 +10993,7 @@
                       }
                     },
                     {
-                      "name": "case9",
+                      "name": "list",
                       "payload": {
                         "kind": "list",
                         "value": {
@@ -12185,7 +11005,7 @@
                       }
                     },
                     {
-                      "name": "case10",
+                      "name": "objects",
                       "payload": {
                         "kind": "list",
                         "value": {
@@ -12237,28 +11057,28 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "number",
                   "payload": {
                     "kind": "f64",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "text",
                   "payload": {
                     "kind": "string",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case2",
+                  "name": "boolean",
                   "payload": {
                     "kind": "bool",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case3",
+                  "name": "complex",
                   "payload": {
                     "kind": "record",
                     "value": {
@@ -12321,28 +11141,28 @@
                             "value": {
                               "cases": [
                                 {
-                                  "name": "case0",
+                                  "name": "number",
                                   "payload": {
                                     "kind": "f64",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case1",
+                                  "name": "text",
                                   "payload": {
                                     "kind": "string",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case2",
+                                  "name": "boolean",
                                   "payload": {
                                     "kind": "bool",
                                     "value": {}
                                   }
                                 },
                                 {
-                                  "name": "case3",
+                                  "name": "object",
                                   "payload": {
                                     "kind": "record",
                                     "value": {
@@ -12531,34 +11351,34 @@
                   }
                 },
                 {
-                  "name": "case4",
+                  "name": "union",
                   "payload": {
                     "kind": "variant",
                     "value": {
                       "cases": [
                         {
-                          "name": "case0",
+                          "name": "number",
                           "payload": {
                             "kind": "f64",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case1",
+                          "name": "text",
                           "payload": {
                             "kind": "string",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case2",
+                          "name": "boolean",
                           "payload": {
                             "kind": "bool",
                             "value": {}
                           }
                         },
                         {
-                          "name": "case3",
+                          "name": "object",
                           "payload": {
                             "kind": "record",
                             "value": {
@@ -12593,7 +11413,7 @@
                   }
                 },
                 {
-                  "name": "case5",
+                  "name": "tuple",
                   "payload": {
                     "kind": "tuple",
                     "value": {
@@ -12615,7 +11435,7 @@
                   }
                 },
                 {
-                  "name": "case6",
+                  "name": "complexTuple",
                   "payload": {
                     "kind": "tuple",
                     "value": {
@@ -12661,7 +11481,7 @@
                   }
                 },
                 {
-                  "name": "case7",
+                  "name": "simple",
                   "payload": {
                     "kind": "record",
                     "value": {
@@ -12678,7 +11498,7 @@
                   }
                 },
                 {
-                  "name": "case8",
+                  "name": "map",
                   "payload": {
                     "kind": "map",
                     "value": {
@@ -12694,7 +11514,7 @@
                   }
                 },
                 {
-                  "name": "case9",
+                  "name": "list",
                   "payload": {
                     "kind": "list",
                     "value": {
@@ -12706,7 +11526,7 @@
                   }
                 },
                 {
-                  "name": "case10",
+                  "name": "objects",
                   "payload": {
                     "kind": "list",
                     "value": {
@@ -12758,28 +11578,28 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "number",
                       "payload": {
                         "kind": "f64",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "text",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case2",
+                      "name": "boolean",
                       "payload": {
                         "kind": "bool",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case3",
+                      "name": "object",
                       "payload": {
                         "kind": "record",
                         "value": {
@@ -12826,28 +11646,28 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "number",
                   "payload": {
                     "kind": "f64",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "text",
                   "payload": {
                     "kind": "string",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case2",
+                  "name": "boolean",
                   "payload": {
                     "kind": "bool",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case3",
+                  "name": "object",
                   "payload": {
                     "kind": "record",
                     "value": {
@@ -12894,28 +11714,28 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "case0",
+                      "name": "lit1",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case1",
+                      "name": "lit2",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case2",
+                      "name": "lit3",
                       "payload": {
                         "kind": "string",
                         "value": {}
                       }
                     },
                     {
-                      "name": "case3",
+                      "name": "boolean",
                       "payload": {
                         "kind": "bool",
                         "value": {}
@@ -12938,28 +11758,28 @@
             "value": {
               "cases": [
                 {
-                  "name": "case0",
+                  "name": "lit1",
                   "payload": {
                     "kind": "string",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case1",
+                  "name": "lit2",
                   "payload": {
                     "kind": "string",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case2",
+                  "name": "lit3",
                   "payload": {
                     "kind": "string",
                     "value": {}
                   }
                 },
                 {
-                  "name": "case3",
+                  "name": "boolean",
                   "payload": {
                     "kind": "bool",
                     "value": {}
@@ -13161,7 +11981,7 @@
                       "element": {
                         "kind": "ref",
                         "value": {
-                          "id": "rec:122"
+                          "id": "rec:83"
                         }
                       }
                     }
@@ -13171,7 +11991,7 @@
               ]
             }
           },
-          "id": "rec:122"
+          "id": "rec:83"
         }
       ],
       "root": {

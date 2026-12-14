@@ -344,6 +344,7 @@ const makeImpl = (
     })
 
     const baseClient = yield* Client.make({
+      driver: "@golemcloud/effect-golem/sqlite",
       acquirer,
       compiler,
       transactionAcquirer,

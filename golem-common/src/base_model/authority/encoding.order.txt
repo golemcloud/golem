@@ -153,3 +153,6 @@ inspect-agent-config
 inspect-agent-env-vars
 inspect-tool-config
 inspect-tool-env-vars
+view-tool
+view-hosted-tool
+read-agent-output

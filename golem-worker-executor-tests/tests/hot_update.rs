@@ -56,10 +56,9 @@ use golem_worker_executor::services::golem_config::{
 use golem_worker_executor::services::key_value::KeyValueService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    BlobStorageDecorator, BlobStorageInner, ComponentServiceOutage, EmulatedWorkerService,
-    ExecutorTest, FetchGate, LastUniqueId, PrecompiledComponent, TestContext,
-    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    WorkerServiceOptions, WrappedBlobStorage, assert_snapshot_recovery_failed,
+    BlobStorageDecorator, BlobStorageInner, ComponentServiceOutage, ExecutorTest, FetchGate,
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, WrappedBlobStorage, assert_snapshot_recovery_failed,
     assert_snapshot_recovery_loaded, start, start_customized, start_with_overrides,
     start_with_snapshot_policy,
 };
@@ -75,6 +74,10 @@ use tracing::{Instrument, debug};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(
+    #[tagged_as("snapshot_decline")]
+    PrecompiledComponent
+);
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
@@ -95,6 +98,10 @@ inherit_test_dep!(
     #[tagged_as("constructor_parameter_echo")]
     PrecompiledComponent
 );
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
 inherit_test_dep!(Tracing);
 
 mod automatic;
@@ -103,6 +110,7 @@ mod initial_files;
 mod initializer;
 mod manual;
 mod snapshot_assisted;
+mod snapshot_decline;
 mod snapshot_recovery;
 
 /// The wasm names of the revisions of the update-test component.
