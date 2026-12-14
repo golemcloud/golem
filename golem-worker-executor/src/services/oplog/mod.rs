@@ -118,9 +118,7 @@ pub(crate) use scan::{
 #[cfg(test)]
 pub use ephemeral::tests::fixture as gated_ephemeral_fixture;
 
-pub use reader::{OplogReadError, UnreadableOplog};
-
-pub(crate) use reader::OplogReadSource;
+pub use reader::{OplogReadError, OplogReadSource, UnreadableOplog};
 
 #[cfg(test)]
 pub(crate) use reader::{checked_range_end, exact_from_source};

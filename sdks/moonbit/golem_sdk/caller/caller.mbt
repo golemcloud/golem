@@ -15,7 +15,7 @@
 /// exactly when both strings are equal, byte for byte. Its text form is
 /// `("<issuer>","<subject>")`, and `PrincipalRef::parse` refuses every other spelling. As method
 /// data it is the named record `principal-ref { issuer, subject }`.
-#derive(Eq, Hash, Debug)
+#derive(Eq, Hash, Debug, ToJson, FromJson)
 pub(all) struct PrincipalRef {
   issuer : String
   subject : String

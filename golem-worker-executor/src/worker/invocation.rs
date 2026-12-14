@@ -173,7 +173,10 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
         {
             self.add_and_commit_oplog_internal(
                 &instance,
-                golem_common::model::oplog::OplogEntry::cancel_pending_invocation(idempotency_key),
+                golem_common::model::oplog::OplogEntry::cancel_pending_invocation(
+                    idempotency_key,
+                    None,
+                ),
                 Some(super::WorkerCommand::WorkAvailable),
             )
             .await?;

@@ -229,7 +229,7 @@ use golem_worker_executor::{
 };
 use prometheus::Registry;
 use regex::Regex;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -677,6 +677,7 @@ pub struct TestWorkerExecutor {
     caller: Option<AuthCtx>,
     /// The start function that created this executor, which `restart` calls again.
     started_with: Option<restart::StartedWith>,
+    requester: Option<Caller>,
 }
 
 impl TestWorkerExecutor {
@@ -982,6 +983,16 @@ impl TestWorkerExecutor {
     /// executor, so it works when the shard of the agent is no longer assigned here. It works with
     /// the test worker context and with the production worker context.
     pub async fn stored_oplog(&self, agent_id: &AgentId) -> Vec<OplogEntry> {
+        self.stored_oplog_in_mode(agent_id, AgentMode::Durable)
+            .await
+    }
+
+    /// The stored oplog of an agent of `agent_mode`, which selects the storage the entries are in.
+    pub async fn stored_oplog_in_mode(
+        &self,
+        agent_id: &AgentId,
+        agent_mode: AgentMode,
+    ) -> Vec<OplogEntry> {
         use golem_worker_executor::services::HasOplogService;
 
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
@@ -991,13 +1002,13 @@ impl TestWorkerExecutor {
             (None, None) => panic!("the executor has no captured oplog service"),
         };
         let last = oplog
-            .get_last_index(&owned_agent_id, AgentMode::Durable)
+            .get_last_index(&owned_agent_id, agent_mode)
             .await
             .expect("the oplog of the test agent reads");
         oplog
             .read_exact(
                 &owned_agent_id,
-                AgentMode::Durable,
+                agent_mode,
                 OplogIndex::INITIAL,
                 last.as_u64(),
             )
@@ -1194,6 +1205,20 @@ impl TestWorkerExecutor {
         }
     }
 
+    /// The same executor, whose management controls (interrupt, resume, revert, cancel and update)
+    /// carry `requester` as their caller instead of the anonymous caller.
+    pub fn as_requester(&self, requester: Caller) -> Self {
+        Self {
+            requester: Some(requester),
+            ..self.clone()
+        }
+    }
+
+    /// The caller that the management controls of this executor handle carry.
+    pub fn requester(&self) -> Caller {
+        self.requester.clone().unwrap_or_else(Caller::anonymous)
+    }
+
     pub fn auth_ctx(&self) -> AuthCtx {
         if let Some(caller) = &self.caller {
             return caller.clone();
@@ -1329,6 +1354,27 @@ impl TestWorkerExecutor {
                 self.context.default_environment_id,
                 agent_id,
             ))
+    }
+
+    /// Queues `retention` as the answer of an `OplogService::retention` lookup of the agent,
+    /// instead of the stored retention. Each lookup takes the oldest queued answer, and a lookup
+    /// without a queued answer reads the stored retention. A test uses it to move the retained
+    /// start between two lookups of one call, as deleting and creating the agent again does.
+    pub fn answer_next_oplog_retention(
+        &self,
+        agent_id: &AgentId,
+        retention: golem_worker_executor::services::oplog::retention::OplogRetention,
+    ) {
+        self.additional_test_deps
+            .oplog_retention_answers
+            .lock()
+            .unwrap()
+            .entry(OwnedAgentId::new(
+                self.context.default_environment_id,
+                agent_id,
+            ))
+            .or_default()
+            .push_back(retention);
     }
 
     pub fn oplog_service_call_count(&self, agent_id: &AgentId, api: &'static str) -> usize {
@@ -1869,6 +1915,57 @@ impl TestWorkerExecutor {
                 },
             );
         (entered_rx, release_tx)
+    }
+
+    /// Pauses one `OplogService::read_source` of the initial entry before accessing storage.
+    /// Only reads for this agent and mode count towards `reads_to_skip`.
+    pub fn gate_identity_read_after(
+        &self,
+        agent: &OwnedAgentId,
+        mode: AgentMode,
+        reads_to_skip: usize,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.additional_test_deps
+            .identity_read_faults
+            .lock()
+            .unwrap()
+            .insert(
+                (agent.clone(), mode),
+                (
+                    reads_to_skip,
+                    IdentityReadFault::Pause(OplogReadGate {
+                        entered_tx,
+                        release_rx,
+                    }),
+                ),
+            );
+        (entered_rx, release_tx)
+    }
+
+    /// Fails one initial-entry source read after the specified matching reads have passed.
+    pub fn fail_identity_read_after(
+        &self,
+        agent: &OwnedAgentId,
+        mode: AgentMode,
+        reads_to_skip: usize,
+        detail: &str,
+    ) {
+        self.additional_test_deps
+            .identity_read_faults
+            .lock()
+            .unwrap()
+            .insert(
+                (agent.clone(), mode),
+                (
+                    reads_to_skip,
+                    IdentityReadFault::Unavailable(detail.to_string()),
+                ),
+            );
     }
 
     /// Holds one prepared attachment-authority response after reading the real oplog status.
@@ -4003,6 +4100,7 @@ async fn start_executor_with_config(
                 leak_detector,
                 caller: None,
                 started_with: None,
+                requester: None,
             });
         } else if start.elapsed().as_secs() > 10 {
             break Err(anyhow::anyhow!("Timeout waiting for server to start"));
@@ -6299,6 +6397,7 @@ async fn run_production_context_bootstrap(
                 leak_detector,
                 caller: None,
                 started_with: None,
+                requester: None,
             });
         } else if start.elapsed().as_secs() > 10 {
             return Err(anyhow::anyhow!(timeout_msg));
@@ -8230,6 +8329,13 @@ struct OplogReadGate {
     release_rx: tokio::sync::oneshot::Receiver<()>,
 }
 
+enum IdentityReadFault {
+    Pause(OplogReadGate),
+    Unavailable(String),
+}
+
+type IdentityReadFaults = HashMap<(OwnedAgentId, AgentMode), (usize, IdentityReadFault)>;
+
 struct RuntimeCardAuditGate {
     pause: OplogReadGate,
     issuing_task: Option<tokio::task::Id>,
@@ -8267,6 +8373,14 @@ pub struct AdditionalTestDeps {
     oplog_entries_read: Arc<std::sync::Mutex<HashMap<OwnedAgentId, u64>>>,
     oplog_commit_writes: Arc<std::sync::Mutex<HashMap<OwnedAgentId, Vec<Vec<OplogIndex>>>>>,
     oplog_service_reads: Arc<std::sync::Mutex<OplogServiceReads>>,
+    oplog_retention_answers: Arc<
+        std::sync::Mutex<
+            HashMap<
+                OwnedAgentId,
+                VecDeque<golem_worker_executor::services::oplog::retention::OplogRetention>,
+            >,
+        >,
+    >,
     oplog_download_failures: Arc<std::sync::Mutex<HashSet<AgentId>>>,
     oplog_download_outages: Arc<std::sync::Mutex<HashSet<AgentId>>>,
     oplog_download_outage_targets: Arc<std::sync::Mutex<HashMap<AgentId, PayloadId>>>,
@@ -8282,6 +8396,7 @@ pub struct AdditionalTestDeps {
     empty_snapshot_payloads: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
     non_snapshot_oplog_reads: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), usize>>>,
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
+    identity_read_faults: Arc<std::sync::Mutex<IdentityReadFaults>>,
     prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
     oplog_payload_read_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, Uuid), OplogReadGate>>>,
     oplog_delete_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, AgentMode), OplogReadGate>>>,
@@ -8366,6 +8481,7 @@ impl AdditionalTestDeps {
             oplog_entries_read: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_commit_writes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_service_reads: Arc::default(),
+            oplog_retention_answers: Arc::default(),
             oplog_download_failures: Arc::new(std::sync::Mutex::new(HashSet::new())),
             oplog_download_outages: Arc::new(std::sync::Mutex::new(HashSet::new())),
             oplog_download_outage_targets: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -8378,6 +8494,7 @@ impl AdditionalTestDeps {
             empty_snapshot_payloads: Arc::new(std::sync::Mutex::new(HashSet::new())),
             non_snapshot_oplog_reads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            identity_read_faults: Arc::default(),
             prepared_session_authority_gates: Arc::default(),
             oplog_payload_read_gates: Arc::default(),
             oplog_delete_gates: Arc::default(),
@@ -8944,6 +9061,17 @@ impl AdditionalTestDeps {
             .entry(owned_agent_id.clone())
             .or_default()
             .push((index, count));
+    }
+
+    pub(crate) fn take_oplog_retention_answer(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+    ) -> Option<golem_worker_executor::services::oplog::retention::OplogRetention> {
+        self.oplog_retention_answers
+            .lock()
+            .unwrap()
+            .get_mut(owned_agent_id)
+            .and_then(VecDeque::pop_front)
     }
 
     fn oplog_service_reads(&self, owned_agent_id: &OwnedAgentId) -> Vec<(OplogIndex, u64)> {

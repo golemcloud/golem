@@ -831,7 +831,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     /// Reads the folded rejections for the incarnation, adds them to the
     /// exclusions of the agent for a start of `status`, and gives `read` of the exclusions.
-    fn with_persisted_exclusions<T>(
+    pub(in crate::worker) fn with_persisted_exclusions<T>(
         &self,
         status: &AgentStatusRecord,
         read: impl FnOnce(&SnapshotExclusions) -> T,

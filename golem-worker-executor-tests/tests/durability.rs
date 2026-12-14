@@ -3345,6 +3345,117 @@ async fn ts_default_json_snapshot_recovery(
 
 #[test]
 #[tracing::instrument]
+async fn ts_default_json_snapshot_recovery_restores_a_principal_ref(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("constructor_parameter_echo")] constructor_parameter_echo: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+
+    let component = executor
+        .component_dep(&context.default_environment_id, constructor_parameter_echo)
+        .store()
+        .await?;
+    let agent_id = agent_key!("CreatorSnapshotAgent", "ts-principal-ref");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let creator = callers::user("https://login.example/", "Subject-1");
+
+    executor
+        .invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            creator.clone(),
+            "claim",
+            data_value!(),
+        )
+        .await?;
+    let creator_matches_before_restart = executor
+        .invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            creator.clone(),
+            "isCreator",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<bool>()?;
+    assert!(
+        creator_matches_before_restart,
+        "the claim stores the PrincipalRef of its caller"
+    );
+
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let last_snapshot_state = oplog
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Snapshot(params) => match &params.data {
+                PublicSnapshotData::Json(json_data) => json_data.data.get("state").cloned(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("a JSON snapshot follows the claim");
+    assert_eq!(
+        last_snapshot_state,
+        serde_json::json!({
+            "creator": { "issuer": "https://login.example/", "subject": "Subject-1" }
+        }),
+        "the default snapshot saves the PrincipalRef as the issuer and subject record"
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+
+    let creator_matches = executor
+        .invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            creator,
+            "isCreator",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<bool>()?;
+    assert_snapshot_recovery_loaded(&mut events).await;
+    assert!(
+        creator_matches,
+        "the restored PrincipalRef equals the PrincipalRef of the same caller"
+    );
+
+    for other in [
+        callers::user("https://login.example", "Subject-1"),
+        callers::user("https://login.example/", "subject-1"),
+    ] {
+        let other_matches = executor
+            .invoke_and_await_agent_as_caller(
+                &component,
+                &agent_id,
+                other,
+                "isCreator",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<bool>()?;
+        assert!(
+            !other_matches,
+            "the restored PrincipalRef differs from a caller with another issuer or subject"
+        );
+    }
+
+    executor.check_oplog_is_queryable(&worker_id).await?;
+
+    drop(executor);
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
 async fn ts_default_json_snapshot_recovery_across_multiple_restarts(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,

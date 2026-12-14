@@ -38,6 +38,7 @@ mod cancel_rejection;
 pub mod compatibility;
 pub mod concurrent_delivery_order;
 pub mod concurrent_runtime_events;
+mod control_records;
 pub mod custom_durability_scala;
 mod custom_durability_support;
 pub mod durability;

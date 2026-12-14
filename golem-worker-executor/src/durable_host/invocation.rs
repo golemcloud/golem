@@ -322,7 +322,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             let rejection_recorded = self
                 .oplog
                 .add_pair(
-                    OplogEntry::cancel_pending_invocation(*idempotency_key),
+                    OplogEntry::cancel_pending_invocation(*idempotency_key, None),
                     Box::new({
                         let error = error.clone();
                         let retry_policy_state = retry_policy_state.clone();
@@ -374,7 +374,9 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             TrapType::Interrupt(InterruptKind::EntityCancellation) => {
                 unreachable!("entity cancellation must settle at its invocation boundary")
             }
-            TrapType::Interrupt(InterruptKind::Interrupt(_)) => Some(OplogEntry::interrupted()),
+            TrapType::Interrupt(kind @ InterruptKind::Interrupt(_)) => Some(
+                OplogEntry::interrupted(self.worker.interrupt_requester(*kind)),
+            ),
             TrapType::Interrupt(InterruptKind::Suspend(_)) => Some(OplogEntry::suspend()),
             TrapType::Interrupt(
                 InterruptKind::Jump
@@ -385,7 +387,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             TrapType::Exit => Some(OplogEntry::exited()),
             TrapType::Error { .. } if rejection_persisted => None,
             TrapType::Error { .. } if rejection => {
-                failed_invocation.map(OplogEntry::cancel_pending_invocation)
+                failed_invocation.map(|key| OplogEntry::cancel_pending_invocation(key, None))
             }
             TrapType::Error {
                 error, retry_from, ..

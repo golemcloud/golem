@@ -4,6 +4,22 @@ import typescript from "rollup-plugin-typescript2"
 import terser from "@rollup/plugin-terser"
 import { defineConfig } from "rollup"
 
+// Rollup builds these entries sequentially. Share the TypeScript plugin so
+// completed entries do not retain a separate compiler and document registry.
+const sdkTypescript = typescript({
+  tsconfig: "./tsconfig.json",
+  include: ["effect/src/**/*", "effect/golem-types/**/*", "http-contract/*.ts"],
+  tsconfigOverride: {
+    compilerOptions: {
+      rootDir: "..",
+      declaration: false,
+      sourceMap: true,
+      module: "ESNext",
+      moduleResolution: "Bundler",
+    },
+  },
+})
+
 /**
  * Modules that are provided by the Golem host or by the WIT bindings
  * inside the base WASM. These must be left as external imports so the
@@ -65,24 +81,7 @@ export default defineConfig([
     // cause Rollup to drop our `export { Effect, Schema, Ref } from "effect"`
     // re-exports. Treat the entry module's re-exports as side-effectful so
     // user components embedded in the base WASM can resolve them.
-    plugins: [
-      resolve({ extensions: [".js", ".ts", ".mjs"] }),
-      commonjs(),
-      typescript({
-        tsconfig: "./tsconfig.json",
-        include: ["effect/src/**/*", "effect/golem-types/**/*", "http-contract/*.ts"],
-        tsconfigOverride: {
-          compilerOptions: {
-            rootDir: "..",
-            declaration: false,
-            sourceMap: true,
-            module: "ESNext",
-            moduleResolution: "Bundler",
-          },
-        },
-      }),
-      terser(),
-    ],
+    plugins: [resolve({ extensions: [".js", ".ts", ".mjs"] }), commonjs(), sdkTypescript, terser()],
   },
 
   {
@@ -93,24 +92,7 @@ export default defineConfig([
       sourcemap: true,
     },
     external,
-    plugins: [
-      resolve({ extensions: [".js", ".ts", ".mjs"] }),
-      commonjs(),
-      typescript({
-        tsconfig: "./tsconfig.json",
-        include: ["effect/src/**/*", "effect/golem-types/**/*", "http-contract/*.ts"],
-        tsconfigOverride: {
-          compilerOptions: {
-            rootDir: "..",
-            declaration: false,
-            sourceMap: true,
-            module: "ESNext",
-            moduleResolution: "Bundler",
-          },
-        },
-      }),
-      terser(),
-    ],
+    plugins: [resolve({ extensions: [".js", ".ts", ".mjs"] }), commonjs(), sdkTypescript, terser()],
   },
 
   {
@@ -121,24 +103,7 @@ export default defineConfig([
       sourcemap: true,
     },
     external,
-    plugins: [
-      resolve({ extensions: [".js", ".ts", ".mjs"] }),
-      commonjs(),
-      typescript({
-        tsconfig: "./tsconfig.json",
-        include: ["effect/src/**/*", "effect/golem-types/**/*", "http-contract/*.ts"],
-        tsconfigOverride: {
-          compilerOptions: {
-            rootDir: "..",
-            declaration: false,
-            sourceMap: true,
-            module: "ESNext",
-            moduleResolution: "Bundler",
-          },
-        },
-      }),
-      terser(),
-    ],
+    plugins: [resolve({ extensions: [".js", ".ts", ".mjs"] }), commonjs(), sdkTypescript, terser()],
   },
 
   // Standalone bundle of the `effect` runtime. Embedded as its own JS
@@ -187,24 +152,7 @@ export default defineConfig([
       sourcemap: true,
     },
     external,
-    plugins: [
-      resolve({ extensions: [".js", ".ts", ".mjs"] }),
-      commonjs(),
-      typescript({
-        tsconfig: "./tsconfig.json",
-        include: ["effect/src/**/*", "effect/golem-types/**/*", "http-contract/*.ts"],
-        tsconfigOverride: {
-          compilerOptions: {
-            rootDir: "..",
-            declaration: false,
-            sourceMap: true,
-            module: "ESNext",
-            moduleResolution: "Bundler",
-          },
-        },
-      }),
-      terser(),
-    ],
+    plugins: [resolve({ extensions: [".js", ".ts", ".mjs"] }), commonjs(), sdkTypescript, terser()],
   },
 
   // PgClient adapter. Externalizes `effect`, `effect-golem`, and the
@@ -218,24 +166,7 @@ export default defineConfig([
       sourcemap: true,
     },
     external,
-    plugins: [
-      resolve({ extensions: [".js", ".ts", ".mjs"] }),
-      commonjs(),
-      typescript({
-        tsconfig: "./tsconfig.json",
-        include: ["effect/src/**/*", "effect/golem-types/**/*", "http-contract/*.ts"],
-        tsconfigOverride: {
-          compilerOptions: {
-            rootDir: "..",
-            declaration: false,
-            sourceMap: true,
-            module: "ESNext",
-            moduleResolution: "Bundler",
-          },
-        },
-      }),
-      terser(),
-    ],
+    plugins: [resolve({ extensions: [".js", ".ts", ".mjs"] }), commonjs(), sdkTypescript, terser()],
   },
 
   // MySqlClient adapter. Same externalization as PgClient.
@@ -247,24 +178,7 @@ export default defineConfig([
       sourcemap: true,
     },
     external,
-    plugins: [
-      resolve({ extensions: [".js", ".ts", ".mjs"] }),
-      commonjs(),
-      typescript({
-        tsconfig: "./tsconfig.json",
-        include: ["effect/src/**/*", "effect/golem-types/**/*", "http-contract/*.ts"],
-        tsconfigOverride: {
-          compilerOptions: {
-            rootDir: "..",
-            declaration: false,
-            sourceMap: true,
-            module: "ESNext",
-            moduleResolution: "Bundler",
-          },
-        },
-      }),
-      terser(),
-    ],
+    plugins: [resolve({ extensions: [".js", ".ts", ".mjs"] }), commonjs(), sdkTypescript, terser()],
   },
 
   // IgniteClient adapter. Same externalization. Deployed as an
@@ -278,23 +192,6 @@ export default defineConfig([
       sourcemap: true,
     },
     external,
-    plugins: [
-      resolve({ extensions: [".js", ".ts", ".mjs"] }),
-      commonjs(),
-      typescript({
-        tsconfig: "./tsconfig.json",
-        include: ["effect/src/**/*", "effect/golem-types/**/*", "http-contract/*.ts"],
-        tsconfigOverride: {
-          compilerOptions: {
-            rootDir: "..",
-            declaration: false,
-            sourceMap: true,
-            module: "ESNext",
-            moduleResolution: "Bundler",
-          },
-        },
-      }),
-      terser(),
-    ],
+    plugins: [resolve({ extensions: [".js", ".ts", ".mjs"] }), commonjs(), sdkTypescript, terser()],
   },
 ])

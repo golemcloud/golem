@@ -3784,8 +3784,8 @@ async fn archiving_auto_committed_entries_does_not_consume_explicit_commit_repor
 
     let mut before_commit = BTreeMap::new();
     for entry in [
-        OplogEntry::interrupted().rounded(),
-        OplogEntry::resumed().rounded(),
+        OplogEntry::interrupted(None).rounded(),
+        OplogEntry::resumed(None).rounded(),
     ] {
         before_commit.insert(oplog.add(entry.clone()).await.unwrap(), entry);
     }
@@ -5688,7 +5688,7 @@ async fn open_add_and_read_back_many(_tracing: &Tracing) {
     let entry1 = OplogEntry::grow_memory(12).rounded();
     let entry2 = OplogEntry::suspend().rounded();
     let entry3 = OplogEntry::exited().rounded();
-    let entry4 = OplogEntry::interrupted().rounded();
+    let entry4 = OplogEntry::interrupted(None).rounded();
     let entry5 = OplogEntry::recovery_succeeded().rounded();
 
     oplog.add(entry1.clone()).await.unwrap();
@@ -5899,7 +5899,7 @@ async fn open_add_and_read_back_many_ephemeral(_tracing: &Tracing) {
     let entry1 = OplogEntry::grow_memory(12).rounded();
     let entry2 = OplogEntry::suspend().rounded();
     let entry3 = OplogEntry::exited().rounded();
-    let entry4 = OplogEntry::interrupted().rounded();
+    let entry4 = OplogEntry::interrupted(None).rounded();
 
     oplog.add(entry1.clone()).await.unwrap();
     oplog.add(entry2.clone()).await.unwrap();
@@ -5969,7 +5969,7 @@ async fn ephemeral_read_exact_committed_only(_tracing: &Tracing) {
 
     let entry1 = OplogEntry::suspend().rounded();
     let entry2 = OplogEntry::exited().rounded();
-    let entry3 = OplogEntry::interrupted().rounded();
+    let entry3 = OplogEntry::interrupted(None).rounded();
 
     oplog.add(entry1.clone()).await.unwrap();
     oplog.add(entry2.clone()).await.unwrap();
@@ -6125,7 +6125,7 @@ async fn ephemeral_read_exact_partial_range(_tracing: &Tracing) {
     oplog.commit(CommitLevel::Always).await.unwrap();
 
     // Add 2 more uncommitted
-    let uncommitted1 = OplogEntry::interrupted().rounded();
+    let uncommitted1 = OplogEntry::interrupted(None).rounded();
     let uncommitted2 = OplogEntry::suspend().rounded();
     oplog.add(uncommitted1.clone()).await.unwrap();
     oplog.add(uncommitted2.clone()).await.unwrap();
@@ -6245,7 +6245,7 @@ async fn ephemeral_read_exact_across_archive_layers(_tracing: &Tracing) {
     oplog.commit(CommitLevel::Always).await.unwrap();
 
     // Add 2 uncommitted entries
-    let uncommitted1 = OplogEntry::interrupted().rounded();
+    let uncommitted1 = OplogEntry::interrupted(None).rounded();
     let uncommitted2 = OplogEntry::suspend().rounded();
     oplog.add(uncommitted1.clone()).await.unwrap();
     oplog.add(uncommitted2.clone()).await.unwrap();
@@ -9139,7 +9139,7 @@ async fn read_from_archive_impl(use_blob: bool) {
         oplog.add(entry.clone()).await.unwrap();
     }
     oplog.commit(CommitLevel::Always).await.unwrap();
-    let uncommitted1 = OplogEntry::interrupted().rounded();
+    let uncommitted1 = OplogEntry::interrupted(None).rounded();
     let uncommitted2 = OplogEntry::suspend().rounded();
     oplog.add(uncommitted1.clone()).await.unwrap();
     oplog.add(uncommitted2.clone()).await.unwrap();

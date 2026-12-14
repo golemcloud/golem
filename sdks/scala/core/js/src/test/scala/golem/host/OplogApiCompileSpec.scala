@@ -112,7 +112,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.Suspend(t)                              => s"suspend(${t.seconds})"
     case OplogEntry.Error(p)                                => s"error(${p.kind},${p.error})"
     case OplogEntry.RecoverySucceeded(t)                    => s"recovery-succeeded(${t.seconds})"
-    case OplogEntry.Interrupted(t)                          => s"interrupted(${t.seconds})"
+    case OplogEntry.Interrupted(p)                          => s"interrupted(${p.timestamp.seconds}, ${p.requester.isDefined})"
     case OplogEntry.Exited(t)                               => s"exited(${t.seconds})"
     case OplogEntry.SetRetryPolicy(p)                       => s"set-retry(${p.name})"
     case OplogEntry.RemoveRetryPolicy(p)                    => s"remove-retry(${p.name})"
@@ -127,7 +127,9 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.DropResource(p)                         => s"drop-res(${p.name})"
     case OplogEntry.Log(p)                                  => s"log(${p.level},${p.message})"
     case OplogEntry.Restart(t)                              => s"restart(${t.seconds})"
-    case OplogEntry.Resumed(t)                              => s"resumed(${t.seconds})"
+    case OplogEntry.Resumed(p)                              => s"resumed(${p.timestamp.seconds}, ${p.requester.isDefined})"
+    case OplogEntry.SimulatedCrash(p)                       => s"simulated-crash(${p.requester})"
+    case OplogEntry.ResumeRequested(p)                      => s"resume-requested(${p.requester})"
     case OplogEntry.ActivatePlugin(p)                       => s"activate(${p.plugin.name})"
     case OplogEntry.DeactivatePlugin(p)                     => s"deactivate(${p.plugin.name})"
     case OplogEntry.Revert(p)                               => s"revert(${p.start})"
@@ -171,11 +173,11 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
         )
       ),
       OplogEntry.Suspend(ts),
-      OplogEntry.Interrupted(ts),
+      OplogEntry.Interrupted(InterruptedParameters(ts, None)),
       OplogEntry.Exited(ts),
       OplogEntry.BeginRemoteWrite(ts),
       OplogEntry.Restart(ts),
-      OplogEntry.Resumed(ts),
+      OplogEntry.Resumed(ResumedParameters(ts, None)),
       OplogEntry.Error(ErrorParameters(ts, OplogErrorKind.Invocation, Some(invocationUuid), "boom", BigInt(5))),
       OplogEntry.Error(ErrorParameters(ts, OplogErrorKind.Recovery, None, "replay failed", BigInt(5))),
       OplogEntry.RecoverySucceeded(ts),
@@ -185,7 +187,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.RemoveRetryPolicy(RemoveRetryPolicyParameters(ts, None, "default")),
       OplogEntry.EndRemoteWrite(EndRemoteWriteParameters(ts, BigInt(2))),
       OplogEntry.GrowMemory(GrowMemoryParameters(ts, BigInt(65536))),
-      OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid)),
+      OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid, None)),
       OplogEntry.BeginRemoteTransaction(BeginRemoteTransactionParameters(ts, "tx-1")),
       OplogEntry.PreCommitRemoteTransaction(RemoteTransactionParameters(ts, BigInt(10))),
       OplogEntry.PreRollbackRemoteTransaction(RemoteTransactionParameters(ts, BigInt(11))),
@@ -249,9 +251,14 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.CreateResource(CreateResourceParameters(ts, BigInt(1), "handle", "golem:api")),
       OplogEntry.DropResource(DropResourceParameters(ts, BigInt(1), "handle", "golem:api")),
       OplogEntry.Log(LogParameters(ts, LogLevel.Info, "main", "started", Some(LogTraceContext("trace-1", "span-1")))),
-      OplogEntry.ActivatePlugin(ActivatePluginParameters(ts, pluginDesc)),
-      OplogEntry.DeactivatePlugin(DeactivatePluginParameters(ts, pluginDesc)),
-      OplogEntry.Revert(RevertParameters(ts, BigInt(0), BigInt(10), BigInt(3))),
+      OplogEntry.ActivatePlugin(ActivatePluginParameters(ts, pluginDesc, sampleCaller)),
+      OplogEntry.DeactivatePlugin(DeactivatePluginParameters(ts, pluginDesc, sampleCaller)),
+      OplogEntry.Revert(RevertParameters(ts, BigInt(0), BigInt(10), BigInt(3), sampleCaller)),
+      OplogEntry.Interrupted(InterruptedParameters(ts, Some(sampleCaller))),
+      OplogEntry.Resumed(ResumedParameters(ts, Some(sampleCaller))),
+      OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid, Some(sampleCaller))),
+      OplogEntry.SimulatedCrash(SimulatedCrashParameters(ts, sampleCaller)),
+      OplogEntry.ResumeRequested(ResumeRequestedParameters(ts, sampleCaller)),
       OplogEntry.Start(
         StartParameters(
           ts,
@@ -279,7 +286,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 45)
+      assertTrue(distinctTags.size == 47)
     },
     test("periodic snapshot rejections decode unsigned oplog indexes in order") {
       val raw = js.Dynamic.literal(
