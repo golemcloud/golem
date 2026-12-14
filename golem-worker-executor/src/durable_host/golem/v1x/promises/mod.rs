@@ -242,7 +242,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetPromiseResultWithStore<U>
             wait_for_ready(
                 mode,
                 max_sleep,
-                WaitBound::Promise(&promise_handle),
+                WaitBound::Promise(promise_handle),
                 interrupt,
                 promise_handle.await_ready(),
             )
