@@ -158,8 +158,22 @@ fn a_held_confined_card_gives_a_handle_only_in_its_invocation() {
 fn a_later_delivery_of_a_card_replaces_its_record_in_place() {
     let a = agent(1);
     // A redeploy can extend the time bound of a declared card and keep its ID.
-    let first = card(10, vec![Bound::Time(Timestamp::from(1_000))], None);
-    let redeployed = card(10, vec![Bound::Time(Timestamp::from(3_000))], None);
+    let first = card(
+        10,
+        vec![
+            Bound::Time(Timestamp::from(1_000)),
+            Bound::Invocation(invocation(5)),
+        ],
+        None,
+    );
+    let redeployed = card(
+        10,
+        vec![
+            Bound::Time(Timestamp::from(3_000)),
+            Bound::Invocation(invocation(6)),
+        ],
+        None,
+    );
     let other = card(11, vec![], None);
     let set = DeliveredCards::fold(
         a.clone(),
@@ -177,6 +191,8 @@ fn a_later_delivery_of_a_card_replaces_its_record_in_place() {
         desert_rust::deserialize(&desert_rust::serialize_to_byte_vec(&set).unwrap()).unwrap();
     let from_json: DeliveredCards =
         serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+    assert_eq!(from_binary, set);
+    assert_eq!(from_json, set);
     for mut set in [set, from_binary, from_json] {
         // A snapshot between the two time bounds keeps the card.
         set.apply(DeliveryEvent::Snapshot {
@@ -184,6 +200,12 @@ fn a_later_delivery_of_a_card_replaces_its_record_in_place() {
         });
         assert!(set.contains(&first.id));
         assert_eq!(admits(&set, &a, &redeployed), Ok(()));
+        // Only the invocation that the later record names ends the card.
+        set.apply(DeliveryEvent::InvocationFinished(invocation(5)));
+        assert!(set.contains(&first.id));
+        set.apply(DeliveryEvent::InvocationFinished(invocation(6)));
+        assert!(!set.contains(&first.id));
+        assert!(set.contains(&other.id));
     }
 }
 
@@ -293,7 +315,17 @@ fn pruning_uses_only_recorded_facts() {
     let snapshot = Timestamp::from(2_000);
     let late = Timestamp::from(3_000);
 
-    let expired = card(10, vec![Bound::Time(late), Bound::Time(early)], None);
+    // Also bound to invocation 5, so the snapshot that drops it leaves two other cards that name
+    // invocation 5 for the final outcome to drop.
+    let expired = card(
+        10,
+        vec![
+            Bound::Time(late),
+            Bound::Time(early),
+            Bound::Invocation(invocation(5)),
+        ],
+        None,
+    );
     let at_snapshot = card(11, vec![Bound::Time(snapshot)], None);
     let not_yet = card(12, vec![Bound::Time(late)], None);
     let bound = card(13, vec![Bound::Invocation(invocation(5))], None);

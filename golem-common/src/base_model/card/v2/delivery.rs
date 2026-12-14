@@ -17,6 +17,7 @@ use crate::base_model::caller::Pair;
 use crate::base_model::{AgentFingerprint, Timestamp};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
@@ -150,6 +151,10 @@ impl Delivery {
         self.confinement.as_ref() == Some(invocation) || self.invocation_bounds.contains(invocation)
     }
 
+    fn invocations(&self) -> impl Iterator<Item = &InvocationRef> {
+        self.confinement.iter().chain(&self.invocation_bounds)
+    }
+
     /// Compares whole milliseconds, the precision that the binary snapshot keeps, so a set loaded
     /// from a snapshot prunes the same deliveries as the live set.
     fn expired_before(&self, at: Timestamp) -> bool {
@@ -186,6 +191,9 @@ pub struct DeliveredCards {
     receiver: Receiver,
     /// Keyed by card ID, in the order of the first delivery, so a snapshot keeps a fixed order.
     deliveries: IndexMap<CardId, Delivery>,
+    /// How often the deliveries name each invocation, as confinement or bound, so a final
+    /// outcome that names none of them scans nothing. Rebuilt from the deliveries, never stored.
+    invocations: HashMap<InvocationRef, usize>,
 }
 
 impl DeliveredCards {
@@ -193,6 +201,7 @@ impl DeliveredCards {
         Self {
             receiver,
             deliveries: IndexMap::new(),
+            invocations: HashMap::new(),
         }
     }
 
@@ -231,16 +240,35 @@ impl DeliveredCards {
         match event {
             DeliveryEvent::Delivered(delivery) => {
                 if delivery.receiver == self.receiver {
-                    self.deliveries.insert(delivery.card_id.clone(), *delivery);
+                    count(&mut self.invocations, &delivery);
+                    if let Some(replaced) =
+                        self.deliveries.insert(delivery.card_id.clone(), *delivery)
+                    {
+                        uncount(&mut self.invocations, &replaced);
+                    }
                 }
             }
-            DeliveryEvent::InvocationFinished(invocation) => self
-                .deliveries
-                .retain(|_, delivery| !delivery.ends_with(&invocation)),
-            DeliveryEvent::Snapshot { at } => self
-                .deliveries
-                .retain(|_, delivery| !delivery.expired_before(at)),
+            DeliveryEvent::InvocationFinished(invocation) => {
+                if self.invocations.contains_key(&invocation) {
+                    self.remove_where(|delivery| delivery.ends_with(&invocation));
+                }
+            }
+            DeliveryEvent::Snapshot { at } => {
+                self.remove_where(|delivery| delivery.expired_before(at))
+            }
         }
+    }
+
+    /// Keeps the order of the deliveries that stay.
+    fn remove_where(&mut self, ends: impl Fn(&Delivery) -> bool) {
+        let invocations = &mut self.invocations;
+        self.deliveries.retain(|_, delivery| {
+            let remove = ends(delivery);
+            if remove {
+                uncount(invocations, delivery);
+            }
+            !remove
+        });
     }
 
     /// Decides whether a card value becomes a live handle for the running principal. `held` is
@@ -277,6 +305,23 @@ impl DeliveredCards {
     }
 }
 
+fn count(invocations: &mut HashMap<InvocationRef, usize>, delivery: &Delivery) {
+    for invocation in delivery.invocations() {
+        *invocations.entry(invocation.clone()).or_default() += 1;
+    }
+}
+
+fn uncount(invocations: &mut HashMap<InvocationRef, usize>, delivery: &Delivery) {
+    for invocation in delivery.invocations() {
+        if let Some(n) = invocations.get_mut(invocation) {
+            *n -= 1;
+            if *n == 0 {
+                invocations.remove(invocation);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum HandleRefusal {
     #[error("the card is neither held by nor delivered to this principal")]
@@ -298,10 +343,12 @@ impl TryFrom<DeliveredCardsRecord> for DeliveredCards {
 
     fn try_from(record: DeliveredCardsRecord) -> Result<Self, Self::Error> {
         let mut deliveries = IndexMap::with_capacity(record.deliveries.len());
+        let mut invocations = HashMap::new();
         for delivery in record.deliveries {
             if delivery.receiver != record.receiver {
                 return Err(DeliveredCardsError::Receiver);
             }
+            count(&mut invocations, &delivery);
             if deliveries
                 .insert(delivery.card_id.clone(), delivery)
                 .is_some()
@@ -312,6 +359,7 @@ impl TryFrom<DeliveredCardsRecord> for DeliveredCards {
         Ok(Self {
             receiver: record.receiver,
             deliveries,
+            invocations,
         })
     }
 }
