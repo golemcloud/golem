@@ -27,11 +27,18 @@ pub(crate) fn snapshot_hook_error_text(
                 method,
                 host_function,
             },
-        ) => golem_service_base::error::worker_executor::GolemSpecificWasmTrap::WorkerReadOnlyViolation {
-            method: method.clone(),
-            host_function: host_function.clone(),
+        ) => {
+            let error = golem_service_base::error::worker_executor::GolemSpecificWasmTrap::WorkerReadOnlyViolation {
+                method: method.clone(),
+                host_function: host_function.clone(),
+            }
+            .to_string();
+            if stderr.is_empty() {
+                error
+            } else {
+                format!("{error}\n\n{stderr}")
+            }
         }
-        .to_string(),
         _ => error.to_string(stderr),
     }
 }

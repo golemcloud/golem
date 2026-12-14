@@ -616,7 +616,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .await;
 
         if let Some(outcome) = periodic_snapshot_failure_outcome(&result) {
-            let message = match &result {
+            let (message, error_kind) = match &result {
                 Ok(
                     InvokeResult::Failed { error, .. } | InvokeResult::MethodFailed { error, .. },
                 ) => {
@@ -627,14 +627,20 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     .event_service()
                     .get_last_invocation_errors();
                     let error = snapshot_hook_error_text(error, &stderr);
-                    format!("Periodic snapshot save function failed: {error}")
+                    (
+                        format!("Periodic snapshot save function failed: {error}"),
+                        "guest_error",
+                    )
                 }
-                Err(err) => format!("Periodic snapshot save invocation error: {err}"),
+                Err(err) => (
+                    format!("Periodic snapshot save invocation error: {err}"),
+                    "invocation_error",
+                ),
                 _ => unreachable!(),
             };
             warn!(
                 agent_id = %self.owned_agent_id.agent_id,
-                error = %message,
+                error_kind,
                 "Periodic snapshot save function failed; restarting worker to recover the store"
             );
             // The agent's event stream says why the period wrote no snapshot.

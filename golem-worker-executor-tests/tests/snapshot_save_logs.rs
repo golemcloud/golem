@@ -10,7 +10,7 @@ const TARGET: &str = "golem_worker_executor::worker::invocation_loop::snapshots"
 
 struct Interest {
     token: Arc<()>,
-    send: oneshot::Sender<String>,
+    send: oneshot::Sender<HashMap<String, String>>,
 }
 
 #[derive(Clone, Default)]
@@ -35,11 +35,11 @@ pub fn layer() -> Box<dyn Layer<Registry> + Send + Sync> {
 pub struct Subscription {
     agent: String,
     token: Arc<()>,
-    receive: oneshot::Receiver<String>,
+    receive: oneshot::Receiver<HashMap<String, String>>,
 }
 
 impl Subscription {
-    pub async fn error(&mut self) -> Result<String, oneshot::error::RecvError> {
+    pub async fn fields(&mut self) -> Result<HashMap<String, String>, oneshot::error::RecvError> {
         (&mut self.receive).await
     }
 }
@@ -80,24 +80,15 @@ pub fn subscribe(agent: &AgentId) -> Subscription {
 }
 
 #[derive(Default)]
-struct Fields {
-    agent: Option<String>,
-    error: Option<String>,
-}
+struct Fields(HashMap<String, String>);
 
 impl Visit for Fields {
     fn record_str(&mut self, field: &Field, value: &str) {
-        match field.name() {
-            "agent_id" => self.agent = Some(value.to_owned()),
-            "error" => self.error = Some(value.to_owned()),
-            _ => {}
-        }
+        self.0.insert(field.name().to_owned(), value.to_owned());
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if matches!(field.name(), "agent_id" | "error") {
-            self.record_str(field, &format!("{value:?}"));
-        }
+        self.record_str(field, &format!("{value:?}"));
     }
 }
 
@@ -109,10 +100,10 @@ impl<S: tracing::Subscriber> Layer<S> for Collector {
         }
         let mut fields = Fields::default();
         event.record(&mut fields);
-        if let (Some(agent), Some(error)) = (fields.agent, fields.error)
-            && let Some(interest) = self.0.lock().unwrap().remove(&agent)
+        if let Some(agent) = fields.0.get("agent_id")
+            && let Some(interest) = self.0.lock().unwrap().remove(agent)
         {
-            let _ = interest.send.send(error);
+            let _ = interest.send.send(fields.0);
         }
     }
 }
