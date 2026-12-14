@@ -3272,7 +3272,7 @@ paths:
     post:
       tags:
       - Agent
-      summary: Invoke a tool on an existing agent or a fresh component baseline owner
+      summary: Invoke a tool declaration on an existing agent or as a standalone invocation
       description: |-
         Uses normal invocation permissions, queueing and idempotency. Byte stdin, stdout and stderr
         require an attached invocation session rather than this scalar endpoint.
@@ -3303,8 +3303,8 @@ paths:
           description: |-
             An accepted invocation carries `Golem-Invocation-Id`, its invocation ID as in the REST
             paths of invocations, and `Golem-Environment-Id`, the environment in which the ID
-            resolves. A lookup carries neither. The ID of a standalone tool invocation, which runs on
-            a fresh owner, cannot be read through the invocation endpoints.
+            resolves. A lookup carries neither. Both hosted and standalone tool invocations can be
+            read through the invocation endpoints.
           content:
             application/json; charset=utf-8:
               schema:
@@ -3407,7 +3407,7 @@ paths:
     post:
       tags:
       - Agent
-      summary: Return the effective definition of a tool bound to an existing agent or component baseline.
+      summary: Return the effective declaration of a standalone tool or a tool on an existing host agent.
       parameters:
       - name: environment_id
         schema:
@@ -6014,6 +6014,9 @@ components:
           allOf:
           - $ref: '#/components/schemas/CommandAnnotations'
           - nullable: true
+        prompt_hint:
+          type: string
+          nullable: true
     CommandHttp:
       type: object
       oneOf:
@@ -7923,7 +7926,6 @@ components:
       title: NativeToolDefinition
       required:
       - definition
-      - componentRevision
       - deploymentRevision
       properties:
         definition:
@@ -7941,9 +7943,6 @@ components:
       - toolName
       properties:
         agentId:
-          type: string
-          format: uuid
-        componentId:
           type: string
           format: uuid
         toolName:
@@ -7965,8 +7964,7 @@ components:
       type: object
       title: NativeToolInvocationRequest
       description: |-
-        Select exactly one target: `agentId` for an existing real owner, or `componentId`
-        for a fresh owner using that deployed component's baseline without constructing an agent.
+        Select an existing host with `agentId`, or omit it for a standalone declaration owner.
         Standalone component and host tools use durable owners. Input is required.
       required:
       - toolName
@@ -7974,9 +7972,6 @@ components:
       - mode
       properties:
         agentId:
-          type: string
-          format: uuid
-        componentId:
           type: string
           format: uuid
         toolName:

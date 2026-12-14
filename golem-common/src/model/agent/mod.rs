@@ -95,8 +95,7 @@ pub enum AgentTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedOwnerContext {
     Agent(Box<ParsedAgentKey>),
-    /// An external-tool owner using component-level policy without constructing an agent.
-    ComponentBaseline,
+    StandaloneTool(Box<crate::model::oplog::StandaloneToolInvocation>),
     OplogProcessor,
 }
 
@@ -116,7 +115,9 @@ impl ResolvedOwnerContext {
                 .map(Self::Agent)
                 .ok_or_else(|| "A component agent has no agent type".to_string()),
             OwnerKind::ComponentAgent => Err("Component declares no agent types".to_string()),
-            OwnerKind::StandaloneTool => Ok(Self::ComponentBaseline),
+            OwnerKind::StandaloneTool => {
+                Err("Standalone tool context requires its accepted activation".to_string())
+            }
             OwnerKind::OplogProcessor if metadata.has_oplog_processor() => Ok(Self::OplogProcessor),
             OwnerKind::OplogProcessor => {
                 Err("Component declares no oplog processor export".to_string())
@@ -127,7 +128,7 @@ impl ResolvedOwnerContext {
     pub fn agent(&self) -> Option<&ParsedAgentKey> {
         match self {
             Self::Agent(agent) => Some(agent),
-            Self::ComponentBaseline | Self::OplogProcessor => None,
+            Self::StandaloneTool(_) | Self::OplogProcessor => None,
         }
     }
 }

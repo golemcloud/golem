@@ -29,6 +29,9 @@ mcp:
           bearer: scala-mcp-token
 
 tools:
+  bash:
+    release: { account: builtin-tool-owner@golem.cloud, name: bash, version: "0.3.2" }
+    filesystemAccess: allowed
   middleware:
     scala-source-middleware:
       component: scala-tool-sources:consumer

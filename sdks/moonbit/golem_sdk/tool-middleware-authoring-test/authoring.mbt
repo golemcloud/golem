@@ -26,19 +26,19 @@ pub fn Presented::retry(value : String) -> Int32 {
 }
 
 ///|
-pub fn Presented::stdout(output : @asyncCore.Sink[Byte]) -> Unit {
+pub fn Presented::stdout(output : @tool.ProviderOutput) -> Unit {
   ignore(output)
 }
 
 ///|
-pub fn Presented::abandon_stdout(output : @asyncCore.Sink[Byte]) -> Unit {
+pub fn Presented::abandon_stdout(output : @tool.ProviderOutput) -> Unit {
   ignore(output)
 }
 
 ///|
 pub fn Presented::value_stdout(
   value : String,
-  output : @asyncCore.Sink[Byte],
+  output : @tool.ProviderOutput,
 ) -> Int32 {
   ignore(output)
   value.length()
@@ -47,7 +47,7 @@ pub fn Presented::value_stdout(
 ///|
 pub fn Presented::io(
   input : @asyncCore.Stream[Byte],
-  output : @asyncCore.Sink[Byte],
+  output : @tool.ProviderOutput,
   context : @tool.InvocationContext,
 ) -> Result[String, RunError] {
   ignore(input)

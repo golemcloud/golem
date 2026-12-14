@@ -209,7 +209,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                                     .check_read_only_allows("golem::secrets::disguise")
                                     .is_ok();
                             let holder_environment_id =
-                                ctx.owner_component_metadata().environment_id;
+                                ctx.owner_environment_identity().environment_id;
                             let holder = *ctx.agent_id();
                             ctx.state.secret_stand_ins.reserve(
                                 holder_environment_id,

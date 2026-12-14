@@ -53,6 +53,11 @@ fn write_manifest(ctx: &TestContext, component: &str, local: &str) {
 
             app: {APP}
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             components:
               it:agent-counters:
                 componentWasm: component.wasm
@@ -72,7 +77,7 @@ fn write_manifest(ctx: &TestContext, component: &str, local: &str) {
               staging:
                 server: local
                 componentPresets: release
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
+        "#, MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 }

@@ -1405,7 +1405,6 @@ pub mod tool {
     use golem_common::base_model::tool_middleware_release::ToolMiddlewareReleaseId;
     use golem_common::base_model::tool_release::ToolReleaseId;
     use golem_common::model::IdempotencyKey;
-    use golem_common::model::component::ComponentName;
     use jiff::Timestamp;
 
     #[derive(Debug, Subcommand)]
@@ -1529,14 +1528,10 @@ pub mod tool {
     }
 
     #[derive(Debug, Args)]
-    #[command(group(ArgGroup::new("target").required(true).multiple(false).args(["agent", "component"])))]
     pub struct ToolInvokeArgs {
-        /// Existing agent
+        /// Existing agent to host the invocation; omit for a standalone invocation
         #[arg(long)]
         pub agent: Option<RawAgentId>,
-        /// Component used as the baseline of a standalone tool invocation
-        #[arg(long)]
-        pub component: Option<ComponentName>,
         /// Deployed tool name
         pub tool_name: ToolName,
         /// Tool subcommands, arguments and options after `--`; use `-- --help` for tool help
@@ -4109,14 +4104,14 @@ mod test {
 
     #[test]
     fn tool_invoke_enforces_live_io_argument_ownership() {
-        let base = [
-            "golem",
-            "tool",
-            "invoke",
-            "--component",
-            "example:component",
-            "native",
-        ];
+        let base = ["golem", "tool", "invoke", "native"];
+        assert!(GolemCliCommand::try_parse_from(base).is_ok());
+        assert!(
+            GolemCliCommand::try_parse_from(
+                base.into_iter().chain(["--component", "example:component"])
+            )
+            .is_err()
+        );
         for suffix in [
             &["--trigger", "--stdin", "-"][..],
             &["--trigger", "--stdout"][..],
@@ -4197,20 +4192,8 @@ mod test {
     #[test]
     fn tool_invoke_passes_tool_options_after_separator_unchanged() {
         let parsed = GolemCliCommand::try_parse_from([
-            "golem",
-            "tool",
-            "invoke",
-            "--component",
-            "example:component",
-            "--stdout",
-            "native",
-            "--",
-            "query",
-            "--stdout",
-            "--help",
-            "-vv",
-            "--",
-            "-file",
+            "golem", "tool", "invoke", "--stdout", "native", "--", "query", "--stdout", "--help",
+            "-vv", "--", "-file",
         ])
         .unwrap();
         let GolemCliSubcommand::Tool {
@@ -4225,16 +4208,8 @@ mod test {
             ["query", "--stdout", "--help", "-vv", "--", "-file"]
         );
         assert!(
-            GolemCliCommand::try_parse_from([
-                "golem",
-                "tool",
-                "invoke",
-                "--component",
-                "example:component",
-                "native",
-                "query",
-            ])
-            .is_err()
+            GolemCliCommand::try_parse_from(["golem", "tool", "invoke", "native", "query",])
+                .is_err()
         );
     }
 

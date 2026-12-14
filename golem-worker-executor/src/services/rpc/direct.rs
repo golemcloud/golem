@@ -176,6 +176,23 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
                 .map(|metadata| metadata.initial_worker_metadata),
         };
         let absent = existing.is_none() && target.new_owner.is_none();
+        let standalone = existing
+            .as_ref()
+            .and_then(|metadata| metadata.standalone_tool.as_deref())
+            .or_else(|| {
+                target
+                    .new_owner
+                    .as_ref()
+                    .and_then(|owner| owner.standalone_tool.as_deref())
+            });
+        if let Some(invocation) = standalone {
+            // Declaration view and invocation admission confer no management authority over
+            // an accepted invocation. Starter access is checked by the invocation handle.
+            if !auth_ctx.is_system() {
+                return Err(denied());
+            }
+            return Ok(EnvironmentOwnerAccountId(invocation.consumer.account_id));
+        }
         let (component_id, agent_type) = match (existing, &target.new_owner) {
             (Some(metadata), _) => (metadata.component_id, metadata.agent_type_name),
             (None, Some(owner)) => (
@@ -198,7 +215,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
                 };
                 let registered = registered.ok_or_else(denied)?;
                 (
-                    registered.implemented_by.component_id,
+                    Some(registered.implemented_by.component_id),
                     Some(registered.agent_type.type_name),
                 )
             }
@@ -208,7 +225,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
             .check(
                 caller_account_id,
                 owned_agent_id,
-                component_id,
+                component_id.ok_or_else(denied)?,
                 agent_type,
                 verb,
                 resource,
@@ -252,7 +269,12 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         };
         let component = self
             .component_service()
-            .get_metadata(component_id, component_revision)
+            .get_metadata(
+                component_id.ok_or_else(|| RpcError::ProtocolError {
+                    details: "agent methods require a component owner".into(),
+                })?,
+                component_revision,
+            )
             .await?;
         let parsed_agent_id = match (&existing_metadata, &target.new_owner) {
             (Some(metadata), _) => Some(
@@ -315,7 +337,10 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
                 let status = worker.get_pinned_status().await?;
                 let component = self
                     .component_service()
-                    .get_metadata(worker.component_id(), Some(status.component_revision))
+                    .get_metadata(
+                        worker.require_component_id()?,
+                        Some(status.component_revision),
+                    )
                     .await?;
                 let parsed_agent_id = worker
                     .get_initial_worker_metadata()

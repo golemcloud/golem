@@ -106,8 +106,6 @@ async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
                 "json",
                 "tool",
                 "invoke",
-                "--component",
-                "standalone-mcp:owner",
                 "--idempotency-key",
                 "fresh-mcp-smoke",
                 "--stdout",
@@ -118,14 +116,20 @@ async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
             &[],
         )
         .await;
-    assert!(output.success(), "{}", output.stderr_text());
+    assert!(
+        output.success(),
+        "{}\nstdout: {}\nstderr: {}",
+        output.status,
+        output.stdout_text(),
+        output.stderr_text()
+    );
     let document: Value = serde_json::from_slice(output.stdout()).unwrap();
     assert_eq!(
         std::fs::read(ctx.cwd_path_join("mcp-stdout.txt")).unwrap(),
         b"standalone-mcp-result"
     );
     assert_eq!(document["$type"], "tool.invoke-session");
-    assert_eq!(document["target"]["kind"], "component");
+    assert_eq!(document["target"]["kind"], "standalone");
     let invocation: golem_common::model::OwnedInvocationId =
         document["invocationId"].as_str().unwrap().parse().unwrap();
     assert!(
@@ -171,7 +175,7 @@ async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
         format!(
-            "{manifest}\n  deployments:\n    local:\n      - domain: localhost:{}\n        tools:\n          legacy-ping:\n            ownerComponent: standalone-mcp:owner\n",
+            "{manifest}\n  deployments:\n    local:\n      - domain: localhost:{}\n        tools:\n          legacy-ping: {{}}\n",
             ctx.mcp_port()
         ),
     )
@@ -182,10 +186,7 @@ async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
         "a reachable imported tool cannot be directly exported"
     );
     assert!(says(&exported, "legacy-ping"));
-    assert!(says(
-        &exported,
-        "effective component-baseline binding is missing"
-    ));
+    assert!(says(&exported, "tool declaration is missing"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -214,8 +215,17 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
         components:
           standalone-results:owner:
             componentWasm: {wasm}
-            tools:
-              native-conformance: {{}}
+        tools:
+          native-conformance:
+            release:
+              account: builtin-tool-owner@golem.cloud
+              name: {native_name}
+              version: "{native_version}"
+            initialCard:
+              lowerBound:
+                positive: []
+              upperBound:
+                positive: []
         agents:
           EnvironmentProbeCaller:
             config:
@@ -226,9 +236,10 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
               - domain: localhost:{mcp_port}
                 tools:
                   native-conformance:
-                    ownerComponent: standalone-results:owner
                     include: [structured]
-        "#, version = versions::sdk::MANIFEST, wasm = wasm.display(), mcp_port = ctx.mcp_port()},
+        "#, version = versions::sdk::MANIFEST, wasm = wasm.display(), mcp_port = ctx.mcp_port(),
+        native_name = golem_native_tool::conformance_fixture::TOOL_NAME,
+        native_version = golem_native_tool::conformance_fixture::definition().tool.version},
     )
     .unwrap();
     assert!(ctx.cli([flag::YES, cmd::DEPLOY]).await.success_or_dump());
@@ -240,8 +251,6 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
                 "json",
                 "tool",
                 "invoke",
-                "--component",
-                "standalone-results:owner",
                 "--idempotency-key",
                 "standalone-read-control",
                 "native-conformance",
@@ -253,23 +262,24 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
             &[],
         )
         .await;
-    assert!(output.success(), "{}", output.stderr_text());
+    assert!(
+        output.success(),
+        "{}\nstdout: {}\nstderr: {}",
+        output.status,
+        output.stdout_text(),
+        output.stderr_text()
+    );
     let document: Value = serde_json::from_slice(output.stdout()).unwrap();
     let receipt = &document["response"];
     let owner: golem_common::model::AgentId =
         serde_json::from_value(receipt["agentId"].clone()).unwrap();
     assert!(owner.type_id().is_some(), "{receipt}");
-    let id = format!("{owner}.{}", receipt["idempotencyKey"].as_str().unwrap());
-    let found = ctx
-        .cli(["--format", "json", "invocation", "get", &id])
-        .await;
-    assert!(found.success_or_dump());
-    let found = found.stdout_json::<Value>().pop().unwrap();
-    assert_eq!(found["summary"]["invocationId"], id);
-    assert_eq!(found["result"]["result"], receipt["result"]);
-    assert!(found.to_string().contains("host-asymmetric"), "{found}");
-
     let public_id = receipt["invocationId"].as_str().unwrap();
+    let invocation: golem_common::model::OwnedInvocationId = public_id.parse().unwrap();
+    assert!(matches!(
+        invocation.owner(),
+        golem_common::model::InvocationOwner::Tool(name) if name.as_str() == "native-conformance"
+    ));
     let public_found = ctx
         .cli(["--format", "json", "invocation", "get", public_id])
         .await;
@@ -277,6 +287,10 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
     let public_found = public_found.stdout_json::<Value>().pop().unwrap();
     assert_eq!(public_found["summary"]["invocationId"], public_id);
     assert_eq!(public_found["result"]["result"], receipt["result"]);
+    assert!(
+        public_found.to_string().contains("host-asymmetric"),
+        "{public_found}"
+    );
 
     let keyed = ctx
         .cli([
@@ -346,7 +360,6 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
         .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
         .header("Idempotency-Key", "rest-host-restart")
         .json(&json!({
-            "componentId": component["componentId"],
             "toolName": "native-conformance",
             "commandPath": ["structured"],
             "input": input,
@@ -718,7 +731,6 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
     ctx.cd("mcp-roundtrip");
     for component in [
         "mcp-roundtrip:provider",
-        "mcp-roundtrip:export-owner",
         "mcp-roundtrip:middleware",
         "mcp-roundtrip:consumer",
     ] {
@@ -981,7 +993,7 @@ async fn deploy_fails_for_an_exported_command_with_an_idempotency_key_option() {
         ctx.cli([
             flag::YES,
             cmd::NEW,
-            ".",
+            "provider",
             flag::TEMPLATE,
             "rust",
             flag::COMPONENT_NAME,
@@ -990,11 +1002,6 @@ async fn deploy_fails_for_an_exported_command_with_an_idempotency_key_option() {
     };
     assert!(
         new_component("mcp-roundtrip:provider")
-            .await
-            .success_or_dump()
-    );
-    assert!(
-        new_component("mcp-roundtrip:export-owner")
             .await
             .success_or_dump()
     );
@@ -1397,6 +1404,7 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
             server: local
             componentPresets: quick
             tools:
+              defaults: []
               middleware: [typescript-mcp-audit]
         components:
           typescript-mcp-client:consumer:
@@ -1419,8 +1427,7 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
               component: typescript-mcp-client:middleware
         agents:
           TypeScriptMcpConsumer:
-            tools:
-              catalog-lookup: {{}}
+            tools: [catalog-lookup]
         bridge:
           ts:
             internal:
@@ -1751,12 +1758,17 @@ async fn rust_mcp_clients_use_registry_credentials_and_replay_offline() {
           local:
             server: local
             componentPresets: debug
+            tools:
+              defaults: []
         components:
           mcp-client:consumer:
             dir: .
             templates: rust
             dependencies:
               tools: [bearer-lookup, basic-lookup]
+        agents:
+          McpConsumer:
+            tools: [bearer-lookup, basic-lookup]
         mcp:
           imports:
             local:
@@ -2134,13 +2146,13 @@ fn write_roundtrip_manifest(
 ) {
     let deployment = if export_enabled {
         format!(
-            "  deployments:\n    export:\n      - domain: localhost:{mcp_port}\n        tools:\n          artifact:\n            ownerComponent: mcp-roundtrip:export-owner\n            include: [render, touch]\n"
+            "  deployments:\n    export:\n      - domain: localhost:{mcp_port}\n        tools:\n          artifact:\n            include: [render, touch]\n"
         )
     } else {
         "  deployments:\n    export: []\n".to_string()
     };
     let import_environment = if import_enabled {
-        "  import:\n    server: local\n    componentPresets: debug\n    tools:\n      middleware: [roundtrip-audit]\n"
+        "  import:\n    server: local\n    componentPresets: debug\n    tools:\n      defaults: []\n      middleware: [roundtrip-audit]\n"
     } else {
         ""
     };
@@ -2155,7 +2167,7 @@ fn write_roundtrip_manifest(
         ""
     };
     let import_agent = if import_enabled {
-        "agents:\n  RoundtripConsumer:\n    tools:\n      artifact-touch: {}\n"
+        "agents:\n  RoundtripConsumer:\n    tools: [artifact-touch]\n"
     } else {
         ""
     };
@@ -2178,18 +2190,13 @@ fn write_roundtrip_manifest(
               export:
                 server: local
                 componentPresets: debug
+                tools:
+                  defaults: []
             {import_environment}
             components:
               mcp-roundtrip:provider:
                 dir: provider
                 templates: rust
-              mcp-roundtrip:export-owner:
-                dir: export-owner
-                templates: rust
-                dependencies:
-                  tools: [mcp-roundtrip:provider/artifact]
-                tools:
-                  artifact: {{}}
             {import_components}
             tools:
               artifact:
@@ -2519,7 +2526,7 @@ async fn mcp_response(client: &reqwest::Client, url: &str, method: &str, params:
 }
 
 fn assert_exported_result(result: &Value, item_id: &str, stdout: &str) {
-    assert_eq!(result["isError"], false);
+    assert_eq!(result["isError"], false, "{result}");
     let structured = &result["structuredContent"];
     assert!(
         structured["value"].is_null(),

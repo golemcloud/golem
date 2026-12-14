@@ -273,7 +273,7 @@ async fn checked_call(
             );
             Ok((actual, None))
         }
-        CallTarget::Tool { component, tool } => {
+        CallTarget::Tool { tool, .. } => {
             let arguments: ToolArguments = serde_json::from_value(call.arguments.clone())?;
             let expected: ToolExpected = serde_json::from_value(call.expected.clone())?;
             let discovery = command(
@@ -330,8 +330,6 @@ async fn checked_call(
             let mut args = vec![
                 "tool".into(),
                 "invoke".into(),
-                "--component".into(),
-                component.clone(),
                 tool.clone(),
                 flag::FORMAT.into(),
                 "json".into(),
@@ -470,6 +468,25 @@ async fn no_network(
             invocation.summary.agent_id.into()
         }
     };
+    // Standalone oplog management is not exposed by the agent REST API. Inspect the real
+    // invocation through the executor's administrative interface instead.
+    let mut executor = if matches!(invocation_id.owner(), InvocationOwner::Tool(_)) {
+        let log = std::fs::read_to_string(ctx.server_log.as_ref().context("missing server log")?)?;
+        let port = log
+            .lines()
+            .filter(|line| line.contains("worker-executor"))
+            .find_map(|line| line.split_once("Started worker service on ports: grpc: "))
+            .map(|(_, port)| port.trim().parse::<u16>())
+            .context("executor did not report its administrative port")??;
+        Some(
+            golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient::connect(
+                format!("http://127.0.0.1:{port}"),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let mut entries: Vec<AgentOplogEntryView> = Vec::new();
     let mut from = 1;
     loop {
@@ -484,20 +501,56 @@ async fn no_network(
             .pop()
             .push(&owner.to_string())
             .push("oplog");
-        let page: golem_client::model::GetOplogResponse = client
-            .get(url)
-            .query(&[("from", from), ("count", 1000)])
-            .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let (page_entries, last_index) = if let Some(executor) = &mut executor {
+            use golem_api_grpc::proto::golem::workerexecutor::v1::{
+                ClaimVisibility, GetOplogRequest, get_oplog_response,
+            };
+            let response = executor
+                .get_oplog(GetOplogRequest {
+                    agent_id: Some(owner.into()),
+                    expected_fingerprint: None,
+                    environment_id: Some(components[0].0.environment_id.into()),
+                    from_oplog_index: Some(from),
+                    cursor: None,
+                    count: 1000,
+                    auth_ctx: Some(golem_api_grpc::proto::golem::auth::AuthCtx {
+                        value: Some(golem_api_grpc::proto::golem::auth::auth_ctx::Value::System(
+                            golem_schema::proto::golem::common::Empty {},
+                        )),
+                    }),
+                    to_oplog_index: None,
+                    scan_allowance: None,
+                    claims: ClaimVisibility::Hidden as i32,
+                })
+                .await?
+                .into_inner();
+            let Some(get_oplog_response::Result::Success(page)) = response.result else {
+                bail!("executor could not read the invocation oplog: {response:?}");
+            };
+            let entries = page
+                .entries
+                .into_iter()
+                .map(golem_common::model::oplog::PublicOplogPageEntry::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(anyhow::Error::msg)?;
+            (entries, page.last_index)
+        } else {
+            let page: golem_client::model::GetOplogResponse = client
+                .get(url)
+                .query(&[("from", from), ("count", 1000)])
+                .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            (page.entries, page.last_index)
+        };
         ensure!(
-            !page.entries.is_empty(),
+            !page_entries.is_empty(),
             "oplog ended before its last index"
         );
-        for entry in page.entries {
+        for entry in page_entries {
             entries.push(match entry {
                 golem_common::model::oplog::PublicOplogPageEntry::Included(entry) => entry.into(),
                 golem_common::model::oplog::PublicOplogPageEntry::Omitted(entry) => entry.into(),
@@ -505,10 +558,10 @@ async fn no_network(
         }
         let last = entries.last().context("empty oplog page")?.index;
         ensure!(last >= from, "oplog pagination did not advance");
-        if last == page.last_index {
+        if last == last_index {
             break;
         }
-        ensure!(last < page.last_index, "oplog exceeds its last index");
+        ensure!(last < last_index, "oplog exceeds its last index");
         from = last + 1;
     }
     check_no_network(&entries)?;
@@ -1322,6 +1375,7 @@ fn prepare_tool(ctx: &TestContext, sdk: Sdk) -> anyhow::Result<()> {
             .get("component")
             .and_then(serde_yaml::Value::as_str)
             .is_some_and(|component| component != provider)
+            || declaration.get("release").is_some()
         {
             continue;
         }
@@ -1505,7 +1559,7 @@ async fn prepare_representative(ctx: &TestContext, sdk: Sdk, preset: &str) -> an
     yaml["components"]["size-fixture:main"]["dependencies"]["tools"] =
         serde_yaml::to_value([format!("size-fixture:provider/{tool}")])?;
     yaml["agents"]["CounterAgent"]["config"]["label"] = "fixture-configured".into();
-    yaml["agents"]["CounterAgent"]["tools"][tool] = serde_yaml::Value::Mapping(Default::default());
+    yaml["agents"]["CounterAgent"]["tools"] = serde_yaml::to_value([tool])?;
     let app = yaml["app"]
         .as_str()
         .context("generated application has no name")?;
@@ -1544,6 +1598,9 @@ async fn prepare_representative(ctx: &TestContext, sdk: Sdk, preset: &str) -> an
 
 async fn sdk_fixtures(sdk: Sdk) {
     let mut ctx = TestContext::new();
+    if ctx.server_log.is_none() {
+        ctx.server_log = Some(ctx.cwd_path_join("golem-server.log"));
+    }
     // Measurement fixtures must never depend on the caller's published-SDK test profile.
     let root = crate::workspace_path().canonicalize().unwrap();
     let mut overrides = SdkOverrides::default();
@@ -1688,12 +1745,11 @@ async fn sdk_fixtures(sdk: Sdk) {
                     let manifest = ctx.cwd_path_join("golem.yaml");
                     let mut yaml: serde_yaml::Value = serde_yaml::from_slice(&std::fs::read(&manifest)?)?;
                     // Source manifests can also declare definition-only clients for other providers.
-                    yaml["tools"].as_mapping_mut().context("provider tools missing")?.retain(|name, _| {
-                        name.as_str() == Some("middleware") || metadata.tools.iter().any(|tool| tool.name() == name.as_str())
+                    yaml["tools"].as_mapping_mut().context("provider tools missing")?.retain(|name, declaration| {
+                        name.as_str() == Some("middleware") || declaration.get("release").is_some() || metadata.tools.iter().any(|tool| tool.name() == name.as_str())
                     });
                     if let CallTarget::Tool { tool, .. } = &descriptor.calls[0].target {
-                        yaml["components"][provider]["tools"][tool] =
-                            serde_yaml::Value::Mapping(Default::default());
+                        yaml["components"][provider]["tools"] = serde_yaml::to_value([tool])?;
                     }
                     std::fs::write(manifest, serde_yaml::to_string(&yaml)?)?;
                 }

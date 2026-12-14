@@ -28,8 +28,7 @@ tools:
 
 agents:
   FaultMatrixFixture:
-    tools:
-      fault-matrix: {}
+    tools: [fault-matrix]
 
 environments:
   local:

@@ -106,7 +106,7 @@ pub struct EgressHolder {
 }
 
 impl EgressHolder {
-    /// Refuses tool, entity and component-baseline contexts before any lookup.
+    /// Refuses tool, entity and standalone-owner contexts before any lookup.
     pub fn of<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Result<Self, SecretEgressError> {
         if !egress_invocation_allowed(
             ctx.owner_context(),
@@ -117,7 +117,7 @@ impl EgressHolder {
         }
         Ok(Self {
             environments: ctx.state.environment_state_service.clone(),
-            environment_id: ctx.owner_component_metadata().environment_id,
+            environment_id: ctx.owner_environment_identity().environment_id,
             agent_id: *ctx.agent_id(),
             snapshot_authorization: ctx.state.durability_is_suppressed() && !ctx.state.is_live(),
         })
@@ -221,7 +221,7 @@ pub async fn resolve_secret<U: Send + 'static, Ctx: WorkerCtx, L: Send>(
 }
 
 fn egress_invocation_allowed(owner: &ResolvedOwnerContext, entity_scope: bool) -> bool {
-    !entity_scope && !matches!(owner, ResolvedOwnerContext::ComponentBaseline)
+    !entity_scope && !matches!(owner, ResolvedOwnerContext::StandaloneTool(_))
 }
 
 pub fn authorization_refusal(error: AuthorizationError) -> SecretEgressError {
@@ -1147,11 +1147,11 @@ mod tests {
         assert!(egress_invocation_allowed(&agent, false));
         assert!(!egress_invocation_allowed(&agent, true));
         assert!(!egress_invocation_allowed(
-            &ResolvedOwnerContext::ComponentBaseline,
+            &crate::test_tools::standalone_owner(),
             false
         ));
         assert!(!egress_invocation_allowed(
-            &ResolvedOwnerContext::ComponentBaseline,
+            &crate::test_tools::standalone_owner(),
             true
         ));
         assert!(egress_invocation_allowed(

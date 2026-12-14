@@ -292,7 +292,7 @@ pub async fn get_public_oplog_chunk(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -300,6 +300,7 @@ pub async fn get_public_oplog_chunk(
     count: usize,
     claims: ClaimVisibility,
 ) -> Result<PublicOplogChunk, WorkerExecutorError> {
+    let owner_component_id = owner_component_id.into();
     let (chunk, _) = read_public_oplog_chunk(
         components,
         oplog_service,
@@ -331,7 +332,7 @@ pub async fn get_public_oplog_page(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -342,6 +343,7 @@ pub async fn get_public_oplog_page(
     PublicOplogChunk<golem_api_grpc::proto::golem::worker::OplogPageEntry>,
     WorkerExecutorError,
 > {
+    let owner_component_id = owner_component_id.into();
     let (chunk, _) = read_public_oplog_chunk(
         components,
         oplog_service,
@@ -373,7 +375,7 @@ pub async fn get_public_oplog_entry(
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     oplog_index: OplogIndex,
@@ -411,7 +413,7 @@ pub async fn read_public_oplog_entry_within(
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     oplog_index: OplogIndex,
@@ -420,6 +422,7 @@ pub async fn read_public_oplog_entry_within(
     allowance: OplogScanAllowance,
     claims: ClaimVisibility,
 ) -> Result<PublicOplogEntryRead, WorkerExecutorError> {
+    let owner_component_id = owner_component_id.into();
     let last_index = oplog_service
         .get_last_index(owned_agent_id, agent_mode)
         .await?;
@@ -501,7 +504,7 @@ async fn read_public_oplog_chunk<B: ChunkBuilder>(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: Option<ComponentId>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -554,7 +557,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: Option<ComponentId>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -585,10 +588,17 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
         && raw_entries.values().any(|entry| {
             matches!(
                 entry,
-                OplogEntry::Create { .. } | OplogEntry::OplogProcessorCheckpoint { .. }
+                OplogEntry::Create { .. }
+                    | OplogEntry::OplogProcessorCheckpoint { .. }
+                    | OplogEntry::ActivatePlugin { .. }
+                    | OplogEntry::DeactivatePlugin { .. }
             )
         })
     {
+        builder
+            .check(OplogIndex::INITIAL)
+            .await
+            .map_err(WorkerExecutorError::permission_denied)?;
         let create;
         let entry = if let Some(entry) = raw_entries.get(&OplogIndex::INITIAL) {
             entry
@@ -711,7 +721,7 @@ pub(crate) async fn search_public_oplog(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -724,6 +734,7 @@ pub(crate) async fn search_public_oplog(
     claims: ClaimVisibility,
     access: &mut impl OwnerStartAccess,
 ) -> Result<PublicOplogSearchResult, WorkerExecutorError> {
+    let owner_component_id = owner_component_id.into();
     search_public_oplog_with(
         component_service,
         oplog_service,
@@ -760,7 +771,7 @@ pub async fn search_public_oplog_page(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -773,6 +784,7 @@ pub async fn search_public_oplog_page(
     PublicOplogSearchResult<golem_api_grpc::proto::golem::worker::OplogPageEntry>,
     WorkerExecutorError,
 > {
+    let owner_component_id = owner_component_id.into();
     let query = CompiledQuery::parse(query).map_err(WorkerExecutorError::invalid_request)?;
     search_public_oplog_with(
         component_service,
@@ -811,7 +823,7 @@ pub async fn get_public_log_page(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: Option<ComponentId>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -856,7 +868,7 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: Option<ComponentId>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -1201,7 +1213,7 @@ pub async fn get_public_oplog_range_page(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     fingerprint: AgentFingerprint,
@@ -1212,6 +1224,7 @@ pub async fn get_public_oplog_range_page(
     allowance: OplogScanAllowance,
     claims: ClaimVisibility,
 ) -> Result<PublicOplogRangePage, WorkerExecutorError> {
+    let owner_component_id = owner_component_id.into();
     let mut scan = RangeScan::new(allowance);
     let from = checked_range_start(
         retention,
@@ -1394,7 +1407,7 @@ pub(crate) async fn get_guest_oplog_chunk<R: Future<Output = Result<ComponentRev
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     next_oplog_index: OplogIndex,
@@ -1404,6 +1417,7 @@ pub(crate) async fn get_guest_oplog_chunk<R: Future<Output = Result<ComponentRev
     claims: ClaimVisibility,
     access: &mut impl OwnerStartAccess,
 ) -> Result<PublicOplogChunk, String> {
+    let owner_component_id = owner_component_id.into();
     let retention = oplog_service
         .retention(owned_agent_id, agent_mode)
         .await
@@ -1457,7 +1471,7 @@ pub(crate) async fn search_guest_oplog<R: Future<Output = Result<ComponentRevisi
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     next_oplog_index: OplogIndex,
@@ -1470,6 +1484,7 @@ pub(crate) async fn search_guest_oplog<R: Future<Output = Result<ComponentRevisi
     claims: ClaimVisibility,
     access: &mut impl OwnerStartAccess,
 ) -> Result<PublicOplogSearchResult, String> {
+    let owner_component_id = owner_component_id.into();
     let query = CompiledQuery::parse(query)?;
     let retention = oplog_service
         .retention(owned_agent_id, agent_mode)

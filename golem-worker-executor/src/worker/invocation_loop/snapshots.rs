@@ -306,10 +306,13 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             ctx.set_current_idempotency_key(idempotency_key).await;
             idempotency_key
         };
-        let component_metadata = or_return!(self.store.exclusive_ref(), |error| Err(
-            self.invocation_failure_recovery(&error)
-        ))
-        .component_metadata()
+        let component_metadata = or_return!(
+            or_return!(self.store.exclusive_ref(), |error| Err(
+                self.invocation_failure_recovery(&error)
+            ))
+            .require_component_metadata(),
+            |error| Err(self.invocation_failure_recovery(&error))
+        )
         .metadata
         .clone();
 
@@ -568,10 +571,13 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         ))
         .set_current_idempotency_key(idempotency_key)
         .await;
-        let component_metadata = or_return!(self.store.exclusive_ref(), |error| Err(
-            self.invocation_failure_recovery(&error)
-        ))
-        .component_metadata()
+        let component_metadata = or_return!(
+            or_return!(self.store.exclusive_ref(), |error| Err(
+                self.invocation_failure_recovery(&error)
+            ))
+            .require_component_metadata(),
+            |error| Err(self.invocation_failure_recovery(&error))
+        )
         .metadata
         .clone();
 

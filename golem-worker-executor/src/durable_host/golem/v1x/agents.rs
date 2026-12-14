@@ -64,7 +64,7 @@ async fn deployed_agent_type<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     agent_type_name: &AgentTypeName,
 ) -> Result<Option<RegisteredAgentType>, WorkerExecutorError> {
-    let owner = ctx.owner_component_metadata();
+    let owner = ctx.require_owner_component_metadata()?;
     ctx.state
         .agent_types_service
         .get(

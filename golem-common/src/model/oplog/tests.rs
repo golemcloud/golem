@@ -1119,7 +1119,7 @@ fn authoritative_create_roundtrips_independent_identity_and_optional_keys() {
                 timestamp: Timestamp::now_utc().rounded(),
                 parameters: Box::new(CreateParameters {
                     standalone_tool: None,
-                    component_id,
+                    component_id: Some(component_id),
                     agent_type_name: agent_type_name.clone(),
                     canonical_key,
                     constructor_parameters,

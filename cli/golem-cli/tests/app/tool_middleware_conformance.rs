@@ -75,8 +75,8 @@ fn prepare_fixture(ctx: &mut TestContext) {
 fn configure_manifest(
     ctx: &TestContext,
     universal: &[&str],
-    environment: Option<&[&str]>,
-    agent: Option<&[&str]>,
+    declaration: Option<&[&str]>,
+    preset: Option<&[&str]>,
     merge_mode: MergeMode,
 ) {
     let path = ctx.cwd_path_join("golem.yaml");
@@ -89,10 +89,10 @@ fn configure_manifest(
             .collect(),
     );
 
-    let environment_binding = &mut manifest["environments"]["local"]["tools"]["manifest-probe"];
-    match environment {
+    let declaration_binding = &mut manifest["tools"]["manifest-probe"];
+    match declaration {
         Some(labels) => {
-            environment_binding["middleware"] = Value::Array(
+            declaration_binding["middleware"] = Value::Array(
                 labels
                     .iter()
                     .map(|label| installation("manifest-label-layer", Some(label)))
@@ -100,18 +100,18 @@ fn configure_manifest(
             );
         }
         None => {
-            environment_binding
+            declaration_binding
                 .as_object_mut()
                 .unwrap()
                 .remove("middleware");
         }
     }
 
-    let agent_binding =
-        &mut manifest["agents"]["MiddlewareConformanceAgent"]["tools"]["manifest-probe"];
-    match agent {
+    let preset_binding = &mut manifest["tools"]["manifest-probe"]["presets"]["app-env:local"];
+    *preset_binding = json!({});
+    match preset {
         Some(labels) => {
-            agent_binding["middleware"] = Value::Array(
+            preset_binding["middleware"] = Value::Array(
                 labels
                     .iter()
                     .map(|label| installation("manifest-label-layer", Some(label)))
@@ -119,13 +119,13 @@ fn configure_manifest(
             );
         }
         None => {
-            agent_binding.as_object_mut().unwrap().remove("middleware");
+            preset_binding.as_object_mut().unwrap().remove("middleware");
         }
     }
     match merge_mode.manifest_name() {
-        Some(mode) => agent_binding["middlewareMergeMode"] = json!(mode),
+        Some(mode) => preset_binding["middlewareMergeMode"] = json!(mode),
         None => {
-            agent_binding
+            preset_binding
                 .as_object_mut()
                 .unwrap()
                 .remove("middlewareMergeMode");
@@ -173,8 +173,7 @@ fn set_compatibility_case(ctx: &TestContext, tool: &str, middleware: &str, mode:
     let mut manifest: Value =
         serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     manifest["environments"]["local"]["deployment"]["toolCompatibilityMode"] = json!(mode);
-    manifest["environments"]["local"]["tools"][tool]["middleware"] =
-        Value::Array(vec![installation(middleware, None)]);
+    manifest["tools"][tool]["middleware"] = Value::Array(vec![installation(middleware, None)]);
     std::fs::write(path, serde_yaml::to_string(&manifest).unwrap()).unwrap();
 }
 
@@ -192,14 +191,130 @@ async fn tool_get_json(ctx: &mut TestContext, tool: &str) -> Value {
 
 #[test]
 #[timeout("20m")]
+async fn declaration_configuration_is_shared_by_callers_and_isolated_by_declaration() {
+    let mut ctx = TestContext::new();
+    prepare_fixture(&mut ctx);
+    configure_manifest(&ctx, &[], Some(&["SHARED"]), None, MergeMode::Omitted);
+    let path = ctx.cwd_path_join("golem.yaml");
+    let mut manifest: Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    manifest["tools"]["isolated-probe"]["middleware"] =
+        Value::Array(vec![installation("manifest-label-layer", Some("ISOLATED"))]);
+    manifest["agents"]["AdapterConformanceAgent"]["tools"] =
+        json!(["compat-leaf", "manifest-probe"]);
+    std::fs::write(path, serde_yaml::to_string(&manifest).unwrap()).unwrap();
+
+    build(&mut ctx).await;
+    ctx.start_server().await;
+    deploy(&mut ctx).await;
+
+    let caller = format!("declaration-owner-{}", Uuid::new_v4());
+    let other_caller = format!("declaration-other-{}", Uuid::new_v4());
+    let shared = invoke(&mut ctx, &caller, "invoke", &["\"input\""]).await;
+    let other_shared = invoke_agent(
+        &mut ctx,
+        "AdapterConformanceAgent",
+        &other_caller,
+        "invoke_probe",
+        &["\"input\""],
+    )
+    .await;
+    for result in [&shared, &other_shared] {
+        assert!(
+            result.contains("ok:SHARED[leaf(SHARED(input))]"),
+            "{result}"
+        );
+        assert!(!result.contains("ISOLATED"), "{result}");
+    }
+
+    // A generated client is not permission to invoke a declaration absent from the agent's tools.
+    let denied = invoke(&mut ctx, &caller, "invoke_isolated", &["\"denied\""]).await;
+    assert!(denied.contains("err:Rpc(Denied("), "{denied}");
+    let effects = invoke(&mut ctx, &caller, "effects", &[]).await;
+    assert!(effects.contains("SHARED;leaf:SHARED(input);"), "{effects}");
+    assert!(!effects.contains("denied"), "{effects}");
+    assert!(!effects.contains("ISOLATED"), "{effects}");
+
+    // The operator can run the same declaration in that agent's hosted tool session.
+    let constructor = format!("MiddlewareConformanceAgent(\"{caller}\")");
+    let isolated = ctx
+        .cli([
+            flag::FORMAT,
+            "json",
+            cmd::TOOL,
+            cmd::INVOKE,
+            "--agent",
+            &constructor,
+            "isolated-probe",
+            "--",
+            "apply",
+            "operator",
+        ])
+        .await;
+    assert!(isolated.success_or_dump());
+    let result = isolated.stdout_text();
+    assert!(
+        result.contains("ISOLATED[leaf(ISOLATED(operator))]"),
+        "{result}"
+    );
+    assert!(!result.contains("SHARED"), "{result}");
+    let effects = invoke(&mut ctx, &caller, "effects", &[]).await;
+    assert!(
+        effects.contains("SHARED;leaf:SHARED(input);ISOLATED;leaf:ISOLATED(operator);"),
+        "{effects}"
+    );
+    assert!(!effects.contains("denied"), "{effects}");
+
+    let document = isolated.stdout_json::<Value>().pop().unwrap();
+    let receipt = document.get("response").unwrap_or(&document);
+    let invocation_id = receipt["invocationId"].as_str().unwrap();
+    let component = ctx
+        .cli([
+            flag::FORMAT,
+            "json",
+            cmd::COMPONENT,
+            cmd::GET,
+            "conformance:caller",
+        ])
+        .await;
+    assert!(component.success_or_dump());
+    let component = component.stdout_json::<Value>().pop().unwrap();
+    let environment = component["environmentId"].as_str().unwrap();
+    let url = format!(
+        "{}/v1/runtime/envs/{environment}/invocations/{invocation_id}",
+        ctx.worker_service_url()
+    );
+    let client = reqwest::Client::new();
+    let before = client
+        .get(&url)
+        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert!(before.status().is_success(), "{before:?}");
+    let deleted = ctx
+        .cli([flag::YES, cmd::AGENT, "delete", &constructor])
+        .await;
+    assert!(deleted.success_or_dump());
+    let after = client
+        .get(&url)
+        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
+#[test]
+#[timeout("20m")]
 async fn manifest_middleware_merge_matrix_executes_in_live_order() {
     let mut ctx = TestContext::new();
     prepare_fixture(&mut ctx);
 
     struct Case {
         name: &'static str,
-        environment: Option<&'static [&'static str]>,
-        agent: Option<&'static [&'static str]>,
+        declaration: Option<&'static [&'static str]>,
+        preset: Option<&'static [&'static str]>,
         mode: MergeMode,
         expected_order: &'static str,
         expected_value: &'static str,
@@ -208,56 +323,56 @@ async fn manifest_middleware_merge_matrix_executes_in_live_order() {
     let cases = [
         Case {
             name: "omitted",
-            environment: None,
-            agent: None,
+            declaration: None,
+            preset: None,
             mode: MergeMode::Omitted,
             expected_order: "U1;U2;leaf:input;",
             expected_value: "ok:leaf(input)",
         },
         Case {
             name: "explicit-empty",
-            environment: Some(&[]),
-            agent: None,
+            declaration: Some(&[]),
+            preset: None,
             mode: MergeMode::Prepend,
             expected_order: "U1;U2;leaf:input;",
             expected_value: "ok:leaf(input)",
         },
         Case {
             name: "explicit-prepend",
-            environment: Some(&["E"]),
-            agent: Some(&["A"]),
+            declaration: Some(&["E"]),
+            preset: Some(&["A"]),
             mode: MergeMode::Prepend,
             expected_order: "U1;U2;A;E;leaf:E(A(input));",
             expected_value: "ok:A[E[leaf(E(A(input)))]]",
         },
         Case {
             name: "default-prepend-duplicates",
-            environment: Some(&["E1", "E2"]),
-            agent: Some(&["A1", "A2"]),
+            declaration: Some(&["E1", "E2"]),
+            preset: Some(&["A1", "A2"]),
             mode: MergeMode::Omitted,
             expected_order: "U1;U2;A1;A2;E1;E2;leaf:E2(E1(A2(A1(input))));",
             expected_value: "ok:A1[A2[E1[E2[leaf(E2(E1(A2(A1(input)))))]]]]",
         },
         Case {
             name: "append",
-            environment: Some(&["E"]),
-            agent: Some(&["A"]),
+            declaration: Some(&["E"]),
+            preset: Some(&["A"]),
             mode: MergeMode::Append,
             expected_order: "U1;U2;E;A;leaf:A(E(input));",
             expected_value: "ok:E[A[leaf(A(E(input)))]]",
         },
         Case {
             name: "replace",
-            environment: Some(&["E"]),
-            agent: Some(&["A"]),
+            declaration: Some(&["E"]),
+            preset: Some(&["A"]),
             mode: MergeMode::Replace,
             expected_order: "U1;U2;A;leaf:A(input);",
             expected_value: "ok:A[leaf(A(input))]",
         },
         Case {
             name: "replace-empty-keeps-universal",
-            environment: Some(&["E"]),
-            agent: Some(&[]),
+            declaration: Some(&["E"]),
+            preset: Some(&[]),
             mode: MergeMode::Replace,
             expected_order: "U1;U2;leaf:input;",
             expected_value: "ok:leaf(input)",
@@ -267,14 +382,20 @@ async fn manifest_middleware_merge_matrix_executes_in_live_order() {
     configure_manifest(
         &ctx,
         &["U1", "U2"],
-        cases[0].environment,
-        cases[0].agent,
+        cases[0].declaration,
+        cases[0].preset,
         cases[0].mode,
     );
     build(&mut ctx).await;
     ctx.start_server().await;
     for case in cases {
-        configure_manifest(&ctx, &["U1", "U2"], case.environment, case.agent, case.mode);
+        configure_manifest(
+            &ctx,
+            &["U1", "U2"],
+            case.declaration,
+            case.preset,
+            case.mode,
+        );
         deploy(&mut ctx).await;
         let agent = format!("{}-{}", case.name, Uuid::new_v4());
         let result = invoke(&mut ctx, &agent, "invoke", &["\"input\""]).await;
@@ -293,7 +414,7 @@ async fn universal_middleware_can_be_installed_on_one_tool_binding() {
     let path = ctx.cwd_path_join("golem.yaml");
     let mut manifest: Value =
         serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    manifest["agents"]["MiddlewareConformanceAgent"]["tools"]["manifest-probe"]["middleware"] =
+    manifest["tools"]["manifest-probe"]["presets"]["app-env:local"]["middleware"] =
         Value::Array(vec![installation("manifest-universal", Some("SELECTIVE"))]);
     std::fs::write(path, serde_yaml::to_string(&manifest).unwrap()).unwrap();
 
@@ -323,7 +444,7 @@ async fn middleware_declared_error_retry_transformation_and_replay_are_counted()
     let path = ctx.cwd_path_join("golem.yaml");
     let mut manifest: Value =
         serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    manifest["agents"]["MiddlewareConformanceAgent"]["tools"]["manifest-probe"]["middleware"] =
+    manifest["tools"]["manifest-probe"]["presets"]["app-env:local"]["middleware"] =
         Value::Array(vec![installation("control-retry-transform", None)]);
     std::fs::write(path, serde_yaml::to_string(&manifest).unwrap()).unwrap();
 
@@ -362,10 +483,11 @@ async fn selected_gen_bridge_ignores_unused_remote_bindings() {
         .as_object_mut()
         .unwrap()
         .remove("dependencies");
-    manifest["components"]["conformance:caller"]["tools"]["unused-remote"] =
-        json!({ "middleware": ["unused-remote-middleware"] });
-    manifest["tools"]["unused-remote"] =
-        json!({ "release": { "releaseId": "00000000-0000-0000-0000-000000000001" } });
+    manifest["components"]["conformance:caller"]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("unused-remote"));
+    manifest["tools"]["unused-remote"] = json!({ "release": { "releaseId": "00000000-0000-0000-0000-000000000001" }, "middleware": ["unused-remote-middleware"] });
     manifest["tools"]["middleware"]["unused-remote-middleware"] =
         json!({ "release": { "releaseId": "00000000-0000-0000-0000-000000000002" } });
     for tools in [
@@ -405,8 +527,7 @@ async fn structural_projection_strict_rejection_and_nominal_runtime_validation()
         .unwrap()
         .remove("dependencies");
     std::fs::write(path, serde_yaml::to_string(&manifest).unwrap()).unwrap();
-    // CLI tool invocations need a separate owner, not a generated client whose API
-    // changes with each environment presentation used below.
+    // Standalone invocations do not need a generated client whose API changes with the presentation.
     let caller_manifest = ctx.cwd_path_join("caller/Cargo.toml");
     let contents = std::fs::read_to_string(&caller_manifest).unwrap();
     let contents = contents
@@ -471,8 +592,6 @@ impl ToolInvocationOwner for ToolInvocationOwnerImpl {
             "json",
             cmd::TOOL,
             cmd::INVOKE,
-            "--component",
-            "conformance:caller",
             "compat-leaf",
             "--",
             "execute",
@@ -496,8 +615,6 @@ impl ToolInvocationOwner for ToolInvocationOwnerImpl {
             "json",
             cmd::TOOL,
             cmd::INVOKE,
-            "--component",
-            "conformance:caller",
             "nominal-leaf",
             "--",
             "check",
@@ -640,11 +757,11 @@ async fn typescript_adapter_uses_lookup_identity_with_presented_metadata_and_gen
         .unwrap()
         .remove("cloud");
     manifest.as_object_mut().unwrap().remove("httpApi");
-    manifest["environments"]["local"]["tools"]["compat-leaf"]["middleware"] =
+    manifest["tools"]["compat-leaf"]["middleware"] =
         json!([{ "name": "structural-adapter", "filesystemAccess": "allowed" }]);
     manifest["agents"] = json!({
         "TypeScriptAdapterConformanceAgent": {
-            "tools": { "compat-leaf": { "filesystemAccess": "allowed" } }
+            "tools": ["compat-leaf"]
         }
     });
     std::fs::write(path, serde_yaml::to_string(&manifest).unwrap()).unwrap();
@@ -728,8 +845,7 @@ async fn typescript_adapter_uses_lookup_identity_with_presented_metadata_and_gen
         json!({ "componentWasm": "unused-adapter.wasm" });
     scoped["tools"]["middleware"]["unused-adapter"] =
         json!({ "component": "conformance:unused-adapter" });
-    scoped["environments"]["local"]["tools"]["manifest-probe"]["middleware"] =
-        json!(["unused-adapter"]);
+    scoped["tools"]["manifest-probe"]["middleware"] = json!(["unused-adapter"]);
     std::fs::write(&path, serde_yaml::to_string(&scoped).unwrap()).unwrap();
     let output = ctx
         .cli([flag::YES, cmd::BUILD, "conformance:typescript-consumer"])
@@ -834,8 +950,7 @@ async fn typescript_adapter_uses_lookup_identity_with_presented_metadata_and_gen
     let path = ctx.cwd_path_join("golem.yaml");
     let mut manifest: Value =
         serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    manifest["agents"]["TypeScriptAdapterConformanceAgent"]["tools"]["compat-leaf"] = json!({
-        "filesystemAccess": "allowed",
+    manifest["tools"]["compat-leaf"]["presets"]["app-env:local"] = json!({
         "middleware": [],
         "middlewareMergeMode": "replace"
     });
@@ -847,17 +962,21 @@ async fn typescript_adapter_uses_lookup_identity_with_presented_metadata_and_gen
         output.stderr().collect::<Vec<_>>().join("\n")
     );
     assert!(!output.success_or_dump());
-    for expected in [
-        "TypeScriptAdapterConformanceAgent",
-        "compat-leaf",
-        "environment-generated",
-    ] {
+    // Removing the declaration's adapter regenerates the raw client, so source that still
+    // imports the presented client must not compile against stale generated metadata.
+    for expected in ["PresentedAdapterClient", "compat-leaf-tool-guest-client"] {
         assert!(diagnostic.contains(expected), "{diagnostic}");
     }
+    let generated = std::fs::read_to_string(ctx.cwd_path_join(
+        "golem-temp/bridge-sdk/ts/internal/compat-leaf-tool-guest-client/compat-leaf-tool-guest-client.ts",
+    )).unwrap();
+    assert!(
+        !generated.contains("export class PresentedAdapterClient"),
+        "{generated}"
+    );
 
     let path = ctx.cwd_path_join("golem.yaml");
-    manifest["agents"]["TypeScriptAdapterConformanceAgent"]["tools"]["compat-leaf"] =
-        json!({ "filesystemAccess": "allowed" });
+    manifest["tools"]["compat-leaf"]["presets"]["app-env:local"] = json!({});
     manifest["components"]["conformance:adapter"]["dependencies"]["agents"] =
         json!(["conformance:typescript-consumer/TypeScriptAdapterConformanceAgent"]);
     std::fs::write(path, serde_yaml::to_string(&manifest).unwrap()).unwrap();

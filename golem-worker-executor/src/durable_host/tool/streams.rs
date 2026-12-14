@@ -104,12 +104,17 @@ pub(super) async fn session<Ctx: WorkerCtx>(
 
 pub(super) async fn materialize_input(
     streams: &StreamSession,
-    revision: ComponentRevision,
+    revision: Option<ComponentRevision>,
     input: &TypedSchemaValue,
 ) -> Result<TypedSchemaValue, WorkerExecutorError> {
     if !contains_stream(input.value()) {
         return Ok(input.clone());
     }
+    let revision = revision.ok_or_else(|| {
+        WorkerExecutorError::invalid_request(
+            "materializing typed input streams requires an executing component",
+        )
+    })?;
     let materialized = streams
         .materialize_agent_input(input.value(), input.graph(), &input.graph().root, revision)
         .await

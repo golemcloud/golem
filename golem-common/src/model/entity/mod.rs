@@ -258,6 +258,7 @@ pub struct McpImportActivation {
     pub source: crate::model::mcp_import::McpImportSource,
     pub protocol_version: String,
     pub projected_tool: Vec<u8>,
+    pub issued_initial_card: Option<crate::model::card::PolymorphicCard>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, BinaryCodec)]
@@ -265,6 +266,7 @@ pub struct McpImportActivation {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum EntityActivationPolicy {
     Tool {
+        implementation_name: ToolName,
         provision: ToolProvisionConfig,
         binding: Box<CompiledToolBinding>,
         mcp_import: Option<Box<McpImportActivation>>,
@@ -450,6 +452,7 @@ impl EntityActivation {
                 provision,
                 binding,
                 mcp_import,
+                ..
             } => {
                 if binding.deployment_revision != deployment_revision {
                     return Err(
@@ -1344,11 +1347,13 @@ impl From<EntityActivationPolicy> for golem_api_grpc::proto::golem::worker::Enti
 
         let value = match value {
             EntityActivationPolicy::Tool {
+                implementation_name,
                 provision,
                 binding,
                 mcp_import,
             } => Value::Tool(
                 golem_api_grpc::proto::golem::worker::ToolEntityActivationPolicy {
+                    implementation_name: implementation_name.into_inner(),
                     provision: Some(provision.into()),
                     binding: Some((*binding).into()),
                     mcp_import: mcp_import.map(|import| {
@@ -1359,6 +1364,10 @@ impl From<EntityActivationPolicy> for golem_api_grpc::proto::golem::worker::Enti
                             upstream_tool_name: import.source.upstream_tool_name,
                             protocol_version: import.protocol_version,
                             projected_tool: import.projected_tool,
+                            issued_initial_card: import.issued_initial_card.map(|card| {
+                                crate::serialization::serialize(&card)
+                                    .expect("MCP issued initial card serialization must succeed")
+                            }),
                         }
                     }),
                 },
@@ -1400,6 +1409,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::EntityActivationPolicy>
 
         match value.value.ok_or("Missing EntityActivationPolicy.value")? {
             Value::Tool(tool) => Ok(Self::Tool {
+                implementation_name: ToolName::try_from(tool.implementation_name)?,
                 provision: tool
                     .provision
                     .ok_or("Missing ToolEntityActivationPolicy.provision")?
@@ -1424,6 +1434,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::EntityActivationPolicy>
                             },
                             protocol_version: import.protocol_version,
                             projected_tool: import.projected_tool,
+                            issued_initial_card: import
+                                .issued_initial_card
+                                .map(|card| crate::serialization::deserialize(&card))
+                                .transpose()?,
                         }))
                     })
                     .transpose()?,

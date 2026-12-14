@@ -720,12 +720,7 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
         // The oplog starts at index 1, and a read from 0 reads from 1. The resource starts at the
         // first index that it reads, so the grant check of a batch covers the indexes it reads.
         let start = OplogIndex::from_u64(start).max(OplogIndex::INITIAL);
-        let entry = GetOplogEntry::new(
-            owned_agent_id,
-            start,
-            self.component_metadata().revision,
-            100,
-        );
+        let entry = GetOplogEntry::new(owned_agent_id, start, self.component_revision(), 100);
         let resource = self.as_wasi_view().table().push(entry)?;
         Ok(resource)
     }
@@ -927,13 +922,8 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
         let owned_agent_id = OwnedAgentId::new(self.owned_agent_id.environment_id(), &agent_id);
 
         let start = OplogIndex::INITIAL;
-        let entry = SearchOplogEntry::new(
-            owned_agent_id,
-            start,
-            self.component_metadata().revision,
-            100,
-            text,
-        );
+        let entry =
+            SearchOplogEntry::new(owned_agent_id, start, self.component_revision(), 100, text);
         let resource = self.as_wasi_view().table().push(entry)?;
         Ok(resource)
     }

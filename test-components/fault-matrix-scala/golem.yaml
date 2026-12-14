@@ -30,12 +30,17 @@ components:
     templates: scala-test-component
 
 tools:
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: 0.3.2
+    filesystemAccess: allowed
   fault-matrix: {}
 
 agents:
   FaultMatrixFixture:
-    tools:
-      fault-matrix: {}
+    tools: [fault-matrix]
 
 environments:
   local:

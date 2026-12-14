@@ -88,18 +88,12 @@ DELETE /v1/runtime/envs/{environment_id}/agents/{agent_id}/invocations/{idempote
 POST /v1/runtime/envs/{environment_id}/invoke-tool
 ```
 
-Select exactly one tool owner:
+Select the deployed declaration with `toolName`. Omit `agentId` for a standalone invocation using the declaration's configuration. Supply an existing `agentId` to host the invocation on that agent. No consumer component or agent constructor is needed for a standalone call. The endpoint requires a bearer token and permission to invoke the declaration; a caller reachability list does not grant that permission.
 
-- `agentId`: the ID of an existing agent. The tool runs with that agent's state and bindings.
-- `componentId`: a deployed component's UUID. Golem creates a fresh ephemeral owner using the component's baseline bindings. It runs component initializers but does not construct an agent.
-
-The tool must be bound to the selected owner. Declaring a tool implementation alone does not authorize invocation. Both endpoints require a bearer token and the permissions for the requested operation.
-
-For example, suppose the bound `search` tool has a `query` command with a required `query` string positional argument and a `limit` option of type `u32` with a default. It has no other inputs or inherited options. Replace the component UUID below with your deployed component's ID:
+For example, suppose the declared `search` tool has a `query` command with a required `query` string positional argument and a `limit` option of type `u32` with a default. It has no other inputs or inherited options:
 
 ```json
 {
-  "componentId": "616ccd92-d666-4180-8349-8d125b269fac",
   "toolName": "search",
   "commandPath": ["query"],
   "input": {
@@ -130,7 +124,7 @@ For example, suppose the bound `search` tool has a `query` command with a requir
 
 ### Describe the tool and encode its input
 
-Use `POST /v1/runtime/envs/{environment_id}/describe-tool` with `toolName` and the same owner selector to get the effective deployed definition, including middleware. `commandPath` selects subcommands without the tool name; use `[]` for the root command.
+Use `POST /v1/runtime/envs/{environment_id}/describe-tool` with `toolName` and the same optional `agentId` to get the effective deployed definition, including middleware. `commandPath` selects subcommands without the tool name; use `[]` for the root command.
 
 Unlike agent method parameters, a tool's `input` contains both a schema `graph` and a `value`. The input is one flat record: inherited global options and flags come first, followed by positional arguments, the tail positional list, command options, and command flags. Preserve declaration order within each group. The graph must include any referenced type definitions.
 

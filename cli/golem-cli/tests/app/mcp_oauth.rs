@@ -2,6 +2,8 @@ use crate::app::{Output, TestContext, cmd, flag};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use golem_cli::{fs, versions};
+use golem_common::model::invocation_session_public::PublicTypedValue;
+use golem_common::schema::{TypedSchemaValue, render::to_json_value};
 use indoc::{formatdoc, indoc};
 use poem::listener::{Acceptor, Listener, RustlsCertificate, RustlsConfig};
 use serde_json::{Value, json};
@@ -20,6 +22,8 @@ struct Calls {
     tool_calls: usize,
     code_grants: usize,
     reject_initial_token: bool,
+    expire_during_discovery: bool,
+    discovery_exchanges: Vec<(usize, usize)>,
     rejected_calls: Vec<(Value, usize)>,
 }
 
@@ -39,39 +43,54 @@ fn authorization_query(output: &Output) -> HashMap<String, String> {
 #[test]
 #[timeout("15 minutes")]
 async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
-    let tls = RustlsConfig::new().fallback(
-        RustlsCertificate::new()
-            .cert(include_bytes!(
-                "../../../../golem-registry-service/src/services/mcp_import/tls/server-cert.pem"
-            ))
-            .key(include_bytes!(
-                "../../../../golem-registry-service/src/services/mcp_import/tls/server-key.pem"
-            )),
-    );
+    let tls = || {
+        RustlsConfig::new().fallback(
+            RustlsCertificate::new()
+                .cert(include_bytes!(
+                    "../../../../golem-registry-service/src/services/mcp_import/tls/server-cert.pem"
+                ))
+                .key(include_bytes!(
+                    "../../../../golem-registry-service/src/services/mcp_import/tls/server-key.pem"
+                )),
+        )
+    };
     let acceptor = poem::listener::TcpListener::bind("127.0.0.1:0")
-        .rustls(tls)
+        .rustls(tls())
         .into_acceptor()
         .await
         .unwrap();
     let port = acceptor.local_addr()[0].as_socket_addr().unwrap().port();
     let origin = format!("https://127.0.0.1:{port}");
+    let provider_acceptor = poem::listener::TcpListener::bind("127.0.0.1:0")
+        .rustls(tls())
+        .into_acceptor()
+        .await
+        .unwrap();
+    let provider_port = provider_acceptor.local_addr()[0]
+        .as_socket_addr()
+        .unwrap()
+        .port();
+    assert_ne!(port, provider_port);
+    let provider_origin = format!("https://127.0.0.1:{provider_port}");
     let calls = Arc::new(Mutex::new(Calls::default()));
     let handler = poem::endpoint::make({
         let calls = calls.clone();
         let origin = origin.clone();
+        let provider_origin = provider_origin.clone();
         move |mut request: poem::Request| {
             let calls = calls.clone();
             let origin = origin.clone();
+            let provider_origin = provider_origin.clone();
             async move {
                 let path = request.uri().path().to_string();
                 calls.lock().unwrap().paths.push(path.clone());
                 match path.as_str() {
                     "/.well-known/oauth-protected-resource/mcp" => poem::Response::builder()
                         .header("content-type", "application/json")
-                        .body(json!({"resource":format!("{origin}/mcp"),"authorization_servers":[origin]}).to_string()),
+                        .body(json!({"resource":format!("{origin}/mcp"),"authorization_servers":[provider_origin]}).to_string()),
                     "/.well-known/oauth-authorization-server" => poem::Response::builder()
                         .header("content-type", "application/json")
-                        .body(json!({"issuer":origin,"authorization_endpoint":format!("{origin}/authorize"),"token_endpoint":format!("{origin}/token"),"response_types_supported":["code"],"code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":true}).to_string()),
+                        .body(json!({"issuer":provider_origin,"authorization_endpoint":format!("{provider_origin}/authorize"),"token_endpoint":format!("{provider_origin}/token"),"response_types_supported":["code"],"code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":true}).to_string()),
                     "/token" => {
                         let authorization = request.headers().get("authorization").and_then(|v| v.to_str().ok()).map(str::to_owned);
                         let body = request.take_body().into_bytes().await.unwrap();
@@ -80,20 +99,27 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
                         let token = match form.get("grant_type").map(String::as_str) {
                             Some("authorization_code") => {
                                 calls.code_grants += 1;
-                                if calls.code_grants == 1 { "consented-token" } else { "reconsented-token" }
+                                if calls.code_grants == 1 || form.get("code").is_some_and(|code| code.starts_with("standalone-")) { "consented-token" } else { "reconsented-token" }
                             }
                             Some("refresh_token") => "rotated-token",
                             _ => return poem::Response::builder().status(poem::http::StatusCode::BAD_REQUEST).body(""),
                         };
                         calls.token_authorizations.push(authorization);
                         calls.token_forms.push(form);
+                        let expires_in = if calls.expire_during_discovery { 5 } else { 3600 };
                         poem::Response::builder().header("content-type", "application/json").body(
-                            json!({"access_token":token,"refresh_token":"refresh-token","token_type":"Bearer","expires_in":3600}).to_string(),
+                            json!({"access_token":token,"refresh_token":"refresh-token","token_type":"Bearer","expires_in":expires_in}).to_string(),
                         )
                     }
                     "/mcp" => {
                         let authorization = request.headers().get("authorization").and_then(|v| v.to_str().ok()).map(str::to_owned);
                         let body: Value = request.take_body().into_json().await.unwrap();
+                        let expire = calls.lock().unwrap().expire_during_discovery && body["method"] == "tools/list";
+                        if expire {
+                            // The administrative discovery receives a valid token; only the
+                            // later runtime credential acquisition needs to refresh it.
+                            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                        }
                         let mut calls = calls.lock().unwrap();
                         calls.mcp_authorizations.push(authorization.clone());
                         if authorization.as_deref() == Some("Bearer consented-token") && calls.reject_initial_token && body["method"] == "tools/call" {
@@ -108,6 +134,9 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
                                 .body("");
                         }
                         let result = if body["method"] == "tools/list" {
+                            let exchanges = calls.token_forms.len();
+                            let provider_requests = calls.paths.iter().filter(|path| matches!(path.as_str(), "/token" | "/.well-known/oauth-authorization-server")).count();
+                            calls.discovery_exchanges.push((exchanges, provider_requests));
                             json!({"tools":[{"name":"lookup","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false},"outputSchema":{"type":"object","properties":{"answer":{"type":"string"},"score":{"type":"integer"}},"required":["answer","score"],"additionalProperties":false}}]})
                         } else {
                             if body["method"] != "tools/call" || body["params"]["name"] != "lookup" || body["params"]["arguments"]["query"] != "asymmetric" {
@@ -128,9 +157,24 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
             }
         }
     });
-    let provider = tokio::spawn(async move {
+    let handler = Arc::new(handler);
+    let resource_handler = handler.clone();
+    let resource = tokio::spawn(async move {
         poem::Server::new_with_acceptor(acceptor)
-            .run(handler)
+            .run(poem::Route::new().at("/mcp", resource_handler.clone()).at(
+                "/.well-known/oauth-protected-resource/mcp",
+                resource_handler,
+            ))
+            .await
+            .unwrap();
+    });
+    let provider = tokio::spawn(async move {
+        poem::Server::new_with_acceptor(provider_acceptor)
+            .run(
+                poem::Route::new()
+                    .at("/token", handler.clone())
+                    .at("/.well-known/oauth-authorization-server", handler),
+            )
             .await
             .unwrap();
     });
@@ -178,7 +222,7 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
             "--custom-provider-name",
             "Test OAuth",
             "--custom-issuer-url",
-            &origin,
+            &provider_origin,
             "--client-id",
             "client",
             "--client-secret",
@@ -199,6 +243,8 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
           local:
             server: local
             componentPresets: debug
+            tools:
+              defaults: []
         components:
           oauth-client:consumer:
             dir: .
@@ -236,7 +282,7 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
     assert!(!state.is_empty());
     let callback = format!(
         "https://callback.example/complete?code=accepted&state={state}&iss={}",
-        url::form_urlencoded::byte_serialize(origin.as_bytes()).collect::<String>()
+        url::form_urlencoded::byte_serialize(provider_origin.as_bytes()).collect::<String>()
     );
     let manifest_path = ctx.cwd_path_join("golem.yaml");
     let manifest_source = fs::read_to_string(&manifest_path).unwrap();
@@ -270,7 +316,7 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
     let callback = format!(
         "https://callback.example/complete?code=accepted&state={}&iss={}",
         query["state"],
-        url::form_urlencoded::byte_serialize(origin.as_bytes()).collect::<String>()
+        url::form_urlencoded::byte_serialize(provider_origin.as_bytes()).collect::<String>()
     );
     let completed = ctx
         .cli([
@@ -464,7 +510,7 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
     let reauthorization_callback = format!(
         "https://callback.example/complete?code=reaccepted&state={}&iss={}",
         reauthorization_query["state"],
-        url::form_urlencoded::byte_serialize(origin.as_bytes()).collect::<String>()
+        url::form_urlencoded::byte_serialize(provider_origin.as_bytes()).collect::<String>()
     );
     let recompleted = ctx
         .cli([
@@ -505,6 +551,193 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
         );
     }
 
+    // Standalone imports need the provider destination as well as the resource destination.
+    ctx.cd("..");
+    fs::create_dir_all(ctx.cwd_path_join("standalone-oauth")).unwrap();
+    ctx.cd("standalone-oauth");
+    for allow_provider in [true, false] {
+        let label = if allow_provider {
+            "both"
+        } else {
+            "resource-only"
+        };
+        let provider_permission = if allow_provider {
+            format!("- 'network() @ * : connect : 127.0.0.1:{provider_port}'")
+        } else {
+            String::new()
+        };
+        fs::write_str(
+            ctx.cwd_path_join("golem.yaml"),
+            formatdoc! {r#"
+                manifestVersion: {version}
+                app: standalone-oauth
+                environments:
+                  local:
+                    server: local
+                    tools:
+                      defaults: []
+                mcp:
+                  imports:
+                    local:
+                      - name: standalone
+                        url: {origin}/mcp
+                        securityScheme: test-oauth
+                        prefix: legacy
+                        initialCard:
+                          lowerBound:
+                            positive:
+                              - 'network() @ * : connect : 127.0.0.1:{port}'
+                              {provider_permission}
+                          upperBound:
+                            positive: []
+                "#, version = versions::sdk::MANIFEST},
+        )
+        .unwrap();
+        if allow_provider {
+            let scheme = ctx
+                .cli([
+                    "api",
+                    "security-scheme",
+                    "create",
+                    "test-oauth",
+                    "--provider-type",
+                    "custom",
+                    "--custom-provider-name",
+                    "Test OAuth",
+                    "--custom-issuer-url",
+                    &provider_origin,
+                    "--client-id",
+                    "client",
+                    "--client-secret",
+                    "secret",
+                    "--scope",
+                    "tools",
+                    "--redirect-url",
+                    "https://callback.example/complete",
+                ])
+                .await;
+            assert!(scheme.success_or_dump());
+        }
+        assert!(ctx.cli([flag::YES, cmd::DEPLOY]).await.success_or_dump());
+        let consent = ctx
+            .cli(["api", "mcp-import", "authorize", "standalone", "--manifest"])
+            .await;
+        assert!(consent.success_or_dump());
+        let query = authorization_query(&consent);
+        assert_eq!(query["resource"], format!("{origin}/mcp"));
+        let callback = format!(
+            "https://callback.example/complete?code=standalone-{label}&state={}&iss={}",
+            query["state"],
+            url::form_urlencoded::byte_serialize(provider_origin.as_bytes()).collect::<String>()
+        );
+        calls.lock().unwrap().expire_during_discovery = true;
+        assert!(
+            ctx.cli([
+                "api",
+                "mcp-import",
+                "complete",
+                "standalone",
+                "--manifest",
+                &callback
+            ])
+            .await
+            .success_or_dump()
+        );
+        let (effects, discoveries) = {
+            let calls = calls.lock().unwrap();
+            (calls.tool_calls, calls.discovery_exchanges.len())
+        };
+        let refresh_key = format!("standalone-{label}-refresh");
+        // Discovery lets this token expire before the tool's runtime boundary.
+        let environment = golem_client::bridge::environment_id(
+            &Url::parse(&ctx.worker_service_url()).unwrap(),
+            &golem_client::Security::Bearer(golem_client::LOCAL_WELL_KNOWN_TOKEN.into()),
+            "standalone-oauth",
+            "local",
+        )
+        .await
+        .unwrap();
+        #[derive(golem_common::schema::IntoSchema)]
+        struct Input {
+            query: String,
+        }
+        use golem_common::schema::IntoTypedSchemaValue;
+        let input: golem_common::schema::ExternalTypedSchemaValue = Input {
+            query: "asymmetric".into(),
+        }
+        .into_typed_schema_value()
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let response = reqwest::Client::new()
+            .post(format!(
+                "{}/v1/runtime/envs/{environment}/invoke-tool",
+                ctx.worker_service_url()
+            ))
+            .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+            .header("Idempotency-Key", &refresh_key)
+            .json(&json!({
+                "toolName": "legacy-lookup",
+                "commandPath": [],
+                "input": input,
+                "mode": "await"
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert!(status.is_success(), "{body}");
+        let document: Value = serde_json::from_str(&body).unwrap();
+        let mut calls = calls.lock().unwrap();
+        calls.expire_during_discovery = false;
+        assert!(calls.discovery_exchanges.len() > discoveries);
+        let (exchanges, provider_requests) = *calls.discovery_exchanges.last().unwrap();
+        if allow_provider {
+            assert_eq!(document["result"]["type"], "Success");
+            let result: PublicTypedValue =
+                serde_json::from_value(document["result"]["result"].clone()).unwrap();
+            let result: TypedSchemaValue = result.try_into().unwrap();
+            let result = to_json_value(result.graph(), result.root_type(), result.value()).unwrap();
+            assert_eq!(result["structured"]["answer"], "oauth-answer");
+            assert_eq!(result["structured"]["score"], "31");
+            assert_eq!(calls.tool_calls, effects + 1);
+            assert_eq!(calls.token_forms.len(), exchanges + 1);
+            let form = calls.token_forms.last().unwrap();
+            assert_eq!(form["grant_type"], "refresh_token");
+            assert_eq!(form["refresh_token"], "refresh-token");
+            assert_eq!(form["resource"], format!("{origin}/mcp"));
+            assert_eq!(
+                calls.token_authorizations.last().unwrap().as_deref(),
+                Some("Basic Y2xpZW50OnNlY3JldA==")
+            );
+            assert_eq!(
+                calls.mcp_authorizations.last().unwrap().as_deref(),
+                Some("Bearer rotated-token")
+            );
+        } else {
+            assert_eq!(document["result"]["type"], "Failure", "{body}");
+            assert_eq!(document["result"]["error"]["type"], "Denied", "{body}");
+            assert_eq!(
+                document["result"]["error"]["value"], "Unauthorized: MCP network access denied",
+                "{body}"
+            );
+            assert_eq!(calls.tool_calls, effects);
+            assert_eq!(calls.token_forms.len(), exchanges);
+            assert_eq!(
+                calls
+                    .paths
+                    .iter()
+                    .filter(|path| matches!(
+                        path.as_str(),
+                        "/token" | "/.well-known/oauth-authorization-server"
+                    ))
+                    .count(),
+                provider_requests
+            );
+        }
+    }
+
     // A separate component-free application exercises consent across reordered deployments.
     ctx.cd("..");
     fs::create_dir_all(ctx.cwd_path_join("selector-targets")).unwrap();
@@ -533,7 +766,7 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
             "--custom-provider-name",
             "Test OAuth",
             "--custom-issuer-url",
-            &origin,
+            &provider_origin,
             "--client-id",
             "client",
             "--client-secret",
@@ -570,7 +803,7 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
     let callback = format!(
         "https://callback.example/complete?code=pinned&state={}&iss={}",
         query["state"],
-        url::form_urlencoded::byte_serialize(origin.as_bytes()).collect::<String>()
+        url::form_urlencoded::byte_serialize(provider_origin.as_bytes()).collect::<String>()
     );
     write_manifest(&format!("{second}\n      {first}"));
     assert!(ctx.cli([flag::YES, cmd::DEPLOY]).await.success_or_dump());
@@ -643,7 +876,7 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
     let callback = format!(
         "https://callback.example/complete?code=wrong-revision&state={}&iss={}",
         query["state"],
-        url::form_urlencoded::byte_serialize(origin.as_bytes()).collect::<String>()
+        url::form_urlencoded::byte_serialize(provider_origin.as_bytes()).collect::<String>()
     );
     let exchanges = calls.lock().unwrap().token_forms.len();
     let wrong_revision = ctx
@@ -653,6 +886,8 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
     assert_eq!(calls.lock().unwrap().token_forms.len(), exchanges);
     ctx.cd("../oauth-client");
 
+    resource.abort();
+    let _ = resource.await;
     provider.abort();
     let _ = provider.await;
     ctx.server_process.take().unwrap().kill().await.unwrap();

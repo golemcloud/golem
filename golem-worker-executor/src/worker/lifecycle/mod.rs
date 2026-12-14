@@ -525,7 +525,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if mode != UpdateMode::Automatic
             && let Ok(target_component_metadata) = deps
                 .component_service()
-                .get_metadata(metadata.component_id, Some(target_revision))
+                .get_metadata(worker.require_component_id()?, Some(target_revision))
                 .await
             && let Some(agent_type_name) = &metadata.agent_type_name
             && let Some(target_agent_type) = target_component_metadata
@@ -763,7 +763,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let component_metadata = deps
             .component_service()
             .get_metadata(
-                metadata.component_id,
+                worker.require_component_id()?,
                 Some(metadata.last_known_status.component_revision),
             )
             .await?;
@@ -1925,7 +1925,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.commit_oplog_and_update_state(CommitLevel::Always)
                 .await?;
             self.hydrated_invocation_results.write().await.clear();
-            self.current_component.store(Arc::new(restored_component));
+            self.current_component
+                .store(restored_component.map(Arc::new));
             self.publish_cancelled(&cancelled_by_cut).await;
             Ok(reverted)
         }
@@ -1933,14 +1934,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) async fn preflight_revert_restoration(
         &self,
         status: &AgentStatusRecord,
-    ) -> Result<golem_service_base::model::component::Component, WorkerExecutorError> {
+    ) -> Result<Option<golem_service_base::model::component::Component>, WorkerExecutorError> {
+        let Some(component_id) = self.component_id() else {
+            return Ok(None);
+        };
         let checked_head = revert_checked_head(status);
         let active_revision = checked_head
             .map(|update| update.target_revision)
             .unwrap_or(status.component_revision);
         let (_, active_component) = self
             .component_service()
-            .get(&self.engine(), self.component_id(), active_revision)
+            .get(&self.engine(), component_id, active_revision)
             .await?;
 
         let selection = self.select_start(status);
@@ -1949,7 +1953,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             active_component.clone()
         } else {
             self.component_service()
-                .get_metadata(self.component_id(), Some(replay_revision))
+                .get_metadata(component_id, Some(replay_revision))
                 .await?
         };
 
@@ -2001,7 +2005,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .await
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
 
-        Ok(active_component)
+        Ok(Some(active_component))
     }
     pub(in crate::worker) async fn preflight_snapshot_update_payload(
         &self,

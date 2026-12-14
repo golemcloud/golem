@@ -51,6 +51,12 @@ components:
         - effect-cross-sdk:ts-peer/ts-optional-reflection
 
 tools:
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: 0.3.2
+    filesystemAccess: allowed
   effect-cross-streaming: {}
   ts-cross-streaming: {}
   effect-optional-reflection: {}
@@ -61,24 +67,13 @@ agents:
   EffectFixture:
     config:
       prefix: manifest
-    tools:
-      effect-cross-streaming: {}
-      effect-optional-reflection: {}
+    tools: [effect-cross-streaming, effect-optional-reflection]
   TsPeer:
-    tools:
-      effect-cross-streaming: {}
-      effect-optional-reflection: {}
-      ts-cross-streaming: {}
-      ts-optional-reflection: {}
-      ts-cross-plain: {}
+    tools: [effect-cross-streaming, effect-optional-reflection, ts-cross-streaming, ts-optional-reflection, ts-cross-plain]
   RustPeer:
-    tools:
-      ts-cross-plain: {}
-      ts-optional-reflection: {}
+    tools: [ts-cross-plain, ts-optional-reflection]
   EffectConsumer:
-    tools:
-      ts-cross-streaming: {}
-      ts-optional-reflection: {}
+    tools: [ts-cross-streaming, ts-optional-reflection]
 
 resourceDefaults:
   local:

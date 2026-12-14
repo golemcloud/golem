@@ -29,12 +29,17 @@ components:
     templates: moonbit-test-component
 
 tools:
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: 0.3.2
+    filesystemAccess: allowed
   moonbit-lifecycle-gol40: {}
 
 agents:
   MoonBitLifecycleGol40Caller:
-    tools:
-      moonbit-lifecycle-gol40: {}
+    tools: [moonbit-lifecycle-gol40]
 
 environments:
   local:

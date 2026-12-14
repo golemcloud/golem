@@ -597,10 +597,61 @@ where
 #[derive(Clone, Debug)]
 pub struct ExistingAgent {
     pub metadata: AgentMetadataDto,
-    pub component_id: ComponentId,
+    pub component_id: Option<ComponentId>,
+    pub standalone_tool: Option<golem_common::model::oplog::StandaloneToolInvocation>,
+    pub standalone_tool_input: Option<AcceptedToolInput>,
     /// The index of the latest oplog entry other than an invocation settlement.
     pub state_oplog_index: OplogIndex,
     pub retained_start: Option<OplogIndex>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcceptedToolInput {
+    pub input: golem_common::schema::TypedSchemaValue,
+    pub stdin: bool,
+}
+
+impl ExistingAgent {
+    pub(crate) fn set_standalone_tool_input(
+        &mut self,
+        evidence: Option<workerexecutor::v1::StandaloneToolInput>,
+    ) -> Result<(), String> {
+        self.standalone_tool_input = match evidence {
+            None => None,
+            Some(evidence) => {
+                let pin = self
+                    .standalone_tool
+                    .as_ref()
+                    .ok_or("accepted tool input has no standalone pin")?;
+                if evidence.agent_id != Some(self.metadata.agent_id.into())
+                    || evidence.environment_id != Some(self.metadata.environment_id.into())
+                    || evidence.agent_fingerprint != Some(self.metadata.fingerprint.0.into())
+                    || evidence.invocation_id != Some(pin.invocation_id.0.into())
+                {
+                    return Err("accepted tool input does not belong to this owner, incarnation and invocation".into());
+                }
+                Some(AcceptedToolInput {
+                    input: evidence
+                        .input
+                        .ok_or("accepted tool input is missing")?
+                        .try_into()?,
+                    stdin: evidence.stdin,
+                })
+            }
+        };
+        Ok(())
+    }
+
+    pub fn agent_component_id(&self) -> WorkerResult<ComponentId> {
+        if self.standalone_tool.is_some() {
+            return Err(WorkerServiceError::TypeChecker(
+                "standalone tools require tool management, not component-agent management".into(),
+            ));
+        }
+        self.component_id.ok_or_else(|| {
+            WorkerServiceError::Internal("Component-agent metadata has no component".into())
+        })
+    }
 }
 
 impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for ExistingAgent {
@@ -609,14 +660,13 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for ExistingAg
     fn try_from(
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
     ) -> Result<Self, Self::Error> {
-        let component_id = metadata
-            .component_id
-            .ok_or("Missing component_id in agent metadata")?
-            .try_into()?;
+        let component_id = metadata.component_id.map(TryInto::try_into).transpose()?;
         let state_oplog_index = OplogIndex::from_u64(metadata.state_oplog_idx);
         Ok(Self {
             metadata: metadata.try_into()?,
             component_id,
+            standalone_tool: None,
+            standalone_tool_input: None,
             state_oplog_index,
             retained_start: None,
         })
@@ -739,6 +789,25 @@ pub trait WorkerClient: Send + Sync {
         agent_id: &AgentId,
         environment_id: EnvironmentId,
         include_retained_start: bool,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<ExistingAgent> {
+        self.get_metadata_with_tool_input(
+            agent_id,
+            environment_id,
+            include_retained_start,
+            None,
+            auth_ctx,
+        )
+        .await
+    }
+
+    /// Requests accepted input only after the service proves the exact invocation's starter.
+    async fn get_metadata_with_tool_input(
+        &self,
+        agent_id: &AgentId,
+        environment_id: EnvironmentId,
+        include_retained_start: bool,
+        accepted_tool_input: Option<(AgentFingerprint, golem_common::model::InvocationId)>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<ExistingAgent>;
 
@@ -1786,11 +1855,12 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         Ok(())
     }
 
-    async fn get_metadata(
+    async fn get_metadata_with_tool_input(
         &self,
         agent_id: &AgentId,
         environment_id: EnvironmentId,
         include_retained_start: bool,
+        accepted_tool_input: Option<(AgentFingerprint, golem_common::model::InvocationId)>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<ExistingAgent> {
         let agent_id = *agent_id;
@@ -1805,6 +1875,10 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
                         include_retained_start,
+                        accepted_tool_input: accepted_tool_input.map(|(fingerprint, invocation_id)| workerexecutor::v1::AcceptedToolInputRequest {
+                            agent_fingerprint: Some(fingerprint.0.into()),
+                            invocation_id: Some(invocation_id.0.into()),
+                        }),
                     }
                 ))
             },
@@ -1814,11 +1888,39 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         result:
                         Some(workerexecutor::v1::get_agent_metadata_response::Result::Success(metadata)),
                         retained_start,
+                        standalone_tool,
+                        standalone_tool_input,
                     } => {
                         let mut existing: ExistingAgent = metadata
                             .try_into()
                             .map_err(|err: String| ResponseMapResult::Other(WorkerServiceError::Internal(err)))?;
                         existing.retained_start = retained_start.map(OplogIndex::from_u64);
+                        existing.standalone_tool = standalone_tool
+                            .map(|bytes| golem_common::serialization::deserialize(&bytes))
+                            .transpose()
+                            .map_err(|error| ResponseMapResult::Other(WorkerServiceError::Internal(
+                                format!("Invalid standalone tool pin in agent metadata: {error}")
+                            )))?;
+                        if let Some(pin) = &existing.standalone_tool {
+                            pin.validate_owner(agent_id, environment_id, existing.component_id)
+                                .map_err(|error| ResponseMapResult::Other(WorkerServiceError::Internal(error)))?;
+                        } else if existing.component_id.is_none() {
+                            return Err(ResponseMapResult::Other(WorkerServiceError::Internal(
+                                "Agent metadata has neither a component nor a standalone tool pin".into()
+                            )));
+                        }
+                        if existing.metadata.agent_id != agent_id || existing.metadata.environment_id != environment_id {
+                            return Err(ResponseMapResult::Other(WorkerServiceError::Internal("Agent metadata does not match the requested owner".into())));
+                        }
+                        existing.set_standalone_tool_input(standalone_tool_input)
+                            .map_err(|error| ResponseMapResult::Other(WorkerServiceError::Internal(error)))?;
+                        if let Some((fingerprint, invocation_id)) = accepted_tool_input {
+                            if existing.metadata.fingerprint != fingerprint || existing.standalone_tool.as_ref().map(|pin| pin.invocation_id) != Some(invocation_id) {
+                                return Err(ResponseMapResult::Other(WorkerServiceError::AgentNotFound(agent_id)));
+                            }
+                        } else if existing.standalone_tool_input.is_some() {
+                            return Err(ResponseMapResult::Other(WorkerServiceError::Internal("Unrequested accepted tool input evidence".into())));
+                        }
                         Ok(existing)
                     }
                     workerexecutor::v1::GetAgentMetadataResponse {

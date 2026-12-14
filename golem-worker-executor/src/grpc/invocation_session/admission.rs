@@ -359,7 +359,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     let revision = prepared.attempt.invocation.target_component_revision;
                     let component = self
                         .component_service()
-                        .get_metadata(metadata.component_id, Some(revision))
+                        .get_metadata(
+                            metadata.component_id.ok_or_else(|| {
+                                WorkerExecutorError::invalid_request(
+                                    "agent method requires a component",
+                                )
+                            })?,
+                            Some(revision),
+                        )
                         .await?;
                     let durable = build_durable_streaming_request(
                         request,
