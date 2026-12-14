@@ -1644,3 +1644,90 @@ async fn spawned_failure_removes_pending_and_allows_retry() {
         .await;
     assert_eq!(second, Ok(123));
 }
+
+#[test]
+async fn cancelled_inline_fill_does_not_strand_waiters_or_later_callers() {
+    let cache: Cache<u64, (), u64, String> = test_cache("cancelled_inline_fill");
+    let started = Arc::new(tokio::sync::Notify::new());
+
+    let owner = tokio::spawn({
+        let cache = cache.clone();
+        let started = started.clone();
+        async move {
+            cache
+                .get_or_insert_simple(&5, async move || {
+                    started.notify_one();
+                    futures::future::pending::<Result<u64, String>>().await
+                })
+                .await
+        }
+    });
+    started.notified().await;
+
+    // A waiter that joins the owner's fill before the owner is cancelled.
+    let waiter = tokio::spawn({
+        let cache = cache.clone();
+        async move {
+            cache
+                .get_or_insert_simple(&5, async || Ok::<u64, String>(7))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+
+    let waited = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("a waiter must not hang on a fill whose owner was cancelled")
+        .unwrap();
+    assert_eq!(waited, Ok(7));
+
+    let later = tokio::time::timeout(
+        Duration::from_secs(5),
+        cache.get_or_insert_simple(&5, async || Ok::<u64, String>(0)),
+    )
+    .await
+    .expect("a later caller must not hang on a fill whose owner was cancelled");
+    assert_eq!(later, Ok(7));
+}
+
+#[test]
+async fn spawned_waiter_refills_after_cancelled_inline_owner() {
+    let cache: Cache<u64, (), u64, String> = test_cache("spawned_waiter_inline_owner");
+    let started = Arc::new(tokio::sync::Notify::new());
+
+    let owner = tokio::spawn({
+        let cache = cache.clone();
+        let started = started.clone();
+        async move {
+            cache
+                .get_or_insert_simple(&6, async move || {
+                    started.notify_one();
+                    futures::future::pending::<Result<u64, String>>().await
+                })
+                .await
+        }
+    });
+    started.notified().await;
+
+    let waiter = tokio::spawn({
+        let cache = cache.clone();
+        async move {
+            cache
+                .get_or_insert_simple_spawned(&6, || async { Ok::<u64, String>(11) })
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+
+    let waited = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("a spawned waiter must not hang on a cancelled inline fill")
+        .unwrap();
+    assert_eq!(waited, Ok(11));
+}

@@ -296,79 +296,104 @@ impl<
 
     /// Gets a cached value for a given key, or inserts a new one with the given async function. If a value is pending,
     /// it is awaited instead of recreating it.
+    ///
+    /// The fill runs in the caller's future. When that caller is cancelled during the fill, its
+    /// pending entry is removed, and callers that were waiting for it start their own fill.
     pub async fn get_or_insert<F1, F2>(&self, key: &K, f1: F1, f2: F2) -> Result<V, E>
     where
         F1: FnOnce() -> PV,
         F2: AsyncFnOnce(&PV) -> Result<V, E>,
     {
-        let mut eviction_needed = false;
-        let result = {
+        let mut f1 = Some(f1);
+        let mut f2 = Some(f2);
+        loop {
             let own_id = self.state.last_id.fetch_add(1, Ordering::Relaxed);
-            let result = self.get_or_add_as_pending(key, own_id, f1).await?;
+            let result = self
+                .get_or_add_as_pending(key, own_id, || {
+                    (f1.take()
+                        .expect("only the owner of a pending entry creates it"))(
+                    )
+                })
+                .await?;
             match result {
                 Item::Pending {
-                    ref tx,
+                    tx,
                     id,
                     pending_value,
-                } => {
-                    if id == own_id {
-                        record_cache_miss(self.name);
+                } if id == own_id => {
+                    record_cache_miss(self.name);
 
-                        let value = f2(&pending_value).await;
-                        if let Ok(success_value) = &value {
-                            self.state
-                                .items
-                                .upsert_async(
-                                    key.clone(),
-                                    Item::Cached {
-                                        value: success_value.clone(),
-                                        last_access: Instant::now(),
-                                    },
-                                )
-                                .await;
-                            let old_count = self.state.count.fetch_add(1, Ordering::Relaxed);
-                            let new_count = old_count.saturating_add(1);
+                    let fill = PendingFill::new(&self.state, key, own_id);
+                    let f2 = f2.take().expect("a caller owns at most one fill");
+                    let value = f2(&pending_value).await;
+                    let mut eviction_needed = false;
+                    if let Ok(success_value) = &value {
+                        self.state
+                            .items
+                            .upsert_async(
+                                key.clone(),
+                                Item::Cached {
+                                    value: success_value.clone(),
+                                    last_access: Instant::now(),
+                                },
+                            )
+                            .await;
+                        let old_count = self.state.count.fetch_add(1, Ordering::Relaxed);
+                        let new_count = old_count.saturating_add(1);
 
-                            record_cache_size(self.name, new_count);
+                        record_cache_size(self.name, new_count);
 
-                            if self.capacity.is_some_and(|capacity| new_count > capacity) {
-                                eviction_needed = true;
-                            }
-                        } else {
-                            self.state.items.remove_async(key).await;
+                        if self.capacity.is_some_and(|capacity| new_count > capacity) {
+                            eviction_needed = true;
                         }
-                        // `send_replace` instead of `send`: a plain `send` fails
-                        // without storing the value when the channel has no
-                        // receivers, and waiters that found the pending entry but
-                        // have not subscribed yet would then wait forever.
-                        tx.send_replace(Some(value.clone()));
-
-                        value
                     } else {
-                        record_cache_hit(self.name);
-
-                        let mut rx = tx.subscribe();
-                        let val = rx
-                            .wait_for(|v| v.is_some())
-                            .await
-                            .expect("cache watch sender dropped without sending");
-                        val.clone().unwrap()
+                        self.state.items.remove_async(key).await;
                     }
+                    // `send_replace` instead of `send`: a plain `send` fails
+                    // without storing the value when the channel has no
+                    // receivers, and waiters that found the pending entry but
+                    // have not subscribed yet would then wait forever.
+                    tx.send_replace(Some(value.clone()));
+                    fill.complete();
+
+                    if eviction_needed {
+                        self.evict().await;
+                    }
+                    return value;
+                }
+                Item::Pending { tx, .. } => {
+                    record_cache_hit(self.name);
+                    if let Some(value) = Self::wait_for_fill(tx).await {
+                        return value;
+                    }
+                    // The owner was cancelled before it sent a value: fill again.
                 }
                 Item::Cached { value, .. } => {
                     record_cache_hit(self.name);
 
                     self.update_last_access(key).await;
-                    Ok(value)
+                    return Ok(value);
                 }
             }
-        };
-
-        if eviction_needed {
-            self.evict().await;
         }
+    }
 
-        result
+    /// Waits for the result of another caller's fill. Returns `None` when that fill was
+    /// abandoned without a result, for example because its inline owner was cancelled or its
+    /// fill panicked.
+    ///
+    /// Only the receiver is kept while waiting. The pending entry and the owner hold the
+    /// remaining senders, so the channel closes once an abandoned entry is removed.
+    async fn wait_for_fill(
+        tx: Arc<tokio::sync::watch::Sender<Option<Result<V, E>>>>,
+    ) -> Option<Result<V, E>> {
+        let mut rx = tx.subscribe();
+        drop(tx);
+        rx.wait_for(|v| v.is_some()).await.ok().map(|value| {
+            value
+                .clone()
+                .expect("watch value must be Some after wait_for")
+        })
     }
 
     /// Cancellation-safe variant of [`Self::get_or_insert`].
@@ -388,100 +413,111 @@ impl<
         F1: FnOnce() -> PV,
         F2: FnOnce(&PV) -> Pin<Box<dyn Future<Output = Result<V, E>> + Send>> + Send + 'static,
     {
-        let own_id = self.state.last_id.fetch_add(1, Ordering::Relaxed);
-        let result = self.get_or_add_as_pending(key, own_id, f1).await?;
-        match result {
-            Item::Pending {
-                ref tx,
-                id,
-                pending_value,
-            } => {
-                if id == own_id {
-                    record_cache_miss(self.name);
-                    // Owner: spawn the producer so cancellation of the caller
-                    // does not abandon the pending entry.
-                    let key_clone = key.clone();
-                    let tx_clone = tx.clone();
-                    let self_clone = self.clone();
-                    let mut eviction_needed = false;
-                    tokio::task::spawn(
-                        async move {
-                            let value = f2(&pending_value).await;
-                            if let Ok(success_value) = &value {
-                                self_clone
-                                    .state
-                                    .items
-                                    .upsert_async(
-                                        key_clone.clone(),
-                                        Item::Cached {
-                                            value: success_value.clone(),
-                                            last_access: Instant::now(),
-                                        },
-                                    )
-                                    .await;
-                                let old_count =
-                                    self_clone.state.count.fetch_add(1, Ordering::Relaxed);
-                                let new_count = old_count.saturating_add(1);
+        let mut f1 = Some(f1);
+        let mut f2 = Some(f2);
+        loop {
+            let own_id = self.state.last_id.fetch_add(1, Ordering::Relaxed);
+            let result = self
+                .get_or_add_as_pending(key, own_id, || {
+                    (f1.take()
+                        .expect("only the owner of a pending entry creates it"))(
+                    )
+                })
+                .await?;
+            match result {
+                Item::Pending {
+                    tx,
+                    id,
+                    pending_value,
+                } => {
+                    let owner = id == own_id;
+                    if owner {
+                        record_cache_miss(self.name);
+                        let f2 = f2.take().expect("a caller owns at most one fill");
+                        // Owner: spawn the producer so cancellation of the caller
+                        // does not abandon the pending entry.
+                        let key_clone = key.clone();
+                        let tx_clone = tx.clone();
+                        let self_clone = self.clone();
+                        let mut eviction_needed = false;
+                        tokio::task::spawn(
+                            async move {
+                                let value = f2(&pending_value).await;
+                                if let Ok(success_value) = &value {
+                                    self_clone
+                                        .state
+                                        .items
+                                        .upsert_async(
+                                            key_clone.clone(),
+                                            Item::Cached {
+                                                value: success_value.clone(),
+                                                last_access: Instant::now(),
+                                            },
+                                        )
+                                        .await;
+                                    let old_count =
+                                        self_clone.state.count.fetch_add(1, Ordering::Relaxed);
+                                    let new_count = old_count.saturating_add(1);
 
-                                record_cache_size(self_clone.name, new_count);
+                                    record_cache_size(self_clone.name, new_count);
 
-                                if self_clone
-                                    .capacity
-                                    .is_some_and(|capacity| new_count > capacity)
-                                {
-                                    eviction_needed = true;
+                                    if self_clone
+                                        .capacity
+                                        .is_some_and(|capacity| new_count > capacity)
+                                    {
+                                        eviction_needed = true;
+                                    }
+                                } else {
+                                    self_clone.state.items.remove_async(&key_clone).await;
                                 }
-                            } else {
-                                self_clone.state.items.remove_async(&key_clone).await;
-                            }
-                            // `send_replace` instead of `send`: the spawned owner
-                            // can finish before the caller subscribes, and a plain
-                            // `send` on a receiver-less channel fails without
-                            // storing the value, leaving all subsequent
-                            // subscribers waiting forever.
-                            tx_clone.send_replace(Some(value));
-                            if eviction_needed {
-                                self_clone.evict().await;
-                            }
-                        }, // NOT `.in_current_span()`: this owner outlives the caller by
-                           // design, so cloning the caller's span would hold it open for
-                           // the owner's whole life. Callers that want the work traced
-                           // must instrument the future they hand in - see the
-                           // `read_only_invocation` span in the worker executor for the
-                           // shape: capture a `TraceOrigin` and link, do not nest.
-                    );
-                } else {
-                    record_cache_hit(self.name);
-                }
+                                // `send_replace` instead of `send`: the spawned owner
+                                // can finish before the caller subscribes, and a plain
+                                // `send` on a receiver-less channel fails without
+                                // storing the value, leaving all subsequent
+                                // subscribers waiting forever.
+                                tx_clone.send_replace(Some(value));
+                                if eviction_needed {
+                                    self_clone.evict().await;
+                                }
+                            }, // NOT `.in_current_span()`: this owner outlives the caller by
+                               // design, so cloning the caller's span would hold it open for
+                               // the owner's whole life. Callers that want the work traced
+                               // must instrument the future they hand in - see the
+                               // `read_only_invocation` span in the worker executor for the
+                               // shape: capture a `TraceOrigin` and link, do not nest.
+                        );
+                    } else {
+                        record_cache_hit(self.name);
+                    }
 
-                // Test-only seam: let a test delay the subscription until the
-                // spawned owner has already completed and sent its result.
-                #[cfg(test)]
-                {
-                    let hook = self
-                        .spawned_pre_subscribe_interleave
-                        .lock()
-                        .unwrap()
-                        .clone();
-                    if let Some(hook) = hook {
-                        hook().await;
+                    // Test-only seam: let a test delay the subscription until the
+                    // spawned owner has already completed and sent its result.
+                    #[cfg(test)]
+                    {
+                        let hook = self
+                            .spawned_pre_subscribe_interleave
+                            .lock()
+                            .unwrap()
+                            .clone();
+                        if let Some(hook) = hook {
+                            hook().await;
+                        }
+                    }
+
+                    // Owner and all waiters subscribe to the same watch and
+                    // receive the spawned future's `Result<V, E>`.
+                    match Self::wait_for_fill(tx).await {
+                        Some(value) => return value,
+                        None if owner => panic!("cache watch sender dropped without sending"),
+                        // An inline owner of this entry was cancelled: fill again.
+                        None => {}
                     }
                 }
-
-                // Owner and all waiters subscribe to the same watch and
-                // receive the spawned future's `Result<V, E>`.
-                let mut rx = tx.subscribe();
-                let val = rx
-                    .wait_for(|v| v.is_some())
-                    .await
-                    .expect("cache watch sender dropped without sending");
-                val.clone()
-                    .expect("watch value must be Some after wait_for")
-            }
-            Item::Cached { value, .. } => {
-                record_cache_hit(self.name);
-                self.update_last_access(key).await;
-                Ok(value)
+                Item::Cached { value, .. } => {
+                    record_cache_hit(self.name);
+                    self.update_last_access(key).await;
+                    return Ok(value);
+                }
             }
         }
     }
@@ -906,6 +942,41 @@ impl<
             })
             .get()
             .clone())
+    }
+}
+
+/// Removes a pending entry when the caller that owns its inline fill is cancelled before the
+/// fill completes. Only the entry this fill created is removed, never a newer one.
+struct PendingFill<'a, K: Eq + Hash, PV, V, E> {
+    state: &'a CacheState<K, PV, V, E>,
+    key: &'a K,
+    id: u64,
+    completed: bool,
+}
+
+impl<'a, K: Eq + Hash, PV, V, E> PendingFill<'a, K, PV, V, E> {
+    fn new(state: &'a CacheState<K, PV, V, E>, key: &'a K, id: u64) -> Self {
+        Self {
+            state,
+            key,
+            id,
+            completed: false,
+        }
+    }
+
+    fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl<K: Eq + Hash, PV, V, E> Drop for PendingFill<'_, K, PV, V, E> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.state.items.remove_if_sync(
+                self.key,
+                |item| matches!(item, Item::Pending { id, .. } if *id == self.id),
+            );
+        }
     }
 }
 
