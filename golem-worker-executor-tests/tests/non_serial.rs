@@ -31,7 +31,7 @@ use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
-use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
+use golem_common::model::{IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
 use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
@@ -742,13 +742,9 @@ async fn agent_level_work_runs_after_the_last_invocation_settled(
     Ok(())
 }
 
-/// The `AgentInvocationStarted` and the `AgentInvocationSettled` of the first invocation of
-/// `method`.
-fn started_and_settled(
-    oplog: &[PublicOplogEntryWithIndex],
-    method: &str,
-) -> (OplogIndex, Option<OplogIndex>) {
-    let (started, invocation_id) = oplog
+/// The `AgentInvocationStarted` of the first invocation of `method`, and its invocation ID.
+fn started(oplog: &[PublicOplogEntryWithIndex], method: &str) -> (OplogIndex, InvocationId) {
+    oplog
         .iter()
         .find_map(|entry| match &entry.entry {
             PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
@@ -761,7 +757,16 @@ fn started_and_settled(
             },
             _ => None,
         })
-        .unwrap_or_else(|| panic!("{method} started"));
+        .unwrap_or_else(|| panic!("{method} started"))
+}
+
+/// The `AgentInvocationStarted` and the `AgentInvocationSettled` of the first invocation of
+/// `method`.
+fn started_and_settled(
+    oplog: &[PublicOplogEntryWithIndex],
+    method: &str,
+) -> (OplogIndex, Option<OplogIndex>) {
+    let (started, invocation_id) = started(oplog, method);
     let settled = oplog.iter().find_map(|entry| match &entry.entry {
         PublicOplogEntry::AgentInvocationSettled(params)
             if params.invocation_id == invocation_id =>
@@ -959,6 +964,217 @@ async fn a_request_body_write_of_woken_work_replays_under_its_invocation(
             }
             _ => None,
         },
+    )
+    .await
+}
+
+/// A leaves background work that waits on in-guest state and settles; B writes a line, wakes the
+/// work and runs until the woken work wrote its line. The recorded line belongs to its writer A
+/// (Rule 8), as the guest calls of that work do, and not to B, which the loop runs at the write.
+/// The live stdout of that moment names B; the recorded log names A. B's own line names B.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_recorded_line_of_woken_work_names_the_invocation_that_left_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let left: String = executor
+        .invoke_and_await_typed(&component, &agent, "leave_worker", data_value!("print", ""))
+        .await?;
+    assert_eq!(left, "returned");
+    let woken: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "wake_until_woken_line", data_value!())
+        .await?;
+    assert_eq!(woken, 1);
+
+    let (oplog, woken_line) = woken_entry(
+        &executor,
+        &agent_id,
+        "leave_worker",
+        |entry| matches!(entry, PublicOplogEntry::Log(log) if log.message == "woken line\n"),
+    )
+    .await?;
+    let (_, leaving) = started(&oplog, "leave_worker");
+    let (waking_started, waking) = started(&oplog, "wake_until_woken_line");
+    let waking_finished = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationFinished(params) if params.invocation_id == waking => {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .expect("wake_until_woken_line finished");
+    assert!(
+        waking_started < woken_line && woken_line < waking_finished,
+        "the woken line at {woken_line} is written while wake_until_woken_line runs, from \
+         {waking_started} to {waking_finished}"
+    );
+    let line_source = |message: &str| {
+        oplog
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Log(log) if log.message == message => Some(log.invocation_id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the oplog records the line {message:?}"))
+    };
+    assert_eq!(
+        line_source("woken line\n"),
+        Some(leaving),
+        "a line of woken work names leave_worker, which left the work, not wake_until_woken_line, \
+         which runs at the write"
+    );
+    assert_eq!(
+        line_source("waking line\n"),
+        Some(waking),
+        "a line of wake_until_woken_line's own code names wake_until_woken_line"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
+/// A leaves background work that waits on in-guest state and settles. With `hold_open`, B
+/// starts and waits on a promise. A short C wakes the work and ends; the work then waits on a
+/// timer and writes a line after C ended, while B still runs or while no invocation runs. The
+/// recorded line names its writer A (Rule 8) in both cases, not C, whose call ended, and not the
+/// absence of an invocation.
+async fn a_late_line_of_woken_work_names_the_invocation_that_left_it(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    agent_sdk_rust: &PrecompiledComponent,
+    hold_open: bool,
+) -> anyhow::Result<()> {
+    const LATE_LINE: &str = "late woken line\n";
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let left: String = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "leave_worker",
+            data_value!("print-later", ""),
+        )
+        .await?;
+    assert_eq!(left, "returned");
+    if hold_open {
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent,
+                &IdempotencyKey::fresh(),
+                "add_when_released",
+                data_value!(Some(release.clone()), 1u64),
+            )
+            .await?;
+        wait_for_started(&executor, &agent_id, "add_when_released", 1).await?;
+    }
+    let woken: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "wake_waiters", data_value!())
+        .await?;
+    assert_eq!(woken, 1);
+
+    let (oplog, late_line) = woken_entry(
+        &executor,
+        &agent_id,
+        "leave_worker",
+        |entry| matches!(entry, PublicOplogEntry::Log(log) if log.message == LATE_LINE),
+    )
+    .await?;
+    let (_, leaving) = started(&oplog, "leave_worker");
+    let (_, waking_settled) = started_and_settled(&oplog, "wake_waiters");
+    let waking_settled = waking_settled.expect("wake_waiters settled");
+    assert!(
+        waking_settled < late_line,
+        "the late line at {late_line} is written after wake_waiters settled at {waking_settled}"
+    );
+    assert!(
+        !oplog.iter().any(|entry| entry.oplog_index > waking_settled
+            && matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))),
+        "no invocation starts after wake_waiters settled"
+    );
+    if hold_open {
+        assert_eq!(
+            started_and_settled(&oplog, "add_when_released").1,
+            None,
+            "add_when_released still runs when the late line is written"
+        );
+    }
+    let line_source = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Log(log) if log.message == LATE_LINE => Some(log.invocation_id),
+            _ => None,
+        })
+        .expect("the oplog records the late line");
+    assert_eq!(
+        line_source,
+        Some(leaving),
+        "a late line of woken work names leave_worker, which left the work (hold_open: {hold_open})"
+    );
+
+    if hold_open {
+        executor
+            .complete_promise(&component.environment_id, &release, vec![1])
+            .await?;
+    }
+    drop(executor);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_late_line_of_woken_work_names_its_invocation_while_another_runs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    a_late_line_of_woken_work_names_the_invocation_that_left_it(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        true,
+    )
+    .await
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_late_line_of_woken_work_names_its_invocation_at_idle(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    a_late_line_of_woken_work_names_the_invocation_that_left_it(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        false,
     )
     .await
 }

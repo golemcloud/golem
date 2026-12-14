@@ -363,14 +363,38 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub fn guest_stream_observation(
         &self,
     ) -> golem_common::model::durable_stream::StreamConsumerObservation {
-        let parent_start_index = self.entity_parent_start_index();
         golem_common::model::durable_stream::StreamConsumerObservation::Guest {
-            parent_start_index,
-            invocation: parent_start_index
-                .is_none()
-                .then(|| self.numbering_anchor())
-                .flatten(),
+            parent_start_index: self.entity_parent_start_index(),
+            invocation: self.primary_invocation_anchor(),
         }
+    }
+
+    /// The `AgentInvocationStarted` of the agent invocation that code of this Store with no
+    /// enclosing entity `Start` belongs to: its [`Self::numbering_anchor`], so work of an
+    /// invocation that closed names that invocation, not the invocation the loop runs. A guest
+    /// read and a log line record it next to [`Self::entity_parent_start_index`].
+    fn primary_invocation_anchor(&self) -> Option<OplogIndex> {
+        self.entity_parent_start_index()
+            .is_none()
+            .then(|| self.numbering_anchor())
+            .flatten()
+    }
+
+    /// The writer anchor that a log line of this Store records next to
+    /// [`Self::entity_parent_start_index`]: the [`Self::primary_invocation_anchor`] of code that
+    /// runs with an invocation ID, or of work of a closed invocation, which keeps that
+    /// invocation's numbering ([`Self::numbering_root`]) whichever entry the loop focuses. Other
+    /// code, such as a snapshot hook or agent-level work, records none, although its entry keeps
+    /// the start index of the invocation before it.
+    pub(crate) fn log_invocation_anchor(&self) -> Option<OplogIndex> {
+        let closed_writer = self
+            .state
+            .invocations
+            .closed_numbering(self.attribution.resolve())
+            .is_some();
+        (closed_writer || self.current_invocation_id().is_some())
+            .then(|| self.primary_invocation_anchor())
+            .flatten()
     }
 
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {

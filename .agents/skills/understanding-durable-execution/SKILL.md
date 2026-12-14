@@ -2893,7 +2893,7 @@ source agent as immediate. A unit test (`only_entry_points_build_an_anonymous_ca
 `worker/invocation.rs`. These callers serve an existing-only card transfer, an invocation status
 lookup and a validation placeholder, respectively; none starts a constructor or guest invocation. The export functions take no
 `caller` parameter; the guest reads the caller from the host. Agent events (`StdOut`, `StdErr`, `Log`) carry the invocation UUID of the
-writing Store, including the constructor invocation ID for constructor output; component bootstrap and snapshot save/load output remain outside an invocation. `InvocationStarted`/`InvocationFinished` carry the key's `to_uuid()`.
+writing Store, including the constructor invocation ID for constructor output; component bootstrap and snapshot save/load output remain outside an invocation. The raw `Log` oplog entry records the writer as an oplog anchor, as a guest read does (`log_invocation_anchor`): an entity's output has its entity `Start` in `parent_start_index`, and other output of code with an invocation ID has in `invocation` the `AgentInvocationStarted` that its guest calls are numbered under (`numbering_anchor`). Background work of a closed invocation records the closed invocation, its writer, while it keeps the closed invocation's numbering, also when another invocation runs or none runs (`log_invocation_anchor` checks `closed_numbering` before the invocation ID of the entry that the loop focuses). The agent event of the same write carries the invocation ID of that entry, or none. A snapshot hook and agent-level work record no `invocation`, although their entry keeps the start index of the invocation before them. The public `Log` resolves the ID from the anchor (`PublicOplogAttributionResolver::log_invocation_id`): the parents of an entity `Start` lead to the `AgentInvocationStarted` of the agent invocation that called it. Output outside an invocation, and output of snapshot save and load, oplog processing or a manual update, has no ID. The resolution relies on the invariant that oplog retention never cuts an invocation; an anchor below the retained start gives no ID, as an entity parent below it gives the agent attribution. `InvocationStarted`/`InvocationFinished` carry the key's `to_uuid()`.
 
 ## Invocation attribution and per-invocation state
 
@@ -5103,6 +5103,28 @@ its divergence index outside the window, the batch also checks the grant for tha
 it. A failed batch, such as a refused one, leaves the resource as it was, also its component
 revision. A `get-oplog` resource that starts at index 0 starts at index 1, so its grant check covers the
 indexes it reads.
+A guest read reads one incarnation of its agent. The first successful batch, also an empty one,
+records the fingerprint of the agent in its response (`HostResponseGolemApiOplogChunk.fingerprint`),
+and `apply` keeps it in the resource, in a live run and in replay; replay of a completed batch
+resolves no agent. A later live batch fails with `agent-not-found` when the agent does not exist or
+is another incarnation: it checks before it reads the entries, and again after its reads, also
+when a read failed, because the oplog storage of an agent that was deleted and created again under
+the same ID has the same key. The reads include the status fold of the first batch, which gives
+the component revision at its start. When the agent is still the incarnation, the batch keeps its
+own error. A failed batch keeps the fingerprint. Tests:
+`tests/scan_budget.rs::a_guest_read_of_another_incarnation_is_not_found`,
+`a_guest_search_of_another_incarnation_is_not_found`,
+`a_guest_read_with_an_empty_first_batch_keeps_its_incarnation`,
+`a_first_guest_batch_whose_status_lookup_a_deletion_overtakes_is_not_found`,
+`a_first_guest_search_batch_whose_status_lookup_a_deletion_overtakes_is_not_found`, and the four
+`a_guest_{read,search}_batch_that_a_{recreation,deletion}_overtakes_is_not_found` tests.
+A guest `enrich-oplog-entries` keeps the fingerprint of the incarnation that its grant check
+authorized, in a live call and in the repair of an incomplete call. After its reads of the writers
+and owners outside its entries, also when a read failed, it fails with the not-found error of the
+guest reads (`OPLOG_AGENT_NOT_FOUND`) when the agent does not exist or is another incarnation,
+before it records the response, so a line does not name a writer of another incarnation. Replay of
+a completed call restores the recorded response. Tests:
+`tests/scan_budget.rs::an_enrichment_that_a_{recreation,deletion}_overtakes_is_not_found`.
 A guest batch that starts after index 1 takes the component revision at its start from the latest
 status of the agent, not from a scan of the entries before its start. A `Revert` entry records the
 revision that the agent runs the entries after it with (`restored_revision`, the revision of the

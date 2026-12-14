@@ -4373,6 +4373,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         }),
         PublicOplogEntry::Log(LogParams {
             timestamp: ts(),
+            invocation_id: Some(invocation_id()),
             level: LogLevel::Warn,
             context: "MARKER".into(),
             message: "MARKER".into(),
