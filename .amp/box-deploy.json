@@ -5,6 +5,13 @@
       "name": "golem-ci-status",
       "branch": "main",
       "root": ".github/main-validation/observer/dashboard"
+    },
+    "pr-dashboard": {
+      "on": "vigoo/golem-ci",
+      "name": "pr-dashboard",
+      "branch": "pr-dashboard-spike",
+      "root": "pr-dashboard",
+      "private": true
     }
   }
 }
