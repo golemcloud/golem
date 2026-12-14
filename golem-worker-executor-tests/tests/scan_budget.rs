@@ -1784,7 +1784,7 @@ async fn overtaken_enrichment(
         let executor = test.executor.clone();
         let component = test.component.clone();
         let reader = test.reader.clone();
-        let target = test.target_id.agent_id.clone();
+        let target = test.target_id.agent_id;
         async move {
             executor
                 .invoke_and_await_typed::<Result<Option<String>, String>>(
