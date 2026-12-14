@@ -9,6 +9,22 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         // The invocation callback may have committed its outcome while this stop was being
         // established. Only an invocation still running or retrying needs another failure record.
         let status = self.parent.get_last_known_status().await;
+        // An interrupt can stop an idle agent after this loop took a pending invocation but
+        // before its `AgentInvocationStarted`. The invocation stays pending; the `Interrupted`
+        // entry keeps it from running before a resume.
+        if status.status == AgentStatus::Idle
+            && matches!(kind, InterruptKind::Interrupt(_))
+            && !status.pending_invocations.is_empty()
+        {
+            if let Err(error) = self
+                .parent
+                .add_and_commit_oplog(OplogEntry::interrupted())
+                .await
+            {
+                self.parent.terminal_write_failed(error).await;
+            }
+            return;
+        }
         if !matches!(status.status, AgentStatus::Running | AgentStatus::Retrying) {
             return;
         }

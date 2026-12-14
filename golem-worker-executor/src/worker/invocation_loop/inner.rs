@@ -409,6 +409,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         &mut self,
         pending_invocation: PendingInvocationRef,
     ) -> CommandOutcome {
+        self.durable_invocation_taken.store(true, Ordering::Release);
         let idempotency_key = pending_invocation.idempotency_key();
         let origin = match idempotency_key {
             Some(idempotency_key) => self
@@ -434,6 +435,8 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         {
             Ok(invocation) => invocation,
             Err(error) => {
+                self.durable_invocation_taken
+                    .store(false, Ordering::Release);
                 warn!(
                     agent_id = %self.owned_agent_id.agent_id,
                     "Failed to hydrate pending invocation from oplog: {error}"
@@ -482,6 +485,9 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         }
         .instrument(pickup_span)
         .await;
+        // The completion hooks below run for an agent that is idle again.
+        self.durable_invocation_taken
+            .store(false, Ordering::Release);
 
         match outcome {
             CommandOutcome::Continue => {

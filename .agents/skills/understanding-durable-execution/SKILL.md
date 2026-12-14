@@ -2338,6 +2338,19 @@ Only a status of `Running`, `Suspended` or `Retrying` lets the interrupt through
 invocation loop records the request after the start as at the end of any generation
 (`InvocationLoop::record_retry_interrupt_failure`). A lost shard writes nothing, and the new owner
 runs the attempt again. The trap path is the same for all three purposes.
+An idle status does not ignore an interrupt when the agent has work that the status does not show
+yet: pending invocations, or a durable invocation the inner loop took before its
+`AgentInvocationStarted` is committed (`RunningWorker::durable_invocation_taken`, set from the
+selection of the invocation until its execution returns, before the completion hooks,
+`Worker::has_taken_durable_invocation`).
+A cancellation in that window removes the invocation from the pending invocations but does not stop
+the loop, so only the flag shows the work. The interrupt then goes through as for `Running`. Taken
+after `Started`, it reaches the guest at its next epoch check and the invocation ends `Interrupted`.
+Taken before, the loop stops without starting it. Whichever side claims the terminal stop writes
+`Interrupted` for an idle agent with pending invocations, so they do not run before a resume: the
+loop in `record_retry_interrupt_failure`, or `commit_pending_terminal_stop` for an agent stopped
+without a loop, such as one waiting for its permit
+(`tests/api/interruption/lifecycle/windows/pickup.rs`).
 The purpose is `None` again when the replay finishes. No retry counter exists. Once
 `S` is selected, an attempt never tries another record or a full replay. On success the fold sets
 `authoritative_snapshot` to `{ S, SnapshotAssistedAutomatic { filesystem_snapshot } }` and

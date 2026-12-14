@@ -275,6 +275,8 @@ impl RunningWorker {
         let owned_agent_id_clone = owned_agent_id.clone();
         let waiting_for_command = Arc::new(AtomicBool::new(false));
         let waiting_for_command_clone = waiting_for_command.clone();
+        let durable_invocation_taken = Arc::new(AtomicBool::new(false));
+        let durable_invocation_taken_clone = durable_invocation_taken.clone();
         let concurrent_agent_permit_held = Arc::new(AtomicBool::new(true));
         let concurrent_agent_permit_held_clone = Arc::clone(&concurrent_agent_permit_held);
         let filesystem_activity = Arc::new(StdMutex::new(None));
@@ -303,6 +305,7 @@ impl RunningWorker {
                 owned_agent_id_clone,
                 parent,
                 waiting_for_command_clone,
+                durable_invocation_taken_clone,
                 interrupts_clone,
                 oom_retry_count,
                 concurrent_agent_permit,
@@ -352,6 +355,7 @@ impl RunningWorker {
             sender,
             queue,
             waiting_for_command,
+            durable_invocation_taken,
             concurrent_agent_permit_held,
             filesystem_activity,
             filesystem_snapshot_slot,
@@ -372,6 +376,7 @@ impl RunningWorker {
         owned_agent_id: OwnedAgentId,
         parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
         waiting_for_command: Arc<AtomicBool>,
+        durable_invocation_taken: Arc<AtomicBool>,
         interrupts: Arc<Interrupts>,
         oom_retry_count: u32,
         concurrent_agent_permit: crate::services::active_agents::ConcurrentAgentPermit,
@@ -390,6 +395,7 @@ impl RunningWorker {
             owned_agent_id,
             parent,
             waiting_for_command,
+            durable_invocation_taken,
             interrupts,
             oom_retry_count,
             permit_state: ConcurrentAgentPermitState::new(

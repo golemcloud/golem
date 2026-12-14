@@ -913,6 +913,9 @@ struct RunningWorker {
     sender: UnboundedSender<WorkerCommand>,
     queue: Arc<RwLock<VecDeque<QueuedWorkerInvocation>>>,
     waiting_for_command: Arc<AtomicBool>,
+    /// Set while the invocation loop holds a durable invocation it took before its
+    /// `AgentInvocationStarted` and its execution.
+    durable_invocation_taken: Arc<AtomicBool>,
     concurrent_agent_permit_held: Arc<AtomicBool>,
     filesystem_activity: Arc<StdMutex<Option<ResidentFilesystemActivity>>>,
     /// The filesystem snapshots of the generation that runs.

@@ -53,20 +53,30 @@ enum UpdateDecision {
     QueueAndRestart,
 }
 
-fn interrupt_decision(status: &AgentStatus, recover_immediately: bool) -> InterruptDecision {
+/// `has_work` is whether an `Idle` agent has work that its status does not show yet: pending
+/// invocations, or one the invocation loop has taken before its `AgentInvocationStarted` entry.
+fn interrupt_decision(
+    status: &AgentStatus,
+    has_work: bool,
+    recover_immediately: bool,
+) -> InterruptDecision {
     match status {
-        AgentStatus::Exited
+        AgentStatus::Idle if !has_work => InterruptDecision::Ignore,
+        AgentStatus::Exited | AgentStatus::Failed | AgentStatus::Interrupted => {
+            InterruptDecision::Ignore
+        }
+        AgentStatus::Running
+        | AgentStatus::Suspended
+        | AgentStatus::Retrying
         | AgentStatus::Idle
-        | AgentStatus::Failed
-        | AgentStatus::Interrupted => InterruptDecision::Ignore,
-        AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying
             if recover_immediately =>
         {
             InterruptDecision::Restart
         }
-        AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying => {
-            InterruptDecision::Interrupt
-        }
+        AgentStatus::Running
+        | AgentStatus::Suspended
+        | AgentStatus::Retrying
+        | AgentStatus::Idle => InterruptDecision::Interrupt,
     }
 }
 
@@ -185,7 +195,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         let metadata = worker.get_latest_worker_metadata().await;
 
-        let decision = interrupt_decision(&metadata.last_known_status.status, recover_immediately);
+        // The status says `Idle` until the invocation loop commits the `AgentInvocationStarted`
+        // of the invocation it took, and a cancellation in between also removes it from the
+        // pending invocations. Only the loop's flag still shows that it holds the invocation. A
+        // start that replays the history of an idle agent without pending invocations is not
+        // such work and stays ignored.
+        let idle_with_work = metadata.last_known_status.status == AgentStatus::Idle
+            && (!metadata.last_known_status.pending_invocations.is_empty()
+                || worker.has_taken_durable_invocation().await);
+        let decision = interrupt_decision(
+            &metadata.last_known_status.status,
+            idle_with_work,
+            recover_immediately,
+        );
         if decision == InterruptDecision::Ignore {
             match metadata.last_known_status.status {
                 AgentStatus::Exited => warn!("Attempted interrupting worker which already exited"),
@@ -202,6 +224,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if decision == InterruptDecision::Interrupt {
             match metadata.last_known_status.status {
                 AgentStatus::Suspended => debug!("Marking suspended worker as interrupted"),
+                AgentStatus::Idle => debug!("Interrupting idle worker with work in progress"),
                 AgentStatus::Retrying => {
                     debug!("Marking worker scheduled to be retried as interrupted")
                 }
@@ -656,8 +679,22 @@ mod tests {
         for ((status, expected), expected_recovering) in
             STATUSES.iter().zip(expected).zip(expected_recovering)
         {
-            assert_eq!(interrupt_decision(status, false), expected);
-            assert_eq!(interrupt_decision(status, true), expected_recovering);
+            assert_eq!(interrupt_decision(status, false, false), expected);
+            assert_eq!(interrupt_decision(status, false, true), expected_recovering);
+        }
+
+        // Work in progress changes only the decision for an idle status.
+        for status in STATUSES {
+            let (expected, expected_recovering) = if status == AgentStatus::Idle {
+                (InterruptDecision::Interrupt, InterruptDecision::Restart)
+            } else {
+                (
+                    interrupt_decision(&status, false, false),
+                    interrupt_decision(&status, false, true),
+                )
+            };
+            assert_eq!(interrupt_decision(&status, true, false), expected);
+            assert_eq!(interrupt_decision(&status, true, true), expected_recovering);
         }
     }
 
