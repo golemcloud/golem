@@ -22,6 +22,8 @@ Environment variable templates always produce strings. For example, `batchLimit:
 
 The CLI includes the config declaration when it uploads a processor component. If you upload processor Wasm through the REST API, include `oplogProcessorConfig` in the upload metadata, even for a processor with no fields. The registry validates the declaration without running the uploaded component.
 
+The registry limits the serialized declaration to 256 KiB and counts up to 4,096 expanded type nodes. CLI discovery also counts expanded default-value nodes against its 4,096-node budget before it constructs the declaration. A large list or record default can therefore exceed the CLI discovery limit even if the declaration fits the registry limits for a direct upload.
+
 If you call the REST API directly, encode each `parameters` value as JSON inside the string. For example, `{"endpoint":"\"https://collector.example\"","settings":"{\"batchLimit\":12}"}` supplies a string and an object. Use `"null"` for an absent optional value and `"\"null\""` for the literal string `null`.
 
 The public oplog uses the same encoding in `PluginInstallationDescription.parameters`. JSON-decode each map value to recover the original value. For example, a map value such as `"\"audit\""` in JSON decodes to the string `audit` after you parse the oplog entry and then parse the map value.
