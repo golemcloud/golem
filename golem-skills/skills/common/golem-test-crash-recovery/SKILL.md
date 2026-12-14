@@ -23,8 +23,10 @@ Simulating a crash asks for interactive confirmation; pass `--yes` (`-Y`) when r
 
 ### What Happens
 
-1. The agent's execution is interrupted (simulating a process crash)
-2. A durable agent immediately begins recovery by replaying its operation log
+A simulated crash acts only on an agent that is running, suspended or retrying. For an idle, interrupted, failed or exited agent, the command succeeds but changes nothing, and the oplog gets no `SIMULATED CRASH` entry.
+
+1. The agent's execution is interrupted (simulating a process crash), and the oplog records a `SIMULATED CRASH` entry
+2. A durable agent begins recovery by replaying its operation log. A suspended agent that is not loaded recovers only at its next wakeup, for example when its sleep or its promise completes
 3. Once recovery completes, the durable agent resumes normal operation
 
 For an ephemeral agent, the invocation that it runs fails instead, because an ephemeral agent cannot restart in process.
@@ -44,9 +46,11 @@ Simulate a crash on an agent:
 golem agent simulate-crash <AGENT_ID> --yes
 ```
 
-Typical test workflow — invoke a method, simulate a crash, then verify state is preserved:
+Typical test workflow — start a long-running invocation, crash the agent while it runs, then verify that it recovered and kept its state. A crash after the method finished would hit an idle agent and change nothing:
 ```shell
-golem agent invoke <AGENT_ID> <METHOD> [ARGS]
+golem agent invoke --trigger <AGENT_ID> <LONG_RUNNING_METHOD> [ARGS]
+golem agent get <AGENT_ID>                     # repeat until the status is Running
 golem agent simulate-crash <AGENT_ID> --yes
-golem agent invoke <AGENT_ID> <GETTER_METHOD>
+golem agent oplog <AGENT_ID>                   # check for a SIMULATED CRASH entry
+golem agent invoke <AGENT_ID> <GETTER_METHOD>  # once the long-running method finished
 ```
