@@ -27,6 +27,9 @@ export const AppConfig = Schema.Struct({
   repositories: Schema.Array(Repository),
   // Linear projects that count as Golem 2 tracks but are not on the work schedule, by name.
   extraProjects: Schema.Record(Schema.String, Schema.Int),
-  reviewRules: Schema.Array(ReviewRule)
+  reviewRules: Schema.Array(ReviewRule),
+  // The GitHub login of the person whose Amp key (AMP_JOB_API_KEY) runs the note jobs. The jobs'
+  // threads are private to that person, so only they see links to them.
+  ampKeyOwner: Schema.optional(Schema.String)
 })
 export type AppConfig = typeof AppConfig.Type

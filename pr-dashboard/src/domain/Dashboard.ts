@@ -1,6 +1,6 @@
 import { Schema } from "effect"
 import { ReviewRule } from "./Config.ts"
-import { RowNotes } from "./Notes.ts"
+import { RowNotes, withoutThreads } from "./Notes.ts"
 
 export const Action = Schema.Literals([
   "merge",
@@ -155,3 +155,15 @@ export const Dashboard = Schema.Struct({
   rows: Schema.Array(Row)
 })
 export type Dashboard = typeof Dashboard.Type
+
+// The dashboard as one viewer may see it: links to the note jobs' Amp threads only for the owner
+// of the Amp key that runs them, because those threads are private to that person. The IDs are
+// removed from the data, not only hidden on the page.
+export const forViewer = (
+  d: Dashboard,
+  viewer: string | null,
+  keyOwner: string | undefined
+): Dashboard =>
+  viewer !== null && viewer === keyOwner
+    ? d
+    : { ...d, rows: d.rows.map((r) => ({ ...r, notes: withoutThreads(r.notes) })) }

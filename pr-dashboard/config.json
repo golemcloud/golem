@@ -1,5 +1,6 @@
 {
   "org": "golemcloud",
+  "ampKeyOwner": "vigoo",
   "linearTeam": "GOL",
   "repositories": [
     { "name": "golem", "maintenanceBranches": ["1.6.x"] },

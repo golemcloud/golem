@@ -2,6 +2,7 @@ import { Context, Effect, Layer, Schema } from "effect"
 import { McpProtocol, McpServer, Tool, Toolkit } from "effect/ai"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { Tokens } from "../auth/Tokens.ts"
+import { forViewer } from "../domain/Dashboard.ts"
 import { Store } from "../store/Store.ts"
 import { AppConfigRef } from "../sync/Sync.ts"
 import {
@@ -53,7 +54,8 @@ const GetPr = Tool.make("get_pr", {
     "'golem#123', '#123', '123' (golem) or the GitHub URL.",
   parameters: Schema.Struct({ pr: Schema.String }),
   success: PrDetail,
-  failure: ToolProblem
+  failure: ToolProblem,
+  dependencies: [Caller]
 }).annotate(Tool.Readonly, true)
   .annotate(Tool.Idempotent, true)
   .annotate(Tool.OpenWorld, false)
@@ -75,6 +77,7 @@ export const DashboardTools = Toolkit.make(GetOrder, GetPr, MyWork)
 
 const ToolHandlers = DashboardTools.toLayer(Effect.gen(function*() {
   const store = yield* Store
+  const config = yield* AppConfigRef
   const dashboard = store.dashboard.pipe(
     Effect.mapError((e) => new ToolProblem({ message: e.reason })),
     Effect.filterOrFail(
@@ -84,12 +87,16 @@ const ToolHandlers = DashboardTools.toLayer(Effect.gen(function*() {
   )
   return {
     get_order: (query) => Effect.map(dashboard, (d) => order(d, query)),
+    // Only get_pr returns notes, so only it removes the thread IDs the caller cannot open.
     get_pr: ({ pr }) =>
-      Effect.flatMap(dashboard, (d) => {
+      Effect.gen(function*() {
+        const caller = yield* Caller
+        const d = forViewer(yield* dashboard, caller.login, config.ampKeyOwner)
         const row = findRow(d, pr)
-        return row === null
-          ? Effect.fail(new ToolProblem({ message: `${pr} is not an open PR on the dashboard.` }))
-          : Effect.succeed(detail(d, row))
+        if (row === null) {
+          return yield* new ToolProblem({ message: `${pr} is not an open PR on the dashboard.` })
+        }
+        return detail(d, row)
       }),
     my_work: ({ person }) =>
       Effect.gen(function*() {

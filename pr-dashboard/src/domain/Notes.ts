@@ -43,3 +43,11 @@ export const RowNotes = Schema.Struct({
   linked: Schema.Array(Schema.String)
 })
 export type RowNotes = typeof RowNotes.Type
+
+// The notes without their Amp thread IDs, for a viewer who cannot open those threads.
+export const withoutThreads = (n: RowNotes): RowNotes => ({
+  ...n,
+  summary: n.summary === null ? null : { ...n.summary, thread: "" },
+  threads: n.threads === null ? null : { ...n.threads, thread: "" },
+  suggestionsThread: null
+})

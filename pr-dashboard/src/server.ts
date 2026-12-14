@@ -15,7 +15,7 @@ import { GitHubApp } from "./auth/GitHubApp.ts"
 import { Sessions } from "./auth/Session.ts"
 import { Tokens } from "./auth/Tokens.ts"
 import { AppConfig } from "./domain/Config.ts"
-import { Dashboard } from "./domain/Dashboard.ts"
+import { Dashboard, forViewer } from "./domain/Dashboard.ts"
 import { Enricher } from "./enrich/Enricher.ts"
 import { McpRoutes } from "./mcp/Mcp.ts"
 import { Notifier } from "./notify/Slack.ts"
@@ -81,11 +81,12 @@ const PageRoutes = HttpRouter.use(Effect.fn(function*(router) {
     "GET",
     "/api/dashboard",
     Effect.gen(function*() {
-      if ((yield* viewer) === null) return HttpServerResponse.text("sign in first", { status: 401 })
+      const who = yield* viewer
+      if (who === null) return HttpServerResponse.text("sign in first", { status: 401 })
       const d = yield* store.dashboard
       return d === null
         ? HttpServerResponse.text("not computed yet", { status: 503 })
-        : yield* dashboardJson(d)
+        : yield* dashboardJson(forViewer(d, who, config.ampKeyOwner))
     }).pipe(
       Effect.catch((e) => Effect.succeed(HttpServerResponse.text(String(e), { status: 500 })))
     )
