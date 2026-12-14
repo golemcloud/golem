@@ -19,16 +19,14 @@ export class AppConfigRef
 {}
 
 // Stable JSON: object keys sorted, so equal inputs always hash the same.
-const stable = (value: unknown): string =>
-  Array.isArray(value)
-    ? `[${value.map(stable).join(",")}]`
-    : value !== null && typeof value === "object"
-    ? `{${
-      Object.keys(value).sort().map((k) =>
-        `${JSON.stringify(k)}:${stable((value as Record<string, unknown>)[k])}`
-      ).join(",")
-    }}`
-    : JSON.stringify(value)
+const stable = (value: unknown): string => {
+  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`
+  if (value === null || typeof value !== "object") return JSON.stringify(value)
+  const entries = Object.keys(value).sort().map((k) =>
+    `${JSON.stringify(k)}:${stable((value as Record<string, unknown>)[k])}`
+  )
+  return `{${entries.join(",")}}`
+}
 
 const LINEAR_EVERY_MS = 60 * 60 * 1000
 const PLANNING_EVERY_MS = 6 * 60 * 60 * 1000

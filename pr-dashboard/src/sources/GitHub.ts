@@ -57,6 +57,33 @@ const detailsQuery =
   comments(first:100){nodes{author{login} createdAt}}
 } } }`
 
+// Runs a GraphQL query and fails with the response's errors, if it has any.
+const graphqlClient =
+  (client: HttpClient.HttpClient) =>
+  <
+    A extends {
+      readonly errors?: ReadonlyArray<{ readonly message: string }> | undefined
+      readonly data: unknown
+    }
+  >(
+    schema: Schema.Codec<A, unknown>,
+    query: string,
+    variables: Record<string, unknown>
+  ): Effect.Effect<A["data"], GitHubError> =>
+    HttpClientRequest.post("/graphql").pipe(
+      HttpClientRequest.bodyJsonUnsafe({ query, variables }),
+      client.execute,
+      Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)),
+      Effect.mapError((cause) => new GitHubError({ reason: cause.message })),
+      Effect.flatMap((response) =>
+        response.errors !== undefined && response.errors.length > 0
+          ? Effect.fail(
+            new GitHubError({ reason: response.errors.map((e) => e.message).join("; ") })
+          )
+          : Effect.succeed(response.data)
+      )
+    )
+
 export class GitHub extends Context.Service<GitHub, {
   listOpen(repo: string): Effect.Effect<ReadonlyArray<OpenPr>, GitHubError>
   details(repo: string, number: number): Effect.Effect<PullRequestDetails, GitHubError>
@@ -79,29 +106,7 @@ export class GitHub extends Context.Service<GitHub, {
         HttpClient.filterStatusOk
       )
 
-      const graphql = <
-        A extends {
-          readonly errors?: ReadonlyArray<{ readonly message: string }> | undefined
-          readonly data: unknown
-        }
-      >(
-        schema: Schema.Codec<A, unknown>,
-        query: string,
-        variables: Record<string, unknown>
-      ): Effect.Effect<A["data"], GitHubError> =>
-        HttpClientRequest.post("/graphql").pipe(
-          HttpClientRequest.bodyJsonUnsafe({ query, variables }),
-          client.execute,
-          Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)),
-          Effect.mapError((cause) => new GitHubError({ reason: cause.message })),
-          Effect.flatMap((response) =>
-            response.errors !== undefined && response.errors.length > 0
-              ? Effect.fail(
-                new GitHubError({ reason: response.errors.map((e) => e.message).join("; ") })
-              )
-              : Effect.succeed(response.data)
-          )
-        )
+      const graphql = graphqlClient(client)
 
       const listOpen = Effect.fn("GitHub.listOpen")(function*(repo: string) {
         const out: Array<OpenPr> = []

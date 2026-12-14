@@ -58,7 +58,8 @@ export const prLabel = (d: Dashboard, k: string) => {
 export const ago = (now: string, t: string | null) => {
   if (t === null) return "—"
   const h = (Date.parse(now) - Date.parse(t.length === 13 ? `${t}:00:00Z` : t)) / 36e5
-  return h < 1 ? "now" : h < 48 ? `${Math.round(h)}h` : `${Math.round(h / 24)}d`
+  if (h < 1) return "now"
+  return h < 48 ? `${Math.round(h)}h` : `${Math.round(h / 24)}d`
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -142,10 +143,8 @@ export const emptyFilters: FieldFilters = {
   q: ""
 }
 
-const sizeOf = (r: Row) => {
-  const n = r.add + r.del
-  return n < 200 ? "S" : n < 1000 ? "M" : n < 5000 ? "L" : "XL"
-}
+const SIZES = [[200, "S"], [1000, "M"], [5000, "L"]] as const
+const sizeOf = (r: Row) => SIZES.find(([max]) => r.add + r.del < max)?.[1] ?? "XL"
 const peopleOn = (r: Row) =>
   new Set([
     ...r.reviewers.map((x) => x.who),
@@ -153,6 +152,13 @@ const peopleOn = (r: Row) =>
   ])
 const uniqSorted = (xs: Iterable<string>) =>
   [...new Set(xs)].filter((x) => x !== "").sort((a, b) => a.localeCompare(b))
+
+const LINEAR_TESTS: Record<string, (r: Row, mode: Mode) => boolean> = {
+  startable: (r) => r.readyCount > 0,
+  blocks: (r, mode) => r.m[mode].n > 0,
+  ticket: (r) => r.tickets.length > 0,
+  none: (r) => r.tickets.length === 0
+}
 
 type FieldKey = Exclude<keyof FieldFilters, "q">
 export const FIELDS = (
@@ -210,17 +216,7 @@ export const FIELDS = (
         ["ticket", "has a GOL ticket"],
         ["none", "no GOL ticket"]
       ],
-      (
-        r,
-        v,
-        mode
-      ) => (v === "startable"
-        ? r.readyCount > 0
-        : v === "blocks"
-        ? r.m[mode].n > 0
-        : v === "ticket"
-        ? r.tickets.length > 0
-        : r.tickets.length === 0)
+      (r, v, mode) => LINEAR_TESTS[v]?.(r, mode) ?? false
     ]
   ]
 }
