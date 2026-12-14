@@ -280,7 +280,7 @@ Process-local observations of how long an executor takes to release the resource
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `golem_ephemeral_promise_waiting` | gauge |  | Ephemeral agents currently waiting on promises |
+| `golem_ephemeral_promise_waiting` | gauge |  | Outstanding host waits on promises from ephemeral agents |
 | `golem_ephemeral_non_suspending_failure_total` | counter | `reason` | Ephemeral failures that replace suspension |
 | `golem_ephemeral_invocation_attempt_total` | counter | `disposition` | Ephemeral invocation attempts by freshness disposition |
 | `golem_ephemeral_known_fresh_validation_failure_total` | counter |  | Rejected KnownFresh invocation requests |
