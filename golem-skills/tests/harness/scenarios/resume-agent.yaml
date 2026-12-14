@@ -9,13 +9,7 @@ steps:
 
   - id: "warmup"
     invoke_json:
-      agent:
-        effect: 'Counter("c1")'
-        rust: 'CounterAgent("c1")'
-        ts: 'CounterAgent("c1")'
-        scala: 'CounterAgent("c1")'
-        moonbit: 'CounterAgent("c1")'
-        go: 'CounterAgent("c1")'
+      agent: 'CounterAgent("c1")'
       method: "increment"
     expect:
       result_json:
@@ -23,13 +17,7 @@ steps:
           equals: 1
 
   - id: "resume-agent-via-prompt"
-    prompt:
-      effect: "Use the CLI to resume the Counter instance named `c1`."
-      rust: &resume-counter-agent 'Use the CLI to resume the CounterAgent instance named "c1".'
-      ts: *resume-counter-agent
-      scala: *resume-counter-agent
-      moonbit: *resume-counter-agent
-      go: *resume-counter-agent
+    prompt: 'Use the CLI to resume the CounterAgent instance named "c1".'
     expectedSkills:
       - "golem-resume-agent"
 
@@ -37,13 +25,7 @@ steps:
   - id: "verify-resume-in-oplog"
     shell:
       command: "golem"
-      args:
-        effect: ["agent", "oplog", "Counter(\"c1\")"]
-        rust: &oplog-counter-agent ["agent", "oplog", "CounterAgent(\"c1\")"]
-        ts: *oplog-counter-agent
-        scala: *oplog-counter-agent
-        moonbit: *oplog-counter-agent
-        go: *oplog-counter-agent
+      args: ["agent", "oplog", 'CounterAgent("c1")']
       cwd: "test-app"
     expect:
       exit_code: 0
@@ -51,13 +33,7 @@ steps:
 
   - id: "verify-state-kept"
     invoke_json:
-      agent:
-        effect: 'Counter("c1")'
-        rust: 'CounterAgent("c1")'
-        ts: 'CounterAgent("c1")'
-        scala: 'CounterAgent("c1")'
-        moonbit: 'CounterAgent("c1")'
-        go: 'CounterAgent("c1")'
+      agent: 'CounterAgent("c1")'
       method: "increment"
     expect:
       result_json:
@@ -67,13 +43,7 @@ steps:
   - id: "delete-agent"
     shell:
       command: "golem"
-      args:
-        effect: ["agent", "delete", "Counter(\"c1\")", "--yes"]
-        rust: &delete-counter-agent ["agent", "delete", "CounterAgent(\"c1\")", "--yes"]
-        ts: *delete-counter-agent
-        scala: *delete-counter-agent
-        moonbit: *delete-counter-agent
-        go: *delete-counter-agent
+      args: ["agent", "delete", 'CounterAgent("c1")', "--yes"]
       cwd: "test-app"
     expect:
       exit_code: 0
