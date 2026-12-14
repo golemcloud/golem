@@ -1561,6 +1561,39 @@ async fn a_cursor_of_one_alignment_is_refused_by_the_other() {
     }
 }
 
+/// The text output tells how to read the next page with the alignment of its cursor, as a
+/// cursor goes on only with that alignment.
+#[test]
+async fn the_text_output_reads_the_next_page_with_the_alignment_of_the_cursor() {
+    use crate::model::oplog_diff::DiffPageView;
+    use crate::model::text_format::TextOutput;
+    let oplog = items(&["x", "y", "z"]);
+    for alignment in [DiffAlignment::Entry, DiffAlignment::Call] {
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
+        let (a, b) = (agent_operand(1), agent_operand(2));
+        let page = diff_page(&mut oplogs, &a, &b, alignment, None, 1)
+            .await
+            .unwrap();
+        let cursor = page.cursor.clone().expect("the agents have items after the page");
+
+        let capture = crate::log::OutputCapture::new();
+        capture.start_call(tokio_util::sync::CancellationToken::new());
+        DiffPageView::from(page).log();
+        let stdout = String::from_utf8(capture.take().0).unwrap();
+        drop(capture);
+
+        let next = stdout
+            .lines()
+            .find(|line| line.starts_with("Next page:"))
+            .unwrap_or_else(|| panic!("no next page in {stdout}"));
+        assert!(
+            next.starts_with(&format!("Next page: --align {alignment} --cursor "))
+                && next.contains(&cursor.to_string()),
+            "{next}"
+        );
+    }
+}
+
 /// The common part and every pair of a diff.
 fn result(pages: &[ReadPage]) -> (u64, Vec<DiffPair>) {
     let common = pages.last().unwrap().page.common;

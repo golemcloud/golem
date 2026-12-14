@@ -410,8 +410,8 @@ pub const AGENT_DIFF: &str = "Examples:
   # Find where the recorded histories first differ, entry by entry
   golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --align entry
 
-  # Show the next page, with the cursor of the previous one
-  golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --cursor '<cursor-of-previous-page>'
+  # Show the next page, with the cursor and the alignment of the previous one
+  golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --align entry --cursor '<cursor-of-previous-page>'
 
   # Read one page as one `agent.diff` document
   golem-cli --format json agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")'";
@@ -462,8 +462,8 @@ pub const INVOCATION_DIFF: &str = "Examples:
   # Find where the recorded histories first differ, entry by entry
   golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --align entry
 
-  # Show the next page, with the cursor of the previous one
-  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --cursor '<cursor-of-previous-page>'";
+  # Show the next page, with the cursor and the alignment of the previous one
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --align entry --cursor '<cursor-of-previous-page>'";
 
 pub const INVOCATION_CANCEL: &str = "Examples:
   # Cancel a still-pending invocation by its idempotency key

@@ -71,7 +71,8 @@ impl TextOutput for DiffPageView {
         if let Some(cursor) = &self.cursor {
             logln("");
             logln(format!(
-                "Next page: --cursor {}",
+                "Next page: --align {} --cursor {}",
+                self.alignment,
                 format_message_highlight(cursor)
             ));
         }
