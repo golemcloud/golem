@@ -1665,6 +1665,79 @@ async fn a_request_body_that_the_oplog_does_not_show_complete_is_not_compared() 
     }
 }
 
+/// The request body of the item of the first operand in the first pair of a diff of `a` and a
+/// `GET`, from `cursor` or from the start, as the output shows it.
+async fn body_against_get(
+    a: Vec<(OplogIndex, PublicOplogEntry)>,
+    cursor: Option<&str>,
+) -> serde_json::Value {
+    let send = "http::client::send";
+    let b = vec![start(1, send, "GET", None).1, send_end(2, 1, true).1];
+    let a = a.into_iter().map(|(_, entry)| entry).collect();
+    let mut oplogs = FakeOplogs::new(vec![(1, a), (2, b)]);
+    let cursor = cursor.map(|cursor| DiffCursor::from_str(cursor).unwrap());
+    let page = diff_page(
+        &mut oplogs,
+        &agent_operand(1),
+        &agent_operand(2),
+        DiffAlignment::Call,
+        cursor.as_ref(),
+        ONE_PAGE,
+    )
+    .await
+    .unwrap();
+    serde_json::to_value(&page.pairs).unwrap()[0]["a"]["requestBody"].clone()
+}
+
+/// A body whose frames do not fit is not compared: a frame that a cursor holds and that a page
+/// reads again belongs to the send and has the offset that the cursor saved, and a body holds
+/// at most 16 frames while it waits for the bytes before them.
+#[test]
+async fn a_request_body_whose_frames_do_not_fit_is_not_compared() {
+    let send = "http::client::send";
+    let end = || SerializableP3HttpRequestBodyFrame::End;
+    // The cursor holds the frame at 3 at offset 3, and the look-ahead goes on at 4.
+    let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
+    let cursor = format!("call.0.0.r.c4-0-~0-{state}--n-n-3@3.n.r.n.n");
+    let held = |frame: (OplogIndex, PublicOplogEntry)| {
+        vec![
+            start(1, send, "POST", None),
+            start(2, send, "PUT", None),
+            frame,
+            body_frame(4, 1, data(0, "abc")),
+            body_frame(5, 1, end()),
+            send_end(6, 1, true),
+            send_end(7, 2, true),
+        ]
+    };
+    let mut many = vec![start(1, send, "POST", None)];
+    for offset in 1..=17 {
+        many.push(body_frame(offset + 1, 1, data(offset, "x")));
+    }
+    many.extend([body_frame(19, 1, data(0, "y")), body_frame(20, 1, end())]);
+    many.push(send_end(21, 1, true));
+
+    let fits = body_against_get(held(body_frame(3, 1, data(3, "def"))), Some(&cursor)).await;
+    assert_eq!(
+        (&fits["compared"], &fits["length"]),
+        (&true.into(), &6.into()),
+        "{fits}"
+    );
+    for (name, body) in [
+        (
+            "a frame of another send",
+            body_against_get(held(body_frame(3, 2, data(3, "def"))), Some(&cursor)).await,
+        ),
+        (
+            "a frame at another offset",
+            body_against_get(held(body_frame(3, 1, data(4, "def"))), Some(&cursor)).await,
+        ),
+        ("17 frames that wait", body_against_get(many, None).await),
+    ] {
+        assert_eq!(body, serde_json::json!({ "compared": false }), "{name}");
+    }
+}
+
 /// SHA-256 hashes at most `u64::MAX / 8` bytes. A cursor whose body is longer is refused, and a
 /// body that a frame makes longer is not compared, so the output never computes its length in
 /// bits.
