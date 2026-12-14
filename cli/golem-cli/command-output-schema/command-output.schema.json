@@ -9029,10 +9029,11 @@
     },
     "ComponentDiffPayload": {
       "type": "object",
-      "required": ["wasmChanged", "packageMetadataChanged", "componentConfigChanged"],
+      "required": ["wasmChanged", "packageMetadataChanged", "oplogProcessorConfigChanged", "componentConfigChanged"],
       "properties": {
         "wasmChanged": { "type": "boolean" },
         "packageMetadataChanged": { "type": "boolean" },
+        "oplogProcessorConfigChanged": { "type": "boolean" },
         "agentTypeChanges": {
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/AgentTypeDiffMapValue" }

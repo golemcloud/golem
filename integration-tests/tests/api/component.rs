@@ -32,6 +32,7 @@ use golem_common::model::component::{
     PluginInstallationUpdate, PluginPriority, PluginUninstallation,
 };
 use golem_common::model::component_metadata::{AgentTypeProvisionConfig, ConfigBindingSource};
+use golem_common::model::diff::Hashable;
 use golem_common::model::environment::Environment;
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantCreation;
 use golem_common::model::plugin_registration::{
@@ -1478,7 +1479,7 @@ async fn processor_declaration_is_required_and_validated_on_upload(
                 oplog_processor_config: Some(invalid(SchemaType::secret(SecretSpec::default()))),
                 ..component_update(processor.revision)
             },
-            Some(wasm),
+            Some(wasm.clone()),
             None::<Vec<u8>>,
         )
         .await;
@@ -1489,7 +1490,7 @@ async fn processor_declaration_is_required_and_validated_on_upload(
         .update_component(
             &processor.id.0,
             &ComponentUpdate {
-                oplog_processor_config: Some(declaration),
+                oplog_processor_config: Some(declaration.clone()),
                 ..component_update(processor.revision)
             },
             None::<Vec<u8>>,
@@ -1497,6 +1498,40 @@ async fn processor_declaration_is_required_and_validated_on_upload(
         )
         .await;
     assert_api_error(&result, 400, error_code::COMPONENT_PROCESSING_ERROR);
+
+    let first_deployment = test.user.deploy_environment(test.env.id).await?;
+    let mut changed = declaration;
+    let callback = changed
+        .fields
+        .iter_mut()
+        .find(|field| field.path == ["callback-url"])
+        .expect("fixture declares callback-url");
+    callback.default_value = Some(SchemaValue::Option {
+        inner: Some(Box::new(SchemaValue::String(
+            "https://callback.example.invalid/".into(),
+        ))),
+    });
+    let updated = test
+        .client
+        .update_component(
+            &processor.id.0,
+            &ComponentUpdate {
+                oplog_processor_config: Some(changed),
+                ..component_update(processor.revision)
+            },
+            Some(wasm),
+            None::<Vec<u8>>,
+        )
+        .await?;
+    assert_eq!(processor.wasm_hash, updated.wasm_hash);
+    assert_ne!(processor.hash, updated.hash);
+    assert_eq!(processor.to_diffable()?.hash()?, processor.hash);
+    assert_eq!(updated.to_diffable()?.hash()?, updated.hash);
+    let second_deployment = test.user.deploy_environment(test.env.id).await?;
+    assert_ne!(
+        first_deployment.deployment_hash,
+        second_deployment.deployment_hash
+    );
     Ok(())
 }
 

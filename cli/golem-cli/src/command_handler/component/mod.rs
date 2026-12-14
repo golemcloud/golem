@@ -2506,6 +2506,7 @@ impl ComponentCommandHandler {
         let component = diff::Component {
             wasm_hash: component_binary_hash,
             package_metadata: properties.package_metadata.clone(),
+            oplog_processor_config: properties.oplog_processor_config.clone(),
             agent_types: properties
                 .agent_types
                 .iter()

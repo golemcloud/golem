@@ -2034,6 +2034,7 @@ fn sample_deployment_diff_with_secret_updates() -> golem_common::model::diff::De
             component_config: golem_common::model::diff::ComponentConfig::default().into(),
             wasm_hash,
             package_metadata: None,
+            oplog_processor_config: None,
             agent_types: BTreeMap::new(),
             agent_type_provision_configs: BTreeMap::from_iter([(
                 "agent".to_string(),
@@ -2052,6 +2053,7 @@ fn sample_deployment_diff_with_secret_updates() -> golem_common::model::diff::De
             component_config: golem_common::model::diff::ComponentConfig::default().into(),
             wasm_hash,
             package_metadata: None,
+            oplog_processor_config: None,
             agent_types: BTreeMap::new(),
             agent_type_provision_configs: BTreeMap::from_iter([(
                 "agent".to_string(),
@@ -8054,6 +8056,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                     .into(),
                     wasm_hash: current_component_hash,
                     package_metadata: None,
+                    oplog_processor_config: None,
                     agent_types: BTreeMap::from_iter([(
                         "agent".to_string(),
                         golem_common::model::diff::HashOf::form_value(sample_agent_type_schema(
@@ -8105,6 +8108,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                         layer_digest: format!("sha256:{}", "34".repeat(32)),
                         tool_guest_names: BTreeMap::new(),
                     }),
+                    oplog_processor_config: None,
                     agent_types: BTreeMap::from_iter([
                         (
                             "agent".to_string(),

@@ -1651,6 +1651,9 @@ impl TextOutput for DeploymentDiff {
                             if diff.package_metadata_changed {
                                 logln("    - package metadata");
                             }
+                            if diff.oplog_processor_config_changed {
+                                logln("    - oplog processor config declaration");
+                            }
                             if !diff.agent_type_changes.is_empty() {
                                 logln("    - agent type declarations");
                                 for (agent_type, change) in &diff.agent_type_changes {

@@ -495,9 +495,9 @@ impl<'a> ComponentStager<'a> {
     }
 
     pub async fn open_wasm_if_changed(&self) -> anyhow::Result<Option<File>> {
-        let package_metadata_changed =
-            matches!(&self.diff, ComponentDiff::Diff { diff } if diff.package_metadata_changed);
-        if self.diff.wasm_changed() || package_metadata_changed {
+        let upload_metadata_changed = matches!(&self.diff, ComponentDiff::Diff { diff }
+            if diff.package_metadata_changed || diff.oplog_processor_config_changed);
+        if self.diff.wasm_changed() || upload_metadata_changed {
             Ok(Some(self.open_wasm().await?))
         } else {
             Ok(None)
@@ -1957,6 +1957,7 @@ mod tests {
         let mut change = diff::ComponentDiff {
             wasm_changed: false,
             package_metadata_changed: true,
+            oplog_processor_config_changed: false,
             agent_type_changes: BTreeMap::new(),
             component_config_changed: true,
             agent_type_provision_config_changes: BTreeMap::new(),
@@ -1985,6 +1986,24 @@ mod tests {
         change.wasm_changed = false;
         change.package_metadata_changed = false;
         change.component_config_changed = false;
+        change.oplog_processor_config_changed = true;
+        let wrapped = diff::DiffForHashOf::ValueDiff {
+            diff: change.clone(),
+        };
+        let size =
+            ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
+                .upload_size(&file_sizes)
+                .await?
+                .unwrap();
+        assert_eq!(
+            size,
+            ComponentUploadSize {
+                wasm_bytes: 137,
+                file_bytes: 0
+            }
+        );
+
+        change.oplog_processor_config_changed = false;
         for (file_change, expected_bytes) in [
             (diff::BTreeMapDiffValue::Create, 19),
             (
@@ -2401,6 +2420,7 @@ mod tests {
             diff: diff::ComponentDiff {
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 component_config_changed: false,
                 agent_type_provision_config_changes: BTreeMap::new(),
@@ -2465,6 +2485,7 @@ mod tests {
                 component_config_changed: false,
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 agent_type_provision_config_changes: BTreeMap::new(),
                 tool_deployment_config_changes: BTreeMap::new(),
@@ -2485,6 +2506,7 @@ mod tests {
                 component_config_changed: false,
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::from([(
                     "Counter".to_string(),
                     diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::HashDiff {
@@ -2511,6 +2533,7 @@ mod tests {
                 component_config_changed: true,
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 agent_type_provision_config_changes: BTreeMap::new(),
                 tool_deployment_config_changes: BTreeMap::new(),
@@ -2531,6 +2554,7 @@ mod tests {
                 component_config_changed: false,
                 wasm_changed: true,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 agent_type_provision_config_changes: BTreeMap::new(),
                 tool_deployment_config_changes: BTreeMap::new(),
@@ -2550,6 +2574,7 @@ mod tests {
                 component_config_changed: false,
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 agent_type_provision_config_changes: BTreeMap::new(),
                 tool_deployment_config_changes: BTreeMap::from([(
@@ -2572,6 +2597,7 @@ mod tests {
                 component_config_changed: false,
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 agent_type_provision_config_changes: BTreeMap::new(),
                 tool_deployment_config_changes: BTreeMap::from([(
