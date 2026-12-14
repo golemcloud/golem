@@ -43,8 +43,4 @@ trait BaseAgent {
   final def agentType: String = BaseAgentPlatform.agentType
 
   final def agentName: String = BaseAgentPlatform.agentName
-
-  final def actorId: String   = agentId
-  final def actorType: String = agentType
-  final def actorName: String = agentName
 }

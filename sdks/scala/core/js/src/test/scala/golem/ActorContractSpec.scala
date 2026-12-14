@@ -49,6 +49,47 @@ object ActorContractSpec extends ZIOSpecDefault {
   }
 
   def spec = suite("ActorContractSpec")(
+    test("actor accessors require an explicit extension import and preserve base type identity") {
+      summon[BaseActor =:= BaseAgent]
+      val errors = scala.compiletime.testing.typeCheckErrors("""
+        import golem.{BaseActor, BaseAgent}
+        import golem.ActorSyntax.*
+        def accessors(actor: BaseActor): (String, String, String) =
+          (actor.actorId, actor.actorType, actor.actorName)
+        def originalAccessors(agent: BaseAgent): (String, String, String) =
+          (agent.actorId, agent.actorType, agent.actorName)
+      """)
+      val withoutImport = scala.compiletime.testing.typeCheckErrors("""
+        def accessor(agent: golem.BaseAgent): String = agent.actorId
+      """)
+      assertTrue(errors.isEmpty, withoutImport.nonEmpty)
+    },
+    test("existing user agent members take precedence over imported actor accessors") {
+      val errors: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors("""
+        import golem.*
+        import golem.ActorSyntax.*
+        object UserMembers {
+          @agentDefinition("user-members")
+          trait Definition extends BaseAgent {
+            class Id()
+            def actorId(): Int
+            def actorType(): Boolean
+            def actorName(): List[String]
+          }
+          @agentImplementation final class Impl extends Definition {
+            def actorId(): Int = 42
+            def actorType(): Boolean = true
+            def actorName(): List[String] = List("user-name")
+          }
+          val definition: AgentDefinition[Definition] = AgentImplementation.registerClass[Definition, Impl]
+          val user = new Impl
+          val id: Int = user.actorId()
+          val kind: Boolean = user.actorType()
+          val name: List[String] = user.actorName()
+        }
+      """)
+      assertTrue(errors.isEmpty)
+    },
     test("function runtime package imports preserve public types and companion identity") {
       summon[JsFunctionInputStream =:= golem.runtime.tool.JsToolInputStream]
       summon[JsFunctionOutputStream =:= golem.runtime.tool.JsToolOutputStream]
