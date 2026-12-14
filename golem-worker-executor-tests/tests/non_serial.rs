@@ -4055,7 +4055,8 @@ async fn a_task_resumed_after_its_invocation_settled_keeps_its_caller_after_the_
 /// Bob's call settles while a task that it woke keeps the agent busy, so the executor ends Bob's
 /// call only when the next call runs. Carol's call starts in that moment, with a scope card. The
 /// late end of Bob's call must not touch Carol's invocation: Carol's code reads Carol, its own
-/// invocation ID, and its scope card.
+/// invocation ID, and its scope card. The woken task waits on a promise that the test completes
+/// only after Carol's call returned.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -4066,7 +4067,19 @@ async fn the_late_end_of_a_settled_invocation_keeps_the_caller_of_a_newer_invoca
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    // A wait on a promise can suspend the agent, and a suspension ends Bob's call on another
+    // path. The first suspension check comes after the test's timeout.
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.suspend.wait_suspend_grace = Duration::from_secs(600);
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
     // The wallet lists a lent scope card only to an agent that may inspect cards.
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_rust)
@@ -4080,20 +4093,24 @@ async fn the_late_end_of_a_settled_invocation_keeps_the_caller_of_a_newer_invoca
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
     let cast = Cast::new(&agent_id.agent_id);
     let (probe, probe_id) = start_probe(&executor, &component, &context, "probe").await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
-    // Alice's call leaves a task that, once woken, keeps the agent busy for 3 s on a timer.
+    // Alice's call leaves a task that, once woken, keeps the agent busy until the test completes
+    // `release`.
     let left: String = invoke_as(
         &executor,
         &component,
         &agent,
         cast.alice,
-        "leave_probe_waiter",
-        data_value!(3000u64, probe),
+        "leave_probe_waiter_until_released",
+        data_value!(release.clone(), probe),
     )
     .await?;
     assert_eq!(left, "returned");
-    await_settled(&executor, &agent_id, "leave_probe_waiter").await?;
-    // Bob's call wakes the task and settles, and then waits for the agent to be idle.
+    await_settled(&executor, &agent_id, "leave_probe_waiter_until_released").await?;
+    // Bob's call wakes the task and settles.
     let woken: u64 = invoke_as(
         &executor,
         &component,
@@ -4105,7 +4122,7 @@ async fn the_late_end_of_a_settled_invocation_keeps_the_caller_of_a_newer_invoca
     .await?;
     assert_eq!(woken, 1);
     await_settled(&executor, &agent_id, "wake_waiters").await?;
-    // Carol's call starts while the woken task still waits on its timer.
+    // Carol's call starts while the woken task still waits on `release`.
     let scope_card = ScopeCard {
         scope_card_id: CardId::new(),
         root_card_ids: vec![CardId::new()],
@@ -4130,7 +4147,7 @@ async fn the_late_end_of_a_settled_invocation_keeps_the_caller_of_a_newer_invoca
         method_invocations(&executor, &probe_id, "caller_summary")
             .await?
             .is_empty(),
-        "the woken task called out before Carol's call ended, so the agent may have been idle"
+        "the woken task called out before the test completed its promise"
     );
     let (invocation_id, rest) = observed
         .split_once(' ')
@@ -4154,6 +4171,10 @@ async fn the_late_end_of_a_settled_invocation_keeps_the_caller_of_a_newer_invoca
         "Carol's call keeps its scope card: {observed}"
     );
 
+    // Carol's checks are done, so the woken task may now read its caller and call the probe.
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
     await_probe_calls(&executor, &probe_id, 1).await?;
     drop(executor);
     Ok(())

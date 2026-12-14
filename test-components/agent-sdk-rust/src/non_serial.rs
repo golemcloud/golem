@@ -112,6 +112,10 @@ pub trait SharedTally {
     /// `caller_summary` on `InvocationContextProbe(probe)` and keeps what the probe saw.
     async fn leave_probe_waiter(&self, millis: u64, probe: String) -> String;
 
+    /// Like `leave_probe_waiter`, but once woken, the background work waits for `release` in
+    /// place of a timer, so it reads its caller and calls the probe only when `release` completes.
+    async fn leave_probe_waiter_until_released(&self, release: PromiseId, probe: String) -> String;
+
     /// Completes the channels of the waiting background work, then waits for `release`.
     /// Returns how many channels it completed.
     async fn wake_waiters_and_wait(&self, release: PromiseId) -> u64;
@@ -490,6 +494,21 @@ impl SharedTally for SharedTallyImpl {
                 )
                 .await;
             }
+            reports
+                .borrow_mut()
+                .push(format!("read {}", Self::read_caller()));
+            Self::call_probe(&reports, probe).await;
+        });
+        "returned".to_string()
+    }
+
+    async fn leave_probe_waiter_until_released(&self, release: PromiseId, probe: String) -> String {
+        let (wake, woken) = futures::channel::oneshot::channel::<()>();
+        self.waiters.borrow_mut().push(wake);
+        let reports = self.probe_reports.clone();
+        spawn_local(async move {
+            let _ = woken.await;
+            await_promise(&release).await;
             reports
                 .borrow_mut()
                 .push(format!("read {}", Self::read_caller()));
