@@ -166,6 +166,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
     }
+    /// Whether a start of the agent after `requested_at` supersedes the suspension requested
+    /// then, so that the agent goes on instead of stopping.
+    pub(in crate::worker) async fn resumed_since(&self, requested_at: Timestamp) -> bool {
+        requested_at < *self.last_resume_request.lock().await
+    }
     pub(in crate::worker) fn mark_as_loading(&self, start_attempt: Uuid) {
         self.startup_attempt.begin(Some(start_attempt));
         self.monthly_stop.lock().unwrap().take();

@@ -1199,7 +1199,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     break;
                 }
                 Some(RetryDecision::TryStop(ts)) => {
-                    if ts < *self.parent.last_resume_request.lock().await {
+                    if self.parent.resumed_since(ts).await {
                         debug!(
                             %agent_id,
                             "Suspend request ignored because there was a resume request since it"
@@ -1309,7 +1309,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                             break 'outer;
                                         }
                                         RetryDecision::TryStop(timestamp) => {
-                                            if timestamp < *self.parent.last_resume_request.lock().await {
+                                            if self.parent.resumed_since(timestamp).await {
                                                 Self::defer_wakeup(&mut deferred_wakeups, command);
                                                 continue 'outer;
                                             }

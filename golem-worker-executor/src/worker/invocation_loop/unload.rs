@@ -107,7 +107,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 true
             }
             RetryDecision::TryStop(timestamp) => {
-                if timestamp < *self.parent.last_resume_request.lock().await {
+                if self.parent.resumed_since(timestamp).await {
                     self.release_terminal_interrupt().await;
                     false
                 } else {
@@ -205,7 +205,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         pending_live_invocations: PendingLiveInvocationDisposition,
     ) {
         self.stop_closed(None, None, pending_live_invocations).await;
-        if requested_at < *self.parent.last_resume_request.lock().await {
+        if self.parent.resumed_since(requested_at).await {
             let deps = crate::services::UsesAllDeps::all(self.parent.as_ref()).clone();
             let waiter = crate::services::rpc_waiters::RpcWaiter {
                 owned_agent_id: self.parent.owned_agent_id.clone(),
