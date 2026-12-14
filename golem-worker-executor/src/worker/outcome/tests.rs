@@ -1474,7 +1474,7 @@ async fn a_resume_cancelled_while_it_waits_for_the_instance_lock_does_not_supers
     let tail = resident.oplog.current_oplog_index().await;
     let suspended_at = suspension_requested_now();
     let lifecycle = worker.instance.lock().await;
-    let mut resume = std::pin::pin!(Worker::start_if_needed_by(
+    let mut resume = Box::pin(Worker::start_if_needed_by(
         worker.clone(),
         0,
         None,
@@ -1537,6 +1537,29 @@ async fn a_suspension_decided_while_a_resume_commits_its_record_goes_ahead() {
     resident.stop().await;
 }
 
+/// Two starts can publish their resumes in the other order than they took their times, as when
+/// both wait for a stop and take the instance lock again in another order. The later time stays
+/// published, so a suspension requested between the two times is still superseded.
+#[test]
+#[test_r::timeout("60s")]
+async fn an_older_resume_published_last_keeps_the_newer_resume() {
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let later_than_creation = Timestamp::now_utc().to_millis() + 60_000;
+    let earlier_resume = Timestamp::from(later_than_creation);
+    let suspended_at = Timestamp::from(later_than_creation + 1);
+    let later_resume = Timestamp::from(later_than_creation + 2);
+
+    worker.publish_resume(later_resume).await;
+    worker.publish_resume(earlier_resume).await;
+
+    assert!(
+        worker.resumed_since(suspended_at).await,
+        "the older publish must not hide the newer resume"
+    );
+    resident.stop().await;
+}
+
 /// A management resume whose `ResumeRequested` the commit stored, but whose status after the
 /// commit did not read, still takes its effect: it supersedes a suspension requested before it
 /// and wakes the running loop. It then returns the read error.
@@ -1589,7 +1612,7 @@ async fn a_resume_dropped_while_it_commits_its_record_still_takes_effect() {
     let tail = resident.oplog.current_oplog_index().await;
     let suspended_at = suspension_requested_now();
     let (held, release) = resident.indexed.pause_next_append_many();
-    let mut resume = std::pin::pin!(worker.clone().start_for_resume(requester.clone()));
+    let mut resume = Box::pin(worker.clone().start_for_resume(requester.clone()));
     tokio::select! {
         biased;
         _ = held => {},

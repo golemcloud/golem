@@ -207,7 +207,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     /// Publishes a start that took its resume time at `resumed_at` to `resumed_since`. A start
     /// that took a later time and published first keeps that time.
-    async fn publish_resume(&self, resumed_at: Timestamp) {
+    pub(in crate::worker) async fn publish_resume(&self, resumed_at: Timestamp) {
         let mut last_resume_request = self.last_resume_request.lock().await;
         *last_resume_request = (*last_resume_request).max(resumed_at);
     }
