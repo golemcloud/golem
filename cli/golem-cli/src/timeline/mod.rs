@@ -37,6 +37,9 @@ use golem_common::model::oplog::{
 use golem_common::model::{AgentId, InvocationId, OwnedInvocationId, Timestamp};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::fmt::{self, Display, Formatter};
+use std::str::FromStr;
+use uuid::Uuid;
 
 /// The host functions whose calls are waits.
 const WAITS: &[&str] = &[
@@ -120,7 +123,39 @@ pub struct TimelinePage {
     pub entries: Vec<TimelineEntry>,
     /// The cursor of the next page, when the oplog has entries after this page. A page with a
     /// cursor can have fewer entries, or none.
-    pub cursor: Option<OplogCursor>,
+    pub cursor: Option<TimelineCursor>,
+}
+
+/// The cursor of the next page of a timeline: the oplog cursor of the next page, and the
+/// fingerprint of the incarnation of the agent that the earlier pages read. Its text is
+/// `<fingerprint>.<oplog cursor>`. The next page reads only that incarnation, so a cursor of an
+/// agent that was deleted and created again fails as not found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineCursor {
+    pub fingerprint: Uuid,
+    pub next: OplogCursor,
+}
+
+impl Display for TimelineCursor {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.fingerprint, self.next)
+    }
+}
+
+impl FromStr for TimelineCursor {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (fingerprint, next) = value
+            .split_once('.')
+            .ok_or_else(|| "Invalid timeline cursor".to_string())?;
+        Ok(Self {
+            fingerprint: fingerprint
+                .parse()
+                .map_err(|_| "Invalid fingerprint in the timeline cursor".to_string())?,
+            next: next.parse()?,
+        })
+    }
 }
 
 /// One entry of a timeline.
@@ -494,20 +529,24 @@ pub async fn read_timeline_page(
     environment_id: &EnvironmentId,
     agent_id: &AgentId,
     invocation: Option<InvocationId>,
-    cursor: Option<&OplogCursor>,
+    cursor: Option<&TimelineCursor>,
     count: u64,
 ) -> anyhow::Result<TimelinePage> {
-    // Every read of the page expects the incarnation whose `Create` gives the fingerprint, so that
-    // the page does not mix the entries of an agent that is deleted and created again while the
-    // page is read. A read of another incarnation fails as not found.
-    let fingerprint = match client
-        .get_oplog_entry(&environment_id.0, &agent_id.0, 1, None, None, None)
-        .await
-        .map_service_error()?
-        .entry
-    {
-        PublicOplogEntry::Create(create) => create.instance_id,
-        _ => anyhow::bail!("the oplog of agent {agent_id} has no Create entry at index 1"),
+    // Every read of the page expects one incarnation: the one of the earlier pages, or else the
+    // one whose `Create` gives the fingerprint. So the pages do not mix the entries of an agent
+    // that is deleted and created again while they are read. A read of another incarnation fails
+    // as not found.
+    let fingerprint = match cursor {
+        Some(cursor) => cursor.fingerprint,
+        None => match client
+            .get_oplog_entry(&environment_id.0, &agent_id.0, 1, None, None, None)
+            .await
+            .map_service_error()?
+            .entry
+        {
+            PublicOplogEntry::Create(create) => create.instance_id,
+            _ => anyhow::bail!("the oplog of agent {agent_id} has no Create entry at index 1"),
+        },
     };
     let page = client
         .get_oplog(
@@ -515,7 +554,7 @@ pub async fn read_timeline_page(
             &agent_id.0,
             None,
             count,
-            cursor,
+            cursor.map(|cursor| &cursor.next),
             Some(&timeline_query()),
             None,
             Some(&fingerprint),
@@ -567,7 +606,7 @@ pub async fn read_timeline_page(
         .await?;
     Ok(TimelinePage {
         entries,
-        cursor: page.next,
+        cursor: page.next.map(|next| TimelineCursor { fingerprint, next }),
     })
 }
 

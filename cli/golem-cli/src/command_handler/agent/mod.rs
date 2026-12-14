@@ -1399,7 +1399,7 @@ impl AgentCommandHandler {
     async fn cmd_timeline(
         &self,
         agent_id: AgentIdArgs,
-        cursor: Option<OplogCursor>,
+        cursor: Option<crate::timeline::TimelineCursor>,
     ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;

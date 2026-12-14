@@ -32,7 +32,6 @@ use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use anyhow::{anyhow, bail};
 use golem_client::api::InvocationClient;
 use golem_client::model::{InvocationKind, InvocationState};
-use golem_common::model::oplog::OplogCursor;
 use golem_common::model::{AgentId, OwnedInvocationId};
 use jiff::Timestamp;
 use std::sync::Arc;
@@ -199,7 +198,7 @@ impl InvocationCommandHandler {
     async fn cmd_timeline(
         &self,
         invocation_id: String,
-        cursor: Option<OplogCursor>,
+        cursor: Option<crate::timeline::TimelineCursor>,
     ) -> anyhow::Result<()> {
         let invocation_id = invocation_id
             .parse::<OwnedInvocationId>()

@@ -502,8 +502,8 @@ impl WorkerClient for RecreatedAgent {
         _: &Uuid,
         _: &Uuid,
         _: Option<u64>,
-        _: u64,
-        _: Option<&OplogCursor>,
+        count: u64,
+        cursor: Option<&OplogCursor>,
         query: Option<&str>,
         _: Option<&OplogInclude>,
         expected_fingerprint: Option<&Uuid>,
@@ -512,10 +512,26 @@ impl WorkerClient for RecreatedAgent {
         _: Option<u64>,
     ) -> Result<GetOplogResponse, golem_client::Error<WorkerError>> {
         let oplog = self.oplog(expected_fingerprint)?;
-        let query = CompiledQuery::parse(query.unwrap()).unwrap();
-        let entries = (1..)
+        let text = query.unwrap();
+        let query = CompiledQuery::parse(text).unwrap();
+        let start = cursor.map_or(1, |cursor| cursor.next_oplog_index);
+        let matches = (1..)
             .zip(oplog)
+            .skip((start - 1) as usize)
             .filter(|(_, entry)| entry.matches(&query))
+            .take(count as usize)
+            .collect::<Vec<_>>();
+        let next = matches
+            .last()
+            .map(|(index, _)| index + 1)
+            .filter(|next| *next <= oplog.len() as u64)
+            .map(|next| OplogCursor {
+                next_oplog_index: next,
+                current_component_revision: 0,
+                query_hash: OplogCursor::query_hash(Some(text)),
+            });
+        let entries = matches
+            .into_iter()
             .map(|(index, entry)| {
                 if self.omitted == Some(index) {
                     PublicOplogPageEntry::Omitted(OmittedOplogEntry {
@@ -537,8 +553,8 @@ impl WorkerClient for RecreatedAgent {
             .collect();
         Ok(GetOplogResponse {
             entries,
-            next: None,
-            first_index_in_chunk: 1,
+            next,
+            first_index_in_chunk: start,
             last_index: oplog.len() as u64,
             scan: None,
         })
@@ -748,6 +764,60 @@ async fn the_reads_of_a_page_expect_the_incarnation_that_the_page_read() {
             );
         }
     }
+}
+
+/// The cursor of a timeline page names the incarnation of the agent that the page read. When the
+/// agent is deleted and created again between two pages, the next page fails as not found,
+/// instead of showing the entries of the new incarnation after those of the old one.
+#[test]
+async fn the_cursor_of_a_page_expects_the_incarnation_of_the_earlier_pages() {
+    let earlier = vec![
+        create(0xf1),
+        started(2, 0xa, "first").1,
+        start(3, "http::client::send", Some(2)).1,
+    ];
+    let later = vec![
+        create(0xf2),
+        started(2, 0xb, "replacement").1,
+        start(3, "http::client::send", Some(2)).1,
+    ];
+    // The first page reads `Create` and the page; the agent is recreated before the second page.
+    let server = RecreatedAgent {
+        earlier,
+        later,
+        omitted: None,
+        recreated_after: Some(2),
+        reads: AtomicUsize::new(0),
+    };
+
+    let first = read_timeline_page(&server, &ENVIRONMENT, &AGENT, None, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.entries,
+        vec![entry(
+            2,
+            Some(0xa),
+            step(InvocationPhase::Started, Some("first"))
+        )]
+    );
+    let cursor = first.cursor.unwrap();
+    assert_eq!(cursor.fingerprint, Uuid::from_u128(0xf1));
+    assert_eq!(
+        cursor.to_string().parse::<TimelineCursor>(),
+        Ok(cursor.clone())
+    );
+
+    let failure = read_timeline_page(&server, &ENVIRONMENT, &AGENT, None, Some(&cursor), 1)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure
+            .downcast_ref::<ServiceError>()
+            .map(|e| e.error_code()),
+        Some(Some("NOT_FOUND")),
+        "{failure:?}"
+    );
 }
 
 /// An anchor that is not on the page is read by its index, once, and a chain of anchors is

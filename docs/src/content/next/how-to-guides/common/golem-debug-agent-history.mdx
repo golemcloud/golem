@@ -159,7 +159,7 @@ golem agent timeline <AGENT_ID> [--cursor <CURSOR>]
 golem invocation timeline <INVOCATION_ID> [--cursor <CURSOR>]
 ```
 
-Each call reads one page of the oplog and prints its timeline entries. Pass the `cursor` of the output back with `--cursor` to read the next page, until the output has no cursor. A page can have no entries and still have a cursor. In structured formats the output is one `agent.timeline` or `invocation.timeline` document with `entries` and an optional `cursor`; branch on each entry's `kind` (`invocation`, `wait`, `call`, `rejectedCall`, `control` or `error`).
+Each call reads one page of the oplog and prints its timeline entries. Pass the `cursor` of the output back with `--cursor` to read the next page, until the output has no cursor. A page can have no entries and still have a cursor. The cursor names the incarnation of the agent that the earlier pages read: when the agent was deleted and created again since, the next page fails as not found, so start again without `--cursor`. In structured formats the output is one `agent.timeline` or `invocation.timeline` document with `entries` and an optional `cursor`; branch on each entry's `kind` (`invocation`, `wait`, `call`, `rejectedCall`, `control` or `error`).
 
 ```shell
 golem --format json agent timeline <AGENT_ID>

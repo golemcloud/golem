@@ -2065,11 +2065,12 @@ pub mod worker {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// The `cursor` of the previous page: reads the page after it. Pass it back
-            /// unchanged. A cursor past the end of the oplog is refused as stale
-            /// (`STALE_CURSOR`), and one below the retained start of the oplog is expired
-            /// (`OPLOG_EXPIRED`).
+            /// unchanged. A cursor of an earlier incarnation of the agent, which was deleted and
+            /// created again since, fails as not found. A cursor past the end of the oplog is
+            /// refused as stale (`STALE_CURSOR`), and one below the retained start of the oplog
+            /// is expired (`OPLOG_EXPIRED`).
             #[arg(long)]
-            cursor: Option<OplogCursor>,
+            cursor: Option<crate::timeline::TimelineCursor>,
         },
         /// DESTRUCTIVE: Rewrites the agent's oplog by undoing recent operations. Reverted entries are lost. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_REVERT)]
@@ -2853,7 +2854,6 @@ pub mod config {
 pub mod invocation {
     use crate::model::agent::RawAgentId;
     use clap::{Args, Subcommand, ValueEnum};
-    use golem_common::model::oplog::OplogCursor;
     use jiff::Timestamp;
 
     #[derive(Debug, Subcommand)]
@@ -2938,9 +2938,9 @@ pub mod invocation {
             /// invocation is not available yet.
             invocation_id: String,
             /// The `cursor` of the previous page: reads the page after it. Pass it back
-            /// unchanged.
+            /// unchanged. A cursor of an earlier incarnation of the agent fails as not found.
             #[arg(long)]
-            cursor: Option<OplogCursor>,
+            cursor: Option<crate::timeline::TimelineCursor>,
         },
     }
 
