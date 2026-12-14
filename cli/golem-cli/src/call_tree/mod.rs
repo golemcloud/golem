@@ -409,6 +409,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             matches!(omitted.attribution, PublicOplogEntryAttribution::Agent(_))
                         }
                         "End" => !unresolved.is_empty(),
+                        "AgentInvocationSettled" => awaits_settlement,
                         _ => false,
                     },
                 };
@@ -425,6 +426,14 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 "AgentInvocationFinished" | "AgentInvocationFailed")) =>
                     {
                         awaits_settlement = true;
+                        continue;
+                    }
+                    // An unread settlement is no call. When it is the one of the invocation, the
+                    // walk ends without it, and the node stays partial.
+                    Ok(None)
+                        if matches!(page_entry, PublicOplogPageEntry::Omitted(omitted)
+                            if omitted.entry_type == "AgentInvocationSettled") =>
+                    {
                         continue;
                     }
                     Ok(None) => {

@@ -1851,6 +1851,71 @@ async fn a_terminal_over_the_entry_limit_does_not_leave_a_closed_node_partial() 
     }
 }
 
+/// A page omits an entry that is larger than the inline limit of the server, also a small one.
+/// The walk reads an omitted settlement, and only the settlement of the invocation closes a node
+/// whose terminal awaits it. A settlement that the walk cannot read is no call, so it does not
+/// leave the node partial.
+#[test]
+async fn an_omitted_settlement_closes_its_invocation_only() {
+    type Terminal = fn(&mut Oplog, Uuid, bool) -> u64;
+    let terminals: [(&str, Terminal); 2] =
+        [("finished", Oplog::finished), ("failed", Oplog::failed)];
+    for (kind, terminal) in terminals {
+        for settled in [false, true] {
+            let root_agent = agent(1);
+            let billing = agent(2);
+            let invocation = Uuid::from_u128(0x10);
+            let other = Uuid::from_u128(0x11);
+            let large = Uuid::from_u128(0x12);
+            let mut oplog = Oplog::new(root_agent);
+            let started = oplog.started(invocation, "run");
+            oplog.started(other, "ping");
+            oplog.started(large, "pong");
+            let terminal_index = terminal(&mut oplog, invocation, true);
+            oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+            let mut omitted = HashMap::from([
+                (terminal_index, 10),
+                (oplog.settled(other), 10),
+                (oplog.settled(large), ENTRY_LIMIT + 1),
+            ]);
+            if settled {
+                omitted.insert(oplog.settled(invocation), 10);
+            }
+            oplog.omitted = omitted;
+            let mut server = FakeServer::new([
+                (root_agent, oplog),
+                (billing, callee_oplog(billing, "charge", 0x20)),
+            ]);
+            server.max_entry_bytes = ENTRY_LIMIT;
+
+            let tree = server
+                .trace(
+                    &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+                    10,
+                )
+                .await;
+
+            let expected = if settled {
+                CallTreeNodeState::Read
+            } else {
+                CallTreeNodeState::Partial
+            };
+            assert_eq!(
+                tree.root.state, expected,
+                "{kind} terminal, settled: {settled}"
+            );
+            assert_eq!(
+                tree.root
+                    .children
+                    .iter()
+                    .map(|child| (child.agent_id, child.state))
+                    .collect::<Vec<_>>(),
+                vec![(billing, CallTreeNodeState::Read)]
+            );
+        }
+    }
+}
+
 #[test]
 async fn an_invocation_that_awaits_its_settlement_and_has_none_is_partial() {
     type Terminal = fn(&mut Oplog, Uuid, bool) -> u64;
