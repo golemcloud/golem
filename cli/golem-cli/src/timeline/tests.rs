@@ -24,7 +24,9 @@ use golem_common::model::lucene::CompiledQuery;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::public_oplog_entry::*;
 use golem_common::model::oplog::{
-    AgentMethodInvocationParameters, DurableInvocationId, LogLevel, PublicDurableFunctionType,
+    AgentMethodInvocationParameters, DurableInvocationId, LogLevel, OplogErrorKind,
+    PublicAgentEntity, PublicAgentEntityKind, PublicDurableFunctionType, PublicEntityCallMode,
+    PublicEntityInvocation, PublicEntityInvocationContext,
 };
 use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_schema::Empty;
@@ -235,10 +237,23 @@ async fn build(
     page: Vec<(OplogIndex, PublicOplogEntry)>,
     oplog: Vec<(OplogIndex, PublicOplogEntry)>,
 ) -> (Vec<TimelineEntry>, Vec<OplogIndex>) {
+    let page = page
+        .into_iter()
+        .map(|(index, entry)| (index, PublicOplogEntryAttribution::agent(), entry))
+        .collect();
+    build_attributed(invocation, page, oplog).await
+}
+
+/// [`build`] of a page whose entries have their attributions.
+async fn build_attributed(
+    invocation: Option<InvocationId>,
+    page: Vec<(OplogIndex, PublicOplogEntryAttribution, PublicOplogEntry)>,
+    oplog: Vec<(OplogIndex, PublicOplogEntry)>,
+) -> (Vec<TimelineEntry>, Vec<OplogIndex>) {
     let oplog = oplog.into_iter().collect::<BTreeMap<_, _>>();
     let mut entries = PageEntries::default();
-    for (index, entry) in &page {
-        entries.add(*index, entry);
+    for (index, attribution, entry) in &page {
+        entries.add(*index, attribution, entry);
     }
     let mut reads = Vec::new();
     let timeline = entries
@@ -327,6 +342,78 @@ async fn calls_without_an_invocation_id_belong_to_the_invocation_of_their_owner(
             expected[0].clone(),
             expected[2].clone(),
             expected[3].clone()
+        ]
+    );
+}
+
+/// An error that an entity body writes belongs to the invocation that called the entity, also
+/// when the entity's `Start` is not on the page. An in-function retry inside a tool records the
+/// key of the tool's Store as the invocation ID of its error, and that key names no invocation of
+/// the agent. An error of the agent keeps the invocation ID that it names.
+#[test]
+async fn an_error_in_an_entity_belongs_to_the_invocation_that_called_the_entity() {
+    let error = |index: u64, invocation_id: u128| {
+        PublicOplogEntry::Error(ErrorParams {
+            timestamp: timestamp(index),
+            kind: OplogErrorKind::Invocation,
+            invocation_id: Some(invocation(invocation_id)),
+            error: "connection reset".to_string(),
+            retry_from: at(index),
+            retry_policy_state: None,
+            retry_at: None,
+            retrying_start_index: Some(at(index - 1)),
+        })
+    };
+    let in_tool = PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
+        invocation: PublicEntityInvocation {
+            entity: PublicAgentEntity {
+                kind: PublicAgentEntityKind::Tool,
+                name: "fetch".to_string(),
+            },
+            start_index: at(4),
+            call_mode: PublicEntityCallMode::Synchronous,
+            operation: None,
+            env_overlay: None,
+        },
+        ancestors: vec![],
+    });
+    let page = vec![
+        (
+            at(1),
+            PublicOplogEntryAttribution::agent(),
+            started(1, 0xa, "first").1,
+        ),
+        (
+            at(3),
+            PublicOplogEntryAttribution::agent(),
+            started(3, 0xb, "second").1,
+        ),
+        (at(6), in_tool, error(6, 0xe1)),
+        (at(7), PublicOplogEntryAttribution::agent(), error(7, 0xb)),
+    ];
+    let oplog = vec![start(4, "golem::entity::invoke", Some(1))];
+    let error_event = TimelineEvent::Error {
+        error: "connection reset".to_string(),
+    };
+
+    let (agent, reads) = build_attributed(None, page.clone(), oplog.clone()).await;
+    assert_eq!(
+        agent,
+        vec![
+            entry(1, Some(0xa), step(InvocationPhase::Started, Some("first"))),
+            entry(3, Some(0xb), step(InvocationPhase::Started, Some("second"))),
+            entry(6, Some(0xa), error_event.clone()),
+            entry(7, Some(0xb), error_event.clone()),
+        ]
+    );
+    assert_eq!(reads, vec![at(4)]);
+
+    let (of_invocation, _) = build_attributed(Some(invocation(0xa)), page, oplog).await;
+    assert_eq!(
+        of_invocation,
+        vec![
+            entry(1, Some(0xa), step(InvocationPhase::Started, Some("first"))),
+            entry(6, Some(0xa), error_event),
         ]
     );
 }
@@ -506,7 +593,7 @@ fn the_timeline_shows_the_recorded_waits_and_calls() {
         if let PublicOplogEntry::Start(params) = &mut entry {
             params.denial = denial.map(str::to_string);
         }
-        classify(&entry).map(|(event, _)| event)
+        classify(&PublicOplogEntryAttribution::agent(), &entry).map(|(event, _)| event)
     };
     let wait = |function: &str| TimelineEvent::Wait {
         function: function.to_string(),

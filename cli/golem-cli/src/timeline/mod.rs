@@ -31,7 +31,8 @@ use golem_common::model::caller::PublicCaller;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::public_oplog_entry::StartParams;
 use golem_common::model::oplog::{
-    OplogCursor, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogPageEntry,
+    OplogCursor, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryAttribution,
+    PublicOplogPageEntry,
 };
 use golem_common::model::{AgentId, InvocationId, OwnedInvocationId, Timestamp};
 use serde::Serialize;
@@ -204,7 +205,10 @@ enum Owner {
 
 /// The timeline event of `entry`, with what names its invocation. `None` for an entry that a
 /// timeline does not show.
-fn classify(entry: &PublicOplogEntry) -> Option<(TimelineEvent, Owner)> {
+fn classify(
+    attribution: &PublicOplogEntryAttribution,
+    entry: &PublicOplogEntry,
+) -> Option<(TimelineEvent, Owner)> {
     use PublicOplogEntry as E;
     let invocation = |phase, id: InvocationId| {
         (
@@ -263,11 +267,20 @@ fn classify(entry: &PublicOplogEntry) -> Option<(TimelineEvent, Owner)> {
             ),
             None => invocation(InvocationPhase::Cancelled, params.invocation_id),
         },
+        // An entity body records the key of its own Store as the invocation ID of its error, so
+        // the error belongs to the invocation that called the entity.
         E::Error(params) => (
             TimelineEvent::Error {
                 error: params.error.clone(),
             },
-            params.invocation_id.map_or(Owner::Agent, Owner::Invocation),
+            match attribution {
+                PublicOplogEntryAttribution::Entity(context) => {
+                    Owner::Anchor(context.invocation.start_index)
+                }
+                PublicOplogEntryAttribution::Agent(_) => {
+                    params.invocation_id.map_or(Owner::Agent, Owner::Invocation)
+                }
+            },
         ),
         E::Start(params) => {
             let function = params.function_name.clone();
@@ -420,9 +433,14 @@ struct PageEntries {
 
 impl PageEntries {
     /// Adds the next entry of the page, in oplog order.
-    fn add(&mut self, index: OplogIndex, entry: &PublicOplogEntry) {
+    fn add(
+        &mut self,
+        index: OplogIndex,
+        attribution: &PublicOplogEntryAttribution,
+        entry: &PublicOplogEntry,
+    ) {
         self.anchors.learn(index, entry);
-        if let Some((event, owner)) = classify(entry) {
+        if let Some((event, owner)) = classify(attribution, entry) {
             self.shown.push((index, entry.timestamp(), event, owner));
         }
     }
@@ -498,7 +516,9 @@ pub async fn read_timeline_page(
     let mut entries = PageEntries::default();
     for entry in page.entries {
         match entry {
-            PublicOplogPageEntry::Included(entry) => entries.add(entry.oplog_index, &entry.entry),
+            PublicOplogPageEntry::Included(entry) => {
+                entries.add(entry.oplog_index, &entry.attribution, &entry.entry)
+            }
             PublicOplogPageEntry::Omitted(omitted) => {
                 let entry = client
                     .get_oplog_entry(
@@ -511,7 +531,7 @@ pub async fn read_timeline_page(
                     )
                     .await
                     .map_service_error()?;
-                entries.add(entry.oplog_index, &entry.entry);
+                entries.add(entry.oplog_index, &entry.attribution, &entry.entry);
             }
         }
     }
