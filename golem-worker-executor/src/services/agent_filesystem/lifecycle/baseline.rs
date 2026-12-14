@@ -568,7 +568,8 @@ where
             AccessError::Revoked
             | AccessError::WrongGeneration
             | AccessError::ReadOnly
-            | AccessError::NotPermitted => CaptureError::Invalidated,
+            | AccessError::NotPermitted
+            | AccessError::NotAFile => CaptureError::Invalidated,
         })?;
     let result = match tokio::time::timeout(wait, generation.registry.wait_for_calls()).await {
         Ok(()) => run(Arc::clone(&generation)).await,
@@ -1209,7 +1210,7 @@ async fn restore_from<Adapter: SandboxFilesystemAdapter, Restore: RestoreTree>(
         .record_restore(RestoredTimes::of(saved_times, old == new));
     let states = observe(sandbox, &old, &new, &seeded)
         .await
-        .map_err(|source| classify_query_error(generation, source))?;
+        .map_err(|source| classify_startup_error(generation, source))?;
     let installed = install(generation, sandbox, sources, &old, &seeded, &new, &states).await?;
     Ok(InitialFileState {
         initial: Arc::new(initial),

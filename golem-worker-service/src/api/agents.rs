@@ -662,7 +662,7 @@ pub struct AgentInvocationResult {
 
 /// Select exactly one target: `agentId` for an existing real owner, or `componentId`
 /// for a fresh owner using that deployed component's baseline without constructing an agent.
-/// Component tools use durable owners; host tools use ephemeral owners. Input is required.
+/// Standalone component and host tools use durable owners. Input is required.
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
 #[oai(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]

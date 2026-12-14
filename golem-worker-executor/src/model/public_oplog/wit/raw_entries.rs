@@ -28,9 +28,6 @@ before (value) {}
                 oplog::OwnerKind::ComponentAgent => {
                     golem_common::model::agent::OwnerKind::ComponentAgent
                 }
-                oplog::OwnerKind::EphemeralExternalTool => {
-                    golem_common::model::agent::OwnerKind::EphemeralExternalTool
-                }
                 oplog::OwnerKind::OplogProcessor => {
                     golem_common::model::agent::OwnerKind::OplogProcessor
                 }
@@ -563,6 +560,28 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         mapping: serde_json::from_slice(&params.mapping).map_err(|error| error.to_string())?,
     } }
+    RpcWaiterRegistered { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        waiter_agent_id: golem_common::model::AgentId::from(params.waiter_agent_id),
+        waiter_environment_id: EnvironmentId::from(uuid::Uuid::from_u64_pair(
+            params.waiter_environment_id.uuid.high_bits,
+            params.waiter_environment_id.uuid.low_bits,
+        )),
+        waiter_fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from(params.waiter_fingerprint)),
+    } }
+    RpcWaitersWoken { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+    } }
+    PeriodicSnapshotRejections { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from_u64_pair(
+            params.fingerprint.high_bits,
+            params.fingerprint.low_bits,
+        )),
+        indexes: params.indexes.into_iter().map(golem_common::base_model::OplogIndex::from_u64).collect(),
+    } }
 });
 
 golem_common::oplog_entry_metadata!(generate_entry_conversion;
@@ -602,9 +621,6 @@ before (value) {}
                         owner_kind: match owner_kind {
                             golem_common::model::agent::OwnerKind::ComponentAgent => {
                                 oplog::OwnerKind::ComponentAgent
-                            }
-                            golem_common::model::agent::OwnerKind::EphemeralExternalTool => {
-                                oplog::OwnerKind::EphemeralExternalTool
                             }
                             golem_common::model::agent::OwnerKind::OplogProcessor => {
                                 oplog::OwnerKind::OplogProcessor
@@ -1029,5 +1045,21 @@ before (value) {}
     SecretStandInCreated { record () => RawSecretStandInCreatedParameters {
         timestamp: timestamp.into(),
         mapping: serde_json::to_vec(&mapping).map_err(|error| error.to_string())?,
+    } }
+    RpcWaiterRegistered { record () => RpcWaiterRegisteredParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        waiter_agent_id: waiter_agent_id.into(),
+        waiter_environment_id: waiter_environment_id.into(),
+        waiter_fingerprint: waiter_fingerprint.0.into(),
+    } }
+    RpcWaitersWoken { record () => RpcWaitersWokenParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+    } }
+    PeriodicSnapshotRejections { record () => RawPeriodicSnapshotRejectionsParameters {
+        timestamp: timestamp.into(),
+        fingerprint: fingerprint.0.into(),
+        indexes: indexes.into_iter().map(Into::into).collect(),
     } }
 });

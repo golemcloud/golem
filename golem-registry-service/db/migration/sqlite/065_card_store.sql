@@ -16,37 +16,43 @@ CREATE TABLE stored_cards
 );
 
 -- One row per installation of a stored card in the wallet of a person, an account or a tool.
--- There is no index on card_id, so nothing lists the wallets that hold a card.
+-- There is no index on card_id, so nothing lists the wallets that hold a card. A holder pair has
+-- no size limit, so the key holds holder_key, the SHA-256 of the pair's canonical text, and
+-- every read also compares the issuer and the subject.
 CREATE TABLE wallet_entries
 (
-    holder_issuer  TEXT NOT NULL,
-    holder_subject TEXT NOT NULL,
-    card_id        UUID NOT NULL,
+    holder_key     BYTEA NOT NULL,
+    holder_issuer  TEXT  NOT NULL,
+    holder_subject TEXT  NOT NULL,
+    card_id        UUID  NOT NULL,
 
     CONSTRAINT wallet_entries_pk
-        PRIMARY KEY (holder_issuer, holder_subject, card_id),
+        PRIMARY KEY (holder_key, card_id),
     CONSTRAINT wallet_entries_card_fk
         FOREIGN KEY (card_id) REFERENCES stored_cards (card_id)
 );
 
 -- The tombstone of one holder's initial card. An initial card is not stored; its card ID names
--- the holder pair and the agent type or tool that declares it.
+-- the holder pair and the agent type or tool that declares it. The key is card_key, the SHA-256
+-- of the card ID text, and every read also compares card_id.
 CREATE TABLE initial_card_revocations
 (
+    card_key   BYTEA     NOT NULL,
     card_id    TEXT      NOT NULL,
     revoked_at TIMESTAMP NOT NULL,
 
     CONSTRAINT initial_card_revocations_pk
-        PRIMARY KEY (card_id)
+        PRIMARY KEY (card_key)
 );
 
 -- The tombstone of one narrowing that an agent's oplog records. A narrowing is not stored; this
--- row is written only when the narrowing itself is revoked.
+-- row is written only when the narrowing itself is revoked. Keyed as initial_card_revocations.
 CREATE TABLE narrowing_revocations
 (
+    card_key   BYTEA     NOT NULL,
     card_id    TEXT      NOT NULL,
     revoked_at TIMESTAMP NOT NULL,
 
     CONSTRAINT narrowing_revocations_pk
-        PRIMARY KEY (card_id)
+        PRIMARY KEY (card_key)
 );

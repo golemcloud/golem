@@ -41,6 +41,7 @@ const APP: &str = "mcp-serve";
 /// The manifest of the counters component, with `component` added to the component's properties
 /// and `local` added to the `local` environment's properties, both as YAML at four spaces.
 fn write_manifest(ctx: &TestContext, component: &str, local: &str) {
+    fs::write_str(ctx.cwd_path_join("fixture-config.txt"), "mcp-serve fixture").unwrap();
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
         formatdoc! {r#"
@@ -54,6 +55,11 @@ fn write_manifest(ctx: &TestContext, component: &str, local: &str) {
                 presets:
                   release: {{}}
             {component}
+            agents:
+              PackageFileAgent:
+                config:
+                  file: ./fixture-config.txt
+                  text: mcp-serve fixture
             environments:
               local:
                 server: local

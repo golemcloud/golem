@@ -65,9 +65,6 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
             golem_common::model::agent::OwnerKind::ComponentAgent => {
                 oplog::OwnerKind::ComponentAgent
             }
-            golem_common::model::agent::OwnerKind::EphemeralExternalTool => {
-                oplog::OwnerKind::EphemeralExternalTool
-            }
             golem_common::model::agent::OwnerKind::OplogProcessor => {
                 oplog::OwnerKind::OplogProcessor
             }
@@ -458,6 +455,21 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     SecretStandInCreated { record SecretStandInCreatedParams => SecretStandInCreatedParameters {
         timestamp: timestamp.into(),
         secret: secret,
+    } }
+    RpcWaiterRegistered { record RpcWaiterRegisteredParams => RpcWaiterRegisteredParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        waiter_agent_id: waiter_agent_id.into(),
+        waiter_environment_id: waiter_environment_id.into(),
+        waiter_fingerprint: waiter_fingerprint.0.into(),
+    } }
+    RpcWaitersWoken { record RpcWaitersWokenParams => RpcWaitersWokenParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+    } }
+    PeriodicSnapshotRejections { record PeriodicSnapshotRejectionsParams => PeriodicSnapshotRejectionsParameters {
+        timestamp: timestamp.into(),
+        indexes: indexes.into_iter().map(Into::into).collect(),
     } }
 });
 

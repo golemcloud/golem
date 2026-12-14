@@ -943,13 +943,14 @@ struct AssistedSource {
 }
 
 /// Stores agent-counters v1 and starts its `SnapshotCounter` agent `name` on `executor`, whose
-/// snapshot policy is [`EVERY_SECOND_INVOCATION`]. The agent initialization and one increment end
-/// with the periodic record that a snapshot-assisted update selects.
+/// snapshot policy is `EveryNInvocation { count: increments + 1 }`. The agent initialization and
+/// `increments` increments end with the periodic record that a snapshot-assisted update selects.
 async fn assisted_update_source(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     agent_counters: &PrecompiledComponent,
     name: &str,
+    increments: usize,
 ) -> anyhow::Result<AssistedSource> {
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
@@ -959,9 +960,11 @@ async fn assisted_update_source(
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-        .await?;
+    for _ in 0..increments {
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?;
+    }
     let increment = last_start_of(executor, &worker_id, "increment").await?;
     let record = executor
         .wait_for_snapshot_after(&worker_id, increment, SETTLE_TIMEOUT)
@@ -1016,13 +1019,23 @@ async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(deps, &context, EVERY_SECOND_INVOCATION).await?;
+    // The periodic count runs from the selected record across the update and the restarts, and
+    // a recovery from the promoted baseline replays the source tail and the first invocation of
+    // the target. Every third invocation lets both run before the next periodic record.
+    let executor = start_with_snapshot_policy(deps, &context, EVERY_THIRD_INVOCATION).await?;
     let AssistedSource {
         component,
         agent_id,
         worker_id,
         record,
-    } = assisted_update_source(&executor, &context, agent_counters, "assisted-initializer").await?;
+    } = assisted_update_source(
+        &executor,
+        &context,
+        agent_counters,
+        "assisted-initializer",
+        2,
+    )
+    .await?;
     // The source tail after the record.
     let source_seed_hash = executor
         .invoke_and_await_typed::<u64>(
@@ -1042,8 +1055,8 @@ async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its
     executor
         .wait_for_component_revision(&worker_id, target.revision, SETTLE_TIMEOUT)
         .await?;
-    // One invocation of the generation of the update, so it takes no periodic record and a
-    // restart recovers from the promoted baseline of the update.
+    // The second invocation since the record, so it takes no periodic record and a restart
+    // recovers from the promoted baseline of the update.
     let seed_hash = executor
         .invoke_and_await_typed::<u64>(
             &component,
@@ -1056,6 +1069,8 @@ async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    // The third invocation since the record: it takes the later periodic record.
     let seed_hash_from_promoted_baseline = executor
         .invoke_and_await_typed::<u64>(
             &component,
@@ -1064,6 +1079,7 @@ async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its
             data_value!(),
         )
         .await?;
+    let promoted_recovery = recovered_snapshot(&mut events).await?;
     let version = executor
         .invoke_and_await_typed::<u32>(&component, &agent_id, "component_version", data_value!())
         .await?;
@@ -1134,8 +1150,13 @@ async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its
     assert_eq!(metadata.component_revision, target.revision);
     assert_eq!(version, 2);
     assert!(environment_size > 0);
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
     assert_eq!(seed_hash, source_seed_hash);
+    assert_eq!(
+        promoted_recovery,
+        Ok(record),
+        "the first restart recovers from the promoted baseline of the update"
+    );
     assert_eq!(seed_hash_from_promoted_baseline, seed_hash);
     assert_eq!(recovery, Ok(later_record));
     assert_eq!(seed_hash_from_later_record, seed_hash);
@@ -1161,7 +1182,14 @@ async fn a_snapshot_assisted_update_requested_right_after_its_record_recovers_th
         agent_id,
         worker_id,
         record,
-    } = assisted_update_source(&executor, &context, agent_counters, "assisted-right-after").await?;
+    } = assisted_update_source(
+        &executor,
+        &context,
+        agent_counters,
+        "assisted-right-after",
+        1,
+    )
+    .await?;
 
     let target = executor
         .update_component(&component.id, COUNTERS_V2)
@@ -1264,7 +1292,7 @@ async fn a_failed_snapshot_assisted_update_keeps_the_source_and_its_initializer_
         agent_id,
         worker_id,
         record,
-    } = assisted_update_source(&executor, &context, agent_counters, "assisted-failed").await?;
+    } = assisted_update_source(&executor, &context, agent_counters, "assisted-failed", 1).await?;
     let seed_hash = executor
         .invoke_and_await_typed::<u64>(
             &component,

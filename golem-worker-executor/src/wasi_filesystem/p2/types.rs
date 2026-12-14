@@ -314,6 +314,9 @@ pub(in crate::wasi_filesystem) fn p2_agent_error(error: AgentFilesystemError) ->
         AgentFilesystemError::Access(agent_filesystem::AccessError::ReadOnly) => {
             ErrorCode::ReadOnly.into()
         }
+        AgentFilesystemError::Access(agent_filesystem::AccessError::NotAFile) => {
+            ErrorCode::BadDescriptor.into()
+        }
         AgentFilesystemError::Sandbox(error) => p2_agent_storage_error(error),
         AgentFilesystemError::AgentQuota(_) => ErrorCode::Quota.into(),
         AgentFilesystemError::PhysicalCapacity(_) => ErrorCode::InsufficientSpace.into(),

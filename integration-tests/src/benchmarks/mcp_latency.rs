@@ -27,7 +27,7 @@ use golem_common::model::domain_registration::{Domain, DomainRegistrationCreatio
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::mcp_deployment::{McpDeploymentAgentOptions, McpDeploymentCreation};
 use golem_test_framework::benchmark::{
-    Benchmark, BenchmarkRecorder, BenchmarkResultValue, ResultKey, RunConfig,
+    Benchmark, BenchmarkError, BenchmarkRecorder, BenchmarkResultValue, RunConfig,
 };
 use golem_test_framework::config::benchmark::TestMode;
 use golem_test_framework::config::dsl_impl::TestUserContext;
@@ -287,12 +287,6 @@ fn agent_name(session: usize) -> String {
     format!("mcp-{session}")
 }
 
-/// A request that did not succeed, and the result it belongs to.
-struct Failure {
-    key: ResultKey,
-    message: String,
-}
-
 /// Runs `work` and records its duration under `key` when it succeeds. A failed request is not
 /// retried, because a retry would hide a refused session: its duration goes under
 /// `{key}-failed`, out of the primary series, and the caller records the failure under `key`.
@@ -300,7 +294,7 @@ async fn measured<T>(
     recorder: &BenchmarkRecorder,
     key: &str,
     work: impl Future<Output = anyhow::Result<T>>,
-) -> Result<T, Failure> {
+) -> BenchmarkResultValue<T> {
     let start = Instant::now();
     let result = work.await;
     let elapsed = start.elapsed();
@@ -310,11 +304,13 @@ async fn measured<T>(
             Ok(value)
         }
         Err(error) => {
+            if let golem_test_framework::benchmark::InvocationErrorClass::Invalid(reason) =
+                golem_test_framework::benchmark::classify_client_error(&error, "/mcp")
+            {
+                return Err(BenchmarkError::invalid(key, reason));
+            }
             recorder.duration(&format!("{key}-failed").into(), elapsed);
-            Err(Failure {
-                key: key.into(),
-                message: format!("{error:#}"),
-            })
+            Err(BenchmarkError::new(key, format!("{error:#}")))
         }
     }
 }
@@ -332,7 +328,11 @@ async fn run_session(
         .instrument(tracing::info_span!("mcp_session", index))
         .await
     {
-        recorder.failure(&failure.key, failure.message);
+        if let Some(reason) = failure.invalid_reason {
+            recorder.invalidate(reason);
+        } else {
+            recorder.failure(&failure.phase, failure.message);
+        }
     }
 }
 
@@ -341,7 +341,7 @@ async fn session_requests(
     context: &IterationContext,
     index: usize,
     recorder: &BenchmarkRecorder,
-) -> Result<(), Failure> {
+) -> BenchmarkResultValue {
     let client = measured(
         recorder,
         "initialize",

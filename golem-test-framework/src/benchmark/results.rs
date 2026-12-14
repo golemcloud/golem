@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::benchmark::config::RunConfig;
-use crate::benchmark::{BenchmarkPartition, BenchmarkRecorder, BenchmarkSuite};
+use crate::benchmark::{BenchmarkPartition, BenchmarkRecorder, BenchmarkSuite, InvalidReason};
 use colored::Colorize;
 use comfy_table::presets::NOTHING;
 use comfy_table::{Attribute, Cell, CellAlignment, ContentArrangement, Table};
@@ -358,6 +358,25 @@ impl Ord for RunConfigView {
     }
 }
 
+impl Display for RunConfigView {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let mut scope = Vec::new();
+        if let Some(cluster_size) = self.cluster_size {
+            scope.push(format!("cluster size {cluster_size}"));
+        }
+        if let Some(length) = self.length {
+            scope.push(format!("length {length}"));
+        }
+        if let Some(size) = self.size {
+            scope.push(format!("size {size}"));
+        }
+        if !scope.is_empty() {
+            write!(f, " ({})", scope.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DurationResultView {
     pub avg: Duration,
@@ -422,11 +441,19 @@ pub struct FailureView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InvalidRunView {
+    config: RunConfigView,
+    reasons: Vec<InvalidReason>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BenchmarkResultView {
     name: String,
     description: String,
     results: HashMap<ResultKey, Vec<BenchmarkResultItemView>>,
     failures: Vec<FailureView>,
+    invalid_runs: Vec<InvalidRunView>,
 }
 
 impl BenchmarkResultView {
@@ -437,6 +464,11 @@ impl BenchmarkResultView {
 
 impl Display for BenchmarkResultView {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        for run in &self.invalid_runs {
+            for reason in &run.reasons {
+                writeln!(f, "INVALID{}: {reason}", run.config)?;
+            }
+        }
         if !self.failures.is_empty() {
             writeln!(
                 f,
@@ -451,27 +483,12 @@ impl Display for BenchmarkResultView {
             )?;
             for failure in &self.failures {
                 let config = &failure.config;
-                let mut scope = Vec::new();
-                if let Some(cluster_size) = config.cluster_size {
-                    scope.push(format!("cluster size {cluster_size}"));
-                }
-                if let Some(length) = config.length {
-                    scope.push(format!("length {length}"));
-                }
-                if let Some(size) = config.size {
-                    scope.push(format!("size {size}"));
-                }
-                let scope = if scope.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", scope.join(", "))
-                };
                 writeln!(
                     f,
                     "{}",
                     format!(
-                        "  {} failed attempts for '{}'{scope}",
-                        failure.count, failure.key
+                        "  {} failed attempts for '{}'{}",
+                        failure.count, failure.key, config
                     )
                     .red()
                 )?;
@@ -862,7 +879,7 @@ pub struct BenchmarkSuiteResult {
 }
 
 /// Bump when the measurement lifecycle or common workload contract changes.
-pub const HARNESS_VERSION: u32 = 2;
+pub const HARNESS_VERSION: u32 = 3;
 
 fn deserialize_schema_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
     let version = u32::deserialize(deserializer)?;
@@ -1339,6 +1356,11 @@ impl BenchmarkSuiteResult {
                 "iteration entry mismatch"
             );
             let run = &entry.results[0];
+            for reason in &run.invalid_reasons {
+                if !result.invalid_reasons.contains(reason) {
+                    result.invalid_reasons.push(reason.clone());
+                }
+            }
             ensure!(
                 run.run_config == result.run_config
                     && entry.iterations > 0
@@ -1412,6 +1434,19 @@ impl BenchmarkSuiteResult {
     /// suite. Non-zero means the run must not be read as a clean measurement.
     pub fn failure_count(&self) -> u64 {
         self.results.iter().map(|r| r.failure_count()).sum()
+    }
+
+    pub fn invalid_count(&self) -> usize {
+        self.results
+            .iter()
+            .map(|entry| {
+                entry
+                    .results
+                    .iter()
+                    .filter(|run| !run.invalid_reasons.is_empty())
+                    .count()
+            })
+            .sum()
     }
 
     pub fn view(&self) -> BenchmarkSuiteResultView {
@@ -1561,6 +1596,13 @@ impl BenchmarkResult {
         self.results.iter().map(|r| r.failure_count()).sum()
     }
 
+    pub fn invalid_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|run| !run.invalid_reasons.is_empty())
+            .count()
+    }
+
     pub fn view(&self) -> BenchmarkResultView {
         let show_cluster_size = self.runs.iter().map(|c| c.cluster_size).unique().count() > 1;
         let show_size = self.runs.iter().map(|c| c.size).unique().count() > 1;
@@ -1578,7 +1620,11 @@ impl BenchmarkResult {
         let mut results: HashMap<ResultKey, Vec<BenchmarkResultItemView>> = HashMap::new();
 
         for key in all_keys {
-            for result in &self.results {
+            for result in self
+                .results
+                .iter()
+                .filter(|result| result.invalid_reasons.is_empty())
+            {
                 let config = RunConfigView {
                     cluster_size: if show_cluster_size {
                         Some(result.run_config.cluster_size)
@@ -1611,6 +1657,7 @@ impl BenchmarkResult {
         }
 
         let mut failures = Vec::new();
+        let mut invalid_runs = Vec::new();
         for result in &self.results {
             let config = RunConfigView {
                 cluster_size: if show_cluster_size {
@@ -1629,6 +1676,12 @@ impl BenchmarkResult {
                     None
                 },
             };
+            if !result.invalid_reasons.is_empty() {
+                invalid_runs.push(InvalidRunView {
+                    config: config.clone(),
+                    reasons: result.invalid_reasons.clone(),
+                });
+            }
             for (key, failure) in result.failures.iter().sorted_by_key(|(k, _)| (*k).clone()) {
                 failures.push(FailureView {
                     config: config.clone(),
@@ -1644,6 +1697,7 @@ impl BenchmarkResult {
             description: self.description.clone(),
             results,
             failures,
+            invalid_runs,
         }
     }
 }
@@ -1651,6 +1705,8 @@ impl BenchmarkResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkRunResult {
     pub run_config: RunConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_reasons: Vec<InvalidReason>,
     /// One record per requested iteration; lifecycle failures remain separate.
     pub iteration_results: Vec<IterationResult>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
@@ -1664,6 +1720,8 @@ pub struct BenchmarkRunResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IterationResult {
     pub index: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_reasons: Vec<InvalidReason>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub non_measurements: HashMap<ResultKey, super::NonMeasurement>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1702,6 +1760,7 @@ impl BenchmarkRunResult {
     pub fn new(run_config: RunConfig) -> Self {
         Self {
             run_config,
+            invalid_reasons: Vec::new(),
             iteration_results: Vec::new(),
             duration_results: HashMap::new(),
             count_results: HashMap::new(),
@@ -1712,6 +1771,10 @@ impl BenchmarkRunResult {
     pub fn keep_primary_only(&mut self) {
         self.duration_results.retain(|key, _| key.primary);
         self.count_results.retain(|key, _| key.primary);
+        for iteration in &mut self.iteration_results {
+            iteration.duration_samples.retain(|key, _| key.primary);
+            iteration.count_samples.retain(|key, _| key.primary);
+        }
     }
 
     pub fn failure_count(&self) -> u64 {
@@ -1721,6 +1784,11 @@ impl BenchmarkRunResult {
     pub fn drop_zero_counts(&mut self, retain_selected: bool) {
         self.count_results
             .retain(|key, result| result.max > 0 || (retain_selected && key.primary));
+        for iteration in &mut self.iteration_results {
+            iteration
+                .count_samples
+                .retain(|key, _| self.count_results.contains_key(key));
+        }
     }
 
     pub fn drop_details(&mut self) {
@@ -1733,6 +1801,11 @@ impl BenchmarkRunResult {
     }
 
     pub fn add(&mut self, record: BenchmarkRecorder) {
+        for reason in record.invalid_reasons() {
+            if !self.invalid_reasons.contains(&reason) {
+                self.invalid_reasons.push(reason);
+            }
+        }
         for (key, durations) in record.durations() {
             if durations.is_empty() {
                 continue;
@@ -1764,6 +1837,7 @@ impl BenchmarkRunResult {
     pub fn add_iteration(&mut self, index: usize, recorder: BenchmarkRecorder) {
         self.iteration_results.push(IterationResult {
             index,
+            invalid_reasons: recorder.invalid_reasons(),
             non_measurements: recorder.non_measurements(),
             skipped: None,
             duration_samples: recorder
@@ -1789,6 +1863,7 @@ impl BenchmarkRunResult {
         self.iteration_results
             .extend((0..iterations).map(|index| IterationResult {
                 index,
+                invalid_reasons: Vec::new(),
                 non_measurements: HashMap::new(),
                 skipped: Some(reason.to_string()),
                 duration_samples: HashMap::new(),
@@ -1917,8 +1992,10 @@ mod tests {
         recorder.count(&ResultKey::primary("seeded-sessions"), 0);
         recorder.count(&ResultKey::primary("items"), 7);
         recorder.count(&ResultKey::secondary("diagnostic-zero"), 0);
+        recorder.count(&ResultKey::secondary("worker-1-retries"), 2);
         recorder.duration(&ResultKey::primary("first-item"), Duration::from_millis(3));
         recorder.duration(&ResultKey::primary("first-item"), Duration::from_millis(17));
+        recorder.duration(&ResultKey::secondary("worker-1"), Duration::from_millis(3));
         result.add_iteration(0, recorder);
         let mut compact = result.clone();
         compact.drop_zero_counts(false);
@@ -1927,11 +2004,28 @@ mod tests {
                 .count_results
                 .contains_key(&ResultKey::primary("seeded-sessions"))
         );
+        let compact_samples = &compact.iteration_results[0].count_samples;
+        assert!(!compact_samples.contains_key(&ResultKey::primary("seeded-sessions")));
+        assert!(!compact_samples.contains_key(&ResultKey::secondary("diagnostic-zero")));
+        assert_eq!(
+            compact_samples[&ResultKey::secondary("worker-1-retries")],
+            vec![2]
+        );
         result.drop_zero_counts(true);
         result.keep_primary_only();
         let json = serde_json::to_string(&result).unwrap();
         let parsed: BenchmarkRunResult = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.count_results.len(), 2);
+        let iteration = &parsed.iteration_results[0];
+        assert!(iteration.duration_samples.keys().all(|key| key.primary));
+        assert_eq!(iteration.duration_samples.len(), 1);
+        assert_eq!(
+            iteration
+                .count_samples
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>(),
+            parsed.count_results.keys().collect()
+        );
         assert_eq!(
             parsed.iteration_results[0].count_samples[&ResultKey::primary("seeded-sessions")],
             vec![0]
@@ -2058,6 +2152,11 @@ mod tests {
                 reason: "wrong CPU result".into(),
             },
         );
+        let invalid_reason = InvalidReason::Authentication {
+            route: "/anonymous".into(),
+            status: 403,
+        };
+        recorder.invalidate(invalid_reason.clone());
         let mut result = BenchmarkRunResult::new(run_config());
         result.add_iteration(0, recorder);
         let recorder = BenchmarkRecorder::new();
@@ -2076,6 +2175,12 @@ mod tests {
         assert!(parsed.duration_results.is_empty());
         assert!(parsed.count_results.is_empty());
         assert_eq!(parsed.failure_count(), 1);
+        assert_eq!(parsed.invalid_reasons, vec![invalid_reason.clone()]);
+        assert_eq!(
+            parsed.iteration_results[0].invalid_reasons,
+            vec![invalid_reason]
+        );
+        assert!(parsed.iteration_results[1].invalid_reasons.is_empty());
         assert_eq!(
             parsed.iteration_results[0].non_measurements[&key].reason(),
             "wrong CPU result"
@@ -2159,6 +2264,91 @@ mod tests {
         let mut result = serde_json::to_value(suite_result()).unwrap();
         result.as_object_mut().unwrap().remove("harness_version");
         assert!(serde_json::from_value::<BenchmarkSuiteResult>(result).is_err());
+    }
+
+    #[test]
+    fn console_scopes_invalid_runs_and_keeps_only_valid_performance_rows() {
+        let runs: Vec<_> = [7, 13, 19]
+            .into_iter()
+            .map(|size| RunConfig {
+                size,
+                ..run_config()
+            })
+            .collect();
+        let results = runs
+            .iter()
+            .map(|config| {
+                let recorder = BenchmarkRecorder::new();
+                recorder.duration(
+                    &"invocation".into(),
+                    Duration::from_millis(config.size as u64),
+                );
+                recorder.count(&"items".into(), config.size as u64);
+                if config.size != 7 {
+                    recorder.invalidate(InvalidReason::Authentication {
+                        route: "/anonymous".into(),
+                        status: 403,
+                    });
+                }
+                let mut run = BenchmarkRunResult::new(config.clone());
+                run.add_iteration(0, recorder);
+                run
+            })
+            .collect();
+        let mut result = BenchmarkResult {
+            name: "latency".into(),
+            description: String::new(),
+            entry_version: 1,
+            iterations: 1,
+            series_key: "key".into(),
+            measurement_environment: measurement_environment(),
+            ceiling: None,
+            runs,
+            results,
+            run_id: None,
+        };
+        let shown = result.view().to_string();
+        let invalid: Vec<_> = shown
+            .lines()
+            .filter(|line| line.contains("INVALID"))
+            .collect();
+        assert_eq!(invalid.len(), 2);
+        for size in [13, 19] {
+            assert!(
+                invalid
+                    .iter()
+                    .any(|line| line.contains(&format!("size {size}"))
+                        && line.contains("/anonymous")
+                        && line.contains("403")),
+                "{shown}"
+            );
+        }
+        let (_, tables) = shown.split_once("Results for").unwrap();
+        assert!(tables.contains("7.00ms"), "{shown}");
+        assert!(!tables.contains("13"), "{shown}");
+        assert!(!tables.contains("19"), "{shown}");
+        let saved: BenchmarkResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::to_value(&result).unwrap()
+        );
+        for run in &saved.results {
+            assert_eq!(
+                run.iteration_results[0].duration_samples[&ResultKey::primary("invocation")],
+                vec![run.run_config.size as f64]
+            );
+        }
+        result.results.remove(0);
+        let shown = result.view().to_string();
+        assert_eq!(
+            shown
+                .lines()
+                .filter(|line| line.contains("INVALID"))
+                .count(),
+            2
+        );
+        assert!(!shown.contains("Results for"), "{shown}");
     }
 
     fn measurement_environment() -> MeasurementEnvironment {
@@ -2276,7 +2466,7 @@ mod tests {
         let environment = measurement_environment();
         assert_eq!(
             environment.series_key(HARNESS_VERSION, 3),
-            "9905faa1e871f7cab96a278f371b15b238f7e77b80c04664fb35c371db3e4a24"
+            "9bf68d593be4fe0ef70c350aead67806c9ff4aa414212de513feae815c8a8d9e"
         );
         let key = environment.series_key(1, 3);
         assert_eq!(key, environment.series_key(1, 3));
@@ -2423,6 +2613,12 @@ mod tests {
                             let recorder = BenchmarkRecorder::new();
                             if index == 1 {
                                 recorder.failure(&"invocation".into(), "failed middle iteration");
+                                if config.size == 7 {
+                                    recorder.invalidate(InvalidReason::Authentication {
+                                        route: "/anonymous".into(),
+                                        status: 401,
+                                    });
+                                }
                             } else {
                                 recorder.duration(
                                     &"invocation".into(),
@@ -2470,6 +2666,14 @@ mod tests {
         );
         assert_eq!(merged.artifacts.as_ref().unwrap().fixtures.len(), 4);
         assert_eq!(merged.failure_count(), 3);
+        assert_eq!(merged.invalid_count(), 1);
+        assert_eq!(
+            merged.results[0].results[0].iteration_results[1]
+                .invalid_reasons
+                .len(),
+            1
+        );
+        assert!(merged.results[0].results[1].invalid_reasons.is_empty());
         assert_ne!(
             merged.results[0]
                 .measurement_environment

@@ -7,6 +7,7 @@ import {
   method,
   ok,
   AgentId,
+  PrincipalRef,
   reflection,
   Result,
   s,
@@ -314,11 +315,15 @@ TsPeer.implement({
     },
     async principalIdentityRoundTrip() {
       const tenant = `principal-${this.name}`
-      const typed = TsPrincipalPeer.client.upsert({ tenant })
+      const owner = new PrincipalRef("https://cross-sdk.example", "ts-peer")
+      const typed = TsPrincipalPeer.client.upsert({ tenant, owner })
       const complete = await typed.value()
       const discovered = reflection.getAgentType("TsPrincipalPeer")
       if (!discovered) return "missing-principal-type"
-      const reflected = await discovered.client.upsert({ tenant }).method("value").invokeJson({})
+      const reflected = await discovered.client
+        .upsert({ tenant, owner: owner.toJSON() })
+        .method("value")
+        .invokeJson({})
       const identity = AgentId.parse(reflected.metadata.agentId)
       if ((await typed.agentId()) !== identity) {
         return "invalid-principal-identity"
@@ -391,7 +396,7 @@ TsPeer.implement({
         char: "ß",
         enumValue: "violet",
         flags: { read: true, write: false, admin: false },
-        variant: { tag: "case0", val: "variant-input" },
+        variant: { tag: "text", val: "variant-input" },
         tuple: ["tuple", 44, false],
         list: [1, 65_000],
         fixed: ["left", "right"],
@@ -418,7 +423,7 @@ TsPeer.implement({
         char: "λ",
         enumValue: "cyan",
         flags: { read: true, write: true, admin: true },
-        variant: { tag: "case0", val: "variant-input" },
+        variant: { tag: "text", val: "variant-input" },
         tuple: ["tuple!", 40, true],
         list: [11, 65_010],
         fixed: ["right", "left"],

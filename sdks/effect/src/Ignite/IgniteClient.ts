@@ -39,7 +39,7 @@
  *   over a scoped effect so the permit is released on stream
  *   completion AND on early interruption.
  *
- * Resource lifecycle: the WIT host bindings only expose synchronous
+ * Resource lifecycle: the WIT host bindings only expose async
  * `Db*` resource constructors / methods — there is no public `close`
  * on `DbConnection`. The adapter relies on the host's GC to free
  * resources once the JS handle becomes unreachable.
@@ -73,7 +73,7 @@ import {
   type DbValue,
 } from "golem:rdbms/ignite2@1.5.0"
 import { IgniteHostClient } from "../host/IgniteHostClient.js"
-import { READ_PREFIX_RE, sqlErrorFor } from "../internal/rdbmsShared.js"
+import { READ_PREFIX_RE, dropHostResource, hostCall, sqlErrorFor } from "../internal/rdbmsShared.js"
 import { decodeRows, decodeRowsValues, encodeAllParams } from "./internal/codec.js"
 
 export {
@@ -220,10 +220,14 @@ const isReader = (sql: string): boolean => READ_PREFIX_RE.test(sql)
 const targetQuery = (target: Target, sql: string, params: Array<DbValue>) =>
   target._tag === "base" ? target.db.query(sql, params) : target.tx.query(sql, params)
 
-const targetExecute = (target: Target, sql: string, params: Array<DbValue>): bigint =>
+const targetExecute = (target: Target, sql: string, params: Array<DbValue>): Promise<bigint> =>
   target._tag === "base" ? target.db.execute(sql, params) : target.tx.execute(sql, params)
 
-const targetQueryStream = (target: Target, sql: string, params: Array<DbValue>): DbResultStream =>
+const targetQueryStream = (
+  target: Target,
+  sql: string,
+  params: Array<DbValue>,
+): Promise<DbResultStream> =>
   target._tag === "base" ? target.db.queryStream(sql, params) : target.tx.queryStream(sql, params)
 
 const buildConnection = (target: Target, decodeTemporal: TemporalDecodeMode): Connection => {
@@ -237,11 +241,11 @@ const buildConnection = (target: Target, decodeTemporal: TemporalDecodeMode): Co
     raw: boolean,
   ): Effect.Effect<unknown, SqlError> =>
     withLock(
-      Effect.try({
-        try: () => {
+      hostCall(
+        async () => {
           const encoded = encodeAllParams(params)
           if (isReader(sql)) {
-            const result = targetQuery(target, sql, encoded)
+            const result = await targetQuery(target, sql, encoded)
             const decoded = decodeRows(result.rows, result.columns, decodeTemporal)
             if (raw) {
               return {
@@ -254,12 +258,12 @@ const buildConnection = (target: Target, decodeTemporal: TemporalDecodeMode): Co
             }
             return decoded
           }
-          const affected = targetExecute(target, sql, encoded)
+          const affected = await targetExecute(target, sql, encoded)
           if (raw) return affected
           return []
         },
-        catch: (cause) => sqlError(cause, "Failed to execute statement", "execute"),
-      }),
+        (cause) => sqlError(cause, "Failed to execute statement", "execute"),
+      ),
     )
 
   const runValues = (
@@ -267,18 +271,18 @@ const buildConnection = (target: Target, decodeTemporal: TemporalDecodeMode): Co
     params: ReadonlyArray<unknown>,
   ): Effect.Effect<ReadonlyArray<ReadonlyArray<unknown>>, SqlError> =>
     withLock(
-      Effect.try({
-        try: () => {
+      hostCall(
+        async () => {
           const encoded = encodeAllParams(params)
           if (isReader(sql)) {
-            const result = targetQuery(target, sql, encoded)
+            const result = await targetQuery(target, sql, encoded)
             return decodeRowsValues(result.rows, decodeTemporal)
           }
-          targetExecute(target, sql, encoded)
+          await targetExecute(target, sql, encoded)
           return []
         },
-        catch: (cause) => sqlError(cause, "Failed to execute statement", "executeValues"),
-      }),
+        (cause) => sqlError(cause, "Failed to execute statement", "executeValues"),
+      ),
     )
 
   const conn: Connection = {
@@ -317,23 +321,24 @@ const buildConnection = (target: Target, decodeTemporal: TemporalDecodeMode): Co
               yield* Effect.addFinalizer(() => lock.release(1))
             }),
           )
-          const dbStream = yield* Effect.try({
-            try: () => {
+          const dbStream = yield* hostCall(
+            async () => {
               const encoded = encodeAllParams(params)
-              return targetQueryStream(target, sql, encoded)
+              return await targetQueryStream(target, sql, encoded)
             },
-            catch: (cause) => sqlError(cause, "Failed to open result stream", "executeStream"),
-          })
-          const columns = yield* Effect.try({
-            try: () => dbStream.getColumns(),
-            catch: (cause) => sqlError(cause, "Failed to fetch stream columns", "executeStream"),
-          })
+            (cause) => sqlError(cause, "Failed to open result stream", "executeStream"),
+          )
+          yield* Effect.addFinalizer(() => Effect.sync(() => dropHostResource(dbStream)))
+          const columns = yield* hostCall(
+            async () => await dbStream.getColumns(),
+            (cause) => sqlError(cause, "Failed to fetch stream columns", "executeStream"),
+          )
           const stream: Stream.Stream<Record<string, unknown>, SqlError> = Stream.paginate(
             undefined as void,
             () =>
-              Effect.try({
-                try: () => {
-                  const next = dbStream.getNext()
+              hostCall(
+                async () => {
+                  const next = await dbStream.getNext()
                   if (next === undefined) {
                     return [
                       [] as ReadonlyArray<Record<string, unknown>>,
@@ -353,8 +358,8 @@ const buildConnection = (target: Target, decodeTemporal: TemporalDecodeMode): Co
                     Option.some<void>(undefined),
                   ] as const
                 },
-                catch: (cause) => sqlError(cause, "Failed to pull next batch", "executeStream"),
-              }),
+                (cause) => sqlError(cause, "Failed to pull next batch", "executeStream"),
+              ),
           )
           return stream
         }),
@@ -403,11 +408,11 @@ const makeImpl = (
       : undefined
 
     const host = yield* IgniteHostClient
-    const db = yield* Effect.try({
-      try: () => host.open(config.connectionAddress),
-      catch: (cause) =>
+    const db = yield* hostCall(
+      async () => await host.open(config.connectionAddress),
+      (cause) =>
         sqlError(cause, `Failed to open Ignite connection at ${config.connectionAddress}`, "open"),
-    })
+    )
 
     const clientLock = yield* Semaphore.make(1)
 
@@ -446,10 +451,10 @@ const makeImpl = (
           }
           yield* Scope.addFinalizer(scope, clientLock.release(1).pipe(Effect.asVoid))
           const txExit = yield* Effect.exit(
-            Effect.try({
-              try: () => db.beginTransaction(),
-              catch: (cause) => sqlError(cause, "Failed to begin transaction", "beginTransaction"),
-            }),
+            hostCall(
+              async () => await db.beginTransaction(),
+              (cause) => sqlError(cause, "Failed to begin transaction", "beginTransaction"),
+            ),
           )
           if (Exit.isFailure(txExit)) {
             yield* Scope.close(scope, Exit.void)
@@ -469,10 +474,10 @@ const makeImpl = (
       const target = txTarget(conn)
       if (!target) return Effect.void
       return target.txLock.withPermits(1)(
-        Effect.try({
-          try: () => target.tx.commit(),
-          catch: (cause) => sqlError(cause, "Failed to commit transaction", "commit"),
-        }),
+        hostCall(
+          async () => await target.tx.commit(),
+          (cause) => sqlError(cause, "Failed to commit transaction", "commit"),
+        ),
       )
     }
 
@@ -480,10 +485,10 @@ const makeImpl = (
       const target = txTarget(conn)
       if (!target) return Effect.void
       return target.txLock.withPermits(1)(
-        Effect.try({
-          try: () => target.tx.rollback(),
-          catch: (cause) => sqlError(cause, "Failed to rollback transaction", "rollback"),
-        }),
+        hostCall(
+          async () => await target.tx.rollback(),
+          (cause) => sqlError(cause, "Failed to rollback transaction", "rollback"),
+        ),
       )
     }
 

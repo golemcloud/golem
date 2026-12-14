@@ -65,9 +65,44 @@ declare module 'golem:secrets/types@0.1.0' {
     category?: string;
   };
   /**
+   * The canonical kinds of authenticated egress refusal. WASI HTTP carries
+   * these in `internal-error(some("golem-egress-auth: <kind>: <message>"))`.
+   * The kind uses the exact spelling below. The message is nonempty and
+   * contains only fixed text and bounded, value-free context.
+   */
+  export type EgressAuthKind = "destination" | "hold" | "network" | "deleted-revision" | "consent-pending" | "body-too-large" | "token-endpoint";
+  /**
    * Bounded, value-free causes of a refused secret egress operation.
    */
-  export type EgressAuthError = "unsupported-invocation" | "unsupported-owner" | "invalid-handle" | "hold-denied" | "network-denied" | "unavailable" | "destination-rejected" | "stand-in-unavailable";
+  export type EgressAuthError =
+  {
+    tag: 'unsupported-invocation'
+  } |
+  {
+    tag: 'unsupported-owner'
+  } |
+  {
+    tag: 'invalid-handle'
+  } |
+  {
+    tag: 'hold-denied'
+  } |
+  {
+    tag: 'network-denied'
+  } |
+  {
+    tag: 'unavailable'
+  } |
+  {
+    tag: 'destination-rejected'
+  } |
+  {
+    tag: 'stand-in-unavailable'
+  } |
+  {
+    tag: 'canonical'
+    val: EgressAuthKind
+  };
   /**
    * Errors common to operations on secrets.
    */

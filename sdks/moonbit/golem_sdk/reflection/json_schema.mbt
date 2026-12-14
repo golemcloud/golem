@@ -1,10 +1,11 @@
 ///|
 /// Render the canonical JSON carrier of a reflected schema as JSON Schema.
 /// Named definitions remain references, so recursive graphs are finite.
+/// Malformed JSON examples raise `ReflectError::Schema`.
 pub fn SchemaRef::to_json_schema(
   self : SchemaRef,
   include_draft_marker~ : Bool = true,
-) -> Json {
+) -> Json raise ReflectError {
   let root = schema_json(self.graph, self.root)
   let fields : Map[String, Json] = match root {
     Object(value) => value
@@ -253,7 +254,7 @@ fn schema_resolves_to_option(
 fn schema_record(
   graph : @model.SchemaGraph,
   fields : Array[@model.NamedFieldType],
-) -> Json {
+) -> Json raise ReflectError {
   let properties : Map[String, Json] = Map([])
   let required : Array[Json] = []
   for field in fields {
@@ -277,7 +278,7 @@ fn schema_record(
 fn schema_with_metadata(
   rendered : Json,
   metadata : @types.MetadataEnvelope,
-) -> Json {
+) -> Json raise ReflectError {
   let fields = match rendered {
     Object(fields) => fields
     _ => Map([])
@@ -290,7 +291,15 @@ fn schema_with_metadata(
     fields["x-golem-aliases"] = schema_strings(metadata.aliases)
   }
   if !metadata.examples.is_empty() {
-    fields["examples"] = schema_strings(metadata.examples)
+    let examples : Array[Json] = []
+    for text in metadata.examples {
+      examples.push(
+        @json.parse(text) catch {
+          error => raise Schema("invalid schema example: \{repr(error)}")
+        },
+      )
+    }
+    fields["examples"] = Json::array(examples)
   }
   match metadata.deprecated {
     Some(note) => {
@@ -371,14 +380,23 @@ fn schema_quantity_bound(value : @types.QuantityValue) -> Json {
 fn schema_variant(
   graph : @model.SchemaGraph,
   cases : Array[@model.VariantCaseType],
-) -> Json {
+) -> Json raise ReflectError {
   let choices : Array[Json] = []
   for entry in cases {
     match entry.payload {
-      None => choices.push(Json::object({ "const": Json::string(entry.name) }))
+      None =>
+        choices.push(
+          schema_with_metadata(
+            Json::object({ "const": Json::string(entry.name) }),
+            entry.metadata,
+          ),
+        )
       Some(payload) => {
         let properties : Map[String, Json] = Map([])
-        properties[entry.name] = schema_json(graph, payload)
+        properties[entry.name] = schema_with_metadata(
+          schema_json(graph, payload),
+          entry.metadata,
+        )
         choices.push(
           Json::object({
             "type": Json::string("object"),
@@ -409,7 +427,7 @@ fn schema_result_side(
   graph : @model.SchemaGraph,
   name : String,
   payload : @model.SchemaType?,
-) -> Json {
+) -> Json raise ReflectError {
   let properties : Map[String, Json] = Map([])
   properties[name] = match payload {
     Some(value) => schema_json(graph, value)
@@ -424,7 +442,10 @@ fn schema_result_side(
 }
 
 ///|
-fn schema_json(graph : @model.SchemaGraph, schema : @model.SchemaType) -> Json {
+fn schema_json(
+  graph : @model.SchemaGraph,
+  schema : @model.SchemaType,
+) -> Json raise ReflectError {
   let rendered = match schema.body {
     Ref(id) =>
       Json::object({

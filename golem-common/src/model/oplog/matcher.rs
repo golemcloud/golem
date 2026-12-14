@@ -612,6 +612,10 @@ impl PublicOplogEntry {
                 Self::string_match("snapshotconfirmed", &[], query_path, query)
                     || Self::string_match("snapshot-confirmed", &[], query_path, query)
             }
+            PublicOplogEntry::PeriodicSnapshotRejections(_) => {
+                Self::string_match("periodicsnapshotrejections", &[], query_path, query)
+                    || Self::string_match("periodic-snapshot-rejections", &[], query_path, query)
+            }
             PublicOplogEntry::SpanClosed(_params) => {
                 Self::string_match("spanclosed", &[], query_path, query)
                     || Self::string_match("span-closed", &[], query_path, query)
@@ -625,6 +629,22 @@ impl PublicOplogEntry {
                         query_path,
                         query,
                     )
+            }
+            PublicOplogEntry::RpcWaiterRegistered(params) => {
+                Self::string_match("rpcwaiterregistered", &[], query_path, query)
+                    || Self::string_match("rpc-waiter-registered", &[], query_path, query)
+                    || Self::string_match(&params.invocation_id.to_string(), &[], query_path, query)
+                    || Self::string_match(
+                        &params.waiter_agent_id.to_string(),
+                        &[],
+                        query_path,
+                        query,
+                    )
+            }
+            PublicOplogEntry::RpcWaitersWoken(params) => {
+                Self::string_match("rpcwaiterswoken", &[], query_path, query)
+                    || Self::string_match("rpc-waiters-woken", &[], query_path, query)
+                    || Self::string_match(&params.invocation_id.to_string(), &[], query_path, query)
             }
             PublicOplogEntry::OplogProcessorCheckpoint(_params) => {
                 Self::string_match("oplogprocessorcheckpoint", &[], query_path, query)

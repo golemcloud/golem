@@ -29,6 +29,7 @@ pub mod emulated_registry_service;
 pub mod emulated_worker_service;
 pub mod executor_test;
 pub mod invocation_session;
+pub mod request_payload_outage;
 pub mod restart;
 pub mod rpc_decorator;
 pub mod scheduler_storage_decorator;
@@ -55,6 +56,7 @@ pub use golem_test_framework::dsl::invocation_session::{
     InvocationSession, InvocationSessionResultExt, InvocationStartBuilder, SessionOutcome,
     SessionTerminal, id_target, key_target, resume_attach, start_target_id, stream_reference,
 };
+pub use request_payload_outage::RequestPayloadOutage;
 pub use restart::Teardown;
 pub use rpc_decorator::{DecoratedRpc, RpcDecorator};
 pub use snapshot_recovery_events::{
@@ -87,7 +89,9 @@ use golem_common::model::card::{
     Card, CardId, CardManagedByRuntimeDerived, StoredCard, parse_permission_fields,
 };
 use golem_common::model::component::{ComponentId, ComponentRevision, PluginInstallationId};
-use golem_common::model::durable_stream::{StreamExportForkAdmittedRecord, StreamSessionRecord};
+use golem_common::model::durable_stream::{
+    AttemptId, StreamExportForkAdmittedRecord, StreamSessionKey, StreamSessionRecord,
+};
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
@@ -95,11 +99,11 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::invocation_context::{InvocationContextStack, SpanId};
 use golem_common::model::oplog::{
-    AgentError, HostResponse, HostResponseEntityInvocation,
+    AgentError, DurableFunctionType, HostResponse, HostResponseEntityInvocation,
     HostResponseP3HttpClientConsumeBodyChunk, OplogEntry, OplogPayload, PayloadId, RawOplogPayload,
-    SnapshotAssistedUpdateDetails, host_functions::HostFunctionName, types::ObjectMetadata,
-    types::SerializableEntityBodyExecution, types::SerializableP3HttpBodyChunk,
-    types::SerializableToolOperationTerminal,
+    SnapshotAssistedUpdateDetails, UpdateDescription, host_functions::HostFunctionName,
+    types::ObjectMetadata, types::SerializableEntityBodyExecution,
+    types::SerializableP3HttpBodyChunk, types::SerializableToolOperationTerminal,
 };
 use golem_common::model::regions::OplogRegion;
 mod oplog_fixture;
@@ -143,7 +147,7 @@ use golem_worker_executor::model::{
     AgentConfig, ExecutionStatus, HydratedUpdate, LastError, TrapType,
 };
 use golem_worker_executor::native_tool::{
-    NativeToolAdapter, NativeToolCatalog, NativeToolRegistration,
+    NativeFileOptions, NativeToolAdapter, NativeToolCatalog, NativeToolRegistration,
 };
 use golem_worker_executor::preview2::golem::agent::host::{
     HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
@@ -242,7 +246,7 @@ use tonic_tracing_opentelemetry::middleware::client::OtelGrpcService;
 use tower::ServiceBuilder;
 use tracing::{Level, debug, info};
 use uuid::{Uuid, uuid};
-use wasmtime::component::{Instance, Resource, ResourceAny};
+use wasmtime::component::{Resource, ResourceAny};
 use wasmtime::{MemoryKind, ResourceLimiterAsync, Store};
 use wasmtime_wasi::WasiView;
 
@@ -679,33 +683,6 @@ impl TestWorkerExecutor {
     /// The port the executor's gRPC API listens on.
     pub fn grpc_port(&self) -> u16 {
         self._run_details.grpc_port
-    }
-
-    /// Exercises creation and lookup of the virtual owner used by native external-tool ingress.
-    /// The returned worker is only valid while this executor's service graph is alive.
-    pub async fn get_or_add_ephemeral_external_tool(
-        &self,
-        component_id: ComponentId,
-        environment_id: EnvironmentId,
-        idempotency_key: &IdempotencyKey,
-        invocation_context: &InvocationContextStack,
-        caller: Caller,
-    ) -> Result<Arc<Worker<TestWorkerCtx>>, WorkerExecutorError> {
-        let services = self
-            .services
-            .as_ref()
-            .expect("test service graph is captured");
-        services
-            .active_agents()
-            .get_or_add_ephemeral_external_tool(
-                services,
-                component_id,
-                environment_id,
-                idempotency_key,
-                invocation_context,
-                caller,
-            )
-            .await
     }
 
     /// Exercises executor-internal external-tool admission without introducing a public transport.
@@ -1373,6 +1350,16 @@ impl TestWorkerExecutor {
         self.gate_oplog_function_end(agent_id, function, None, fail)
     }
 
+    /// Fails the append of the agent's next `Start` of `function`, as a crash right before that
+    /// `Start` became durable.
+    pub fn fail_next_oplog_start(&self, agent_id: &AgentId, function: HostFunctionName) {
+        self.additional_test_deps
+            .oplog_start_failures
+            .lock()
+            .unwrap()
+            .insert(*agent_id, function);
+    }
+
     /// Holds the End receipt of an already-started call. Concurrent calls with the same
     /// function name must select their recorded Start, not whichever Start is observed first.
     pub fn gate_oplog_function_end_at(
@@ -1482,28 +1469,13 @@ impl TestWorkerExecutor {
         indexes: impl IntoIterator<Item = OplogIndex>,
     ) -> anyhow::Result<()> {
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
-        let worker_service = self
-            .services
-            .as_ref()
-            .ok_or_else(|| anyhow!("the test service graph is not captured"))?
-            .worker_service();
-        let metadata = worker_service
-            .get(&owned_agent_id)
-            .await?
-            .ok_or_else(|| anyhow!("no metadata for {owned_agent_id}"))?;
         let worker = self
             .additional_test_deps
             .try_get_worker(&owned_agent_id)
             .await
             .ok_or_else(|| anyhow!("worker is not loaded: {owned_agent_id}"))?;
-        let status = worker.get_last_known_status().await;
-        worker_service
-            .reject_periodic_snapshots(
-                &owned_agent_id,
-                metadata.initial_worker_metadata.fingerprint,
-                &status,
-                &indexes.into_iter().collect(),
-            )
+        worker
+            .record_periodic_snapshot_rejections(indexes.into_iter().collect())
             .await?;
         Ok(())
     }
@@ -1537,23 +1509,19 @@ impl TestWorkerExecutor {
         agent_id: &AgentId,
     ) -> anyhow::Result<std::collections::BTreeSet<OplogIndex>> {
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
-        let worker_service = self
-            .services
+        let worker = self
+            .additional_test_deps
+            .try_get_worker(&owned_agent_id)
+            .await
+            .ok_or_else(|| anyhow!("worker is not loaded: {owned_agent_id}"))?;
+        let metadata = worker.get_latest_worker_metadata().await;
+        Ok(metadata
+            .last_known_status
+            .rejected_periodic_snapshots
             .as_ref()
-            .ok_or_else(|| anyhow!("the test service graph is not captured"))?
-            .worker_service();
-        let metadata = worker_service
-            .get(&owned_agent_id)
-            .await?
-            .ok_or_else(|| anyhow!("no metadata for {owned_agent_id}"))?;
-        Ok(worker_service
-            .get_rejected_periodic_snapshots(
-                &owned_agent_id,
-                metadata.initial_worker_metadata.fingerprint,
-            )
-            .await?
-            .into_iter()
-            .collect())
+            .filter(|(owner, _)| *owner == metadata.fingerprint)
+            .map(|(_, indexes)| indexes.iter().copied().collect())
+            .unwrap_or_default())
     }
 
     pub fn fail_next_oplog_download(&self, agent_id: &AgentId) {
@@ -1903,6 +1871,33 @@ impl TestWorkerExecutor {
         (entered_rx, release_tx)
     }
 
+    /// Holds one prepared attachment-authority response after reading the real oplog status.
+    /// No production lock is held, and dropping the release sender returns the captured response.
+    pub fn gate_prepared_session_authority(
+        &self,
+        session_key: StreamSessionKey,
+        attempt_id: AttemptId,
+        epoch: u64,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.additional_test_deps
+            .prepared_session_authority_gates
+            .lock()
+            .unwrap()
+            .insert(
+                (session_key, attempt_id, epoch),
+                OplogReadGate {
+                    entered_tx,
+                    release_rx,
+                },
+            );
+        (entered_rx, release_tx)
+    }
+
     /// Holds one external-payload download in the oplog dependency wrapper. The receipt
     /// follows an actual Pending poll of the withheld delivery, not a native filesystem poll.
     pub fn gate_next_oplog_payload_read(
@@ -2068,7 +2063,33 @@ impl TestWorkerExecutor {
             .append_after_commit
             .lock()
             .unwrap()
-            .insert(*agent_id);
+            .insert(
+                *agent_id,
+                OplogEntry::Suspend {
+                    timestamp: golem_common::model::Timestamp::now_utc(),
+                },
+            );
+    }
+
+    /// Appends the `PendingUpdate` that an automatic update request writes, buffered after the
+    /// next source commit has flushed.
+    pub fn append_automatic_update_after_next_oplog_commit(
+        &self,
+        agent_id: &AgentId,
+        target_revision: ComponentRevision,
+    ) {
+        self.additional_test_deps
+            .append_after_commit
+            .lock()
+            .unwrap()
+            .insert(
+                *agent_id,
+                OplogEntry::pending_update(
+                    UpdateDescription::Automatic { target_revision },
+                    None,
+                    Box::new(Caller::anonymous()),
+                ),
+            );
     }
 
     pub async fn commit_oplog(&self, agent_id: &AgentId) -> anyhow::Result<()> {
@@ -3321,6 +3342,7 @@ pub struct TestExecutorOverrides {
     pub resource_limits: Option<Arc<dyn ResourceLimits>>,
     pub native_tool_metadata: Option<golem_common::schema::tool::Tool>,
     pub native_replay_upgrade_probe: Option<Arc<NativeReplayUpgradeProbe>>,
+    pub native_scratch_probe: Option<Arc<NativeScratchProbe>>,
     /// Named retry policies that the executor's `EnvironmentStateService`
     /// should expose to running agents (mirrors `retryPolicyDefaults` in
     /// `golem.yaml`).  When `None`, an empty policy list is used.
@@ -3670,6 +3692,7 @@ pub async fn truncate_archived_oplog_chunk(
     let truncated = CompressedOplogChunk {
         count: chunk.count,
         compressed_data: zstd::encode_all(&encoded[..encoded.len() / 2], 0)?,
+        pin: chunk.pin,
     };
 
     let storage = sqlite_indexed_storage(deps, context).await?;
@@ -4106,23 +4129,431 @@ impl Drop for RuntimeDisposalReceipt {
     }
 }
 
+/// The response body limit of the native test helper's HTTP calls.
+pub const NATIVE_TEST_MAX_HTTP_BODY: usize = 1024 * 1024;
+
 type NativeTestContext = golem_worker_executor::native_tool::NativeToolContext<TestWorkerCtx>;
 
 #[golem_native_tool::tool_definition(version = "1.0.0")]
 trait NativeDurableHelper {
     async fn touch(&self, context: &mut NativeTestContext) -> golem_native_tool::HostResult<()>;
+    async fn custom_receipt(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<String>;
+    async fn http_then_receipt(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<String>;
+    async fn filesystem_rights(
+        &self,
+        context: &mut NativeTestContext,
+    ) -> golem_native_tool::HostResult<String>;
+    async fn cancel_http(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<u16>;
+    async fn head(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<u16>;
+    async fn exchange(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+        body: String,
+    ) -> golem_native_tool::HostResult<String>;
+    async fn bounded_exchange(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+        max_body_bytes: u64,
+    ) -> golem_native_tool::HostResult<String>;
+    async fn scratch(
+        &self,
+        context: &mut NativeTestContext,
+        value: String,
+    ) -> golem_native_tool::HostResult<String>;
 }
 
-struct NativeDurableHelperImpl(Arc<AtomicUsize>);
+/// Makes concurrent native scratch writers meet before they read, and records each read as
+/// `(live, value, nonce)`.
+pub struct NativeScratchProbe {
+    barrier: tokio::sync::Barrier,
+    reads: std::sync::Mutex<Vec<(bool, String, u64)>>,
+}
+
+impl NativeScratchProbe {
+    pub fn new(writers: usize) -> Self {
+        Self {
+            barrier: tokio::sync::Barrier::new(writers),
+            reads: Default::default(),
+        }
+    }
+
+    pub fn reads(&self) -> Vec<(bool, String, u64)> {
+        self.reads.lock().unwrap().clone()
+    }
+}
+
+struct NativeDurableHelperImpl(Arc<AtomicUsize>, Option<Arc<NativeScratchProbe>>);
+
+#[derive(golem_common::schema::IntoSchema, FromSchema)]
+struct NativeNonce {
+    purpose: String,
+    value: u64,
+}
+
+impl NativeDurableHelperImpl {
+    async fn next_nonce(&self, ctx: &mut NativeTestContext) -> anyhow::Result<u64> {
+        let input = NativeNonce {
+            purpose: "owner-nonce".to_string(),
+            value: 17,
+        };
+        let response = ctx
+            .custom_durable_call(
+                "test:native::next-nonce",
+                DurableFunctionType::ReadLocal,
+                &input,
+                async |body, _, _| {
+                    let value = body
+                        .custom_durable_call(
+                            "test:native::nonce-effect",
+                            DurableFunctionType::ReadLocal,
+                            &input,
+                            async |_, _, _| {
+                                self.0.fetch_add(1, Ordering::SeqCst);
+                                Ok(Ok::<_, String>(Uuid::new_v4().as_u128() as u64))
+                            },
+                        )
+                        .await?
+                        .map_err(anyhow::Error::msg)?;
+                    body.get_environment().await?;
+                    Ok(Ok::<_, String>(NativeNonce {
+                        purpose: input.purpose.clone(),
+                        value,
+                    }))
+                },
+            )
+            .await?
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            response.purpose == input.purpose,
+            "custom payload lost its purpose"
+        );
+        Ok(response.value)
+    }
+}
 
 #[golem_native_tool::tool_implementation]
 impl NativeDurableHelper for NativeDurableHelperImpl {
     async fn touch(&self, ctx: &mut NativeTestContext) -> golem_native_tool::HostResult<()> {
+        self.next_nonce(ctx).await?;
         ctx.get_environment().await?;
-        if ctx.is_live() {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
         Ok(())
+    }
+
+    async fn custom_receipt(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let receipt = ctx.custom_durable_call(
+            "test:native::custom-receipt",
+            DurableFunctionType::WriteRemote,
+            &uri,
+            async |body, _, key| {
+                let nonce = self.next_nonce(body).await?;
+                let uri: axum::http::Uri = uri.parse()?;
+                let mut peer = tokio::net::TcpStream::connect(uri.authority().unwrap().as_str()).await?;
+                peer.write_all(format!(
+                    "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\nIdempotency-Key: {}\r\nX-Native-Nonce: {}\r\n\r\n",
+                    uri.path(), uri.authority().unwrap(), key.value, nonce,
+                ).as_bytes()).await?;
+                let mut response = Vec::new();
+                peer.read_to_end(&mut response).await?;
+                anyhow::ensure!(response.ends_with(b"receipt-29"), "custom peer did not return its receipt");
+                body.get_environment().await?;
+                Ok(Ok::<_, String>(NativeNonce {
+                    purpose: key.value.to_string(), value: nonce,
+                }))
+            },
+        ).await?.map_err(anyhow::Error::msg)?;
+        // A completed outer replay skips all of its children, but not the next root call.
+        ctx.get_environment().await?;
+        let next = self.next_nonce(ctx).await?;
+        Ok(format!("{}|{}|{}", receipt.purpose, receipt.value, next))
+    }
+
+    async fn http_then_receipt(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<String> {
+        let status = ctx
+            .custom_durable_call(
+                "test:native::custom-http",
+                DurableFunctionType::WriteRemote,
+                &uri,
+                async |body, _, _| {
+                    Ok(Ok::<_, String>(
+                        self.head(body, format!("{uri}/inside")).await?,
+                    ))
+                },
+            )
+            .await?
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(status == 204);
+        self.custom_receipt(ctx, uri).await
+    }
+
+    async fn cancel_http(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<u16> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let live = ctx.is_live();
+        let request = axum::http::Request::builder()
+            .uri(format!("{uri}/cancel"))
+            .body(bytes::Bytes::new())?;
+        tokio::select! {
+            biased;
+            result = ctx.send_http(request, None, NATIVE_TEST_MAX_HTTP_BODY) => anyhow::bail!("cancelled request returned: {}", result.is_ok()),
+            signal = async {
+                if live {
+                    let uri: axum::http::Uri = uri.parse()?;
+                    let mut peer = tokio::net::TcpStream::connect(uri.authority().unwrap().as_str()).await?;
+                    peer.write_all(b"GET /cancel-control HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await?;
+                    let mut response = Vec::new();
+                    peer.read_to_end(&mut response).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            } => signal?,
+        }
+        ctx.get_environment().await?;
+        self.head(ctx, format!("{uri}/after")).await
+    }
+
+    async fn filesystem_rights(
+        &self,
+        ctx: &mut NativeTestContext,
+    ) -> golem_native_tool::HostResult<String> {
+        use wasmtime_wasi::p3::bindings::filesystem::types::ErrorCode;
+
+        let path = "native-rights.txt";
+        match ctx
+            .open_file(
+                path,
+                NativeFileOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(mut file) => {
+                file.write_at(0, bytes::Bytes::from_static(b"rights-17"))
+                    .await?;
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<WorkerExecutorError>(),
+                    Some(WorkerExecutorError::PermissionDenied { .. })
+                ) =>
+            {
+                return Ok("denied".into());
+            }
+            Err(error) => return Err(error),
+        }
+        let read_only = ctx
+            .open_file(
+                path,
+                NativeFileOptions {
+                    read: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        match read_only.write_via_stream(None).await {
+            Err(error) => {
+                anyhow::ensure!(matches!(
+                    error.downcast_ref::<ErrorCode>(),
+                    Some(ErrorCode::NotPermitted)
+                ))
+            }
+            Ok(_) => anyhow::bail!("read-only descriptor accepted a write"),
+        }
+        let write_only = ctx
+            .open_file(
+                path,
+                NativeFileOptions {
+                    write: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        match write_only.read_via_stream(0).await {
+            Err(error) => {
+                anyhow::ensure!(matches!(
+                    error.downcast_ref::<ErrorCode>(),
+                    Some(ErrorCode::NotPermitted)
+                ))
+            }
+            Ok(_) => anyhow::bail!("write-only descriptor accepted a read"),
+        }
+        let mut reader = read_only.read_via_stream(0).await?;
+        anyhow::ensure!(reader.read(100).await? == "rights-17");
+        Ok("descriptor-rights-enforced".into())
+    }
+
+    async fn head(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<u16> {
+        let response = ctx
+            .send_http(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::HEAD)
+                    .uri(uri)
+                    .body(bytes::Bytes::new())?,
+                None,
+                NATIVE_TEST_MAX_HTTP_BODY,
+            )
+            .await?
+            .map_err(|error| anyhow!("HTTP: {error:?}"))?;
+        anyhow::ensure!(response.response.version() == axum::http::Version::HTTP_11);
+        anyhow::ensure!(response.response.extensions().is_empty());
+        Ok(response.response.status().as_u16())
+    }
+
+    async fn exchange(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+        body: String,
+    ) -> golem_native_tool::HostResult<String> {
+        let response = ctx
+            .send_http(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri(uri)
+                    .header("te", "trailers")
+                    .header("content-length", body.len())
+                    .body(bytes::Bytes::from(body))?,
+                None,
+                NATIVE_TEST_MAX_HTTP_BODY,
+            )
+            .await?;
+        match response {
+            Ok(response) => {
+                anyhow::ensure!(response.response.version() == axum::http::Version::HTTP_11);
+                anyhow::ensure!(
+                    response
+                        .trailers
+                        .as_ref()
+                        .is_none_or(|trailers| !trailers.contains_key("connection"))
+                );
+                Ok(format!(
+                    "{}|{}|{}",
+                    response.response.status().as_u16(),
+                    String::from_utf8(response.response.into_body().to_vec())?,
+                    response
+                        .trailers
+                        .as_ref()
+                        .and_then(|trailers| trailers.get("x-native-trailer"))
+                        .map(|value| value.to_str())
+                        .transpose()?
+                        .unwrap_or("none")
+                ))
+            }
+            Err(error) => Ok(format!("error:{error:?}")),
+        }
+    }
+
+    async fn bounded_exchange(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+        max_body_bytes: u64,
+    ) -> golem_native_tool::HostResult<String> {
+        let response = ctx
+            .send_http(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::GET)
+                    .uri(uri)
+                    .body(bytes::Bytes::new())?,
+                None,
+                usize::try_from(max_body_bytes)?,
+            )
+            .await?;
+        Ok(match response {
+            Ok(response) => format!("body:{}", response.response.body().len()),
+            Err(error) => format!("error:{error:?}"),
+        })
+    }
+
+    async fn scratch(
+        &self,
+        ctx: &mut NativeTestContext,
+        value: String,
+    ) -> golem_native_tool::HostResult<String> {
+        let nonce = self.next_nonce(ctx).await?;
+        let live = ctx.is_live();
+        let probe = self.1.as_ref().expect("native scratch probe configured");
+        let path = "native-owner-scratch.txt";
+        let file = ctx
+            .open_file(
+                path,
+                golem_worker_executor::native_tool::NativeFileOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    exclusive: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let mut writer = file.write_via_stream(Some(0)).await?;
+        let split = value.len() / 3;
+        let first = writer
+            .write(value.as_bytes()[..split].to_vec().into())
+            .await?;
+        let second = writer
+            .write(value.as_bytes()[split..].to_vec().into())
+            .await?;
+        writer.finish().await?;
+        anyhow::ensure!(
+            first + second == value.len(),
+            "scratch write was incomplete"
+        );
+        probe.barrier.wait().await;
+        let mut reader = file.read_via_stream(0).await?;
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = reader.read(17003).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let observed = String::from_utf8(bytes)?;
+        probe
+            .reads
+            .lock()
+            .unwrap()
+            .push((live, observed.clone(), nonce));
+        Ok(observed)
     }
 }
 
@@ -4174,6 +4605,56 @@ impl NativeTestTool for NativeTestToolImpl {
 
         if !reads_counter && is_live {
             self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        if let Some(uri) = mode.strip_prefix("filesystem-overlap:") {
+            let observed = {
+                let file = ctx
+                    .open_file(
+                        "native-overlap.txt",
+                        golem_worker_executor::native_tool::NativeFileOptions {
+                            read: true,
+                            write: true,
+                            create: true,
+                            exclusive: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                let mut writer = file.write_via_stream(None).await?;
+                writer
+                    .write(bytes::Bytes::from_static(b"native-prefix/"))
+                    .await?;
+                let mut reader = file.read_via_stream(0).await?;
+                let mut bytes = reader.read(100).await?.to_vec();
+                anyhow::ensure!(bytes == b"native-prefix/");
+                ctx.send_http(
+                    axum::http::Request::get(uri).body(bytes::Bytes::new())?,
+                    None,
+                    NATIVE_TEST_MAX_HTTP_BODY,
+                )
+                .await?
+                .map_err(|error| anyhow!("filesystem handover HTTP: {error:?}"))?;
+                loop {
+                    let chunk = reader.read(7).await?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                writer
+                    .write(bytes::Bytes::from_static(b"native-tail-731"))
+                    .await?;
+                writer.finish().await?;
+                bytes
+            };
+            let stdout = stdout.as_mut().expect("native filesystem stdout");
+            stdout
+                .write(ctx, observed)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            stdout.finish(ctx).await.map_err(anyhow::Error::msg)?;
+            return Ok(());
         }
 
         if mode == "upgrade-pressure" {
@@ -4302,7 +4783,7 @@ impl NativeTestTool for NativeTestToolImpl {
 
 pub fn native_test_tool_metadata() -> golem_common::schema::tool::Tool {
     use golem_native_tool::NativeToolInvoker;
-    NativeDurableHelperImpl(Arc::new(AtomicUsize::new(0)))
+    NativeDurableHelperImpl(Arc::new(AtomicUsize::new(0)), None)
         .native_tool_invoker()
         .metadata()
 }
@@ -4318,7 +4799,7 @@ pub fn native_test_helper_definition(
     effects: Arc<AtomicUsize>,
 ) -> golem_native_tool::NativeToolDefinition {
     use golem_native_tool::NativeToolInvoker;
-    NativeDurableHelperImpl(effects)
+    NativeDurableHelperImpl(effects, None)
         .native_tool_invoker()
         .definition("executor-native-helper", "1.0.0")
         .unwrap()
@@ -4446,31 +4927,43 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
 
     async fn prepare_instance(
         agent_id: &AgentId,
-        instance: &Instance,
-        store: &mut Store<TestWorkerCtx>,
+        store: &mut golem_worker_executor::worker::instance::PrimaryRuntime<TestWorkerCtx>,
     ) -> Result<PreparedInstance, WorkerExecutorError> {
         let probes = store
-            .data()
+            .exclusive_ref()?
             .additional_test_deps
             .instance_preparation_probes
             .lock()
             .unwrap()
             .remove(agent_id);
         let after = if let Some((before, after)) = probes {
+            let golem_worker_executor::worker::instance::PrimaryRuntime::Wasm { store, .. } = store
+            else {
+                return Err(WorkerExecutorError::runtime(
+                    "Store preparation probe requires a Wasm primary",
+                ));
+            };
             before(store).await?;
             Some(after)
         } else {
             None
         };
-        let result =
-            DurableWorkerCtx::<TestWorkerCtx>::prepare_instance(agent_id, instance, store).await;
+        let result = DurableWorkerCtx::<TestWorkerCtx>::prepare_instance(agent_id, store).await;
         if matches!(result, Ok(PreparedInstance::Ready(_)))
             && let Some(after) = after
         {
+            let golem_worker_executor::worker::instance::PrimaryRuntime::Wasm { store, .. } = store
+            else {
+                return Err(WorkerExecutorError::runtime(
+                    "Store preparation probe requires a Wasm primary",
+                ));
+            };
             after(store).await?;
         }
-        let gate = store
-            .data()
+        let Ok(ctx) = store.exclusive_ref() else {
+            return result;
+        };
+        let gate = ctx
             .additional_test_deps
             .prepared_instance_gates
             .lock()
@@ -4594,6 +5087,7 @@ impl InvocationHooks for TestWorkerCtx {
             .await
     }
 
+    #[tracing::instrument(level = "debug", skip_all)]
     async fn on_agent_invocation_success(
         &mut self,
         full_function_name: &str,
@@ -5156,7 +5650,10 @@ impl Bootstrap<TestWorkerCtx> for TestServerBootstrap {
 
     fn create_native_tool_catalog(&self) -> anyhow::Result<Arc<NativeToolCatalog<TestWorkerCtx>>> {
         let helper_effects = self.additional_test_deps.native_test_helper_effects.clone();
-        let helper = NativeDurableHelperImpl(helper_effects.clone());
+        let helper = NativeDurableHelperImpl(
+            helper_effects.clone(),
+            self.overrides.native_scratch_probe.clone(),
+        );
         let mut registrations = vec![NativeToolRegistration {
             definition: native_test_helper_definition(helper_effects),
             handler: Arc::new(NativeToolAdapter(helper.native_tool_invoker())),
@@ -6141,6 +6638,55 @@ struct TestOplog {
 }
 
 impl TestOplog {
+    /// These boundaries are not storage commit timestamps. In particular, an enqueued
+    /// delivery marker's receipt can be polled after the guest has continued.
+    fn trace_append(&self, entry: &OplogEntry, index: Option<OplogIndex>, boundary: &str) {
+        let (kind, start_index, parent_start_index, function, invocation_id) = match entry {
+            OplogEntry::Start {
+                parent_start_index,
+                function_name,
+                ..
+            } => (
+                "Start",
+                index,
+                *parent_start_index,
+                Some(function_name),
+                None,
+            ),
+            OplogEntry::End { start_index, .. } => ("End", Some(*start_index), None, None, None),
+            OplogEntry::CompletionDelivered { start_index, .. } => {
+                ("CompletionDelivered", Some(*start_index), None, None, None)
+            }
+            OplogEntry::AgentInvocationStarted { invocation_id, .. } => (
+                "AgentInvocationStarted",
+                None,
+                None,
+                None,
+                Some(invocation_id),
+            ),
+            OplogEntry::AgentInvocationFinished { invocation_id, .. } => (
+                "AgentInvocationFinished",
+                None,
+                None,
+                None,
+                Some(invocation_id),
+            ),
+            _ => return,
+        };
+        debug!(
+            target: "golem_worker_executor_test_utils::oplog_timing",
+            agent_id = %self.owned_agent_id.agent_id,
+            boundary,
+            kind,
+            ?index,
+            ?start_index,
+            ?parent_start_index,
+            ?function,
+            ?invocation_id,
+            "Oplog append boundary"
+        );
+    }
+
     fn observe_rpc_memory_end(&self, start_index: OplogIndex) {
         let mut failures = self
             .additional_test_deps
@@ -6551,6 +7097,17 @@ impl TestOplog {
     }
 
     async fn check_oplog_add(&self, entry: &OplogEntry) -> Result<(), String> {
+        if let OplogEntry::Start { function_name, .. } = entry {
+            let mut failures = self
+                .additional_test_deps
+                .oplog_start_failures
+                .lock()
+                .unwrap();
+            if failures.get(&self.owned_agent_id.agent_id) == Some(function_name) {
+                failures.remove(&self.owned_agent_id.agent_id);
+                return Err(format!("injected Start append failure for {function_name}"));
+            }
+        }
         if let Some((start, fail, gate)) = self.take_targeted_end_gate(entry) {
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
@@ -6664,6 +7221,7 @@ impl Oplog for TestOplog {
         &self,
         entry: OplogEntry,
     ) -> Result<OplogIndex, golem_worker_executor::services::oplog::OplogError> {
+        self.trace_append(&entry, None, "submission");
         self.pause_at_test_append(&entry, false).await?;
         // Tests inject write failures by entry name.
         if let Err(details) = self.check_oplog_add(&entry).await {
@@ -6694,6 +7252,7 @@ impl Oplog for TestOplog {
         // A refused write never reaches storage, so the boundaries below stay unarmed and the
         // error propagates to the fence handling instead.
         let index = self.oplog.add(entry.clone()).await?;
+        self.trace_append(&entry, Some(index), "receipt");
         if let OplogEntry::Start { function_name, .. } = &entry {
             self.observe_end_failure_target(index, function_name);
         }
@@ -6729,6 +7288,7 @@ impl Oplog for TestOplog {
     }
 
     fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+        self.trace_append(&entry, None, "submission");
         if matches!(&entry, OplogEntry::ToolAttachmentControl { attachment, transition, .. }
             if attachment.slot == golem_common::model::oplog::attachment::ToolAttachmentSlot::Stdin
                 && matches!(transition, golem_common::model::oplog::attachment::ToolAttachmentControl::TerminalSelected(_)))
@@ -6857,6 +7417,7 @@ impl Oplog for TestOplog {
                 this.observe_rpc_memory_end(start_index);
             }
             if let Some(entry) = rpc_checkpoint_entry {
+                this.trace_append(&entry, Some(index), "receipt");
                 this.pause_after_rpc_checkpoint(index, &entry).await?;
             }
             if gated {
@@ -6873,6 +7434,7 @@ impl Oplog for TestOplog {
     {
         let entries = self.oplog.add_durable_stream_batch(make_batch).await?;
         for (index, entry) in &entries {
+            self.trace_append(entry, Some(*index), "receipt");
             self.pause_at_test_append(entry, true).await?;
             self.pause_after_rpc_checkpoint(*index, entry).await?;
         }
@@ -6890,18 +7452,26 @@ impl Oplog for TestOplog {
     {
         self.additional_test_deps
             .record_oplog_call(&self.owned_agent_id, "commit");
-        if level != CommitLevel::ReportOnly
-            && let Some(gate) = self
-                .additional_test_deps
+        let mut status_refusal = None;
+        let mut selected_entry = None;
+        let gate = if level != CommitLevel::ReportOnly {
+            self.additional_test_deps
                 .agent_initialization_enqueue_gate(&self.owned_agent_id.agent_id)
                 .await
+        } else {
+            None
+        };
+        if let Some(gate) = &gate
             && gate.before_commit.load(Ordering::SeqCst)
         {
             let entry = gate.entry.lock().unwrap().clone();
             if let Some(entry) = entry
                 && gate.armed.swap(false, Ordering::SeqCst)
             {
-                self.pause_at_claimed_test_append(&entry, gate).await?;
+                self.pause_at_claimed_test_append(&entry, gate.clone())
+                    .await?;
+                selected_entry = Some(entry);
+                status_refusal = gate.status_refusal.lock().unwrap().take();
             }
         }
         let committed = self.oplog.commit(level).await;
@@ -6911,6 +7481,29 @@ impl Oplog for TestOplog {
         {
             self.additional_test_deps
                 .record_oplog_commit_write(&self.owned_agent_id, entries.keys().copied().collect());
+        }
+        let report_outage = gate.and_then(|gate| gate.report_outage.lock().unwrap().clone());
+        if let Some(error) =
+            status_refusal.or_else(|| report_outage.as_ref().map(|outage| outage.error.clone()))
+        {
+            let entries = committed?;
+            if let Some(entry) = selected_entry {
+                assert!(
+                    entries.values().any(|stored| stored == &entry),
+                    "a status refusal requires the selected entry to have reached storage"
+                );
+            }
+            if let Some(outage) = report_outage {
+                outage.injections.fetch_add(1, Ordering::SeqCst);
+            }
+            return Err(
+                golem_worker_executor::services::oplog::OplogError::Unreadable(
+                    golem_worker_executor::services::oplog::UnreadableOplog::new(
+                        &self.owned_agent_id.agent_id,
+                        error,
+                    ),
+                ),
+            );
         }
         if committed.as_ref().is_ok_and(|entries| {
             entries
@@ -6948,15 +7541,13 @@ impl Oplog for TestOplog {
             .lock()
             .unwrap()
             .remove(&self.owned_agent_id.agent_id);
-        if append {
+        if let Some(entry) = append {
             // The injected entry is the point of the hook, so a refusal fails the test rather
             // than letting it pass against an oplog that never received it.
             self.oplog
-                .add(OplogEntry::Suspend {
-                    timestamp: golem_common::model::Timestamp::now_utc(),
-                })
+                .add(entry)
                 .await
-                .expect("append_after_next_oplog_commit was refused by the oplog");
+                .expect("the entry appended after the next commit was refused by the oplog");
         }
         committed
     }
@@ -6969,9 +7560,36 @@ impl Oplog for TestOplog {
         &self,
         session_key: &golem_common::model::durable_stream::StreamSessionKey,
     ) -> golem_worker_executor::services::oplog::RawDurableStreamSessionStatus {
-        self.oplog
+        let raw = self
+            .oplog
             .raw_durable_stream_session_status(session_key)
-            .await
+            .await;
+        let gate = match &raw.status {
+            Ok(Some(status))
+                if status.first_prepared.is_some()
+                    && status.attachment_attached == Some(true)
+                    && !status.cancellation_requested
+                    && !status.expired
+                    && status.lifecycle_error.is_none() =>
+            {
+                status
+                    .attachment_attempt_id
+                    .zip(status.attachment_epoch)
+                    .and_then(|(attempt, epoch)| {
+                        self.additional_test_deps
+                            .prepared_session_authority_gates
+                            .lock()
+                            .unwrap()
+                            .remove(&(session_key.clone(), attempt, epoch))
+                    })
+            }
+            _ => None,
+        };
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.await;
+        }
+        raw
     }
 
     async fn last_added_non_hint_entry(&self) -> Option<OplogIndex> {
@@ -7200,6 +7818,7 @@ impl Oplog for TestOplog {
             }
             result => result?,
         };
+        self.trace_append(&ordered.entry, Some(ordered.index), "receipt");
         self.pause_at_test_append(&ordered.entry, true).await?;
         self.track_reserved_consume_body_scope_start(&ordered).await;
         if let OplogEntry::Start { function_name, .. } = &ordered.entry {
@@ -7258,6 +7877,7 @@ impl Oplog for TestOplog {
             }
             result => result?,
         };
+        self.trace_append(&ordered.entry, Some(ordered.index), "receipt");
         self.pause_at_test_append(&ordered.entry, true).await?;
         self.track_reserved_consume_body_scope_start(&ordered).await;
         if let OplogEntry::Start { function_name, .. } = &ordered.entry {
@@ -7291,6 +7911,16 @@ impl Oplog for TestOplog {
         start: OplogEntry,
         make_second: Box<dyn FnOnce(OplogIndex) -> OplogEntry + Send>,
     ) -> golem_worker_executor::services::oplog::OplogAddPairReceipt {
+        self.trace_append(&start, None, "submission");
+        let this = self.clone();
+        let first = start.clone();
+        let make_second: Box<dyn FnOnce(OplogIndex) -> OplogEntry + Send> =
+            Box::new(move |index| {
+                this.trace_append(&first, Some(index), "index_assigned");
+                let second = make_second(index);
+                this.trace_append(&second, None, "constructed");
+                second
+            });
         let gate = self
             .additional_test_deps
             .agent_initialization_enqueue_gates
@@ -7606,6 +8236,7 @@ struct RuntimeCardAuditGate {
 }
 
 type OplogEndGates = HashMap<AgentId, (HostFunctionName, Option<OplogIndex>, bool, OplogReadGate)>;
+type PreparedSessionAuthorityGates = HashMap<(StreamSessionKey, AttemptId, u64), OplogReadGate>;
 /// The start index and the count of each `OplogService::read_exact` call, per agent.
 type OplogServiceReads = HashMap<OwnedAgentId, Vec<(OplogIndex, u64)>>;
 type EntitySettlementAccess =
@@ -7631,6 +8262,7 @@ pub struct AdditionalTestDeps {
     oplog_failures: Arc<scc::HashMap<AgentId, scc::HashMap<String, usize>>>,
     stdin_terminal_receipt_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     oplog_end_gates: Arc<std::sync::Mutex<OplogEndGates>>,
+    oplog_start_failures: Arc<std::sync::Mutex<HashMap<AgentId, HostFunctionName>>>,
     oplog_call_counts: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, &'static str), usize>>>,
     oplog_entries_read: Arc<std::sync::Mutex<HashMap<OwnedAgentId, u64>>>,
     oplog_commit_writes: Arc<std::sync::Mutex<HashMap<OwnedAgentId, Vec<Vec<OplogIndex>>>>>,
@@ -7650,13 +8282,14 @@ pub struct AdditionalTestDeps {
     empty_snapshot_payloads: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
     non_snapshot_oplog_reads: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), usize>>>,
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
+    prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
     oplog_payload_read_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, Uuid), OplogReadGate>>>,
     oplog_delete_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, AgentMode), OplogReadGate>>>,
     runtime_card_audit_gates:
         Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
     wallet_install_commit_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     prepared_instance_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
-    append_after_commit: Arc<std::sync::Mutex<HashSet<AgentId>>>,
+    append_after_commit: Arc<std::sync::Mutex<HashMap<AgentId, OplogEntry>>>,
     rdbms_tx_failures: Arc<scc::HashMap<AgentId, scc::HashMap<String, usize>>>,
     /// One-shot gates pausing the first consume-body chunk `End` append of an
     /// agent inside the [`TestOplog`] wrapper — after the entry is durable in
@@ -7727,6 +8360,7 @@ impl AdditionalTestDeps {
             oplog_failures,
             stdin_terminal_receipt_gates: Arc::default(),
             oplog_end_gates: Arc::default(),
+            oplog_start_failures: Arc::default(),
             rpc_memory_failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_call_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_entries_read: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -7744,12 +8378,13 @@ impl AdditionalTestDeps {
             empty_snapshot_payloads: Arc::new(std::sync::Mutex::new(HashSet::new())),
             non_snapshot_oplog_reads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            prepared_session_authority_gates: Arc::default(),
             oplog_payload_read_gates: Arc::default(),
             oplog_delete_gates: Arc::default(),
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             wallet_install_commit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             prepared_instance_gates: Arc::default(),
-            append_after_commit: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            append_after_commit: Arc::new(std::sync::Mutex::new(HashMap::new())),
             rdbms_tx_failures,
             consume_body_chunk_end_gates: Arc::new(scc::HashMap::new()),
             agent_initialization_enqueue_gates: Arc::new(scc::HashMap::new()),
@@ -8080,6 +8715,8 @@ impl AdditionalTestDeps {
             before_commit: AtomicBool::new(false),
             commit_prefix: AtomicBool::new(false),
             abort_append: AtomicBool::new(false),
+            status_refusal: std::sync::Mutex::new(None),
+            report_outage: std::sync::Mutex::new(None),
             wait_for_invocation_start: AtomicBool::new(false),
             start_index: std::sync::Mutex::new(None),
             entry: std::sync::Mutex::new(None),
@@ -8564,6 +9201,9 @@ struct AgentInitializationEnqueueGate {
     before_commit: AtomicBool,
     commit_prefix: AtomicBool,
     abort_append: AtomicBool,
+    status_refusal:
+        std::sync::Mutex<Option<golem_worker_executor::services::oplog::OplogReadError>>,
+    report_outage: std::sync::Mutex<Option<Arc<UnreadableCommitReportState>>>,
     wait_for_invocation_start: AtomicBool,
     start_index: std::sync::Mutex<Option<OplogIndex>>,
     entry: std::sync::Mutex<Option<OplogEntry>>,
@@ -8575,6 +9215,35 @@ struct AgentInitializationEnqueueGate {
 pub struct AgentInitializationEnqueueGateHandle {
     entered_rx: tokio::sync::oneshot::Receiver<()>,
     gate: Arc<AgentInitializationEnqueueGate>,
+}
+
+struct UnreadableCommitReportState {
+    error: golem_worker_executor::services::oplog::OplogReadError,
+    injections: AtomicUsize,
+}
+
+/// Keeps this owner's explicit commit reports unreadable until dropped. Storage still runs.
+pub struct UnreadableCommitReports {
+    gate: Arc<AgentInitializationEnqueueGate>,
+    state: Arc<UnreadableCommitReportState>,
+}
+
+impl UnreadableCommitReports {
+    pub fn injections(&self) -> usize {
+        self.state.injections.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for UnreadableCommitReports {
+    fn drop(&mut self) {
+        let mut outage = self.gate.report_outage.lock().unwrap();
+        if outage
+            .as_ref()
+            .is_some_and(|state| Arc::ptr_eq(state, &self.state))
+        {
+            *outage = None;
+        }
+    }
 }
 
 impl AgentInitializationEnqueueGateHandle {
@@ -8596,6 +9265,37 @@ impl AgentInitializationEnqueueGateHandle {
     /// Releases the paused append or commit. Drop also releases it as failure cleanup.
     pub fn release(self) {
         drop(self);
+    }
+
+    /// Stores the selected batch, then fails its report as an unreadable status reconstruction.
+    /// This does not simulate a failed storage write; later commits proceed normally.
+    pub fn release_with_unreadable_commit(
+        self,
+        error: golem_worker_executor::services::oplog::OplogReadError,
+    ) {
+        assert!(self.gate.before_commit.load(Ordering::SeqCst));
+        *self.gate.status_refusal.lock().unwrap() = Some(error);
+        drop(self);
+    }
+
+    /// Stores the selected batch, then keeps explicit commit reports unreadable. The guard
+    /// also covers empty commits, so a consumer-journal transaction cannot repair the outage.
+    pub fn release_with_unreadable_commits(
+        self,
+        error: golem_worker_executor::services::oplog::OplogReadError,
+    ) -> UnreadableCommitReports {
+        assert!(self.gate.before_commit.load(Ordering::SeqCst));
+        let state = Arc::new(UnreadableCommitReportState {
+            error,
+            injections: AtomicUsize::new(0),
+        });
+        *self.gate.report_outage.lock().unwrap() = Some(state.clone());
+        let outage = UnreadableCommitReports {
+            gate: self.gate.clone(),
+            state,
+        };
+        drop(self);
+        outage
     }
 
     /// Refuses the intercepted receipt only after executor shutdown fences its oplog generation.
@@ -10342,6 +11042,75 @@ impl RpcDecorator for RecordingRpc {
                 config,
                 auth_ctx,
             )
+            .await
+    }
+}
+
+/// Counts the wakes of RPC waiters that the executor sends, drops or fails them, and holds
+/// waiter registrations, as its switches say. Install it with [`RpcDecorator::wrap_rpc`].
+///
+/// A worker that an incoming local RPC started holds the executor's own RPC, not this decorator,
+/// so the wakes it sends are not counted.
+#[derive(Clone, Default)]
+pub struct WakeRecording {
+    /// The wakes whose send started, including each failed attempt.
+    pub sent: Arc<AtomicUsize>,
+    /// The wakes whose send returned.
+    pub returned: Arc<AtomicUsize>,
+    /// While set, a wake is dropped: it returns success without reaching the waiter, as a wake
+    /// lost on its way to the waiter's executor.
+    pub drop_wakes: Arc<AtomicBool>,
+    /// The number of wakes still to fail with an error before they reach the waiter, as
+    /// transient failures of the route to the waiter's executor.
+    pub fail_wakes: Arc<AtomicUsize>,
+    /// While set, a waiter registration never answers, as an unreachable target executor.
+    pub hang_registrations: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl RpcDecorator for WakeRecording {
+    async fn wake_waiter(
+        &self,
+        inner: &dyn Rpc,
+        waiter: &golem_worker_executor::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), WorkerExecutorError> {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        let fail = self
+            .fail_wakes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        let result = if fail {
+            Err(WorkerExecutorError::runtime("injected wake failure"))
+        } else if self.drop_wakes.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            inner.wake_waiter(waiter).await
+        };
+        self.returned.fetch_add(1, Ordering::SeqCst);
+        result
+    }
+
+    async fn invocation_handle(
+        &self,
+        inner: &dyn Rpc,
+        invocation_id: &golem_common::model::OwnedInvocationId,
+        caller: &Caller,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
+        if operation
+            == golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::RegisterWaiter
+            && self.hang_registrations.load(Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await;
+        }
+        inner
+            .invocation_handle(invocation_id, caller, operation, auth)
             .await
     }
 }

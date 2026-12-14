@@ -87,8 +87,8 @@ async fn native_stream_guest_bridge_e2e(method_name: &str, expected: Result<&str
         import { AgentStream, compileSchema, defineAgent, method, Result, s, StreamError } from '@golemcloud/golem-ts-sdk';
         import { v } from '@golemcloud/golem-ts-sdk/schema';
         const item = z.object({ label: z.string(), count: z.number() });
-        const itemStream = s.stream(item) as unknown as z.ZodType<AgentStream<z.infer<typeof item>>>;
-        const bundle = z.object({ siblings: z.array(itemStream), optional: z.optional(itemStream) });
+        const itemStream = s.stream(item);
+        const bundle = s.record({ siblings: s.list(itemStream), optional: s.option(itemStream) });
         export const StreamProvider = defineAgent({
           name: 'StreamProvider', id: { name: z.string() },
           methods: {

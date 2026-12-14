@@ -96,7 +96,7 @@ impl SnapshotExclusions {
         self
     }
 
-    /// The rejected entries to persist, or `None` when no entry is rejected.
+    /// The rejected indexes used by this startup attempt, excluding temporary skips.
     pub(crate) fn persisted_rejections(&self) -> Option<HashSet<OplogIndex>> {
         (!self.rejected.is_empty()).then(|| self.rejected.clone())
     }
@@ -793,10 +793,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) fn filesystem_snapshots_enabled(&self) -> bool {
         self.agent_filesystem_snapshots().is_enabled()
     }
-    /// The selection of a start of `status` under the exclusions that this incarnation holds in
-    /// memory now. It reads no storage, so it does not see the rejections that another executor
-    /// stored since the last [`Worker::select_start`]. A start selects with
-    /// [`Worker::select_start`].
+    /// The selection of a start under the current attempt's exclusions.
     pub(in crate::worker) fn selection_in_memory(
         &self,
         status: &AgentStatusRecord,
@@ -806,27 +803,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     /// Selects the start of `status`, as [`Worker::decide_start`] does, without the decision on
     /// the head of the queue.
-    pub(in crate::worker) async fn select_start(
-        &self,
-        status: &AgentStatusRecord,
-    ) -> Result<StartSelection, WorkerExecutorError> {
+    pub(in crate::worker) fn select_start(&self, status: &AgentStatusRecord) -> StartSelection {
         let enabled = self.filesystem_snapshots_enabled();
         self.with_persisted_exclusions(status, |exclusions| {
             StartSelection::of(status, exclusions, enabled)
         })
-        .await
     }
     /// Decides the start of `status`, as [`snapshot_selection::decide_start`] does, under the
     /// exclusions of the agent with the rejected entries that storage keeps for the incarnation.
-    pub(in crate::worker) async fn decide_start(
-        &self,
-        status: &AgentStatusRecord,
-    ) -> Result<StartDecision, WorkerExecutorError> {
+    pub(in crate::worker) fn decide_start(&self, status: &AgentStatusRecord) -> StartDecision {
         let enabled = self.filesystem_snapshots_enabled();
         self.with_persisted_exclusions(status, |exclusions| {
             snapshot_selection::decide_start(status, exclusions, enabled)
         })
-        .await
     }
     /// Decides the start of `status` as [`Worker::decide_start`] does, under the exclusions that
     /// this incarnation holds in memory, without a read of storage. A start decides with it again
@@ -840,42 +829,38 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             snapshot_selection::decide_start(status, exclusions, enabled)
         })
     }
-    /// Loads the rejected entries that storage keeps for the incarnation, adds them to the
+    /// Reads the folded rejections for the incarnation, adds them to the
     /// exclusions of the agent for a start of `status`, and gives `read` of the exclusions.
-    pub(in crate::worker) async fn with_persisted_exclusions<T>(
+    fn with_persisted_exclusions<T>(
         &self,
         status: &AgentStatusRecord,
         read: impl FnOnce(&SnapshotExclusions) -> T,
-    ) -> Result<T, WorkerExecutorError> {
-        let persisted = self
-            .worker_service()
-            .get_rejected_periodic_snapshots(
-                &self.owned_agent_id,
-                self.initial_worker_metadata.fingerprint,
-            )
-            .await?;
-        Ok(self.update_exclusions(
-            |exclusions| exclusions.with_persisted(persisted, status),
+    ) -> T {
+        let persisted = persisted_rejections(status, self.initial_worker_metadata.fingerprint);
+        self.update_exclusions(
+            |exclusions| exclusions.with_persisted(persisted.iter().copied(), status),
             read,
-        ))
+        )
     }
     /// Settles the exclusions after the agent prepared with success: it stores the rejected
     /// entries for the incarnation, when there are any, and ends the skips of unavailable
     /// entries.
     pub(crate) async fn settle_exclusions_after_prepare(&self) -> Result<(), WorkerExecutorError> {
         if let Some(rejected) = self.read_exclusions(SnapshotExclusions::persisted_rejections) {
-            let status = self.get_last_known_status().await;
-            self.worker_service()
-                .reject_periodic_snapshots(
-                    &self.owned_agent_id,
-                    self.initial_worker_metadata.fingerprint,
-                    &status,
-                    &rejected,
-                )
-                .await?;
+            self.record_periodic_snapshot_rejections(rejected).await?;
         }
         self.clear_unavailable_periodic();
         Ok(())
+    }
+
+    /// Commits the supplied rejections that still name candidates of this incarnation.
+    pub async fn record_periodic_snapshot_rejections(
+        &self,
+        rejected: HashSet<OplogIndex>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.state_actor
+            .record_periodic_snapshot_rejections(rejected)
+            .await
     }
     /// Rejects the automatic snapshot entry at `index` for the starts of this incarnation: its
     /// application snapshot did not load, or the replay after it diverged.
@@ -916,4 +901,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         *exclusions = next(std::mem::take(&mut *exclusions));
         read(&exclusions)
     }
+}
+
+pub(super) fn persisted_rejections(
+    status: &AgentStatusRecord,
+    fingerprint: AgentFingerprint,
+) -> &[OplogIndex] {
+    status
+        .rejected_periodic_snapshots
+        .as_ref()
+        .filter(|(owner, _)| *owner == fingerprint)
+        .map_or(&[], |(_, indexes)| indexes.as_slice())
 }

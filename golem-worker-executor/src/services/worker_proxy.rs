@@ -249,6 +249,14 @@ pub trait WorkerProxy: Send + Sync {
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
+    /// Wakes a suspended RPC waiter on the executor that owns it, as `system`: activates the
+    /// incarnation `fingerprint` only when it is suspended or on its way to a suspension.
+    async fn wake_rpc_waiter(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), WorkerProxyError>;
+
     async fn fork_worker(
         &self,
         source_agent_id: &OwnedAgentId,
@@ -987,6 +995,37 @@ impl WorkerProxy for RemoteWorkerProxy {
                     force: Some(force),
                     auth_ctx: Some(auth_ctx.clone().into()),
                     environment_id: Some(owned_agent_id.environment_id.into()),
+                    expected_fingerprint: None,
+                    wake: false,
+                }))
+            })
+            .await?
+            .into_inner();
+
+        match response.result {
+            Some(resume_worker_response::Result::Success(_)) => Ok(()),
+            Some(resume_worker_response::Result::Error(error)) => Err(error.into()),
+            None => Err(WorkerProxyError::InternalError(
+                WorkerExecutorError::unknown("Empty response through the worker API".to_string()),
+            )),
+        }
+    }
+
+    async fn wake_rpc_waiter(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), WorkerProxyError> {
+        let response: ResumeWorkerResponse = self
+            .worker_service_client
+            .call("wake_rpc_waiter", move |client| {
+                Box::pin(client.resume_worker(ResumeWorkerRequest {
+                    agent_id: Some(owned_agent_id.agent_id().into()),
+                    force: Some(false),
+                    auth_ctx: Some(AuthCtx::System.into()),
+                    environment_id: Some(owned_agent_id.environment_id.into()),
+                    expected_fingerprint: Some(fingerprint.0.into()),
+                    wake: true,
                 }))
             })
             .await?

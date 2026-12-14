@@ -1218,8 +1218,8 @@ mod tests {
                 RestoreFailure::NotFound,
                 RestoreFailure::Corrupt(anyhow::anyhow!("corrupt")),
                 RestoreFailure::Destination(std::io::Error::other("read-only")),
-                RestoreFailure::Destination(std::io::Error::from_raw_os_error(libc::ENOSPC)),
-                RestoreFailure::Destination(std::io::Error::from_raw_os_error(libc::EDQUOT)),
+                RestoreFailure::Destination(std::io::ErrorKind::StorageFull.into()),
+                RestoreFailure::Destination(std::io::ErrorKind::QuotaExceeded.into()),
             ]
             .map(|failure| restore_class(&failure)),
             [

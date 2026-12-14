@@ -389,6 +389,27 @@ pub struct ExtractComponentMetadataMarkerHash<'a> {
     pub component_name: &'a ComponentName,
 }
 
+#[derive(Serialize)]
+pub struct MeasureComponentSizeMarkerHash<'a> {
+    pub path: &'a Path,
+    pub len: u64,
+    pub modified: std::time::SystemTime,
+}
+
+impl TaskResultMarkerHashSource for MeasureComponentSizeMarkerHash<'_> {
+    fn kind() -> &'static str {
+        "MeasureComponentSizeMarkerHash"
+    }
+
+    fn id(&self) -> anyhow::Result<Option<String>> {
+        Ok(Some(serde_json::to_string(self.path)?))
+    }
+
+    fn source(&self) -> anyhow::Result<TaskResultMarkerHashSourceKind> {
+        Ok(HashFromString(serde_json::to_string(self)?))
+    }
+}
+
 pub struct OnDemandCommonTemplateMarkerHash<'a> {
     pub content_hash: &'a str,
 }

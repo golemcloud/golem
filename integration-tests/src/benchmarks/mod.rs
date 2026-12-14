@@ -20,7 +20,10 @@ use golem_common::model::domain_registration::Domain;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::benchmark::{BenchmarkRecorder, ResultKey};
+use golem_test_framework::benchmark::{
+    BenchmarkError, BenchmarkRecorder, BenchmarkResultValue, InvocationErrorClass, ResultKey,
+    classify_client_error, classify_invocation_error,
+};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{BenchmarkTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
@@ -40,6 +43,7 @@ pub mod density;
 pub mod durability_overhead;
 pub mod idempotency_key;
 pub mod latency;
+pub mod lifecycle;
 pub mod mcp_latency;
 pub mod overlap;
 mod public_invocation;
@@ -277,9 +281,6 @@ impl InvokeResult {
         };
         recorder.duration(&duration_key, self.accumulated_time);
         recorder.duration(&worker_key, self.accumulated_time);
-        for failure in &self.failures {
-            recorder.failure(&invocation_key, failure.clone());
-        }
         recorder.count(
             &format!("{prefix}invocation-retries").into(),
             self.retries as u64,
@@ -300,12 +301,15 @@ impl InvokeResult {
 }
 
 pub async fn invoke_and_await_agent(
+    recorder: &BenchmarkRecorder,
+    prefix: &str,
+    worker: Option<usize>,
     user: &TestUserContext<BenchmarkTestDependencies>,
     component: &ComponentDto,
     agent_id: &ParsedAgentKey,
     method_name: &str,
     params: TypedSchemaValue,
-) -> InvokeResult {
+) -> BenchmarkResultValue<InvokeResult> {
     async {
         const TIMEOUT: Duration = Duration::from_secs(180);
         const RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -340,21 +344,28 @@ pub async fn invoke_and_await_agent(
                         .into_return_value()
                         .map(|v| vec![v])
                         .unwrap_or_default();
-                    break InvokeResult {
+                    break Ok(InvokeResult {
                         value,
                         agent_id: Some(agent_id),
                         retries,
                         timeouts,
                         accumulated_time,
                         failures,
-                    };
+                    });
                 }
                 Ok(Err(e)) => {
+                    if let InvocationErrorClass::Invalid(reason) =
+                        classify_client_error(&e, &format!("{}/{method_name}", agent_id.agent_type))
+                    {
+                        recorder.invalidate(reason.clone());
+                        return Err(BenchmarkError::invalid("invocation", reason));
+                    }
                     println!("Invocation failed, retrying: {e:?}");
                     retries += 1;
-                    failures.push(failure_message(format!(
-                        "{method_name} on {agent_id} failed: {e:?}"
-                    )));
+                    let failure =
+                        failure_message(format!("{method_name} on {agent_id} failed: {e:?}"));
+                    recorder.failure(&format!("{prefix}invocation").into(), failure.clone());
+                    failures.push(failure);
                     accumulated_time += duration;
                     tokio::time::sleep(RETRY_DELAY).await;
                     user.deps.ensure_all_deps_running().await;
@@ -363,9 +374,11 @@ pub async fn invoke_and_await_agent(
                     // timeout
                     // not counting timeouts into the accumulated time
                     timeouts += 1;
-                    failures.push(failure_message(format!(
+                    let failure = failure_message(format!(
                         "{method_name} on {agent_id} timed out after {TIMEOUT:?}: {e:?}"
-                    )));
+                    ));
+                    recorder.failure(&format!("{prefix}invocation").into(), failure.clone());
+                    failures.push(failure);
                     println!("Invocation timed out, retrying: {e:?}");
                     user.deps.ensure_all_deps_running().await;
                 }
@@ -374,6 +387,11 @@ pub async fn invoke_and_await_agent(
     }
     .instrument(tracing::info_span!("invoke_agent", method = method_name))
     .await
+    .inspect(|result| {
+        if let Some(worker) = worker {
+            result.record(recorder, prefix, &worker.to_string());
+        }
+    })
 }
 
 /// Whether a non-success HTTP status is worth retrying.
@@ -388,7 +406,13 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
-pub async fn invoke_and_await_http(client: Client, request: impl Fn() -> Request) -> InvokeResult {
+pub async fn invoke_and_await_http(
+    recorder: &BenchmarkRecorder,
+    prefix: &str,
+    worker: Option<usize>,
+    client: Client,
+    request: impl Fn() -> Request,
+) -> BenchmarkResultValue<InvokeResult> {
     async {
         const TIMEOUT: Duration = Duration::from_secs(180);
         const RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -424,18 +448,25 @@ pub async fn invoke_and_await_http(client: Client, request: impl Fn() -> Request
                         let duration = start.elapsed().expect("SystemTime elapsed failed");
                         accumulated_time += duration;
 
-                        break InvokeResult {
+                        break Ok(InvokeResult {
                             value: vec![SchemaValue::String(body)],
                             agent_id: None,
                             retries,
                             timeouts,
                             accumulated_time,
                             failures,
-                        };
+                        });
                     } else {
                         // non-200 status. Read the body before deciding what to
                         // do with it: without it a failure is undiagnosable.
                         let status = r.status();
+
+                        if let InvocationErrorClass::Invalid(reason) =
+                            classify_invocation_error(Some(status.as_u16()), url.path())
+                        {
+                            recorder.invalidate(reason.clone());
+                            return Err(BenchmarkError::invalid("invocation", reason));
+                        }
                         let body = r.text().await.unwrap_or_default();
 
                         if !is_retryable_status(status) {
@@ -457,9 +488,9 @@ pub async fn invoke_and_await_http(client: Client, request: impl Fn() -> Request
                             "Invocation returned with status {status} for {url} \
                              (retry {retries}/{MAX_RETRIES}), body: {body}"
                         );
-                        failures.push(failure_message(format!(
-                            "status {status} for {url}: {body}"
-                        )));
+                        let failure = failure_message(format!("status {status} for {url}: {body}"));
+                        recorder.failure(&format!("{prefix}invocation").into(), failure.clone());
+                        failures.push(failure);
                         let duration = start.elapsed().expect("SystemTime elapsed failed");
                         accumulated_time += duration;
                         tokio::time::sleep(RETRY_DELAY).await;
@@ -475,7 +506,9 @@ pub async fn invoke_and_await_http(client: Client, request: impl Fn() -> Request
                         );
                     }
                     println!("Invocation failed, retrying ({retries}/{MAX_RETRIES}): {e:?}");
-                    failures.push(failure_message(format!("request to {url} failed: {e:?}")));
+                    let failure = failure_message(format!("request to {url} failed: {e:?}"));
+                    recorder.failure(&format!("{prefix}invocation").into(), failure.clone());
+                    failures.push(failure);
                     let duration = start.elapsed().expect("SystemTime elapsed failed");
                     accumulated_time += duration;
                     tokio::time::sleep(RETRY_DELAY).await;
@@ -491,21 +524,202 @@ pub async fn invoke_and_await_http(client: Client, request: impl Fn() -> Request
                         );
                     }
                     println!("Invocation timed out, retrying ({timeouts}/{MAX_TIMEOUTS}): {e:?}");
-                    failures.push(failure_message(format!(
+                    let failure = failure_message(format!(
                         "request to {url} timed out after {TIMEOUT:?}: {e:?}"
-                    )));
+                    ));
+                    recorder.failure(&format!("{prefix}invocation").into(), failure.clone());
+                    failures.push(failure);
                 }
             }
         }
     }
     .instrument(tracing::info_span!("invoke_http"))
     .await
+    .inspect(|result| {
+        if let Some(worker) = worker {
+            result.record(recorder, prefix, &worker.to_string());
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    async fn invalidity_and_completed_evidence_survive_a_pending_sibling_deadline() {
+        use golem_test_framework::benchmark::{BenchmarkRunResult, InvalidReason, RunConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for status in [200, 503, 403] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        });
+        let recorder = BenchmarkRecorder::new();
+        let client = Client::new();
+        let cleaned = std::sync::atomic::AtomicBool::new(false);
+        density::finish_cell(
+            &recorder,
+            "run",
+            async {
+                let (invocation, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+                    tokio::join!(
+                        async {
+                            for _ in 0..2 {
+                                invoke_and_await_http(
+                                    &recorder,
+                                    "hot-",
+                                    Some(0),
+                                    client.clone(),
+                                    || {
+                                        client
+                                            .get(format!("http://{address}/anonymous"))
+                                            .build()
+                                            .unwrap()
+                                    },
+                                )
+                                .await?;
+                            }
+                            Ok::<_, BenchmarkError>(())
+                        },
+                        std::future::pending::<()>()
+                    )
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("run deadline exceeded"))?;
+                invocation?;
+                Ok(())
+            },
+            async {
+                cleaned.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        server.await.unwrap();
+        let mut run = BenchmarkRunResult::new(RunConfig {
+            cluster_size: 1,
+            size: 2,
+            length: 2,
+            disable_compilation_cache: false,
+        });
+        run.add_iteration(0, recorder);
+        let saved: BenchmarkRunResult =
+            serde_json::from_value(serde_json::to_value(run).unwrap()).unwrap();
+        assert!(cleaned.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            saved.invalid_reasons,
+            vec![InvalidReason::Authentication {
+                route: "/anonymous".into(),
+                status: 403
+            }]
+        );
+        assert_eq!(
+            saved.iteration_results[0].duration_samples[&ResultKey::primary("hot-invocation")]
+                .len(),
+            1
+        );
+        assert_eq!(
+            saved.iteration_results[0].failures[&ResultKey::primary("hot-invocation")].len(),
+            1
+        );
+        assert_eq!(saved.failure_count(), 2);
+    }
+
+    #[test]
+    async fn http_auth_refusal_is_invalid_without_retrying_or_exposing_query() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status in [401, 403] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream.write_all(format!("HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            });
+            let client = Client::new();
+            let recorder = BenchmarkRecorder::new();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                invoke_and_await_http(&recorder, "", Some(0), client.clone(), || {
+                    client
+                        .get(format!("http://{address}/anonymous?token=do-not-record"))
+                        .build()
+                        .unwrap()
+                }),
+            )
+            .await;
+            server.await.unwrap();
+            let error = result.expect("auth rejection must not retry").unwrap_err();
+            assert_eq!(
+                recorder.invalid_reasons(),
+                vec![error.invalid_reason.clone().unwrap()]
+            );
+            assert_eq!(
+                error.invalid_reason,
+                Some(
+                    golem_test_framework::benchmark::InvalidReason::Authentication {
+                        route: "/anonymous".into(),
+                        status
+                    }
+                )
+            );
+            assert!(!error.message.contains("do-not-record"));
+        }
+    }
+
+    #[test]
+    async fn http_overload_keeps_retry_and_recovered_sample_accounting() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for status in [503, 200] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        });
+        let client = Client::new();
+        let recorder = BenchmarkRecorder::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            invoke_and_await_http(&recorder, "", Some(0), client.clone(), || {
+                client
+                    .get(format!("http://{address}/call"))
+                    .build()
+                    .unwrap()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.retries, 1);
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(
+            recorder.failures()[&ResultKey::primary("invocation")].len(),
+            1
+        );
+        assert!(recorder.invalid_reasons().is_empty());
+        assert!(
+            !recorder
+                .durations()
+                .contains_key(&ResultKey::primary("invocation"))
+        );
+        assert_eq!(
+            recorder.durations()[&ResultKey::primary("invocation-recovered")].len(),
+            1
+        );
+    }
 
     #[test]
     async fn cold_fixture_validation_rejects_shared_caches_without_connecting() {
@@ -576,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn recovered_invocation_is_kept_out_of_the_primary_series_and_its_failures_recorded() {
+    fn recovered_invocation_is_kept_out_of_the_primary_series() {
         let recorder = BenchmarkRecorder::new();
         result(vec!["status 503 for http://x: busy".to_string()]).record(&recorder, "hot-", "3");
 
@@ -589,10 +803,6 @@ mod tests {
         assert_eq!(
             durations[&ResultKey::secondary("hot-worker-3-recovered")],
             vec![Duration::from_millis(7)]
-        );
-        assert_eq!(
-            recorder.failures()[&ResultKey::primary("hot-invocation")],
-            vec!["status 503 for http://x: busy".to_string()]
         );
         assert_eq!(
             recorder.counts()[&ResultKey::primary("hot-invocation-retries")],

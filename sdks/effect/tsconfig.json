@@ -5,7 +5,7 @@
     "moduleResolution": "NodeNext",
     "lib": ["ES2022"],
     "outDir": "dist",
-    "rootDir": ".",
+    "rootDir": "../..",
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
@@ -21,7 +21,8 @@
     "types": ["node"],
     "baseUrl": ".",
     "paths": {
-      "@golemcloud/effect-golem": ["./src/index.ts"]
+      "@golemcloud/effect-golem": ["./src/index.ts"],
+      "effect": ["./node_modules/effect/dist/index.d.ts"]
     }
   },
   "include": ["src/**/*", "test/**/*", "golem-types/**/*"],

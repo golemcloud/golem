@@ -53,6 +53,12 @@ pub(super) async fn streaming_invocation_context() -> TestContext {
                 presets:
                   release: {{}}
 
+            agents:
+              ConfiguredRpcTarget:
+                config:
+                  count: 0
+                  label: streaming-fixture
+
             environments:
               local:
                 server: local
@@ -5408,13 +5414,13 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
         &ctx,
         "funOptional",
         &[
-            r#"{tag: "case0", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"{a: "foo"}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
             r#"{a: "foo"}"#,
             r#""foo""#,
-            r#"{tag: "case1", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
         ],
     )
     .await;
@@ -5437,19 +5443,25 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
 
     // function with a very complex object
     let argument = r#"
-      {a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "case1", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}
+      {a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "text", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}
     "#;
 
     run_and_assert(&ctx, "funObjectComplexType", &[argument]).await;
 
-    // union type that has anonymous terms
-    run_and_assert(&ctx, "funUnionType", &[r#"{tag: "case1", value: "foo"}"#]).await;
+    // Explicitly named cases replace anonymous sum branches.
+    run_and_assert(&ctx, "funUnionType", &[r#"{tag: "text", value: "foo"}"#]).await;
 
     // A complex union type
     run_and_assert(
         &ctx,
         "funUnionComplexType",
-        &[r#"{tag: "case1", value: "foo"}"#],
+        &[r#"{tag: "text", value: "foo"}"#],
+    )
+    .await;
+    run_and_assert(
+        &ctx,
+        "funUnionComplexType",
+        &[r#"{tag: "union", value: {tag: "text", value: "nested"}}"#],
     )
     .await;
 
@@ -5457,7 +5469,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funUnionWithLiterals",
-        &[r#"{tag: "case0", value: "lit1"}"#],
+        &[r#"{tag: "lit1", value: "lit1"}"#],
     )
     .await;
 
@@ -5465,7 +5477,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funUnionWithLiterals",
-        &[r#"{tag: "case3", value: true}"#],
+        &[r#"{tag: "boolean", value: true}"#],
     )
     .await;
 
@@ -5538,12 +5550,8 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     assert!(outputs.success_or_dump());
 
     // A tagged union
-    run_and_assert(
-        &ctx,
-        "funTaggedUnion",
-        &[r#"{tag: "case0", value: {tag: "a", val: "foo"}}"#],
-    )
-    .await;
+    run_and_assert(&ctx, "funTaggedUnion", &[r#"{tag: "a", value: "foo"}"#]).await;
+    run_and_assert(&ctx, "funTaggedUnion", &[r#"{tag: "i"}"#]).await;
 
     assert!(outputs.success_or_dump());
 
@@ -5575,7 +5583,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funResultExact",
-        &[r#"{tag: "case0", value: {tag: "ok", value: "foo"}}"#],
+        &[r#"{tag: "ok", value: {value: "foo"}}"#],
     )
     .await;
 
@@ -5595,13 +5603,13 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funResultLikeWithVoid",
-        &[r#"{tag: "case1", value: {tag: "err", errVal: {}}}"#],
+        &[r#"{tag: "err", value: {errVal: {}}}"#],
     )
     .await;
     run_and_assert(
         &ctx,
         "funResultLikeWithVoid",
-        &[r#"{tag: "case0", value: {tag: "ok", okVal: {}}}"#],
+        &[r#"{tag: "ok", value: {okVal: {}}}"#],
     )
     .await;
 
@@ -5613,9 +5621,9 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
         &ctx,
         "funAll",
         &[
-            r#"{a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "case1", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}"#,
-            r#"{tag: "case1", value: "foo"}"#,
-            r#"{tag: "case1", value: "foo"}"#,
+            r#"{a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "text", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}"#,
+            r#"{tag: "text", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"42"#,
             r#""foo""#,
             r#"true"#,
@@ -5624,16 +5632,16 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
             r#"["foo", 42, true]"#,
             r#"[{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}]"#,
             r#"{a: "foo", b: 42, c: true}"#,
-            r#"{tag: "case0", value: {tag: "okay", value: "foo"}}"#,
+            r#"{tag: "okay", value: {value: "foo"}}"#,
             r#"{ok: "foo", err: "foo"}"#,
-            r#"{tag: "case0", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"{a: "foo"}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
             r#"{a: "foo"}"#,
             r#""foo""#,
-            r#"{tag: "case1", value: "foo"}"#,
-            r#"{tag: "case0", value: {tag: "a", val: "foo"}}"#
+            r#"{tag: "text", value: "foo"}"#,
+            r#"{tag: "a", value: "foo"}"#
         ],
     )
         .await;

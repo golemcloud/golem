@@ -107,9 +107,8 @@ enum Stepped {
 impl RestoreRun {
     /// Runs the steps of the restore until one gives the end of the run.
     fn run(self) -> RunResult<Result<SnapshotInfo, RestoreFailure>> {
-        // A directory that is not empty holds what an earlier run wrote, also when its clear failed
-        // part way.
-        self.clear_if_written()?;
+        // Remove an earlier run's output and validate the opened Windows root even when empty.
+        self.clear()?;
         let mut restoring = Restoring {
             listed: HashSet::new(),
             missed: HashSet::new(),
@@ -173,19 +172,6 @@ impl RestoreRun {
         }
     }
 
-    /// Clears the directory when it is not empty. A failed clear ends the run: on unix a new run
-    /// clears again, and elsewhere no run can clear.
-    fn clear_if_written(&self) -> Result<(), Ended> {
-        match destination::is_empty(&self.into) {
-            Ok(true) => Ok(()),
-            Ok(false) => self.clear(),
-            Err(error) => Err(Ended::new(
-                RunEnd::CallFailed,
-                anyhow::Error::new(error).context("read the directory of the restore"),
-            )),
-        }
-    }
-
     /// Removes every entry of the directory, as [`destination::clear`] says.
     fn clear(&self) -> Result<(), Ended> {
         #[cfg(test)]
@@ -200,8 +186,7 @@ impl RestoreRun {
             };
             Ended::new(
                 end,
-                anyhow::Error::new(error)
-                    .context("remove what an earlier run of the restore wrote"),
+                anyhow::Error::new(error).context("prepare the directory of the restore"),
             )
         })
     }

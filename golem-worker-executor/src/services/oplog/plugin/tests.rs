@@ -574,7 +574,7 @@ impl ComponentService for FakeComponentService {
                     .to_polymorphic_card(),
                     plugins: self.installed_plugins.clone(),
                     env: BTreeMap::new(),
-                    config: Vec::new(),
+                    config: Default::default(),
                     files: Vec::new(),
                 },
             )])
@@ -604,8 +604,7 @@ impl ComponentService for FakeComponentService {
                 vec![],
                 provision_configs,
             )
-            .with_component_config(
-                Default::default(),
+            .with_component_provision_config(
                 golem_common::base_model::component_metadata::ComponentProvisionConfig {
                     plugins: self.installed_plugins.clone(),
                     ..Default::default()

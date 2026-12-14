@@ -493,6 +493,11 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 params.filesystem_snapshot
             );
         }
+        PublicOplogEntry::PeriodicSnapshotRejections(params) => {
+            let _ = writeln!(result, "PERIODIC SNAPSHOT REJECTIONS");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}indexes:           {:?}", params.indexes);
+        }
         PublicOplogEntry::SpanClosed(params) => {
             let _ = writeln!(result, "SPAN CLOSED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
@@ -505,6 +510,27 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             let _ = writeln!(result, "SECRET STAND-IN CREATED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
             let _ = writeln!(result, "{pad}secret:            {}", params.secret);
+        }
+        PublicOplogEntry::RpcWaiterRegistered(params) => {
+            let _ = writeln!(result, "RPC WAITER REGISTERED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
+            let _ = writeln!(result, "{pad}waiter:            {}", params.waiter_agent_id);
+            let _ = writeln!(
+                result,
+                "{pad}waiter env:        {}",
+                params.waiter_environment_id
+            );
+            let _ = writeln!(
+                result,
+                "{pad}waiter fingerprint: {}",
+                params.waiter_fingerprint
+            );
+        }
+        PublicOplogEntry::RpcWaitersWoken(params) => {
+            let _ = writeln!(result, "RPC WAITERS WOKEN");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
         }
         PublicOplogEntry::OplogProcessorCheckpoint(params) => {
             let _ = writeln!(result, "OPLOG PROCESSOR CHECKPOINT");

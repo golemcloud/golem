@@ -942,12 +942,15 @@ impl ThroughputBenchmark {
             method_name: &str,
             params: &(dyn Fn(usize) -> TypedSchemaValue + Send + Sync + 'static),
             length: usize,
-        ) {
+        ) -> BenchmarkResultValue {
             let result_futures = ids
                 .iter()
                 .map(move |agent_id| async move {
                     let user_clone = user.clone();
                     invoke_and_await_agent(
+                        &BenchmarkRecorder::new(),
+                        "",
+                        None,
                         &user_clone,
                         component,
                         agent_id,
@@ -958,7 +961,8 @@ impl ThroughputBenchmark {
                 })
                 .collect::<Vec<_>>();
 
-            let _ = result_futures.join().await;
+            futures::future::try_join_all(result_futures).await?;
+            Ok(())
         }
 
         for context in &iteration.languages {
@@ -974,7 +978,7 @@ impl ThroughputBenchmark {
                 "warmup_agents",
                 language = context.language.series_prefix
             ))
-            .await;
+            .await?;
         }
 
         for context in &iteration.languages {
@@ -990,7 +994,7 @@ impl ThroughputBenchmark {
                 "warmup_agents_http",
                 language = context.language.series_prefix
             ))
-            .await;
+            .await?;
         }
 
         for context in iteration.languages.iter().rev() {
@@ -1010,7 +1014,7 @@ impl ThroughputBenchmark {
                 "warmup_rpc_agents",
                 language = context.language.series_prefix
             ))
-            .await;
+            .await?;
         }
         self.ensure_rpc_routing(iteration).await
     }
@@ -1033,33 +1037,42 @@ impl ThroughputBenchmark {
             params: &(dyn Fn(usize) -> TypedSchemaValue + Send + Sync + 'static),
             prefix: &str,
             aggregate: bool,
-        ) {
+        ) -> BenchmarkResultValue {
             let result_futures = targets
                 .iter()
-                .map(move |target| {
+                .enumerate()
+                .map(move |(idx, target)| {
                     let user_clone = user.clone();
 
                     async move {
+                        let target_prefix = target.prefix(prefix, routing_table);
                         let mut results = vec![];
                         for _ in 0..call_count {
                             results.push(
                                 invoke_and_await_agent(
+                                    recorder,
+                                    &target_prefix,
+                                    (!aggregate).then_some(idx),
                                     &user_clone,
                                     target.component(),
                                     target.agent_id(),
                                     method_name,
                                     (params)(length),
                                 )
-                                .await,
+                                .await?,
                             )
                         }
-                        results
+                        Ok::<_, BenchmarkError>(results)
                     }
                 })
                 .collect::<Vec<_>>();
 
             let start = Instant::now();
-            let results = result_futures.join().await;
+            let results = result_futures
+                .join()
+                .await
+                .into_iter()
+                .collect::<BenchmarkResultValue<Vec<_>>>()?;
             let elapsed = start.elapsed();
             record_throughput(recorder, prefix, targets.len() * call_count, elapsed);
             if aggregate {
@@ -1069,19 +1082,7 @@ impl ThroughputBenchmark {
                     results.iter().map(Vec::len).sum::<usize>() as u64,
                 );
             }
-            for (idx, (results, target)) in results.iter().zip(targets).enumerate() {
-                let prefix = target.prefix(prefix, routing_table);
-                for result in results {
-                    if aggregate {
-                        for failure in &result.failures {
-                            recorder
-                                .failure(&format!("{prefix}invocation").into(), failure.clone());
-                        }
-                    } else {
-                        result.record(recorder, &prefix, idx.to_string().as_str());
-                    }
-                }
-            }
+            Ok(())
         }
 
         for context in &iteration.languages {
@@ -1109,7 +1110,7 @@ impl ThroughputBenchmark {
                 "measure_agents",
                 language = context.language.series_prefix
             ))
-            .await;
+            .await?;
         }
 
         // Resolve the base URL prefix and HTTP client for the code-first HTTP
@@ -1142,6 +1143,8 @@ impl ThroughputBenchmark {
                 let prefix = format!("{}http-", context.language.series_prefix);
                 let base = format!("{http_base_url}{}", context.language.http_path_prefix);
                 let client = client.clone();
+                let recorder = &recorder;
+                let prefix = &prefix;
                 let result_futures = context
                     .agent_ids_for_http
                     .iter()
@@ -1153,23 +1156,31 @@ impl ThroughputBenchmark {
                             let mut results = vec![];
                             for _ in 0..self.call_count {
                                 results.push(
-                                    invoke_and_await_http(client.clone(), || {
-                                        (self.http_request)(&base, idx, iteration.length)
-                                    })
-                                    .await,
+                                    invoke_and_await_http(
+                                        recorder,
+                                        prefix,
+                                        (!aggregate).then_some(idx),
+                                        client.clone(),
+                                        || (self.http_request)(&base, idx, iteration.length),
+                                    )
+                                    .await?,
                                 )
                             }
-                            results
+                            Ok::<_, BenchmarkError>(results)
                         }
                     })
                     .collect::<Vec<_>>();
 
                 let start = Instant::now();
-                let results = result_futures.join().await;
+                let results = result_futures
+                    .join()
+                    .await
+                    .into_iter()
+                    .collect::<BenchmarkResultValue<Vec<_>>>()?;
                 let elapsed = start.elapsed();
                 record_throughput(
-                    &recorder,
-                    &prefix,
+                    recorder,
+                    prefix,
                     context.agent_ids_for_http.len() * self.call_count,
                     elapsed,
                 );
@@ -1180,26 +1191,13 @@ impl ThroughputBenchmark {
                         results.iter().map(Vec::len).sum::<usize>() as u64,
                     );
                 }
-                for (idx, results) in results.iter().enumerate() {
-                    for result in results {
-                        if aggregate {
-                            for failure in &result.failures {
-                                recorder.failure(
-                                    &format!("{prefix}invocation").into(),
-                                    failure.clone(),
-                                );
-                            }
-                        } else {
-                            result.record(&recorder, &prefix, idx.to_string().as_str());
-                        }
-                    }
-                }
+                Ok::<_, BenchmarkError>(())
             }
             .instrument(tracing::info_span!(
                 "measure_agents_http",
                 language = context.language.series_prefix
             ))
-            .await;
+            .await?;
         }
 
         for context in iteration.languages.iter().rev() {
@@ -1227,7 +1225,7 @@ impl ThroughputBenchmark {
                 "measure_rpc",
                 language = context.language.series_prefix
             ))
-            .await;
+            .await?;
         }
         self.ensure_rpc_routing(iteration).await
     }

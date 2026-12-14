@@ -67,6 +67,7 @@ fn reader_restores_recorded_auth_and_expands_request_independently_of_table_inde
         resource_id: restored.resource_id.clone(),
         options: restored.options.clone(),
         auth: restored.auth.as_ref().and_then(StreamAuth::selected),
+        substitutions: Vec::new(),
         checkpoint: DurableStreamCheckpoint {
             offset: "offset-17".into(),
             cursor: Some("cursor-23".into()),
@@ -140,6 +141,7 @@ fn writer_keeps_immutable_descriptor_and_caller_owned_sequence_after_resource_dr
         resource_id: pending.resource_id.clone(),
         options: pending.options.clone(),
         auth: pending.auth.as_ref().and_then(StreamAuth::selected),
+        substitutions: Vec::new(),
         payload: DurableStreamAppendPayload::Json(vec!["[7,3]".into(), "9007199254740993".into()]),
         sequence: 17,
         close: false,

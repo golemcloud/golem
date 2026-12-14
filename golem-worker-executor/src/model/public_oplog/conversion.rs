@@ -17,6 +17,7 @@ use crate::services::oplog::{
     OplogPayloadDownloadError, OplogReadError, OplogReadSource, UnreadableOplog,
 };
 use golem_common::model::durable_stream::StreamSessionRecord;
+use golem_common::model::oplog::payload::public_egress::host_request_to_public_value;
 use golem_common::model::oplog::payload::types::{
     PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal, RecordedRpcResult,
     RecordedToolResult, RemoteResultReference, SerializableCustomToolError, SerializableToolError,
@@ -1090,6 +1091,33 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     filesystem_snapshot: filesystem_snapshot.into(),
                 },
             )),
+            OplogEntry::RpcWaiterRegistered {
+                timestamp,
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+            } => Ok(PublicOplogEntry::RpcWaiterRegistered(
+                RpcWaiterRegisteredParams {
+                    timestamp,
+                    invocation_id,
+                    waiter_agent_id,
+                    waiter_environment_id,
+                    waiter_fingerprint,
+                },
+            )),
+            OplogEntry::RpcWaitersWoken {
+                timestamp,
+                invocation_id,
+            } => Ok(PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+                timestamp,
+                invocation_id,
+            })),
+            OplogEntry::PeriodicSnapshotRejections {
+                timestamp, indexes, ..
+            } => Ok(PublicOplogEntry::PeriodicSnapshotRejections(
+                PeriodicSnapshotRejectionsParams { timestamp, indexes },
+            )),
             OplogEntry::SpanClosed {
                 timestamp,
                 resource_start_index,
@@ -1469,9 +1497,7 @@ async fn public_host_request(
                 .into_typed_schema_value()
                 .map_err(|error| error.to_string())?)
         }
-        other => Ok(other
-            .into_typed_schema_value()
-            .map_err(|error| error.to_string())?),
+        other => Ok(host_request_to_public_value(other)?),
     }
 }
 
