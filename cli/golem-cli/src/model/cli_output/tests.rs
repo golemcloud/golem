@@ -1502,6 +1502,71 @@ fn deploy_diff_and_plan_structured_outputs_mask_secret_payloads() {
 }
 
 #[test]
+fn deploy_preview_shows_processor_default_changes_without_values() {
+    use crate::model::deploy::{
+        DeploymentDisplay, DeploymentDisplayContext, DeploymentDisplayMode,
+    };
+    use golem_common::model::agent::AgentConfigSource;
+    use golem_common::model::component_metadata::OplogProcessorConfigDeclaration;
+    use golem_common::model::diff::{self, Diffable};
+    use golem_common::schema::agent::AgentConfigDeclarationSchema;
+    use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
+
+    let deployment = |default: &str| diff::Deployment {
+        components: BTreeMap::from([(
+            "processor".into(),
+            diff::Component {
+                wasm_hash: fixed_hash("processor wasm"),
+                package_metadata: None,
+                oplog_processor_config: Some(OplogProcessorConfigDeclaration {
+                    schema: SchemaGraph::empty(),
+                    fields: vec![AgentConfigDeclarationSchema {
+                        source: AgentConfigSource::Local,
+                        path: vec!["label".into()],
+                        value_type: SchemaType::string(),
+                        default_value: Some(SchemaValue::String(default.into())),
+                    }],
+                }),
+                agent_types: BTreeMap::new(),
+                component_config: diff::ComponentConfig::default().into(),
+                agent_type_provision_configs: BTreeMap::new(),
+                tool_deployment_configs: BTreeMap::new(),
+                tool_middleware_deployment_configs: BTreeMap::new(),
+            }
+            .into(),
+        )]),
+        ..Default::default()
+    };
+    let current = deployment("previous-default-value");
+    let updated = deployment("replacement-default-value");
+    let diff = updated.diff_with_current(&current).unwrap().unwrap();
+    let display = |deployment| {
+        DeploymentDisplay::from_context(DeploymentDisplayContext {
+            masking: MaskingConfig::hide_secrets(),
+            mode: DeploymentDisplayMode::ChangedOnly,
+            deployment,
+            diff: &diff,
+            agent_types_by_component: &Default::default(),
+        })
+        .unwrap()
+    };
+    let preview = display(&updated)
+        .unified_yaml_diff_with_current(&display(&current))
+        .unwrap();
+
+    for prefix in ['-', '+'] {
+        assert!(
+            preview.lines().any(|line| {
+                line.starts_with(prefix) && line.contains("oplogProcessorConfigHash:")
+            }),
+            "missing changed fingerprint in {preview:?}"
+        );
+    }
+    assert!(!preview.contains("previous-default-value"));
+    assert!(!preview.contains("replacement-default-value"));
+}
+
+#[test]
 fn deploy_outputs_mask_nested_processor_installation_parameters() {
     use crate::model::deploy::{
         DeploymentDisplay, DeploymentDisplayContext, DeploymentDisplayMode,

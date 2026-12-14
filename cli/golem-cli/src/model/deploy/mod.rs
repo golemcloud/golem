@@ -548,6 +548,8 @@ fn classify_environment_setup_entries<T: Clone + PartialEq>(
 pub struct DeploymentDisplayComponent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oplog_processor_config_hash: Option<diff::Hash>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, DeploymentDisplayAgentType>,
 }
@@ -926,6 +928,10 @@ fn display_components(
                 .and_then(|component| component.as_value());
 
             let binary_hash = component.map(|component| component.wasm_hash.to_string());
+            let oplog_processor_config_hash = component
+                .and_then(|component| component.oplog_processor_config.as_ref())
+                .map(diff::hash_from_serialized_value)
+                .transpose()?;
 
             let agents = agent_types
                 .iter()
@@ -942,6 +948,7 @@ fn display_components(
                 component_name.clone(),
                 DeploymentDisplayComponent {
                     binary_hash,
+                    oplog_processor_config_hash,
                     agents,
                 },
             ))
