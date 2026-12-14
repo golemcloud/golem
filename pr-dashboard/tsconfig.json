@@ -25,5 +25,5 @@
       }
     ]
   },
-  "include": ["src", "rolldown.config.ts"]
+  "include": ["src", "test", "rolldown.config.ts"]
 }

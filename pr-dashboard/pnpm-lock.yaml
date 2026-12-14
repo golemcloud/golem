@@ -8,12 +8,12 @@ importers:
 
   .:
     dependencies:
-      '@ampcode/cli':
-        specifier: 0.0.1797242262-g03eae9
-        version: 0.0.1797242262-g03eae9
       '@effect/platform-node':
         specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)(redis@6.4.0)
+      '@effect/sql-sqlite-node':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       effect:
         specifier: 4.2.1
         version: 4.2.1
@@ -42,37 +42,6 @@ importers:
 
 packages:
 
-  '@ampcode/cli-darwin-arm64@0.0.1797242262-g03eae9':
-    resolution: {integrity: sha512-wUS3IpPoJcHUAk1cHT07QZVAMS4vUYMBBzOTZa1jZHYs1qACM5A4prUEWeVgtWbFwx0i4AgCQ0U72CeKDLSsfg==}
-    cpu: [arm64]
-    os: [darwin]
-
-  '@ampcode/cli-darwin-x64@0.0.1797242262-g03eae9':
-    resolution: {integrity: sha512-37LtPP1BRUuFDW1CtLag+0QmubmrM8Xd9Jlepl/1eI9U9fQMxfVO5jo4JTW2qRcDj90dyBIIPt0gwpCvpC8zgA==}
-    cpu: [x64]
-    os: [darwin]
-
-  '@ampcode/cli-linux-arm64@0.0.1797242262-g03eae9':
-    resolution: {integrity: sha512-Ts26NUOKFlnNwa17vBnB9rGuCHZv+FJZsVLwL9QXVqeK+ugN5LbPWo44RTe5XqYKAPwTsPLaeQeRD0fmalPEBA==}
-    cpu: [arm64]
-    os: [linux]
-    libc: [glibc]
-
-  '@ampcode/cli-linux-x64@0.0.1797242262-g03eae9':
-    resolution: {integrity: sha512-rHdVQGp2fZ8fWwPgaIkwJU1RA0SEzysd20RuB6omrH7SZFjTQ0VTV3cefI/KO8vMTAIV2LF9GysuHrXviclr+A==}
-    cpu: [x64]
-    os: [linux]
-    libc: [glibc]
-
-  '@ampcode/cli-win32-x64@0.0.1797242262-g03eae9':
-    resolution: {integrity: sha512-S9oP9hepPRvgeE5XaDdq0/SjdxipW9v2s4EyrbxSLWBvODMqqHVZueMk5rWip7KDsqOTtwaC414Z/cz2kyt4pQ==}
-    cpu: [x64]
-    os: [win32]
-
-  '@ampcode/cli@0.0.1797242262-g03eae9':
-    resolution: {integrity: sha512-56WHTbgtafa3s+drdEzRR+5WqEE9CkdeDpiKHEEf7JzGMyKMLjiu/TTF4QzwEVadqReJXGGRlBqtm/wR95xnTw==}
-    hasBin: true
-
   '@effect/platform-node-shared@4.2.1':
     resolution: {integrity: sha512-c2dtjIuXQZ9O5NfizsFnV5ecIDGx/AekcS8dMXT1WVAf+hreBypVyYnpWYjkKqCxaJUqBfFkByJWsm8yruzsMQ==}
     engines: {node: '>=22.19.0'}
@@ -85,6 +54,11 @@ packages:
     peerDependencies:
       effect: ^4.2.1
       redis: '>=5.1.0 <7.0.0'
+
+  '@effect/sql-sqlite-node@4.2.1':
+    resolution: {integrity: sha512-0GB2+aieNykbrC2IDNURRm1elicgk7TVxXRK0kIB1c50RCrE7XaVUKtzisXFsBt5+GY92gqwx7f32h8eNjb/0Q==}
+    peerDependencies:
+      effect: ^4.2.1
 
   '@effect/tsgo-darwin-arm64@0.78.0':
     resolution: {integrity: sha512-hsyULCq2S5DM6FGiEKFkqFBzHlLctmejfoI+BgSKIlUwkcWTx56E1J0wzxmD1SA9JfVYVeJh+LpM6UnBGUiU/A==}
@@ -990,29 +964,6 @@ packages:
 
 snapshots:
 
-  '@ampcode/cli-darwin-arm64@0.0.1797242262-g03eae9':
-    optional: true
-
-  '@ampcode/cli-darwin-x64@0.0.1797242262-g03eae9':
-    optional: true
-
-  '@ampcode/cli-linux-arm64@0.0.1797242262-g03eae9':
-    optional: true
-
-  '@ampcode/cli-linux-x64@0.0.1797242262-g03eae9':
-    optional: true
-
-  '@ampcode/cli-win32-x64@0.0.1797242262-g03eae9':
-    optional: true
-
-  '@ampcode/cli@0.0.1797242262-g03eae9':
-    optionalDependencies:
-      '@ampcode/cli-darwin-arm64': 0.0.1797242262-g03eae9
-      '@ampcode/cli-darwin-x64': 0.0.1797242262-g03eae9
-      '@ampcode/cli-linux-arm64': 0.0.1797242262-g03eae9
-      '@ampcode/cli-linux-x64': 0.0.1797242262-g03eae9
-      '@ampcode/cli-win32-x64': 0.0.1797242262-g03eae9
-
   '@effect/platform-node-shared@4.2.1(effect@4.2.1)':
     dependencies:
       '@types/ws': 8.18.2
@@ -1031,6 +982,10 @@ snapshots:
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
+
+  '@effect/sql-sqlite-node@4.2.1(effect@4.2.1)':
+    dependencies:
+      effect: 4.2.1
 
   '@effect/tsgo-darwin-arm64@0.78.0':
     optional: true

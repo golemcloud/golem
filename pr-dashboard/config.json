@@ -1,0 +1,31 @@
+{
+  "org": "golemcloud",
+  "linearTeam": "GOL",
+  "repositories": [
+    { "name": "golem", "maintenanceBranches": ["1.6.x"] },
+    { "name": "wasm-rquickjs", "maintenanceBranches": [] }
+  ],
+  "extraProjects": { "Misc 2.0": 23 },
+  "reviewRules": [
+    {
+      "id": "cli",
+      "name": "golem-cli changes",
+      "reviewer": "noise64",
+      "repos": ["golem"],
+      "paths": ["cli/"],
+      "minLines": 150,
+      "minShare": 0.3,
+      "why": "noise64 owns the CLI"
+    },
+    {
+      "id": "executor",
+      "name": "Worker executor changes",
+      "reviewer": "vigoo",
+      "repos": ["golem"],
+      "paths": ["golem-worker-executor/"],
+      "minLines": 150,
+      "minShare": 0.3,
+      "why": "vigoo owns the executor"
+    }
+  ]
+}

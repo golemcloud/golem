@@ -14,12 +14,12 @@
     "start": "node src/server.ts",
     "build": "rolldown -c rolldown.config.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint src rolldown.config.ts && tsc --noEmit",
+    "lint": "oxlint src test rolldown.config.ts && tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
-    "@ampcode/cli": "0.0.1797242262-g03eae9",
     "@effect/platform-node": "4.2.1",
+    "@effect/sql-sqlite-node": "4.2.1",
     "effect": "4.2.1"
   },
   "devDependencies": {
