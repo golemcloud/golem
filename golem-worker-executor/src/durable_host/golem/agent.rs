@@ -466,19 +466,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         if in_entity_invocation {
             return Ok(Err(ConfigValueError::PermissionDenied));
         }
-        let Some(invocation) = invocation.filter(|invocation| invocation.operator_authorized())
-        else {
+        let Some(config) = invocation.and_then(InvocationExecutionState::processor_config) else {
             return Ok(Err(ConfigValueError::PermissionDenied));
         };
 
         // The batch input is already durable. Recording the value again as a host-call
         // result would also expose it through processor oplog projection.
         let key = path.join(".");
-        let Some(entry) = invocation
-            .processor_config
-            .iter()
-            .find(|entry| entry.path == path)
-        else {
+        let Some(entry) = config.iter().find(|entry| entry.path == path) else {
             return if matches!(
                 resolve_schema_ref(expected, &expected.root),
                 SchemaType::Option { .. }
@@ -1085,10 +1080,15 @@ mod tests {
         let path = vec!["limit".into()];
         let value = 7u32.into_typed_schema_value().unwrap();
         let mut invocation = InvocationExecutionState::default();
-        invocation.processor_config.push(TypedAgentConfigEntry {
+        invocation.authorize_by_operator(true);
+        invocation.set_processor_config(vec![TypedAgentConfigEntry {
             path: path.clone(),
             value: value.clone(),
-        });
+        }]);
+        invocation.authorize_by_operator(false);
+        invocation.authorize_by_operator(true);
+        assert!(invocation.processor_config().unwrap().is_empty());
+        invocation.authorize_by_operator(false);
 
         for invocation in [None, Some(&invocation)] {
             let result = DurableWorkerCtx::<Context>::resolve_processor_config_for_invocation(
@@ -1108,10 +1108,10 @@ mod tests {
         let value = 7u32.into_typed_schema_value().unwrap();
         let mut batch = InvocationExecutionState::default();
         batch.authorize_by_operator(true);
-        batch.processor_config.push(TypedAgentConfigEntry {
+        batch.set_processor_config(vec![TypedAgentConfigEntry {
             path: path.clone(),
             value: value.clone(),
-        });
+        }]);
 
         let read = |in_entity_invocation| {
             DurableWorkerCtx::<Context>::resolve_processor_config_for_invocation(
