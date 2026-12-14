@@ -1951,6 +1951,22 @@ pub async fn test_card_store_keeps_the_full_ancestor_list(deps: &Deps) {
     assert!(!store.revoke(&initial).await.unwrap());
     assert!(store.is_revoked(&stored).await.unwrap());
 
+    let lent = v2::CardId::Lent {
+        invocation: v2::InvocationRef::Agent {
+            agent_id,
+            fingerprint,
+            invocation_id: InvocationId(Uuid::new_v4()),
+        },
+        ordinal: 0,
+    };
+    assert!(matches!(
+        store.revoke(&lent).await,
+        Err(CardStoreError::Store(CardStoreRepoError::NoTombstoneHere(
+            _
+        )))
+    ));
+    assert!(!store.is_revoked(&stored_card_v2(vec![lent])).await.unwrap());
+
     assert!(matches!(
         store
             .store(v2::Card {
