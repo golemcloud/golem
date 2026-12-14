@@ -73,8 +73,16 @@ export class AmpJob extends Context.Service<AmpJob, {
             settingsFile,
             "--no-ide",
             "--no-notifications"
-          ], { env: { AMP_API_KEY: Redacted.value(apiKey) }, extendEnv: true })
-        ).pipe(Effect.mapError((cause) => new AmpJobError({ reason: `amp did not run: ${cause.message}` })))
+          // `amp -x` also reads a prompt from a piped stdin and waits for it to close, so stdin
+          // must not be a pipe.
+          ], { env: { AMP_API_KEY: Redacted.value(apiKey) }, extendEnv: true, stdin: "ignore" })
+        ).pipe(
+          Effect.mapError((cause) => new AmpJobError({ reason: `amp did not run: ${cause.message}` })),
+          Effect.timeoutOrElse({
+            duration: "2 minutes",
+            orElse: () => Effect.fail(new AmpJobError({ reason: "amp did not finish within 2 minutes" }))
+          })
+        )
 
         const messages = lines.flatMap((line) => decodeLine(line).pipe((option) => (option._tag === "Some" ? [option.value] : [])))
         const init = messages.map((message) => decodeInit(message)).find((option) => option._tag === "Some")
