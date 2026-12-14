@@ -462,7 +462,9 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
             CardId::Narrowing { .. } => Ok(self
                 .insert_tombstone("narrowing_revocations", card_id, revoked_at)
                 .await?),
-            CardId::Creation { .. } => Err(CardStoreRepoError::NoTombstoneHere(card_id.clone())),
+            CardId::Creation { .. } | CardId::Lent { .. } => {
+                Err(CardStoreRepoError::NoTombstoneHere(card_id.clone()))
+            }
         }
     }
 
@@ -475,7 +477,7 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
                 CardId::Stored(id) => stored.push(*id),
                 CardId::Initial { .. } => initial.push(card_id.to_string()),
                 CardId::Narrowing { .. } => narrowings.push(card_id.to_string()),
-                CardId::Creation { .. } => {}
+                CardId::Creation { .. } | CardId::Lent { .. } => {}
             }
         }
         let mut revoked: Vec<CardId> = self
