@@ -52,6 +52,11 @@ const Migrations = SqliteMigrator.layer({
     "0003_create_notifications": Effect.gen(function*() {
       const sql = yield* SqlClient.SqlClient
       yield* sql`CREATE TABLE notification (pr_key TEXT NOT NULL, head_oid TEXT NOT NULL, sent_at TEXT NOT NULL, PRIMARY KEY (pr_key, head_oid))`
+    }),
+    // API tokens for the MCP endpoint. Only the SHA-256 hash of a token is kept.
+    "0004_create_tokens": Effect.gen(function*() {
+      const sql = yield* SqlClient.SqlClient
+      yield* sql`CREATE TABLE api_token (id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, login TEXT NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT, checked_at TEXT NOT NULL)`
     })
   })
 })
@@ -97,6 +102,64 @@ const notificationQueries = (sql: SqlClient.SqlClient) => ({
   markNotified: (prKey: string, headOid: string, at: string) =>
     sql`INSERT INTO notification (pr_key, head_oid, sent_at) VALUES (${prKey}, ${headOid}, ${at}) ON CONFLICT DO NOTHING`
       .pipe(Effect.asVoid, Effect.mapError(fail))
+})
+
+// An API token of a signed-in person. checkedAt is the last org membership check of its owner.
+export interface ApiToken {
+  readonly id: string
+  readonly login: string
+  readonly name: string
+  readonly createdAt: string
+  readonly lastUsedAt: string | null
+  readonly checkedAt: string
+}
+
+interface TokenRow {
+  id: string
+  login: string
+  name: string
+  created_at: string
+  last_used_at: string | null
+  checked_at: string
+}
+
+const toToken = (row: TokenRow): ApiToken => ({
+  id: row.id,
+  login: row.login,
+  name: row.name,
+  createdAt: row.created_at,
+  lastUsedAt: row.last_used_at,
+  checkedAt: row.checked_at
+})
+
+// Reads and writes of the api_token table.
+const tokenQueries = (sql: SqlClient.SqlClient) => ({
+  tokens: (login: string) =>
+    sql<TokenRow>`SELECT id, login, name, created_at, last_used_at, checked_at FROM api_token
+        WHERE login = ${login} ORDER BY created_at`.pipe(
+      Effect.map((rows) => rows.map(toToken)),
+      Effect.mapError(fail)
+    ),
+  tokenByHash: (hash: string) =>
+    sql<TokenRow>`SELECT id, login, name, created_at, last_used_at, checked_at FROM api_token
+        WHERE hash = ${hash}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toToken(rows[0]))),
+      Effect.mapError(fail)
+    ),
+  putToken: (token: ApiToken, hash: string) =>
+    sql`INSERT INTO api_token (id, hash, login, name, created_at, last_used_at, checked_at)
+        VALUES (${token.id}, ${hash}, ${token.login}, ${token.name}, ${token.createdAt}, ${token.lastUsedAt}, ${token.checkedAt})`
+      .pipe(Effect.asVoid, Effect.mapError(fail)),
+  touchToken: (id: string, usedAt: string, checkedAt: string) =>
+    sql`UPDATE api_token SET last_used_at = ${usedAt}, checked_at = ${checkedAt} WHERE id = ${id}`
+      .pipe(Effect.asVoid, Effect.mapError(fail)),
+  deleteToken: (login: string, id: string) =>
+    sql`DELETE FROM api_token WHERE id = ${id} AND login = ${login}`.pipe(
+      Effect.asVoid,
+      Effect.mapError(fail)
+    ),
+  deleteTokensOf: (login: string) =>
+    sql`DELETE FROM api_token WHERE login = ${login}`.pipe(Effect.asVoid, Effect.mapError(fail))
 })
 
 // Reads and writes of the session table.
@@ -147,6 +210,13 @@ export class Store extends Context.Service<Store, {
   // Keys of the sent notifications, as "<PR key>@<head commit>".
   readonly notified: Effect.Effect<ReadonlySet<string>, StoreError>
   markNotified(prKey: string, headOid: string, at: string): Effect.Effect<void, StoreError>
+  tokens(login: string): Effect.Effect<ReadonlyArray<ApiToken>, StoreError>
+  tokenByHash(hash: string): Effect.Effect<ApiToken | null, StoreError>
+  putToken(token: ApiToken, hash: string): Effect.Effect<void, StoreError>
+  touchToken(id: string, usedAt: string, checkedAt: string): Effect.Effect<void, StoreError>
+  // Deletes a token only when it belongs to the login.
+  deleteToken(login: string, id: string): Effect.Effect<void, StoreError>
+  deleteTokensOf(login: string): Effect.Effect<void, StoreError>
 }>()("pr-dashboard/store/Store") {
   static readonly layer = Layer.effect(
     Store,
@@ -215,7 +285,8 @@ export class Store extends Context.Service<Store, {
         putAppCredentials: (app) =>
           writeSnapshot("github-app", AppCredentialsJson, app, new Date().toISOString()),
         ...sessions,
-        ...notificationQueries(sql)
+        ...notificationQueries(sql),
+        ...tokenQueries(sql)
       })
     })
   )

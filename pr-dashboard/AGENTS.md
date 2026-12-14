@@ -31,6 +31,12 @@ The live Golem 2 PR dashboard: a separate pnpm project outside the Cargo build, 
   `SLACK_WEBHOOK_URL` (`#golem-dev-pr`) when a PR's next step becomes "Ready to merge" after a
   compute. The `notification` table records each message by PR and head commit, so a restart never
   sends twice. Without the secret it sends nothing.
+- `/mcp` is an MCP server for agents (`src/mcp/Mcp.ts`), with the tools `get_order`, `get_pr` and
+  `my_work`. Their answers (`src/mcp/Answers.ts`) reuse the page's helpers in `src/ui/logic.ts`, so
+  an agent sees the same order and task groups as a person. A request needs a bearer token that a
+  member creates at `/settings/tokens` (`src/auth/Tokens.ts`). The store keeps only the token's
+  SHA-256 hash. Like a session, a token rechecks its owner's org membership hourly, and the owner
+  leaving the org deletes their tokens. `test/mcp.test.ts` covers the answers.
 - Run `pnpm format` after editing, then `pnpm lint` and `pnpm test`. Lint fails on unformatted code
   (dprint, width 100) and names its paths, because `oxlint .` runs out of memory.
 - Main validation runs `cargo make validate-pr-dashboard` (install, lint, test and build) in its

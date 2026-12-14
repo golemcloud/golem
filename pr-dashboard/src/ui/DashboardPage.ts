@@ -31,6 +31,7 @@ import { PrRow } from "./PrRow.ts"
 const SignedIn = (h: H, viewer: string) =>
   h.form.class("signed-in").attrs({ method: "post", action: "/auth/signout" }).children(
     `Signed in as ${viewer} `,
+    h.a.attr("href", "/settings/tokens").children("API tokens"),
     h.button.attr("type", "submit").children("Sign out")
   )
 

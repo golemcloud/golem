@@ -13,10 +13,13 @@ import { createServer } from "node:http"
 import { join } from "node:path"
 import { GitHubApp } from "./auth/GitHubApp.ts"
 import { Sessions } from "./auth/Session.ts"
+import { Tokens } from "./auth/Tokens.ts"
 import { AppConfig } from "./domain/Config.ts"
 import { Dashboard } from "./domain/Dashboard.ts"
+import { McpRoutes } from "./mcp/Mcp.ts"
 import { Notifier } from "./notify/Slack.ts"
 import { AuthRoutes, signInPage } from "./routes/Auth.ts"
+import { TokenRoutes } from "./routes/Tokens.ts"
 import { WebhookRoutes } from "./routes/Webhooks.ts"
 import { GitHub } from "./sources/GitHub.ts"
 import { Linear } from "./sources/Linear.ts"
@@ -117,7 +120,9 @@ const AppConfigLive = Layer.effect(
 )
 
 const Services = Layer.mergeAll(GitHubApp.layer, Wakeups.layer, AppConfigLive).pipe(
-  Layer.provideMerge(Sessions.layer.pipe(Layer.provide(GitHubApp.layer))),
+  Layer.provideMerge(
+    Layer.merge(Sessions.layer, Tokens.layer).pipe(Layer.provide(GitHubApp.layer))
+  ),
   Layer.provide(FetchHttpClient.layer)
 )
 
@@ -130,7 +135,9 @@ const Main = Layer.unwrap(
   Effect.map(
     port,
     (ownPort) =>
-      HttpRouter.serve(Layer.mergeAll(PageRoutes, AuthRoutes, WebhookRoutes)).pipe(
+      HttpRouter.serve(
+        Layer.mergeAll(PageRoutes, AuthRoutes, WebhookRoutes, TokenRoutes, McpRoutes)
+      ).pipe(
         Layer.provide(NodeHttpServer.layer(createServer, { host: "0.0.0.0", port: ownPort })),
         Layer.merge(SyncLive),
         Layer.provide(Services),

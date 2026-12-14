@@ -14,7 +14,7 @@ export const baseUrl = Config.String("AMP_DEPLOYMENT_URL").pipe(
   Config.map((url) => url.replace(/\/$/, ""))
 )
 
-const page = (title: string, body: string) =>
+export const page = (title: string, body: string) =>
   HttpServerResponse.html(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title>
@@ -23,7 +23,7 @@ button,.button{font:inherit;padding:8px 16px;border-radius:6px;border:1px solid 
 code{background:#f6f8fa;padding:1px 4px;border-radius:4px}</style></head>
 <body>${body}</body></html>`)
 
-const escape = (text: string) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
+export const escape = (text: string) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 
 const failed = (reason: string) =>
   page("Something went wrong", `<h1>Something went wrong</h1><p>${escape(reason)}</p>`)
