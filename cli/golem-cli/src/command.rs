@@ -2082,7 +2082,8 @@ pub mod worker {
         /// by entry, each oplog entry is an item. Two items are the same when their kind, host
         /// function, request and result are the same; their indexes, timestamps and IDs do not
         /// count. A page reads one oplog page of each agent, and, aligned by call, at most one
-        /// more to find the end of an open call, so a page with a cursor can have no pairs while
+        /// more to find the end of an open call, and up to 16 single entries again for the
+        /// request body of an open HTTP `send`, so a page with a cursor can have no pairs while
         /// the common part goes on or a call stays open.
         #[command(after_help = crate::command_examples::AGENT_DIFF)]
         Diff {
@@ -2977,9 +2978,9 @@ pub mod invocation {
         /// host call, from its `Start` to its `End`, or one other oplog entry. Aligned by entry,
         /// each oplog entry is an item. Two items are the same when their kind, host function,
         /// request and result are the same. A page reads one oplog page of each invocation's
-        /// agent, and, aligned by call, at most one more to find the end of an open call, so a
-        /// page with a cursor can have no pairs while the common part goes on or a call stays
-        /// open.
+        /// agent, and, aligned by call, at most one more to find the end of an open call, and up
+        /// to 16 single entries again for the request body of an open HTTP `send`, so a page
+        /// with a cursor can have no pairs while the common part goes on or a call stays open.
         /// Until it finds the first entry of an invocation, a page also searches the oplog of its
         /// agent for the invocation ID: at most twice on the first page, and once on a later page.
         /// A page also reads, one entry at a time, each owner of a call that is not on its oplog

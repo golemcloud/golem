@@ -57,7 +57,9 @@
 //! that start on the two pages. Aligned by call, when a call on a page is open at the end of the
 //! page, the diff page reads one more oplog page of the operand to find its end. While the end is not found, the
 //! alignment stops at the open call, and the next page goes on looking where this one stopped,
-//! so each page reads a bounded number of oplog pages of each operand. Until the diff finds the
+//! so each page reads a bounded number of oplog pages of each operand. It also reads again, one
+//! entry each, the data frames of the request body of an open send that wait for the bytes
+//! before them: at most 16 for each operand. Until the diff finds the
 //! first entry of an invocation, a page also searches the oplog of its agent for the invocation
 //! ID: at most twice on the first page, and once on a later page. The diff of an invocation also
 //! reads, one by one, the owners of a call that are not on its oplog page, up the chain to the
@@ -1196,8 +1198,9 @@ async fn read_operand(
 
 /// Reads one page of the diff of `a` and `b`, after `cursor`: the items that start on one oplog
 /// page of at most `count` entries of each operand, with at most one more oplog page of each to
-/// read the ends of their calls, and the searches of [`seek`] until it finds the first entry of an
-/// invocation. It reads both operands on every page.
+/// read the ends of their calls, at most 16 single entries of each to read again the frames of a
+/// request body that wait for the bytes before them, and the searches of [`seek`] until it finds
+/// the first entry of an invocation. It reads both operands on every page.
 pub async fn read_diff_page(
     client: &impl WorkerClient,
     a: &DiffOperand,
