@@ -310,7 +310,9 @@ object SourceDiscovery {
 
   private def matchesAnnotation(full: String, name: String): Boolean = {
     val synonym = name.replace("agent", "actor").replace("Tool", "Function").replace("tool", "function")
-    full == name || full.endsWith(s".$name") || full == synonym || full.endsWith(s".$synonym")
+    full == name || full.endsWith(s".$name") || full == synonym ||
+    (synonym != name && List("golem", "golem.runtime.annotations", "_root_.golem", "_root_.golem.runtime.annotations")
+      .exists(owner => full == s"$owner.$synonym"))
   }
 
   private def hasAnnotation(mods: List[Mod], annotName: String): Boolean =

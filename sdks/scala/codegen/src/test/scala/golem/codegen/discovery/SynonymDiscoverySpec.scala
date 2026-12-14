@@ -1,6 +1,39 @@
 package golem.codegen.discovery
 
 class SynonymDiscoverySpec extends munit.FunSuite {
+  test("third-party function annotation does not change agent discovery") {
+    val source = """package sample
+                   |@domain.functionDefinition(name = "domain-name")
+                   |@golem.agentDefinition(typeName = "agent-name")
+                   |trait Agent { class Id(); def run(): String }
+                   |""".stripMargin
+    val result = SourceDiscovery.discover(Seq(SourceDiscovery.SourceInput("Agent.scala", source)))
+    assertEquals(result.errors, Nil)
+    assertEquals(result.traits.map(_.typeName).toList, List(Some("agent-name")))
+    assertEquals(result.tools.size, 0)
+  }
+
+  test("qualified synonym annotations require a Golem owner") {
+    for (owner <- List("domain", "domain.golem", "golem.domain")) {
+      val source = s"""package sample
+                      |@$owner.actorDefinition trait Actor { def run(): String }
+                      |@$owner.actorImplementation class ActorImpl extends Actor
+                      |@$owner.functionDefinition trait Function { def run(): String }
+                      |@$owner.functionImplementation class FunctionImpl extends Function
+                      |@$owner.functionMiddleware class Middleware
+                      |@$owner.universalFunctionMiddleware class UniversalMiddleware
+                      |""".stripMargin
+      val result = SourceDiscovery.discover(Seq(SourceDiscovery.SourceInput("Domain.scala", source)))
+      assertEquals(result.errors, Nil)
+      assertEquals(result.traits.size, 0)
+      assertEquals(result.implementations.size, 0)
+      assertEquals(result.tools.size, 0)
+      assertEquals(result.toolImplementations.size, 0)
+      assertEquals(result.toolMiddlewares.size, 0)
+      assertEquals(result.universalToolMiddlewares.size, 0)
+    }
+  }
+
   test("function stream imports retain injected stream classification") {
     val source = """package sample
                    |import golem.function.{FunctionInputStream, FunctionOutputStream}
@@ -31,9 +64,25 @@ class SynonymDiscoverySpec extends munit.FunSuite {
 
   test("literal old, new and mixed annotations retain options and single discovery") {
     for {
-      definition             <- List("agentDefinition", "actorDefinition", "golem.actorDefinition")
-      implementation         <- List("agentImplementation", "actorImplementation", "golem.actorImplementation")
-      functionDefinition     <- List("toolDefinition", "functionDefinition", "golem.runtime.annotations.functionDefinition")
+      definition <- List(
+                      "agentDefinition",
+                      "domain.agentDefinition",
+                      "actorDefinition",
+                      "golem.actorDefinition",
+                      "golem.runtime.annotations.actorDefinition",
+                      "_root_.golem.actorDefinition",
+                      "_root_.golem.runtime.annotations.actorDefinition"
+                    )
+      implementation     <- List("agentImplementation", "actorImplementation", "golem.actorImplementation")
+      functionDefinition <- List(
+                              "toolDefinition",
+                              "domain.toolDefinition",
+                              "functionDefinition",
+                              "golem.functionDefinition",
+                              "golem.runtime.annotations.functionDefinition",
+                              "_root_.golem.functionDefinition",
+                              "_root_.golem.runtime.annotations.functionDefinition"
+                            )
       functionImplementation <- List("toolImplementation", "functionImplementation")
     } {
       val source = s"""package sample
