@@ -26,6 +26,7 @@ use golem_common::model::oplog::{
     PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::{InvocationId, OplogIndex};
+use golem_common::schema::TypedSchemaValue;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
@@ -325,6 +326,139 @@ async fn two_runs_that_did_the_same_have_no_pairs(
     );
     assert_eq!(pairs, vec![]);
     assert_eq!(common, ITEMS);
+    Ok(())
+}
+
+/// What a diff aligned by entry compares of an oplog entry, as far as the runs of `post_each`
+/// need it: the type of the entry, the distance in oplog indexes back to the `Start` of its call,
+/// the host function of a `Start`, and the request, response or frame that the entry records.
+#[derive(Debug, PartialEq)]
+struct EntryKey {
+    kind: &'static str,
+    call: Option<u64>,
+    function: Option<String>,
+    payload: Option<serde_json::Value>,
+}
+
+fn entry_key(entry: &PublicOplogEntryWithIndex) -> EntryKey {
+    use PublicOplogEntry as E;
+    let call = |start: OplogIndex| Some(entry.oplog_index.as_u64() - start.as_u64());
+    let json = |value: &TypedSchemaValue| Some(serde_json::to_value(value).unwrap());
+    let (call, function, payload) = match &entry.entry {
+        E::Start(start) => (
+            None,
+            Some(start.function_name.clone()),
+            start.request.as_ref().and_then(json),
+        ),
+        E::End(end) => (
+            call(end.start_index),
+            None,
+            end.response.as_ref().and_then(json),
+        ),
+        E::Cancelled(end) => (
+            call(end.start_index),
+            None,
+            end.partial.as_ref().and_then(json),
+        ),
+        E::HostStreamFrame(frame) => (call(frame.parent_start_index), None, json(&frame.payload)),
+        E::CompletionDelivered(marker) => (call(marker.start_index), None, None),
+        E::CompletionDiscarded(marker) => (call(marker.start_index), None, None),
+        _ => (None, None, None),
+    };
+    EntryKey {
+        kind: entry.entry.entry_type(),
+        call,
+        function,
+        payload,
+    }
+}
+
+/// The entries of `oplog` from the acceptance of `invocation` to its settlement. The runs of
+/// `post_each` run one after the other on an agent that does nothing else, so these are the
+/// entries of the invocation.
+fn entries_of_run(
+    oplog: &[PublicOplogEntryWithIndex],
+    invocation: InvocationId,
+) -> &[PublicOplogEntryWithIndex] {
+    let first = oplog
+        .iter()
+        .position(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(pending)
+            if matches!(&pending.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                if call.invocation_id == invocation))
+        })
+        .expect("the oplog accepts the invocation");
+    let last = oplog
+        .iter()
+        .position(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(settled)
+            if settled.invocation_id == invocation)
+        })
+        .expect("the invocation settles");
+    &oplog[first..=last]
+}
+
+/// Aligned by entry, two runs of one method part at the first entry that differs in its type,
+/// its call, its host function or what it records, where an entry of a call names its call by
+/// the distance back to its `Start`. That entry is at or before the first body read of the
+/// request whose response differs. The expectation comes from the raw oplog of both runs.
+#[test]
+#[tracing::instrument]
+#[timeout("6m")]
+async fn aligned_by_entry_two_runs_part_at_their_first_entry_that_differs(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let runs = run_post_each_twice(deps, Some(FAILING_REQUEST)).await?;
+
+    let (common, pairs) = whole_diff_aligned(
+        &runs.client,
+        DiffAlignment::Entry,
+        &runs.operands[0],
+        &runs.operands[1],
+    )
+    .await?;
+
+    let entries = runs
+        .operands
+        .map(|operand| entries_of_run(&runs.oplog, operand.invocation.expect("an invocation")));
+    let keys = entries.map(|entries| entries.iter().map(entry_key).collect::<Vec<_>>());
+    let parting = keys[0]
+        .iter()
+        .zip(&keys[1])
+        .take_while(|(a, b)| a == b)
+        .count()
+        + 1;
+    let (_, failing_read) = first_chunk_of_request(&runs.oplog, runs.started[1], FAILING_REQUEST);
+    let failing_position = entries[1]
+        .iter()
+        .position(|entry| entry.oplog_index == failing_read)
+        .expect("the run reads the body")
+        + 1;
+
+    assert_eq!(common, parting as u64 - 1);
+    let first_pair = &pairs[0];
+    assert_eq!(first_pair.position, parting as u64);
+    assert_eq!(
+        (
+            first_pair.a.as_ref().map(|item| item.oplog_index),
+            first_pair.b.as_ref().map(|item| item.oplog_index),
+        ),
+        (
+            entries[0].get(parting - 1).map(|entry| entry.oplog_index),
+            entries[1].get(parting - 1).map(|entry| entry.oplog_index),
+        ),
+        "the first pair holds the entries at the position in each run"
+    );
+    assert_eq!(
+        common + pairs.len() as u64,
+        entries[0].len().max(entries[1].len()) as u64,
+        "the diff aligns every entry of both runs"
+    );
+    assert!(
+        parting <= failing_position,
+        "the runs part at {parting}, after the failing body read at {failing_position}"
+    );
     Ok(())
 }
 
