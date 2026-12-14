@@ -938,6 +938,8 @@ struct FakeOplogs {
     /// The page reads that started at an index without a cursor, which make the worker scan
     /// the oplog before the index for the component revision.
     from_reads: usize,
+    /// The page reads that started at an index without a cursor at a frame of a request body.
+    frame_from_reads: usize,
     /// The agents whose oplogs the caller may not read.
     denied: Vec<AgentId>,
     /// The indexes of the entries read one by one, outside an oplog page.
@@ -954,6 +956,7 @@ impl FakeOplogs {
             scan: usize::MAX,
             read: 0,
             from_reads: 0,
+            frame_from_reads: 0,
             denied: Vec::new(),
             entries: Vec::new(),
         }
@@ -972,8 +975,13 @@ impl OplogReads for FakeOplogs {
             bail!("denied");
         }
         let oplog = &self.oplogs[&operand.agent_id];
-        if matches!(start, PageStart::From(_)) {
+        if let PageStart::From(index) = start {
             self.from_reads += 1;
+            if let Some(PublicOplogEntry::HostStreamFrame(_)) =
+                oplog.get(index.as_u64() as usize - 1)
+            {
+                self.frame_from_reads += 1;
+            }
         }
         // The component revision before the entry at `index`: the last that an entry before
         // it set. It does not use `sets_revision`, so that the tests check that function.
@@ -1189,6 +1197,11 @@ async fn paged_at(
                     page.read
                 );
             }
+        }
+        // A page reads a frame of a request body again from a cursor with the component
+        // revision there, so that the worker does not scan the oplog before the frame.
+        if alignment == DiffAlignment::Call {
+            assert_eq!(oplogs.frame_from_reads, 0, "page size {count}");
         }
         let (common, pairs) = result(&pages);
         results.push((alignment, common, pairs));
