@@ -408,10 +408,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         pending.establishment.wait().await;
         let status = self.get_last_known_status().await;
-        if !matches!(
-            status.status,
-            AgentStatus::Running | AgentStatus::Retrying | AgentStatus::Suspended
-        ) {
+        // An agent stopped without a resident invocation loop can still be idle with due pending
+        // invocations; its `Interrupted` entry keeps them from running before a resume.
+        let idle_with_due_invocations = status.status == AgentStatus::Idle
+            && matches!(pending.kind, InterruptKind::Interrupt(_))
+            && self.has_due_invocations().await;
+        if !idle_with_due_invocations
+            && !matches!(
+                status.status,
+                AgentStatus::Running | AgentStatus::Retrying | AgentStatus::Suspended
+            )
+        {
             return Ok(());
         }
         let entry = match pending.kind {
