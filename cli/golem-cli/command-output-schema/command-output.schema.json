@@ -2184,7 +2184,7 @@
     },
     "DiffEntry": {
       "type": "object",
-      "description": "What a diff compares of an item: its kind, host function, request and result. Two items are the same when these are the same. Aligned by call, an item is a host call or one other oplog entry, and the completion hints and host stream frames of a call do not count. Aligned by entry, an item is one oplog entry.",
+      "description": "What a diff compares of an item: its kind, host function, request, result and request body. Two items are the same when these are the same. Aligned by call, an item is a host call or one other oplog entry; the completion hints of a call do not count, and the frames of the request body of a `send` count as its `requestBody`, whatever the worker cut them into. Aligned by entry, an item is one oplog entry.",
       "required": ["oplogIndex", "kind"],
       "properties": {
         "oplogIndex": {
@@ -2216,6 +2216,33 @@
             { "type": "string" }
           ],
           "description": "The result of a host call or of an invocation, the error of a failure, or what a recorded read or log line holds. Aligned by entry, an `End` or `Cancelled` holds the result of its call."
+        },
+        "requestBody": {
+          "$ref": "#/definitions/DiffRequestBody",
+          "description": "Aligned by call, the request body of an HTTP `send` that recorded one, from the frames under its `Start`, also those after its `End`. Two items compare by all its bytes and its other frames; the output shows only its length and digests."
+        }
+      },
+      "additionalProperties": false
+    },
+    "DiffRequestBody": {
+      "type": "object",
+      "description": "The request body of an HTTP `send`, as a diff shows it: the bytes of its `Data` frames merged by offset, and its other frames.",
+      "required": ["length", "sha256"],
+      "properties": {
+        "length": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The length of the body in bytes."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "The SHA-256 of the bytes of the body, in hexadecimal."
+        },
+        "trailersSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "A SHA-256 chain over the frames of the body that are not data, the trailers and the terminal frame, in frame order; absent when the body has none of them yet."
         }
       },
       "additionalProperties": false

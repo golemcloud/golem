@@ -23,7 +23,8 @@ use golem_common::model::component::ComponentRevision;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::oplog::payload::HostResponseP3HttpClientSendResult;
 use golem_common::model::oplog::payload::types::{
-    SerializableP3HttpClientSendResult, SerializableResponseHeaders,
+    SerializableP3HttpClientSendResult, SerializableP3HttpRequestBodyFrame,
+    SerializableResponseHeaders,
 };
 use golem_common::model::oplog::public_oplog_entry::*;
 use golem_common::model::oplog::{
@@ -34,6 +35,7 @@ use golem_common::schema::IntoTypedSchemaValue;
 use golem_common::schema::validation::validate_value;
 use golem_schema::Empty;
 use pretty_assertions::assert_eq;
+use sha2::Digest;
 use std::collections::BTreeMap;
 use test_r::test;
 use uuid::Uuid;
@@ -174,6 +176,7 @@ fn entry(
         function: Some(function.to_string()),
         request: request.map(text_value),
         result: result.map(|result| DiffResult::Value(text_value(result))),
+        request_body: None,
     }
 }
 
@@ -364,10 +367,19 @@ async fn the_item_of_a_send_leaves_out_the_recording_flag(cancelled_send: bool) 
             PublicOplogEntry::Cancelled(params) => params.partial = Some(response),
             _ => unreachable!(),
         }
-        vec![
-            start(index, "http::client::send", "request", None),
-            (end_index, end),
-        ]
+        // The terminal frame of the body comes before the end when the flag says the
+        // recording was complete, and after it otherwise.
+        let terminal = SerializableP3HttpRequestBodyFrame::End;
+        let mut send = vec![start(index, "http::client::send", "request", None)];
+        if recording_complete_at_end {
+            send.extend([
+                body_frame(index + 1, index, terminal),
+                (end_index.next(), end),
+            ]);
+        } else {
+            send.extend([(end_index, end), body_frame(index + 2, index, terminal)]);
+        }
+        send
     };
 
     let (ended, _) = entries_of(None, send(1, 200, true), vec![]).await;
@@ -1088,11 +1100,22 @@ async fn paged_aligned(
     a: &[(OplogIndex, PublicOplogEntry)],
     b: &[(OplogIndex, PublicOplogEntry)],
 ) -> (DiffAlignment, u64, Vec<DiffPair>) {
+    paged_at(alignment, a, b, 1..=8).await
+}
+
+/// The diff of the agents with `a` and `b` aligned by `alignment`, at each page size of `counts`:
+/// the same at each size.
+async fn paged_at(
+    alignment: DiffAlignment,
+    a: &[(OplogIndex, PublicOplogEntry)],
+    b: &[(OplogIndex, PublicOplogEntry)],
+    counts: impl IntoIterator<Item = u64>,
+) -> (DiffAlignment, u64, Vec<DiffPair>) {
     let oplog = |entries: &[(OplogIndex, PublicOplogEntry)]| {
         entries.iter().map(|(_, entry)| entry.clone()).collect()
     };
     let mut results = Vec::new();
-    for count in 1..=8 {
+    for count in counts {
         let mut oplogs = FakeOplogs::new(vec![(1, oplog(a)), (2, oplog(b))]);
         let pages = follow_aligned(
             &mut oplogs,
@@ -1134,7 +1157,7 @@ async fn aligned_by_entry_each_entry_is_an_item() {
         started(1, 0xa, "input"),
         start(2, send, "1", Some(1)),
         start(3, send, "2", Some(1)),
-        frame(4, 3, "body"),
+        body_frame(4, 3, SerializableP3HttpRequestBodyFrame::End),
         end(5, 2, "200"),
         delivered(6, 2),
         end(7, 3, "201"),
@@ -1143,14 +1166,14 @@ async fn aligned_by_entry_each_entry_is_an_item() {
         started(1, 0xb, "input"),
         start(2, send, "1", Some(1)),
         start(3, send, "2", Some(1)),
-        frame(4, 3, "body"),
+        body_frame(4, 3, SerializableP3HttpRequestBodyFrame::End),
         end(5, 3, "201"),
         end(6, 2, "200"),
         delivered(7, 2),
     ];
 
     assert_eq!(
-        paged_aligned(DiffAlignment::Call, &a, &b).await,
+        paged_at(DiffAlignment::Call, &a, &b, [ONE_PAGE]).await,
         (DiffAlignment::Call, 3, vec![])
     );
     assert_eq!(
@@ -1227,6 +1250,149 @@ async fn aligned_by_entry_frames_and_ends_compare_by_payload_and_kind() {
             }]
         )
     );
+}
+
+/// A frame of the request body of the send that started at `start`.
+fn body_frame(
+    index: u64,
+    start: u64,
+    frame: SerializableP3HttpRequestBodyFrame,
+) -> (OplogIndex, PublicOplogEntry) {
+    let entry = PublicOplogEntry::HostStreamFrame(HostStreamFrameParams {
+        timestamp: Timestamp::from(index * 1000),
+        parent_start_index: at(start),
+        kind: HostStreamKind::P3HttpRequestBody,
+        payload: frame.into_typed_schema_value().unwrap(),
+    });
+    (at(index), entry)
+}
+
+fn data(offset: u64, bytes: &str) -> SerializableP3HttpRequestBodyFrame {
+    SerializableP3HttpRequestBodyFrame::Data {
+        offset,
+        bytes: bytes.as_bytes().to_vec(),
+    }
+}
+
+/// The `End` at `index` of the send that started at `start`: a response with a recorded request
+/// body, whose recording had reached its terminal frame when `complete`.
+fn send_end(index: u64, start: u64, complete: bool) -> (OplogIndex, PublicOplogEntry) {
+    let response = HostResponseP3HttpClientSendResult {
+        result: SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
+            headers: SerializableResponseHeaders {
+                status: 200,
+                headers: HashMap::new(),
+            },
+            recording_complete_at_end: complete,
+        },
+    }
+    .into_typed_schema_value()
+    .unwrap();
+    let (index, mut entry) = end(index, start, "");
+    if let PublicOplogEntry::End(params) = &mut entry {
+        params.response = Some(response);
+    }
+    (index, entry)
+}
+
+/// A run that sends a `POST` with `body` in two frames, whose recording ends after the `End`
+/// of the send and after `gap` other entries, then has one more item.
+fn post(body: &str, gap: usize) -> Vec<(OplogIndex, PublicOplogEntry)> {
+    let send = "http::client::send";
+    let (first, second) = body.split_at(body.len() / 2);
+    let mut run = vec![
+        start(1, send, "POST", None),
+        body_frame(2, 1, data(0, first)),
+        send_end(3, 1, false),
+    ];
+    for _ in 0..gap {
+        let index = run.len() as u64 + 1;
+        run.push((at(index), item(0xb, "other")));
+    }
+    let index = run.len() as u64 + 1;
+    run.extend([
+        body_frame(index, 1, data(first.len() as u64, second)),
+        body_frame(index + 1, 1, SerializableP3HttpRequestBodyFrame::End),
+        (at(index + 2), item(0xa, "after")),
+    ]);
+    run
+}
+
+/// A page large enough to hold every entry of a test oplog.
+const ONE_PAGE: u64 = 64;
+
+/// Aligned by call, the item of a send holds the request body of its frames, also of the frames
+/// after its `End`, and two sends whose bodies have the same length but other bytes differ in it.
+/// The output shows the length of the body and its SHA-256, not its bytes.
+#[test]
+async fn aligned_by_call_a_send_compares_its_whole_request_body() {
+    for gap in [0, 9] {
+        let (_, common, pairs) = paged_at(
+            DiffAlignment::Call,
+            &post("abcd", gap),
+            &post("abdd", gap),
+            [ONE_PAGE],
+        )
+        .await;
+
+        assert_eq!((common, pairs.len()), (0, gap + 2), "gap {gap}");
+        let (a, b) = (pairs[0].a.as_ref().unwrap(), pairs[0].b.as_ref().unwrap());
+        assert_eq!((a.kind.as_str(), b.kind.as_str()), ("End", "End"));
+        assert_eq!((&a.request, &a.result), (&b.request, &b.result));
+        let json = serde_json::to_value(a).unwrap();
+        assert_eq!(json["requestBody"]["length"], 4, "{json}");
+        let abcd = sha2::Sha256::digest(b"abcd")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(json["requestBody"]["sha256"], abcd.as_str(), "{json}");
+        assert!(!json.to_string().contains("abcd"), "{json}");
+
+        let (_, common, pairs) = paged_at(
+            DiffAlignment::Call,
+            &post("abcd", gap),
+            &post("abcd", gap),
+            [ONE_PAGE],
+        )
+        .await;
+        assert_eq!((common, pairs), (gap as u64 + 2, vec![]), "gap {gap}");
+    }
+}
+
+/// The request body of a send merges its frames by offset: a recording that a restart resumed
+/// at an offset that an earlier frame covered gives the body that one recording gives. The
+/// trailers and the terminal frame count too.
+#[test]
+async fn the_request_body_of_a_send_merges_its_frames_by_offset() {
+    let send = "http::client::send";
+    let run = |frames: Vec<SerializableP3HttpRequestBodyFrame>| {
+        let mut run = vec![start(1, send, "POST", None)];
+        for frame in frames {
+            let index = run.len() as u64 + 1;
+            run.push(body_frame(index, 1, frame));
+        }
+        let index = run.len() as u64 + 1;
+        run.push(send_end(index, 1, true));
+        run
+    };
+    let end = || SerializableP3HttpRequestBodyFrame::End;
+    let once = run(vec![data(0, "abcdef"), end()]);
+    let resumed = run(vec![data(0, "abc"), data(0, "abcd"), data(4, "ef"), end()]);
+    let trailers = run(vec![
+        data(0, "abcdef"),
+        SerializableP3HttpRequestBodyFrame::Trailers(Some(HashMap::new())),
+        end(),
+    ]);
+    let unfinished = run(vec![data(0, "abcdef")]);
+
+    assert_eq!(
+        paged_at(DiffAlignment::Call, &once, &resumed, [ONE_PAGE]).await,
+        (DiffAlignment::Call, 1, vec![])
+    );
+    for (name, other) in [("trailers", &trailers), ("no terminal frame", &unfinished)] {
+        let (_, common, pairs) = paged_at(DiffAlignment::Call, &once, other, [ONE_PAGE]).await;
+        assert_eq!((common, pairs.len()), (0, 1), "{name}");
+    }
 }
 
 /// A cursor goes on only with the alignment that made it: a cursor of a diff aligned by entry

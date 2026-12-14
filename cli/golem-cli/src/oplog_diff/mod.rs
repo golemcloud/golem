@@ -18,8 +18,12 @@
 //! A diff aligns its operands in one of two ways ([`DiffAlignment`]), and positions count the
 //! items of that alignment. Aligned by call (the default), an item is a host call, or one other
 //! oplog entry, such as an invocation step. A call is one item: its `Start` with the request, and
-//! the `End` or `Cancelled` that ends it with the result. The completion hints and host stream
-//! frames of a call fold into it and do not count. Items are in the order of their first entry,
+//! the `End` or `Cancelled` that ends it with the result. The completion hints of a call fold
+//! into it and do not count. The frames of the request body of an HTTP `send` fold into its
+//! item as its request body ([`RequestBody`]): the bytes merged by offset and the other frames,
+//! whatever the worker cut the bytes into. Frames can come after the `End`, so the item of a send
+//! is complete only when its `End` and the terminal frame of its body are read, or the oplog
+//! ends. Items are in the order of their first entry,
 //! the `Start` of a call. This alignment answers which operation first had another request or
 //! result: the worker records the delivery of a completion and the ends of concurrent calls in an
 //! order that the guest does not decide, so two runs that did the same can have their entries in
@@ -68,7 +72,7 @@ use anyhow::bail;
 use golem_client::api::WorkerClient;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
-    OplogCursor, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
+    HostStreamKind, OplogCursor, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
 };
 use golem_common::model::{AgentId, InvocationId};
 use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
@@ -158,13 +162,30 @@ pub struct DiffEntry {
     /// worker sets by timing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<DiffResult>,
+    /// Aligned by call, the request body of an HTTP `send` that recorded one, from the frames
+    /// under its `Start`, also those after its `End`. The output shows its length and digests;
+    /// two items compare by its bytes and its other frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<RequestBody>,
 }
 
 impl DiffEntry {
-    /// Whether the two items have the same kind, host function, request and result.
+    /// Whether the two items have the same kind, host function, request, result and request
+    /// body.
     pub fn same(&self, other: &DiffEntry) -> bool {
-        (&self.kind, &self.function, &self.request, &self.result)
-            == (&other.kind, &other.function, &other.request, &other.result)
+        (
+            &self.kind,
+            &self.function,
+            &self.request,
+            &self.result,
+            &self.request_body,
+        ) == (
+            &other.kind,
+            &other.function,
+            &other.request,
+            &other.result,
+            &other.request_body,
+        )
     }
 }
 
@@ -218,6 +239,7 @@ fn project(index: OplogIndex, entry: &PublicOplogEntry) -> DiffEntry {
         function,
         request: request.map(with_sorted_maps),
         result: result.map(result_with_sorted_maps),
+        request_body: None,
     }
 }
 
@@ -239,21 +261,56 @@ fn invocation_input(
 /// call in `items`, when the call is an open item of `items`. Only the entry that ends the call
 /// changes the item.
 fn fold(items: &mut [DiffEntry], start: OplogIndex, index: OplogIndex, entry: &PublicOplogEntry) {
+    let Ok(position) = items.binary_search_by_key(&start, |item| item.oplog_index) else {
+        return;
+    };
+    let item = &mut items[position];
     let result = match entry {
         PublicOplogEntry::End(params) => &params.response,
         PublicOplogEntry::Cancelled(params) => &params.partial,
+        // A frame counts while the call is open, or while its body waits for its terminal
+        // frame; after an end that left no body open, a frame does not count on any page.
+        PublicOplogEntry::HostStreamFrame(params)
+            if params.kind == HostStreamKind::P3HttpRequestBody
+                && (open(item) || item.request_body.is_some()) =>
+        {
+            item.request_body
+                .get_or_insert_default()
+                .add(&params.payload);
+            return;
+        }
         _ => return,
     };
-    if let Ok(position) = items.binary_search_by_key(&start, |item| item.oplog_index)
-        && let item = &mut items[position]
-        && item.kind == "Start"
-    {
+    if item.kind == "Start" {
         item.kind = entry.entry_type().to_string();
         item.end_index = Some(index);
         item.result = result.clone().map(|result| match item.function.as_deref() {
-            Some(SEND) => DiffResult::Value(with_sorted_maps(without_recording_progress(result))),
+            Some(SEND) => {
+                // The recording of the body goes on after the end: the item waits for the
+                // terminal frame.
+                if recording_complete(&result) == Some(false) {
+                    item.request_body.get_or_insert_default();
+                }
+                DiffResult::Value(with_sorted_maps(without_recording_progress(result)))
+            }
             _ => DiffResult::Value(with_sorted_maps(result)),
         });
+    }
+}
+
+/// The `recording_complete_at_end` flag of the result of a send that recorded its request body.
+fn recording_complete(result: &TypedSchemaValue) -> Option<bool> {
+    let (_, case, field) = recording_progress(result.graph())?;
+    if let SchemaValue::Record { fields } = result.value()
+        && let [SchemaValue::Variant(variant)] = fields.as_slice()
+        && variant.case as usize == case
+        && let Some(payload) = &variant.payload
+        && let SchemaValue::Record { fields } = payload.as_ref()
+        && let Some(SchemaValue::Bool(complete)) = fields.get(field)
+    {
+        Some(*complete)
+    } else {
+        None
     }
 }
 
@@ -843,9 +900,14 @@ fn resume_starts(
     starts
 }
 
-/// Whether `item` is a call whose end the diff did not read.
+/// Whether `item` is a call whose end the diff did not read, or whose request body did not
+/// reach its terminal frame.
 fn open(item: &DiffEntry) -> bool {
     item.kind == "Start"
+        || item
+            .request_body
+            .as_ref()
+            .is_some_and(|body| !body.complete())
 }
 
 /// Reads the items of `operand` that start on the oplog page at `position`. While a call among
@@ -1052,5 +1114,8 @@ async fn diff_page(
     Ok(align(cursor, a_page, b_page))
 }
 
+mod request_body;
 #[cfg(test)]
 mod tests;
+
+pub use request_body::RequestBody;
