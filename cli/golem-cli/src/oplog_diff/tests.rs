@@ -454,34 +454,38 @@ async fn diff_of(
     (page.common, page.pairs)
 }
 
-/// Two runs that did the same have no pairs, also when the worker recorded the end of a
-/// call and the delivery of its completion, or the ends of two concurrent calls, in another
-/// order.
+/// Two runs that did the same have no pairs, also when the worker recorded the delivery of
+/// one call's completion and the end of a concurrent call, or the ends of two concurrent calls,
+/// in another order. A delivery always comes after the end of its own call.
 #[test]
 async fn two_runs_whose_ends_and_completions_reorder_have_no_pairs() {
     let send = "http::client::send";
     let a = vec![
         started(1, 0xa, "input"),
         start(2, send, "1", Some(1)),
-        end(3, 2, "200"),
-        delivered(4, 2),
-        start(5, send, "2", Some(1)),
-        start(6, send, "3", Some(1)),
-        end(7, 5, "201"),
-        end(8, 6, "202"),
+        start(3, send, "2", Some(1)),
+        end(4, 2, "200"),
+        delivered(5, 2),
+        end(6, 3, "201"),
+        start(7, send, "3", Some(1)),
+        start(8, send, "4", Some(1)),
+        end(9, 7, "202"),
+        end(10, 8, "203"),
     ];
     let b = vec![
         started(11, 0xb, "input"),
         start(12, send, "1", Some(11)),
-        delivered(13, 12),
+        start(13, send, "2", Some(11)),
         end(14, 12, "200"),
-        start(15, send, "2", Some(11)),
-        start(16, send, "3", Some(11)),
-        end(17, 16, "202"),
-        end(18, 15, "201"),
+        end(15, 13, "201"),
+        delivered(16, 12),
+        start(17, send, "3", Some(11)),
+        start(18, send, "4", Some(11)),
+        end(19, 18, "203"),
+        end(20, 17, "202"),
     ];
 
-    assert_eq!(diff_of(a, b).await, (4, vec![]));
+    assert_eq!(diff_of(a, b).await, (5, vec![]));
 }
 
 /// Where two runs part, the pair holds the item of each run, with the indexes of its
