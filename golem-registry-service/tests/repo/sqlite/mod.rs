@@ -311,6 +311,46 @@ async fn test_card_store_writes_no_row_per_agent(deps: &Deps) {
 }
 
 #[test]
+async fn test_card_token_hash_only_and_metadata_listing(deps: &Deps) {
+    crate::repo::common::test_card_token_hash_only_and_metadata_listing(deps).await;
+}
+
+#[test]
+async fn test_card_token_format_and_checksum(deps: &Deps) {
+    crate::repo::common::test_card_token_format_and_checksum(deps).await;
+}
+
+#[test]
+async fn test_card_token_malformed_values_do_not_read(deps: &Deps) {
+    crate::repo::common::test_card_token_malformed_values_do_not_read(deps).await;
+}
+
+#[test]
+async fn test_card_token_unique_hash_and_id(deps: &Deps) {
+    crate::repo::common::test_card_token_unique_hash_and_id(deps).await;
+}
+
+#[test]
+async fn test_card_token_creation_rejects_invalid_card_or_expiry(deps: &Deps) {
+    crate::repo::common::test_card_token_creation_rejects_invalid_card_or_expiry(deps).await;
+}
+
+#[test]
+async fn test_card_token_revoke_preserves_card_and_first_time(deps: &Deps) {
+    crate::repo::common::test_card_token_revoke_preserves_card_and_first_time(deps).await;
+}
+
+#[test]
+async fn test_card_token_recovery_failure_prevents_revoke(deps: &Deps) {
+    crate::repo::common::test_card_token_recovery_failure_prevents_revoke(deps).await;
+}
+
+#[test]
+async fn test_card_token_keeps_typed_card_ids(deps: &Deps) {
+    crate::repo::common::test_card_token_keeps_typed_card_ids(deps).await;
+}
+
+#[test]
 async fn test_runtime_card_parent_integrity(deps: &Deps) {
     crate::repo::common::test_runtime_card_parent_integrity(deps).await;
 }
