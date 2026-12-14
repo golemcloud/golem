@@ -144,9 +144,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             let state = &mut self.state;
             let key = state.invocations.loop_key();
             if state.invocations.is_open(key) {
-                let (invocations, attribution) = (&state.invocations, &state.attribution);
+                // One snapshot of the invocations with a live task group serves every kept
+                // caller, so the check does not scan the task groups once per caller.
+                let running = state.attribution.task_group_keys();
+                let invocations = &state.invocations;
                 state.invocation_callers.keep(key, caller, |kept| {
-                    invocations.is_open(kept) || attribution.has_task_group(kept)
+                    invocations.is_open(kept) || running.contains(&kept)
                 });
             }
         }
