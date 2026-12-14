@@ -19,6 +19,8 @@ use std::time::Duration;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{AgentError, EphemeralSleepTooLongError};
 use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::metrics::ephemeral::{dec_promise_waiting, inc_promise_waiting};
 
@@ -32,12 +34,21 @@ pub(crate) enum ParkOutcome {
     },
 }
 
+/// How an ephemeral wait is bounded by `ephemeral_max_sleep`.
+pub(crate) enum WaitBound {
+    /// The wait ends by itself after this duration, as a timer does.
+    Remaining(Duration),
+    /// The wait has no end of its own, as a promise has. The cap counts from the latest wait
+    /// the guest started on the same promise ([`crate::services::promise::PromiseHandle::begin_wait`]).
+    LatestWait(watch::Receiver<Instant>),
+}
+
 /// Unclassified waits only observe readiness and interruption. Automatic suspension is
 /// elected by the owner from runtime observations, never by a borrowed host wait.
 pub(crate) async fn wait_for_ready<R: Future<Output = ()>>(
     mode: AgentMode,
     max_sleep: Duration,
-    remaining: Option<Duration>,
+    bound: WaitBound,
     mut interrupt: Pin<Box<dyn Future<Output = InterruptKind> + Send>>,
     ready: R,
 ) -> ParkOutcome {
@@ -48,27 +59,52 @@ pub(crate) async fn wait_for_ready<R: Future<Output = ()>>(
         };
     }
     let max_nanos = std_duration_to_nanos(max_sleep);
-    if let Some(remaining) = remaining {
-        let requested_nanos = std_duration_to_nanos(remaining);
-        if remaining >= max_sleep {
-            return ParkOutcome::EphemeralTooLong {
-                requested_nanos,
-                max_nanos,
+    let latest_wait = match bound {
+        WaitBound::Remaining(remaining) => {
+            let requested_nanos = std_duration_to_nanos(remaining);
+            if remaining >= max_sleep {
+                return ParkOutcome::EphemeralTooLong {
+                    requested_nanos,
+                    max_nanos,
+                };
+            }
+            return tokio::select! {
+                _ = ready => ParkOutcome::Ready,
+                kind = &mut interrupt => ParkOutcome::Interrupted(kind),
             };
         }
-        return tokio::select! {
-            _ = ready => ParkOutcome::Ready,
-            kind = &mut interrupt => ParkOutcome::Interrupted(kind),
-        };
-    }
+        WaitBound::LatestWait(latest_wait) => latest_wait,
+    };
     let _promise_waiting = PromiseWaiting::new();
     tokio::select! {
         _ = ready => ParkOutcome::Ready,
         kind = &mut interrupt => ParkOutcome::Interrupted(kind),
-        _ = tokio::time::sleep(max_sleep) => ParkOutcome::EphemeralTooLong {
+        _ = max_sleep_after_latest_wait(latest_wait, max_sleep) => ParkOutcome::EphemeralTooLong {
             requested_nanos: max_nanos,
             max_nanos,
         },
+    }
+}
+
+async fn max_sleep_after_latest_wait(
+    mut latest_wait: watch::Receiver<Instant>,
+    max_sleep: Duration,
+) {
+    loop {
+        let deadline = *latest_wait.borrow_and_update() + max_sleep;
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                if !latest_wait.has_changed().unwrap_or(false) {
+                    return;
+                }
+            }
+            changed = latest_wait.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep_until(deadline).await;
+                    return;
+                }
+            }
+        }
     }
 }
 

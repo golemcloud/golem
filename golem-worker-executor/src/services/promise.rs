@@ -47,6 +47,7 @@ use std::sync::{Arc, Weak};
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::RwLock;
+use tokio::sync::watch;
 use tracing::debug;
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,8 @@ pub struct PromiseHandleInner {
     /// no completion yet. A handle that is merely *registered* is not hydrated, and `poll` does
     /// not hand it out until it is - see [`DefaultPromiseService::poll`].
     hydrated: AtomicBool,
+    /// When the agent last started awaiting this promise (see [`PromiseHandle::begin_wait`]).
+    latest_wait: watch::Sender<tokio::time::Instant>,
     /// Test-only seam: pauses after observing an incomplete promise but before
     /// awaiting notification, so a test can deterministically interleave completion.
     #[cfg(test)]
@@ -86,10 +89,24 @@ impl PromiseHandle {
                 notify: Notify::new(),
                 state: Mutex::new(None),
                 hydrated: AtomicBool::new(false),
+                latest_wait: watch::Sender::new(tokio::time::Instant::now()),
                 #[cfg(test)]
                 await_ready_interleave: std::sync::Mutex::new(None),
             }),
         }
+    }
+
+    /// Records that the agent starts awaiting this promise now, and returns the start of the
+    /// latest wait on it, which every later wait moves forward.
+    ///
+    /// A guest runtime that cannot cancel an import leaves an abandoned wait running in the
+    /// host; bounding each wait by the latest start keeps such a wait from outlasting the guest's
+    /// current one.
+    pub fn begin_wait(&self) -> watch::Receiver<tokio::time::Instant> {
+        self.inner
+            .latest_wait
+            .send_replace(tokio::time::Instant::now());
+        self.inner.latest_wait.subscribe()
     }
 
     pub fn downgrade(&self) -> Weak<PromiseHandleInner> {

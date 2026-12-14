@@ -17,6 +17,8 @@ use golem_common::model::Timestamp;
 use std::future::{pending, ready};
 use std::task::Poll;
 use test_r::test;
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 async fn deadline_wait_order(agent_mode: AgentMode, ready_first: bool, stop_before_poll: bool) {
     let ready = tokio::sync::Notify::new();
@@ -29,7 +31,7 @@ async fn deadline_wait_order(agent_mode: AgentMode, ready_first: bool, stop_befo
     let mut wait = Box::pin(wait_for_ready(
         agent_mode,
         Duration::from_secs(300),
-        Some(Duration::from_secs(20)),
+        WaitBound::Remaining(Duration::from_secs(20)),
         Box::pin(async { stopped.await.unwrap() }),
         ready.notified(),
     ));
@@ -88,7 +90,7 @@ async fn suppressed_durable_wait_has_no_ephemeral_timeout_or_local_election() {
     let result = wait_for_ready(
         AgentMode::Durable,
         Duration::ZERO,
-        None,
+        latest_wait(),
         Box::pin(pending()),
         async { tokio::time::sleep(Duration::from_millis(2)).await },
     )
@@ -97,7 +99,7 @@ async fn suppressed_durable_wait_has_no_ephemeral_timeout_or_local_election() {
     let result = wait_for_ready(
         AgentMode::Durable,
         Duration::ZERO,
-        Some(Duration::MAX),
+        WaitBound::Remaining(Duration::MAX),
         Box::pin(ready(InterruptKind::Restart)),
         pending(),
     )
@@ -113,7 +115,7 @@ async fn ephemeral_clocks_enforce_exact_boundary() {
             wait_for_ready(
                 AgentMode::Ephemeral,
                 max,
-                Some(remaining),
+                WaitBound::Remaining(remaining),
                 Box::pin(pending()),
                 ready(()),
             )
@@ -128,7 +130,7 @@ async fn ephemeral_clocks_enforce_exact_boundary() {
         wait_for_ready(
             AgentMode::Ephemeral,
             max,
-            Some(max / 2),
+            WaitBound::Remaining(max / 2),
             Box::pin(pending()),
             tokio::time::sleep(max / 2),
         )
@@ -155,7 +157,7 @@ async fn ephemeral_promises_complete_timeout_and_interrupt() {
         wait_for_ready(
             AgentMode::Ephemeral,
             max,
-            None,
+            latest_wait(),
             Box::pin(pending()),
             ready(()),
         )
@@ -167,7 +169,7 @@ async fn ephemeral_promises_complete_timeout_and_interrupt() {
         wait_for_ready(
             AgentMode::Ephemeral,
             max,
-            None,
+            latest_wait(),
             Box::pin(ready(InterruptKind::Restart)),
             pending(),
         )
@@ -179,7 +181,7 @@ async fn ephemeral_promises_complete_timeout_and_interrupt() {
         wait_for_ready(
             AgentMode::Ephemeral,
             max,
-            None,
+            latest_wait(),
             Box::pin(pending()),
             pending(),
         )
@@ -193,7 +195,7 @@ async fn ephemeral_promises_complete_timeout_and_interrupt() {
     let mut wait = Box::pin(wait_for_ready(
         AgentMode::Ephemeral,
         Duration::from_secs(60),
-        None,
+        latest_wait(),
         Box::pin(pending()),
         pending(),
     ));
@@ -202,4 +204,51 @@ async fn ephemeral_promises_complete_timeout_and_interrupt() {
     assert_eq!(gauge(), baseline + 1.0);
     drop(wait);
     assert_eq!(gauge(), baseline);
+}
+
+fn latest_wait() -> WaitBound {
+    WaitBound::LatestWait(watch::channel(Instant::now()).1)
+}
+
+/// A guest runtime that cannot cancel an import leaves its abandoned wait running. That wait
+/// must not trap the agent while the guest awaits the same promise again, and it must still
+/// trap once the latest wait has lasted the whole cap.
+#[test]
+fn ephemeral_promise_cap_counts_from_the_latest_wait() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let max = Duration::from_secs(60);
+            let (latest, _) = watch::channel(Instant::now());
+            let wait = |receiver| {
+                wait_for_ready(
+                    AgentMode::Ephemeral,
+                    max,
+                    WaitBound::LatestWait(receiver),
+                    Box::pin(pending()),
+                    pending(),
+                )
+            };
+            let started = Instant::now();
+            let abandoned = tokio::spawn(wait(latest.subscribe()));
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            latest.send_replace(Instant::now());
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            latest.send_replace(Instant::now());
+            let current = tokio::spawn(wait(latest.subscribe()));
+            let outcome = abandoned.await.unwrap();
+            assert_eq!(
+                outcome,
+                ParkOutcome::EphemeralTooLong {
+                    requested_nanos: std_duration_to_nanos(max),
+                    max_nanos: std_duration_to_nanos(max),
+                }
+            );
+            assert_eq!(started.elapsed(), Duration::from_secs(100));
+            assert_eq!(current.await.unwrap(), outcome);
+            assert_eq!(started.elapsed(), Duration::from_secs(100));
+        });
 }
