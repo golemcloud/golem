@@ -130,6 +130,33 @@ impl FromSchema for crate::base_model::agent_secret::AgentSecretRevision {
     }
 }
 
+impl IntoSchema for crate::base_model::deployment::DeploymentRevision {
+    fn type_id() -> TypeId {
+        u64::type_id()
+    }
+
+    fn register_in(builder: &mut SchemaBuilder) -> SchemaType {
+        u64::register_in(builder)
+    }
+
+    fn to_value(&self) -> SchemaValue {
+        self.get().to_value()
+    }
+}
+
+impl FromSchema for crate::base_model::deployment::DeploymentRevision {
+    fn from_value(v: &SchemaValue) -> Result<Self, FromSchemaError> {
+        let revision = u64::from_value(v)?;
+        Self::new(revision).map_err(|_| {
+            FromSchemaError::shape_mismatch(
+                "revision within i64::MAX",
+                "out-of-range u64",
+                "DeploymentRevision",
+            )
+        })
+    }
+}
+
 impl IntoSchema for crate::base_model::component::ComponentRevision {
     fn type_id() -> TypeId {
         TypeId::new("golem_common.base_model.component.ComponentRevision")

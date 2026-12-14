@@ -653,6 +653,7 @@ dependencies = [
  "golem-rust-macro",
  "golem-schema",
  "golem-tool-metadata",
+ "heck 0.5.0",
  "http",
  "http-body",
  "http-body-util",

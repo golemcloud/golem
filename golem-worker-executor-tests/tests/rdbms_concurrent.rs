@@ -66,11 +66,6 @@ async fn mysql() -> DockerMysqlRdb {
     DockerMysqlRdb::new(&Uuid::new_v4().to_string()).await
 }
 
-#[test_dep(scope = Shared)]
-async fn ignite() -> DockerIgniteRdb {
-    DockerIgniteRdb::new().await
-}
-
 const SETTLE: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(100);
 /// Rows of `<table>_rows`: at least three batches of a result stream on every engine.
@@ -1186,91 +1181,116 @@ async fn rdbms_mysql_trap_while_dispatched(
     .await
 }
 
-async fn ignite_database_fixture(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    host_api_tests: &PrecompiledComponent,
-    ignite: &DockerIgniteRdb,
-) -> anyhow::Result<Fixture> {
-    let (database, address) = ignite_database(ignite).await?;
-    Fixture::new(last_unique_id, deps, host_api_tests, database, address).await
-}
+/// The Ignite tests share one Ignite node and run one at a time. A `CREATE TABLE` or `DROP TABLE`
+/// starts a partition map exchange on the node. The exchange waits for every transaction that
+/// has written, and it holds back new statements until it completes. A scenario whose
+/// transaction has written and then waits for a statement on another connection, such as
+/// `transaction-stream`, thus deadlocks with the tables that a concurrent test creates or drops,
+/// until the client's request timeout fails both.
+#[test_r::sequential]
+mod ignite {
+    use super::*;
+    use test_r::{inherit_test_dep, test, test_dep, timeout};
 
-#[test]
-#[timeout("300s")]
-async fn rdbms_ignite_independent_connections(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    ignite: &DockerIgniteRdb,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    independent_connections(
-        ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
-    )
-    .await
-}
+    inherit_test_dep!(WorkerExecutorTestDependencies);
+    inherit_test_dep!(LastUniqueId);
+    inherit_test_dep!(Tracing);
+    inherit_test_dep!(
+        #[tagged_as("host_api_tests")]
+        PrecompiledComponent
+    );
 
-#[test]
-#[timeout("300s")]
-async fn rdbms_ignite_connection_statements_complete_while_first_blocked(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    ignite: &DockerIgniteRdb,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    concurrent_statements(
-        ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
-        "connection-statements",
-    )
-    .await
-}
+    #[test_dep(scope = Shared)]
+    async fn ignite() -> DockerIgniteRdb {
+        DockerIgniteRdb::new().await
+    }
 
-#[test]
-#[timeout("300s")]
-async fn rdbms_ignite_transaction_statements_succeed_once(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    ignite: &DockerIgniteRdb,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    concurrent_statements(
-        ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
-        "transaction-statements",
-    )
-    .await
-}
+    async fn ignite_database_fixture(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        host_api_tests: &PrecompiledComponent,
+        ignite: &DockerIgniteRdb,
+    ) -> anyhow::Result<Fixture> {
+        let (database, address) = ignite_database(ignite).await?;
+        Fixture::new(last_unique_id, deps, host_api_tests, database, address).await
+    }
 
-#[test]
-#[timeout("300s")]
-async fn rdbms_ignite_transaction_stream_lets_statements_run_between_batches(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    ignite: &DockerIgniteRdb,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    transaction_stream_across_awaits(
-        ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
-    )
-    .await
-}
+    #[test]
+    #[timeout("300s")]
+    async fn rdbms_ignite_independent_connections(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+        ignite: &DockerIgniteRdb,
+        _tracing: &Tracing,
+    ) -> anyhow::Result<()> {
+        independent_connections(
+            ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
+        )
+        .await
+    }
 
-#[test]
-#[timeout("300s")]
-async fn rdbms_ignite_overlapping_invocations(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    ignite: &DockerIgniteRdb,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    overlapping_invocations(
-        ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
-    )
-    .await
+    #[test]
+    #[timeout("300s")]
+    async fn rdbms_ignite_connection_statements_complete_while_first_blocked(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+        ignite: &DockerIgniteRdb,
+        _tracing: &Tracing,
+    ) -> anyhow::Result<()> {
+        concurrent_statements(
+            ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
+            "connection-statements",
+        )
+        .await
+    }
+
+    #[test]
+    #[timeout("300s")]
+    async fn rdbms_ignite_transaction_statements_succeed_once(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+        ignite: &DockerIgniteRdb,
+        _tracing: &Tracing,
+    ) -> anyhow::Result<()> {
+        concurrent_statements(
+            ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
+            "transaction-statements",
+        )
+        .await
+    }
+
+    #[test]
+    #[timeout("300s")]
+    async fn rdbms_ignite_transaction_stream_lets_statements_run_between_batches(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+        ignite: &DockerIgniteRdb,
+        _tracing: &Tracing,
+    ) -> anyhow::Result<()> {
+        transaction_stream_across_awaits(
+            ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
+        )
+        .await
+    }
+
+    #[test]
+    #[timeout("300s")]
+    async fn rdbms_ignite_overlapping_invocations(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+        ignite: &DockerIgniteRdb,
+        _tracing: &Tracing,
+    ) -> anyhow::Result<()> {
+        overlapping_invocations(
+            ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
+        )
+        .await
+    }
 }
 
 #[test]

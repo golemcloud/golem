@@ -486,6 +486,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
             resource_id: reader.resource_id.clone(),
             options: reader.options.clone(),
             auth: reader.auth.as_ref().and_then(StreamAuth::selected),
+            substitutions: Vec::new(),
             checkpoint: DurableStreamCheckpoint {
                 offset: request.checkpoint.offset,
                 cursor: request.checkpoint.cursor,
@@ -524,6 +525,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
             let mut expected = recorded.clone();
             expected.auth = historical.auth.clone();
             expected.resource_id = historical.resource_id.clone();
+            expected.substitutions.clone_from(&historical.substitutions);
             if expected != historical
                 || !same_auth_identity(
                     reader.auth.as_ref().map(|auth| &auth.secret),
@@ -612,6 +614,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
             resource_id: writer.resource_id.clone(),
             options: writer.options.clone(),
             auth: writer.auth.as_ref().and_then(StreamAuth::selected),
+            substitutions: Vec::new(),
             payload: match request.payload {
                 wit::DurableStreamAppendPayload::Json(values) => {
                     DurableStreamAppendPayload::Json(values)
@@ -650,6 +653,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
             let mut expected = recorded.clone();
             expected.auth = historical.auth.clone();
             expected.resource_id = historical.resource_id.clone();
+            expected.substitutions.clone_from(&historical.substitutions);
             if expected != historical
                 || !same_auth_identity(
                     writer.auth.as_ref().map(|auth| &auth.secret),

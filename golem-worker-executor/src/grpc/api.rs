@@ -986,6 +986,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                             err.clone().into(),
                         ),
                     ),
+                    source: None,
                 })),
                 &mut err,
             ),
@@ -1039,8 +1040,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         use golem::workerexecutor::v1::get_file_contents_response::Result as Frame;
         let stream: Self::GetFileContentsStream = match result {
             Ok(Ok(response)) => {
+                let mut header = golem::worker::FileReadHead::from(response.head);
+                header.source = Some(response.source.into());
                 let head = futures::stream::iter([Ok(GetFileContentsResponse {
-                    result: Some(Frame::Header(response.head.into())),
+                    result: Some(Frame::Header(header)),
                 })]);
                 let body = response.body.map(|item| {
                     Ok(GetFileContentsResponse {

@@ -2040,6 +2040,10 @@ pub mod worker {
             /// `/data`). Always starts with `/`.
             #[arg(default_value = "/")]
             path: String,
+            /// List the live directory: load an unloaded agent instead of listing its newest
+            /// filesystem snapshot. A failed agent still lists the directory of its newest snapshot.
+            #[arg(long)]
+            latest: bool,
         },
         /// Get contents of a file in an agent.
         ///
@@ -2060,6 +2064,10 @@ pub mod worker {
             /// or output.bin if no basename is available.
             #[arg(long)]
             output: Option<String>,
+            /// Read the live file: load an unloaded agent instead of reading its newest
+            /// filesystem snapshot. A failed agent still gives the file of its newest snapshot.
+            #[arg(long)]
+            latest: bool,
         },
         /// Activate an oplog processor installation for a specific agent instance.
         ///
@@ -2823,6 +2831,21 @@ pub mod invocation {
         Cancel {
             #[command(flatten)]
             selector: InvocationSelector,
+        },
+        /// Show the call tree below an invocation
+        ///
+        /// Follows the calls that the invocation made, and the calls that those made, through
+        /// the oplogs of the agents. Each agent needs `oplog : read`; an agent without it shows
+        /// as opaque. A tool that agent code calls shows as a node of the agent that hosts it.
+        #[command(after_help = crate::command_examples::INVOCATION_TRACE)]
+        Trace {
+            /// Invocation ID, `<agent ID>.<UUID>`.
+            /// It is resolved in the current environment; select another one with
+            /// `--environment`.
+            invocation_id: String,
+            /// The largest number of nodes in the tree, at most 1000
+            #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
+            max_nodes: u32,
         },
     }
 

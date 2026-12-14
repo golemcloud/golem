@@ -30,7 +30,7 @@ const SECRET_POLICY_TOOL: &str = "secret-policy-probe";
 const POLICY_MIDDLEWARE: &str = "streaming-secret-policy-audit";
 /// The universal middleware at the outside of the chain.
 const UNIVERSAL_POLICY_MIDDLEWARE: &str = "streaming-universal-secret-policy-audit";
-/// The plaintext of the environment secret `tool_secret`.
+/// The plaintext of the environment secret `toolSecret`.
 const SECRET_PLAINTEXT: &str = "gol606-runtime-secret";
 
 /// The executor with the secret set and the chain `universal`, `restricted`, `allowed`
@@ -74,7 +74,7 @@ async fn deploy_secret_policy_chain(
     let environment = Arc::new(TestEnvironmentStateService::default());
     environment.set_agent_secret(environment_string_secret(
         context.default_environment_id,
-        "tool_secret",
+        "toolSecret",
         SECRET_PLAINTEXT,
     ));
     let executor = start_with_overrides(
@@ -443,7 +443,7 @@ fn assert_reveal_audits_keep_owner_without_plaintext(
         "CLI-shaped oplog JSON must not contain secret plaintext"
     );
     assert!(
-        cli_shaped.contains("tool_secret"),
+        cli_shaped.contains("toolSecret"),
         "configured-secret reveal audit payloads must retain the canonical config key"
     );
     Ok(())

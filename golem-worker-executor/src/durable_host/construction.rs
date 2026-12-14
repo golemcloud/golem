@@ -192,9 +192,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .clone(),
         };
 
+        // A host primary carries its binding component for authority only: it instantiates no
+        // module, so the Wasm checks below do not apply to it.
         let executable_component_metadata = match &executable {
-            crate::workerctx::WorkerCtxExecutable::Component(component) => Some(component),
-            crate::workerctx::WorkerCtxExecutable::Native { .. } => None,
+            crate::workerctx::WorkerCtxExecutable::Component(component)
+                if !(runtime == OwnerRuntime::Agent && worker.is_host_primary()) =>
+            {
+                Some(component)
+            }
+            _ => None,
         };
         if executable_component_metadata
             .is_some_and(|component| component.metadata.has_shared_linear_memory())

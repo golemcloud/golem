@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::model::oplog::OplogIndex;
 use golem_api_grpc::proto::golem::worker as proto;
 use golem_schema::http::valid_decoded_segment;
 use jiff::Timestamp as JiffTimestamp;
@@ -62,6 +63,15 @@ pub enum FileReadError {
     Storage,
     #[error("Invalid filesystem read response")]
     InvalidResponse,
+    /// The agent cannot run, and no filesystem snapshot holds its files.
+    #[error(
+        "The files of the agent are not reconstructible: the agent cannot run, and no filesystem snapshot holds its files"
+    )]
+    FilesNotReconstructible,
+    /// The executor runs as many reads from filesystem snapshots as it allows. A new try can
+    /// succeed.
+    #[error("The executor runs as many file reads from filesystem snapshots as it allows")]
+    Busy,
 }
 
 impl crate::metrics::api::ApiErrorDetails for FileReadError {
@@ -72,11 +82,19 @@ impl crate::metrics::api::ApiErrorDetails for FileReadError {
             Self::Lifecycle => "Lifecycle",
             Self::Storage => "Storage",
             Self::InvalidResponse => "InvalidResponse",
+            Self::FilesNotReconstructible => "FilesNotReconstructible",
+            Self::Busy => "Busy",
         }
     }
 
     fn is_expected(&self) -> bool {
-        matches!(self, Self::InvalidTarget | Self::InvalidSelection)
+        matches!(
+            self,
+            Self::InvalidTarget
+                | Self::InvalidSelection
+                | Self::FilesNotReconstructible
+                | Self::Busy
+        )
     }
 
     fn take_cause(&mut self) -> Option<anyhow::Error> {
@@ -92,6 +110,8 @@ impl From<FileReadError> for proto::FileReadError {
             FileReadError::Lifecycle => Self::Lifecycle,
             FileReadError::Storage => Self::Storage,
             FileReadError::InvalidResponse => Self::InvalidResponse,
+            FileReadError::FilesNotReconstructible => Self::FilesNotReconstructible,
+            FileReadError::Busy => Self::Busy,
         }
     }
 }
@@ -106,6 +126,8 @@ impl TryFrom<i32> for FileReadError {
             Ok(proto::FileReadError::Lifecycle) => Ok(Self::Lifecycle),
             Ok(proto::FileReadError::Storage) => Ok(Self::Storage),
             Ok(proto::FileReadError::InvalidResponse) => Ok(Self::InvalidResponse),
+            Ok(proto::FileReadError::FilesNotReconstructible) => Ok(Self::FilesNotReconstructible),
+            Ok(proto::FileReadError::Busy) => Ok(Self::Busy),
             _ => Err(Self::InvalidResponse),
         }
     }
@@ -163,6 +185,124 @@ impl FileReadMetadata {
             return Err(FileReadError::InvalidResponse);
         }
         Ok(())
+    }
+}
+
+/// Which files a read gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileReadMode {
+    /// The live files of a loaded agent. The newest filesystem snapshot of an unloaded or failed
+    /// agent, as its capture saved them, without the initial files of the target revision of an
+    /// update. Without a snapshot, the live files of an unloaded agent, which the read loads; a
+    /// failed agent gives `FilesNotReconstructible`.
+    NewestSnapshot,
+    /// The live files of an agent that can run, which the read loads when it is unloaded. The
+    /// newest filesystem snapshot of a failed agent, or `FilesNotReconstructible` without one.
+    Latest,
+    /// The live files, which the read loads, as a file route reads them.
+    Live,
+}
+
+impl From<FileReadMode> for proto::FileReadMode {
+    fn from(value: FileReadMode) -> Self {
+        match value {
+            FileReadMode::NewestSnapshot => Self::NewestSnapshot,
+            FileReadMode::Latest => Self::Latest,
+            FileReadMode::Live => Self::Live,
+        }
+    }
+}
+
+impl TryFrom<i32> for FileReadMode {
+    type Error = String;
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match proto::FileReadMode::try_from(value) {
+            Ok(proto::FileReadMode::NewestSnapshot) => Ok(Self::NewestSnapshot),
+            Ok(proto::FileReadMode::Latest) => Ok(Self::Latest),
+            Ok(proto::FileReadMode::Live) => Ok(Self::Live),
+            _ => Err(format!("Invalid file read mode: {value}")),
+        }
+    }
+}
+
+/// Where a read found the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileReadSource {
+    /// The live filesystem of the agent.
+    Live,
+    /// The filesystem snapshot whose record is at this oplog index.
+    Snapshot { index: OplogIndex },
+}
+
+impl FileReadSource {
+    /// The response header of a file read that names the source: `live` or `snapshot`.
+    pub const SOURCE_HEADER: &'static str = "Golem-File-Source";
+    /// The response header of a file read from a filesystem snapshot that holds the oplog index of
+    /// the snapshot.
+    pub const SNAPSHOT_INDEX_HEADER: &'static str = "Golem-File-Snapshot-Index";
+
+    /// The value of [`Self::SOURCE_HEADER`], and the value of [`Self::SNAPSHOT_INDEX_HEADER`] for a
+    /// snapshot.
+    pub fn header_values(self) -> (&'static str, Option<u64>) {
+        match self {
+            Self::Live => ("live", None),
+            Self::Snapshot { index } => ("snapshot", Some(index.as_u64())),
+        }
+    }
+
+    /// The source that the values of [`Self::SOURCE_HEADER`] and [`Self::SNAPSHOT_INDEX_HEADER`]
+    /// name.
+    pub fn from_header_values(source: Option<&str>, index: Option<&str>) -> Result<Self, String> {
+        match (source, index) {
+            (Some("live"), None) => Ok(Self::Live),
+            (Some("snapshot"), Some(index)) => index
+                .parse::<u64>()
+                .map(|index| Self::Snapshot {
+                    index: OplogIndex::from_u64(index),
+                })
+                .map_err(|_| format!("Invalid {} header: {index}", Self::SNAPSHOT_INDEX_HEADER)),
+            _ => Err(format!(
+                "Invalid {} and {} headers",
+                Self::SOURCE_HEADER,
+                Self::SNAPSHOT_INDEX_HEADER
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for FileReadSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Live => write!(f, "live"),
+            Self::Snapshot { index } => write!(f, "snapshot at oplog index {index}"),
+        }
+    }
+}
+
+impl From<FileReadSource> for proto::FileReadSource {
+    fn from(value: FileReadSource) -> Self {
+        use proto::file_read_source::Source;
+        Self {
+            source: Some(match value {
+                FileReadSource::Live => Source::Live(Default::default()),
+                FileReadSource::Snapshot { index } => Source::SnapshotIndex(index.as_u64()),
+            }),
+        }
+    }
+}
+
+impl TryFrom<proto::FileReadSource> for FileReadSource {
+    type Error = FileReadError;
+
+    fn try_from(value: proto::FileReadSource) -> Result<Self, Self::Error> {
+        use proto::file_read_source::Source;
+        match value.source.ok_or(FileReadError::InvalidResponse)? {
+            Source::Live(_) => Ok(Self::Live),
+            Source::SnapshotIndex(index) => Ok(Self::Snapshot {
+                index: OplogIndex::from_u64(index),
+            }),
+        }
     }
 }
 
@@ -298,6 +438,7 @@ impl From<FileReadHead> for proto::FileReadHead {
         };
         Self {
             outcome: Some(outcome),
+            source: None,
         }
     }
 }

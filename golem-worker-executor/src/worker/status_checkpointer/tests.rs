@@ -32,6 +32,8 @@ use crate::services::worker::{GetWorkerMetadataResult, WorkerService};
 #[derive(Default)]
 struct RecordingWorkerService {
     writes: StdMutex<Vec<OplogIndex>>,
+    /// Whether each write was a delta against a previous checkpoint.
+    deltas: StdMutex<Vec<bool>>,
 }
 
 #[async_trait]
@@ -136,10 +138,14 @@ impl WorkerService for RecordingWorkerService {
         &self,
         _owned_agent_id: &OwnedAgentId,
         _fingerprint: AgentFingerprint,
-        _previous_checkpoint: Option<&AgentStatusRecord>,
+        previous_checkpoint: Option<&AgentStatusRecord>,
         checkpoint: AgentStatusRecord,
     ) -> Result<AgentStatusRecord, WorkerExecutorError> {
         self.writes.lock().unwrap().push(checkpoint.oplog_idx);
+        self.deltas
+            .lock()
+            .unwrap()
+            .push(previous_checkpoint.is_some());
         Ok(checkpoint)
     }
 
@@ -196,16 +202,6 @@ fn checkpointer_losing(
 }
 
 #[test]
-async fn a_worker_service_that_stores_no_rejections_gives_no_rejected_snapshots() {
-    let rejected = RecordingWorkerService::default()
-        .get_rejected_periodic_snapshots(&owned_agent_id(), AgentFingerprint(Uuid::nil()))
-        .await
-        .unwrap();
-
-    assert!(rejected.is_empty());
-}
-
-#[test]
 async fn idle_first_checkpoint_is_always_written() {
     let service = Arc::new(RecordingWorkerService::default());
     let cp = checkpointer(service.clone(), 100);
@@ -217,6 +213,34 @@ async fn idle_first_checkpoint_is_always_written() {
         *service.writes.lock().unwrap(),
         vec![OplogIndex::from_u64(10)]
     );
+}
+
+/// After the archival removed the checkpoint, the throttle still counts from the last one, and
+/// the next write is a full one.
+#[test]
+async fn a_checkpoint_after_its_removal_is_a_full_write() {
+    let service = Arc::new(RecordingWorkerService::default());
+    let cp = checkpointer(service.clone(), 100);
+    cp.maybe_checkpoint(&status_at(10), CheckpointReason::Idle)
+        .await;
+
+    cp.remove_cached(async {}).await;
+    cp.maybe_checkpoint(&status_at(50), CheckpointReason::Idle)
+        .await;
+    cp.maybe_checkpoint(&status_at(110), CheckpointReason::Idle)
+        .await;
+    cp.maybe_checkpoint(&status_at(210), CheckpointReason::Idle)
+        .await;
+
+    assert_eq!(
+        *service.writes.lock().unwrap(),
+        vec![
+            OplogIndex::from_u64(10),
+            OplogIndex::from_u64(110),
+            OplogIndex::from_u64(210)
+        ]
+    );
+    assert_eq!(*service.deltas.lock().unwrap(), vec![false, false, true]);
 }
 
 #[test]

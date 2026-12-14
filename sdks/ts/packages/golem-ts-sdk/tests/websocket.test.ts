@@ -54,4 +54,14 @@ describe('websocket reconstruction', () => {
     expect(new WebsocketError({ tag: 'not-a-host-tag' }, 'send').tag).toBeUndefined();
     expect(new WebsocketError(new Error('host', { cause: loss }), 'send').tag).toBe('session-lost');
   });
+
+  it('preserves the typed egress refusal from connect', async () => {
+    host.connect.mockImplementationOnce(() => {
+      throw new Error('host', { cause: { tag: 'egress-auth', val: 'consent-pending' } });
+    });
+    await expect(connectWebsocket('wss://test')).rejects.toMatchObject({
+      tag: 'egress-auth',
+      egressAuthKind: 'consent-pending',
+    });
+  });
 });

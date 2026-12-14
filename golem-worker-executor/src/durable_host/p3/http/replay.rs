@@ -55,7 +55,7 @@ pub(super) struct ReplayedRequestBodyRecording {
     pub(super) recording_complete_at_end: bool,
 }
 
-pub(super) struct ReplayedRequestBodyDrainReadiness {
+pub struct ReplayedRequestBodyDrainReadiness {
     pub(super) proof: oneshot::Receiver<
         Result<ReplayedRequestBodyRecordingProof, super::request_body::RecordedFrameError>,
     >,
@@ -327,7 +327,7 @@ pub(super) struct ReplayRequestBodyDrain<Ctx> {
 }
 
 impl<Ctx> ReplayRequestBodyDrain<Ctx> {
-    fn new(
+    pub fn new(
         body: UnsyncBoxBody<Bytes, ErrorCode>,
         recorded_body: Option<ReplayedRequestBodyRecording>,
         result_tx: oneshot::Sender<Result<(), ErrorCode>>,
@@ -353,7 +353,10 @@ impl<Ctx> ReplayRequestBodyDrain<Ctx>
 where
     Ctx: WorkerCtx,
 {
-    async fn run<U: 'static>(self, accessor: &Accessor<U, DurableP3<Ctx>>) -> wasmtime::Result<()> {
+    pub async fn run<U: 'static>(
+        self,
+        accessor: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
+    ) -> wasmtime::Result<()> {
         let Self {
             body,
             recorded_body,
@@ -781,6 +784,63 @@ mod tests {
     use wasmtime::{AsContextMut, Engine, Store};
     use wasmtime_wasi_http::p3::bindings::http::types;
     use wasmtime_wasi_http::{WasiHttp, WasiHttpView};
+
+    #[test]
+    fn egress_auth_http_error_survives_the_persisted_send_result() {
+        use EgressAuthKind::*;
+        use golem_common::model::oplog::payload::egress_auth::{EgressAuthContext, EgressAuthKind};
+        use golem_common::model::oplog::payload::{
+            HostResponse, HostResponseP3HttpClientSendResult,
+        };
+
+        for (kind, expected) in [
+            (
+                Destination,
+                "golem-egress-auth: destination: secret is not allowed at the destination",
+            ),
+            (
+                Hold,
+                "golem-egress-auth: hold: hold is not permitted for the secret",
+            ),
+            (
+                Network,
+                "golem-egress-auth: network: network access is not permitted",
+            ),
+            (
+                DeletedRevision,
+                "golem-egress-auth: deleted-revision: the recorded secret revision was deleted",
+            ),
+            (
+                ConsentPending,
+                "golem-egress-auth: consent-pending: secret consent is pending",
+            ),
+            (
+                BodyTooLarge,
+                "golem-egress-auth: body-too-large: request body exceeds the limit",
+            ),
+            (
+                TokenEndpoint,
+                "golem-egress-auth: token-endpoint: token endpoint request failed",
+            ),
+        ] {
+            let live = deserialize_error_code(kind.http_error(EgressAuthContext::None));
+            let response = HostResponse::from(HostResponseP3HttpClientSendResult {
+                result: SerializableP3HttpClientSendResult::HttpError(serialize_error_code(&live)),
+            });
+            let bytes = golem_common::serialization::serialize(&response).unwrap();
+            let decoded: HostResponse = golem_common::serialization::deserialize(&bytes).unwrap();
+            let response = HostResponseP3HttpClientSendResult::try_from(decoded).unwrap();
+            let SerializableP3HttpClientSendResult::HttpError(error) = response.result else {
+                panic!("expected an HTTP error response");
+            };
+            let replayed = deserialize_error_code(error);
+            assert!(matches!(&replayed, ErrorCode::InternalError(Some(text)) if text == expected));
+            assert_eq!(
+                EgressAuthKind::from_http_error(&serialize_error_code(&replayed)),
+                Some(kind)
+            );
+        }
+    }
 
     fn test_activity() -> TailActivity {
         crate::durable_host::tail_work::TailWorkTracker::new().activity()

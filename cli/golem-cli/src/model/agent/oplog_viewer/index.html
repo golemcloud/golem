@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Golem oplog · __OPLOG_TITLE__</title>
+    <style>
+      __OPLOG_STYLE__
+    </style>
+  </head>
+  <body>
+    <script id="oplog-data" type="application/json">
+      __OPLOG_DATA__
+    </script>
+    <div id="app">
+      <header>
+        <h1>Oplog <span class="agent" id="h-agent"></span></h1>
+        <div class="meta" id="h-meta"></div>
+        <div class="spacer"></div>
+        <div id="livebar" class="hidden"></div>
+        <div class="tools">
+          <button id="btn-oplog" class="active" aria-pressed="true">Oplog</button>
+          <button id="btn-trace" aria-pressed="false">Trace</button>
+          <button id="btn-expand" title="Expand all groups (e)">Expand all</button>
+          <button id="btn-collapse" title="Collapse all groups (c)">Collapse all</button>
+          <button id="btn-sidebar" class="active" title="Toggle sidebar (s)">Sidebar</button>
+          <button id="btn-theme" title="Toggle theme (t)">Theme</button>
+          <button
+            id="btn-load"
+            title="Load a JSON dump produced by `golem agent oplog --format json`"
+          >
+            Load JSON…
+          </button>
+          <input
+            type="file"
+            id="file"
+            accept=".json,.jsonl,.ndjson,application/json"
+            class="hidden"
+          />
+          <button id="btn-help" title="Keyboard shortcuts (?)">?</button>
+        </div>
+      </header>
+      <div id="exportbanner" class="hidden"></div>
+      <div id="toolbar">
+        <input
+          type="text"
+          id="search"
+          placeholder="Filter loaded entries (text, function, payload…)  /"
+        />
+        <span
+          id="sq-wrap"
+          class="hidden"
+          title="Lucene query evaluated by the server over the whole oplog"
+          ><input
+            type="text"
+            id="squery"
+            placeholder="Server query (Lucene), Enter to run"
+          /><button
+            id="btn-sq-clear"
+            title="Clear the server query and load the oplog from the start"
+          >
+            ✕
+          </button></span
+        >
+        <div class="chips" id="chips"></div>
+        <label><input type="checkbox" id="cb-hints" checked /> hints</label>
+        <label
+          >min log
+          <select id="loglevel">
+            <option>Stdout</option>
+            <option>Stderr</option>
+            <option>Trace</option>
+            <option>Debug</option>
+            <option>Info</option>
+            <option>Warn</option>
+            <option>Error</option>
+            <option>Critical</option>
+          </select></label
+        >
+        <label>from <input type="number" id="idx-from" style="width: 80px" min="1" /></label>
+        <label>to <input type="number" id="idx-to" style="width: 80px" min="1" /></label>
+        <label><input type="checkbox" id="cb-rel" /> relative time</label>
+        <span id="matchinfo"></span>
+      </div>
+      <div id="main">
+        <div id="list">
+          <div id="minimap">
+            <canvas></canvas>
+            <div id="mmtip"></div>
+          </div>
+          <div id="rows"></div>
+          <div id="sentinel"></div>
+        </div>
+        <aside id="sidebar">
+          <div class="tabs">
+            <button data-pane="stats" class="active">Stats</button>
+            <button data-pane="timeline">Invocations</button>
+            <button data-pane="console">Console</button>
+            <button data-pane="about">About</button>
+          </div>
+          <div class="pane" id="pane-stats"></div>
+          <div class="pane hidden" id="pane-timeline"></div>
+          <div class="pane hidden" id="pane-console"></div>
+          <div class="pane hidden" id="pane-about"></div>
+        </aside>
+      </div>
+      <section id="trace" class="hidden" aria-label="Invocation trace"></section>
+    </div>
+    <div id="toast"></div>
+    <div id="drop">Drop an oplog JSON dump to load it</div>
+    <div id="help">
+      <b>Keyboard</b>
+      <table>
+        <tr>
+          <td><span class="kbd">j</span> / <span class="kbd">k</span></td>
+          <td>next / previous entry</td>
+        </tr>
+        <tr>
+          <td><span class="kbd">Enter</span> / <span class="kbd">Space</span></td>
+          <td>toggle details</td>
+        </tr>
+        <tr>
+          <td><span class="kbd">←</span> / <span class="kbd">→</span></td>
+          <td>collapse / expand group</td>
+        </tr>
+        <tr>
+          <td><span class="kbd">e</span> / <span class="kbd">c</span></td>
+          <td>expand / collapse all groups</td>
+        </tr>
+        <tr>
+          <td><span class="kbd">/</span></td>
+          <td>focus search</td>
+        </tr>
+        <tr>
+          <td><span class="kbd">h</span></td>
+          <td>toggle hint entries</td>
+        </tr>
+        <tr>
+          <td><span class="kbd">s</span> / <span class="kbd">t</span></td>
+          <td>toggle sidebar / theme</td>
+        </tr>
+        <tr>
+          <td><span class="kbd">g</span></td>
+          <td>go to index</td>
+        </tr>
+        <tr>
+          <td>Trace</td>
+          <td>↑ / ↓ selects · / finds a span · Esc returns to Oplog</td>
+        </tr>
+      </table>
+    </div>
+    <script>
+      'use strict';
+      (function () {
+        __OPLOG_SCRIPT__;
+        init();
+      })();
+    </script>
+  </body>
+</html>
