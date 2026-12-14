@@ -17,8 +17,6 @@ use golem_common::model::Timestamp;
 use std::future::{pending, ready};
 use std::task::Poll;
 use test_r::test;
-use tokio::sync::watch;
-use tokio::time::Instant;
 
 async fn deadline_wait_order(agent_mode: AgentMode, ready_first: bool, stop_before_poll: bool) {
     let ready = tokio::sync::Notify::new();
@@ -90,7 +88,7 @@ async fn suppressed_durable_wait_has_no_ephemeral_timeout_or_local_election() {
     let result = wait_for_ready(
         AgentMode::Durable,
         Duration::ZERO,
-        latest_wait(),
+        WaitBound::Promise(&PromiseHandle::new()),
         Box::pin(pending()),
         async { tokio::time::sleep(Duration::from_millis(2)).await },
     )
@@ -153,11 +151,12 @@ async fn ephemeral_promises_complete_timeout_and_interrupt() {
     drop(PromiseWaiting::new());
     let baseline = gauge();
     let max = Duration::from_millis(2);
+    let promise = PromiseHandle::new();
     assert_eq!(
         wait_for_ready(
             AgentMode::Ephemeral,
             max,
-            latest_wait(),
+            WaitBound::Promise(&promise),
             Box::pin(pending()),
             ready(()),
         )
@@ -169,7 +168,7 @@ async fn ephemeral_promises_complete_timeout_and_interrupt() {
         wait_for_ready(
             AgentMode::Ephemeral,
             max,
-            latest_wait(),
+            WaitBound::Promise(&promise),
             Box::pin(ready(InterruptKind::Restart)),
             pending(),
         )
@@ -181,7 +180,7 @@ async fn ephemeral_promises_complete_timeout_and_interrupt() {
         wait_for_ready(
             AgentMode::Ephemeral,
             max,
-            latest_wait(),
+            WaitBound::Promise(&promise),
             Box::pin(pending()),
             pending(),
         )
@@ -192,22 +191,29 @@ async fn ephemeral_promises_complete_timeout_and_interrupt() {
         }
     );
     assert_eq!(gauge(), baseline);
-    let mut wait = Box::pin(wait_for_ready(
-        AgentMode::Ephemeral,
-        Duration::from_secs(60),
-        latest_wait(),
-        Box::pin(pending()),
-        pending(),
-    ));
-    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    let wait = || {
+        Box::pin(wait_for_ready(
+            AgentMode::Ephemeral,
+            Duration::from_secs(60),
+            WaitBound::Promise(&promise),
+            Box::pin(pending()),
+            promise.await_ready(),
+        ))
+    };
+    let mut dropped = wait();
+    let mut abandoned = wait();
+    let mut current = wait();
+    assert!(futures::poll!(&mut dropped).is_pending());
+    assert!(futures::poll!(&mut abandoned).is_pending());
+    assert!(futures::poll!(&mut current).is_pending());
+    assert_eq!(gauge(), baseline + 3.0);
+    drop(dropped);
+    assert_eq!(gauge(), baseline + 2.0);
+    assert!(promise.complete(vec![7]).await);
+    assert_eq!(abandoned.await, ParkOutcome::Ready);
     assert_eq!(gauge(), baseline + 1.0);
-    drop(wait);
+    assert_eq!(current.await, ParkOutcome::Ready);
     assert_eq!(gauge(), baseline);
-}
-
-fn latest_wait() -> WaitBound {
-    WaitBound::LatestWait(watch::channel(Instant::now()).1)
 }
 
 /// A guest runtime that cannot cancel an import leaves its abandoned wait running. That wait
@@ -222,33 +228,37 @@ fn ephemeral_promise_cap_counts_from_the_latest_wait() {
         .unwrap()
         .block_on(async {
             let max = Duration::from_secs(60);
-            let (latest, _) = watch::channel(Instant::now());
-            let wait = |receiver| {
+            let promise_a = PromiseHandle::new();
+            let promise_b = PromiseHandle::new();
+            let started = Instant::now();
+            let wait = async |promise: &PromiseHandle| {
                 wait_for_ready(
                     AgentMode::Ephemeral,
                     max,
-                    WaitBound::LatestWait(receiver),
+                    WaitBound::Promise(promise),
                     Box::pin(pending()),
-                    pending(),
+                    promise.await_ready(),
                 )
+                .await
             };
-            let started = Instant::now();
-            let abandoned = tokio::spawn(wait(latest.subscribe()));
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            latest.send_replace(Instant::now());
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            latest.send_replace(Instant::now());
-            let current = tokio::spawn(wait(latest.subscribe()));
-            let outcome = abandoned.await.unwrap();
-            assert_eq!(
-                outcome,
-                ParkOutcome::EphemeralTooLong {
-                    requested_nanos: std_duration_to_nanos(max),
-                    max_nanos: std_duration_to_nanos(max),
-                }
-            );
+            let mut abandoned_a = Box::pin(wait(&promise_a));
+            let mut abandoned_b = Box::pin(wait(&promise_b));
+            assert!(futures::poll!(&mut abandoned_a).is_pending());
+            assert!(futures::poll!(&mut abandoned_b).is_pending());
+
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            let mut current_b = Box::pin(wait(&promise_b));
+            assert!(futures::poll!(&mut current_b).is_pending());
+
+            let timed_out = ParkOutcome::EphemeralTooLong {
+                requested_nanos: 60_000_000_000,
+                max_nanos: 60_000_000_000,
+            };
+            assert_eq!(abandoned_a.await, timed_out);
+            assert_eq!(started.elapsed(), Duration::from_secs(60));
+            assert_eq!(abandoned_b.await, timed_out);
             assert_eq!(started.elapsed(), Duration::from_secs(100));
-            assert_eq!(current.await.unwrap(), outcome);
+            assert_eq!(current_b.await, timed_out);
             assert_eq!(started.elapsed(), Duration::from_secs(100));
         });
 }
