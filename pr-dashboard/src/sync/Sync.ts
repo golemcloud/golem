@@ -1,9 +1,9 @@
-import { Config, Context, Effect, Layer, Schedule as EffectSchedule, Schema } from "effect"
+import { Config, Context, Effect, Layer, Queue, Ref, Schema } from "effect"
 import { createHash } from "node:crypto"
 import { compute } from "../compute/Compute.ts"
 import type { AppConfig } from "../domain/Config.ts"
 import type { Dashboard } from "../domain/Dashboard.ts"
-import { GitHub } from "../sources/GitHub.ts"
+import { GitHub, type OpenPr } from "../sources/GitHub.ts"
 import { Linear } from "../sources/Linear.ts"
 import { Planning } from "../sources/Planning.ts"
 import { Store, type StoredPr } from "../store/Store.ts"
@@ -31,6 +31,18 @@ const stable = (value: unknown): string => {
 const LINEAR_EVERY_MS = 60 * 60 * 1000
 const PLANNING_EVERY_MS = 6 * 60 * 60 * 1000
 
+const fetchPr = (github: GitHub["Service"], repo: string, key: string, pr: OpenPr) =>
+  Effect.gen(function*() {
+    const details = yield* github.details(repo, pr.number)
+    const files = yield* github.files(repo, pr.number)
+    return {
+      key,
+      updatedAt: pr.updatedAt,
+      headOid: pr.headRefOid,
+      source: { repo, details, files }
+    } satisfies StoredPr
+  })
+
 export class Sync extends Context.Service<Sync, {
   // One pass: refetch changed PRs, refresh Linear and the schedule when they are due, recompute.
   readonly run: Effect.Effect<Dashboard, SyncError>
@@ -43,6 +55,7 @@ export class Sync extends Context.Service<Sync, {
       const linear = yield* Linear
       const planning = yield* Planning
       const store = yield* Store
+      const wakeups = yield* Wakeups
       const toError = (cause: { readonly reason: string; readonly _tag: string }) =>
         new SyncError({ reason: `${cause._tag}: ${cause.reason}` })
       const now = () => new Date().toISOString()
@@ -50,6 +63,7 @@ export class Sync extends Context.Service<Sync, {
         last === undefined || Date.now() - Date.parse(last) >= everyMs
 
       const syncGitHub = Effect.gen(function*() {
+        const stale = yield* Ref.getAndSet(wakeups.stalePrs, new Set<string>())
         const stored = new Map((yield* store.prs).map((p) => [p.key, p]))
         const open = new Set<string>()
         for (const repo of config.repositories) {
@@ -59,27 +73,21 @@ export class Sync extends Context.Service<Sync, {
             const old = stored.get(key)
             // GitHub bumps updatedAt on pushes, reviews, comments and edits; the head covers the rest.
             if (
-              old !== undefined && old.updatedAt === pr.updatedAt && old.headOid === pr.headRefOid
+              old !== undefined && old.updatedAt === pr.updatedAt &&
+              old.headOid === pr.headRefOid && !stale.has(key)
             ) continue
-            const details = yield* github.details(repo.name, pr.number)
-            const files = yield* github.files(repo.name, pr.number)
-            const next: StoredPr = {
-              key,
-              updatedAt: pr.updatedAt,
-              headOid: pr.headRefOid,
-              source: { repo: repo.name, details: { ...details, body: details.body }, files }
-            }
-            yield* store.putPr(next, now())
+            yield* store.putPr(yield* fetchPr(github, repo.name, key, pr), now())
           }
         }
         yield* store.deletePrs([...stored.keys()].filter((k) => !open.has(k)))
         yield* store.markSynced("github", now())
       })
 
-      const run = Effect.gen(function*() {
+      // Rereads Linear and the schedule when they are due, missing, or a webhook asked for it.
+      const refreshSources = Effect.gen(function*() {
         const synced = yield* store.synced
-        yield* syncGitHub
-        if (due(synced.linear, LINEAR_EVERY_MS) || (yield* store.linear) === null) {
+        const linearAsked = yield* Ref.getAndSet(wakeups.linearDue, false)
+        if (linearAsked || due(synced.linear, LINEAR_EVERY_MS) || (yield* store.linear) === null) {
           yield* store.putLinear(yield* linear.issues(config.linearTeam), now())
           yield* store.markSynced("linear", now())
         }
@@ -87,6 +95,11 @@ export class Sync extends Context.Service<Sync, {
           yield* store.putSchedule(yield* planning.load, now())
           yield* store.markSynced("planning", now())
         }
+      })
+
+      const run = Effect.gen(function*() {
+        yield* syncGitHub
+        yield* refreshSources
         const prs = (yield* store.prs).map((p) => p.source)
         const issues = (yield* store.linear) ?? {}
         const schedule = yield* store.schedule
@@ -124,17 +137,61 @@ export class Sync extends Context.Service<Sync, {
     })
   )
 
-  // Runs a pass at start-up and then every POLL_MINUTES; a failed pass is logged and retried next time.
+  // Runs a pass at start-up, then after each wake-up and at least every POLL_MINUTES. Wake-ups
+  // that arrive during a pass, or within a few seconds of each other, cause one more pass.
   static readonly loop = Layer.effectDiscard(
     Effect.gen(function*() {
       const sync = yield* Sync
+      const wakeups = yield* Wakeups
       const minutes = yield* Config.Int("POLL_MINUTES").pipe(Config.withDefault(5))
-      yield* sync.run.pipe(
+      const pass = sync.run.pipe(
         Effect.tapError((error) => Effect.logError("sync failed", { reason: error.reason })),
-        Effect.ignore,
-        Effect.repeat(EffectSchedule.spaced(`${minutes} minutes`)),
+        Effect.ignore
+      )
+      const nextWakeup = Queue.take(wakeups.queue).pipe(
+        Effect.andThen(Effect.sleep("3 seconds")),
+        Effect.andThen(Queue.clear(wakeups.queue))
+      )
+      yield* pass.pipe(
+        Effect.andThen(
+          Effect.timeoutOrElse(nextWakeup, {
+            duration: `${minutes} minutes`,
+            orElse: () => Effect.void
+          })
+        ),
+        Effect.forever,
         Effect.forkScoped
       )
+    })
+  )
+}
+
+// Asks the sync loop for an early pass, such as after a webhook. Linear is reread on the next pass
+// when a Linear webhook asked for it.
+export class Wakeups extends Context.Service<Wakeups, {
+  readonly queue: Queue.Queue<void>
+  readonly linearDue: Ref.Ref<boolean>
+  // PRs to refetch on the next pass even when GitHub's updatedAt has not changed, such as after a
+  // check run finished.
+  readonly stalePrs: Ref.Ref<ReadonlySet<string>>
+  readonly wakeLinear: Effect.Effect<void>
+  wakeGitHub(prKeys: ReadonlyArray<string>): Effect.Effect<void>
+}>()("pr-dashboard/sync/Wakeups") {
+  static readonly layer = Layer.effect(
+    Wakeups,
+    Effect.gen(function*() {
+      const queue = yield* Queue.sliding<void>(1)
+      const linearDue = yield* Ref.make(false)
+      const stalePrs = yield* Ref.make<ReadonlySet<string>>(new Set())
+      const wake = Queue.offer(queue, undefined).pipe(Effect.asVoid)
+      return Wakeups.of({
+        queue,
+        linearDue,
+        stalePrs,
+        wakeLinear: Effect.andThen(Ref.set(linearDue, true), wake),
+        wakeGitHub: (prKeys) =>
+          Effect.andThen(Ref.update(stalePrs, (keys) => new Set([...keys, ...prKeys])), wake)
+      })
     })
   )
 }

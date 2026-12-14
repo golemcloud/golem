@@ -19,7 +19,14 @@ The live Golem 2 PR dashboard: a separate pnpm project outside the Cargo build, 
 - The store is one SQLite file in `AMP_DEPLOYMENT_DATA_DIRECTORY`. It holds the API responses and the
   last computed dashboard.
 - `config.json` lists the watched repositories and the review rules.
-- The service needs the deployment secrets `GITHUB_TOKEN` and `LINEAR_API_KEY`.
+- GitHub access and sign-in go through a GitHub App on the org. `/setup` creates it from a manifest
+  and the store keeps its credentials (`github-app` snapshot), so no app secret is a deployment
+  secret. Until the app exists, the service reads GitHub with `GITHUB_TOKEN`, skips sign-in, and
+  must stay a private deployment. Once it exists, `/` and `/api` need a session of an org member
+  (`src/auth/Session.ts`), membership is rechecked hourly, and the deployment can be public.
+- `/webhooks/github` and `/webhooks/linear` check signatures and only wake the sync loop for an
+  early pass; the sync still reads everything from the APIs. The Linear webhook needs the
+  deployment secret `LINEAR_WEBHOOK_SECRET`; `LINEAR_API_KEY` stays for reads.
 - Run `pnpm format` after editing, then `pnpm lint` and `pnpm test`. Lint fails on unformatted code
   (dprint, width 100) and names its paths, because `oxlint .` runs out of memory.
 - Main validation runs `cargo make validate-pr-dashboard` (install, lint, test and build) in its

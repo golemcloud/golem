@@ -1,3 +1,4 @@
+import { Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Component } from "effect/ui"
 import { Html } from "effect/ui/html"
@@ -26,6 +27,12 @@ import {
   PageModel as PageModelSchema
 } from "./PageMessage.ts"
 import { PrRow } from "./PrRow.ts"
+
+const SignedIn = (h: H, viewer: string) =>
+  h.form.class("signed-in").attrs({ method: "post", action: "/auth/signout" }).children(
+    `Signed in as ${viewer} `,
+    h.button.attr("type", "submit").children("Sign out")
+  )
 
 const Header = (page: Page) => {
   const { h, d } = page
@@ -71,9 +78,17 @@ const ColumnHeader = ({ h, mode }: Page) => {
   )
 }
 
-// The person whose work My work shows: the one picked, else vigoo, else the busiest.
-const personOf = (model: PageModel, everyone: ReadonlyArray<readonly [string, number]>) =>
-  model.person ?? (everyone.some(([p]) => p === "vigoo") ? "vigoo" : everyone[0]?.[0] ?? null)
+// The person whose work My work shows: the one picked, else the signed-in person, else the
+// busiest. Before sign-in is set up, the Box owner is the only visitor, so vigoo stands in.
+const personOf = (
+  model: PageModel,
+  viewer: string | null,
+  everyone: ReadonlyArray<readonly [string, number]>
+) => {
+  if (model.person !== null) return model.person
+  const me = viewer ?? "vigoo"
+  return everyone.some(([p]) => p === me) ? me : everyone[0]?.[0] ?? null
+}
 
 const workRows = (page: Page, person: string | null): Array<Row> => {
   if (person === null) return []
@@ -117,14 +132,15 @@ const List = (page: Page, model: PageModel, person: string | null) => {
   )
 }
 
-const Body = (h: H, model: PageModel, d: Dashboard) => {
+const Body = (h: H, model: PageModel, viewer: string | null, d: Dashboard) => {
   const now = d.sources.github ?? d.computedAt
   const page: Page = { h, d, mode: model.mode, now, rank: ranks(d, model.mode) }
   const everyone = people(d)
-  const person = personOf(model, everyone)
+  const person = personOf(model, viewer, everyone)
   const work = model.view === "work"
   const fieldRows = d.rows.filter(passFields(d, now, model.fields, model.mode))
   return h.div.class("dash").children(
+    viewer === null ? null : SignedIn(h, viewer),
     Header(page),
     h.div.class("ui-stack").children(
       ViewSwitch(page, work),
@@ -139,6 +155,8 @@ const Body = (h: H, model: PageModel, d: Dashboard) => {
 
 export const DashboardPageNoDeps = Html.component({
   name: "DashboardPage",
+  // The signed-in GitHub login; null before sign-in is set up.
+  props: Schema.Struct({ viewer: Schema.NullOr(Schema.String) }),
   model: PageModelSchema,
   message: PageMessage,
   queries: { dashboard: { query: GetDashboard, args: () => ({}) } }
@@ -170,7 +188,7 @@ export const DashboardPageNoDeps = Html.component({
         h.p.attr("role", "alert").children(
           "Couldn't load the dashboard. The first sync may still be running."
         ),
-      onSuccess: ({ value }) => Body(h, model, value)
+      onSuccess: ({ value }) => Body(h, model, h.props.viewer, value)
     })
 })
 

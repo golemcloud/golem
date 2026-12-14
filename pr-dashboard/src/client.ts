@@ -7,9 +7,8 @@ const root = document.getElementById("app")
 const stateElement = document.getElementById("state")
 
 if (root !== null && stateElement?.textContent) {
-  HtmlHydrate.hydrate(DashboardPage, {}, root, JSON.parse(stateElement.textContent)).pipe(
-    Layer.provide(FetchHttpClient.layer),
-    Layer.launch,
-    Effect.runFork
-  )
+  const state = JSON.parse(stateElement.textContent)
+  // The server renders with includeProps, so the props (the signed-in login) come from the state.
+  HtmlHydrate.hydrate(DashboardPage, HtmlHydrate.decodeProps(DashboardPage, state), root, state)
+    .pipe(Layer.provide(FetchHttpClient.layer), Layer.launch, Effect.runFork)
 }

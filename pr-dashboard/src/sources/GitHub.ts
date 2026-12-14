@@ -1,5 +1,12 @@
-import { Config, Context, Effect, Layer, Redacted, Schema } from "effect"
-import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
+import { Config, Context, Effect, Layer, Option, Redacted, Schema } from "effect"
+import {
+  FetchHttpClient,
+  HttpClient,
+  type HttpClientError,
+  HttpClientRequest,
+  HttpClientResponse
+} from "effect/http"
+import { GitHubApp } from "../auth/GitHubApp.ts"
 import { PrFile, PullRequestDetails } from "../domain/Inputs.ts"
 
 export class GitHubError
@@ -59,7 +66,7 @@ const detailsQuery =
 
 // Runs a GraphQL query and fails with the response's errors, if it has any.
 const graphqlClient =
-  (client: HttpClient.HttpClient) =>
+  (client: HttpClient.HttpClient.With<HttpClientError.HttpClientError | GitHubError>) =>
   <
     A extends {
       readonly errors?: ReadonlyArray<{ readonly message: string }> | undefined
@@ -92,16 +99,27 @@ export class GitHub extends Context.Service<GitHub, {
   static readonly layer = Layer.effect(
     GitHub,
     Effect.gen(function*() {
-      const token = yield* Config.Redacted("GITHUB_TOKEN")
+      const fallback = yield* Config.option(Config.Redacted("GITHUB_TOKEN"))
       const org = yield* Config.String("GITHUB_ORG").pipe(Config.withDefault("golemcloud"))
+      const app = yield* GitHubApp
+      // The app's installation token once the app is installed; until then the GITHUB_TOKEN secret.
+      const token = app.credentials.pipe(
+        Effect.flatMap((credentials) =>
+          credentials === null && Option.isSome(fallback)
+            ? Effect.succeed(Redacted.value(fallback.value))
+            : app.installationToken(org)
+        ),
+        Effect.mapError((e) => new GitHubError({ reason: e.reason }))
+      )
       const client = (yield* HttpClient.HttpClient).pipe(
-        HttpClient.mapRequest((request) =>
-          request.pipe(
-            HttpClientRequest.prependUrl("https://api.github.com"),
-            HttpClientRequest.bearerToken(Redacted.value(token)),
-            HttpClientRequest.setHeader("user-agent", "golem-pr-dashboard"),
-            HttpClientRequest.acceptJson
-          )
+        HttpClient.mapRequestEffect((request) =>
+          Effect.map(token, (t) =>
+            request.pipe(
+              HttpClientRequest.prependUrl("https://api.github.com"),
+              HttpClientRequest.bearerToken(t),
+              HttpClientRequest.setHeader("user-agent", "golem-pr-dashboard"),
+              HttpClientRequest.acceptJson
+            ))
         ),
         HttpClient.filterStatusOk
       )

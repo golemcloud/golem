@@ -2,6 +2,7 @@ import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-node"
 import { Config, Context, Effect, Layer, Schema } from "effect"
 import { SqlClient, type SqlError } from "effect/sql"
 import { join } from "node:path"
+import { AppCredentials } from "../domain/AppCredentials.ts"
 import { Dashboard } from "../domain/Dashboard.ts"
 import { LinearIssue, PrSource, Schedule } from "../domain/Inputs.ts"
 
@@ -24,21 +25,88 @@ const PrJson = Schema.fromJsonString(PrSource)
 const LinearJson = Schema.fromJsonString(Schema.Record(Schema.String, LinearIssue))
 const ScheduleJson = Schema.fromJsonString(Schedule)
 const DashboardJson = Schema.fromJsonString(Dashboard)
+const AppCredentialsJson = Schema.fromJsonString(AppCredentials)
+
+// A signed-in person. The session ID is the cookie value; checkedAt is the last org membership check.
+export interface Session {
+  readonly id: string
+  readonly login: string
+  readonly checkedAt: string
+  readonly expiresAt: string
+}
 
 const Migrations = SqliteMigrator.layer({
   loader: SqliteMigrator.fromRecord({
     "0001_create_tables": Effect.gen(function*() {
       const sql = yield* SqlClient.SqlClient
       yield* sql`CREATE TABLE pull_request (key TEXT PRIMARY KEY, updated_at TEXT NOT NULL, head_oid TEXT NOT NULL, source TEXT NOT NULL, fetched_at TEXT NOT NULL)`
-      // One row per source: "linear", "planning", and the computed "dashboard".
+      // One row per source: "linear", "planning", the computed "dashboard" and the "github-app" credentials.
       yield* sql`CREATE TABLE snapshot (name TEXT PRIMARY KEY, body TEXT NOT NULL, fetched_at TEXT NOT NULL)`
       yield* sql`CREATE TABLE sync (name TEXT PRIMARY KEY, at TEXT NOT NULL)`
+    }),
+    "0002_create_sessions": Effect.gen(function*() {
+      const sql = yield* SqlClient.SqlClient
+      yield* sql`CREATE TABLE session (id TEXT PRIMARY KEY, login TEXT NOT NULL, checked_at TEXT NOT NULL, expires_at TEXT NOT NULL)`
     })
   })
 })
 
 const fail = (cause: SqlError.SqlError | Schema.SchemaError) =>
   new StoreError({ reason: cause.message })
+
+// Reads and writes of the snapshot table, one JSON document per name.
+const snapshotQueries = (sql: SqlClient.SqlClient) => {
+  const readSnapshot = <A>(name: string, codec: Schema.Codec<A, string>) =>
+    sql<{ body: string }>`SELECT body FROM snapshot WHERE name = ${name}`.pipe(
+      Effect.flatMap((rows) =>
+        rows[0] === undefined ? Effect.succeed(null) : Schema.decodeEffect(codec)(rows[0].body)
+      ),
+      Effect.mapError(fail)
+    )
+  const writeSnapshot = <A>(
+    name: string,
+    codec: Schema.Codec<A, string>,
+    value: A,
+    at: string
+  ) =>
+    Schema.encodeEffect(codec)(value).pipe(
+      Effect.flatMap((
+        body
+      ) => sql`INSERT INTO snapshot (name, body, fetched_at) VALUES (${name}, ${body}, ${at})
+          ON CONFLICT (name) DO UPDATE SET body = excluded.body, fetched_at = excluded.fetched_at`),
+      Effect.asVoid,
+      Effect.mapError(fail)
+    )
+  return { readSnapshot, writeSnapshot }
+}
+
+// Reads and writes of the session table.
+const sessionQueries = (sql: SqlClient.SqlClient) => {
+  const session = (id: string) =>
+    sql<
+      { id: string; login: string; checked_at: string; expires_at: string }
+    >`SELECT id, login, checked_at, expires_at FROM session WHERE id = ${id}`.pipe(
+      Effect.map((rows) => {
+        const row = rows[0]
+        return row === undefined
+          ? null
+          : {
+            id: row.id,
+            login: row.login,
+            checkedAt: row.checked_at,
+            expiresAt: row.expires_at
+          }
+      }),
+      Effect.mapError(fail)
+    )
+  const putSession = (s: Session) =>
+    sql`INSERT INTO session (id, login, checked_at, expires_at) VALUES (${s.id}, ${s.login}, ${s.checkedAt}, ${s.expiresAt})
+        ON CONFLICT (id) DO UPDATE SET checked_at = excluded.checked_at, expires_at = excluded.expires_at`
+      .pipe(Effect.asVoid, Effect.mapError(fail))
+  const deleteSession = (id: string) =>
+    sql`DELETE FROM session WHERE id = ${id}`.pipe(Effect.asVoid, Effect.mapError(fail))
+  return { session, putSession, deleteSession }
+}
 
 export class Store extends Context.Service<Store, {
   readonly prs: Effect.Effect<ReadonlyArray<StoredPr>, StoreError>
@@ -52,33 +120,18 @@ export class Store extends Context.Service<Store, {
   putDashboard(dashboard: Dashboard): Effect.Effect<void, StoreError>
   markSynced(name: string, at: string): Effect.Effect<void, StoreError>
   readonly synced: Effect.Effect<Record<string, string>, StoreError>
+  readonly appCredentials: Effect.Effect<AppCredentials | null, StoreError>
+  putAppCredentials(app: AppCredentials): Effect.Effect<void, StoreError>
+  session(id: string): Effect.Effect<Session | null, StoreError>
+  putSession(session: Session): Effect.Effect<void, StoreError>
+  deleteSession(id: string): Effect.Effect<void, StoreError>
 }>()("pr-dashboard/store/Store") {
   static readonly layer = Layer.effect(
     Store,
     Effect.gen(function*() {
       const sql = yield* SqlClient.SqlClient
 
-      const readSnapshot = <A>(name: string, codec: Schema.Codec<A, string>) =>
-        sql<{ body: string }>`SELECT body FROM snapshot WHERE name = ${name}`.pipe(
-          Effect.flatMap((rows) =>
-            rows[0] === undefined ? Effect.succeed(null) : Schema.decodeEffect(codec)(rows[0].body)
-          ),
-          Effect.mapError(fail)
-        )
-      const writeSnapshot = <A>(
-        name: string,
-        codec: Schema.Codec<A, string>,
-        value: A,
-        at: string
-      ) =>
-        Schema.encodeEffect(codec)(value).pipe(
-          Effect.flatMap((
-            body
-          ) => sql`INSERT INTO snapshot (name, body, fetched_at) VALUES (${name}, ${body}, ${at})
-              ON CONFLICT (name) DO UPDATE SET body = excluded.body, fetched_at = excluded.fetched_at`),
-          Effect.asVoid,
-          Effect.mapError(fail)
-        )
+      const { readSnapshot, writeSnapshot } = snapshotQueries(sql)
 
       const prs = sql<
         { key: string; updated_at: string; head_oid: string; source: string }
@@ -121,6 +174,8 @@ export class Store extends Context.Service<Store, {
         Effect.mapError(fail)
       )
 
+      const sessions = sessionQueries(sql)
+
       return Store.of({
         prs,
         putPr,
@@ -133,7 +188,11 @@ export class Store extends Context.Service<Store, {
         putDashboard: (dashboard) =>
           writeSnapshot("dashboard", DashboardJson, dashboard, dashboard.computedAt),
         markSynced,
-        synced
+        synced,
+        appCredentials: readSnapshot("github-app", AppCredentialsJson),
+        putAppCredentials: (app) =>
+          writeSnapshot("github-app", AppCredentialsJson, app, new Date().toISOString()),
+        ...sessions
       })
     })
   )
