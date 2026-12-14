@@ -2103,6 +2103,29 @@ pub async fn test_card_store_revoke_racing_store_leaves_a_tombstone(deps: &Deps)
     }
 }
 
+pub async fn test_card_store_install_racing_store_leaves_a_wallet_entry(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    for _ in 0..200 {
+        let holder = person_pair();
+        let card = stored_card_v2(Vec::new());
+        // Polling the install first sends its statements before the insert of the record, which
+        // opens the window where install looks for the card before the record commits.
+        let (installed, stored) =
+            tokio::join!(store.install(&holder, &card.id), store.store(card.clone()));
+        stored.unwrap();
+        match installed {
+            Ok(()) => assert_eq!(
+                store.wallet(&holder).await.unwrap(),
+                vec![card.clone()],
+                "install of {} returned Ok but left no wallet entry",
+                card.id
+            ),
+            Err(CardStoreError::Store(CardStoreRepoError::UnknownCard(_))) => {}
+            Err(other) => panic!("unexpected install error: {other}"),
+        }
+    }
+}
+
 pub async fn test_component_deletion_racing_runtime_derivation(deps: &Deps) {
     let TestDb::Postgres(pool) = &deps.test_db else {
         panic!("this race depends on PostgreSQL row-lock and statement-snapshot semantics");

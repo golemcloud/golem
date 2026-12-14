@@ -518,6 +518,13 @@ async fn test_card_store_revoke_racing_store_leaves_a_tombstone(
 }
 
 #[test]
+async fn test_card_store_install_racing_store_leaves_a_wallet_entry(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_store_install_racing_store_leaves_a_wallet_entry(deps).await;
+}
+
+#[test]
 async fn test_runtime_card_parent_integrity(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::test_runtime_card_parent_integrity(deps).await;
 }

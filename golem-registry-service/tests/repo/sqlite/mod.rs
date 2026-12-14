@@ -321,6 +321,11 @@ async fn test_card_store_revoke_racing_store_leaves_a_tombstone(deps: &Deps) {
 }
 
 #[test]
+async fn test_card_store_install_racing_store_leaves_a_wallet_entry(deps: &Deps) {
+    crate::repo::common::test_card_store_install_racing_store_leaves_a_wallet_entry(deps).await;
+}
+
+#[test]
 async fn test_runtime_card_parent_integrity(deps: &Deps) {
     crate::repo::common::test_runtime_card_parent_integrity(deps).await;
 }

@@ -363,16 +363,25 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
             .await?)
     }
 
-    /// The insert reads the card's record itself, so an unknown card adds no row even when the
-    /// database does not enforce foreign keys.
+    /// Reads the card's record before the insert, so an unknown card adds no row even when the
+    /// database does not enforce foreign keys. A record is never deleted, so once the read finds
+    /// it, an insert that adds no row means the wallet already holds the card.
     async fn install(&self, holder: &Pair, card_id: &CardId) -> Result<(), CardStoreRepoError> {
         let stored = stored_id(card_id)?;
-        let result = self
-            .with_rw("install")
+        let record: Option<(Uuid,)> = self
+            .with_ro("install")
+            .fetch_optional_as(
+                sqlx::query_as("SELECT card_id FROM stored_cards WHERE card_id = $1").bind(stored),
+            )
+            .await?;
+        if record.is_none() {
+            return Err(CardStoreRepoError::UnknownCard(card_id.clone()));
+        }
+        self.with_rw("install")
             .execute(
                 sqlx::query(indoc! { r#"
                     INSERT INTO wallet_entries (holder_key, holder_issuer, holder_subject, card_id)
-                    SELECT $1, $2, $3, card_id FROM stored_cards WHERE card_id = $4
+                    VALUES ($1, $2, $3, $4)
                     ON CONFLICT (holder_key, card_id) DO NOTHING
                 "#})
                 .bind(text_key(&holder.to_string()))
@@ -381,19 +390,7 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
                 .bind(stored),
             )
             .await?;
-        if result.rows_affected() == 1 {
-            return Ok(());
-        }
-        let record: Option<(Uuid,)> = self
-            .with_ro("install")
-            .fetch_optional_as(
-                sqlx::query_as("SELECT card_id FROM stored_cards WHERE card_id = $1").bind(stored),
-            )
-            .await?;
-        match record {
-            Some(_) => Ok(()),
-            None => Err(CardStoreRepoError::UnknownCard(card_id.clone())),
-        }
+        Ok(())
     }
 
     async fn uninstall(&self, holder: &Pair, card_id: &CardId) -> Result<bool, CardStoreRepoError> {
