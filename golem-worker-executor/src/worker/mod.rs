@@ -798,6 +798,8 @@ pub(super) struct OwnerRetirement {
     kind: InterruptKind,
     execution_stopped: tokio::sync::watch::Sender<Option<Result<(), WorkerExecutorError>>>,
     projection_drain_cancelled: CancellationToken,
+    /// Who asked for the retirement with a management interrupt. An internal retirement has none.
+    requester: Option<Caller>,
     stop: tokio::sync::OnceCell<
         futures::future::Shared<
             futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>,

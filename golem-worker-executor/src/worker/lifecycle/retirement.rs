@@ -28,6 +28,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             kind,
             execution_stopped: tokio::sync::watch::channel(None).0,
             projection_drain_cancelled: CancellationToken::new(),
+            requester: None,
             stop: tokio::sync::OnceCell::new(),
         });
         // The lost shard is known before any stop that the retirement causes, so an upload that
@@ -57,6 +58,32 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 "Retiring the agent: this executor no longer owns its shard"
             );
         }
+    }
+    /// Records a retirement that `requester` asked for with the management interrupt `kind`. The
+    /// first retirement of a shell wins: when another retirement came first, the requester is not
+    /// recorded, and the stop records that retirement's interrupt.
+    pub(in crate::worker) fn record_requested_retirement(
+        &self,
+        kind: InterruptKind,
+        requester: Caller,
+    ) {
+        self.owner_retirement.get_or_init(|| OwnerRetirement {
+            kind,
+            requester: Some(requester),
+            execution_stopped: tokio::sync::watch::channel(None).0,
+            projection_drain_cancelled: CancellationToken::new(),
+            stop: tokio::sync::OnceCell::new(),
+        });
+        self.record_retirement(kind, RetirementReason::Requested);
+    }
+    /// Who asked for the interrupt `kind`: the requester of this shell's retirement when that
+    /// retirement is exactly this interrupt, and none for an internal interrupt.
+    pub(crate) fn interrupt_requester(&self, kind: InterruptKind) -> Option<Box<Caller>> {
+        self.owner_retirement
+            .get()
+            .filter(|retirement| retirement.kind == kind)
+            .and_then(|retirement| retirement.requester.clone())
+            .map(Box::new)
     }
     /// A receiver of why the shard of this worker moved to another executor, once it has.
     pub(crate) fn lost_shard(&self) -> LostShard {
@@ -392,7 +419,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 unreachable!("entity cancellation cannot interrupt the owner")
             }
             InterruptKind::Suspend(_) => OplogEntry::suspend(),
-            InterruptKind::Interrupt(_) => OplogEntry::interrupted(),
+            InterruptKind::Interrupt(_) => {
+                OplogEntry::interrupted(self.interrupt_requester(pending.kind))
+            }
             InterruptKind::Restart
             | InterruptKind::Jump
             | InterruptKind::ShardLost

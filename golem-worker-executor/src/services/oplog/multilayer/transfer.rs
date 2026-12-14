@@ -17,30 +17,52 @@ use super::*;
 #[async_trait]
 pub(super) trait BackgroundTransfer {
     async fn read_source(&self) -> Result<Vec<(OplogIndex, OplogEntry)>, String>;
-    async fn append_target(&self, entries: &[(OplogIndex, OplogEntry)]) -> Result<(), OplogError>;
+    async fn append_target(
+        &self,
+        entries: &[(OplogIndex, OplogEntry)],
+        claim: Option<&ArchiveClaim>,
+    ) -> Result<(), OplogError>;
     async fn verify_target(&self, entries: &[(OplogIndex, OplogEntry)]) -> Result<(), String>;
-    async fn drop_source_prefix(&self, last_dropped_id: OplogIndex) -> Result<(), OplogError>;
+    async fn drop_source_prefix(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: Option<&ArchiveClaim>,
+    ) -> Result<(), OplogError>;
 
     /// Copies, verifies, then trims, keeping the source until the copy is verified. A failed step
     /// ends the transfer: `OplogError::Fenced` when the oplog has a newer owner, so an unwritten
     /// target is not verified and the source is not trimmed of entries that were never archived,
     /// and `OplogError::Maintenance` for a storage failure the next attempt retries.
-    async fn run(&self) -> Result<(), OplogError> {
-        let entries = self.read_source().await.map_err(OplogError::Maintenance)?;
-        match entries.last() {
-            Some(last_entry) => {
-                let last_dropped_id = last_entry.0;
-                self.append_target(&entries).await?;
-                self.verify_target(&entries)
-                    .await
-                    .map_err(OplogError::Maintenance)?;
-                self.drop_source_prefix(last_dropped_id).await?;
-            }
-            None => {
+    ///
+    /// With `primary`, the copy and the trim run under a fresh archive write claim of the primary
+    /// oplog, released at the end: a request of this transfer that lands after the claim changed,
+    /// as after the agent's delete and a same-epoch creation of a new agent with its ID, writes
+    /// nothing.
+    async fn run(&self, primary: Option<&Arc<dyn Oplog>>) -> Result<(), OplogError> {
+        // The claim comes before the read, so the entries the transfer copies are the ones its
+        // claim guards.
+        let claim = match primary {
+            Some(primary) => primary.acquire_archive_claim().await?,
+            None => None,
+        };
+        let result = async {
+            let entries = self.read_source().await.map_err(OplogError::Maintenance)?;
+            let Some((last_dropped_id, _)) = entries.last() else {
                 warn!("No entries to transfer from the primary oplog");
-            }
+                return Ok(());
+            };
+            self.append_target(&entries, claim.as_ref()).await?;
+            self.verify_target(&entries)
+                .await
+                .map_err(OplogError::Maintenance)?;
+            self.drop_source_prefix(*last_dropped_id, claim.as_ref())
+                .await
         }
-        Ok(())
+        .await;
+        if let (Some(primary), Some(claim)) = (primary, &claim) {
+            primary.release_archive_claim(claim).await;
+        }
+        result
     }
 }
 
@@ -70,8 +92,16 @@ impl BackgroundTransfer for BackgroundTransferFromPrimary {
             .map_err(|error| error.to_string())
     }
 
-    async fn append_target(&self, entries: &[(OplogIndex, OplogEntry)]) -> Result<(), OplogError> {
-        self.lower.first().append(entries).await.map(|_| ())
+    async fn append_target(
+        &self,
+        entries: &[(OplogIndex, OplogEntry)],
+        claim: Option<&ArchiveClaim>,
+    ) -> Result<(), OplogError> {
+        match claim {
+            Some(claim) => self.lower.first().append_claimed(entries, claim).await,
+            None => self.lower.first().append(entries).await,
+        }
+        .map(|_| ())
     }
 
     async fn verify_target(&self, entries: &[(OplogIndex, OplogEntry)]) -> Result<(), String> {
@@ -82,14 +112,20 @@ impl BackgroundTransfer for BackgroundTransferFromPrimary {
             .map_err(|error| error.to_string())
     }
 
-    /// The primary latches a refused trim itself and reports it typed on the next write through
-    /// it, so only a storage failure is returned here.
-    async fn drop_source_prefix(&self, last_dropped_id: OplogIndex) -> Result<(), OplogError> {
-        self.primary
-            .try_drop_prefix(last_dropped_id)
-            .await
-            .map_err(OplogError::Maintenance)?;
-        Ok(())
+    async fn drop_source_prefix(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: Option<&ArchiveClaim>,
+    ) -> Result<(), OplogError> {
+        match claim {
+            Some(claim) => {
+                self.primary
+                    .try_drop_prefix_claimed(last_dropped_id, claim)
+                    .await
+            }
+            None => self.primary.try_drop_prefix(last_dropped_id).await,
+        }
+        .map(|_| ())
     }
 }
 
@@ -116,7 +152,7 @@ pub(crate) async fn transfer_between_lower_layers(
     lower: NEVec<Arc<dyn OplogArchive + Send + Sync>>,
 ) -> Result<(), OplogError> {
     BackgroundTransferBetweenLowers::new(source, last_transferred_idx, lower)
-        .run()
+        .run(None)
         .await
 }
 
@@ -137,8 +173,16 @@ impl BackgroundTransfer for BackgroundTransferBetweenLowers {
         .map_err(|error| error.to_string())
     }
 
-    async fn append_target(&self, entries: &[(OplogIndex, OplogEntry)]) -> Result<(), OplogError> {
-        self.target_layer.append(entries).await.map(|_| ())
+    async fn append_target(
+        &self,
+        entries: &[(OplogIndex, OplogEntry)],
+        claim: Option<&ArchiveClaim>,
+    ) -> Result<(), OplogError> {
+        match claim {
+            Some(claim) => self.target_layer.append_claimed(entries, claim).await,
+            None => self.target_layer.append(entries).await,
+        }
+        .map(|_| ())
     }
 
     async fn verify_target(&self, entries: &[(OplogIndex, OplogEntry)]) -> Result<(), String> {
@@ -148,11 +192,20 @@ impl BackgroundTransfer for BackgroundTransferBetweenLowers {
             .map_err(|error| error.to_string())
     }
 
-    async fn drop_source_prefix(&self, last_dropped_id: OplogIndex) -> Result<(), OplogError> {
-        self.source_layer
-            .drop_prefix(last_dropped_id)
-            .await
-            .map(|_| ())
+    async fn drop_source_prefix(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: Option<&ArchiveClaim>,
+    ) -> Result<(), OplogError> {
+        match claim {
+            Some(claim) => {
+                self.source_layer
+                    .drop_prefix_claimed(last_dropped_id, claim)
+                    .await
+            }
+            None => self.source_layer.drop_prefix(last_dropped_id).await,
+        }
+        .map(|_| ())
     }
 }
 

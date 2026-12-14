@@ -331,6 +331,30 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .filter(|index| *index != OplogIndex::NONE))
     }
 
+    /// The anchor that numbers the guest calls of the running code, with the ordinals they take:
+    /// the invocation anchor and the invocation's ordinals. Work of an invocation that closed
+    /// still belongs to that invocation, so in the primary Store it continues the closed
+    /// invocation's numbering, not the numbering of whichever invocation the loop runs at the
+    /// call, which replay does not reproduce.
+    pub(crate) fn numbering_root(&self) -> Option<(OplogIndex, durability::ImportOrdinals)> {
+        if self.entity_parent_start_index().is_none()
+            && let Some((anchor, ordinals)) = self
+                .state
+                .invocations
+                .closed_numbering(self.attribution.resolve())
+        {
+            return Some((anchor, ordinals.clone()));
+        }
+        self.invocation_anchor()
+            .map(|root| (root, self.state.invocation_state().import_ordinals.clone()))
+    }
+
+    /// The anchor of [`Self::numbering_root`]: the invocation that the guest calls of the running
+    /// code record and that replay reads them under.
+    pub(crate) fn numbering_anchor(&self) -> Option<OplogIndex> {
+        self.numbering_root().map(|(anchor, _)| anchor)
+    }
+
     /// The observation of a guest read of a durable stream that this Store makes: the entity body
     /// that encloses it, or, in the primary Store, the agent invocation that makes it.
     pub fn guest_stream_observation(
@@ -341,13 +365,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             parent_start_index,
             invocation: parent_start_index
                 .is_none()
-                .then(|| self.invocation_anchor())
+                .then(|| self.numbering_anchor())
                 .flatten(),
         }
     }
 
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {
-        self.invocation_anchor()
+        self.numbering_anchor()
             .map(|anchor| replay_state::GuestReadOrder { anchor })
     }
 
@@ -363,11 +387,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 durability::UnidentifiedReason::Snapshotting,
             );
         }
-        match self.invocation_anchor() {
-            Some(root) => durability::ImportNumbering::Under {
+        match self.numbering_root() {
+            Some((root, ordinals)) => durability::ImportNumbering::Under {
                 root,
                 anchor: custom_invocation_scope.map_or(root, |scope| scope.owner_start_index),
-                ordinals: self.state.invocation_state().import_ordinals.clone(),
+                ordinals,
             },
             None => durability::ImportNumbering::Unidentified(
                 durability::UnidentifiedReason::OutsideInvocation,
@@ -393,12 +417,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         if observed_by_custom_invocation {
             return Ok(None);
         }
-        let Some(root) = self.invocation_anchor() else {
+        let Some((root, ordinals)) = self.numbering_root() else {
             return Ok(None);
         };
         Ok(self
             .guest_imports
-            .store_holding_call_identity(root, &self.state.invocation_state().import_ordinals)?
+            .store_holding_call_identity(root, &ordinals)?
             .invocation_id())
     }
 

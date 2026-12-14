@@ -1063,6 +1063,7 @@ struct RetentionOwners {
     fingerprint: AgentFingerprint,
     suspended_owner: OwnedAgentId,
     timer_crash_owner: OwnedAgentId,
+    timer_crash_fingerprint: AgentFingerprint,
     timer_crash: InvocationStart,
 }
 
@@ -1107,13 +1108,15 @@ async fn commit_terminal_before_retention_timer_insert(
     )
     .await?;
     // Terminal persisted, timer insertion lost → cold load must repair deletion.
+    let oplog = executor.stored_oplog(&timer_crash_owner.agent_id).await;
     assert!(
-        executor
-            .stored_oplog(&timer_crash_owner.agent_id)
-            .await
+        oplog
             .iter()
             .any(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. }))
     );
+    let Some(OplogEntry::Create { parameters, .. }) = oplog.first() else {
+        anyhow::bail!("retention timer owner has no Create entry");
+    };
     assert!(
         storage
             .get_action(&ScheduleId::for_finished_invocation(&timer_crash_owner))
@@ -1126,6 +1129,7 @@ async fn commit_terminal_before_retention_timer_insert(
         fingerprint: metadata.fingerprint,
         suspended_owner,
         timer_crash_owner,
+        timer_crash_fingerprint: AgentFingerprint(parameters.instance_id),
         timer_crash,
     })
 }
@@ -1140,6 +1144,7 @@ async fn repair_retention_timers_after_restart(
         request,
         suspended_owner,
         timer_crash_owner,
+        timer_crash_fingerprint,
         timer_crash,
         ..
     } = owners;
@@ -1193,6 +1198,7 @@ async fn repair_retention_timers_after_restart(
                 account_id: context.account_id,
                 owned_agent_id: timer_crash_owner.clone(),
                 agent_mode: AgentMode::Durable,
+                target_worker_fingerprint: *timer_crash_fingerprint,
                 last_oplog_index: ARCHIVE_LAST_INDEX,
                 next_after: Duration::from_secs(1),
             })
