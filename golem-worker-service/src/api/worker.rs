@@ -946,10 +946,13 @@ impl WorkerApi {
 }
 
 /// The escaped path `name` of a file read or listing, normalized. Text that no raw path escapes
-/// to, and a raw path with a NUL, give `VALIDATION_ERROR` before the normalization can remove the
-/// segment that holds them.
+/// to, and a raw path that is not UTF-8 or has a NUL, give `VALIDATION_ERROR` before the
+/// normalization can remove the segment that holds them.
 fn make_component_file_path(name: String) -> Result<CanonicalFilePath> {
-    if !unescape_file_path(&name).is_some_and(|raw| !raw.contains(&0)) {
+    if !unescape_file_path(&name)
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .is_some_and(|raw| !raw.contains('\0'))
+    {
         return Err(WorkerServiceError::FileRead(FileReadError::InvalidTarget).into());
     }
     CanonicalFilePath::from_rel_str(&name).map_err(|error| {
@@ -1035,6 +1038,7 @@ mod tests {
             "logs/\\x00/../ok",
             "logs/*/../ok",
             "logs/\\x41/../ok",
+            "logs/\\xff/../ok",
         ] {
             assert!(
                 matches!(
