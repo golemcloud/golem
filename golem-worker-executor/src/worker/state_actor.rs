@@ -236,6 +236,15 @@ enum StatusJob {
         instance_guard: OwnedMutexGuard<WorkerInstance>,
         done: oneshot::Sender<Result<bool, OplogError>>,
     },
+    AppendManualUpdate {
+        entry: Box<OplogEntry>,
+        instance_guard: OwnedMutexGuard<WorkerInstance>,
+        done: oneshot::Sender<Result<OplogIndex, WorkerExecutorError>>,
+    },
+    AppendFailure {
+        entry: Box<OplogEntry>,
+        done: oneshot::Sender<Result<OplogIndex, OplogError>>,
+    },
     /// Folds the entries that the oplog committed by itself, on its commit threshold, into the
     /// published status. Commits nothing. The oplog queues it through its auto-commit listener.
     FoldAutoCommits,
@@ -560,6 +569,78 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                         )
                         .await;
                     }
+                    StatusJob::AppendManualUpdate {
+                        entry,
+                        instance_guard,
+                        done,
+                    } => {
+                        complete_status_job(
+                            async {
+                                if state.detached.load(Ordering::Acquire) {
+                                    state
+                                        .commit_and_update_state(CommitLevel::Always, None)
+                                        .await?;
+                                }
+                                let status = state.last_known_status.load().status;
+                                if matches!(status, AgentStatus::Failed | AgentStatus::Exited) {
+                                    return Err(super::lifecycle::update_refusal(status));
+                                }
+                                let index = state.oplog.add(*entry).await.inspect_err(|error| {
+                                    if let OplogError::Fenced(fence) = error {
+                                        state.retire_fenced_agent(fence.clone());
+                                    }
+                                })?;
+                                state
+                                    .commit_and_update_state(CommitLevel::Always, None)
+                                    .await
+                                    .inspect_err(|refusal| {
+                                        if matches!(refusal, OplogRefusal::Unreadable(_)) {
+                                            queue_status_notification(
+                                                &status_lifecycle_jobs,
+                                                &status_notification_queued,
+                                            );
+                                        }
+                                    })?;
+                                if let WorkerInstance::Running(running) = &*instance_guard {
+                                    running.sender.send(WorkerCommand::WorkAvailable).unwrap();
+                                }
+                                Ok(index)
+                            },
+                            done,
+                        )
+                        .await;
+                    }
+                    StatusJob::AppendFailure { entry, done } => {
+                        complete_status_job(
+                            async {
+                                let index = state.oplog.add(*entry).await.inspect_err(|error| {
+                                    if let OplogError::Fenced(fence) = error {
+                                        state.retire_fenced_agent(fence.clone());
+                                    }
+                                })?;
+                                let changed = state
+                                    .commit_and_update_state(CommitLevel::Always, None)
+                                    .await
+                                    .inspect_err(|refusal| {
+                                        if matches!(refusal, OplogRefusal::Unreadable(_)) {
+                                            queue_status_notification(
+                                                &status_lifecycle_jobs,
+                                                &status_notification_queued,
+                                            );
+                                        }
+                                    })?;
+                                if changed {
+                                    queue_status_notification(
+                                        &status_lifecycle_jobs,
+                                        &status_notification_queued,
+                                    );
+                                }
+                                Ok(index)
+                            },
+                            done,
+                        )
+                        .await;
+                    }
                     StatusJob::FoldAutoCommits => {
                         auto_commit_queued.store(false, Ordering::Release);
                         let notify = match state
@@ -866,6 +947,29 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                 expected_result_generation,
                 expected_revert_generation,
                 instance_guard,
+                done,
+            })
+            .await
+    }
+
+    pub(super) async fn append_manual_update(
+        &self,
+        entry: OplogEntry,
+        instance_guard: OwnedMutexGuard<WorkerInstance>,
+    ) -> Result<OplogIndex, WorkerExecutorError> {
+        self.commit
+            .run_status_job(|done| StatusJob::AppendManualUpdate {
+                entry: Box::new(entry),
+                instance_guard,
+                done,
+            })
+            .await
+    }
+
+    pub(super) async fn append_failure(&self, entry: OplogEntry) -> Result<OplogIndex, OplogError> {
+        self.commit
+            .run_status_job(|done| StatusJob::AppendFailure {
+                entry: Box::new(entry),
                 done,
             })
             .await

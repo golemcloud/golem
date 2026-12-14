@@ -90,6 +90,14 @@ fn resume_decision(
     }
 }
 
+pub(super) fn update_refusal(status: AgentStatus) -> WorkerExecutorError {
+    WorkerExecutorError::invalid_request(if status == AgentStatus::Failed {
+        "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
+    } else {
+        "Cannot update an exited worker"
+    })
+}
+
 fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool) -> UpdateDecision {
     match mode {
         UpdateMode::Automatic => match status {
@@ -106,6 +114,9 @@ fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool)
             }
             AgentStatus::Running | AgentStatus::Idle => UpdateDecision::QueueAndRestart,
         },
+        UpdateMode::Manual if matches!(status, AgentStatus::Failed | AgentStatus::Exited) => {
+            UpdateDecision::Ignore
+        }
         UpdateMode::Manual => {
             if disable_wakeup {
                 UpdateDecision::Queue
@@ -360,6 +371,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
 
+        let decision = update_decision(&metadata.last_known_status.status, mode, disable_wakeup);
+        if decision == UpdateDecision::Ignore {
+            return Err(update_refusal(metadata.last_known_status.status));
+        }
+
         match mode {
             UpdateMode::Automatic => {
                 if has_duplicate_pending_update(&metadata.last_known_status, target_revision) {
@@ -384,11 +400,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
 
-        let decision = update_decision(&metadata.last_known_status.status, mode, disable_wakeup);
         match (mode, decision) {
-            (UpdateMode::Automatic, UpdateDecision::Ignore) => Err(
-                WorkerExecutorError::invalid_request("Cannot update an exited worker"),
-            ),
             (UpdateMode::Automatic, decision) => {
                 debug!("Enqueuing update");
                 let update_attempt_index = worker.enqueue_automatic_update(target_revision).await?;
@@ -727,13 +739,22 @@ mod tests {
                 update_decision(status, UpdateMode::Automatic, true),
                 expected_without_wakeup
             );
+            let manual_rejected = matches!(status, AgentStatus::Failed | AgentStatus::Exited);
             assert_eq!(
                 update_decision(status, UpdateMode::Manual, false),
-                UpdateDecision::QueueAndStart
+                if manual_rejected {
+                    UpdateDecision::Ignore
+                } else {
+                    UpdateDecision::QueueAndStart
+                }
             );
             assert_eq!(
                 update_decision(status, UpdateMode::Manual, true),
-                UpdateDecision::Queue
+                if manual_rejected {
+                    UpdateDecision::Ignore
+                } else {
+                    UpdateDecision::Queue
+                }
             );
         }
     }

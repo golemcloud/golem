@@ -900,7 +900,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         async {
             self.accept_ephemeral_invocation(&invocation)?;
-            let instance_guard = self.lock_non_stopping_worker().await;
+            let instance_guard = self.lock_non_stopping_worker_owned().await;
 
             if instance_guard.ensure_not_deleting().is_err() {
                 return Err(WorkerExecutorError::invalid_request(
@@ -987,12 +987,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 None
             } else {
                 Some(
-                    self.add_and_commit_oplog_internal(
-                        caller_instance_guard.as_ref().unwrap(),
-                        entry,
-                        None,
-                    )
-                    .await?,
+                    self.state_actor
+                        .append_manual_update(entry, caller_instance_guard.take().unwrap())
+                        .await
+                        .inspect_err(|error| {
+                            self.retire_if_shard_lost(error);
+                        })?,
                 )
             };
 
@@ -1011,14 +1011,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .await
                     .insert(idempotency_key, origin);
             }
-
-            if let Some(instance_guard) = caller_instance_guard.as_ref()
-                && let WorkerInstance::Running(running) = &**instance_guard
-            {
-                running.sender.send(WorkerCommand::WorkAvailable).unwrap();
-            };
-
-            drop(caller_instance_guard);
 
             Ok((read_only_epoch_snapshot, admission_index))
         }

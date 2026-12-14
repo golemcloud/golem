@@ -396,6 +396,264 @@ async fn wait_for_update_counts(
 }
 
 #[test]
+#[timeout("120s")]
+async fn a_manual_update_racing_a_terminal_failure_is_rejected_without_pending_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (method, terminal_status) in [
+        ("suffix_trap", AgentStatus::Failed),
+        ("suffix_exit", AgentStatus::Exited),
+    ] {
+        let context = TestContext::new(last_unique_id);
+        let outage = Arc::new(Outage::default());
+        let wrapped_outage = outage.clone();
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_component_service: Some(Arc::new(move |inner| {
+                    Arc::new(FlakyComponentService {
+                        inner,
+                        outage: wrapped_outage.clone(),
+                    })
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_update_v2)
+            .store()
+            .await?;
+        let agent = agent_id!("SnapshotUpdateTest");
+        let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+        executor
+            .invoke_and_await_agent(&component, &agent, "stable_value", data_value!())
+            .await?;
+        let target = executor
+            .update_component(&component.id, "it_agent_update_v1_release")
+            .await?;
+        let (entered, release) = outage.gate_metadata(target.revision);
+        let mut update = {
+            let executor = executor.clone();
+            let worker_id = worker_id.clone();
+            spawn(async move {
+                executor
+                    .manual_update_worker(&worker_id, target.revision, true)
+                    .await
+            })
+        };
+        // Target validation follows the initial healthy status read, before admission.
+        tokio::time::timeout(Duration::from_secs(10), entered).await??;
+        let (failure_entered, failure_release) = executor
+            .gate_next_invocation_outcome_append(&worker_id)
+            .await;
+        let invocation = {
+            let executor = executor.clone();
+            let component = component.clone();
+            spawn(async move {
+                executor
+                    .invoke_and_await_agent(&component, &agent, method, data_value!())
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), failure_entered).await??;
+        release.send(()).unwrap();
+        // Failure publication must finish before the actor can admit the manual update.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut update)
+                .await
+                .is_err(),
+            "manual admission must wait for terminal failure publication"
+        );
+        failure_release.send(false).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), invocation)
+                .await??
+                .is_err()
+        );
+        let error = tokio::time::timeout(Duration::from_secs(10), update)
+            .await??
+            .expect_err("the initial healthy status cannot authorize work after a failure");
+        let expected = if terminal_status == AgentStatus::Failed {
+            "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
+        } else {
+            "Cannot update an exited worker"
+        };
+        assert!(
+            matches!(error.downcast_ref::<WorkerExecutorError>(),
+            Some(WorkerExecutorError::InvalidRequest { details }) if details == expected),
+            "{error:?}"
+        );
+        let after = executor.get_worker_metadata(&worker_id).await?;
+        assert_eq!(after.status, terminal_status);
+        assert_eq!(after.component_revision, component.revision);
+        assert_eq!(after.pending_invocation_count, 0);
+        assert_eq!(update_counts(&after), (0, 0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_of_a_failed_agent_is_rejected_without_pending_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v2)
+        .store()
+        .await?;
+    let agent = agent_id!("SnapshotUpdateTest");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "suffix_trap", data_value!())
+        .await
+        .expect_err("the source invocation traps");
+    let before = executor
+        .wait_for_status(&worker_id, AgentStatus::Failed, Duration::from_secs(10))
+        .await?;
+    let target = executor
+        .update_component(&component.id, "it_agent_update_v1_release")
+        .await?;
+
+    for disable_wakeup in [false, true] {
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.manual_update_worker(&worker_id, target.revision, disable_wakeup),
+        )
+        .await?
+        .expect_err("a failed agent cannot save a snapshot for a manual update");
+
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::InvalidRequest { details })
+                    if details == "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
+            ),
+            "{error:?}"
+        );
+        let after = executor.get_worker_metadata(&worker_id).await?;
+        assert_eq!(after.status, AgentStatus::Failed);
+        assert_eq!(after.component_revision, component.revision);
+        assert_eq!(
+            after.pending_invocation_count,
+            before.pending_invocation_count
+        );
+        assert_eq!(update_counts(&after), (0, 0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_of_an_exited_agent_is_rejected_without_pending_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v2)
+        .store()
+        .await?;
+    let agent = agent_id!("SnapshotUpdateTest");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "suffix_exit", data_value!())
+        .await
+        .expect_err("the source invocation exits");
+    let before = executor
+        .wait_for_status(&worker_id, AgentStatus::Exited, Duration::from_secs(10))
+        .await?;
+    let target = executor
+        .update_component(&component.id, "it_agent_update_v1_release")
+        .await?;
+
+    for disable_wakeup in [false, true] {
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.manual_update_worker(&worker_id, target.revision, disable_wakeup),
+        )
+        .await?
+        .expect_err("an exited agent cannot run a manual update");
+
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::InvalidRequest { details })
+                    if details == "Cannot update an exited worker"
+            ),
+            "{error:?}"
+        );
+        let after = executor.get_worker_metadata(&worker_id).await?;
+        assert_eq!(after.status, AgentStatus::Exited);
+        assert_eq!(after.component_revision, component.revision);
+        assert_eq!(
+            after.pending_invocation_count,
+            before.pending_invocation_count
+        );
+        assert_eq!(update_counts(&after), (0, 0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_automatic_update_of_a_failed_agent_recovers_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v2)
+        .store()
+        .await?;
+    let agent = agent_id!("SnapshotUpdateTest");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "suffix_trap", data_value!())
+        .await
+        .expect_err("the source invocation traps");
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Failed, Duration::from_secs(10))
+        .await?;
+    let target = executor
+        .update_component(&component.id, "it_agent_update_v1_release")
+        .await?;
+
+    executor
+        .auto_update_worker(&worker_id, target.revision, false)
+        .await?;
+    let recovered = wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+
+    assert_eq!(recovered.component_revision, target.revision);
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&target, &agent, "stable_value", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        7
+    );
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(10))
+        .await?;
+    Ok(())
+}
+
+#[test]
 #[tracing::instrument]
 async fn auto_update_on_running(
     last_unique_id: &LastUniqueId,
