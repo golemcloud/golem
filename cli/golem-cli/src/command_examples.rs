@@ -407,6 +407,9 @@ pub const AGENT_DIFF: &str = "Examples:
   # Compare two agents from the start, and show where they part
   golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")'
 
+  # Find where the recorded histories first differ, entry by entry
+  golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --align entry
+
   # Show the next page, with the cursor of the previous one
   golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --cursor '<cursor-of-previous-page>'
 
@@ -455,6 +458,9 @@ pub const INVOCATION_TIMELINE: &str = "Examples:
 pub const INVOCATION_DIFF: &str = "Examples:
   # Compare two runs of one method, by their IDs as `invocation list` prints them
   golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>'
+
+  # Find where the recorded histories first differ, entry by entry
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --align entry
 
   # Show the next page, with the cursor of the previous one
   golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --cursor '<cursor-of-previous-page>'";

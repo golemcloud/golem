@@ -64,7 +64,7 @@ use crate::model::invoke_result_view::InvokeResultView;
 use crate::model::oplog_diff::AgentDiffView;
 use crate::model::text_format::{log_fuzzy_match, log_text_view};
 use crate::model::timeline::AgentTimelineView;
-use crate::oplog_diff::{DiffCursor, DiffOperand};
+use crate::oplog_diff::{DiffAlignment, DiffCursor, DiffOperand};
 use crate::oplog_export::graph::{DEFAULT_MAX_AGENTS, FollowOptions};
 use anyhow::{anyhow, bail};
 use colored::Colorize;
@@ -324,7 +324,12 @@ impl AgentCommandHandler {
                 AgentSubcommand::Timeline { agent_id, cursor } => {
                     self.cmd_timeline(agent_id, cursor).await
                 }
-                AgentSubcommand::Diff { a, b, cursor } => self.cmd_diff(a, b, cursor).await,
+                AgentSubcommand::Diff {
+                    a,
+                    b,
+                    align,
+                    cursor,
+                } => self.cmd_diff(a, b, align, cursor).await,
                 AgentSubcommand::Revert {
                     agent_id,
                     last_oplog_index,
@@ -1425,6 +1430,7 @@ impl AgentCommandHandler {
         &self,
         a: RawAgentId,
         b: RawAgentId,
+        align: DiffAlignment,
         cursor: Option<DiffCursor>,
     ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
@@ -1441,6 +1447,7 @@ impl AgentCommandHandler {
             &self.ctx.golem_clients().await?.worker,
             &operands[0],
             &operands[1],
+            align,
             cursor.as_ref(),
             self.ctx.http_batch_size(),
         )

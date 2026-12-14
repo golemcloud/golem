@@ -29,7 +29,7 @@ use crate::model::invocation::{
 };
 use crate::model::oplog_diff::InvocationDiffView;
 use crate::model::timeline::InvocationTimelineView;
-use crate::oplog_diff::{DiffCursor, DiffOperand};
+use crate::oplog_diff::{DiffAlignment, DiffCursor, DiffOperand};
 use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use anyhow::{anyhow, bail};
 use golem_client::api::InvocationClient;
@@ -81,7 +81,12 @@ impl InvocationCommandHandler {
                 invocation_id,
                 cursor,
             } => self.cmd_timeline(invocation_id, cursor).await,
-            InvocationSubcommand::Diff { a, b, cursor } => self.cmd_diff(a, b, cursor).await,
+            InvocationSubcommand::Diff {
+                a,
+                b,
+                align,
+                cursor,
+            } => self.cmd_diff(a, b, align, cursor).await,
         }
     }
 
@@ -232,6 +237,7 @@ impl InvocationCommandHandler {
         &self,
         a: String,
         b: String,
+        align: DiffAlignment,
         cursor: Option<DiffCursor>,
     ) -> anyhow::Result<()> {
         let environment = self
@@ -257,6 +263,7 @@ impl InvocationCommandHandler {
             &self.ctx.golem_clients().await?.worker,
             &operands[0],
             &operands[1],
+            align,
             cursor.as_ref(),
             self.ctx.http_batch_size(),
         )

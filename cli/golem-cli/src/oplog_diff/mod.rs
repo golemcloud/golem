@@ -15,13 +15,24 @@
 //! The diff of two agents, or of two invocations (7.5, D17): the two oplogs aligned item by item
 //! from the start, the length of their common part, and the items from where they part as pairs.
 //!
-//! An item is a host call, or one other oplog entry, such as an invocation step. A call is one
-//! item: its `Start` with the request, and the `End` or `Cancelled` that ends it with the result.
-//! The completion hints and host stream frames of a call fold into it and do not count. Items are
-//! in the order of their first entry, the `Start` of a call. D17 aligns entry by entry; the diff
-//! aligns item by item instead, because the worker records the delivery of a completion and the
-//! ends of concurrent calls in an order that the guest does not decide, so two runs that did the
-//! same can have their entries in another order. Positions count items, not oplog entries.
+//! A diff aligns its operands in one of two ways ([`DiffAlignment`]), and positions count the
+//! items of that alignment. Aligned by call (the default), an item is a host call, or one other
+//! oplog entry, such as an invocation step. A call is one item: its `Start` with the request, and
+//! the `End` or `Cancelled` that ends it with the result. The completion hints and host stream
+//! frames of a call fold into it and do not count. Items are in the order of their first entry,
+//! the `Start` of a call. This alignment answers which operation first had another request or
+//! result: the worker records the delivery of a completion and the ends of concurrent calls in an
+//! order that the guest does not decide, so two runs that did the same can have their entries in
+//! another order. It does not show that the guest saw the same execution: replay keeps the order
+//! in which the results of calls were delivered, and a guest that waits for the first result can
+//! take another branch, but two runs whose deliveries came in another order have no pair.
+//!
+//! Aligned by entry (D17), each oplog entry is an item, in oplog order, also an `End` or
+//! `Cancelled` with the result of its call, the delivery or discard of a completion, and a frame
+//! of a request body with its payload. This alignment answers where the recorded histories first
+//! differ. It also reports orders that differ only in recording, such as an `End` before or after
+//! the delivery of another call's completion, so two runs that did the same can part. A page
+//! aligned by entry needs no look-ahead.
 //!
 //! A diff is a view over oplog pages (D21). The items of an agent are the items of its retained
 //! oplog. The items of an invocation are the items that the timeline attributes to it
@@ -34,8 +45,8 @@
 //! their order.
 //!
 //! One page of a diff reads one oplog page of each operand, and aligns the items of both operands
-//! that start on the two pages. When a call on a page is open at the end of the page, the diff
-//! page reads one more oplog page of the operand to find its end. While the end is not found, the
+//! that start on the two pages. Aligned by call, when a call on a page is open at the end of the
+//! page, the diff page reads one more oplog page of the operand to find its end. While the end is not found, the
 //! alignment stops at the open call, and the next page goes on looking where this one stopped,
 //! so each page reads a bounded number of oplog pages of each operand. Until the diff finds the
 //! first entry of an invocation, a page also searches the oplog of its agent for the invocation
@@ -44,7 +55,8 @@
 //! start of the invocation, as the timeline does. These reads are not bounded by the page size:
 //! they grow with the depth of the chain. The cursor holds where the next item of each
 //! operand starts, as an oplog cursor with the component revision there, so that the size of the
-//! next page does not matter and the worker does not scan the oplog before the item again. It
+//! next page does not matter and the worker does not scan the oplog before the item again, and
+//! the alignment, so that a cursor goes on only with the alignment that made it. It
 //! also holds the last index of an operand whose oplog ended, on a page or in the look-ahead, so
 //! that an operand that ended stays ended. Each page reads both operands, so a page needs `oplog :
 //! read` on both.
@@ -73,9 +85,32 @@ pub struct DiffOperand {
     pub invocation: Option<InvocationId>,
 }
 
+/// How a diff aligns its operands, and so what `common` and `position` count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "camelCase")]
+pub enum DiffAlignment {
+    /// Each oplog entry is an item, in oplog order, also the entries that end or continue a
+    /// call.
+    Entry,
+    /// A host call, from its `Start` to the entry that ends it, is one item.
+    #[default]
+    Call,
+}
+
+impl Display for DiffAlignment {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DiffAlignment::Entry => "entry",
+            DiffAlignment::Call => "call",
+        })
+    }
+}
+
 /// One page of a diff.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffPage {
+    /// How the diff aligns the operands.
+    pub alignment: DiffAlignment,
     /// The length of the common part: the number of positions, from the start, at which both
     /// operands have the same item. While the page has no pairs and has a cursor, the common
     /// part can go on after the page.
@@ -107,18 +142,20 @@ pub struct DiffEntry {
     /// The index of the `End` or `Cancelled` that ends a call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_index: Option<OplogIndex>,
-    /// The type of the oplog entry, as the `type` field of the oplog entry spells it. The kind of
-    /// a call is the kind of the entry that ends it, or `Start` while it is open.
+    /// The type of the oplog entry, as the `type` field of the oplog entry spells it. Aligned by
+    /// call, the kind of a call is the kind of the entry that ends it, or `Start` while it is open.
     pub kind: String,
     /// The host function of a call, or the operation of an invocation step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
-    /// The request of a host call, or the input of an invocation.
+    /// The request of a host call, the input of an invocation, or, aligned by entry, the payload
+    /// of a frame of a request body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<TypedSchemaValue>,
     /// The result of a host call or of an invocation, the error of a failure, or what a recorded
-    /// read or log line holds. The result of an HTTP `send` leaves out
-    /// `recording_complete_at_end`, which the worker sets by timing.
+    /// read or log line holds. Aligned by entry, an `End` or `Cancelled` holds the result of its
+    /// call. The result of an HTTP `send` leaves out `recording_complete_at_end`, which the
+    /// worker sets by timing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<DiffResult>,
 }
@@ -169,6 +206,9 @@ fn project(index: OplogIndex, entry: &PublicOplogEntry) -> DiffEntry {
         E::StreamItems(params) => (None, None, value(&params.record)),
         E::StreamTerminal(params) => (None, None, value(&params.record)),
         E::StreamSession(params) => (None, None, value(&params.record)),
+        E::End(params) => (None, None, params.response.clone().map(send_result)),
+        E::Cancelled(params) => (None, None, params.partial.clone().map(send_result)),
+        E::HostStreamFrame(params) => (None, Some(params.payload.clone()), None),
         _ => (None, None, None),
     };
     DiffEntry {
@@ -284,6 +324,13 @@ fn sort_maps(value: &mut SchemaValue) {
 /// The host function of an HTTP request.
 const SEND: &str = "http::client::send";
 
+/// The result of an entry that ends a call, as its own item: the item does not hold the host
+/// function of its call, so the result of any call leaves out `recording_complete_at_end` where
+/// it has the shape of the result of a send.
+fn send_result(result: TypedSchemaValue) -> DiffResult {
+    DiffResult::Value(without_recording_progress(result))
+}
+
 /// The result of an HTTP `send` without `recording_complete_at_end`. The worker sets this flag
 /// by whether the recording of the request body had ended when the call ended. The guest does
 /// not decide it and does not see it, so two runs that did the same can differ in it.
@@ -344,18 +391,27 @@ fn recording_progress(graph: &SchemaGraph) -> Option<(usize, usize, usize)> {
 /// resolved.
 #[derive(Default)]
 struct OperandEntries {
+    alignment: DiffAlignment,
     anchors: Anchors,
     items: Vec<DiffEntry>,
     owners: Vec<Owner>,
 }
 
 impl OperandEntries {
-    /// Adds the next entry of the page, in oplog order.
+    fn new(alignment: DiffAlignment) -> Self {
+        Self {
+            alignment,
+            ..Self::default()
+        }
+    }
+
+    /// Adds the next entry of the page, in oplog order. Aligned by entry, each entry is an item;
+    /// aligned by call, an entry that ends or continues a call folds into the item of the call.
     fn add(&mut self, index: OplogIndex, entry: &PublicOplogEntry) {
         self.anchors.learn(index, entry);
-        match call_start(entry) {
-            Some(start) => fold(&mut self.items, start, index, entry),
-            None => {
+        match (self.alignment, call_start(entry)) {
+            (DiffAlignment::Call, Some(start)) => fold(&mut self.items, start, index, entry),
+            _ => {
                 self.items.push(project(index, entry));
                 self.owners.push(owner(entry));
             }
@@ -374,6 +430,7 @@ impl OperandEntries {
             mut anchors,
             items,
             owners,
+            ..
         } = self;
         let Some(invocation) = invocation else {
             return Ok(items);
@@ -411,10 +468,12 @@ enum OperandPosition {
     },
 }
 
-/// The cursor of a diff page. It reads `<position>.<common>.<a>.<b>`, where each operand is
-/// `<start>.<scanned>.<end>`, with `n` for an absent part.
+/// The cursor of a diff page. It reads `<alignment>.<position>.<common>.<a>.<b>`, where each
+/// operand is `<start>.<scanned>.<end>`, with `n` for an absent part.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffCursor {
+    /// How the diff aligns the operands: a cursor goes on only with the same alignment.
+    alignment: DiffAlignment,
     /// The positions that the diff aligned so far.
     position: u64,
     common: u64,
@@ -445,7 +504,8 @@ impl Display for DiffCursor {
         };
         write!(
             f,
-            "{}.{}.{}.{}",
+            "{}.{}.{}.{}.{}",
+            self.alignment,
             self.position,
             self.common,
             operand(&self.a),
@@ -489,6 +549,7 @@ impl FromStr for DiffCursor {
             })
         };
         let [
+            alignment,
             position,
             common,
             a_start,
@@ -501,7 +562,13 @@ impl FromStr for DiffCursor {
         else {
             return Err(invalid());
         };
+        let alignment = match alignment {
+            "entry" => DiffAlignment::Entry,
+            "call" => DiffAlignment::Call,
+            _ => return Err(invalid()),
+        };
         let cursor = DiffCursor {
+            alignment,
             position: number(position)?,
             common: number(common)?,
             a: operand(a_start, a_scanned, a_end)?,
@@ -573,6 +640,7 @@ fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
         (false, false) => a.ready.min(b.ready),
     };
     let DiffCursor {
+        alignment,
         mut position,
         mut common,
         ..
@@ -594,9 +662,11 @@ fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
     let (a_consumed, b_consumed) = (aligned.min(a.items.len()), aligned.min(b.items.len()));
     let done = a.done(a_consumed) && b.done(b_consumed);
     DiffPage {
+        alignment,
         common,
         pairs,
         cursor: (!done).then(|| DiffCursor {
+            alignment,
             position,
             common,
             a: a.advance(a_consumed),
@@ -784,6 +854,7 @@ fn open(item: &DiffEntry) -> bool {
 async fn read_operand(
     reads: &mut impl OplogReads,
     operand: &DiffOperand,
+    alignment: DiffAlignment,
     position: OperandPosition,
     count: u64,
 ) -> anyhow::Result<OperandPage> {
@@ -854,7 +925,7 @@ async fn read_operand(
         .map_or(OplogIndex::from_u64(before_start), |(index, _)| *index);
     let ended = next.is_none() || end.is_some_and(|end| last >= end);
     end = end.or(next.is_none().then_some(last));
-    let mut entries = OperandEntries::default();
+    let mut entries = OperandEntries::new(alignment);
     for (index, entry) in &page {
         entries.add(*index, entry);
     }
@@ -868,7 +939,11 @@ async fn read_operand(
         .map(|item| resume[&item.oplog_index].clone())
         .collect();
     let mut items = items;
-    let mut ready = items.iter().position(open).unwrap_or(items.len());
+    // Aligned by entry, no item waits for the end of a call.
+    let mut ready = match alignment {
+        DiffAlignment::Entry => items.len(),
+        DiffAlignment::Call => items.iter().position(open).unwrap_or(items.len()),
+    };
     let mut scanned_to = None;
     let mut resolved_from = None;
     if !ended
@@ -934,16 +1009,18 @@ pub async fn read_diff_page(
     client: &impl WorkerClient,
     a: &DiffOperand,
     b: &DiffOperand,
+    alignment: DiffAlignment,
     cursor: Option<&DiffCursor>,
     count: u64,
 ) -> anyhow::Result<DiffPage> {
-    diff_page(&mut ClientReads(client), a, b, cursor, count).await
+    diff_page(&mut ClientReads(client), a, b, alignment, cursor, count).await
 }
 
 async fn diff_page(
     reads: &mut impl OplogReads,
     a: &DiffOperand,
     b: &DiffOperand,
+    alignment: DiffAlignment,
     cursor: Option<&DiffCursor>,
     count: u64,
 ) -> anyhow::Result<DiffPage> {
@@ -951,8 +1028,14 @@ async fn diff_page(
         bail!("The page size of a diff must be at least 1");
     }
     let cursor = match cursor {
+        Some(cursor) if cursor.alignment != alignment => bail!(
+            "The cursor is of a diff aligned by {}: pass it with `--align {}`",
+            cursor.alignment,
+            cursor.alignment
+        ),
         Some(cursor) => cursor.clone(),
         None => DiffCursor {
+            alignment,
             position: 0,
             common: 0,
             a: seek(reads, a, None).await?,
@@ -964,8 +1047,8 @@ async fn diff_page(
     if cursor.position.checked_add(count).is_none() {
         bail!("Invalid diff cursor: {cursor}");
     }
-    let a_page = read_operand(reads, a, cursor.a.clone(), count).await?;
-    let b_page = read_operand(reads, b, cursor.b.clone(), count).await?;
+    let a_page = read_operand(reads, a, alignment, cursor.a.clone(), count).await?;
+    let b_page = read_operand(reads, b, alignment, cursor.b.clone(), count).await?;
     Ok(align(cursor, a_page, b_page))
 }
 

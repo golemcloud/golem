@@ -1705,7 +1705,7 @@ pub mod worker {
         PostDeployArgs, StreamArgs,
     };
     use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode, RawAgentId};
-    use crate::oplog_diff::DiffCursor;
+    use crate::oplog_diff::{DiffAlignment, DiffCursor};
     use clap::{Subcommand, ValueEnum};
     use golem_common::model::IdempotencyKey;
     use golem_common::model::agent::AgentConfigEntryDto;
@@ -2077,20 +2077,23 @@ pub mod worker {
         },
         /// Shows one page of the diff of two agents: their oplogs aligned item by item from the
         /// start, the length of their common part, and the items from the first position at
-        /// which they part, as pairs. An item is a host call, from its `Start` to its `End`, or
-        /// one other oplog entry; positions count items. Two items are the same when their kind,
-        /// host function, request and result are the same; their indexes, timestamps and IDs do
-        /// not count. A page reads one oplog page of each agent, and at most one more to find the
-        /// end of an open call, so a page with a cursor can have no pairs while the common part
-        /// goes on or a call stays open.
+        /// which they part, as pairs. Positions count items. Aligned by call (the default), an
+        /// item is a host call, from its `Start` to its `End`, or one other oplog entry. Aligned
+        /// by entry, each oplog entry is an item. Two items are the same when their kind, host
+        /// function, request and result are the same; their indexes, timestamps and IDs do not
+        /// count. A page reads one oplog page of each agent, and, aligned by call, at most one
+        /// more to find the end of an open call, so a page with a cursor can have no pairs while
+        /// the common part goes on or a call stays open.
         #[command(after_help = crate::command_examples::AGENT_DIFF)]
         Diff {
             #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
             a: RawAgentId,
             #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
             b: RawAgentId,
+            #[arg(long, value_enum, default_value_t, help = crate::command_glossary::DIFF_ALIGN)]
+            align: DiffAlignment,
             /// The `cursor` of the previous page: reads the page after it. Pass it back
-            /// unchanged, with the same agents.
+            /// unchanged, with the same agents and the same `--align`.
             #[arg(long)]
             cursor: Option<DiffCursor>,
         },
@@ -2875,7 +2878,7 @@ pub mod config {
 
 pub mod invocation {
     use crate::model::agent::RawAgentId;
-    use crate::oplog_diff::DiffCursor;
+    use crate::oplog_diff::{DiffAlignment, DiffCursor};
     use clap::{Args, Subcommand, ValueEnum};
     use jiff::Timestamp;
 
@@ -2970,11 +2973,13 @@ pub mod invocation {
         /// Shows one page of the diff of two invocations: the items of each invocation, as
         /// `invocation timeline` attributes them, aligned item by item from the first, with the
         /// length of their common part and the items from the first position at which they
-        /// part, as pairs. An item is a host call, from its `Start` to its `End`, or one other
-        /// oplog entry; positions count items. Two items are the same when their kind, host
-        /// function, request and result are the same. A page reads one oplog page of each
-        /// invocation's agent, and at most one more to find the end of an open call, so a page
-        /// with a cursor can have no pairs while the common part goes on or a call stays open.
+        /// part, as pairs. Positions count items. Aligned by call (the default), an item is a
+        /// host call, from its `Start` to its `End`, or one other oplog entry. Aligned by entry,
+        /// each oplog entry is an item. Two items are the same when their kind, host function,
+        /// request and result are the same. A page reads one oplog page of each invocation's
+        /// agent, and, aligned by call, at most one more to find the end of an open call, so a
+        /// page with a cursor can have no pairs while the common part goes on or a call stays
+        /// open.
         /// Until it finds the first entry of an invocation, a page also searches the oplog of its
         /// agent for the invocation ID: at most twice on the first page, and once on a later page.
         /// A page also reads, one entry at a time, each owner of a call that is not on its oplog
@@ -2987,8 +2992,10 @@ pub mod invocation {
             a: String,
             /// The second invocation ID, `<agent ID>.<UUID>`.
             b: String,
+            #[arg(long, value_enum, default_value_t, help = crate::command_glossary::DIFF_ALIGN)]
+            align: DiffAlignment,
             /// The `cursor` of the previous page: reads the page after it. Pass it back
-            /// unchanged, with the same invocations.
+            /// unchanged, with the same invocations and the same `--align`.
             #[arg(long)]
             cursor: Option<DiffCursor>,
         },

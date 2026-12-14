@@ -481,3 +481,10 @@ Concepts:
     Pass `-Y`/`--yes` to auto-confirm destructive prompts and
     `-F json`/`--format json` (or `pretty-json`, `yaml`, `pretty-yaml`, `toon`)
     to get machine-readable output. Both are global flags.";
+
+// ── --align of a diff ─────────────────────────────────────────────────────────
+
+pub const DIFF_ALIGN: &str = "How the diff aligns the two oplogs, and so what `common` and `position` count.
+`call` (the default) counts items: a host call, from its `Start` to the `End` or `Cancelled` that ends it, is one item, and the completion hints and stream frames of a call do not count. It answers which operation first had another request or result. It does not show that the guest saw the same execution: the delivery of the results of two calls in another order does not make a pair, and replay keeps the delivery order, so a guest that waits for the first result can take another branch.
+`entry` counts oplog entries: every entry is an item in oplog order, also an `End`, a `Cancelled`, a delivery of a completion and a frame of a request body. It answers where the recorded histories first differ. It also reports orders that differ only in recording, such as an `End` before or after the delivery of another call's completion, so two runs that did the same can part.
+A cursor goes on only with the alignment that made it.";

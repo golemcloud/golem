@@ -15,12 +15,14 @@
 use crate::log::logln;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::*;
-use crate::oplog_diff::{DiffEntry, DiffPage, DiffPair};
+use crate::oplog_diff::{DiffAlignment, DiffEntry, DiffPage, DiffPair};
 use serde::Serialize;
 
 /// One page of a diff, as `agent diff` and `invocation diff` print it.
 #[derive(Debug, Clone, Serialize)]
 pub struct DiffPageView {
+    /// How the diff aligns the operands: what `common` and `position` count.
+    pub alignment: DiffAlignment,
     pub common: u64,
     pub pairs: Vec<DiffPair>,
     /// The cursor of the next page, when an operand has items after this page.
@@ -31,6 +33,7 @@ pub struct DiffPageView {
 impl From<DiffPage> for DiffPageView {
     fn from(page: DiffPage) -> Self {
         Self {
+            alignment: page.alignment,
             common: page.common,
             pairs: page.pairs,
             cursor: page.cursor.map(|cursor| cursor.to_string()),
@@ -40,8 +43,12 @@ impl From<DiffPage> for DiffPageView {
 
 impl TextOutput for DiffPageView {
     fn log(&self) {
+        let unit = match self.alignment {
+            DiffAlignment::Entry => "entries",
+            DiffAlignment::Call => "items",
+        };
         logln(format!(
-            "Common part: {} items",
+            "Common part: {} {unit}",
             format_message_highlight(&self.common)
         ));
         if !self.pairs.is_empty() {

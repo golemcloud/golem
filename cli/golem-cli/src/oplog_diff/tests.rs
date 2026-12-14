@@ -28,7 +28,7 @@ use golem_common::model::oplog::payload::types::{
 use golem_common::model::oplog::public_oplog_entry::*;
 use golem_common::model::oplog::{
     AgentInvocationOutputParameters, AgentMethodInvocationParameters, DurableInvocationId,
-    PublicAgentInvocation, PublicAgentInvocationResult, PublicDurableFunctionType,
+    HostStreamKind, PublicAgentInvocation, PublicAgentInvocationResult, PublicDurableFunctionType,
 };
 use golem_common::schema::IntoTypedSchemaValue;
 use golem_common::schema::validation::validate_value;
@@ -519,6 +519,7 @@ async fn diff_of(
         resolved_from: None,
     };
     let cursor = DiffCursor {
+        alignment: DiffAlignment::Call,
         position: 0,
         common: 0,
         a: start(),
@@ -804,6 +805,7 @@ async fn pages_of_any_size_give_the_diff_of_the_whole_oplogs() {
 #[test]
 fn a_cursor_reads_back_as_itself() {
     let cursor = DiffCursor {
+        alignment: DiffAlignment::Call,
         position: 41,
         common: 40,
         a: OperandPosition::At {
@@ -822,6 +824,7 @@ fn a_cursor_reads_back_as_itself() {
         },
     };
     let seeking = DiffCursor {
+        alignment: DiffAlignment::Entry,
         position: 0,
         common: 0,
         a: OperandPosition::Seeking(OplogCursor {
@@ -836,19 +839,24 @@ fn a_cursor_reads_back_as_itself() {
         },
     };
 
-    assert_eq!(cursor.to_string(), "41.40.c101-2-.c205-0-.n.f7.n.9");
-    assert_eq!(seeking.to_string(), "0.0.s5-0-0123456789abcdef.n.n.r.n.n");
+    assert_eq!(cursor.to_string(), "call.41.40.c101-2-.c205-0-.n.f7.n.9");
+    assert_eq!(
+        seeking.to_string(),
+        "entry.0.0.s5-0-0123456789abcdef.n.n.r.n.n"
+    );
     for cursor in [cursor, seeking] {
         assert_eq!(DiffCursor::from_str(&cursor.to_string()), Ok(cursor));
     }
     for invalid in [
         "",
-        "1.1.r.n.n.r.n",
-        "1.2.r.n.n.r.n.n",
-        "1.1.x.n.n.r.n.n",
-        "1.1.r.x.n.r.n.n",
-        "1.1.r.n.a.r.n.n",
-        "1.1.s5-0-.c3-0-.n.r.n.n",
+        "1.1.r.n.n.r.n.n",
+        "byte.1.1.r.n.n.r.n.n",
+        "call.1.1.r.n.n.r.n",
+        "call.1.2.r.n.n.r.n.n",
+        "call.1.1.x.n.n.r.n.n",
+        "call.1.1.r.x.n.r.n.n",
+        "call.1.1.r.n.a.r.n.n",
+        "call.1.1.s5-0-.c3-0-.n.r.n.n",
     ] {
         assert!(DiffCursor::from_str(invalid).is_err(), "{invalid}");
     }
@@ -1006,6 +1014,18 @@ async fn follow(
     oplogs: &mut FakeOplogs,
     a: &DiffOperand,
     b: &DiffOperand,
+    counts: impl FnMut(usize) -> u64,
+    between: impl FnMut(usize, &mut FakeOplogs),
+) -> anyhow::Result<Vec<ReadPage>> {
+    follow_aligned(oplogs, DiffAlignment::Call, a, b, counts, between).await
+}
+
+/// The pages of the diff of `a` and `b` aligned by `alignment`, as [`follow`] reads them.
+async fn follow_aligned(
+    oplogs: &mut FakeOplogs,
+    alignment: DiffAlignment,
+    a: &DiffOperand,
+    b: &DiffOperand,
     mut counts: impl FnMut(usize) -> u64,
     mut between: impl FnMut(usize, &mut FakeOplogs),
 ) -> anyhow::Result<Vec<ReadPage>> {
@@ -1014,7 +1034,15 @@ async fn follow(
     loop {
         assert!(pages.len() < 1000, "the diff does not end");
         oplogs.read = 0;
-        let page = diff_page(oplogs, a, b, cursor.as_ref(), counts(pages.len())).await?;
+        let page = diff_page(
+            oplogs,
+            a,
+            b,
+            alignment,
+            cursor.as_ref(),
+            counts(pages.len()),
+        )
+        .await?;
         let next = page.cursor.clone();
         pages.push(ReadPage {
             page,
@@ -1029,6 +1057,206 @@ async fn follow(
             }
             None => return Ok(pages),
         }
+    }
+}
+
+/// An item of a diff aligned by entry: the entry at `index` of `kind`, with `request` and
+/// `result`.
+fn marker(index: u64, kind: &str, request: Option<&str>, result: Option<&str>) -> DiffEntry {
+    DiffEntry {
+        function: None,
+        ..entry(index, kind, "", request, result)
+    }
+}
+
+/// A frame of the request body of the send that started at `start`, with `payload`.
+fn frame(index: u64, start: u64, payload: &str) -> (OplogIndex, PublicOplogEntry) {
+    let entry = PublicOplogEntry::HostStreamFrame(HostStreamFrameParams {
+        timestamp: Timestamp::from(index * 1000),
+        parent_start_index: at(start),
+        kind: HostStreamKind::P3HttpRequestBody,
+        payload: text_value(payload),
+    });
+    (at(index), entry)
+}
+
+/// The diff of the agents with `a` and `b` aligned by `alignment`, at every page size from 1
+/// to 8: the same at each size, with the pages of each size. A page aligned by entry reads one
+/// oplog page of each agent and no look-ahead.
+async fn paged_aligned(
+    alignment: DiffAlignment,
+    a: &[(OplogIndex, PublicOplogEntry)],
+    b: &[(OplogIndex, PublicOplogEntry)],
+) -> (DiffAlignment, u64, Vec<DiffPair>) {
+    let oplog = |entries: &[(OplogIndex, PublicOplogEntry)]| {
+        entries.iter().map(|(_, entry)| entry.clone()).collect()
+    };
+    let mut results = Vec::new();
+    for count in 1..=8 {
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog(a)), (2, oplog(b))]);
+        let pages = follow_aligned(
+            &mut oplogs,
+            alignment,
+            &agent_operand(1),
+            &agent_operand(2),
+            |_| count,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        for page in &pages {
+            assert_eq!(page.page.alignment, alignment);
+            if alignment == DiffAlignment::Entry {
+                assert!(
+                    page.read <= 2 * count as usize,
+                    "a page reads one oplog page of each agent, but read {}",
+                    page.read
+                );
+            }
+        }
+        let (common, pairs) = result(&pages);
+        results.push((alignment, common, pairs));
+    }
+    for other in &results[1..] {
+        assert_eq!(other, &results[0], "pages of another size");
+    }
+    results.remove(0)
+}
+
+/// Aligned by entry, each oplog entry is an item, also the entries that end or continue a
+/// call: an `End` or `Cancelled` with the result of its call, the delivery of a completion, and
+/// a frame of a request body with its payload. Two runs that did the same, whose calls end in
+/// another order, part at the first end that differs, where the alignment by call has no pairs.
+#[test]
+async fn aligned_by_entry_each_entry_is_an_item() {
+    let send = "http::client::send";
+    let a = vec![
+        started(1, 0xa, "input"),
+        start(2, send, "1", Some(1)),
+        start(3, send, "2", Some(1)),
+        frame(4, 3, "body"),
+        end(5, 2, "200"),
+        delivered(6, 2),
+        end(7, 3, "201"),
+    ];
+    let b = vec![
+        started(1, 0xb, "input"),
+        start(2, send, "1", Some(1)),
+        start(3, send, "2", Some(1)),
+        frame(4, 3, "body"),
+        end(5, 3, "201"),
+        end(6, 2, "200"),
+        delivered(7, 2),
+    ];
+
+    assert_eq!(
+        paged_aligned(DiffAlignment::Call, &a, &b).await,
+        (DiffAlignment::Call, 3, vec![])
+    );
+    assert_eq!(
+        paged_aligned(DiffAlignment::Entry, &a, &b).await,
+        (
+            DiffAlignment::Entry,
+            4,
+            vec![
+                DiffPair {
+                    position: 5,
+                    a: Some(marker(5, "End", None, Some("200"))),
+                    b: Some(marker(5, "End", None, Some("201"))),
+                },
+                DiffPair {
+                    position: 6,
+                    a: Some(marker(6, "CompletionDelivered", None, None)),
+                    b: Some(marker(6, "End", None, Some("200"))),
+                },
+                DiffPair {
+                    position: 7,
+                    a: Some(marker(7, "End", None, Some("201"))),
+                    b: Some(marker(7, "CompletionDelivered", None, None)),
+                },
+            ]
+        )
+    );
+}
+
+/// Aligned by entry, two frames of a request body with other payloads differ, and a call that
+/// is cancelled differs from one that ends.
+#[test]
+async fn aligned_by_entry_frames_and_ends_compare_by_payload_and_kind() {
+    let send = "http::client::send";
+    let run = |payload: &str, cancel: bool| {
+        vec![
+            start(1, send, "r", None),
+            frame(2, 1, payload),
+            if cancel {
+                cancelled(3, 1, "200")
+            } else {
+                end(3, 1, "200")
+            },
+        ]
+    };
+
+    assert_eq!(
+        paged_aligned(DiffAlignment::Entry, &run("abc", false), &run("abd", false)).await,
+        (
+            DiffAlignment::Entry,
+            1,
+            vec![
+                DiffPair {
+                    position: 2,
+                    a: Some(marker(2, "HostStreamFrame", Some("abc"), None)),
+                    b: Some(marker(2, "HostStreamFrame", Some("abd"), None)),
+                },
+                DiffPair {
+                    position: 3,
+                    a: Some(marker(3, "End", None, Some("200"))),
+                    b: Some(marker(3, "End", None, Some("200"))),
+                },
+            ]
+        )
+    );
+    assert_eq!(
+        paged_aligned(DiffAlignment::Entry, &run("abc", false), &run("abc", true)).await,
+        (
+            DiffAlignment::Entry,
+            2,
+            vec![DiffPair {
+                position: 3,
+                a: Some(marker(3, "End", None, Some("200"))),
+                b: Some(marker(3, "Cancelled", None, Some("200"))),
+            }]
+        )
+    );
+}
+
+/// A cursor goes on only with the alignment that made it: a cursor of a diff aligned by entry
+/// is refused by a diff aligned by call, and the other way round, before any read.
+#[test]
+async fn a_cursor_of_one_alignment_is_refused_by_the_other() {
+    let oplog = items(&["x", "y", "z"]);
+    for (made, used) in [
+        (DiffAlignment::Entry, DiffAlignment::Call),
+        (DiffAlignment::Call, DiffAlignment::Entry),
+    ] {
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
+        let (a, b) = (agent_operand(1), agent_operand(2));
+        let first = diff_page(&mut oplogs, &a, &b, made, None, 1).await.unwrap();
+        let cursor = first.cursor.expect("the agents have items after the page");
+        assert!(
+            cursor.to_string().starts_with(&format!("{made}.")),
+            "{cursor}"
+        );
+        oplogs.read = 0;
+
+        let error = diff_page(&mut oplogs, &a, &b, used, Some(&cursor), 1)
+            .await
+            .expect_err("a cursor of another alignment");
+
+        assert!(
+            error.to_string().contains(&format!("--align {made}")),
+            "{error}"
+        );
+        assert_eq!(oplogs.read, 0, "the diff reads nothing");
     }
 }
 
@@ -1207,7 +1435,7 @@ async fn a_diff_page_of_no_entries_is_refused() {
     let send = "http::client::send";
     let oplog = vec![item(0xa, "x"), start(2, send, "r", None).1, item(0xa, "y")];
     let late = DiffCursor::from_str(&format!(
-        "{}.0.r.c{}.n.r.c{}.n",
+        "call.{}.0.r.c{}.n.r.c{}.n",
         u64::MAX,
         cursor_at(2),
         cursor_at(2)
@@ -1216,9 +1444,16 @@ async fn a_diff_page_of_no_entries_is_refused() {
     for cursor in [None, Some(&late)] {
         let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
 
-        let error = diff_page(&mut oplogs, &agent_operand(1), &agent_operand(2), cursor, 0)
-            .await
-            .expect_err("a page of no entries");
+        let error = diff_page(
+            &mut oplogs,
+            &agent_operand(1),
+            &agent_operand(2),
+            DiffAlignment::Call,
+            cursor,
+            0,
+        )
+        .await
+        .expect_err("a page of no entries");
 
         assert!(error.to_string().contains("page size"), "{error}");
     }
@@ -1232,12 +1467,13 @@ async fn a_cursor_whose_position_would_overflow_is_invalid() {
     let oplog = items(&["x"]);
     for (position, count) in [(u64::MAX, 1), (u64::MAX - 1, 2)] {
         let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
-        let cursor = DiffCursor::from_str(&format!("{position}.0.r.n.n.r.n.n")).unwrap();
+        let cursor = DiffCursor::from_str(&format!("call.{position}.0.r.n.n.r.n.n")).unwrap();
 
         let error = diff_page(
             &mut oplogs,
             &agent_operand(1),
             &agent_operand(2),
+            DiffAlignment::Call,
             Some(&cursor),
             count,
         )

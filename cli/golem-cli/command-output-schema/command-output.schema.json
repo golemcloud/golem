@@ -2111,12 +2111,17 @@
     },
     "agent.diff": {
       "type": "object",
-      "description": "One page of the diff of two agents, emitted by `golem agent diff`: the length of the common part of their oplogs, aligned item by item from the start, and the items from the first position at which they part, as pairs. An item is a host call, from its `Start` to the `End` or `Cancelled` that ends it, or one other oplog entry. Positions count items, not oplog entries: the worker records the delivery of a completion and the ends of concurrent calls in an order that the guest does not decide, so the diff does not align entry by entry. A page reads one oplog page of each agent, and at most one more oplog page of each to find the end of an open call, so a page can have no pairs and still have a cursor while the common part goes on, or while a call stays open.",
+      "description": "One page of the diff of two agents, emitted by `golem agent diff`: the length of the common part of their oplogs, aligned item by item from the start, and the items from the first position at which they part, as pairs. `alignment` names what an item is. Aligned by call (the default), an item is a host call, from its `Start` to the `End` or `Cancelled` that ends it, or one other oplog entry, and positions count calls and other entries: the worker records the delivery of a completion and the ends of concurrent calls in an order that the guest does not decide. Aligned by call, the diff does not show that the guest saw the same execution: the delivery of the results of two calls in another order does not make a pair, and replay keeps the delivery order, so a guest that waits for the first result can take another branch. Aligned by entry, every oplog entry is an item, also an `End`, a `Cancelled`, a delivery of a completion and a frame of a request body, and the diff also reports orders that differ only in recording, such as an `End` before or after the delivery of another call's completion. A page reads one oplog page of each agent, and, aligned by call, at most one more oplog page of each to find the end of an open call, so a page can have no pairs and still have a cursor while the common part goes on, or while a call stays open.",
       "x-golem-output-mode": "single",
       "x-golem-command": "agent diff",
-      "required": ["$type", "common", "pairs"],
+      "required": ["$type", "alignment", "common", "pairs"],
       "properties": {
         "$type": { "const": "agent.diff" },
+        "alignment": {
+          "type": "string",
+          "enum": ["entry", "call"],
+          "description": "How the diff aligns the operands, as `--align` selects it, and so what `common` and `position` count: oplog entries (`entry`), or calls and the other entries (`call`)."
+        },
         "common": {
           "type": "integer",
           "minimum": 0,
@@ -2125,19 +2130,24 @@
         "pairs": { "type": "array", "items": { "$ref": "#/definitions/DiffPair" } },
         "cursor": {
           "type": "string",
-          "description": "The cursor of the next page, present when an agent has items after this page. Pass it back unchanged as `--cursor`, with the same agents."
+          "description": "The cursor of the next page, present when an agent has items after this page. Pass it back unchanged as `--cursor`, with the same agents and the same `--align`; a cursor of the other alignment is refused."
         }
       },
       "additionalProperties": false
     },
     "invocation.diff": {
       "type": "object",
-      "description": "One page of the diff of two invocations, emitted by `golem invocation diff`: the length of the common part of their items, aligned item by item from the first, and the items from the first position at which they part, as pairs. An item is a host call, from its `Start` to the `End` or `Cancelled` that ends it, or one other oplog entry. Positions count items, not oplog entries: the worker records the delivery of a completion and the ends of concurrent calls in an order that the guest does not decide, so the diff does not align entry by entry. A page reads one oplog page of each invocation's agent, and at most one more oplog page of each to find the end of an open call, so a page can have no pairs and still have a cursor while the common part goes on, or while a call stays open. Until it finds the first entry of an invocation, a page also searches the oplog of its agent for the invocation ID: at most twice on the first page, and once on a later page. A page also reads, one entry at a time, each owner of a call that is not on its oplog page, up to the start of the invocation.",
+      "description": "One page of the diff of two invocations, emitted by `golem invocation diff`: the length of the common part of their items, aligned item by item from the first, and the items from the first position at which they part, as pairs. `alignment` names what an item is. Aligned by call (the default), an item is a host call, from its `Start` to the `End` or `Cancelled` that ends it, or one other oplog entry, and positions count calls and other entries: the worker records the delivery of a completion and the ends of concurrent calls in an order that the guest does not decide. Aligned by call, the diff does not show that the guest saw the same execution: the delivery of the results of two calls in another order does not make a pair, and replay keeps the delivery order, so a guest that waits for the first result can take another branch. Aligned by entry, every oplog entry is an item, also an `End`, a `Cancelled`, a delivery of a completion and a frame of a request body, and the diff also reports orders that differ only in recording, such as an `End` before or after the delivery of another call's completion. A page reads one oplog page of each invocation's agent, and, aligned by call, at most one more oplog page of each to find the end of an open call, so a page can have no pairs and still have a cursor while the common part goes on, or while a call stays open. Until it finds the first entry of an invocation, a page also searches the oplog of its agent for the invocation ID: at most twice on the first page, and once on a later page. A page also reads, one entry at a time, each owner of a call that is not on its oplog page, up to the start of the invocation.",
       "x-golem-output-mode": "single",
       "x-golem-command": "invocation diff",
-      "required": ["$type", "common", "pairs"],
+      "required": ["$type", "alignment", "common", "pairs"],
       "properties": {
         "$type": { "const": "invocation.diff" },
+        "alignment": {
+          "type": "string",
+          "enum": ["entry", "call"],
+          "description": "How the diff aligns the operands, as `--align` selects it, and so what `common` and `position` count: oplog entries (`entry`), or calls and the other entries (`call`)."
+        },
         "common": {
           "type": "integer",
           "minimum": 0,
@@ -2146,7 +2156,7 @@
         "pairs": { "type": "array", "items": { "$ref": "#/definitions/DiffPair" } },
         "cursor": {
           "type": "string",
-          "description": "The cursor of the next page, present when an invocation has items after this page. Pass it back unchanged as `--cursor`, with the same invocations."
+          "description": "The cursor of the next page, present when an invocation has items after this page. Pass it back unchanged as `--cursor`, with the same invocations and the same `--align`; a cursor of the other alignment is refused."
         }
       },
       "additionalProperties": false
@@ -2159,7 +2169,7 @@
         "position": {
           "type": "integer",
           "minimum": 1,
-          "description": "The position, counted in items from 1 at the first item of each operand."
+          "description": "The position, counted in items from 1 at the first item of each operand, in the unit that `alignment` names."
         },
         "a": {
           "oneOf": [{ "$ref": "#/definitions/DiffEntry" }, { "type": "null" }],
@@ -2174,7 +2184,7 @@
     },
     "DiffEntry": {
       "type": "object",
-      "description": "What a diff compares of an item, a host call or one other oplog entry: its kind, host function, request and result. Two items are the same when these are the same. The completion hints and host stream frames of a call do not count.",
+      "description": "What a diff compares of an item: its kind, host function, request and result. Two items are the same when these are the same. Aligned by call, an item is a host call or one other oplog entry, and the completion hints and host stream frames of a call do not count. Aligned by entry, an item is one oplog entry.",
       "required": ["oplogIndex", "kind"],
       "properties": {
         "oplogIndex": {
@@ -2189,7 +2199,7 @@
         },
         "kind": {
           "type": "string",
-          "description": "The type of the oplog entry, as the `type` field of `agent.oplog` spells it. The kind of a call is the kind of the entry that ends it, or `Start` while it is open."
+          "description": "The type of the oplog entry, as the `type` field of `agent.oplog` spells it. Aligned by call, the kind of a call is the kind of the entry that ends it, or `Start` while it is open."
         },
         "function": {
           "type": "string",
@@ -2197,7 +2207,7 @@
         },
         "request": {
           "$ref": "#/definitions/TypedSchemaValue",
-          "description": "The request of a host call, or the input of an invocation."
+          "description": "The request of a host call, the input of an invocation, or, aligned by entry, the payload of a frame of a request body."
         },
         "result": {
           "oneOf": [
@@ -2205,7 +2215,7 @@
             { "$ref": "#/definitions/PublicAgentInvocationResult" },
             { "type": "string" }
           ],
-          "description": "The result of a host call or of an invocation, the error of a failure, or what a recorded read or log line holds."
+          "description": "The result of a host call or of an invocation, the error of a failure, or what a recorded read or log line holds. Aligned by entry, an `End` or `Cancelled` holds the result of its call."
         }
       },
       "additionalProperties": false
