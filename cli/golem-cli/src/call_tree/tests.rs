@@ -1854,7 +1854,7 @@ async fn a_terminal_over_the_entry_limit_does_not_leave_a_closed_node_partial() 
 /// A page omits an entry that is larger than the inline limit of the server, also a small one.
 /// The walk reads an omitted settlement, and only the settlement of the invocation closes a node
 /// whose terminal awaits it. A settlement that the walk cannot read is no call, so it does not
-/// leave the node partial.
+/// leave the node partial. Before the terminal, the walk does not read an omitted settlement.
 #[test]
 async fn an_omitted_settlement_closes_its_invocation_only() {
     type Terminal = fn(&mut Oplog, Uuid, bool) -> u64;
@@ -1867,13 +1867,17 @@ async fn an_omitted_settlement_closes_its_invocation_only() {
             let invocation = Uuid::from_u128(0x10);
             let other = Uuid::from_u128(0x11);
             let large = Uuid::from_u128(0x12);
+            let early = Uuid::from_u128(0x13);
             let mut oplog = Oplog::new(root_agent);
             let started = oplog.started(invocation, "run");
             oplog.started(other, "ping");
             oplog.started(large, "pong");
+            oplog.started(early, "peek");
+            let early_settled = oplog.settled(early);
             let terminal_index = terminal(&mut oplog, invocation, true);
             oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
             let mut omitted = HashMap::from([
+                (early_settled, 10),
                 (terminal_index, 10),
                 (oplog.settled(other), 10),
                 (oplog.settled(large), ENTRY_LIMIT + 1),
@@ -1911,6 +1915,11 @@ async fn an_omitted_settlement_closes_its_invocation_only() {
                     .map(|child| (child.agent_id, child.state))
                     .collect::<Vec<_>>(),
                 vec![(billing, CallTreeNodeState::Read)]
+            );
+            let reads = server.entry_reads.lock().unwrap().clone();
+            assert!(
+                !reads.contains(&(root_agent.0, early_settled)),
+                "{kind} terminal, settled: {settled}: the settlement before the terminal is not read: {reads:?}"
             );
         }
     }
