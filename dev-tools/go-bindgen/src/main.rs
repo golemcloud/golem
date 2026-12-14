@@ -12,17 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::{env, fs};
 use wit_bindgen_core::{Files, wit_parser::Resolve};
 
+const USAGE: &str = "usage: go-bindgen <wit> <output> | go-bindgen stamp <sdk> <output> | go-bindgen check <sdk> <output>";
+
 fn main() -> Result<()> {
-    let mut args = env::args_os().skip(1);
-    let wit = args.next().context("usage: go-bindgen <wit> <output>")?;
-    let output = args.next().context("usage: go-bindgen <wit> <output>")?;
-    ensure!(args.next().is_none(), "usage: go-bindgen <wit> <output>");
-    generate(Path::new(&wit), Path::new(&output))
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [command, sdk, output] if command == "stamp" => fs::write(
+            Path::new(output).join(".wit-inputs"),
+            binding_inputs(Path::new(sdk), Path::new(output))?,
+        )
+        .context("writing the binding inputs record"),
+        // Stale bindings are an expected status for the generation task, not an error:
+        // exit 1 without anyhow's "Error:" prefix so a successful regeneration is not misleading.
+        [command, sdk, output] if command == "check" => {
+            let recorded = fs::read_to_string(Path::new(output).join(".wit-inputs")).ok();
+            let has_bindings = recorded
+                .as_ref()
+                .is_some_and(|record| record.lines().any(|line| line.contains("  internal/wit/")));
+            if !has_bindings || recorded != Some(binding_inputs(Path::new(sdk), Path::new(output))?)
+            {
+                eprintln!(
+                    "The bindings in {} are missing or stale",
+                    Path::new(output).display()
+                );
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        [wit, output] => generate(Path::new(wit), Path::new(output)),
+        _ => bail!(USAGE),
+    }
 }
 
 fn generate(wit: &Path, output: &Path) -> Result<()> {
@@ -55,6 +80,69 @@ fn generate(wit: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The generator sources, relative to the SDK module directory (`sdks/go/golem`), with the
+/// file name suffix that selects files under a directory.
+const GENERATOR_INPUTS: [(&str, &str); 6] = [
+    ("../../../dev-tools/Cargo.lock", ""),
+    ("../../../dev-tools/go-bindgen/Cargo.lock", ""),
+    ("../../../dev-tools/go-bindgen/Cargo.toml", ""),
+    ("../../../dev-tools/go-bindgen/src", ".rs"),
+    ("../../../dev-tools/go-bindgen-fixup/Cargo.toml", ""),
+    ("../../../dev-tools/go-bindgen-fixup/src", ".rs"),
+];
+
+/// Records the SHA-256 of the WIT, generator sources, and generated files in `sha256sum`
+/// format, sorted by SDK-relative path. Outputs always use `internal/wit/` paths so a
+/// generation into another directory produces the same record. The record itself is excluded.
+/// golem-cli recomputes the `wit/` lines and checks the other listed files.
+fn binding_inputs(sdk: &Path, output: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    for (path, suffix) in [("wit", ".wit")].into_iter().chain(GENERATOR_INPUTS) {
+        collect(sdk, path, suffix, &mut files)?;
+    }
+    let mut generated = Vec::new();
+    collect(output, ".", "", &mut generated)?;
+    files.extend(generated.into_iter().filter_map(|(path, contents)| {
+        let path = path.strip_prefix("./")?;
+        (path != ".wit-inputs").then(|| (format!("internal/wit/{path}"), contents))
+    }));
+    files.sort();
+    Ok(files
+        .into_iter()
+        .map(|(path, contents)| format!("{:x}  {path}\n", Sha256::digest(contents)))
+        .collect())
+}
+
+/// Adds the file at `path` under `base`, or, for a directory, every file below it whose name
+/// ends with `suffix`. Symbolic links are followed, as the WIT parser follows them.
+fn collect(
+    base: &Path,
+    path: &str,
+    suffix: &str,
+    files: &mut Vec<(String, Vec<u8>)>,
+) -> Result<()> {
+    let full = base.join(path);
+    if !fs::metadata(&full)
+        .with_context(|| format!("reading {}", full.display()))?
+        .is_dir()
+    {
+        let contents = fs::read(&full).with_context(|| format!("reading {}", full.display()))?;
+        files.push((path.to_string(), contents));
+        return Ok(());
+    }
+    for entry in fs::read_dir(&full).with_context(|| format!("reading {}", full.display()))? {
+        let name = entry?.file_name();
+        let name = name
+            .to_str()
+            .with_context(|| format!("non-UTF-8 path in {}", full.display()))?;
+        let child = format!("{path}/{name}");
+        if name.ends_with(suffix) || fs::metadata(base.join(&child))?.is_dir() {
+            collect(base, &child, suffix, files)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,16 +160,61 @@ mod tests {
         );
     }
 
+    // golem-cli's stale-binding check expects the same record for the same tree.
+    #[test]
+    fn binding_inputs_lists_sorted_wit_and_generator_hashes() {
+        let root = env::temp_dir().join(format!("golem-go-bindgen-inputs-{}", std::process::id()));
+        let sdk = root.join("sdks/go/golem");
+        for (path, contents) in [
+            ("sdks/go/golem/wit/main.wit", "m"),
+            ("sdks/go/golem/wit/deps/b/x.wit", "x"),
+            ("sdks/go/golem/wit/deps.toml", "ignored"),
+            ("output/package/wit_bindings.go", "g"),
+            ("output/package/empty.s", "x"),
+            ("output/.wit-inputs", "ignored"),
+            ("dev-tools/Cargo.lock", "g"),
+            ("dev-tools/go-bindgen/Cargo.lock", "g"),
+            ("dev-tools/go-bindgen/Cargo.toml", "g"),
+            ("dev-tools/go-bindgen/src/main.rs", "g"),
+            ("dev-tools/go-bindgen/src/notes.txt", "ignored"),
+            ("dev-tools/go-bindgen-fixup/Cargo.toml", "g"),
+            ("dev-tools/go-bindgen-fixup/src/lib.rs", "g"),
+            ("dev-tools/dir-mirror/src/main.rs", "ignored"),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let g = "cd0aa9856147b6c5b4ff2b7dfee5da20aa38253099ef1b4a64aced233c9afe29";
+        assert_eq!(
+            binding_inputs(&sdk, &root.join("output")).unwrap(),
+            format!(
+                "{g}  ../../../dev-tools/Cargo.lock\n\
+                 {g}  ../../../dev-tools/go-bindgen-fixup/Cargo.toml\n\
+                 {g}  ../../../dev-tools/go-bindgen-fixup/src/lib.rs\n\
+                 {g}  ../../../dev-tools/go-bindgen/Cargo.lock\n\
+                 {g}  ../../../dev-tools/go-bindgen/Cargo.toml\n\
+                 {g}  ../../../dev-tools/go-bindgen/src/main.rs\n\
+                 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  internal/wit/package/empty.s\n\
+                 {g}  internal/wit/package/wit_bindings.go\n\
+                 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  wit/deps/b/x.wit\n\
+                 62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a  wit/main.wit\n"
+            )
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn regenerates_bindings_without_touching_exports() {
         let root = env::temp_dir().join(format!("golem-go-bindgen-{}", std::process::id()));
-        let wit = root.join("test.wit");
+        let wit = root.join("wit-src");
         let output = root.join("wit");
         let exports = root.join("exports");
         fs::create_dir_all(&exports).unwrap();
+        fs::create_dir_all(&wit).unwrap();
         fs::write(exports.join("exports.go"), "hand-written exports").unwrap();
         fs::write(
-            &wit,
+            wit.join("test.wit"),
             "package test:bindings; interface api { record item { label: string, value: u32 } echo: func(values: list<item>) -> list<item>; } world test { import api; export api; }",
         )
         .unwrap();

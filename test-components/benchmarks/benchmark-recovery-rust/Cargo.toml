@@ -1,0 +1,10 @@
+[package]
+name = "benchmark_recovery_rust"
+version = "0.0.1"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+golem-rust = { workspace = true, features = ["export_load_snapshot", "export_save_snapshot"] }

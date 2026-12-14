@@ -462,6 +462,7 @@ impl ReattachingSession {
             stderr: false,
             fresh_owner: false,
             expected_deployment_revision: None,
+            env_overlay: Default::default(),
         };
         let start = InvocationStartBuilder::for_tool(component, tool, AuthCtx::System)
             .target(id_target(&OwnedAgentId::new(

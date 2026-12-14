@@ -24,7 +24,7 @@ use golem_common::config::DbSqliteConfig;
 use golem_common::metrics::db::record_db_serialized_size;
 use golem_common::model::ShardEpoch;
 use golem_service_base::db::sqlite::{SqliteLabelledTransaction, SqlitePool};
-use golem_service_base::db::{Pool, PoolApi};
+use golem_service_base::db::{LabelledPoolApi, LabelledPoolTransaction, Pool, PoolApi};
 use golem_service_base::migration::{IncludedMigrationsDir, Migrations};
 use golem_service_base::repo::RepoError;
 use include_dir::include_dir;
@@ -225,6 +225,10 @@ impl SqliteIndexedStorage {
                 let mode = super::agent_mode_prefix(agent_mode);
                 format!("{mode}-worker-staged-oplog")
             }
+            IndexedStorageNamespace::ArchiveWriteClaim { agent_mode, .. } => {
+                let mode = super::agent_mode_prefix(agent_mode);
+                format!("{mode}-archive-write-claim")
+            }
             IndexedStorageNamespace::CompressedOpLog {
                 owned_agent_id: _,
                 agent_mode,
@@ -233,7 +237,7 @@ impl SqliteIndexedStorage {
                 let mode = super::agent_mode_prefix(agent_mode);
                 format!("{mode}-worker-c{level}-oplog")
             }
-            IndexedStorageNamespace::BlobOplogManifest {
+            IndexedStorageNamespace::BlobOplogFence {
                 owned_agent_id: _,
                 agent_mode,
                 level,
@@ -253,10 +257,6 @@ impl SqliteIndexedStorage {
             IndexedStorageMetaNamespace::CompressedOplog { agent_mode, level } => {
                 let mode = super::agent_mode_prefix(agent_mode);
                 format!("{mode}-worker-c{level}-oplog")
-            }
-            IndexedStorageMetaNamespace::BlobOplogManifest { agent_mode, level } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-b{level}-oplog")
             }
         }
     }
@@ -333,17 +333,174 @@ impl SqliteIndexedStorage {
         }
     }
 
-    /// A blob manifest insert under an index the key already holds is a conflict, which the blob
-    /// layer acts on. Its other failures are classified as any other write's are.
-    fn classify_repo_error_manifest_insert(err: RepoError) -> IndexedStorageError {
-        if err.is_unique_violation() {
-            IndexedStorageError::Conflict(format!(
-                "the blob oplog manifest already holds the index: {}",
-                err.to_safe_string()
-            ))
-        } else {
-            Self::classify_repo_error(err)
+    /// `append_many`, and with `claim` only while the archive write claim in its namespace holds
+    /// exactly its bytes. Answers whether it wrote.
+    #[allow(clippy::too_many_arguments)]
+    async fn append_many_if_claim(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: &IndexedStorageNamespace,
+        key: &str,
+        pairs: Arc<[(u64, Bytes)]>,
+        expected_epoch: Option<ShardEpoch>,
+        claim: Option<(String, Vec<u8>)>,
+    ) -> Result<bool, IndexedStorageError> {
+        if pairs.is_empty() {
+            return Ok(true);
         }
+
+        let classify: fn(RepoError) -> IndexedStorageError = match namespace {
+            IndexedStorageNamespace::OpLog { .. } | IndexedStorageNamespace::StagedOpLog { .. } => {
+                Self::classify_repo_error_primary_oplog_insert
+            }
+            IndexedStorageNamespace::CompressedOpLog { .. }
+            | IndexedStorageNamespace::BlobOplogFence { .. }
+            | IndexedStorageNamespace::ArchiveWriteClaim { .. } => Self::classify_repo_error,
+        };
+        let namespace = Self::namespace((*namespace).clone());
+        let key = key.to_string();
+        for (_, value) in pairs.iter() {
+            record_db_serialized_size(DB_TYPE, svc_name, entity_name, value.len());
+        }
+
+        self.pool
+            .with_tx_err::<bool, FencedTxError, _>(svc_name, api_name, |tx| {
+                Box::pin(async move {
+                    // SQLite has no `SELECT ... FOR UPDATE`, so labelled write transactions use
+                    // `BEGIN IMMEDIATE` (golem-service-base db/sqlite.rs). The reservation covers
+                    // this epoch check and insert atomically, including when another process uses
+                    // the same SQLite file; a competing writer waits via SQLite's busy timeout.
+                    if let Some(expected) = expected_epoch {
+                        Self::check_epoch(tx, &namespace, &key, expected).await?;
+                    }
+                    if let Some((claim_namespace, claim)) = &claim
+                        && !Self::holds_claim(tx, claim_namespace, &key, claim).await?
+                    {
+                        return Ok(false);
+                    }
+
+                    for (id, value) in pairs.iter() {
+                        tx.execute(
+                            sqlx::query(
+                                "INSERT INTO index_storage (namespace, key, id, value) VALUES (?,?,?,?);",
+                            )
+                            .bind(namespace.as_str())
+                            .bind(key.as_str())
+                            .bind(sqlx::types::Json(*id))
+                            .bind(value.as_ref()),
+                        )
+                        .await?;
+                    }
+
+                    Ok(true)
+                })
+            })
+            .await
+            .map_err(|err| err.into_indexed_storage_error(classify))
+    }
+
+    /// Refuses as a write asserting `expected` on `key` in `namespace` would, writing nothing.
+    pub async fn refuse_unless_epoch(
+        &self,
+        namespace: &IndexedStorageNamespace,
+        key: &str,
+        expected: ShardEpoch,
+    ) -> Result<(), IndexedStorageError> {
+        let namespace = Self::namespace(namespace.clone());
+        let key = key.to_string();
+        self.pool
+            .with_tx_err::<(), FencedTxError, _>("oplog_archive", "check_epoch", |tx| {
+                Box::pin(async move { Self::check_epoch(tx, &namespace, &key, expected).await })
+            })
+            .await
+            .map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error))
+    }
+
+    /// Removes the archive write claim of `key` inside `tx`. A refused delete rolls it back.
+    async fn delete_archive_claim(
+        tx: &mut SqliteLabelledTransaction,
+        claim_namespace: &str,
+        key: &str,
+    ) -> Result<(), RepoError> {
+        tx.execute(
+            sqlx::query("DELETE FROM index_storage WHERE namespace = ? AND key = ?;")
+                .bind(claim_namespace.to_string())
+                .bind(key.to_string()),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Whether the archive write claim of `key` in `claim_namespace` holds exactly `claim`, read
+    /// inside `tx`.
+    async fn holds_claim(
+        tx: &mut SqliteLabelledTransaction,
+        claim_namespace: &str,
+        key: &str,
+        claim: &[u8],
+    ) -> Result<bool, RepoError> {
+        let stored: Option<(Vec<u8>,)> = tx
+            .fetch_optional_as(
+                sqlx::query_as(
+                    "SELECT value FROM index_storage WHERE namespace = ? AND key = ? AND id = 0;",
+                )
+                .bind(claim_namespace.to_string())
+                .bind(key.to_string()),
+            )
+            .await?;
+        Ok(stored.is_some_and(|(stored,)| stored == claim))
+    }
+
+    /// `drop_prefix`, and with `claim` only while the archive write claim in its namespace holds
+    /// exactly its bytes. Answers whether it trimmed.
+    #[allow(clippy::too_many_arguments)]
+    async fn drop_prefix_if_claim(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        last_dropped_id: u64,
+        expected_epoch: Option<ShardEpoch>,
+        claim: Option<(String, Vec<u8>)>,
+    ) -> Result<bool, IndexedStorageError> {
+        let delete_if_empty = matches!(&namespace, IndexedStorageNamespace::CompressedOpLog { .. });
+        let namespace = Self::namespace(namespace);
+        let key = key.to_string();
+        self.pool
+            .with_tx_err::<bool, FencedTxError, _>(svc_name, api_name, |tx| {
+                Box::pin(async move {
+                    // The single-connection write pool makes the check and the trim one step,
+                    // as it does for an append (see `append_many`).
+                    if let Some(expected) = expected_epoch {
+                        Self::check_epoch(tx, &namespace, &key, expected).await?;
+                    }
+                    if let Some((claim_namespace, claim)) = &claim
+                        && !Self::holds_claim(tx, claim_namespace, &key, claim).await?
+                    {
+                        return Ok(false);
+                    }
+                    tx.execute(sqlx::query(
+                        "INSERT OR IGNORE INTO index_storage (namespace, key, id, value) SELECT ?, ?, 0, x'' WHERE EXISTS (SELECT 1 FROM index_storage WHERE namespace = ? AND key = ?);")
+                        .bind(format!("{namespace}-present")).bind(&key).bind(&namespace).bind(&key)).await?;
+                    tx.execute(sqlx::query("DELETE FROM index_storage WHERE namespace = ? AND key = ? AND id <= ?;")
+                        .bind(&namespace).bind(&key).bind(sqlx::types::Json(last_dropped_id))).await?;
+                    if delete_if_empty {
+                        tx.execute(sqlx::query(
+                            "DELETE FROM index_storage WHERE namespace = ? AND key = ? AND NOT EXISTS (SELECT 1 FROM index_storage WHERE namespace = ? AND key = ?);",
+                        )
+                        .bind(format!("{namespace}-present"))
+                        .bind(&key)
+                        .bind(&namespace)
+                        .bind(&key)).await?;
+                    }
+                    Ok(true)
+                })
+            })
+            .await
+            .map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error))
     }
 }
 
@@ -470,54 +627,61 @@ impl IndexedStorage for SqliteIndexedStorage {
         pairs: Arc<[(u64, Bytes)]>,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
-        if pairs.is_empty() {
-            return Ok(());
-        }
+        self.append_many_if_claim(
+            svc_name,
+            api_name,
+            entity_name,
+            namespace,
+            key,
+            pairs,
+            expected_epoch,
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
 
-        let classify: fn(RepoError) -> IndexedStorageError = match namespace {
-            IndexedStorageNamespace::OpLog { .. } | IndexedStorageNamespace::StagedOpLog { .. } => {
-                Self::classify_repo_error_primary_oplog_insert
-            }
-            IndexedStorageNamespace::BlobOplogManifest { .. } => {
-                Self::classify_repo_error_manifest_insert
-            }
-            IndexedStorageNamespace::CompressedOpLog { .. } => Self::classify_repo_error,
-        };
-        let namespace = Self::namespace((*namespace).clone());
-        let key = key.to_string();
-        for (_, value) in pairs.iter() {
-            record_db_serialized_size(DB_TYPE, svc_name, entity_name, value.len());
-        }
+    async fn append_if_archive_claim(
+        &self,
+        namespace: &IndexedStorageNamespace,
+        key: &str,
+        pairs: Arc<[(u64, Bytes)]>,
+        expected_epoch: Option<ShardEpoch>,
+        claim: &[u8],
+    ) -> Result<bool, IndexedStorageError> {
+        let claim_namespace = Self::namespace(namespace.archive_claim_of_layer(key)?);
+        self.append_many_if_claim(
+            "oplog_archive",
+            "append_if_archive_claim",
+            "entry",
+            namespace,
+            key,
+            pairs,
+            expected_epoch,
+            Some((claim_namespace, claim.to_vec())),
+        )
+        .await
+    }
 
-        self.pool
-            .with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
-                Box::pin(async move {
-                    // SQLite has no `SELECT ... FOR UPDATE`, so labelled write transactions use
-                    // `BEGIN IMMEDIATE` (golem-service-base db/sqlite.rs). The reservation covers
-                    // this epoch check and insert atomically, including when another process uses
-                    // the same SQLite file; a competing writer waits via SQLite's busy timeout.
-                    if let Some(expected) = expected_epoch {
-                        Self::check_epoch(tx, &namespace, &key, expected).await?;
-                    }
-
-                    for (id, value) in pairs.iter() {
-                        tx.execute(
-                            sqlx::query(
-                                "INSERT INTO index_storage (namespace, key, id, value) VALUES (?,?,?,?);",
-                            )
-                            .bind(namespace.as_str())
-                            .bind(key.as_str())
-                            .bind(sqlx::types::Json(*id))
-                            .bind(value.as_ref()),
-                        )
-                        .await?;
-                    }
-
-                    Ok(())
-                })
-            })
-            .await
-            .map_err(|err| err.into_indexed_storage_error(classify))
+    async fn drop_prefix_if_archive_claim(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        last_dropped_id: u64,
+        expected_epoch: Option<ShardEpoch>,
+        claim: &[u8],
+    ) -> Result<bool, IndexedStorageError> {
+        let claim_namespace = Self::namespace(namespace.archive_claim_of_layer(key)?);
+        self.drop_prefix_if_claim(
+            "oplog_archive",
+            "drop_prefix_if_archive_claim",
+            namespace,
+            key,
+            last_dropped_id,
+            expected_epoch,
+            Some((claim_namespace, claim.to_vec())),
+        )
+        .await
     }
 
     /// SQLite's half of [`IndexedStorage::set_key_epoch`], which states the rule this
@@ -581,6 +745,57 @@ impl IndexedStorage for SqliteIndexedStorage {
         Ok(())
     }
 
+    async fn compare_and_swap_archive_claim(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        expected: Option<&[u8]>,
+        replacement: Option<&[u8]>,
+        expected_epoch: Option<ShardEpoch>,
+    ) -> Result<bool, IndexedStorageError> {
+        let fence_namespace = Self::namespace(namespace.archive_claim_fence(key)?);
+        let namespace = Self::namespace(namespace);
+        let mut tx = self
+            .pool
+            .with_rw("oplog_archive", "compare_and_swap_claim")
+            .begin()
+            .await
+            .map_err(Self::classify_repo_error)?;
+        if let Some(epoch) = expected_epoch {
+            Self::check_epoch(&mut tx, &fence_namespace, key, epoch)
+                .await
+                .map_err(|error| error.into_indexed_storage_error(Self::classify_repo_error))?;
+        }
+        let query = match (expected, replacement) {
+            (None, Some(new)) => sqlx::query("INSERT INTO index_storage (namespace, key, id, value) VALUES (?, ?, 0, ?) ON CONFLICT DO NOTHING")
+                .bind(namespace).bind(key).bind(new),
+            (Some(old), Some(new)) => sqlx::query("UPDATE index_storage SET value = ? WHERE namespace = ? AND key = ? AND id = 0 AND value = ?")
+                .bind(new).bind(namespace).bind(key).bind(old),
+            (Some(old), None) => sqlx::query("DELETE FROM index_storage WHERE namespace = ? AND key = ? AND id = 0 AND value = ?")
+                .bind(namespace).bind(key).bind(old),
+            (None, None) => {
+                let (exists,): (bool,) = tx.fetch_one_as(sqlx::query_as("SELECT EXISTS(SELECT 1 FROM index_storage WHERE namespace = ? AND key = ? AND id = 0)")
+                    .bind(namespace).bind(key)).await.map_err(Self::classify_repo_error)?;
+                tx.commit().await.map_err(Self::classify_repo_error)?;
+                return Ok(!exists);
+            }
+        };
+        let matched = tx
+            .execute(query)
+            .await
+            .map_err(Self::classify_repo_error)?
+            .rows_affected()
+            == 1;
+        tx.commit().await.map_err(|error| {
+            if matched {
+                IndexedStorageError::Indeterminate(error.to_string())
+            } else {
+                Self::classify_repo_error(error)
+            }
+        })?;
+        Ok(matched)
+    }
+
     async fn delete_empty_with_epoch(
         &self,
         svc_name: &'static str,
@@ -632,11 +847,15 @@ impl IndexedStorage for SqliteIndexedStorage {
         key: &str,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
+        let claim_namespace = namespace.archive_claim_of_oplog().map(Self::namespace);
         let namespace = Self::namespace(namespace);
         let key = key.to_string();
         self.pool
             .with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
                 Box::pin(async move {
+                    if let Some(claim_namespace) = &claim_namespace {
+                        Self::delete_archive_claim(tx, claim_namespace, &key).await?;
+                    }
                     // The single-connection write pool makes the check and the deletes one
                     // step, as it does for an append (see `append_many`).
                     if let Some(expected) = expected_epoch {
@@ -927,40 +1146,17 @@ impl IndexedStorage for SqliteIndexedStorage {
         last_dropped_id: u64,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
-        let delete_if_empty = matches!(
-            &namespace,
-            IndexedStorageNamespace::CompressedOpLog { .. }
-                | IndexedStorageNamespace::BlobOplogManifest { .. }
-        );
-        let namespace = Self::namespace(namespace);
-        let key = key.to_string();
-        self.pool
-            .with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
-                Box::pin(async move {
-                    // The single-connection write pool makes the check and the trim one step,
-                    // as it does for an append (see `append_many`).
-                    if let Some(expected) = expected_epoch {
-                        Self::check_epoch(tx, &namespace, &key, expected).await?;
-                    }
-                    tx.execute(sqlx::query(
-                        "INSERT OR IGNORE INTO index_storage (namespace, key, id, value) SELECT ?, ?, 0, x'' WHERE EXISTS (SELECT 1 FROM index_storage WHERE namespace = ? AND key = ?);")
-                        .bind(format!("{namespace}-present")).bind(&key).bind(&namespace).bind(&key)).await?;
-                    tx.execute(sqlx::query("DELETE FROM index_storage WHERE namespace = ? AND key = ? AND id <= ?;")
-                        .bind(&namespace).bind(&key).bind(sqlx::types::Json(last_dropped_id))).await?;
-                    if delete_if_empty {
-                        tx.execute(sqlx::query(
-                            "DELETE FROM index_storage WHERE namespace = ? AND key = ? AND NOT EXISTS (SELECT 1 FROM index_storage WHERE namespace = ? AND key = ?);",
-                        )
-                        .bind(format!("{namespace}-present"))
-                        .bind(&key)
-                        .bind(&namespace)
-                        .bind(&key)).await?;
-                    }
-                    Ok(())
-                })
-            })
-            .await
-            .map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error))
+        self.drop_prefix_if_claim(
+            svc_name,
+            api_name,
+            namespace,
+            key,
+            last_dropped_id,
+            expected_epoch,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 }
 

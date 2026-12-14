@@ -41,6 +41,7 @@ const APP: &str = "mcp-serve";
 /// The manifest of the counters component, with `component` added to the component's properties
 /// and `local` added to the `local` environment's properties, both as YAML at four spaces.
 fn write_manifest(ctx: &TestContext, component: &str, local: &str) {
+    fs::write_str(ctx.cwd_path_join("fixture-config.txt"), "mcp-serve fixture").unwrap();
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
         formatdoc! {r#"
@@ -54,6 +55,11 @@ fn write_manifest(ctx: &TestContext, component: &str, local: &str) {
                 presets:
                   release: {{}}
             {component}
+            agents:
+              PackageFileAgent:
+                config:
+                  file: ./fixture-config.txt
+                  text: mcp-serve fixture
             environments:
               local:
                 server: local
@@ -438,6 +444,16 @@ async fn mcp_serve_reads_return_the_cli_json() {
     invoke(&ctx, "local", agent).await;
     invoke(&ctx, "local", agent).await;
 
+    let invocations = cli_json(&ctx, &["invocation", cmd::LIST, "--agent", agent]).await;
+    let invocation_id = invocations[0]["invocations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|invocation| invocation["operation"] == "increment")
+        .expect("the counter has an increment invocation")["invocationId"]
+        .as_str()
+        .unwrap();
+
     let client = mcp_client(&ctx, &["-E", "local"]).await;
     let reads = [
         (
@@ -459,6 +475,11 @@ async fn mcp_serve_reads_return_the_cli_json() {
             "agent files",
             json!({"agent_id": agent}),
             vec![cmd::AGENT, "files", agent],
+        ),
+        (
+            "invocation trace",
+            json!({"invocation_id": invocation_id}),
+            vec!["invocation", "trace", invocation_id],
         ),
     ];
     let covered = reads

@@ -80,9 +80,10 @@ marked TS comment is the same comment, marked, in Go.
   `github.com/golemcloud/go-pkg v0.2.3-golem.2` fork and
   `github.com/coder/websocket`. `go.sum` is kept in the harness.
 - **sed -E** for marker stripping (`sed -E 's,[ ]+(//|#)@$,,'`), mktemp.
-- **No SDK build step:** the in-tree SDK (`sdks/go/golem`, `sdks/go/core`) is
-  consumed as source via `replace`; its generated WIT bindings
-  (`sdks/go/golem/internal/wit`) are checked in.
+- **SDK bindings step:** the in-tree SDK (`sdks/go/golem`, `sdks/go/core`) is
+  consumed as source via `replace`. Git does not track its generated WIT
+  bindings (`sdks/go/golem/internal/wit`), so run
+  `cargo make generate-sdk-go-bindings` first and again after a WIT change.
 
 ## Harness layout
 

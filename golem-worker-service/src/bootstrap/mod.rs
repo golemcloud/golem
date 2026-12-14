@@ -28,12 +28,6 @@ use crate::custom_api::request_handler::RequestHandler;
 use crate::custom_api::route_resolver::RouteResolver;
 use crate::custom_api::webhooks::WebhookCallbackHandler;
 use crate::invocation_session_token::InvocationSessionTokenKeyring;
-use crate::mcp::session::store::{
-    McpSessionStore, PostgresMcpSessionStore, RedisMcpSessionStore, SqliteMcpSessionStore,
-};
-use crate::mcp::session::{
-    McpPostgresStorageConfig, McpSessionConfig, McpSessionStorageConfig, McpSqliteStorageConfig,
-};
 use crate::mcp::{McpCapabilityLookup, RegistryServiceMcpCapabilityLookup};
 use crate::service::agent_resolution_cache::AgentResolutionCache;
 use crate::service::agent_types::AgentTypeResolver;
@@ -41,15 +35,12 @@ use crate::service::auth::{AuthService, RemoteAuthService};
 use crate::service::component::{ComponentService, RemoteComponentService};
 use crate::service::limit::{LimitService, RemoteLimitService};
 use crate::service::worker::{WorkerClient, WorkerExecutorWorkerClient, WorkerService};
-use async_trait::async_trait;
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient;
-use golem_common::config::{DbPostgresConfig, DbSqliteConfig, RedisConfig};
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::redis::RedisPool;
 use golem_service_base::clients::registry::{GrpcRegistryService, RegistryService};
 use golem_service_base::clients::shard_manager::{GrpcShardManager, ShardManager};
 use golem_service_base::config::BlobStorageConfig;
-use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::grpc::client::MultiTargetGrpcClient;
 use golem_service_base::model::auth::audit::DecisionAudit;
@@ -80,7 +71,6 @@ pub struct Services {
     pub route_resolver: Arc<RouteResolver>,
     pub identity_provider: Arc<dyn IdentityProvider>,
     pub session_store: Arc<dyn SessionStore>,
-    pub mcp_session_store: Arc<dyn McpSessionStore>,
     pub invocation_session_token_keyring: Arc<InvocationSessionTokenKeyring>,
     pub invocation_session_config: crate::config::InvocationSessionConfig,
     pub mcp_config: crate::config::McpConfig,
@@ -108,7 +98,6 @@ impl Services {
     ) -> anyhow::Result<Self> {
         config.http_session.validate().map_err(anyhow::Error::msg)?;
         config.validate_keep_alive().map_err(anyhow::Error::msg)?;
-        config.mcp.session.validate().map_err(anyhow::Error::msg)?;
         config
             .worker_executor
             .validate()
@@ -228,12 +217,7 @@ impl Services {
 
         let identity_provider = Arc::new(DefaultIdentityProvider);
 
-        let (session_store, mcp_session_store) = session_stores(
-            &config.gateway_session_storage,
-            &config.mcp.session,
-            &MigratedConnections,
-        )
-        .await?;
+        let session_store = gateway_session_store(&config.gateway_session_storage).await?;
 
         let oidc_handler = Arc::new(OidcHandler::new(
             session_store.clone(),
@@ -276,7 +260,6 @@ impl Services {
             route_resolver,
             identity_provider,
             session_store,
-            mcp_session_store,
             invocation_session_token_keyring,
             invocation_session_config: config.invocation_session.clone(),
             mcp_config: config.mcp.clone(),
@@ -285,155 +268,25 @@ impl Services {
     }
 }
 
-/// Opens the backend connections of the session stores. Database pools hold the session store
-/// tables.
-#[async_trait]
-trait StoreConnector: Send + Sync {
-    async fn redis(&self, config: &RedisConfig) -> anyhow::Result<RedisPool>;
-    async fn sqlite(&self, config: &DbSqliteConfig) -> anyhow::Result<SqlitePool>;
-    async fn postgres(&self, config: &DbPostgresConfig) -> anyhow::Result<PostgresPool>;
-}
-
-struct MigratedConnections;
-
-#[async_trait]
-#[golem_async_trait::region_simple]
-impl StoreConnector for MigratedConnections {
-    async fn redis(&self, config: &RedisConfig) -> anyhow::Result<RedisPool> {
-        Ok(RedisPool::configured(config).await?)
-    }
-
-    async fn sqlite(&self, config: &DbSqliteConfig) -> anyhow::Result<SqlitePool> {
-        migrated_sqlite_pool(config).await
-    }
-
-    async fn postgres(&self, config: &DbPostgresConfig) -> anyhow::Result<PostgresPool> {
-        migrated_postgres_pool(config).await
-    }
-}
-
-/// The gateway session store and the MCP session store. The MCP store uses the gateway store's
-/// pool when its effective connection equals the gateway's.
-async fn session_stores(
-    gateway: &SessionStoreConfig,
-    mcp: &McpSessionConfig,
-    connect: &dyn StoreConnector,
-) -> anyhow::Result<(Arc<dyn SessionStore>, Arc<dyn McpSessionStore>)> {
-    let mcp = mcp.effective_session_storage(gateway);
-    match gateway {
-        SessionStoreConfig::Redis(inner) => {
-            let redis = connect.redis(&inner.redis_config).await?;
-            let session_store = Arc::new(RedisSessionStore::new(
-                redis.clone(),
-                fred::types::Expiration::EX(inner.pending_login_expiration.as_secs().try_into()?),
-            ));
-            let mcp_session_store = match &mcp {
-                McpSessionStorageConfig::Redis(config) => {
-                    let shared = (*config == inner.redis_config).then_some(redis);
-                    redis_mcp_session_store(config, shared, connect).await?
-                }
-                other => unshared_mcp_session_store(other, connect).await?,
-            };
-            Ok((session_store, mcp_session_store))
-        }
-        SessionStoreConfig::Sqlite(inner) => {
-            let pool = connect.sqlite(&inner.sqlite_config).await?;
-            let session_store = Arc::new(SqliteSessionStore::new(
-                pool.clone(),
-                inner.pending_login_expiration,
-                inner.cleanup_interval,
-            )?);
-            let mcp_session_store = match &mcp {
-                McpSessionStorageConfig::Sqlite(config) => {
-                    let shared = (config.sqlite_config == inner.sqlite_config).then_some(pool);
-                    sqlite_mcp_session_store(config, shared, connect).await?
-                }
-                other => unshared_mcp_session_store(other, connect).await?,
-            };
-            Ok((session_store, mcp_session_store))
-        }
-        SessionStoreConfig::Postgres(inner) => {
-            let postgres_config = inner.postgres_config_with_schema();
-            let pool = connect.postgres(&postgres_config).await?;
-            let session_store = Arc::new(PostgresSessionStore::new(
-                pool.clone(),
-                inner.pending_login_expiration,
-                inner.cleanup_interval,
-            )?);
-            let mcp_session_store = match &mcp {
-                McpSessionStorageConfig::Postgres(config) => {
-                    let shared =
-                        (config.postgres_config_with_schema() == postgres_config).then_some(pool);
-                    postgres_mcp_session_store(config, shared, connect).await?
-                }
-                other => unshared_mcp_session_store(other, connect).await?,
-            };
-            Ok((session_store, mcp_session_store))
-        }
-    }
-}
-
-async fn unshared_mcp_session_store(
-    config: &McpSessionStorageConfig,
-    connect: &dyn StoreConnector,
-) -> anyhow::Result<Arc<dyn McpSessionStore>> {
+async fn gateway_session_store(
+    config: &SessionStoreConfig,
+) -> anyhow::Result<Arc<dyn SessionStore>> {
     match config {
-        McpSessionStorageConfig::Redis(config) => {
-            redis_mcp_session_store(config, None, connect).await
-        }
-        McpSessionStorageConfig::Sqlite(config) => {
-            sqlite_mcp_session_store(config, None, connect).await
-        }
-        McpSessionStorageConfig::Postgres(config) => {
-            postgres_mcp_session_store(config, None, connect).await
-        }
+        SessionStoreConfig::Redis(inner) => Ok(Arc::new(RedisSessionStore::new(
+            RedisPool::configured(&inner.redis_config).await?,
+            fred::types::Expiration::EX(inner.pending_login_expiration.as_secs().try_into()?),
+        ))),
+        SessionStoreConfig::Sqlite(inner) => Ok(Arc::new(SqliteSessionStore::new(
+            migrated_sqlite_pool(&inner.sqlite_config).await?,
+            inner.pending_login_expiration,
+            inner.cleanup_interval,
+        )?)),
+        SessionStoreConfig::Postgres(inner) => Ok(Arc::new(PostgresSessionStore::new(
+            migrated_postgres_pool(&inner.postgres_config_with_schema()).await?,
+            inner.pending_login_expiration,
+            inner.cleanup_interval,
+        )?)),
     }
-}
-
-async fn redis_mcp_session_store(
-    config: &RedisConfig,
-    shared: Option<RedisPool>,
-    connect: &dyn StoreConnector,
-) -> anyhow::Result<Arc<dyn McpSessionStore>> {
-    let redis = match shared {
-        Some(redis) => redis,
-        None => connect.redis(config).await?,
-    };
-    Ok(Arc::new(RedisMcpSessionStore::new(redis)))
-}
-
-async fn sqlite_mcp_session_store(
-    config: &McpSqliteStorageConfig,
-    shared: Option<SqlitePool>,
-    connect: &dyn StoreConnector,
-) -> anyhow::Result<Arc<dyn McpSessionStore>> {
-    let pool = match shared {
-        Some(pool) => pool,
-        None => connect.sqlite(&config.sqlite_config).await?,
-    };
-    Ok(Arc::new(SqliteMcpSessionStore::new(
-        pool,
-        config.cleanup_interval,
-    )))
-}
-
-async fn postgres_mcp_session_store(
-    config: &McpPostgresStorageConfig,
-    shared: Option<PostgresPool>,
-    connect: &dyn StoreConnector,
-) -> anyhow::Result<Arc<dyn McpSessionStore>> {
-    let pool = match shared {
-        Some(pool) => pool,
-        None => {
-            connect
-                .postgres(&config.postgres_config_with_schema())
-                .await?
-        }
-    };
-    Ok(Arc::new(PostgresMcpSessionStore::new(
-        pool,
-        config.cleanup_interval,
-    )))
 }
 
 #[cfg(test)]

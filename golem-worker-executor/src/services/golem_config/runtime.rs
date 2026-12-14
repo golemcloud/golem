@@ -332,20 +332,27 @@ pub struct SuspendConfig {
     pub wait_suspend_check_interval: Duration,
     #[serde(with = "humantime_serde")]
     pub rpc_suspend_after: Duration,
+    /// How long a caller that waits on a registered callee result stays suspended when no wake
+    /// arrives from the callee.
     #[serde(with = "humantime_serde")]
-    pub rpc_resume_after: Duration,
+    pub rpc_wake_fallback_after: Duration,
+    /// How long an agent stays suspended before it checks again on a wait that nothing wakes:
+    /// an RPC wait that is not registered with its callee, or a durable-session input wait.
+    #[serde(with = "humantime_serde")]
+    pub rpc_poll_after: Duration,
 }
 
 impl SafeDisplay for SuspendConfig {
     fn to_safe_string(&self) -> String {
         format!(
-            "suspend after: {:?}, ephemeral max sleep: {:?}, wait suspend grace: {:?}, wait suspend check interval: {:?}, RPC suspend after: {:?}, RPC resume after: {:?}",
+            "suspend after: {:?}, ephemeral max sleep: {:?}, wait suspend grace: {:?}, wait suspend check interval: {:?}, RPC suspend after: {:?}, RPC wake fallback after: {:?}, RPC poll after: {:?}",
             self.suspend_after,
             self.ephemeral_max_sleep,
             self.wait_suspend_grace,
             self.wait_suspend_check_interval,
             self.rpc_suspend_after,
-            self.rpc_resume_after
+            self.rpc_wake_fallback_after,
+            self.rpc_poll_after
         )
     }
 }
@@ -630,7 +637,8 @@ impl Default for SuspendConfig {
             wait_suspend_grace: Duration::from_secs(1),
             wait_suspend_check_interval: Duration::from_secs(10),
             rpc_suspend_after: Duration::from_secs(30),
-            rpc_resume_after: Duration::from_secs(5),
+            rpc_wake_fallback_after: Duration::from_secs(600),
+            rpc_poll_after: Duration::from_secs(5),
         }
     }
 }

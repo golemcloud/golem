@@ -36,7 +36,7 @@ inherit_test_dep!(
 inherit_test_dep!(Tracing);
 
 /// The state that `getState` of `SqliteSnapshotAgent` gives.
-async fn sqlite_state(
+pub(super) async fn sqlite_state(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
     agent: &ParsedAgentKey,

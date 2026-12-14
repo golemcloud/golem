@@ -235,7 +235,7 @@
       label.append(svg,document.createTextNode(str(status).replace(/^./,c=>c.toUpperCase()))); return label;
     }
     function taskName(task) {
-      const names = {wit:'Generate WIT','main-validation-builtins':'Prepare built-in artifacts','main-validation-general-native':'Build native test binaries','unit-tests-and-checks':'Unit tests and checks','main-validation-unit-tests':'Unit tests','main-validation-js-guests':'Test JS guests','build-cli-test-bins':'Build CLI test binaries','main-validation-executor-native':'Build executor test binaries','main-validation-fixtures':'Build test components','main-validation-service-native':'Build service test binaries','prepare-sdk-scala':'Prepare Scala SDK','prepare-sdk-ts':'Prepare TypeScript SDK','prepare-sdk-effect':'Prepare Effect SDK','prepare-sdk-moonbit':'Prepare MoonBit SDK','validate-sdk-scala':'Validate Scala SDK','validate-sdk-ts':'Validate TypeScript SDK','validate-sdk-effect':'Validate Effect SDK','validate-sdk-moonbit':'Validate MoonBit SDK'};
+      const names = {wit:'Generate WIT','main-validation-builtins':'Prepare built-in artifacts','main-validation-general-native':'Build native test binaries','unit-tests-and-checks':'Unit tests and checks','main-validation-unit-tests':'Unit tests','main-validation-js-guests':'Test JS guests','build-cli-test-bins':'Build CLI test binaries','main-validation-executor-native':'Build executor test binaries','main-validation-fixtures':'Build test components','main-validation-service-native':'Build service test binaries','prepare-sdk-scala':'Prepare Scala SDK','prepare-sdk-ts':'Prepare TypeScript SDK','prepare-sdk-effect':'Prepare Effect SDK','prepare-sdk-moonbit':'Prepare MoonBit SDK','prepare-sdk-go':'Prepare Go SDK','validate-sdk-scala':'Validate Scala SDK','validate-sdk-ts':'Validate TypeScript SDK','validate-sdk-effect':'Validate Effect SDK','validate-sdk-moonbit':'Validate MoonBit SDK'};
       return names[task.name] || (task.lane === 'service' ? `Service group ${task.name}` : task.lane === 'worker' ? `Worker ${task.name}` : task.name);
     }
     function taskDescription(task) {
@@ -252,6 +252,7 @@
           'prepare-sdk-ts':'Build the TypeScript SDK and agent template for downstream tests.',
           'prepare-sdk-effect':'Build the Effect SDK and agent template for downstream tests.',
           'prepare-sdk-moonbit':'Prepare MoonBit dependencies and generate SDK bindings for downstream tests.',
+          'prepare-sdk-go':'Generate the Go SDK WIT bindings for downstream tests.',
           'validate-sdk-scala':'Check generated bindings, run Scala SDK tests, compile the sbt plugin and publish packages locally.',
           'validate-sdk-ts':'Lint, format-check, build and test the TypeScript SDK, agent template and package contracts.',
           'validate-sdk-effect':'Check types, lint, format, tests, templates, declarations and package contracts for the Effect SDK.',

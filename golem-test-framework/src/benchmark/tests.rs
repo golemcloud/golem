@@ -5,6 +5,97 @@ use test_r::test;
 
 struct FailingBenchmark(usize);
 
+#[test]
+async fn scheduled_invocation_and_promise_completion_keep_wire_error_evidence() {
+    use golem_client::api::{AgentClient, AgentClientLive, WorkerClient, WorkerClientLive};
+    use golem_client::model::{
+        AgentInvocationMode, AgentInvocationRequest, CompleteParameters, ExternalSchemaValue,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for promise in [false, true] {
+        for status in [401, 403, 422, 409] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 8192];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                let body = r#"{"code":"LIMIT_EXCEEDED","error":"monthly compute exhausted"}"#;
+                stream.write_all(format!("HTTP/1.1 {status} Refused\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            });
+            let context = golem_client::Context {
+                client: reqwest_middleware::ClientBuilder::new(reqwest::Client::new()).build(),
+                base_url: format!("http://{address}").parse().unwrap(),
+                security_token: golem_client::Security::Empty,
+            };
+            let id = uuid::Uuid::nil();
+            let (error, route) = if promise {
+                let client = WorkerClientLive { context };
+                let error = client
+                    .complete_promise(
+                        &id,
+                        &id,
+                        &CompleteParameters {
+                            oplog_idx: 7,
+                            fingerprint: id,
+                            data: vec![13],
+                        },
+                    )
+                    .await
+                    .map_err(anyhow::Error::new)
+                    .unwrap_err();
+                (error, "complete-promise")
+            } else {
+                let client = AgentClientLive { context };
+                let error = client
+                    .invoke_agent(
+                        &id,
+                        "Waiter",
+                        None,
+                        &AgentInvocationRequest {
+                            agent_id: None,
+                            parameters: None,
+                            method: "await_promise".into(),
+                            method_parameters: ExternalSchemaValue::try_from(
+                                golem_common::schema::SchemaValue::String("input".into()),
+                            )
+                            .unwrap(),
+                            mode: AgentInvocationMode::Schedule,
+                            schedule_at: None,
+                            expected_fingerprint: None,
+                        },
+                    )
+                    .await
+                    .map_err(anyhow::Error::new)
+                    .unwrap_err();
+                (
+                    error.context("Agent invocation failed"),
+                    "Waiter/await_promise",
+                )
+            };
+            server.await.unwrap();
+            let expected = match status {
+                401 | 403 => InvocationErrorClass::Invalid(InvalidReason::Authentication {
+                    route: route.into(),
+                    status,
+                }),
+                422 => InvocationErrorClass::Invalid(InvalidReason::Cap {
+                    cap: "monthly compute exhausted".into(),
+                }),
+                _ => InvocationErrorClass::Failure,
+            };
+            assert_eq!(classify_client_error(&error, route), expected);
+            if status == 409 {
+                let failure = BenchmarkError::from_error(route, error);
+                assert!(failure.message.contains("monthly compute exhausted"));
+                if !promise {
+                    assert!(failure.message.contains("Agent invocation failed"));
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Benchmark for FailingBenchmark {
     type BenchmarkContext = Mutex<Vec<&'static str>>;
@@ -57,7 +148,7 @@ impl Benchmark for FailingBenchmark {
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
         context.lock().unwrap().push("run");
-        if self.0 == 4 {
+        if self.0 == 4 || self.0 == 5 {
             let index = context
                 .lock()
                 .unwrap()
@@ -66,6 +157,15 @@ impl Benchmark for FailingBenchmark {
                 .count()
                 - 1;
             if index == 1 {
+                if self.0 == 5 {
+                    return Err(BenchmarkError::invalid(
+                        "run",
+                        InvalidReason::Authentication {
+                            route: "/anonymous".into(),
+                            status: 403,
+                        },
+                    ));
+                }
                 return Err(BenchmarkError::new("run", "failed middle iteration"));
             }
             recorder.duration(
@@ -87,7 +187,7 @@ impl Benchmark for FailingBenchmark {
         _: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
         context.lock().unwrap().push("cleanup");
-        if self.0 == 4 {
+        if self.0 == 4 || self.0 == 5 {
             Ok(())
         } else {
             Err(BenchmarkError::new("cleanup", "cleanup failed"))
@@ -228,4 +328,50 @@ async fn three_iterations_preserve_failed_middle_position_and_cleanup() {
         Duration::from_millis(24)
     );
     assert_eq!(parsed.failure_count(), 1);
+}
+
+#[test]
+async fn invalid_middle_iteration_survives_later_success_and_primary_filtering() {
+    let params =
+        BenchmarkCliParameters::parse_from(["benchmarks", "benchmark", "failing", "spawned"]);
+    let context = Mutex::new(Vec::new());
+    let mut result = run_benchmark::<FailingBenchmark>(
+        &context,
+        params.benchmark_config.mode(),
+        RunConfig {
+            cluster_size: 1,
+            size: 5,
+            length: 3,
+            disable_compilation_cache: false,
+        },
+        1,
+        3,
+        "1/1",
+    )
+    .await;
+    result.keep_primary_only();
+    let parsed: BenchmarkRunResult =
+        serde_json::from_value(serde_json::to_value(result).unwrap()).unwrap();
+    let reason = InvalidReason::Authentication {
+        route: "/anonymous".into(),
+        status: 403,
+    };
+    assert_eq!(parsed.invalid_reasons, vec![reason.clone()]);
+    assert_eq!(parsed.iteration_results[1].invalid_reasons, vec![reason]);
+    assert!(parsed.iteration_results[0].invalid_reasons.is_empty());
+    assert!(parsed.iteration_results[2].invalid_reasons.is_empty());
+    assert_eq!(
+        parsed.iteration_results[2].duration_samples[&ResultKey::primary("complete")],
+        vec![37.0]
+    );
+    assert_eq!(parsed.failure_count(), 0);
+    assert_eq!(
+        context
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| **event == "cleanup")
+            .count(),
+        3
+    );
 }

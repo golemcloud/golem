@@ -18,7 +18,6 @@ use golem_client::api::RegistryServiceClient;
 use golem_client::model::{AgentSecretCreation, AgentSecretUpdate};
 use golem_common::model::agent_secret::AgentSecretPath;
 use golem_common::model::api::error_code;
-use golem_common::model::deployment::DeploymentAgentSecretDefault;
 use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::model::oplog::payload::HostResponseSecretRevealed;
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
@@ -26,7 +25,9 @@ use golem_common::model::{AgentStatus, PromiseId};
 use golem_common::schema::{FromSchema, IntoSchema, SchemaGraph, SchemaType};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::EnvBasedTestDependencies;
-use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, TestDslExtended, within};
+use golem_test_framework::dsl::{
+    SETTLE_TIMEOUT, TestDsl, TestDslExtended, deployment_from_plan, within,
+};
 use golem_test_framework::oplog::OplogView;
 use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::ManualDeployEnv;
@@ -81,12 +82,14 @@ async fn one_held_secret_observes_registry_rotation_and_replays_both_revisions(
         .name(ctx.test_component_name())
         .store()
         .await?;
-    let path = vec!["secretPath".to_string()];
+    let path = vec![ctx.case_config_path_segment("secret-path")];
     user.deploy_environment_with(env.id, |deployment| {
-        deployment.agent_secret_defaults = vec![DeploymentAgentSecretDefault {
-            path: AgentSecretPath(path.clone()),
-            secret_value: json!(SECRET_BEFORE_ROTATION),
-        }];
+        deployment.agent_secret_defaults = default_secrets(ctx, json!("fixture"));
+        deployment
+            .agent_secret_defaults
+            .last_mut()
+            .unwrap()
+            .secret_value = json!(SECRET_BEFORE_ROTATION);
     })
     .await?;
     let agent = agent_key!("SecretHandleAgent", "registry-rotation");
@@ -283,7 +286,9 @@ async fn agent_fails_on_missing_environment_secret_value(
     deps: &EnvBasedTestDependencies,
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
-    let ManualDeployEnv { user, env, .. } = ManualDeployEnv::new(deps).await?;
+    let ManualDeployEnv {
+        user, client, env, ..
+    } = ManualDeployEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, ctx.test_component_file())
@@ -291,7 +296,23 @@ async fn agent_fails_on_missing_environment_secret_value(
         .store()
         .await?;
 
-    user.deploy_environment(env.id).await?;
+    client
+        .create_agent_secret(
+            &env.id.0,
+            &AgentSecretCreation {
+                destinations: Vec::new(),
+                path: AgentSecretPath(vec!["secret".into()]),
+                secret_type: SchemaGraph::anonymous(SchemaType::string()),
+                secret_value: None,
+            },
+        )
+        .await?;
+    user.deploy_environment_with(env.id, |d| {
+        let mut defaults = default_secrets(ctx, json!("not applied"));
+        defaults.remove(0);
+        d.agent_secret_defaults = defaults;
+    })
+    .await?;
 
     let agent_id = agent_key!("SharedConfigAgent", "test-agent");
 
@@ -307,7 +328,7 @@ async fn agent_fails_on_missing_environment_secret_value(
 #[test]
 #[tracing::instrument]
 #[timeout("8m")]
-async fn agent_reads_secret_with_different_casing(
+async fn agent_reads_secret_at_exact_declared_path(
     deps: &EnvBasedTestDependencies,
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
@@ -320,10 +341,7 @@ async fn agent_reads_secret_with_different_casing(
         .await?;
 
     user.deploy_environment_with(env.id, |d| {
-        d.agent_secret_defaults = vec![DeploymentAgentSecretDefault {
-            path: AgentSecretPath(vec!["secret_path".into()]),
-            secret_value: json!("foo"),
-        }];
+        d.agent_secret_defaults = default_secrets(ctx, json!("other"));
     })
     .await?;
 
@@ -336,7 +354,7 @@ async fn agent_reads_secret_with_different_casing(
     assert_eq!(
         parsed,
         json!({
-            "secretPath": "foo"
+            "secretPath": "fixture"
         })
     );
 
@@ -346,38 +364,26 @@ async fn agent_reads_secret_with_different_casing(
 #[test]
 #[tracing::instrument]
 #[timeout("8m")]
-async fn agent_reads_secret_with_mixed_case_path(
+async fn deploy_rejects_default_with_different_casing(
     deps: &EnvBasedTestDependencies,
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
-    let ManualDeployEnv { user, env, .. } = ManualDeployEnv::new(deps).await?;
+    let fixture = ManualDeployEnv::new(deps).await?;
 
-    let component = user
-        .component(&env.id, ctx.test_component_file())
+    fixture
+        .user
+        .component(&fixture.env.id, ctx.test_component_file())
         .name(ctx.test_component_name())
         .store()
         .await?;
 
-    user.deploy_environment_with(env.id, |d| {
-        d.agent_secret_defaults = vec![DeploymentAgentSecretDefault {
-            path: AgentSecretPath(vec!["SecretPath".into()]),
-            secret_value: json!("foo"),
-        }];
-    })
-    .await?;
-
-    let agent_id = agent_key!("LocalCasingSharedConfigAgent", "test-agent");
-
-    user.start_agent(&component.id, agent_id.clone()).await?;
-
-    let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
-
-    assert_eq!(
-        parsed,
-        json!({
-            "secretPath": "foo"
-        })
-    );
+    let plan = fixture.plan().await?;
+    let mut request = deployment_from_plan(&plan, "0.0.1");
+    request.agent_secret_defaults = default_secrets(ctx, json!("other"));
+    request.agent_secret_defaults.last_mut().unwrap().path =
+        AgentSecretPath(vec!["SecretPath".into()]);
+    let result = fixture.deploy(&request).await;
+    assert_api_error(&result, 400, error_code::deployment_validation::FAILED);
 
     Ok(())
 }

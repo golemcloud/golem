@@ -25,6 +25,12 @@
 //! not through the CLI: the CLI makes other requests around the operation,
 //! each of which needs grants of its own.
 //!
+//! Each case also names what the agent's oplog keeps of the caller who asks
+//! for the mode: the entry of the effect that holds the caller as its
+//! requester, or no record and why. A mode that
+//! controls an agent or cancels an invocation must name one; every other
+//! mode records nothing.
+//!
 //! The server answers these grants only on the 2.0 card model: the 2.0
 //! authorizer behind every check, and 2.0 permission shares that install the
 //! grants of a case. The tests that make each request as the caller and
@@ -44,6 +50,7 @@
 
 use golem_cli::command_table::{COMMAND_TABLE, CommandClass, Marked, Mode, Selector, Target};
 use golem_common::model::authority::{CatalogOperation, ResourceKind};
+use golem_service_base::model::auth::audit::audited_when_allowed;
 use std::collections::BTreeSet;
 use test_r::test;
 
@@ -124,18 +131,36 @@ struct Case {
     operation: &'static str,
     /// One grant for each part of the operation, in the order of the parts.
     grants: &'static [(Grant, LooksLike)],
+    record: Record,
 }
+
+/// What the agent's oplog keeps of the caller who asks for a mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Record {
+    /// The entry of this type that records the effect of the mode holds the
+    /// caller as its requester. A resume writes `Resumed` when it continues an
+    /// interrupted invocation, and `ResumeRequested` otherwise.
+    Requester(&'static str),
+    /// No entry names the caller, for this reason.
+    None(&'static str),
+}
+
+/// The record of a mode that neither controls an agent nor cancels an
+/// invocation.
+const NOT_A_CONTROL: Record = Record::None("not a control");
+/// The reasons for which a control records no caller: a deletion removes the
+/// oplog with the agent.
+const NO_RECORD_REASONS: &[&str] = &["the oplog goes with the agent"];
 
 const VIEW: Grant = grant("agent", "view", On::Target, "");
 /// A read of the agent's metadata, which the owner gets as a `404` for a
 /// missing agent.
 const VIEW_DENIED: (Grant, LooksLike) = (VIEW, LooksLike::MissingAgent);
-/// The owner's oplog read of a missing agent is a `400` validation error
-/// ("agent … does not exist"), not the unknown-agent `404`. It moves to
-/// `MissingAgent` when the server answers it with the `404`.
+/// A read of the agent's oplog, which the owner gets as a `404` for a missing
+/// agent, also when the agent is deleted after the metadata check.
 const OPLOG_READ: (Grant, LooksLike) = (
     grant("oplog", "read", On::Target, ""),
-    LooksLike::UnknownAgent,
+    LooksLike::MissingAgent,
 );
 const TOOL_VIEW: (Grant, LooksLike) = (grant("tool", "view", On::Tool, ""), LooksLike::Forbidden);
 const TOOL_INVOKE_RUN: (Grant, LooksLike) = (
@@ -242,6 +267,7 @@ const fn case(
         class,
         operation,
         grants,
+        record: NOT_A_CONTROL,
     }
 }
 
@@ -252,13 +278,17 @@ const fn selected(selected_by: &'static str, case: Case) -> Case {
     }
 }
 
+const fn recorded(record: Record, case: Case) -> Case {
+    Case { record, ..case }
+}
+
 use CommandClass::{Exec as ExecClass, InvocationGrant, ManagementControl, ManagementRead};
 
 const CASES: &[Case] = &[
     case(
         &["agent", "create"],
         "create",
-        ManagementControl,
+        InvocationGrant,
         "create-agent @new-agent",
         &[(
             grant("agent", "create", On::TargetType, ""),
@@ -270,7 +300,7 @@ const CASES: &[Case] = &[
     case(
         &["agent", "upsert"],
         "upsert",
-        ManagementControl,
+        InvocationGrant,
         "upsert-agent @agent",
         &[(
             grant("agent", "invoke", On::Target, "add"),
@@ -331,12 +361,15 @@ const CASES: &[Case] = &[
         "view-agent @agent",
         &[VIEW_DENIED],
     ),
-    case(
-        &["agent", "delete"],
-        "delete",
-        ManagementControl,
-        "delete-agent @agent | marked: replay-agent",
-        &[control("delete", "")],
+    recorded(
+        Record::None("the oplog goes with the agent"),
+        case(
+            &["agent", "delete"],
+            "delete",
+            ManagementControl,
+            "delete-agent @agent | marked: replay-agent",
+            &[control("delete", "")],
+        ),
     ),
     // The case without the grant is a visibility test that needs the scope
     // and the filter of `agent list`: a listing filters, it does not refuse.
@@ -364,45 +397,60 @@ const CASES: &[Case] = &[
         "read-agent-output @agent",
         &[CONNECTION_OUTPUT],
     ),
-    case(
-        &["agent", "update"],
-        "automatic",
-        ManagementControl,
-        "update-agent-revision @agent | marked: replay-agent",
-        &[control("update-revision", "")],
-    ),
-    // On a never-live fork the server refuses a manual update under any
-    // grant (D12). The replay case of the module docs waits for the refusal.
-    selected(
-        "mode=manual",
+    recorded(
+        Record::Requester("PendingUpdate"),
         case(
             &["agent", "update"],
-            "manual",
+            "automatic",
             ManagementControl,
-            "update-agent-revision @agent | marked: refused",
+            "update-agent-revision @agent | marked: replay-agent",
             &[control("update-revision", "")],
         ),
     ),
-    case(
-        &["agent", "interrupt"],
-        "interrupt",
-        ManagementControl,
-        "interrupt-agent @agent",
-        &[INTERRUPT],
+    // On a never-live fork the server refuses a manual update under any
+    // grant (D12). The replay case of the module docs waits for the refusal.
+    recorded(
+        Record::Requester("PendingAgentInvocation"),
+        selected(
+            "mode=manual",
+            case(
+                &["agent", "update"],
+                "manual",
+                ManagementControl,
+                "update-agent-revision @agent | marked: refused",
+                &[control("update-revision", "")],
+            ),
+        ),
     ),
-    case(
-        &["agent", "resume"],
-        "resume",
-        ManagementControl,
-        "resume-agent @agent",
-        &[control("resume", "")],
+    recorded(
+        Record::Requester("Interrupted"),
+        case(
+            &["agent", "interrupt"],
+            "interrupt",
+            ManagementControl,
+            "interrupt-agent @agent",
+            &[INTERRUPT],
+        ),
     ),
-    case(
-        &["agent", "simulate-crash"],
-        "simulate-crash",
-        ManagementControl,
-        "simulate-crash @agent",
-        &[SIMULATE_CRASH],
+    recorded(
+        Record::Requester("Resumed or ResumeRequested"),
+        case(
+            &["agent", "resume"],
+            "resume",
+            ManagementControl,
+            "resume-agent @agent",
+            &[control("resume", "")],
+        ),
+    ),
+    recorded(
+        Record::Requester("SimulatedCrash"),
+        case(
+            &["agent", "simulate-crash"],
+            "simulate-crash",
+            ManagementControl,
+            "simulate-crash @agent",
+            &[SIMULATE_CRASH],
+        ),
     ),
     case(
         &["agent", "oplog"],
@@ -411,12 +459,15 @@ const CASES: &[Case] = &[
         "read-agent-oplog @agent",
         &[OPLOG_READ],
     ),
-    case(
-        &["agent", "revert"],
-        "revert",
-        ManagementControl,
-        "revert-agent @agent",
-        &[control("revert", "")],
+    recorded(
+        Record::Requester("Revert"),
+        case(
+            &["agent", "revert"],
+            "revert",
+            ManagementControl,
+            "revert-agent @agent",
+            &[control("revert", "")],
+        ),
     ),
     case(
         &["agent", "files"],
@@ -438,19 +489,25 @@ const CASES: &[Case] = &[
             LooksLike::MissingAgent,
         )],
     ),
-    case(
-        &["agent", "activate-processor"],
-        "activate",
-        ManagementControl,
-        "activate-processor @agent",
-        &[control("activate-processor", "")],
+    recorded(
+        Record::Requester("ActivatePlugin"),
+        case(
+            &["agent", "activate-processor"],
+            "activate",
+            ManagementControl,
+            "activate-processor @agent",
+            &[control("activate-processor", "")],
+        ),
     ),
-    case(
-        &["agent", "deactivate-processor"],
-        "deactivate",
-        ManagementControl,
-        "deactivate-processor @agent",
-        &[control("deactivate-processor", "")],
+    recorded(
+        Record::Requester("DeactivatePlugin"),
+        case(
+            &["agent", "deactivate-processor"],
+            "deactivate",
+            ManagementControl,
+            "deactivate-processor @agent",
+            &[control("deactivate-processor", "")],
+        ),
     ),
     case(
         &["invocation", "get"],
@@ -493,32 +550,48 @@ const CASES: &[Case] = &[
             ),
         )],
     ),
+    recorded(
+        Record::Requester("CancelPendingInvocation"),
+        case(
+            &["invocation", "cancel"],
+            "by-id",
+            InvocationGrant,
+            "cancel-invocation @invocation:id",
+            &[INVOCATION_CANCEL],
+        ),
+    ),
+    recorded(
+        Record::Requester("CancelPendingInvocation"),
+        selected(
+            "tool",
+            case(
+                &["invocation", "cancel"],
+                "by-tool-key",
+                InvocationGrant,
+                "cancel-invocation @invocation:idempotency-key",
+                &[INVOCATION_CANCEL],
+            ),
+        ),
+    ),
+    recorded(
+        Record::Requester("CancelPendingInvocation"),
+        selected(
+            "agent",
+            case(
+                &["invocation", "cancel"],
+                "by-agent-key",
+                InvocationGrant,
+                "cancel-invocation @invocation:idempotency-key",
+                &[INVOCATION_CANCEL],
+            ),
+        ),
+    ),
     case(
-        &["invocation", "cancel"],
-        "by-id",
-        InvocationGrant,
-        "cancel-invocation @invocation:id",
-        &[INVOCATION_CANCEL],
-    ),
-    selected(
-        "tool",
-        case(
-            &["invocation", "cancel"],
-            "by-tool-key",
-            InvocationGrant,
-            "cancel-invocation @invocation:idempotency-key",
-            &[INVOCATION_CANCEL],
-        ),
-    ),
-    selected(
-        "agent",
-        case(
-            &["invocation", "cancel"],
-            "by-agent-key",
-            InvocationGrant,
-            "cancel-invocation @invocation:idempotency-key",
-            &[INVOCATION_CANCEL],
-        ),
+        &["invocation", "trace"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
     ),
     case(&["ssh"], "session", ExecClass, HOSTED_START, SESSION_EXEC),
     selected(
@@ -654,11 +727,46 @@ fn grant_owner(target: Target, class: &str) -> On {
     }
 }
 
+/// The command table classes each mode as the audit records it: the
+/// operation of a management read or control is audited when it is allowed,
+/// and the operation of an invocation or a hosted exec is audited only when it
+/// is denied (`audited_when_allowed`).
+#[test]
+fn management_command_classes_match_the_audit_policy() {
+    let problems = COMMAND_TABLE
+        .iter()
+        .flat_map(|row| row.modes.iter().map(move |mode| (row, mode)))
+        .filter(|(_, mode)| {
+            let management = matches!(
+                mode.class,
+                CommandClass::ManagementRead | CommandClass::ManagementControl
+            );
+            management != audited_when_allowed(mode.operation)
+        })
+        .map(|(row, mode)| {
+            format!(
+                "`{}` mode `{}` is {:?}, but an allowed `{}` is {}",
+                row.path.join(" "),
+                mode.name,
+                mode.class,
+                mode.operation,
+                if audited_when_allowed(mode.operation) {
+                    "audited"
+                } else {
+                    "not audited"
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 /// Every mode of the command table has one case that classifies it as the
 /// plan does, and the cases of a row are in the order of its modes. The grants of each case are one for each part of its
 /// operation, in the order of the parts, with the part's class, verb and
 /// resource form, on what the part's target names. Only a part on a tool by
-/// name, which is not a 5.3 Rule 21 kind, has a `403`.
+/// name, which is not a 5.3 Rule 21 kind, has a `403`. Every control and
+/// every invocation cancel names the record of its caller.
 #[test]
 fn management_every_command_mode_has_a_case() {
     let mut problems = Vec::new();
@@ -724,6 +832,26 @@ fn management_every_command_mode_has_a_case() {
                 "{at} is {:?}, the plan says {:?}",
                 mode.class, case.class
             ));
+        }
+        let records_the_caller =
+            mode.class == CommandClass::ManagementControl || row.path == ["invocation", "cancel"];
+        match case.record {
+            _ if !records_the_caller => {
+                if case.record != NOT_A_CONTROL {
+                    problems.push(format!(
+                        "{at} is not a control, but the plan records {:?}",
+                        case.record
+                    ));
+                }
+            }
+            Record::Requester(_) => {}
+            Record::None(reason) => {
+                if !NO_RECORD_REASONS.contains(&reason) {
+                    problems.push(format!(
+                        "{at} is a control, but the plan records no caller for `{reason}`"
+                    ));
+                }
+            }
         }
         let actual = spell_mode(mode);
         if actual != case.operation {

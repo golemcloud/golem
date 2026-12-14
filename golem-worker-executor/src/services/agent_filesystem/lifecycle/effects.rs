@@ -41,6 +41,17 @@ pub(super) fn classify_query_error<Adapter: SandboxFilesystemAdapter>(
     }
 }
 
+/// Invalidates a failed startup generation without losing the cause needed by the start policy.
+pub(super) fn classify_startup_error<Adapter: SandboxFilesystemAdapter>(
+    generation: &FilesystemGeneration<Adapter>,
+    source: FilesystemStorageError,
+) -> Error {
+    if invalidates_generation(&source) {
+        generation.invalidate();
+    }
+    Error::Sandbox(source)
+}
+
 pub(super) async fn decide_generation_effect<Adapter: SandboxFilesystemAdapter>(
     generation: &FilesystemGeneration<Adapter>,
     error: &FilesystemStorageError,
@@ -105,12 +116,57 @@ pub(super) async fn decide_write_effect<Adapter: SandboxFilesystemAdapter>(
     evidence: EffectEvidence,
     budget: RetryBudget,
 ) -> EffectDecision {
+    try_decide_write_effect(generation, error, evidence, budget)
+        .await
+        .unwrap_or(EffectDecision::Invalidate)
+}
+
+pub(super) enum SeedDecision {
+    Retry(FilesystemStorageError),
+    Fail(Error),
+}
+
+pub(super) async fn decide_seed_failure<Adapter: SandboxFilesystemAdapter>(
+    generation: &FilesystemGeneration<Adapter>,
+    error: FilesystemStorageError,
+    budget: &mut RetryBudget,
+) -> SeedDecision {
+    match try_decide_write_effect(generation, &error, EffectEvidence::NoEffect, *budget).await {
+        Err(source) => SeedDecision::Fail(classify_startup_error(generation, source)),
+        Ok(EffectDecision::RetryAfterProvenNoEffect) if budget.consume() => {
+            SeedDecision::Retry(error)
+        }
+        Ok(EffectDecision::ReturnFailure(cause)) => {
+            SeedDecision::Fail(classified_error(cause, error))
+        }
+        Ok(EffectDecision::ReclaimCapacityThenRetry) => {
+            SeedDecision::Fail(Error::PhysicalCapacity(error))
+        }
+        Ok(
+            EffectDecision::Invalidate
+            | EffectDecision::RetryAfterProvenNoEffect
+            | EffectDecision::RetryUnwrittenSuffix
+            | EffectDecision::Succeed,
+        ) => {
+            generation.invalidate();
+            SeedDecision::Fail(Error::Sandbox(error))
+        }
+    }
+}
+
+/// A failed usage observation returns its own error so seeding can retain the permanent cause.
+async fn try_decide_write_effect<Adapter: SandboxFilesystemAdapter>(
+    generation: &FilesystemGeneration<Adapter>,
+    error: &FilesystemStorageError,
+    evidence: EffectEvidence,
+    budget: RetryBudget,
+) -> Result<EffectDecision, FilesystemStorageError> {
     if !error.is_storage_exhaustion() {
-        return decide_effect(
+        return Ok(decide_effect(
             classify_failure(error, FailureFacts::default()),
             evidence,
             budget,
-        );
+        ));
     }
 
     let quota_exhausted = match generation.observe_usage_sandbox().await {
@@ -120,7 +176,7 @@ pub(super) async fn decide_write_effect<Adapter: SandboxFilesystemAdapter>(
             false
         }
         Ok(FilesystemUsage::Unsupported) => {
-            return EffectDecision::ReturnFailure(FailureCause::UnclassifiedIo);
+            return Ok(EffectDecision::ReturnFailure(FailureCause::UnclassifiedIo));
         }
         Ok(FilesystemUsage::Authoritative {
             allocated_bytes,
@@ -134,12 +190,12 @@ pub(super) async fn decide_write_effect<Adapter: SandboxFilesystemAdapter>(
             }
         },
         Err(error) if error.is_terminal_failure() => {
-            return EffectDecision::Invalidate;
+            return Err(error);
         }
-        Err(_) => return EffectDecision::ReturnFailure(FailureCause::UnclassifiedIo),
+        Err(_) => return Ok(EffectDecision::ReturnFailure(FailureCause::UnclassifiedIo)),
     };
     if quota_exhausted {
-        return EffectDecision::ReturnFailure(FailureCause::AgentQuota);
+        return Ok(EffectDecision::ReturnFailure(FailureCause::AgentQuota));
     }
 
     let retry = match evidence {
@@ -148,16 +204,16 @@ pub(super) async fn decide_write_effect<Adapter: SandboxFilesystemAdapter>(
             EffectDecision::RetryUnwrittenSuffix
         }
         EffectEvidence::NoEffect | EffectEvidence::CompletedPrefix(_) => {
-            return EffectDecision::ReturnFailure(FailureCause::UnclassifiedIo);
+            return Ok(EffectDecision::ReturnFailure(FailureCause::UnclassifiedIo));
         }
-        EffectEvidence::DesiredPostconditionSatisfied => return EffectDecision::Succeed,
-        EffectEvidence::Unknown { .. } => return EffectDecision::Invalidate,
+        EffectEvidence::DesiredPostconditionSatisfied => return Ok(EffectDecision::Succeed),
+        EffectEvidence::Unknown { .. } => return Ok(EffectDecision::Invalidate),
     };
     let Some(recovery) = &generation.pressure_recovery else {
-        return EffectDecision::ReturnFailure(FailureCause::UnclassifiedIo);
+        return Ok(EffectDecision::ReturnFailure(FailureCause::UnclassifiedIo));
     };
     let deadline = std::time::Instant::now() + WRITE_PRESSURE_RECOVERY_TIMEOUT;
-    match recovery.recover_write(deadline).await {
+    Ok(match recovery.recover_write(deadline).await {
         FilesystemWriteRecoveryOutcome::Recovered => retry,
         FilesystemWriteRecoveryOutcome::Denied => {
             EffectDecision::ReturnFailure(FailureCause::PhysicalCapacity)
@@ -166,7 +222,7 @@ pub(super) async fn decide_write_effect<Adapter: SandboxFilesystemAdapter>(
         | FilesystemWriteRecoveryOutcome::Unavailable => {
             EffectDecision::ReturnFailure(FailureCause::UnclassifiedIo)
         }
-    }
+    })
 }
 
 pub(super) async fn decide_resize_effect<Adapter: SandboxFilesystemAdapter>(

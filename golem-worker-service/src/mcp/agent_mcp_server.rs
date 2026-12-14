@@ -15,7 +15,7 @@
 use crate::mcp::agent_mcp_resource::McpResourceUri;
 use crate::mcp::agent_mcp_tool::AgentMcpTool;
 use crate::mcp::revision::SERVED_REVISIONS;
-use crate::mcp::serving::{McpServing, ServeKind, ServeRefusal, Serving};
+use crate::mcp::serving::StatelessServing;
 use crate::mcp::{McpCapabilityLookup, McpDeployment, invoke};
 use crate::service::worker::WorkerService;
 use golem_service_base::mcp::CompiledMcp;
@@ -25,7 +25,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// Serves the MCP requests of one deployment domain. It keeps no state between requests: every
-/// request is served with the deployment that the [`McpServing`] in its extensions names.
+/// request uses the authenticated deployment in its extensions.
 #[derive(Clone)]
 pub struct GolemAgentMcpServer {
     mcp_definitions_lookup: Arc<dyn McpCapabilityLookup>,
@@ -136,41 +136,17 @@ impl GolemAgentMcpServer {
     }
 }
 
-/// The deployment to serve the request with, from the request's [`McpServing`]. A refusal is
-/// turned into the client's error here, the one place for every handler method.
-async fn serve(
+fn authenticated_deployment(
     context: &RequestContext<RoleServer>,
-    kind: ServeKind,
-) -> Result<Serving, ErrorData> {
-    let serving = context
+) -> Result<&Arc<McpDeployment>, ErrorData> {
+    context
         .extensions
         .get::<http::request::Parts>()
-        .and_then(|parts| parts.extensions.get::<Arc<dyn McpServing>>())
-        .cloned()
+        .and_then(|parts| parts.extensions.get::<StatelessServing>())
+        .map(|serving| &serving.0)
         .ok_or_else(|| {
             ErrorData::invalid_params("MCP request has no authenticated deployment", None)
-        })?;
-    match serving.serve(kind, &context.ct).await {
-        Ok(serving) => Ok(serving),
-        Err(ServeRefusal::ToolSetChanged) => Err(changed_tool_set()),
-        Err(ServeRefusal::Gone) => Err(ErrorData::invalid_request("MCP session ended", None)),
-        Err(ServeRefusal::Unavailable) => Err(ErrorData::internal_error(
-            "MCP session could not be read",
-            None,
-        )),
-    }
-}
-
-/// Runs `work` until it completes. The serving's `while_running` work runs next to it; it never
-/// completes.
-async fn while_serving<T>(
-    serving: Serving,
-    work: impl Future<Output = Result<T, ErrorData>>,
-) -> Result<T, ErrorData> {
-    tokio::select! {
-        result = work => result,
-        never = serving.while_running => match never {},
-    }
+        })
 }
 
 fn same_deployment(left: &CompiledMcp, right: &CompiledMcp) -> bool {
@@ -205,8 +181,10 @@ impl ServerHandler for GolemAgentMcpServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let serving = serve(&context, ServeKind::List).await?;
-        let tools = serving.deployment.capabilities()?.tools.to_vec();
+        let tools = authenticated_deployment(&context)?
+            .capabilities()?
+            .tools
+            .to_vec();
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -215,9 +193,8 @@ impl ServerHandler for GolemAgentMcpServer {
         request: CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let serving = serve(&context, ServeKind::Invoke).await?;
-        let deployment = serving.deployment.clone();
-        while_serving(serving, self.run_tool(request, deployment, context)).await
+        let deployment = authenticated_deployment(&context)?.clone();
+        self.run_tool(request, deployment, context).await
     }
 
     async fn list_resources(
@@ -225,9 +202,7 @@ impl ServerHandler for GolemAgentMcpServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let serving = serve(&context, ServeKind::List).await?;
-        let resource_list = serving
-            .deployment
+        let resource_list = authenticated_deployment(&context)?
             .capabilities()?
             .resources
             .list_static_resources();
@@ -242,9 +217,7 @@ impl ServerHandler for GolemAgentMcpServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        let serving = serve(&context, ServeKind::List).await?;
-        let resource_templates = serving
-            .deployment
+        let resource_templates = authenticated_deployment(&context)?
             .capabilities()?
             .resources
             .list_resource_templates();
@@ -261,8 +234,10 @@ impl ServerHandler for GolemAgentMcpServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
-        let serving = serve(&context, ServeKind::List).await?;
-        let prompt_list = serving.deployment.capabilities()?.prompts.list_prompts();
+        let prompt_list = authenticated_deployment(&context)?
+            .capabilities()?
+            .prompts
+            .list_prompts();
 
         tracing::info!("Listing {} prompts", prompt_list.len());
 
@@ -274,19 +249,14 @@ impl ServerHandler for GolemAgentMcpServer {
         request: GetPromptRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, McpError> {
-        let serving = serve(&context, ServeKind::Invoke).await?;
-        let deployment = serving.deployment.clone();
-        let prompt = async {
-            deployment
-                .capabilities()?
-                .prompts
-                .get_by_name(&request.name)
-                .map(|p| p.get_prompt_result().into())
-                .ok_or_else(|| {
-                    McpError::invalid_params(format!("Prompt not found: {}", request.name), None)
-                })
-        };
-        while_serving(serving, prompt).await
+        authenticated_deployment(&context)?
+            .capabilities()?
+            .prompts
+            .get_by_name(&request.name)
+            .map(|p| p.get_prompt_result().into())
+            .ok_or_else(|| {
+                McpError::invalid_params(format!("Prompt not found: {}", request.name), None)
+            })
     }
 
     async fn read_resource(
@@ -294,9 +264,8 @@ impl ServerHandler for GolemAgentMcpServer {
         ReadResourceRequestParams { uri, .. }: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let serving = serve(&context, ServeKind::Invoke).await?;
-        let deployment = serving.deployment.clone();
-        while_serving(serving, self.run_resource(uri, &deployment)).await
+        self.run_resource(uri, authenticated_deployment(&context)?)
+            .await
     }
 
     async fn initialize(
@@ -304,7 +273,7 @@ impl ServerHandler for GolemAgentMcpServer {
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, McpError> {
-        serve(&context, ServeKind::Initialize).await?;
+        authenticated_deployment(&context)?;
         self.negotiate_initialize(&request)
     }
 }
@@ -424,7 +393,7 @@ mod tests {
         use super::super::GolemAgentMcpServer;
         use crate::config::McpConfig;
         use crate::mcp::invoke::test_support::streamed_messages;
-        use crate::mcp::serving::{McpServing, ServeKind, ServeRefusal, Serving, StatelessServing};
+        use crate::mcp::serving::StatelessServing;
         use crate::mcp::{
             InvocationHarness, McpCapabilitiesLookupError, McpCapabilityLookup, McpDeployment,
             mcp_http_transport_config,
@@ -441,49 +410,88 @@ mod tests {
         use rmcp::transport::StreamableHttpService;
         use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
         use serde_json::{Value, json};
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
         use test_r::test;
-        use tokio_util::sync::CancellationToken;
 
-        struct NoDeployments;
+        #[derive(Default)]
+        enum LookupPhase {
+            #[default]
+            Empty,
+            Stale {
+                cached: Arc<McpDeployment>,
+                replacement: Arc<McpDeployment>,
+            },
+            Current(Arc<McpDeployment>),
+        }
+
+        impl LookupPhase {
+            fn transition(&self, invalidated_domain: &Domain) -> Option<Self> {
+                match self {
+                    Self::Stale { replacement, .. }
+                        if &replacement.compiled.domain == invalidated_domain =>
+                    {
+                        Some(Self::Current(replacement.clone()))
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct Lookup {
+            phase: Mutex<LookupPhase>,
+        }
+
+        impl Lookup {
+            fn stale(cached: Arc<McpDeployment>, replacement: Arc<McpDeployment>) -> Self {
+                Self {
+                    phase: Mutex::new(LookupPhase::Stale {
+                        cached,
+                        replacement,
+                    }),
+                }
+            }
+        }
 
         #[async_trait::async_trait]
-        impl McpCapabilityLookup for NoDeployments {
+        impl McpCapabilityLookup for Lookup {
             async fn get(
                 &self,
                 domain: &Domain,
             ) -> Result<Arc<McpDeployment>, McpCapabilitiesLookupError> {
-                Err(McpCapabilitiesLookupError::UnknownSite(domain.clone()))
+                let phase = self.phase.lock().unwrap();
+                let deployment = match &*phase {
+                    LookupPhase::Empty => None,
+                    LookupPhase::Stale { cached, .. } | LookupPhase::Current(cached) => {
+                        Some(cached)
+                    }
+                };
+                deployment
+                    .filter(|deployment| &deployment.compiled.domain == domain)
+                    .cloned()
+                    .ok_or_else(|| McpCapabilitiesLookupError::UnknownSite(domain.clone()))
             }
-            async fn invalidate(&self, _: &Domain) {}
+            async fn invalidate(&self, domain: &Domain) {
+                let mut phase = self.phase.lock().unwrap();
+                if let Some(next) = phase.transition(domain) {
+                    *phase = next;
+                }
+            }
             async fn invalidate_all(&self) {}
         }
 
-        /// Refuses every request: the client listed another tool set.
-        struct ToolSetChanged;
-
-        #[async_trait::async_trait]
-        impl McpServing for ToolSetChanged {
-            async fn serve(
-                &self,
-                _: ServeKind,
-                _: &CancellationToken,
-            ) -> Result<Serving, ServeRefusal> {
-                Err(ServeRefusal::ToolSetChanged)
-            }
-        }
-
         fn server(harness: &InvocationHarness) -> GolemAgentMcpServer {
-            GolemAgentMcpServer::new(Arc::new(NoDeployments), harness.worker_service.clone())
+            GolemAgentMcpServer::new(Arc::new(Lookup::default()), harness.worker_service.clone())
         }
 
         /// The stateless rmcp service over Golem's handler, with no session layer in front.
-        fn endpoint(harness: &InvocationHarness) -> BoxEndpoint<'static> {
+        fn endpoint(harness: &InvocationHarness, lookup: Lookup) -> BoxEndpoint<'static> {
             let worker_service = harness.worker_service.clone();
+            let lookup = Arc::new(lookup);
             StreamableHttpService::new(
                 move || {
                     Ok(GolemAgentMcpServer::new(
-                        Arc::new(NoDeployments),
+                        lookup.clone(),
                         worker_service.clone(),
                     ))
                 },
@@ -495,7 +503,7 @@ mod tests {
             .boxed()
         }
 
-        fn post(body: Value, serving: Arc<dyn McpServing>) -> Request {
+        fn post(body: Value, serving: StatelessServing) -> Request {
             let mut request = Request::builder()
                 .method(Method::POST)
                 .uri_str("/mcp")
@@ -521,16 +529,22 @@ mod tests {
                    "params": {"name": name, "arguments": {}}})
         }
 
-        fn stateless(harness: &InvocationHarness, native: bool) -> Arc<dyn McpServing> {
-            Arc::new(StatelessServing(Arc::new(McpDeployment::new(
-                harness.compiled_mcp("tools.example.com", DeploymentRevision::INITIAL, native),
-            ))))
+        fn initial_deployment(harness: &InvocationHarness, native: bool) -> Arc<McpDeployment> {
+            Arc::new(McpDeployment::new(harness.compiled_mcp(
+                "tools.example.com",
+                DeploymentRevision::INITIAL,
+                native,
+            )))
+        }
+
+        fn stateless(harness: &InvocationHarness, native: bool) -> StatelessServing {
+            StatelessServing(initial_deployment(harness, native))
         }
 
         #[test]
         async fn the_handler_serves_lists_and_calls_without_the_session_layer() {
             let harness = InvocationHarness::with_run_method(AgentMode::Durable);
-            let endpoint = endpoint(&harness);
+            let endpoint = endpoint(&harness, Lookup::default());
             let serving = stateless(&harness, false);
 
             let listed = messages(&endpoint, post(list(1), serving.clone())).await;
@@ -542,12 +556,22 @@ mod tests {
         #[test]
         async fn tool_set_changed_gives_the_error_and_no_notification() {
             let harness = InvocationHarness::with_run_method(AgentMode::Durable);
+            let cached = initial_deployment(&harness, true);
+            let replacement = Arc::new(McpDeployment::new(harness.compiled_mcp(
+                "tools.example.com",
+                DeploymentRevision::INITIAL.next().unwrap(),
+                false,
+            )));
+            let lookup = Lookup::stale(cached.clone(), replacement);
             let refused = messages(
-                &endpoint(&harness),
-                post(call(1, "mcp-agent-run"), Arc::new(ToolSetChanged)),
+                &endpoint(&harness, lookup),
+                post(call(1, "native"), StatelessServing(cached)),
             )
             .await;
+            assert_eq!(harness.native_session_keys().len(), 1);
             assert_eq!(refused.len(), 1, "{refused:?}");
+            assert_eq!(refused[0]["id"], 1);
+            assert_eq!(refused[0]["error"]["code"], -32602);
             assert_eq!(
                 refused[0]["error"]["message"],
                 "tool set changed; list tools again"
@@ -557,7 +581,7 @@ mod tests {
         #[test]
         async fn a_call_without_a_key_keeps_todays_freshness() {
             let harness = InvocationHarness::with_run_method(AgentMode::Ephemeral);
-            let endpoint = endpoint(&harness);
+            let endpoint = endpoint(&harness, Lookup::default());
             let serving = stateless(&harness, true);
 
             messages(&endpoint, post(call(1, "mcp-agent-run"), serving.clone())).await;
@@ -623,7 +647,7 @@ mod tests {
         #[test]
         async fn initialize_echoes_a_served_revision_and_names_2025_11_25_for_others() {
             let harness = InvocationHarness::with_run_method(AgentMode::Durable);
-            let endpoint = endpoint(&harness);
+            let endpoint = endpoint(&harness, Lookup::default());
             let negotiated =
                 |messages: Vec<Value>| messages[0]["result"]["protocolVersion"].clone();
             let cases = [
@@ -650,7 +674,7 @@ mod tests {
         async fn initialize_advertises_tools_resources_and_prompts() {
             let harness = InvocationHarness::with_run_method(AgentMode::Durable);
             let answer = messages(
-                &endpoint(&harness),
+                &endpoint(&harness, Lookup::default()),
                 post(initialize(1, "2025-06-18"), stateless(&harness, false)),
             )
             .await;

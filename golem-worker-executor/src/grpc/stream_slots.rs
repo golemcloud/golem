@@ -251,14 +251,17 @@ impl From<worker::AppendToStreamSlotResult> for proto::AppendToStreamSlotRespons
     }
 }
 
-impl From<proto::ExportStreamControl> for worker::ExportStreamControlRequest {
-    fn from(request: proto::ExportStreamControl) -> Self {
-        Self {
+impl TryFrom<proto::ExportStreamControl> for worker::ExportStreamControlRequest {
+    type Error = WorkerExecutorError;
+
+    fn try_from(request: proto::ExportStreamControl) -> Result<Self, Self::Error> {
+        Ok(Self {
+            requester: super::extract_caller(&request.caller)?,
             session: request.session,
             route_scope: request.route_scope,
             slot: request.slot,
             expected_method: request.expected_method,
-        }
+        })
     }
 }
 

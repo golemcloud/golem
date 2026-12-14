@@ -99,6 +99,8 @@ message ForkWorkerRequest {
   golem.component.Caller caller = 10;
   string component_owner_account_email = 8;
   optional golem.common.UUID expected_fingerprint = 9;
+  // The target is a never-live sandbox fork. A fork of a never-live source is never-live too.
+  bool never_live = 11;
 }
 
 message ForkWorkerResponse {
@@ -310,6 +312,8 @@ message ResumeWorkerRequest {
   reserved "principal";
   golem.component.Caller caller = 7;
   golem.common.UUID expected_fingerprint = 6;
+  // A wake of an RPC waiter; see the worker service's ResumeWorkerRequest.
+  bool wake = 8;
 }
 
 message ResumeWorkerResponse {
@@ -503,6 +507,8 @@ message GetFileSystemNodeRequest {
   reserved 6;
   reserved "principal";
   golem.component.Caller caller = 7;
+  // Where the listing finds the files, as for a file read. LIVE is not used.
+  golem.worker.FileReadMode mode = 8;
 }
 
 message GetFileSystemNodeResponse {
@@ -511,7 +517,12 @@ message GetFileSystemNodeResponse {
     ListFileDataSuccessResponse file_success = 2;
     golem.common.Empty not_found = 3;
     golem.worker.v1.WorkerExecutionError failure = 4;
+    // The listing fails as a file read fails, such as FILES_NOT_RECONSTRUCTIBLE or BUSY.
+    golem.worker.FileReadError read_error = 5;
   }
+  // Where the listing found the files: the live files, or the filesystem snapshot whose record
+  // is at the index.
+  golem.worker.FileReadSource source = 6;
 }
 
 message ListDirectorySuccessResponse {
@@ -558,6 +569,7 @@ message GetFileContentsRequest {
   golem.component.Caller caller = 9;
   golem.worker.FileByteSelection selection = 7;
   optional golem.component.ComponentId component_id = 8;
+  golem.worker.FileReadMode mode = 10;
 }
 
 message GetFileContentsResponse {
@@ -711,6 +723,9 @@ enum InvocationHandleOperation {
   INVOCATION_HANDLE_OPERATION_STATUS = 1;
   INVOCATION_HANDLE_OPERATION_AWAIT = 2;
   INVOCATION_HANDLE_OPERATION_CANCEL = 3;
+  // Registers the calling agent to be woken when the invocation's completion is published. The
+  // wake is a hint: it carries no result.
+  INVOCATION_HANDLE_OPERATION_REGISTER_WAITER = 4;
 }
 
 message InvocationHandleRequest {
@@ -733,6 +748,9 @@ message InvocationHandleSuccess {
     golem.common.Empty not_found = 4;
     // An outcome read from the invocation's committed terminal, not an observation failure.
     golem.worker.v1.WorkerExecutionError invocation_failure = 5;
+    // The answer to REGISTER_WAITER: true when the caller is registered, false when the
+    // invocation has finished and the caller is not registered.
+    bool waiter_registered = 6;
   }
 }
 
@@ -831,6 +849,9 @@ message ExportStreamControl {
   optional string slot = 2;
   string expected_method = 3;
   string route_scope = 4;
+  // The caller of the route request. A delete that withdraws the session's queued
+  // invocation records it as the requester of the cancel.
+  golem.component.Caller caller = 5;
 }
 
 enum ExportStreamControlResult {

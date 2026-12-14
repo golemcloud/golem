@@ -149,8 +149,7 @@ pub fn prepare_rpc_invocation<Ctx: WorkerCtx>(
     method_name: String,
     input: core_wire::SchemaValueTree,
 ) -> anyhow::Result<Result<PreparedRpcInvocation, RpcError>> {
-    ctx.check_read_only_allows(kind.host_function_name())
-        .map_err(wasmtime::Error::from)?;
+    ctx.check_rpc_admission(kind.host_function_name())?;
 
     let own_agent_id = ctx.owned_agent_id().clone();
     let (

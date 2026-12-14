@@ -355,6 +355,9 @@ fn emit_load_snapshot(buf : StringBuilder, agent : AgentInfo) -> Unit {
 /// `@agents.register_agent({...})` block.
 fn emit_register(buf : StringBuilder, agent : AgentInfo) -> Unit {
   let var_name = lower_first(agent.name) + "_type_def"
+  if agent.config_type is Some(_) {
+    buf.write_string("  try {\n")
+  }
   emit_agent_type_def(buf, agent, var_name)
   buf.write_string("    @agents.register_agent({\n")
   buf.write_string("      name: \"\{escape_string_lit(agent.name)}\",\n")
@@ -362,6 +365,11 @@ fn emit_register(buf : StringBuilder, agent : AgentInfo) -> Unit {
   emit_construct(buf, agent)
   emit_load_snapshot(buf, agent)
   buf.write_string("    })\n")
+  if agent.config_type is Some(_) {
+    buf.write_string(
+      "  } catch { error => @agents.register_declaration_error(\"\{escape_string_lit(agent.name)}\", error) }\n",
+    )
+  }
 }
 
 ///|

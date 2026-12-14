@@ -34,6 +34,17 @@ function floatBits(value: number): bigint {
 }
 
 describe('SchemaRef canonical JSON', () => {
+  it('renders canonical examples as JSON values at root and nested fields', () => {
+    const child = t.string();
+    child.metadata.examples = ['"keep_me"'];
+    const record = t.record([field('name', child)]);
+    record.metadata.examples = ['{"name":"keep_me"}'];
+    expect(schema(record).toJsonSchema()).toMatchObject({
+      examples: [{ name: 'keep_me' }],
+      properties: { name: { examples: ['keep_me'] } },
+    });
+  });
+
   it('renders native JSON inline in records, lists and optional fields', () => {
     const ref = schema(
       t.record([
@@ -182,7 +193,7 @@ describe('SchemaRef JSON Schema', () => {
       field('name', t.string(), {
         ...emptyMetadata(),
         doc: 'Display name',
-        examples: ['Ada'],
+        examples: ['"Ada"'],
       }),
       field('nickname', t.option(t.string())),
     ]);

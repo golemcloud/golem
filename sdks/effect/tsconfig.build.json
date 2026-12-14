@@ -1,7 +1,8 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "noEmit": false
+    "noEmit": false,
+    "rootDir": "."
   },
   "include": ["src/**/*", "golem-types/**/*"],
   "exclude": ["node_modules", "dist", "test"]

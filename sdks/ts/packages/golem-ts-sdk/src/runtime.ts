@@ -807,6 +807,7 @@ function assembleAgentType(
       source: d.source,
       path: d.path,
       valueType: encoder.encodeType(d.graph.root),
+      defaultValue: d.defaultValue === undefined ? undefined : schemaValueToWit(d.defaultValue),
     })),
     a2a,
   };

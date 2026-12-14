@@ -43,6 +43,7 @@ const checkToolClientRuntimeRequirements = (
 ) => {
   const started = runtime.start([], input, undefined, false, false)
   // @ts-expect-error invocation startup acquires a resource in Scope
+  // oxlint-disable-next-line effecttsgo/missing-effect-context -- This assignment checks the rejected context.
   const scopeFree: Effect.Effect<unknown, unknown, ToolClient> = started
   const scoped: Effect.Effect<unknown, unknown, ToolClient> = Effect.scoped(started)
   void scopeFree

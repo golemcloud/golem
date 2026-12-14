@@ -423,9 +423,24 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// durable boundary. Completed responses are decoded normally and incomplete Starts become
     /// live-repair handles under the original Start index.
     pub async fn replay_reconstruction_access<T, D, Ctx>(
-        mut self,
+        self,
         store: &Accessor<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> Result<ReconstructionReplayOutcome<Pair, P>, WorkerExecutorError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
+        self.replay_reconstruction_context(store, get_ctx, Some(store))
+            .await
+    }
+
+    pub async fn replay_reconstruction_context<T, D, Ctx>(
+        mut self,
+        store: &impl DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        guest: Option<&Accessor<T, D>>,
     ) -> Result<ReconstructionReplayOutcome<Pair, P>, WorkerExecutorError>
     where
         T: 'static,
@@ -458,16 +473,24 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 )
                 .await?;
                 end_durable_function_access(store, get_ctx, function_type, false).await?;
-                CompletionDelivery::replay_delivered(
-                    disposition,
-                    self.start_idx,
-                    completion_marker_recorder,
-                    self.trap_context(),
-                    self.cleanup_sink.clone(),
-                    self.teardown_probe(),
-                )
-                .deliver_at_accessor_terminal(store)
-                .await?;
+                if let Some(guest) = guest {
+                    CompletionDelivery::replay_delivered(
+                        disposition,
+                        self.start_idx,
+                        completion_marker_recorder,
+                        self.trap_context(),
+                        self.cleanup_sink.clone(),
+                        self.teardown_probe(),
+                    )
+                    .deliver_at_accessor_terminal(guest)
+                    .await?;
+                } else if let ReplayDeliveryDisposition::AtMarker(index) = disposition {
+                    return Err(WorkerExecutorError::unexpected_oplog_entry(
+                        index,
+                        "host-internal entity terminal without a completion marker",
+                        "CompletionDelivered for a host-internal entity call",
+                    ));
+                }
                 if cancelled {
                     Ok(ReconstructionReplayOutcome::Cancelled(response))
                 } else {
@@ -516,6 +539,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                     }
                     FinishReplayToLive::Live | FinishReplayToLive::AttachmentAdmissionRejected => {
                         Ok(ReconstructionReplayOutcome::Incomplete(self))
+                    }
+                    // A never-live owner leaves the `Start` incomplete: reconstruction must not
+                    // continue, and no `Cancelled` is recorded.
+                    FinishReplayToLive::Ended => {
+                        self.abandon_for_trap();
+                        Err(crate::durable_host::never_live_ended_error())
                     }
                 }
             }
@@ -577,7 +606,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// deterministic post-`End` continuation (e.g. restoring resource state).
     pub async fn replay_access_deferred<T, D, Ctx>(
         self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     ) -> Result<DeferredCallReplayOutcome<Pair, P>, WorkerExecutorError>
     where
@@ -787,7 +816,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// is built only after incomplete-call readiness has selected the owner's recovery outcome.
     pub(crate) async fn finish_access_deferred<T, D, Ctx>(
         self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: impl FnOnce() -> Pair::Resp,
     ) -> Result<(Pair::Resp, CompletionDelivery), TerminalCallError>
@@ -817,7 +846,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
 
     pub(crate) async fn finish_access_deferred_with_span<T, D, Ctx>(
         self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: impl FnOnce() -> (Pair::Resp, golem_common::model::oplog::SpanFinished),
     ) -> Result<(Pair::Resp, CompletionDelivery), TerminalCallError>
@@ -1119,14 +1148,20 @@ impl
                         return Err(error);
                     }
                 };
-                Ok(match transition {
+                match transition {
                     FinishReplayToLive::Cancelled => {
-                        ReconstructionReplayOutcome::LiveAdmissionCancelled(self)
+                        Ok(ReconstructionReplayOutcome::LiveAdmissionCancelled(self))
                     }
                     FinishReplayToLive::Live | FinishReplayToLive::AttachmentAdmissionRejected => {
-                        ReconstructionReplayOutcome::Incomplete(self)
+                        Ok(ReconstructionReplayOutcome::Incomplete(self))
                     }
-                })
+                    // A never-live owner leaves the `Start` incomplete: reconstruction must not
+                    // continue, and no `Cancelled` is recorded.
+                    FinishReplayToLive::Ended => {
+                        self.abandon_for_trap();
+                        Err(crate::durable_host::never_live_ended_error())
+                    }
+                }
             }
         }
     }

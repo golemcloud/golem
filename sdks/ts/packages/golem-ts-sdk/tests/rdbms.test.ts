@@ -38,6 +38,7 @@ import {
   igniteParam,
   pgParam,
   isReader,
+  makeWrap,
   RdbmsError,
 } from '../src/rdbms/shared';
 
@@ -300,6 +301,20 @@ describe('RdbmsError', () => {
   it('falls back to other for opaque causes', () => {
     const err = new RdbmsError(new Error('boom'), 'execute', 'Ignite');
     expect(err.reason).toBe('other');
+  });
+
+  it('wraps a rejected async host call into the driver error', async () => {
+    const wrap = makeWrap('Postgres', RdbmsError);
+    const call = async (): Promise<bigint> => {
+      await Promise.resolve();
+      throw { tag: 'query-execution-failure', val: 'duplicate key' };
+    };
+    await expect(wrap('execute', call)).rejects.toMatchObject({
+      reason: 'query-execution-failure',
+      trace: 'duplicate key',
+      operation: 'execute',
+    });
+    await expect(wrap('execute', async () => 3n)).resolves.toBe(3n);
   });
 });
 

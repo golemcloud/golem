@@ -4,15 +4,18 @@
  * and error classification.
  */
 import { beforeEach, expect, layer } from "@effect/vitest"
-import { Cause, Effect, Exit, Layer, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import { ConnectionError, SqlError, SqlSyntaxError, UnknownError } from "effect/sql/SqlError"
 import { vi } from "vitest"
 import { PostgresHostClient } from "../src/host/PostgresHostClient.js"
 import { Pg, PgClient } from "../src/Postgres/PgClient.js"
 import * as MockPg from "./mocks/golem-rdbms-postgres.js"
+import { __takeDroppedImports } from "./mocks/wasm-rquickjs-import-abort.js"
 import {
   __getExecuteLog,
   __getQueryLog,
+  __getResourceLog,
+  __holdNextExecute,
   __resetPostgresMock,
   __seedTable,
   __setNextQueryError,
@@ -76,6 +79,22 @@ layer(PgStub)("PgClient (mocked golem:rdbms/postgres@1.5.0)", (it) => {
       const log = __getExecuteLog()
       expect(log.length).toBeGreaterThanOrEqual(1)
       expect(log.some((e) => /CREATE TABLE/i.test(e.sql))).toBe(true)
+    }),
+  )
+
+  it.effect("interrupting a pending statement drops its host import and frees the client", () =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.make({ connectionAddress: ADDR })
+      yield* sql`CREATE TABLE t (a int)`
+      __takeDroppedImports()
+      const held = __holdNextExecute()
+      const fiber = yield* Effect.forkChild(sql`INSERT INTO t (a) VALUES (${1})`)
+      yield* Effect.promise(() => held.started)
+      yield* Fiber.interrupt(fiber)
+      expect(__takeDroppedImports()).toBe(1)
+      held.release()
+      yield* sql`INSERT INTO t (a) VALUES (${2})`
+      expect(__takeDroppedImports()).toBe(0)
     }),
   )
 
@@ -244,6 +263,46 @@ layer(PgStub)("PgClient (mocked golem:rdbms/postgres@1.5.0)", (it) => {
     }),
   )
 
+  it.effect("a failed begin releases the lock for the next transaction", () =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.make({ connectionAddress: ADDR })
+      vi.spyOn(MockPg.DbConnection.prototype, "beginTransaction").mockRejectedValueOnce({
+        tag: "query-execution-failure",
+        val: "begin failed",
+      })
+      const exit = yield* Effect.exit(sql.withTransaction(Effect.void))
+      expect(failureValue(exit)).toBeInstanceOf(SqlError)
+      expect(yield* sql.withTransaction(Effect.succeed("ok"))).toBe("ok")
+    }),
+  )
+
+  it.effect(
+    "interrupting a queued transaction does not release the active transaction's lock",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* PgClient.make({ connectionAddress: ADDR })
+        const started = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const begin = vi.spyOn(MockPg.DbConnection.prototype, "beginTransaction")
+        const active = yield* Effect.forkChild(
+          sql.withTransaction(
+            Effect.andThen(Deferred.succeed(started, undefined), Deferred.await(release)),
+          ),
+        )
+        yield* Deferred.await(started)
+        const queued = yield* Effect.forkChild(sql.withTransaction(Effect.void))
+        yield* Effect.yieldNow
+        yield* Fiber.interrupt(queued)
+        const next = yield* Effect.forkChild(sql.withTransaction(Effect.void))
+        yield* Effect.yieldNow
+        expect(begin).toHaveBeenCalledTimes(1)
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(active)
+        yield* Fiber.join(next)
+        expect(begin).toHaveBeenCalledTimes(2)
+      }),
+  )
+
   it.effect("withTransaction rolls back on failure", () =>
     Effect.gen(function* () {
       const exit = yield* Effect.exit(
@@ -317,6 +376,24 @@ layer(PgStub)("PgClient (mocked golem:rdbms/postgres@1.5.0)", (it) => {
       // Subsequent queries must succeed (lock released).
       const more = yield* sql`SELECT n FROM t`
       expect(Array.isArray(more)).toBe(true)
+    }),
+  )
+
+  it.effect("a transaction stream that ends early is dropped before the commit", () =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.make({ connectionAddress: ADDR })
+      __seedTable(
+        "t",
+        [{ name: "n", dbType: { tag: "int4" } }],
+        Array.from({ length: 3 }, (_, i) => ({
+          values: [{ tag: "int4", val: i } as DbValue],
+        })),
+      )
+      const first = (yield* sql.withTransaction(
+        Stream.runCollect(sql`SELECT n FROM t`.stream.pipe(Stream.take(1))),
+      )) as unknown as ReadonlyArray<{ n: number }>
+      expect(first.map((r) => r.n)).toEqual([0])
+      expect(__getResourceLog()).toEqual(["drop stream", "commit"])
     }),
   )
 

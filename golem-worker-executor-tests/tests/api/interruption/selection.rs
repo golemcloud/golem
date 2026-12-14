@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::support::DeletionStageHook;
 use anyhow::Context as _;
 use futures::FutureExt;
 use golem_common::model::InterruptKind;
@@ -946,4 +947,228 @@ impl DeadlineSelection {
         self.quota.shutdown();
         Ok(())
     }
+}
+
+/// A simulated crash during the stop of a quota suspension finds the stop claimed. The interrupt
+/// queue refuses its restart, so it writes no `SimulatedCrash`. The same request after the stop is
+/// accepted and recorded.
+#[test]
+#[timeout("2m")]
+async fn a_simulated_crash_that_a_quota_stop_refuses_writes_no_record(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let policy = available_quota_policy();
+    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
+    let shutdown = CancellationToken::new();
+    let metering = ResourceUsageMeteringConfig {
+        compute: false,
+        memory: true,
+        filesystem: false,
+    };
+    let limits = ResourceLimitsGrpc::new(
+        registry.clone(),
+        Duration::from_secs(3600),
+        Duration::ZERO,
+        metering,
+        shutdown.clone(),
+    );
+    let context = TestContext::new(last_unique_id);
+    // The test context, unlike the production one, runs the deletion hook that holds the stop.
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(move |config| {
+                config.resource_usage_metering = metering;
+                // The quota stop must find the agent in its sleep, not suspended by it.
+                config.suspend.suspend_after = Duration::from_secs(3600);
+            })),
+            resource_limits: Some(limits.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "simulated-crash-during-quota-stop");
+    let id = executor.start_agent(&component.id, agent.clone()).await?;
+    let hook = Arc::new(DeletionStageHook::observing(id.clone()).with_cleanup_gate());
+    executor.set_worker_deletion_hook(hook.clone());
+    let _call = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &agent,
+                    "sleep_and_increment",
+                    data_value!(120_000u32),
+                )
+                .await
+        }
+    });
+    executor
+        .wait_for_status(&id, AgentStatus::Running, Duration::from_secs(20))
+        .await?;
+
+    // The quota stop claims its suspension and holds the claim while it unloads the agent.
+    let mut exhausted = policy.clone();
+    exhausted.available_memory_gb_seconds = 0;
+    registry.set_policy(exhausted);
+    let refresh = tokio::spawn({
+        let limits = limits.clone();
+        async move { limits.run_batch_for_test().await }
+    });
+    tokio::time::timeout(Duration::from_secs(20), hook.wait_until_cleanup_gated()).await??;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        executor
+            .as_requester(callers::user("https://idp.example", "alice"))
+            .simulated_crash(&id),
+    )
+    .await
+    .context("the simulated crash waits for no unload")??;
+    hook.release_cleanup();
+    executor
+        .wait_for_status(&id, AgentStatus::Suspended, Duration::from_secs(20))
+        .await?;
+    refresh.await?;
+    let crashes = |oplog: Vec<OplogEntry>| {
+        oplog
+            .into_iter()
+            .filter_map(|entry| match entry {
+                OplogEntry::SimulatedCrash { requester, .. } => Some(*requester),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        crashes(executor.stored_oplog(&id.agent_id).await),
+        vec![],
+        "no record for a refused simulated crash"
+    );
+
+    registry.set_policy(policy);
+    limits.run_batch_for_test().await;
+    let bob = callers::user("https://idp.example", "bob");
+    executor
+        .as_requester(bob.clone())
+        .simulated_crash(&id)
+        .await?;
+    assert_eq!(
+        crashes(executor.stored_oplog(&id.agent_id).await),
+        vec![bob],
+        "the accepted simulated crash is recorded with its requester"
+    );
+    shutdown.cancel();
+    Ok(())
+}
+
+/// A simulated crash while a quota suspension is pending, before the invocation loop claims it,
+/// is refused by the interrupt queue and writes no `SimulatedCrash`.
+#[test]
+#[timeout("2m")]
+async fn a_simulated_crash_that_a_pending_quota_stop_refuses_writes_no_record(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let policy = available_quota_policy();
+    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
+    let shutdown = CancellationToken::new();
+    let metering = ResourceUsageMeteringConfig {
+        compute: false,
+        memory: true,
+        filesystem: false,
+    };
+    let limits = ResourceLimitsGrpc::new(
+        registry.clone(),
+        Duration::from_secs(3600),
+        Duration::ZERO,
+        metering,
+        shutdown.clone(),
+    );
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_resource_limits_and_configure(
+        deps,
+        &context,
+        limits.clone(),
+        Arc::new(move |config| config.resource_usage_metering = metering),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "simulated-crash-during-pending-quota-stop");
+    let id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+    let worker = executor
+        .production_active_agent(&id)
+        .await
+        .unwrap()
+        .primary();
+
+    // The held outcome append keeps the invocation loop from claiming the quota stop.
+    let (entered, release) = executor
+        .gate_next_invocation_outcome_append(&id.agent_id)
+        .await;
+    let invocation = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        async move {
+            executor
+                .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(20), entered).await??;
+    let mut exhausted = policy.clone();
+    exhausted.available_memory_gb_seconds = 0;
+    registry.set_policy(exhausted);
+    let refresh = tokio::spawn({
+        let limits = limits.clone();
+        async move { limits.run_batch_for_test().await }
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !worker.terminal_interrupt_pending_for_test() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the quota stop is pending")?;
+    executor
+        .as_requester(callers::user("https://idp.example", "alice"))
+        .simulated_crash(&id)
+        .await?;
+    assert!(worker.terminal_interrupt_pending_for_test());
+    release.send(false).unwrap();
+    let _ = invocation.await?;
+    executor
+        .wait_for_status(&id, AgentStatus::Suspended, Duration::from_secs(20))
+        .await?;
+    refresh.await?;
+    let controls = executor
+        .stored_oplog(&id.agent_id)
+        .await
+        .into_iter()
+        .filter(|entry| matches!(entry, OplogEntry::SimulatedCrash { .. }))
+        .collect::<Vec<_>>();
+    assert!(
+        controls.is_empty(),
+        "no record for a refused simulated crash: {controls:?}"
+    );
+    shutdown.cancel();
+    Ok(())
 }

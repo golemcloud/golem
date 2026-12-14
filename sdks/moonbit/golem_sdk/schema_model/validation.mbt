@@ -64,6 +64,7 @@ pub suberror SchemaError {
   MisplacedRole(String)
   TextLengthRangeInverted
   BinaryByteRangeInverted
+  InvalidExample
   /// An `Option<X>` was declared where `X` is itself nullable on the canonical
   /// JSON wire (option-of-option, option-of-union-with-nullable-branch,
   /// option-of-ref-resolving-to-nullable). `inner` is a short description.
@@ -148,12 +149,13 @@ fn check_type(
   errors : Array[SchemaError],
 ) -> Unit {
   check_type_role(graph, ty, known, errors)
+  check_examples(ty.metadata, errors)
   match ty.body {
     Ref(id) => if !known.contains(id) { errors.push(DanglingRef(id)) }
     Record(fields) => {
       let seen : Map[String, Unit] = Map([])
       for f in fields {
-        check_member_role(f.metadata, errors)
+        check_member_metadata(f.metadata, errors)
         if !set_insert(seen, f.name) {
           errors.push(DuplicateFieldName(f.name))
         }
@@ -166,7 +168,7 @@ fn check_type(
       }
       let seen : Map[String, Unit] = Map([])
       for c in cases {
-        check_member_role(c.metadata, errors)
+        check_member_metadata(c.metadata, errors)
         if !set_insert(seen, c.name) {
           errors.push(DuplicateVariantCase(c.name))
         }
@@ -255,13 +257,28 @@ fn check_type(
 
 ///|
 /// The shape roles belong to a type, never to a field, a case or a union branch.
-fn check_member_role(
+fn check_member_metadata(
   metadata : @types.MetadataEnvelope,
   errors : Array[SchemaError],
 ) -> Unit {
+  check_examples(metadata, errors)
   match shape_role_name(metadata.role) {
     Some(role) => errors.push(MisplacedRole(role))
     None => ()
+  }
+}
+
+///|
+fn check_examples(
+  metadata : @types.MetadataEnvelope,
+  errors : Array[SchemaError],
+) -> Unit {
+  for text in metadata.examples {
+    try @json.parse(text) catch {
+      _ => errors.push(InvalidExample)
+    } noraise {
+      _ => ()
+    }
   }
 }
 
@@ -478,7 +495,7 @@ fn validate_union(
   }
   let seen : Map[String, Unit] = Map([])
   for branch in branches {
-    check_member_role(branch.metadata, errors)
+    check_member_metadata(branch.metadata, errors)
     if !set_insert(seen, branch.tag) {
       errors.push(DuplicateUnionTag(branch.tag))
     }

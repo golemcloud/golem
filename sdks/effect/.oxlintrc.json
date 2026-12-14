@@ -1,0 +1,25 @@
+{
+  "$schema": "./node_modules/@effect/tsgo/oxlint-schema.json",
+  "extends": ["./node_modules/@effect/tsgo/oxlint-presets/correctness.json"],
+  "categories": { "correctness": "off" },
+  "plugins": ["effecttsgo"],
+  "rules": {
+    "effecttsgo/any-unknown-in-error-context": "off",
+    "effecttsgo/unsafe-effect-type-assertion": "error",
+    "effecttsgo/lazy-promise-in-effect-sync": "error",
+    "effecttsgo/effect-in-void-success": "error",
+    "effecttsgo/return-effect-in-gen": "error",
+    "effecttsgo/layer-merge-all-with-dependencies": "error",
+    "effecttsgo/scope-in-layer-effect": "error"
+  },
+  "overrides": [
+    {
+      "files": ["test/**/*.types.test.ts", "test/**/*.types.test-d.ts", "test/**/*types.test-d.ts"],
+      "rules": {
+        "effecttsgo/floating-effect": "off",
+        "effecttsgo/missing-effect-context": "off",
+        "effecttsgo/unsafe-effect-type-assertion": "off"
+      }
+    }
+  ]
+}

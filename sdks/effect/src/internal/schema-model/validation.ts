@@ -29,6 +29,7 @@ import type {
   UnionBranch,
 } from "./model.js"
 import { checkRoleShape } from "./multimodalShape.js"
+import { parseJsonValue } from "./json.js"
 
 export type SchemaValidationErrorCode =
   | "dangling-ref"
@@ -63,6 +64,7 @@ export type SchemaValidationErrorCode =
   | "invalid-numeric-restriction"
   | "role-shape-mismatch"
   | "misplaced-role"
+  | "invalid-example"
   | "nullable-nesting"
 
 export interface SchemaValidationError {
@@ -161,7 +163,7 @@ function checkType(
           (name) => issue(errors, "duplicate-field-name", `duplicate field \`${name}\``),
         )
         body.fields.forEach((field) => {
-          checkRole(field.metadata, errors)
+          checkMetadata(field.metadata, errors)
           checkType(graph, field.body, errors, onPath)
         })
         break
@@ -172,7 +174,7 @@ function checkType(
           (name) => issue(errors, "duplicate-variant-case", `duplicate variant case \`${name}\``),
         )
         body.cases.forEach((entry) => {
-          checkRole(entry.metadata, errors)
+          checkMetadata(entry.metadata, errors)
           if (entry.payload) checkType(graph, entry.payload, errors, onPath)
         })
         break
@@ -556,14 +558,16 @@ function checkQuantity(
   }
 }
 
-/** The shape roles belong to a type, never to a field or a case. */
-function checkRole(metadata: MetadataEnvelope, errors: Errors): void {
+/** Check member metadata; shape roles belong to the type itself. */
+function checkMetadata(metadata: MetadataEnvelope, errors: Errors): void {
+  checkExamples(metadata, errors)
   const role = metadata.role?.tag
   if (role === "standard-multimodal" || role === "task-update")
     issue(errors, "misplaced-role", `role '${role}' must be on a type, not a field or a case`)
 }
 
 function checkTypeRole(graph: SchemaGraph, type: SchemaType, errors: Errors): void {
+  checkExamples(type.metadata, errors)
   const role = type.metadata.role?.tag
   if (role !== "standard-multimodal" && role !== "task-update") return
   // An unresolvable reference is reported by the reference check itself.
@@ -571,6 +575,16 @@ function checkTypeRole(graph: SchemaGraph, type: SchemaType, errors: Errors): vo
   const reason = checkRoleShape(graph, type)
   if (reason !== undefined)
     issue(errors, "role-shape-mismatch", `role '${role}' does not have its shape: ${reason}`)
+}
+
+function checkExamples(metadata: MetadataEnvelope, errors: Errors): void {
+  for (const example of metadata.examples) {
+    try {
+      parseJsonValue(example)
+    } catch {
+      issue(errors, "invalid-example", "schema example must be valid JSON")
+    }
+  }
 }
 
 function checkUnion(
@@ -585,7 +599,7 @@ function checkUnion(
     (tag) => issue(errors, "duplicate-union-tag", `duplicate union branch tag \`${tag}\``),
   )
   for (const branch of branches) {
-    checkRole(branch.metadata, errors)
+    checkMetadata(branch.metadata, errors)
     checkUnionBranch(graph, branch, errors)
     checkType(graph, branch.body, errors, onPath)
   }

@@ -33,7 +33,7 @@ Each store has its own schema in the same database. These are the schema names t
 | Executor scheduler | `golem_worker_executor_scheduler` |
 | Worker service sessions | `golem_worker_service_session_store` |
 
-Set `GOLEM__STATE_STORE=postgres` and the common `GOLEM__POSTGRES__HOST`, `PORT`, `DATABASE`, `USERNAME`, `PASSWORD` and `MAX_CONNECTIONS` fields on each service. The module assigns these schemas. With sessions in PostgreSQL, the cluster needs no Redis. To use a Redis cache, set `GOLEM__CACHE__ENABLED=true` and its connection under `GOLEM__CACHE__*`, for example `GOLEM__CACHE__HOST`. This also selects Redis for gateway sessions. The MCP session store inherits it unless `advanced.worker_service.mcp.session_storage` overrides it. To override the gateway session store, use `advanced.worker_service.gateway_session_storage`. Agent state remains in PostgreSQL. The server does not copy sessions between stores. Cache loss or switching session stores can require users to authenticate again.
+Set `GOLEM__STATE_STORE=postgres` and the common `GOLEM__POSTGRES__HOST`, `PORT`, `DATABASE`, `USERNAME`, `PASSWORD` and `MAX_CONNECTIONS` fields on each service. The module assigns these schemas. With sessions in PostgreSQL, the cluster needs no Redis. To use a Redis cache, set `GOLEM__CACHE__ENABLED=true` and its connection under `GOLEM__CACHE__*`, for example `GOLEM__CACHE__HOST`. This also selects Redis for gateway sessions. To override the gateway session store, use `advanced.worker_service.gateway_session_storage`. Agent state remains in PostgreSQL. The server does not copy sessions between stores. Cache loss or switching session stores can require users to authenticate again.
 
 ### S3
 

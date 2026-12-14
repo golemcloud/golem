@@ -135,17 +135,17 @@ object JsMacAddress {
 
 @js.native
 private[golem] sealed trait JsDbConnection extends js.Object {
-  def query(statement: String, params: js.Array[js.Any]): js.Any   = js.native
-  def execute(statement: String, params: js.Array[js.Any]): js.Any = js.native
-  def beginTransaction(): JsDbTransaction                          = js.native
+  def query(statement: String, params: js.Array[js.Any]): js.Promise[js.Any]   = js.native
+  def execute(statement: String, params: js.Array[js.Any]): js.Promise[js.Any] = js.native
+  def beginTransaction(): js.Promise[JsDbTransaction]                          = js.native
 }
 
 @js.native
 private[golem] sealed trait JsDbTransaction extends js.Object {
-  def query(statement: String, params: js.Array[js.Any]): js.Any   = js.native
-  def execute(statement: String, params: js.Array[js.Any]): js.Any = js.native
-  def commit(): Unit                                               = js.native
-  def rollback(): Unit                                             = js.native
+  def query(statement: String, params: js.Array[js.Any]): js.Promise[js.Any]   = js.native
+  def execute(statement: String, params: js.Array[js.Any]): js.Promise[js.Any] = js.native
+  def commit(): js.Promise[Unit]                                               = js.native
+  def rollback(): js.Promise[Unit]                                             = js.native
 }
 
 // --- DbResult / DbColumn / DbRow ---

@@ -57,13 +57,16 @@ use golem_common::model::authority::{CatalogOperation, TargetKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandClass {
-    /// Inspects an execution and needs a read verb on the target.
+    /// Inspects an execution and needs a read verb on the target. The audit
+    /// records it also when it is allowed.
     ManagementRead,
-    /// Creates or changes an execution. The parts of its operation name the
-    /// verbs that authorize it.
+    /// Changes or removes an existing execution. The parts of its operation
+    /// name the verbs that authorize it. The audit records it also when it is
+    /// allowed.
     ManagementControl,
-    /// Invokes an agent or a tool, or reads, feeds or cancels an invocation,
-    /// under invocation grants.
+    /// Creates or upserts an agent, invokes an agent or a tool, or reads,
+    /// feeds or cancels an invocation, under invocation grants. The audit
+    /// records it only when it is denied.
     InvocationGrant,
     /// Runs a command of a tool hosted by an agent, under the hosted-exec
     /// checks: `agent : exec` on the agent and `tool : invoke` on the tool.
@@ -318,14 +321,11 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     // A fresh creation is `agent : create`, not `invoke` (`create-agent`),
     // under the creation admission and the creation card. `--keyed` creates
     // the keyed agent and fails when it exists. The command takes only a key.
+    // It is an invocation: an invocation start without a method also decides
+    // `create-agent`, so the audit records it only when it is denied.
     CommandRow {
         path: &["agent", "create"],
-        modes: &[only(
-            "create",
-            ManagementControl,
-            C::CreateAgent,
-            &[NewAgent],
-        )],
+        modes: &[only("create", InvocationGrant, C::CreateAgent, &[NewAgent])],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -336,10 +336,11 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     },
     // A methodless upsert is `invoke` on any one method of the keyed agent,
     // which it creates when it does not exist (`upsert-agent`). The command
-    // takes only a key.
+    // takes only a key. It is an invocation, so the audit records it only
+    // when it is denied.
     CommandRow {
         path: &["agent", "upsert"],
-        modes: &[only("upsert", ManagementControl, C::UpsertAgent, AGENT)],
+        modes: &[only("upsert", InvocationGrant, C::UpsertAgent, AGENT)],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -730,6 +731,20 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // The operation reads the oplog of the agent that owns the invocation. Each step of the
+    // walk below it is a read of its own, in the oplog of one agent of the tree: an agent whose
+    // oplog the reader may not read shows as opaque instead of failing the command.
+    CommandRow {
+        path: &["invocation", "trace"],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[("max_nodes", 100)],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // ── exec ─────────────────────────────────────────────────────────────
     // Without `-c`, a session; with `-c`, the script's raw stdout and stderr,
     // and no JSON output type. Each command of a session, and a script, is a
@@ -814,6 +829,7 @@ mod test {
         &["invocation", "get"],
         &["invocation", "list"],
         &["invocation", "cancel"],
+        &["invocation", "trace"],
         &["ssh"],
         &["tool", "invoke"],
     ];

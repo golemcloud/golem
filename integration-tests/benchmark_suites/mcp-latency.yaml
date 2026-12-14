@@ -3,8 +3,7 @@
 #
 # cloud-perf runs it with `suite: mcp-latency.yaml` against the golem-release cluster, whose
 # replica counts the workflow sets (three worker-service replicas). To compare two server builds,
-# run the same benchmark binary against each build, with the same session affinity on the
-# gateway, and state that affinity in the run note. The benchmark binary must contain
+# run the same benchmark binary against each build. The benchmark binary must contain
 # `mcp-latency`, so build it from a golem ref that has it, also for the run against the older
 # server.
 #

@@ -155,15 +155,16 @@ const classify = (cause: unknown): { reason: RdbmsErrorReason; detail: string } 
 };
 
 /**
- * Build a `wrap(op, fn)` helper for one driver. Synchronous host calls run
- * inside `fn`; any throw is re-wrapped into a driver-typed {@link RdbmsError}
- * (unless it already is one). Returns `fn`'s value on success.
+ * Build a `wrap(op, fn)` helper for one driver. Host calls are awaited inside
+ * `fn`; any throw or rejection is re-wrapped into a driver-typed
+ * {@link RdbmsError} (unless it already is one). Resolves to `fn`'s value on
+ * success.
  */
 export const makeWrap =
   (driver: string, ErrorCtor: new (cause: unknown, op: string, driver: string) => RdbmsError) =>
-  <A>(operation: string, fn: () => A): A => {
+  async <A>(operation: string, fn: () => Promise<A> | A): Promise<A> => {
     try {
-      return fn();
+      return await fn();
     } catch (cause) {
       if (cause instanceof RdbmsError) throw cause;
       throw new ErrorCtor(cause, operation, driver);

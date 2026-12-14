@@ -668,6 +668,7 @@ impl OplogService for PrimaryOplogService {
         lifecycle: &mut OplogLifecycleGuard,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        _fingerprint: AgentFingerprint,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
         record_oplog_call("delete");
@@ -676,9 +677,12 @@ impl OplogService for PrimaryOplogService {
         let is = self.indexed_storage.clone();
         let ns_owner = owned_agent_id.clone();
         let key = Self::oplog_key(owned_agent_id);
-        // The entries and the epoch record go in one step, and only while the record is still
-        // this executor's: a delete that outlived the agent's shard is refused like a write, and
-        // leaves the new owner's oplog alone.
+        // The entries, the epoch record and the archive write claim go in one step, and only
+        // while the record is still this executor's: a delete that outlived the agent's shard is
+        // refused like a write, and leaves the new owner's oplog alone. A request of an archive
+        // transfer of this agent that is still on its way checks the claim where it lands, so it
+        // writes nothing once the claim is gone, also into an agent created again with this ID at
+        // the same epoch.
         let outcome = retry_maintenance_storage_op(&self.retry_config, "delete", &key, || {
             let is = is.clone();
             let ns = IndexedStorageNamespace::OpLog {

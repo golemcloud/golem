@@ -85,7 +85,7 @@ func init() {
 		}
 		return s.Report{FirstChunkNanos: first, TotalNanos: uint64(time.Since(started).Nanoseconds()), ChunksRead: in.ChunkCount}
 	})
-	target := s.Target.Implement(func(id s.ID) *streamState { return &streamState{name: id.Name} })
+	target := s.Target.Implement(func(id s.TargetID) *streamState { return &streamState{name: id.Name} })
 	target.Handle(s.Output, func(_ *golem.Context[streamState], in s.StreamInput) golem.AgentStream[uint32] {
 		return output(in.Length, in.Domain, nil)
 	})
@@ -123,16 +123,16 @@ func init() {
 		ctx.State.scalar++
 		return ctx.State.scalar
 	})
-	caller := s.Caller.Implement(func(id s.ID) *streamState { return &streamState{name: id.Name} })
+	caller := s.Caller.Implement(func(id s.CallerID) *streamState { return &streamState{name: id.Name} })
 	caller.Handle(s.ScalarCall, func(ctx *golem.Context[streamState], _ golem.Unit) uint64 {
-		return s.Increment.MustCall(s.Target.Upsert(s.ID{Name: ctx.State.name}), golem.Unit{})
+		return s.Increment.MustCall(s.Target.Upsert(s.TargetID{Name: ctx.State.name}), golem.Unit{})
 	})
 	caller.Handle(s.Producer, func(ctx *golem.Context[streamState], in s.ChunkInput) s.Report {
 		if in.ChunkCount == 0 {
 			panic("chunk count must be positive")
 		}
 		started := time.Now()
-		stream := s.Chunks.MustCall(s.Target.Upsert(s.ID{Name: ctx.State.name}), in)
+		stream := s.Chunks.MustCall(s.Target.Upsert(s.TargetID{Name: ctx.State.name}), in)
 		defer stream.Close()
 		var first uint64
 		var count uint32

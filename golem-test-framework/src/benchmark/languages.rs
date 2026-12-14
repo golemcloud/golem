@@ -203,6 +203,17 @@ impl Sdk {
         }
     }
 
+    pub fn recovery_fixture(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Rust => ("benchmark_recovery_rust_release", "benchmark:recovery-rust"),
+            Self::TypeScript => ("benchmark_recovery_ts", "benchmark:recovery-ts"),
+            Self::Effect => ("benchmark_recovery_effect", "benchmark:recovery-effect"),
+            Self::Scala => ("benchmark_recovery_scala", "benchmark:recovery-scala"),
+            Self::MoonBit => ("benchmark_recovery_moonbit", "benchmark:recovery-moonbit"),
+            Self::Go => ("benchmark_recovery_go", "benchmark:recovery-go"),
+        }
+    }
+
     pub fn streaming_name(self, family: usize) -> &'static str {
         const NAMES: [[&str; 6]; 8] = [
             [

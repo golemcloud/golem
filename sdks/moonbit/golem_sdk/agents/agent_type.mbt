@@ -58,6 +58,7 @@ pub(all) struct AgentConfigDef {
   source : @common.AgentConfigSource
   path : Array[String]
   value_type : @model.SchemaGraph
+  default_value : @model.SchemaValue?
 }
 
 ///|
@@ -183,6 +184,7 @@ pub fn AgentTypeDef::to_agent_type(
       source: decl.source,
       path: decl.path,
       value_type: encoder.encode_type(decl.value_type.root),
+      default_value: decl.default_value.map(@model.schema_value_to_wit),
     })
   }
   let schema = encoder.finish()
