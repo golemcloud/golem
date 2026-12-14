@@ -96,6 +96,9 @@ async fn a_manual_update_racing_a_terminal_failure_is_rejected_without_pending_w
             agent_id,
             worker_id,
         } = start_snapshot_update_agent(&executor, &component, HashMap::new()).await?;
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
+            .await?;
         let target = executor.update_component(&component.id, V1).await?;
         let FetchGate { entered, release } = outage.gate_metadata(target.revision);
         let mut update = {
@@ -136,11 +139,17 @@ async fn a_manual_update_racing_a_terminal_failure_is_rejected_without_pending_w
         // Failure publication must finish before the actor can admit the manual update.
         assert_pending(&mut update, "manual admission behind a terminal failure").await;
         failure_release.send(false).unwrap();
-        assert!(
-            within(STATUS_TIMEOUT, "the failed invocation", invocation)
-                .await??
-                .is_err()
-        );
+        let failure = within(STATUS_TIMEOUT, "the failed invocation", invocation)
+            .await??
+            .expect_err("the source invocation fails");
+        if terminal_status == AgentStatus::Failed {
+            assert_worker_error!(failure, WorkerExecutorError::InvocationFailed { .. });
+        } else {
+            assert_worker_error!(
+                failure,
+                WorkerExecutorError::Runtime { details } if details == "Process exited"
+            );
+        }
         let error = within(STATUS_TIMEOUT, "the refused manual update", update)
             .await??
             .expect_err("the initial healthy status cannot authorize work after a failure");
