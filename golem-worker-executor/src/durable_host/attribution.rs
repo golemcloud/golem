@@ -316,6 +316,17 @@ impl InvocationAttribution {
         self.has_task_group_of(|group| group == key)
     }
 
+    /// The invocations that have an export task, or a subtask of one, that has not exited yet.
+    pub fn task_group_keys(&self) -> HashSet<InvocationKey> {
+        self.state
+            .lock()
+            .unwrap()
+            .groups
+            .values()
+            .copied()
+            .collect()
+    }
+
     /// Whether an export task, or a subtask of one, of an invocation that `of` accepts has not
     /// exited yet.
     pub fn has_task_group_of(&self, of: impl Fn(InvocationKey) -> bool) -> bool {

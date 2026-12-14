@@ -65,6 +65,32 @@ pub struct AgentFileContentsResult {
     pub path: String,
     pub output_path: PathBuf,
     pub bytes: usize,
+    pub source: AgentFileSource,
+}
+
+/// Where a read found the file of an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AgentFileSource {
+    /// The live files of the agent.
+    Live,
+    /// The filesystem snapshot whose record is at this oplog index.
+    Snapshot { oplog_index: u64 },
+}
+
+impl From<golem_common::model::filesystem::FileReadSource> for AgentFileSource {
+    fn from(value: golem_common::model::filesystem::FileReadSource) -> Self {
+        match value {
+            golem_common::model::filesystem::FileReadSource::Live => Self::Live,
+            golem_common::model::filesystem::FileReadSource::Snapshot { index } => Self::Snapshot {
+                oplog_index: index.as_u64(),
+            },
+        }
+    }
 }
 
 impl NoTextOutput for AgentFileContentsResult {}

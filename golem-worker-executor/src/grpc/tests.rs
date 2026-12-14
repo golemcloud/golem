@@ -121,6 +121,31 @@ mod caller_decoding {
         assert_eq!(decoded, caller);
     }
 
+    /// A route session delete names the caller of its route request: without one it is refused,
+    /// and with one its cancel records exactly that caller.
+    #[test]
+    fn export_stream_control_requires_its_caller() {
+        use crate::worker::durable_stream_slots::ExportStreamControlRequest;
+        use golem_api_grpc::proto::golem::workerexecutor::v1::ExportStreamControl;
+
+        let control = |caller: Option<Caller>| ExportStreamControl {
+            session: "session".to_string(),
+            slot: None,
+            expected_method: "DELETE".to_string(),
+            route_scope: "scope".to_string(),
+            caller: caller.map(Into::into),
+        };
+        let Err(error) = ExportStreamControlRequest::try_from(control(None)) else {
+            panic!("a route session delete without a caller was accepted");
+        };
+        assert!(error.to_string().contains("caller is missing"), "{error}");
+        let Ok(request) = ExportStreamControlRequest::try_from(control(Some(sample_caller())))
+        else {
+            panic!("a route session delete with a caller was refused");
+        };
+        assert_eq!(request.requester, sample_caller());
+    }
+
     #[test]
     fn can_start_worker_refuses_a_missing_caller() {
         use crate::grpc::invocation::CanStartWorker;

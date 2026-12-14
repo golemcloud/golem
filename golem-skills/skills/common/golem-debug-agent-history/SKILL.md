@@ -83,16 +83,19 @@ Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled
 | `GROW MEMORY` | Memory growth — shows size increase |
 | `CREATE RESOURCE` / `DROP RESOURCE` | Resource lifecycle — shows resource id |
 | `ENQUEUED UPDATE` / `SUCCESSFUL UPDATE` / `FAILED UPDATE` | Component update lifecycle |
-| `ACTIVATE PLUGIN` / `DEACTIVATE PLUGIN` | Plugin lifecycle — shows plugin name, version, priority |
-| `REVERT` | Oplog revert — shows target oplog index |
-| `CANCEL INVOCATION` | Cancelled pending invocation — shows idempotency key |
+| `ACTIVATE PLUGIN` / `DEACTIVATE PLUGIN` | Plugin lifecycle — shows plugin name, version, priority, and who requested it |
+| `REVERT` | Oplog revert — shows the dropped region and who requested it |
+| `SIMULATED CRASH` | Accepted simulated crash — shows who requested it; the restart follows |
+| `RESUME REQUESTED` | Accepted resume that continues no interrupted invocation (of a suspended, idle or retrying agent, or a forced resume) — shows who requested it; changes no status |
+| `CANCEL INVOCATION` | Cancelled pending invocation — shows idempotency key, and who requested the cancel (a management request, or the delete of an HTTP route's Durable Streams session); none for internal cleanup |
 | `BEGIN REMOTE TRANSACTION` / `COMMITTED REMOTE TRANSACTION` / `ROLLED BACK REMOTE TRANSACTION` | Remote transaction lifecycle |
 | `SNAPSHOT` | Snapshot data — shows mime type and data (JSON or binary size), and the filesystem snapshot name when the record has one |
 | `SNAPSHOT CONFIRMED` | The named filesystem snapshot is in the store — shows the filesystem snapshot name |
 | `OPLOG PROCESSOR CHECKPOINT` | Plugin oplog processor checkpoint — shows plugin, target agent, confirmed/sending indices |
 | `SET RETRY POLICY` / `REMOVE RETRY POLICY` | Retry policy changes |
 | `RESTART` | Agent restart |
-| `INTERRUPTED` / `EXITED` | Agent interrupted or exited |
+| `RESUMED` | A start that continues an interrupted invocation; shows who requested the resume, none for a start that no resume asked for |
+| `INTERRUPTED` / `EXITED` | Agent interrupted or exited; an interrupt shows who requested it, none for an internal interrupt |
 | `CARD INSTALLED` / `CARD DERIVED` / `CARD REVOKED` / `CARD EXPIRED` / `CARD TRANSFER STARTED` / … | Permission card lifecycle |
 | `STREAM REGISTERED` / `STREAM ITEMS` / `STREAM END` / `STREAM CANCEL` / `STREAM SESSION` | Streaming invocation events |
 | `ENQUEUED EXTERNAL TOOL` / `INVOKE EXTERNAL TOOL` | External tool invocations on the agent |
@@ -113,6 +116,11 @@ golem agent oplog <AGENT_ID> --from 100
 Search for specific entries:
 ```shell
 golem agent oplog <AGENT_ID> --query "error"
+```
+
+Find every control and update request, with who requested it (`requester.original:<subject>` narrows it to one actor). A control is found on the entry of its effect; an interrupt that never reaches a terminal write leaves no entry:
+```shell
+golem agent oplog <AGENT_ID> --query "requester:/.+/"
 ```
 
 Read a search page by page, passing back the `cursor` of each page until a page has none:

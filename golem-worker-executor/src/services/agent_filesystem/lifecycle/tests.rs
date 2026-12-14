@@ -890,6 +890,179 @@ async fn reconstruction_requires_initial_materialization_and_replay_drain() {
 }
 
 #[test]
+#[timeout("10s")]
+async fn an_invocation_follows_only_its_own_resident_generation_and_keeps_its_drain() {
+    let (filesystem, control, _) =
+        bound_reconstructing_with_recovery(ResolvedStorageLimits::Unlimited, None).await;
+    let filesystem = materialize_baseline(
+        filesystem,
+        no_initial_files().await,
+        None::<std::convert::Infallible>,
+    )
+    .await
+    .unwrap();
+    let replay = reconstruction_generation_handle(&filesystem).unwrap();
+    let (body, invocation) = replay.for_invocation();
+    let target = PathTarget::at_root(&body, "file").unwrap();
+    let filesystem = finish_replay(filesystem).await.unwrap();
+    let (parked, pending) = spawn_handover_open(body.clone(), target);
+    parked.await.unwrap();
+    assert!(
+        !body.has_calls(),
+        "waiting for residence must not hold a drain lease"
+    );
+    assert!(!has_call(&control, "open("));
+    control.push_observe_allocation(Err(unsupported_allocation()));
+    control.push_open(Ok(SandboxHandle::scripted_file(17029)));
+    let filesystem = finish_reconstruction(filesystem).await.unwrap();
+    let opened = pending.await.unwrap().unwrap();
+    assert_eq!(
+        control
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("open("))
+            .count(),
+        1
+    );
+
+    assert!(matches!(
+        PathTarget::at_root(&body, "file"),
+        Err(AccessError::Revoked)
+    ));
+    let (other, other_control, _) = resident(Err(unsupported_allocation())).await;
+    let wrong = body.with_published_phase(&resident_generation_handle(&other));
+    assert!(matches!(
+        PathTarget::at_root(&wrong, "file"),
+        Err(AccessError::Revoked)
+    ));
+
+    let published = body.with_published_phase(&resident_generation_handle(&filesystem));
+    control.push_close(Ok(()));
+    close(opened.node).await.unwrap();
+    invocation.close_and_drain().await;
+    assert!(matches!(
+        open(
+            &published,
+            PathTarget::at_root(&published, "closed").unwrap(),
+            OpenOptions::Existing {
+                expected: ObjectKind::File,
+                access: AccessMode::Read,
+                follow: Follow::Yes,
+            }
+        ),
+        Err(AccessError::Revoked)
+    ));
+    let owner = resident_generation_handle(&filesystem);
+    let filesystem = seal(filesystem);
+    assert!(matches!(
+        open(
+            &owner,
+            PathTarget::at_root(&owner, "retired").unwrap(),
+            OpenOptions::Existing {
+                expected: ObjectKind::File,
+                access: AccessMode::Read,
+                follow: Follow::Yes,
+            }
+        ),
+        Err(AccessError::Revoked)
+    ));
+    control.push_delete_and_verify(Ok(()));
+    delete(filesystem).await.unwrap();
+    other_control.push_delete_and_verify(Ok(()));
+    delete(seal(other)).await.unwrap();
+}
+
+#[test]
+#[timeout("10s")]
+async fn a_filesystem_handover_wait_ends_when_its_invocation_closes() {
+    assert_handover_wait_is_revoked(false).await;
+}
+
+#[test]
+#[timeout("10s")]
+async fn a_filesystem_handover_wait_ends_when_its_generation_is_sealed() {
+    assert_handover_wait_is_revoked(true).await;
+}
+
+async fn assert_handover_wait_is_revoked(seal_generation: bool) {
+    let (filesystem, control, _) =
+        bound_reconstructing_with_recovery(ResolvedStorageLimits::Unlimited, None).await;
+    let filesystem = materialize_baseline(
+        filesystem,
+        no_initial_files().await,
+        None::<std::convert::Infallible>,
+    )
+    .await
+    .unwrap();
+    let (body, invocation) = reconstruction_generation_handle(&filesystem)
+        .unwrap()
+        .for_invocation();
+    let target = PathTarget::at_root(&body, "file").unwrap();
+    let filesystem = finish_replay(filesystem).await.unwrap();
+    let (parked, mut pending) = spawn_handover_open(body.clone(), target);
+    parked.await.unwrap();
+    assert!(!body.has_calls());
+
+    if !seal_generation {
+        invocation.close_and_drain().await;
+        assert!(matches!(
+            (&mut pending).await.unwrap(),
+            Err(Error::Access(AccessError::Revoked))
+        ));
+    }
+    let (generation, stage) = filesystem.into_parts();
+    let filesystem = sealed_filesystem(generation, stage.meter);
+    if seal_generation {
+        assert!(matches!(
+            pending.await.unwrap(),
+            Err(Error::Access(AccessError::Revoked))
+        ));
+    }
+    assert!(
+        !has_call(&control, "open("),
+        "revoked work must never reach the backend"
+    );
+    control.push_delete_and_verify(Ok(()));
+    delete(filesystem).await.unwrap();
+}
+
+fn spawn_handover_open(
+    handle: FilesystemGenerationHandle<ScriptedSandboxFilesystem>,
+    target: PathTarget,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::task::JoinHandle<Result<Opened, Error>>,
+) {
+    let (parked, receiver) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let pending = handle.call_when_ready(|handle| {
+            open(
+                handle,
+                target.clone(),
+                OpenOptions::Existing {
+                    expected: ObjectKind::File,
+                    access: AccessMode::ReadWrite,
+                    follow: Follow::Yes,
+                },
+            )
+        });
+        tokio::pin!(pending);
+        let mut parked = Some(parked);
+        std::future::poll_fn(|cx| {
+            let result = pending.as_mut().poll(cx);
+            if result.is_pending()
+                && let Some(parked) = parked.take()
+            {
+                let _ = parked.send(());
+            }
+            result
+        })
+        .await
+    });
+    (receiver, task)
+}
+
+#[test]
 async fn initial_file_materialization_without_storage_metering_needs_no_billing_window() {
     let id = agent_id();
     let service = Arc::new(InitialAgentFilesService::new(Arc::new(

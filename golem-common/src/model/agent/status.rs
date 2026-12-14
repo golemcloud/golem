@@ -1051,6 +1051,8 @@ pub struct AgentStatusRecord {
     /// when the last entry does not load or restore. A successful update clears it together with
     /// the last automatic snapshot entry.
     pub previous_usable_automatic_snapshot: Option<UsableAutomaticSnapshot>,
+    /// The last committed replacement of periodic snapshot rejections and its incarnation.
+    pub rejected_periodic_snapshots: Option<(AgentFingerprint, Vec<OplogIndex>)>,
     /// Completed external invocations since the last written `Snapshot` entry, including
     /// constructors, returned method errors and pre-execution rejections. Traps, entity-body
     /// failures and rejections after a user cancellation do not count.
@@ -1110,6 +1112,7 @@ impl Default for AgentStatusRecord {
             authoritative_snapshot: None,
             last_automatic_snapshot: None,
             previous_usable_automatic_snapshot: None,
+            rejected_periodic_snapshots: None,
             invocations_since_snapshot: 0,
             agent_mode: AgentMode::Durable,
         }

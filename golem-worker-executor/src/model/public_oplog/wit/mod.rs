@@ -39,8 +39,9 @@ use tracing::{
 pub(crate) use values::reject_quota_handles_in_oplog_entries;
 use values::{
     decode_untyped_schema_value, encode_public_typed_schema_value, encode_untyped_schema_value,
-    oplog_payload_from_wit, oplog_payload_to_wit, replay_divergence_from_wit,
-    replay_divergence_to_wit, requester_from_wit, requester_to_wit, update_failure_class_from_wit,
+    oplog_payload_from_wit, oplog_payload_to_wit, optional_requester_from_wit,
+    optional_requester_to_wit, replay_divergence_from_wit, replay_divergence_to_wit,
+    requester_from_wit, requester_to_wit, update_failure_class_from_wit,
     update_failure_class_to_wit,
 };
 
@@ -69,13 +70,14 @@ use golem_common::model::oplog::public_oplog_entry::{
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
     HostStreamFrameParams, InterruptedParams, LogParams, ManualUpdateParameters,
     MemorySizeReconciledParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams,
-    PendingUpdateParams, PluginInstallationDescription, PreCommitRemoteTransactionParams,
-    PreRollbackRemoteTransactionParams, PublicAgentInvocation, PublicAgentInvocationResult,
-    PublicAttribute, PublicAttributeValue, PublicDurableFunctionType, PublicExternalToolResult,
-    PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind, PublicSpanOutcome,
-    PublicSpanStarted, RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams,
-    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams,
-    RpcWaitersWokenParams, SecretStandInCreatedParams, SetRetryPolicyParams,
+    PendingUpdateParams, PeriodicSnapshotRejectionsParams, PluginInstallationDescription,
+    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, PublicAgentInvocation,
+    PublicAgentInvocationResult, PublicAttribute, PublicAttributeValue, PublicDurableFunctionType,
+    PublicExternalToolResult, PublicSpanAttributes, PublicSpanData, PublicSpanFinished,
+    PublicSpanKind, PublicSpanOutcome, PublicSpanStarted, RecoverySucceededParams,
+    RemoveRetryPolicyParams, RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
+    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
+    SecretStandInCreatedParams, SetRetryPolicyParams, SimulatedCrashParams,
     SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
     StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, StringAttributeValue,
     SuccessfulUpdateParams, SuspendParams, ToolAttachmentControlParams, ToolAttachmentReadParams,

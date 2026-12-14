@@ -34,8 +34,8 @@ mod invocation_id;
 mod retry;
 
 pub(crate) use custom::{
-    ActiveCustomInvocation, CustomInvocationScope, GuestTaskContext, OpenCustomInvocationScope,
-    RetryPolicyScope,
+    ActiveCustomInvocation, CustomInvocationScope, GuestTaskContext, NativeCustomInvocationScope,
+    OpenCustomInvocationScope, RetryPolicyScope,
 };
 pub use custom::{
     CustomBeginLifecycle, CustomInvocationContextSnapshot, LiveCustomDurableInvocation,

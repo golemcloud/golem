@@ -490,6 +490,7 @@ async fn component_processors_installed_from_a_file_package_deliver_each_invocat
     fs::create_dir_all(ctx.cwd_path_join("installer"))?;
     ctx.cd("installer");
     std::fs::copy(&counters, ctx.cwd_path_join("component.wasm"))?;
+    fs::write_str(ctx.cwd_path_join("fixture-config.txt"), "processor fixture")?;
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
         formatdoc! {r#"
@@ -506,6 +507,11 @@ async fn component_processors_installed_from_a_file_package_deliver_each_invocat
                     component: {PROCESSOR_COMPONENT}
                     parameters:
                       callback-url: {metrics_url}
+            agents:
+              PackageFileAgent:
+                config:
+                  file: ./fixture-config.txt
+                  text: processor fixture
         "#, environment = environment(versions::sdk::MANIFEST), audit_url = audit.url, metrics_url = metrics.url},
     )?;
     assert!(
