@@ -317,6 +317,15 @@ pub trait GolemHostApi {
         start_index: u64,
         response: Vec<u8>,
     ) -> Result<(), String>;
+    /// Enriches a forged raw `Log` at `entry_index` of the oplog of `agent_id`, whose writer is
+    /// the agent invocation that starts at `invocation_index`, and gives the invocation ID that
+    /// the enriched line names.
+    fn enrich_forged_log(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        invocation_index: u64,
+    ) -> Result<Option<String>, String>;
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String>;
     fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
     fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
@@ -1344,6 +1353,49 @@ impl GolemHostApi for GolemHostApiImpl {
             metadata.component_revision,
         )
         .map(|_| ())
+    }
+
+    fn enrich_forged_log(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        invocation_index: u64,
+    ) -> Result<Option<String>, String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::Log(oplog::RawLogParameters {
+            timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+            parent_start_index: None,
+            invocation: Some(invocation_index),
+            level: oplog::LogLevel::Info,
+            context: String::new(),
+            message: "forged line".to_string(),
+            trace_context: None,
+        });
+        let enriched = oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )?;
+        match enriched.into_iter().next().map(|enriched| enriched.entry) {
+            Some(oplog::PublicOplogEntry::Log(log)) => Ok(log.invocation_id.map(|id| {
+                let hex = format!(
+                    "{:032x}",
+                    (u128::from(id.high_bits) << 64) | u128::from(id.low_bits)
+                );
+                format!(
+                    "{}-{}-{}-{}-{}",
+                    &hex[0..8],
+                    &hex[8..12],
+                    &hex[12..16],
+                    &hex[16..20],
+                    &hex[20..32]
+                )
+            })),
+            other => Err(format!("the enrichment gave {other:?}, not a log line")),
+        }
     }
 
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String> {

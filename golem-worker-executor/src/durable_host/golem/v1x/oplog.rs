@@ -278,7 +278,8 @@ fn expected_request_window(
 }
 
 /// Checks the grant for every oplog index that enriching `entries` reads. When the grant allows
-/// the read, returns the retention that named the divergence indexes that the grant check covers.
+/// the read, returns the retention that named the divergence indexes that the grant check covers,
+/// and the incarnation of the agent that the grant check authorized.
 /// When the grant denies the read, rejects the handles in `entries` and returns the request to
 /// record with the denial, which holds only the entry indexes.
 async fn oplog_enrichment_denial<Ctx: WorkerCtx>(
@@ -286,7 +287,10 @@ async fn oplog_enrichment_denial<Ctx: WorkerCtx>(
     owned_agent_id: &OwnedAgentId,
     entries: &mut Option<Vec<(u64, golem_api_1_x::oplog::OplogEntry)>>,
     component_revision: u64,
-) -> Result<Result<OplogRetention, (HostRequestGolemApiOplogEnrich, String)>, WorkerExecutorError> {
+) -> Result<
+    Result<(OplogRetention, AgentFingerprint), (HostRequestGolemApiOplogEnrich, String)>,
+    WorkerExecutorError,
+> {
     let mut authorized = None;
     let denied = if owned_agent_id.environment_id != ctx.owned_agent_id.environment_id {
         true
@@ -306,7 +310,7 @@ async fn oplog_enrichment_denial<Ctx: WorkerCtx>(
             identity.create_parameters().owner_kind,
             retention,
         );
-        authorized = Some(retention);
+        authorized = Some((retention, identity.fingerprint));
         oplog_entries_denied(ctx, owned_agent_id, &read_indexes).await?
     } else {
         true
@@ -476,7 +480,8 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
 }
 
 /// The error of a guest batch whose agent does not exist, or is another incarnation than the one
-/// that the first batch of the read read. The guest gets it as `agent-not-found`.
+/// that the first batch of the read read. The guest gets it as `agent-not-found`. An enrichment
+/// whose agent is another incarnation after its reads fails with this text.
 const OPLOG_AGENT_NOT_FOUND: &str = "the agent of the oplog read was not found";
 
 /// The lookup of the component revision at the start of a guest read without a previous batch:
@@ -580,24 +585,35 @@ async fn checked_guest_batch<Ctx: WorkerCtx, T>(
         }
         Err(_) => Ok(false),
     };
-    if let Some(fingerprint) = fingerprint {
-        let current = match ctx
-            .state
-            .worker_service
-            .resolve_agent_identity(owned_agent_id)
-            .await
-        {
-            Ok(current) => current,
-            Err(error) => return Ok(Err(error.to_string())),
-        };
-        if current.is_none_or(|identity| identity.fingerprint != fingerprint) {
-            return Ok(Err(OPLOG_AGENT_NOT_FOUND.to_string()));
-        }
+    if let Some(fingerprint) = fingerprint
+        && let Some(error) = overtaken_read_error(ctx, owned_agent_id, fingerprint).await
+    {
+        return Ok(Err(error));
     }
     if divergences_denied? {
         result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
     }
     Ok(result)
+}
+
+/// The error of a live read of the oplog of the incarnation `fingerprint` of the agent when the
+/// agent is no longer that incarnation after the read: `OPLOG_AGENT_NOT_FOUND`, or the error of
+/// the lookup. `None` when the agent is still that incarnation.
+async fn overtaken_read_error<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> Option<String> {
+    match ctx
+        .state
+        .worker_service
+        .resolve_agent_identity(owned_agent_id)
+        .await
+    {
+        Ok(Some(identity)) if identity.fingerprint == fingerprint => None,
+        Ok(_) => Some(OPLOG_AGENT_NOT_FOUND.to_string()),
+        Err(error) => Some(error.to_string()),
+    }
 }
 
 async fn get_oplog_chunk<Ctx: WorkerCtx>(
@@ -1256,6 +1272,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                     (handle, owned_agent_id, prepared_entries, authorized)
                 }
             };
+            let (authorized, fingerprint) = authorized;
 
             let entries = match prepared_entries {
                 Ok(entries) => entries,
@@ -1370,6 +1387,14 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
             }
             .await;
             let result = access.finish(result).map_err(|error| handle.trap(error))?;
+            // The storage of an oplog does not name the incarnation. When the agent was deleted,
+            // or deleted and created again under the same ID, after the grant check, the reads can
+            // find entries of another incarnation, such as a writer that a line would name, so
+            // the enrichment fails as not found.
+            let result = match overtaken_read_error(self, &owned_agent_id, fingerprint).await {
+                Some(error) => Err(error),
+                None => result,
+            };
 
             handle
                 .complete(self, HostResponseGolemApiOplogEntries { result })

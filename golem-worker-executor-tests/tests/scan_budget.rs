@@ -28,10 +28,12 @@ use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
-    LogLevel, OplogCursor as CommonOplogCursor, OplogEntry, OplogIndex, PublicOplogEntry,
-    PublicOplogPageEntry,
+    LogLevel, OplogCursor as CommonOplogCursor, OplogEntry, OplogIndex, PublicAgentInvocation,
+    PublicOplogEntry, PublicOplogPageEntry,
 };
-use golem_common::model::{AgentFilter, AgentFingerprint, OwnedAgentId, PromiseId, ScanCursor};
+use golem_common::model::{
+    AgentFilter, AgentFingerprint, InvocationId, OwnedAgentId, PromiseId, ScanCursor,
+};
 use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{GATE_TIMEOUT, TestDsl, poll_until, within};
@@ -1731,6 +1733,86 @@ async fn a_guest_search_batch_that_a_deletion_overtakes_is_not_found(
     )
     .await?;
     assert_eq!(result, Err(GUEST_AGENT_NOT_FOUND.to_string()));
+    Ok(())
+}
+
+/// The error of an enrichment whose agent is not found, as the guest gets it.
+const ENRICHMENT_AGENT_NOT_FOUND: &str = "the agent of the oplog read was not found";
+
+/// The index and the invocation ID of the first agent method invocation in the oplog of `agent`.
+async fn first_method_start(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+) -> anyhow::Result<(u64, InvocationId)> {
+    executor
+        .get_oplog(agent, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(started) => match &started.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(method) => {
+                    Some((entry.oplog_index.as_u64(), method.invocation_id))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("the oplog of {agent} has no agent method invocation"))
+}
+
+/// An enrichment of a guest that resolved the agent before the agent was deleted and created
+/// again, and that reads the writer of a line after it, fails with `agent-not-found`: the storage
+/// of the oplog does not name the incarnation, so the writer at the index of the original writer
+/// is an invocation of the new incarnation, and the line would name it.
+#[test]
+#[timeout("4m")]
+async fn an_enrichment_that_a_recreation_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test =
+        GuestReadOfAnotherAgent::start(deps, last_unique_id, host_api_tests, Default::default())
+            .await?;
+    let end = test.executor.get_oplog_last_index(&test.target_id).await?;
+    let old_end = test.grow_target_past(end).await?;
+    let (writer_index, _) = first_method_start(&test.executor, &test.target_id).await?;
+
+    let (read_entered, release_read) = test
+        .executor
+        .gate_next_oplog_service_read(&test.target_id.agent_id, OplogIndex::from_u64(writer_index));
+    let enriched = tokio::spawn({
+        let executor = test.executor.clone();
+        let component = test.component.clone();
+        let reader = test.reader.clone();
+        let target = test.target_id.agent_id.clone();
+        async move {
+            executor
+                .invoke_and_await_typed::<Result<Option<String>, String>>(
+                    &component,
+                    &reader,
+                    "enrich_forged_log",
+                    data_value!(target, writer_index + 1, writer_index),
+                )
+                .await
+        }
+    });
+    within(GATE_TIMEOUT, "the read of the writer", read_entered).await??;
+    test.recreate_target_past(old_end).await?;
+    let (recreated_index, recreated_writer) =
+        first_method_start(&test.executor, &test.target_id).await?;
+    assert_eq!(
+        recreated_index, writer_index,
+        "the new incarnation must have a writer at the index of the original writer"
+    );
+    release_read.send(()).unwrap();
+    let result = enriched.await??;
+    assert_eq!(
+        result,
+        Err(ENRICHMENT_AGENT_NOT_FOUND.to_string()),
+        "the line must not name the writer {recreated_writer} of the new incarnation"
+    );
     Ok(())
 }
 
