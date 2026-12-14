@@ -5118,6 +5118,13 @@ own error. A failed batch keeps the fingerprint. Tests:
 `a_first_guest_batch_whose_status_lookup_a_deletion_overtakes_is_not_found`,
 `a_first_guest_search_batch_whose_status_lookup_a_deletion_overtakes_is_not_found`, and the four
 `a_guest_{read,search}_batch_that_a_{recreation,deletion}_overtakes_is_not_found` tests.
+A guest `enrich-oplog-entries` keeps the fingerprint of the incarnation that its grant check
+authorized, in a live call and in the repair of an incomplete call. After its reads of the writers
+and owners outside its entries, also when a read failed, it fails with the not-found error of the
+guest reads (`OPLOG_AGENT_NOT_FOUND`) when the agent does not exist or is another incarnation,
+before it records the response, so a line does not name a writer of another incarnation. Replay of
+a completed call restores the recorded response. Tests:
+`tests/scan_budget.rs::an_enrichment_that_a_{recreation,deletion}_overtakes_is_not_found`.
 A guest batch that starts after index 1 takes the component revision at its start from the latest
 status of the agent, not from a scan of the entries before its start. A `Revert` entry records the
 revision that the agent runs the entries after it with (`restored_revision`, the revision of the

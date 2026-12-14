@@ -12,7 +12,9 @@ declare module 'golem:api/oplog@1.5.0' {
    * Enriches raw oplog entries into public oplog entries by resolving oplog payloads
    * and augmenting entries with component metadata and attribution. The attribution can read
    * the `start` entries of the entity invocations that own an entry, also when they are not
-   * in `entries`, so the oplog grant of the caller must cover them.
+   * in `entries`, so the oplog grant of the caller must cover them. The call fails with the
+   * error `the agent of the oplog read was not found` when the agent was deleted, or deleted
+   * and created again under the same ID, after the grant check of the call.
    * @throws string
    */
   export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): AttributedPublicOplogEntry[];

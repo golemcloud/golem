@@ -1739,8 +1739,10 @@ async fn a_guest_search_batch_that_a_deletion_overtakes_is_not_found(
 /// The error of an enrichment whose agent is not found, as the guest gets it.
 const ENRICHMENT_AGENT_NOT_FOUND: &str = "the agent of the oplog read was not found";
 
-/// The index and the invocation ID of the first agent method invocation in the oplog of `agent`.
-async fn first_method_start(
+/// The index and the invocation ID of the constructor invocation in the oplog of `agent`. The
+/// constructor starts right after the creation of the agent, so it has the same index in each
+/// incarnation; the number of entries after it can differ.
+async fn initialization_start(
     executor: &TestWorkerExecutor,
     agent: &OwnedAgentId,
 ) -> anyhow::Result<(u64, InvocationId)> {
@@ -1750,34 +1752,30 @@ async fn first_method_start(
         .iter()
         .find_map(|entry| match &entry.entry {
             PublicOplogEntry::AgentInvocationStarted(started) => match &started.invocation {
-                PublicAgentInvocation::AgentMethodInvocation(method) => {
-                    Some((entry.oplog_index.as_u64(), method.invocation_id))
+                PublicAgentInvocation::AgentInitialization(initialization) => {
+                    Some((entry.oplog_index.as_u64(), initialization.invocation_id))
                 }
                 _ => None,
             },
             _ => None,
         })
-        .ok_or_else(|| anyhow::anyhow!("the oplog of {agent} has no agent method invocation"))
+        .ok_or_else(|| anyhow::anyhow!("the oplog of {agent} has no constructor invocation"))
 }
 
-/// An enrichment of a guest that resolved the agent before the agent was deleted and created
-/// again, and that reads the writer of a line after it, fails with `agent-not-found`: the storage
-/// of the oplog does not name the incarnation, so the writer at the index of the original writer
-/// is an invocation of the new incarnation, and the line would name it.
-#[test]
-#[timeout("4m")]
-async fn an_enrichment_that_a_recreation_overtakes_is_not_found(
-    last_unique_id: &LastUniqueId,
+/// The result of a guest enrichment of a forged log line of the target, whose writer is the
+/// constructor invocation of the target, when `overtaking` changes the target after the
+/// enrichment resolved and authorized it, and before it reads the writer.
+async fn overtaken_enrichment(
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
+    last_unique_id: &LastUniqueId,
+    host_api_tests: &PrecompiledComponent,
+    overtaking: Overtaking,
+) -> anyhow::Result<Result<Option<String>, String>> {
     let test =
         GuestReadOfAnotherAgent::start(deps, last_unique_id, host_api_tests, Default::default())
             .await?;
-    let end = test.executor.get_oplog_last_index(&test.target_id).await?;
-    let old_end = test.grow_target_past(end).await?;
-    let (writer_index, _) = first_method_start(&test.executor, &test.target_id).await?;
+    let old_end = test.executor.get_oplog_last_index(&test.target_id).await?;
+    let (writer_index, writer) = initialization_start(&test.executor, &test.target_id).await?;
 
     let (read_entered, release_read) = test
         .executor
@@ -1799,20 +1797,57 @@ async fn an_enrichment_that_a_recreation_overtakes_is_not_found(
         }
     });
     within(GATE_TIMEOUT, "the read of the writer", read_entered).await??;
-    test.recreate_target_past(old_end).await?;
-    let (recreated_index, recreated_writer) =
-        first_method_start(&test.executor, &test.target_id).await?;
-    assert_eq!(
-        recreated_index, writer_index,
-        "the new incarnation must have a writer at the index of the original writer"
-    );
+    match overtaking {
+        Overtaking::Recreation => {
+            test.recreate_target_past(old_end).await?;
+            let (recreated_index, recreated_writer) =
+                initialization_start(&test.executor, &test.target_id).await?;
+            assert_eq!(
+                recreated_index, writer_index,
+                "the new incarnation must have a writer at the index of the original writer"
+            );
+            assert_ne!(
+                recreated_writer, writer,
+                "the writer of the new incarnation must be another invocation"
+            );
+        }
+        Overtaking::Deletion => test.executor.delete_worker(&test.target_id).await?,
+    }
     release_read.send(()).unwrap();
-    let result = enriched.await??;
-    assert_eq!(
-        result,
-        Err(ENRICHMENT_AGENT_NOT_FOUND.to_string()),
-        "the line must not name the writer {recreated_writer} of the new incarnation"
-    );
+    enriched.await?
+}
+
+/// An enrichment of a guest that resolved the agent before the agent was deleted and created
+/// again, and that reads the writer of a line after it, fails with `agent-not-found`: the storage
+/// of the oplog does not name the incarnation, so the writer at the index of the original writer
+/// is an invocation of the new incarnation, and the line would name it.
+#[test]
+#[timeout("4m")]
+async fn an_enrichment_that_a_recreation_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let result =
+        overtaken_enrichment(deps, last_unique_id, host_api_tests, Overtaking::Recreation).await?;
+    assert_eq!(result, Err(ENRICHMENT_AGENT_NOT_FOUND.to_string()));
+    Ok(())
+}
+
+/// An enrichment of a guest that a deletion of its agent overtakes fails with `agent-not-found`,
+/// not with the error of its read of the deleted oplog.
+#[test]
+#[timeout("4m")]
+async fn an_enrichment_that_a_deletion_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let result =
+        overtaken_enrichment(deps, last_unique_id, host_api_tests, Overtaking::Deletion).await?;
+    assert_eq!(result, Err(ENRICHMENT_AGENT_NOT_FOUND.to_string()));
     Ok(())
 }
 
