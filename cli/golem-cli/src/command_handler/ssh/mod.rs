@@ -426,7 +426,7 @@ impl SshCommandHandler {
             .0;
         let lost = match shown.end(ctrl_c()).await {
             Drained::Shown { lost, .. } => lost,
-            Drained::Dropped => exit_for_dropped_output(),
+            Drained::Dropped(_) => exit_for_dropped_output(),
         };
         match submission {
             // A stopped script exits with the status the stop gave it.
@@ -636,11 +636,18 @@ impl SshCommandHandler {
                 .await;
             let (last_byte, lost) = match shown.end(ctrl_c()).await {
                 Drained::Shown { last, lost } => (last, lost),
-                Drained::Dropped if !at_terminal => exit_for_dropped_output(),
-                Drained::Dropped => (
-                    None,
-                    Some(std::io::Error::other("Ctrl+C dropped the rest of it")),
-                ),
+                Drained::Dropped(_) if !at_terminal => exit_for_dropped_output(),
+                // The screen may still not read, and the report and the prompt go to it too. Like a
+                // shell, the session waits for it; a second Ctrl+C leaves without a write.
+                Drained::Dropped(writer) => {
+                    if !writer.ended(ctrl_c()).await {
+                        exit_for_dropped_output();
+                    }
+                    (
+                        None,
+                        Some(std::io::Error::other("Ctrl+C dropped the rest of it")),
+                    )
+                }
             };
             // Ctrl+C came for a command that had already finished: its result is there to show.
             if at_terminal
@@ -1305,7 +1312,24 @@ enum Drained {
         lost: Option<std::io::Error>,
     },
     /// The interrupt came while output still waited for the screen, and the rest was dropped.
-    Dropped,
+    /// The writer can still be in the write it was in.
+    Dropped(Retiring),
+}
+
+/// A writer that drops the rest of the output, but can still be in one write that the screen
+/// does not take.
+struct Retiring(tokio::sync::oneshot::Receiver<(Option<u8>, Option<std::io::Error>)>);
+
+impl Retiring {
+    /// Waits until the writer has let go of the screen, or until `interrupt` comes first.
+    /// Returns whether the writer let go.
+    async fn ended(self, interrupt: impl Future<Output = ()>) -> bool {
+        tokio::select! {
+            biased;
+            _ = self.0 => true,
+            () = interrupt => false,
+        }
+    }
 }
 
 impl<'a> Shown<'a> {
@@ -1360,7 +1384,7 @@ impl<'a> Shown<'a> {
     async fn end(self, interrupt: impl Future<Output = ()>) -> Drained {
         let Self {
             pieces,
-            written,
+            mut written,
             writer,
             dropped,
             ..
@@ -1368,7 +1392,7 @@ impl<'a> Shown<'a> {
         drop(pieces);
         tokio::select! {
             biased;
-            written = written => match written {
+            result = &mut written => match result {
                 Ok((last, lost)) => Drained::Shown { last, lost },
                 // The writer panicked before it could answer.
                 Err(_) => std::panic::resume_unwind(
@@ -1377,7 +1401,7 @@ impl<'a> Shown<'a> {
             },
             () = interrupt => {
                 dropped.store(true, Ordering::Relaxed);
-                Drained::Dropped
+                Drained::Dropped(Retiring(written))
             }
         }
     }
@@ -1755,7 +1779,8 @@ impl Input {
 mod tests {
     use super::contract::{BashResult, CallFailure};
     use super::{
-        Drained, Readiness, SHOWN_QUEUE, Shown, Submission, live_submission, readiness, within,
+        Drained, Readiness, Retiring, SHOWN_QUEUE, Shown, Submission, live_submission, readiness,
+        within,
     };
     use crate::command::{GolemCliCommand, GolemCliSubcommand};
     use clap::Parser;
@@ -1869,25 +1894,51 @@ mod tests {
         );
     }
 
-    /// An interrupt while output still waits for a screen that does not read ends the wait at
-    /// once. The writer finishes the write it is in, drops the rest and lets go of the screen.
-    #[test]
-    fn an_interrupt_drops_the_output_that_waits_for_a_blocked_screen() {
+    /// Output for a blocked screen, with the writer inside its first write: the `Retiring`
+    /// writer that an interrupt leaves.
+    fn dropped_while_blocked(
+        runtime: &tokio::runtime::Runtime,
+        gate: &Gate,
+        screen: Blocked,
+    ) -> Retiring {
         use tokio::io::AsyncWriteExt;
-        let (screen, gate) = blocked();
         let shown = Shown::writing_to(None, false, screen, std::io::sink());
-        let runtime = runtime();
         runtime.block_on(async {
             let mut stdout = shown.stdout();
             stdout.write_all(b"shown").await.unwrap();
             stdout.write_all(b"dropped").await.unwrap();
         });
         gate.started.recv_timeout(Duration::from_secs(10)).unwrap();
-        let drained = runtime.block_on(shown.end(async {}));
-        assert!(matches!(drained, Drained::Dropped));
+        match runtime.block_on(shown.end(async {})) {
+            Drained::Dropped(writer) => writer,
+            Drained::Shown { .. } => panic!("the blocked screen took all of the output"),
+        }
+    }
+
+    /// An interrupt while output still waits for a screen that does not read ends the wait at
+    /// once. Once the screen reads again, the writer finishes the write it is in, drops the rest
+    /// and lets go of the screen, and the wait for it ends.
+    #[test]
+    fn an_interrupt_drops_the_output_that_waits_for_a_blocked_screen() {
+        let runtime = runtime();
+        let (screen, gate) = blocked();
+        let writer = dropped_while_blocked(&runtime, &gate, screen);
         gate.open.send(()).unwrap();
+        assert!(runtime.block_on(writer.ended(std::future::pending())));
         gate.ended.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(*gate.written.lock().unwrap(), b"shown");
+    }
+
+    /// A second interrupt ends the wait for a writer whose screen still does not read.
+    #[test]
+    fn a_second_interrupt_gives_up_a_writer_that_the_screen_still_holds() {
+        let runtime = runtime();
+        let (screen, gate) = blocked();
+        let writer = dropped_while_blocked(&runtime, &gate, screen);
+        assert!(!runtime.block_on(writer.ended(async {})));
+        assert!(gate.written.lock().unwrap().is_empty());
+        gate.open.send(()).unwrap();
+        gate.ended.recv_timeout(Duration::from_secs(10)).unwrap();
     }
 
     #[test]
