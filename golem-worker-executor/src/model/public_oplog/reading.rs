@@ -874,42 +874,108 @@ pub async fn find_component_revision_at(
     retention: OplogRetention,
     start: OplogIndex,
 ) -> Result<ComponentRevision, WorkerExecutorError> {
-    let revision = scan_component_revision(
+    match scan_component_revision(
         oplog_service,
         owned_agent_id,
         agent_mode,
         retention,
         start,
+        None,
         &mut RangeScan::unlimited(),
     )
-    .await?;
-    Ok(revision.expect("an unlimited scan finds the component revision"))
+    .await?
+    {
+        RevisionScan::Found(revision) => Ok(revision),
+        RevisionScan::Stopped(_) => unreachable!("an unlimited scan finds the component revision"),
+    }
 }
 
-/// Scans the retained entries before `start` and charges them to `scan`. Returns `None` when
-/// `scan` is spent before the scan reaches `start`. The scan checks the allowance between batches.
+/// Where a component revision scan stopped when it spent its allowance: the next entry that it
+/// did not scan, and the revision after the entries before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevisionScanProgress {
+    pub next: OplogIndex,
+    pub revision: ComponentRevision,
+}
+
+/// The result of a component revision scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevisionScan {
+    /// The revision to decode the entry at the end of the scan with.
+    Found(ComponentRevision),
+    /// The scan spent its allowance before it reached the entry. A later scan continues from
+    /// the progress.
+    Stopped(RevisionScanProgress),
+}
+
+/// The component revision before `start`, scanned within `allowance`. The scan continues from
+/// `resume`, the progress of an earlier scan of the same oplog, or else starts at the retained
+/// start. A progress at or below the retained start is ignored, because the revision of the
+/// retained start covers the entries that the oplog no longer keeps. A progress after `start` is an
+/// invalid request. Returns the result and what the scan charged to `allowance`.
+pub async fn scan_component_revision_within(
+    oplog_service: Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    retention: OplogRetention,
+    start: OplogIndex,
+    resume: Option<RevisionScanProgress>,
+    allowance: OplogScanAllowance,
+) -> Result<(RevisionScan, OplogScan), WorkerExecutorError> {
+    let mut scan = RangeScan::new(allowance);
+    let result = scan_component_revision(
+        oplog_service,
+        owned_agent_id,
+        agent_mode,
+        retention,
+        start,
+        resume,
+        &mut scan,
+    )
+    .await?;
+    let exhausted = matches!(result, RevisionScan::Stopped(_));
+    Ok((result, scan.report(exhausted)))
+}
+
+/// Scans the retained entries before `start`, from `resume` or else from the retained start, and
+/// charges them to `scan`. Returns where the scan stopped when `scan` is spent before the scan
+/// reaches `start`. The scan checks the allowance between batches.
 async fn scan_component_revision(
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
     start: OplogIndex,
+    resume: Option<RevisionScanProgress>,
     scan: &mut RangeScan,
-) -> Result<Option<ComponentRevision>, WorkerExecutorError> {
-    let mut revision = retention.revision_before_start();
+) -> Result<RevisionScan, WorkerExecutorError> {
+    if let Some(resume) = resume
+        && resume.next > start
+    {
+        return Err(WorkerExecutorError::invalid_request(format!(
+            "the revision scan continues at {}, after the entry {start}",
+            resume.next
+        )));
+    }
+    let (mut current, mut revision) = match resume {
+        Some(resume) if resume.next > retention.start() => (resume.next, resume.revision),
+        _ => (retention.start(), retention.revision_before_start()),
+    };
     let last_oplog_index = oplog_service
         .get_last_index(owned_agent_id, agent_mode)
         .await?;
     // No entry is before `start`, or the oplog is empty.
     if start <= OplogIndex::INITIAL || !last_oplog_index.is_defined() {
-        return Ok(Some(revision));
+        return Ok(RevisionScan::Found(revision));
     }
     let last = start.previous().min(last_oplog_index);
     const BATCH_SIZE: u64 = 256;
-    let mut current = retention.start();
     while let Some(chunk) = OplogReadBatch::within(current, last, BATCH_SIZE) {
         if scan.is_spent() {
-            return Ok(None);
+            return Ok(RevisionScan::Stopped(RevisionScanProgress {
+                next: current,
+                revision,
+            }));
         }
         let count = chunk.count.min(scan.remaining_entries());
         let entries = oplog_service
@@ -924,7 +990,7 @@ async fn scan_component_revision(
         current = OplogIndex::from_u64(chunk.start.as_u64() + count);
     }
 
-    Ok(Some(revision))
+    Ok(RevisionScan::Found(revision))
 }
 
 /// The allowance of an oplog range read, and what the read charged to it so far. The time runs
@@ -1115,9 +1181,14 @@ pub async fn get_public_oplog_range_page(
                 agent_mode,
                 retention,
                 from,
+                None,
                 &mut scan,
             )
             .await?;
+            let revision = match revision {
+                RevisionScan::Found(revision) => Some(revision),
+                RevisionScan::Stopped(_) => None,
+            };
             (from, revision)
         }
     };

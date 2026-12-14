@@ -4463,6 +4463,86 @@ async fn component_revision_lookup_reads_past_its_batch_size() {
     );
 }
 
+/// A revision scan with a small allowance stops where it spent it, and a scan that continues from
+/// that progress charges only the entries after it. The scans together charge each entry before
+/// the target once, and give the revision that an unlimited scan gives. A progress after the
+/// target is an invalid request.
+#[test]
+async fn a_revision_scan_continues_where_its_allowance_ended() {
+    let (oplog_service, owned_agent_id, oplog) = open_test_oplog("revision-scan-resume").await;
+    let mut indices = Vec::new();
+    for i in 0..600 {
+        let entry = if i == 300 {
+            OplogEntry::SuccessfulUpdate {
+                timestamp: Timestamp::now_utc(),
+                target_revision: ComponentRevision::new(5).unwrap(),
+                new_component_size: 100,
+                new_total_linear_memory_size: None,
+                new_active_plugins: HashSet::new(),
+                snapshot_assisted_details: None,
+                bootstrap: None,
+            }
+        } else {
+            log_entry(0)
+        };
+        indices.push(oplog.add(entry).await.unwrap());
+    }
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let target = indices[599];
+    let oplog_service: Arc<dyn OplogService> = oplog_service;
+    let scan = |resume| {
+        scan_component_revision_within(
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            target,
+            resume,
+            OplogScanAllowance {
+                entries: 100,
+                millis: u64::MAX,
+            },
+        )
+    };
+
+    let mut resume = None;
+    let mut charged = Vec::new();
+    let revision = loop {
+        assert!(
+            charged.len() < 20,
+            "the scans make no progress: {charged:?}"
+        );
+        let (result, report) = scan(resume).await.unwrap();
+        charged.push(report.charged_entries);
+        match result {
+            RevisionScan::Found(revision) => break revision,
+            RevisionScan::Stopped(progress) => {
+                assert!(report.exhausted);
+                resume = Some(progress);
+            }
+        }
+    };
+
+    let before_target = target.as_u64() - 1;
+    assert_eq!(charged.iter().sum::<u64>(), before_target, "{charged:?}");
+    assert!(charged.iter().all(|entries| *entries <= 100), "{charged:?}");
+    assert_eq!(revision, ComponentRevision::new(5).unwrap());
+    assert_eq!(
+        revision,
+        scanned_revision(&oplog_service, &owned_agent_id, target)
+            .await
+            .unwrap()
+    );
+    let after_target = RevisionScanProgress {
+        next: target.next(),
+        revision: ComponentRevision::INITIAL,
+    };
+    assert!(matches!(
+        scan(Some(after_target)).await,
+        Err(WorkerExecutorError::InvalidRequest { .. })
+    ));
+}
+
 #[test]
 async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_refused() {
     let (oplog_service, owned_agent_id, oplog) = open_test_oplog("cursor-rule").await;
