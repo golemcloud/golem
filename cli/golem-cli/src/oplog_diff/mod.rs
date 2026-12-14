@@ -706,6 +706,21 @@ impl FromStr for DiffCursor {
         if cursor.common > cursor.position {
             return Err(invalid());
         }
+        // Aligned by entry, the diff never looks ahead for the end of a call.
+        let looks_ahead = |operand: &OperandPosition| {
+            matches!(
+                operand,
+                OperandPosition::At {
+                    scanned: Some(_),
+                    ..
+                }
+            )
+        };
+        if cursor.alignment == DiffAlignment::Entry
+            && (looks_ahead(&cursor.a) || looks_ahead(&cursor.b))
+        {
+            return Err(invalid());
+        }
         Ok(cursor)
     }
 }

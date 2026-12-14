@@ -819,7 +819,8 @@ async fn pages_of_any_size_give_the_diff_of_the_whole_oplogs() {
     }
 }
 
-/// A cursor reads back as itself, and a cursor that is not one is refused.
+/// A cursor reads back as itself, and a cursor that is not one is refused: also a cursor of a
+/// diff aligned by entry that looks ahead for the end of a call.
 #[test]
 fn a_cursor_reads_back_as_itself() {
     let cursor = DiffCursor {
@@ -847,7 +848,7 @@ fn a_cursor_reads_back_as_itself() {
         },
     };
     let seeking = DiffCursor {
-        alignment: DiffAlignment::Entry,
+        alignment: DiffAlignment::Call,
         position: 0,
         common: 0,
         a: OperandPosition::Seeking(OplogCursor {
@@ -874,7 +875,7 @@ fn a_cursor_reads_back_as_itself() {
     );
     let seeking_progress = seeking.to_string();
     assert!(
-        seeking_progress.starts_with("entry.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~n~0-")
+        seeking_progress.starts_with("call.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~n~0-")
             && seeking_progress.ends_with("-c.n"),
         "{seeking_progress}"
     );
@@ -895,6 +896,9 @@ fn a_cursor_reads_back_as_itself() {
         "call.1.1.r.c3-0-~x~n.n.r.n.n",
         "call.1.1.r.c3-0-~n~0-00-zz-n-c.n.r.n.n",
         "call.1.1.r.c3-0-~n~n~n.n.r.n.n",
+        // Aligned by entry, the diff never looks ahead for the end of a call.
+        "entry.0.0.c1-0-.c3-0-~2~n.n.r.n.n",
+        "entry.0.0.c1-0-.c3-0-.n.r.n.n",
     ] {
         assert!(DiffCursor::from_str(invalid).is_err(), "{invalid}");
     }
