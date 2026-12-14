@@ -14,11 +14,22 @@
 
 use super::*;
 use crate::error::service::{ServiceErrorKind, ServiceErrorResponse};
+use async_trait::async_trait;
+use bytes::Bytes;
+use golem_client::api::WorkerError;
+use golem_client::model::{
+    ActivatePluginResponse, AgentMetadataDto, CompleteParameters, DeactivatePluginResponse,
+    DeleteWorkerResponse, ForkWorkerRequest, ForkWorkerResponse, GetFilesResponse,
+    GetOplogResponse, InterruptResponse, OplogInclude, ResumeResponse, RevertWorkerResponse,
+    RevertWorkerTarget, StoredCard, UpdateWorkerRequest, UpdateWorkerResponse,
+};
+use golem_common::base_model::error::ErrorBody;
 use golem_common::model::account::AccountId;
 use golem_common::model::caller::{
     AccountAuthentication, Pair, PublicAccountPrincipal, PublicPrincipal,
 };
 use golem_common::model::card::{PublicInvocationWalletPin, WalletVersionToken};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::lucene::CompiledQuery;
 use golem_common::model::oplog::host_functions::HostFunctionName;
@@ -28,10 +39,12 @@ use golem_common::model::oplog::{
     PublicAgentEntity, PublicAgentEntityKind, PublicDurableFunctionType, PublicEntityCallMode,
     PublicEntityInvocation, PublicEntityInvocationContext,
 };
+use golem_common::model::oplog::{OmittedOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_schema::Empty;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use test_r::test;
 use uuid::Uuid;
 
@@ -416,6 +429,325 @@ async fn an_error_in_an_entity_belongs_to_the_invocation_that_called_the_entity(
             entry(6, Some(0xa), error_event),
         ]
     );
+}
+
+const ENVIRONMENT: EnvironmentId = EnvironmentId(Uuid::from_u128(0xe0));
+
+fn create(fingerprint: u128) -> PublicOplogEntry {
+    PublicOplogEntry::Create(CreateParams {
+        timestamp: timestamp(1),
+        agent_id: AGENT,
+        agent_type_name: None,
+        owner_kind: Default::default(),
+        agent_mode: golem_common::model::agent::AgentMode::Durable,
+        component_revision: ComponentRevision::INITIAL,
+        env: Default::default(),
+        created_by: AccountId(Uuid::from_u128(1)),
+        environment_id: ENVIRONMENT,
+        parent: None,
+        component_size: 0,
+        initial_total_linear_memory_size: 0,
+        initial_active_plugins: Default::default(),
+        local_agent_config: vec![],
+        instance_id: Uuid::from_u128(fingerprint),
+        never_live: false,
+        standalone_tool: None,
+    })
+}
+
+/// A server with the oplog of [`AGENT`]. With `recreated_after`, the agent is deleted and created
+/// again after the server answered that many reads: every later read reads the oplog of the new
+/// incarnation. A read that expects another incarnation fails as not found.
+struct RecreatedAgent {
+    earlier: Vec<PublicOplogEntry>,
+    later: Vec<PublicOplogEntry>,
+    /// The index of the entry that the page omits for its size.
+    omitted: Option<u64>,
+    recreated_after: Option<usize>,
+    reads: AtomicUsize,
+}
+
+impl RecreatedAgent {
+    /// The current oplog, whose entry `n` has index `n + 1`.
+    fn oplog(
+        &self,
+        expected_fingerprint: Option<&Uuid>,
+    ) -> Result<&[PublicOplogEntry], golem_client::Error<WorkerError>> {
+        let reads = self.reads.fetch_add(1, Ordering::SeqCst);
+        let oplog = if self.recreated_after.is_some_and(|after| reads >= after) {
+            &self.later
+        } else {
+            &self.earlier
+        };
+        let PublicOplogEntry::Create(create) = &oplog[0] else {
+            unreachable!("the first entry is Create")
+        };
+        match expected_fingerprint {
+            Some(expected) if *expected != create.instance_id => Err(golem_client::Error::Item(
+                WorkerError::Error404(ErrorBody {
+                    code: "NOT_FOUND".to_string(),
+                    error: "not found".to_string(),
+                    cause: None,
+                }),
+            )),
+            _ => Ok(oplog),
+        }
+    }
+}
+
+#[async_trait]
+impl WorkerClient for RecreatedAgent {
+    async fn get_oplog(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<u64>,
+        _: u64,
+        _: Option<&OplogCursor>,
+        query: Option<&str>,
+        _: Option<&OplogInclude>,
+        expected_fingerprint: Option<&Uuid>,
+        _: Option<u64>,
+        _: Option<u64>,
+        _: Option<u64>,
+    ) -> Result<GetOplogResponse, golem_client::Error<WorkerError>> {
+        let oplog = self.oplog(expected_fingerprint)?;
+        let query = CompiledQuery::parse(query.unwrap()).unwrap();
+        let entries = (1..)
+            .zip(oplog)
+            .filter(|(_, entry)| entry.matches(&query))
+            .map(|(index, entry)| {
+                if self.omitted == Some(index) {
+                    PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+                        oplog_index: at(index),
+                        attribution: PublicOplogEntryAttribution::agent(),
+                        timestamp: entry.timestamp(),
+                        entry_type: entry.entry_type().to_string(),
+                        size: 1 << 20,
+                        component_revision: ComponentRevision::INITIAL,
+                    })
+                } else {
+                    PublicOplogPageEntry::Included(PublicOplogEntryWithIndex {
+                        oplog_index: at(index),
+                        attribution: PublicOplogEntryAttribution::agent(),
+                        entry: entry.clone(),
+                    })
+                }
+            })
+            .collect();
+        Ok(GetOplogResponse {
+            entries,
+            next: None,
+            first_index_in_chunk: 1,
+            last_index: oplog.len() as u64,
+            scan: None,
+        })
+    }
+
+    async fn get_oplog_entry(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        oplog_index: u64,
+        _: Option<u64>,
+        _: Option<&OplogInclude>,
+        expected_fingerprint: Option<&Uuid>,
+    ) -> Result<PublicOplogEntryWithIndex, golem_client::Error<WorkerError>> {
+        let oplog = self.oplog(expected_fingerprint)?;
+        Ok(PublicOplogEntryWithIndex {
+            oplog_index: at(oplog_index),
+            attribution: PublicOplogEntryAttribution::agent(),
+            entry: oplog[(oplog_index - 1) as usize].clone(),
+        })
+    }
+
+    async fn get_worker_metadata(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+    ) -> Result<AgentMetadataDto, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn delete_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+    ) -> Result<DeleteWorkerResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn complete_promise(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: &CompleteParameters,
+    ) -> Result<bool, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn interrupt_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<bool>,
+        _: Option<&Uuid>,
+    ) -> Result<InterruptResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn resume_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+    ) -> Result<ResumeResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn update_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+        _: &UpdateWorkerRequest,
+    ) -> Result<UpdateWorkerResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn get_files(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: &str,
+        _: Option<&Uuid>,
+        _: Option<bool>,
+    ) -> Result<GetFilesResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn get_agent_wallet(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+    ) -> Result<Vec<StoredCard>, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn get_file_content(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: &str,
+        _: Option<&Uuid>,
+        _: Option<bool>,
+    ) -> Result<(Bytes, reqwest::header::HeaderMap), golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn activate_plugin(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: i32,
+        _: Option<&Uuid>,
+    ) -> Result<ActivatePluginResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn deactivate_plugin(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: i32,
+        _: Option<&Uuid>,
+    ) -> Result<DeactivatePluginResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn revert_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+        _: &RevertWorkerTarget,
+    ) -> Result<RevertWorkerResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn fork_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+        _: &ForkWorkerRequest,
+    ) -> Result<ForkWorkerResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+}
+
+/// The reads of a timeline page expect the incarnation of the agent whose `Create` the page read
+/// first. The call at index 4 belongs to `first` through the custom operation at index 3, which
+/// the page does not show. When the agent is deleted and created again after the read of its
+/// `Create` or after the page, index 3 of the new oplog is the start of another invocation, so a
+/// read of the page, of index 3 or of the omitted index 4 without the fingerprint would give the
+/// call to that invocation, or leave it out. The page fails instead.
+#[test]
+async fn the_reads_of_a_page_expect_the_incarnation_that_the_page_read() {
+    let earlier = vec![
+        create(0xf1),
+        started(2, 0xa, "first").1,
+        start(3, "golem-it::step", Some(2)).1,
+        start(4, "http::client::send", Some(3)).1,
+    ];
+    let later = vec![
+        create(0xf2),
+        interrupted(2, None).1,
+        started(3, 0xb, "replacement").1,
+        start(4, "http::client::send", Some(3)).1,
+    ];
+    for omitted in [None, Some(4)] {
+        let server = |recreated_after| RecreatedAgent {
+            earlier: earlier.clone(),
+            later: later.clone(),
+            omitted,
+            recreated_after,
+            reads: AtomicUsize::new(0),
+        };
+        let read = async |recreated_after| {
+            read_timeline_page(
+                &server(recreated_after),
+                &ENVIRONMENT,
+                &AGENT,
+                Some(invocation(0xa)),
+                None,
+                10,
+            )
+            .await
+        };
+
+        assert_eq!(
+            read(None).await.unwrap().entries,
+            vec![
+                entry(2, Some(0xa), step(InvocationPhase::Started, Some("first"))),
+                entry(4, Some(0xa), call("http::client::send")),
+            ],
+            "omitted: {omitted:?}"
+        );
+        for recreated_after in [1, 2] {
+            let failure = read(Some(recreated_after)).await.unwrap_err();
+            assert_eq!(
+                failure
+                    .downcast_ref::<ServiceError>()
+                    .map(|e| e.error_code()),
+                Some(Some("NOT_FOUND")),
+                "omitted: {omitted:?}, recreated after {recreated_after} reads: {failure:?}"
+            );
+        }
+    }
 }
 
 /// An anchor that is not on the page is read by its index, once, and a chain of anchors is

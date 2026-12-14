@@ -497,6 +497,18 @@ pub async fn read_timeline_page(
     cursor: Option<&OplogCursor>,
     count: u64,
 ) -> anyhow::Result<TimelinePage> {
+    // Every read of the page expects the incarnation whose `Create` gives the fingerprint, so that
+    // the page does not mix the entries of an agent that is deleted and created again while the
+    // page is read. A read of another incarnation fails as not found.
+    let fingerprint = match client
+        .get_oplog_entry(&environment_id.0, &agent_id.0, 1, None, None, None)
+        .await
+        .map_service_error()?
+        .entry
+    {
+        PublicOplogEntry::Create(create) => create.instance_id,
+        _ => anyhow::bail!("the oplog of agent {agent_id} has no Create entry at index 1"),
+    };
     let page = client
         .get_oplog(
             &environment_id.0,
@@ -506,7 +518,7 @@ pub async fn read_timeline_page(
             cursor,
             Some(&timeline_query()),
             None,
-            None,
+            Some(&fingerprint),
             None,
             None,
             None,
@@ -527,7 +539,7 @@ pub async fn read_timeline_page(
                         omitted.oplog_index.as_u64(),
                         Some(omitted.component_revision.into()),
                         None,
-                        None,
+                        Some(&fingerprint),
                     )
                     .await
                     .map_service_error()?;
@@ -545,7 +557,7 @@ pub async fn read_timeline_page(
                         index.as_u64(),
                         None,
                         None,
-                        None,
+                        Some(&fingerprint),
                     )
                     .await
                     .map_service_error()
