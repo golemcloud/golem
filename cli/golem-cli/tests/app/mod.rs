@@ -14,6 +14,7 @@
 
 mod account;
 mod agent_keys;
+mod agent_log;
 mod agents;
 
 #[allow(clippy::module_inception)]

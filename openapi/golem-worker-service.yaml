@@ -1103,6 +1103,142 @@ paths:
       - Cookie: []
       - Token: []
       operationId: get_oplog_entry
+  /v1/runtime/envs/{environment_id}/agents/{agent_id}/log:
+    get:
+      tags:
+      - Worker
+      summary: Get the recorded output of an agent
+      description: |-
+        Returns a page of the agent's recorded stdout, stderr and `wasi:logging` output: the `Log`
+        entries of its oplog, in oplog order, from the retained start of the oplog. The read never
+        loads the agent, so it also reads an unloaded or failed agent. It needs the permission to
+        view the agent, and shows only the output and the invocation that wrote it, not the
+        attribution or the trace context of the oplog entries. A page ends early when the
+        server's scan budget ends the read, so a page with a cursor can have fewer entries, or
+        none. Pass the cursor back for the next page. Pages omit large entries as oplog pages do.
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: agent_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: count
+        schema:
+          type: integer
+          format: uint64
+        in: query
+        required: true
+        deprecated: false
+        explode: true
+      - name: cursor
+        schema:
+          $ref: '#/components/schemas/OplogCursor'
+        in: query
+        required: false
+        deprecated: false
+        explode: true
+      - name: expectedFingerprint
+        schema:
+          type: string
+          format: uuid
+        in: query
+        required: false
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/AgentLogPage'
+        '400':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '413':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '415':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: get_agent_log
   /v1/runtime/envs/{environment_id}/agents/{agent_id}/files/{file_name}:
     get:
       tags:
@@ -4182,6 +4318,96 @@ components:
       properties:
         parameters:
           $ref: '#/components/schemas/ExternalSchemaValue'
+    AgentLogLine:
+      type: object
+      title: AgentLogLine
+      description: |-
+        A write of an agent to stdout, stderr or `wasi:logging`, from one `Log` oplog entry. It has
+        the output and the invocation that wrote it, and not the attribution or the trace context
+        of the oplog entry, which need an oplog read.
+      required:
+      - oplogIndex
+      - timestamp
+      - level
+      - context
+      - message
+      properties:
+        oplogIndex:
+          type: integer
+          format: uint64
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+        level:
+          $ref: '#/components/schemas/LogLevel'
+        context:
+          type: string
+        message:
+          type: string
+    AgentLogPage:
+      type: object
+      title: AgentLogPage
+      description: 'A page of an agent''s recorded output: its lines and the cursor of the next page.'
+      required:
+      - entries
+      - lastIndex
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentLogPageEntry'
+        next:
+          $ref: '#/components/schemas/OplogCursor'
+        lastIndex:
+          type: integer
+          format: uint64
+          description: The last oplog index when the page was read.
+    AgentLogPageEntry:
+      type: object
+      description: |-
+        An item of a page of an agent's recorded output: a line, or a line that the page leaves
+        out because its `Log` oplog entry is too large.
+      oneOf:
+      - $ref: '#/components/schemas/AgentLogPageEntry_AgentLogLine'
+      - $ref: '#/components/schemas/AgentLogPageEntry_OmittedAgentLogLine'
+      discriminator:
+        propertyName: type
+        mapping:
+          Line: '#/components/schemas/AgentLogPageEntry_AgentLogLine'
+          Omitted: '#/components/schemas/AgentLogPageEntry_OmittedAgentLogLine'
+    AgentLogPageEntry_AgentLogLine:
+      description: |-
+        An item of a page of an agent's recorded output: a line, or a line that the page leaves
+        out because its `Log` oplog entry is too large.
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - Line
+            example: Line
+      - $ref: '#/components/schemas/AgentLogLine'
+    AgentLogPageEntry_OmittedAgentLogLine:
+      description: |-
+        An item of a page of an agent's recorded output: a line, or a line that the page leaves
+        out because its `Log` oplog entry is too large.
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - Omitted
+            example: Omitted
+      - $ref: '#/components/schemas/OmittedAgentLogLine'
     AgentMetadataDto:
       type: object
       title: AgentMetadataDto
@@ -7593,6 +7819,27 @@ components:
         unit:
           type: string
           nullable: true
+    OmittedAgentLogLine:
+      type: object
+      title: OmittedAgentLogLine
+      description: |-
+        A line that a page of recorded output leaves out because its encoded `Log` oplog entry is
+        larger than the limit of the server.
+      required:
+      - oplogIndex
+      - timestamp
+      - size
+      properties:
+        oplogIndex:
+          type: integer
+          format: uint64
+        timestamp:
+          type: string
+          format: date-time
+        size:
+          type: integer
+          format: uint64
+          description: The size of the encoded entry in bytes.
     OmittedOplogEntry:
       type: object
       title: OmittedOplogEntry
@@ -7645,8 +7892,8 @@ components:
         queryHash:
           type: string
           description: |-
-            The hash of the search query of the pages that gave the cursor, or empty for the pages of
-            an oplog read without a query. A read refuses a cursor of another query.
+            The hash of the incarnation of the agent and of the search query of the pages that gave
+            the cursor. A read refuses a cursor of another query or of another incarnation.
     OplogErrorKind:
       type: string
       enum:
@@ -13677,6 +13924,9 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          type: string
+          format: uuid
         level:
           $ref: '#/components/schemas/LogLevel'
         context:

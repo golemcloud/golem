@@ -118,6 +118,18 @@ golem agent stream 'CounterAgent("my-counter")'
 
 By default, the `invoke` command streams the agent's output. Use the `--no-stream` option to disable this.
 
+## Reading recorded agent logs
+
+The oplog records the agent's stdout, stderr and log output. The `agent log` command reads this recorded output from the start of the oplog that the server still keeps, and exits. It does not load the agent, so it also shows the output of an unloaded or failed agent:
+
+```shell copy
+golem agent log 'CounterAgent("my-counter")'
+```
+
+Each line shows the invocation that wrote it. Background work that an invocation left running keeps that invocation, also when it writes after the invocation returned, while another invocation runs or while none runs. The live output of `agent stream` shows each write with the invocation that runs at that moment, or with none, so a recorded line can name a different invocation than the live stdout of the same moment.
+
+With `--page`, the command reads one page and prints the cursor of the next page; pass it back with `--cursor` to read the next page. A page can end early when the server's scan budget ends the read, so a page with a cursor can have fewer entries, or none. An entry that is too large for a page shows its oplog index; `golem agent oplog --from <index>` reads it in full.
+
 ## Agent update
 
 To update the agent to a specific component revision, use the `agent update` command:
@@ -273,7 +285,7 @@ The terms and fields are interpreted in the following way:
 | `GrowMemory`                                                 | `grow-memory`                                                                                                                                                 |
 | `CreateResource`                                             | `create-resource`                                                                                                                                             |
 | `DropResource`                                               | `drop-resource`                                                                                                                                               |
-| `Log`                                                        | `log`, match on context, match on message                                                                                                                     |
+| `Log`                                                        | `log`, match on context, match on message, match on invocation ID |
 | `Restart`                                                    | `restart`                                                                                                                                                     |
 | `Resumed`                                                    | `resumed`, match on the requester (see below)                                                                                                                 |
 | `ActivatePlugin`                                             | `activate-plugin`, match on the requester (see below)                                                                                                         |

@@ -476,6 +476,19 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // The recorded output from the oplog: the output that the live stream
+    // shows, read page by page. It starts no work and reads no agent before.
+    CommandRow {
+        path: &["agent", "log"],
+        modes: &[only("read", InvocationGrant, C::ReadAgentOutput, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &["--page"],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // The automatic update of a sandbox fork is `agent : replay` (D12),
     // including a snapshot-assisted one. Its manual update stays refused.
     CommandRow {

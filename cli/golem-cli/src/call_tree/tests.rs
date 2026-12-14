@@ -17,10 +17,11 @@ use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use async_trait::async_trait;
 use bytes::Bytes;
 use golem_client::model::{
-    ActivatePluginResponse, AgentMetadataDto, CompleteParameters, DeactivatePluginResponse,
-    DeleteWorkerResponse, ForkWorkerRequest, ForkWorkerResponse, GetFilesResponse,
-    GetOplogResponse, InterruptResponse, OplogInclude, ResumeResponse, RevertWorkerResponse,
-    RevertWorkerTarget, StoredCard, UpdateWorkerRequest, UpdateWorkerResponse,
+    ActivatePluginResponse, AgentLogPage, AgentMetadataDto, CompleteParameters,
+    DeactivatePluginResponse, DeleteWorkerResponse, ForkWorkerRequest, ForkWorkerResponse,
+    GetFilesResponse, GetOplogResponse, InterruptResponse, OplogInclude, ResumeResponse,
+    RevertWorkerResponse, RevertWorkerTarget, StoredCard, UpdateWorkerRequest,
+    UpdateWorkerResponse,
 };
 use golem_common::base_model::card::{PublicInvocationWalletPin, WalletVersionToken};
 use golem_common::base_model::error::{ErrorBody, ErrorsBody};
@@ -489,7 +490,10 @@ impl WorkerClient for FakeServer {
         let cursor_at = |index: u64, query: Option<&str>| OplogCursor {
             next_oplog_index: index,
             current_component_revision: 0,
-            query_hash: OplogCursor::query_hash(query),
+            query_hash: OplogCursor::query_hash(
+                AgentFingerprint(fingerprint(AgentId(*agent_id))),
+                query,
+            ),
         };
         if let Some(text) = query {
             let query = Query::parse(text).unwrap();
@@ -598,6 +602,17 @@ impl WorkerClient for FakeServer {
             .get((oplog_index - 1) as usize)
             .cloned()
             .ok_or_else(not_found)
+    }
+
+    async fn get_agent_log(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: u64,
+        _: Option<&OplogCursor>,
+        _: Option<&Uuid>,
+    ) -> Result<AgentLogPage, golem_client::Error<WorkerError>> {
+        unimplemented!()
     }
 
     async fn get_worker_metadata(

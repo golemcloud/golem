@@ -119,7 +119,9 @@ use golem_service_base::model::auth::{
     AuthCtx, AuthorizationError, Authorizer, CompatibilityAuthorizer, decide_with_todays_checks,
 };
 use golem_service_base::model::component::Component;
-use golem_service_base::model::{ComponentFileSystemNode, FileReadResponse, GetOplogResponse};
+use golem_service_base::model::{
+    AgentLogPage, ComponentFileSystemNode, FileReadResponse, GetOplogResponse,
+};
 use std::pin::Pin;
 use std::{collections::HashMap, sync::Arc};
 
@@ -2480,6 +2482,7 @@ impl WorkerService {
                 range,
                 claims,
                 agent_id.environment_id,
+                agent.metadata.fingerprint,
                 auth_ctx,
             )
             .await
@@ -2499,21 +2502,22 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError> {
-        self.managed_agent(
-            agent_id,
-            expected_fingerprint,
-            &auth_ctx,
-            &AgentAccess::new(
-                CatalogOperation::ReadAgentOplog,
-                Resource::None,
-                [AgentPermission::Oplog(OplogResourcePattern::range(
-                    Some(oplog_index.into()),
-                    Some(oplog_index.into()),
-                ))],
-            ),
-            surface,
-        )
-        .await?;
+        let agent = self
+            .managed_agent(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                &AgentAccess::new(
+                    CatalogOperation::ReadAgentOplog,
+                    Resource::None,
+                    [AgentPermission::Oplog(OplogResourcePattern::range(
+                        Some(oplog_index.into()),
+                        Some(oplog_index.into()),
+                    ))],
+                ),
+                surface,
+            )
+            .await?;
 
         self.worker_client
             .get_oplog_entry(
@@ -2522,6 +2526,7 @@ impl WorkerService {
                 component_revision,
                 claims,
                 agent_id.environment_id,
+                agent.metadata.fingerprint,
                 auth_ctx,
             )
             .await
@@ -2540,18 +2545,19 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> Result<GetOplogResponse, WorkerServiceError> {
-        self.managed_agent(
-            agent_id,
-            expected_fingerprint,
-            &auth_ctx,
-            &AgentAccess::new(
-                CatalogOperation::ReadAgentOplog,
-                Resource::None,
-                [AgentPermission::Oplog(OplogResourcePattern::Any)],
-            ),
-            surface,
-        )
-        .await?;
+        let agent = self
+            .managed_agent(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                &AgentAccess::new(
+                    CatalogOperation::ReadAgentOplog,
+                    Resource::None,
+                    [AgentPermission::Oplog(OplogResourcePattern::Any)],
+                ),
+                surface,
+            )
+            .await?;
 
         self.worker_client
             .search_oplog(
@@ -2561,9 +2567,52 @@ impl WorkerService {
                 query,
                 claims,
                 agent_id.environment_id,
+                agent.metadata.fingerprint,
                 auth_ctx,
             )
             .await
+    }
+
+    /// Reads a page of the agent's recorded output: the `Log` entries of its oplog, which hold
+    /// its stdout, stderr and `wasi:logging` output. It is the output that the live stream
+    /// shows, so it needs the stream's `agent : view`, not an oplog read, and it returns only the
+    /// output: not the attribution or the trace context of the entries. The read never loads
+    /// the agent. It reads the incarnation that it authorized.
+    pub async fn get_agent_log(
+        &self,
+        agent_id: &OwnedAgentId,
+        cursor: Option<OplogCursor>,
+        count: u64,
+        expected_fingerprint: Option<AgentFingerprint>,
+        auth_ctx: AuthCtx,
+        surface: Surface,
+    ) -> Result<AgentLogPage, WorkerServiceError> {
+        let agent = self
+            .managed_agent(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                &AgentAccess::agent(
+                    CatalogOperation::ReadAgentOutput,
+                    AgentVerb::View,
+                    AgentResourcePattern::Empty,
+                ),
+                surface,
+            )
+            .await?;
+
+        let page = self
+            .worker_client
+            .get_agent_log(
+                &agent_id.agent_id,
+                cursor,
+                count,
+                agent_id.environment_id,
+                agent.metadata.fingerprint,
+                auth_ctx,
+            )
+            .await?;
+        Ok(page.into())
     }
 
     /// Lists the node at `path` of the agent in `mode`, and gives where the listing found the
@@ -6770,6 +6819,89 @@ mod tests {
     /// `renamed-weather`; the executor addresses of their standalone owners carry these tags.
     const STANDALONE_TOOL_TYPE_IDS: [u32; 2] = [1, 44];
 
+    /// The attribution of the output of the tool `secret-tool`, run as `bin/secret-tool`.
+    fn secret_tool_attribution() -> golem_common::model::oplog::PublicOplogEntryAttribution {
+        use golem_common::model::oplog::{
+            PublicAgentEntity, PublicAgentEntityKind, PublicEntityCallMode, PublicEntityInvocation,
+            PublicEntityInvocationContext, PublicEntityInvocationOperation,
+            PublicOplogEntryAttribution, PublicToolInvocationOperation,
+        };
+        PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
+            invocation: PublicEntityInvocation {
+                entity: PublicAgentEntity {
+                    kind: PublicAgentEntityKind::Tool,
+                    name: "secret-tool".to_string(),
+                },
+                start_index: OplogIndex::from_u64(3),
+                call_mode: PublicEntityCallMode::Synchronous,
+                operation: Some(PublicEntityInvocationOperation::Tool(
+                    PublicToolInvocationOperation {
+                        command_path: vec!["bin".to_string(), "secret-tool".to_string()],
+                        has_stdin: false,
+                        has_stdout: true,
+                        declares_stdout: true,
+                        has_stderr: false,
+                        declares_stderr: false,
+                    },
+                )),
+                env_overlay: Some(
+                    [("SECRET_TOOL_TOKEN".to_string(), "secret-value".to_string())].into(),
+                ),
+            },
+            ancestors: Vec::new(),
+        })
+    }
+
+    /// The time of each entry of [`entity_log_page_entries`].
+    const ENTITY_LOG_TIME: &str = "2026-01-02T03:04:05Z";
+    /// The invocation that wrote the line of [`entity_log_page_entries`].
+    const ENTITY_LOG_INVOCATION: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
+
+    /// A page of the recorded output of a tool: a line with a trace context, an entry that is not
+    /// a `Log` entry, and a line that the page leaves out because it is too large.
+    fn entity_log_page_entries() -> Vec<golem_common::model::oplog::PublicOplogPageEntry> {
+        use golem_common::model::invocation_context::{SpanId, TraceId};
+        use golem_common::model::oplog::public_oplog_entry::{LogParams, SuspendParams};
+        use golem_common::model::oplog::{
+            LogLevel, LogTraceContext, OmittedOplogEntry, PublicOplogEntry,
+            PublicOplogEntryWithIndex, PublicOplogPageEntry,
+        };
+        use std::str::FromStr;
+        let timestamp = golem_common::model::Timestamp::from_str(ENTITY_LOG_TIME).unwrap();
+        vec![
+            PublicOplogPageEntry::Included(PublicOplogEntryWithIndex {
+                oplog_index: OplogIndex::from_u64(4),
+                attribution: secret_tool_attribution(),
+                entry: PublicOplogEntry::Log(LogParams {
+                    timestamp,
+                    invocation_id: Some(
+                        uuid::Uuid::from_str(ENTITY_LOG_INVOCATION).unwrap().into(),
+                    ),
+                    level: LogLevel::Warn,
+                    context: "tool-context".to_string(),
+                    message: "hello\n".to_string(),
+                    trace_context: Some(LogTraceContext {
+                        trace_id: TraceId::generate(),
+                        span_id: SpanId::generate(),
+                    }),
+                }),
+            }),
+            PublicOplogPageEntry::Included(PublicOplogEntryWithIndex {
+                oplog_index: OplogIndex::from_u64(5),
+                attribution: secret_tool_attribution(),
+                entry: PublicOplogEntry::Suspend(SuspendParams { timestamp }),
+            }),
+            PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+                oplog_index: OplogIndex::from_u64(6),
+                attribution: secret_tool_attribution(),
+                timestamp,
+                entry_type: "Log".to_string(),
+                size: 1 << 20,
+                component_revision: ComponentRevision::INITIAL,
+            }),
+        ]
+    }
+
     struct RecordingWorkerClient {
         component_id: ComponentId,
         metadata_agent_type_name: Mutex<Option<AgentTypeName>>,
@@ -6804,6 +6936,13 @@ mod tests {
         find_calls: std::sync::atomic::AtomicUsize,
         deleted_agent_ids: Mutex<Vec<AgentId>>,
         fingerprint: AgentFingerprint,
+        /// The fingerprint of an incarnation that replaced the one of `fingerprint`: the agent
+        /// was deleted and created again under the same ID.
+        recreated_fingerprint: Mutex<Option<AgentFingerprint>>,
+        /// The fingerprint of an incarnation that replaces the current one right after the next
+        /// metadata read: the agent is deleted and created again after the worker service checked
+        /// it and before the executor reads.
+        recreate_after_metadata: Mutex<Option<AgentFingerprint>>,
         oplog_entry_reads: Mutex<Vec<(OplogIndex, Option<ComponentRevision>, ClaimVisibility)>>,
         invocation_summary:
             Mutex<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>,
@@ -6855,6 +6994,8 @@ mod tests {
                 find_calls: std::sync::atomic::AtomicUsize::new(0),
                 deleted_agent_ids: Mutex::new(Vec::new()),
                 fingerprint: AgentFingerprint::new(),
+                recreated_fingerprint: Mutex::new(None),
+                recreate_after_metadata: Mutex::new(None),
                 oplog_entry_reads: Mutex::new(Vec::new()),
                 invocation_summary: Mutex::new(None),
                 invocation_caller: Mutex::new(None),
@@ -6881,6 +7022,50 @@ mod tests {
 
         fn set_metadata_component_revision(&self, component_revision: ComponentRevision) {
             *self.metadata_component_revision.lock().unwrap() = Some(component_revision);
+        }
+
+        /// The fingerprint of the incarnation that this fake executor holds now: the recreated
+        /// one, else the first. Like the real executor, it serves an oplog read from whichever
+        /// incarnation exists when the read arrives.
+        fn current_fingerprint(&self) -> AgentFingerprint {
+            self.recreated_fingerprint
+                .lock()
+                .unwrap()
+                .unwrap_or(self.fingerprint)
+        }
+
+        /// Fails a read that names another incarnation than the one this fake executor holds, as
+        /// the executor fails it.
+        fn check_incarnation(
+            &self,
+            agent_id: &AgentId,
+            expected_fingerprint: AgentFingerprint,
+        ) -> Result<(), super::WorkerServiceError> {
+            if expected_fingerprint != self.current_fingerprint() {
+                return Err(WorkerExecutorError::worker_not_found(*agent_id).into());
+            }
+            Ok(())
+        }
+
+        /// A `Log` entry whose message is the fingerprint of the incarnation that served it.
+        fn incarnation_entry(
+            &self,
+            oplog_index: OplogIndex,
+        ) -> golem_common::model::oplog::PublicOplogEntryWithIndex {
+            golem_common::model::oplog::PublicOplogEntryWithIndex {
+                oplog_index,
+                attribution: golem_common::model::oplog::PublicOplogEntryAttribution::agent(),
+                entry: golem_common::model::oplog::PublicOplogEntry::Log(
+                    golem_common::model::oplog::public_oplog_entry::LogParams {
+                        timestamp: golem_common::model::Timestamp::now_utc(),
+                        invocation_id: None,
+                        level: golem_common::model::oplog::LogLevel::Info,
+                        context: String::new(),
+                        message: self.current_fingerprint().0.to_string(),
+                        trace_context: None,
+                    },
+                ),
+            }
         }
 
         fn set_invocation_output(&self, output: AgentInvocationOutput) {
@@ -7135,6 +7320,10 @@ mod tests {
                 return Err(WorkerServiceError::AgentNotFound(*agent_id));
             }
             let canonical_key = self.metadata_canonical_key.lock().unwrap().clone();
+            let fingerprint = self.current_fingerprint();
+            if let Some(recreated) = self.recreate_after_metadata.lock().unwrap().take() {
+                *self.recreated_fingerprint.lock().unwrap() = Some(recreated);
+            }
             match *self.metadata_component_revision.lock().unwrap() {
                 Some(component_revision) => Ok(ExistingAgent {
                     component_id: self.component_id,
@@ -7164,7 +7353,7 @@ mod tests {
                         skipped_regions: Vec::new(),
                         deleted_regions: Vec::new(),
                         last_oplog_index: OplogIndex::INITIAL,
-                        fingerprint: self.fingerprint,
+                        fingerprint,
                         owner_kind: if standalone_tool {
                             OwnerKind::StandaloneTool
                         } else {
@@ -7254,13 +7443,14 @@ mod tests {
 
         async fn get_oplog(
             &self,
-            _: &AgentId,
+            agent_id: &AgentId,
             from: Option<OplogIndex>,
             _: Option<OplogCursor>,
             _: u64,
             _: Option<super::OplogRangeRead>,
             claims: ClaimVisibility,
             _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
             _: AuthCtx,
         ) -> Result<GetOplogResponse, super::WorkerServiceError> {
             self.effects.lock().unwrap().push(if claims.is_shown() {
@@ -7268,6 +7458,7 @@ mod tests {
             } else {
                 "get-oplog"
             });
+            self.check_incarnation(agent_id, expected_fingerprint)?;
             self.oplog_page_requests
                 .lock()
                 .unwrap()
@@ -7276,7 +7467,9 @@ mod tests {
                 return Err(error.into());
             }
             Ok(GetOplogResponse {
-                entries: Vec::new(),
+                entries: vec![golem_common::model::oplog::PublicOplogPageEntry::Included(
+                    self.incarnation_entry(OplogIndex::INITIAL),
+                )],
                 next: None,
                 first_index_in_chunk: *self.oplog_page_first_index.lock().unwrap(),
                 last_index: 0,
@@ -7286,11 +7479,12 @@ mod tests {
 
         async fn get_oplog_entry(
             &self,
-            _: &AgentId,
+            agent_id: &AgentId,
             oplog_index: OplogIndex,
             component_revision: Option<ComponentRevision>,
             claims: ClaimVisibility,
             _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
             _: AuthCtx,
         ) -> Result<golem_common::model::oplog::PublicOplogEntryWithIndex, super::WorkerServiceError>
         {
@@ -7298,29 +7492,43 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((oplog_index, component_revision, claims));
-            Ok(golem_common::model::oplog::PublicOplogEntryWithIndex {
-                oplog_index,
-                attribution: golem_common::model::oplog::PublicOplogEntryAttribution::agent(),
-                entry: golem_common::model::oplog::PublicOplogEntry::Log(
-                    golem_common::model::oplog::public_oplog_entry::LogParams {
-                        timestamp: golem_common::model::Timestamp::now_utc(),
-                        level: golem_common::model::oplog::LogLevel::Info,
-                        context: String::new(),
-                        message: String::new(),
-                        trace_context: None,
-                    },
-                ),
+            self.check_incarnation(agent_id, expected_fingerprint)?;
+            Ok(self.incarnation_entry(oplog_index))
+        }
+
+        async fn get_agent_log(
+            &self,
+            agent_id: &AgentId,
+            _: Option<OplogCursor>,
+            _: u64,
+            _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
+            _: AuthCtx,
+        ) -> Result<GetOplogResponse, super::WorkerServiceError> {
+            self.effects.lock().unwrap().push("agent-log");
+            self.check_incarnation(agent_id, expected_fingerprint)?;
+            Ok(GetOplogResponse {
+                entries: entity_log_page_entries(),
+                next: Some(OplogCursor {
+                    next_oplog_index: 7,
+                    current_component_revision: 3,
+                    query_hash: "log-query".to_string(),
+                }),
+                first_index_in_chunk: 4,
+                last_index: 9,
+                scan: None,
             })
         }
 
         async fn search_oplog(
             &self,
-            _: &AgentId,
+            agent_id: &AgentId,
             _: Option<OplogCursor>,
             _: u64,
             _: String,
             claims: ClaimVisibility,
             _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
             _: AuthCtx,
         ) -> Result<GetOplogResponse, super::WorkerServiceError> {
             self.effects.lock().unwrap().push(if claims.is_shown() {
@@ -7328,8 +7536,11 @@ mod tests {
             } else {
                 "search-oplog"
             });
+            self.check_incarnation(agent_id, expected_fingerprint)?;
             Ok(GetOplogResponse {
-                entries: Vec::new(),
+                entries: vec![golem_common::model::oplog::PublicOplogPageEntry::Included(
+                    self.incarnation_entry(OplogIndex::INITIAL),
+                )],
                 next: None,
                 first_index_in_chunk: 0,
                 last_index: 0,
@@ -9171,9 +9382,99 @@ mod tests {
         );
     }
 
+    #[test]
+    async fn agent_log_reads_need_the_agent_view_permission_not_an_oplog_read() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let agent_id = harness.keyed_agent_id();
+        let owned = harness.owned(&agent_id);
+        let read = |auth_ctx: AuthCtx| {
+            harness
+                .worker_service
+                .get_agent_log(&owned, None, 10, None, auth_ctx, Surface::Rest)
+        };
+
+        let oplog_reader =
+            auth_ctx_with_permissions(vec![oplog_target(&agent_id, OplogResourcePattern::Any)]);
+        assert!(
+            read(oplog_reader).await.is_err(),
+            "an oplog read permission does not cover the recorded output"
+        );
+        assert!(
+            !harness
+                .worker_client
+                .effects
+                .lock()
+                .unwrap()
+                .contains(&"agent-log"),
+            "a denied recorded-output read reached the worker client"
+        );
+
+        let viewer = auth_ctx_with_permissions(vec![agent_target(
+            &agent_id,
+            AgentVerb::View,
+            AgentResourcePattern::Empty,
+        )]);
+        let page = read(viewer).await.unwrap();
+        assert!(
+            harness
+                .worker_client
+                .effects
+                .lock()
+                .unwrap()
+                .contains(&"agent-log"),
+            "an allowed recorded-output read did not reach the worker client"
+        );
+
+        // The view of the agent shows its output, as the live stream does, and not what only an
+        // oplog read shows: the attribution of a tool's line, also of a line that the page leaves
+        // out, the trace context, and the entries that are not `Log` entries. The page keeps its
+        // cursor and the last oplog index, which the unpaged read stops at.
+        let page = serde_json::to_value(&page).unwrap();
+        let time = serde_json::to_value(
+            <golem_common::model::Timestamp as std::str::FromStr>::from_str(ENTITY_LOG_TIME)
+                .unwrap(),
+        )
+        .unwrap();
+        let level = serde_json::to_value(golem_common::model::oplog::LogLevel::Warn).unwrap();
+        let expected = serde_json::json!({
+            "entries": [
+                {
+                    "type": "Line",
+                    "oplogIndex": 4,
+                    "timestamp": time,
+                    "invocationId": ENTITY_LOG_INVOCATION,
+                    "level": level,
+                    "context": "tool-context",
+                    "message": "hello\n",
+                },
+                {
+                    "type": "Omitted",
+                    "oplogIndex": 6,
+                    "timestamp": time,
+                    "size": 1 << 20,
+                },
+            ],
+            "next": { "nextOplogIndex": 7, "currentComponentRevision": 3, "queryHash": "log-query" },
+            "lastIndex": 9,
+        });
+        assert_eq!(page, expected, "{page:#}");
+        let text = page.to_string();
+        for oplog_only in ["attribution", "secret-tool", "traceContext", "entryType"] {
+            assert!(
+                !text.contains(oplog_only),
+                "the recorded output shows `{oplog_only}`: {page:#}"
+            );
+        }
+    }
+
     #[path = "retention/tests.rs"]
     mod retention;
 
+    #[path = "incarnation_race/tests.rs"]
+    mod incarnation_race;
     #[path = "self_target/tests.rs"]
     mod self_target;
 
@@ -15018,6 +15319,33 @@ mod tests {
             assert_eq!(records[0].surface, "rest");
             assert_eq!(records[0].outcome, AuditOutcome::Allowed);
             assert!(read_the_oplog(&harness));
+        }
+
+        #[test]
+        async fn an_allowed_agent_log_read_reads_the_output_without_an_audit_record() {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+            let (owned, _) = oplog_reader(&harness);
+            let viewer = auth_ctx_with_permissions(vec![agent_target(
+                &owned.agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Empty,
+            )]);
+
+            harness
+                .worker_service
+                .get_agent_log(&owned, None, 10, None, viewer, Surface::Rest)
+                .await
+                .unwrap();
+
+            assert!(
+                harness
+                    .worker_client
+                    .effects
+                    .lock()
+                    .unwrap()
+                    .contains(&"agent-log")
+            );
         }
 
         #[test]

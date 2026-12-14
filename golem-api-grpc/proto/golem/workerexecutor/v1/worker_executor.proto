@@ -57,6 +57,7 @@ service WorkerExecutor {
   rpc GetOplog(GetOplogRequest) returns (GetOplogResponse);
   rpc SearchOplog(SearchOplogRequest) returns (SearchOplogResponse);
   rpc GetOplogEntry(GetOplogEntryRequest) returns (stream GetOplogEntryResponse);
+  rpc GetAgentLog(GetAgentLogRequest) returns (GetAgentLogResponse);
   rpc ForkWorker(ForkWorkerRequest) returns (ForkWorkerResponse);
   rpc ResolveRevertLastInvocations(ResolveRevertLastInvocationsRequest) returns (ResolveRevertLastInvocationsResponse);
   rpc RevertWorker(RevertWorkerRequest) returns (RevertWorkerResponse);
@@ -432,6 +433,9 @@ message GetOplogRequest {
   optional golem.worker.OplogScanAllowance scan_allowance = 9;
   // Whether the callers in the entries hold the users' verified claims.
   ClaimVisibility claims = 10;
+  // The fingerprint of the incarnation of the agent that the caller authorized. With it, the
+  // read fails as not found when the agent is another incarnation.
+  golem.common.UUID expected_fingerprint = 11;
 }
 
 message GetOplogResponse {
@@ -463,6 +467,9 @@ message GetOplogEntryRequest {
   optional uint64 component_revision = 5;
   // Whether the callers in the entries hold the users' verified claims.
   ClaimVisibility claims = 6;
+  // The fingerprint of the incarnation of the agent that the caller authorized. With it, the
+  // read fails as not found when the agent is another incarnation.
+  golem.common.UUID expected_fingerprint = 7;
 }
 
 message GetOplogEntryResponse {
@@ -481,6 +488,9 @@ message SearchOplogRequest {
   golem.auth.AuthCtx auth_ctx = 6;
   // Whether the callers in the entries hold the users' verified claims.
   ClaimVisibility claims = 7;
+  // The fingerprint of the incarnation of the agent that the caller authorized. With it, the
+  // read fails as not found when the agent is another incarnation.
+  golem.common.UUID expected_fingerprint = 8;
 }
 
 message SearchOplogResponse {
@@ -494,6 +504,28 @@ message SearchOplogSuccessResponse {
   repeated golem.worker.OplogPageEntry entries = 1;
   optional golem.worker.OplogCursor next = 2;
   uint64 last_index = 5;
+}
+
+// Reads a page of the recorded output of an agent: the `Log` entries of its oplog (stdout, stderr
+// and `wasi:logging`), in oplog order. The read never loads the agent, so it also reads an
+// unloaded or failed agent.
+message GetAgentLogRequest {
+  golem.worker.AgentId agent_id = 1;
+  golem.common.EnvironmentId environment_id = 2;
+  golem.auth.AuthCtx auth_ctx = 3;
+  // Without a value, the read starts at the retained start of the oplog.
+  optional golem.worker.OplogCursor cursor = 4;
+  uint64 count = 5;
+  // The fingerprint of the incarnation of the agent that the caller authorized. With it, the
+  // read fails as not found when the agent is another incarnation.
+  golem.common.UUID expected_fingerprint = 6;
+}
+
+message GetAgentLogResponse {
+  oneof result {
+    SearchOplogSuccessResponse success = 1;
+    golem.worker.v1.WorkerExecutionError failure = 2;
+  }
 }
 
 message GetFileSystemNodeRequest {
