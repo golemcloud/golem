@@ -16,8 +16,19 @@ struct Shared {
     buffer: VecDeque<u8>,
     ended: bool,
     hung_up: bool,
-    /// The readers and senders that wait for a change.
+    /// The readers and senders that wait for a change, each once.
     waiting: Vec<Waker>,
+    /// The one task that waits for a hang-up; each poll replaces it.
+    hang_up_waiter: Option<Waker>,
+}
+
+impl Shared {
+    /// Wakes `waker` at the next change, unless it already waits.
+    fn wait(&mut self, waker: &Waker) {
+        if !self.waiting.iter().any(|waiting| waiting.will_wake(waker)) {
+            self.waiting.push(waker.clone());
+        }
+    }
 }
 
 /// The session's input. A clone is the same input; [`SessionInput::send`],
@@ -49,7 +60,7 @@ impl SessionInput {
                     }
                     let room = CAPACITY.saturating_sub(shared.buffer.len());
                     if room == 0 {
-                        shared.waiting.push(cx.waker().clone());
+                        shared.wait(cx.waker());
                         return (Poll::Pending, Vec::new());
                     }
                     let count = room.min(bytes.len());
@@ -102,7 +113,7 @@ impl SessionInput {
                 if shared.hung_up {
                     return Poll::Ready(());
                 }
-                shared.waiting.push(cx.waker().clone());
+                shared.hang_up_waiter = Some(cx.waker().clone());
                 Poll::Pending
             })
         })
@@ -113,10 +124,12 @@ impl SessionInput {
         let readers = self.with(|shared| {
             shared.ended = true;
             shared.hung_up = hung_up;
+            let mut readers = std::mem::take(&mut shared.waiting);
             if hung_up {
                 shared.buffer.clear();
+                readers.extend(shared.hang_up_waiter.take());
             }
-            std::mem::take(&mut shared.waiting)
+            readers
         });
         Self::wake(readers);
     }
@@ -137,7 +150,7 @@ impl SessionInput {
                 }
                 return match cx {
                     Some(cx) => {
-                        shared.waiting.push(cx.waker().clone());
+                        shared.wait(cx.waker());
                         (Poll::Pending, Vec::new())
                     }
                     None => (
@@ -168,7 +181,7 @@ impl SessionInput {
                     Some(newline) => newline + 1,
                     None if shared.ended || shared.buffer.len() >= CAPACITY => shared.buffer.len(),
                     None => {
-                        shared.waiting.push(cx.waker().clone());
+                        shared.wait(cx.waker());
                         return (Poll::Pending, Vec::new());
                     }
                 };
@@ -236,5 +249,37 @@ impl Stream for SessionInput {
     #[cfg(unix)]
     fn try_borrow_as_fd(&self) -> Result<std::os::fd::BorrowedFd<'_>, brush_core::Error> {
         Err(brush_core::error::ErrorKind::CannotConvertToNativeFd.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionInput;
+    use std::task::{Context, Poll, Waker};
+
+    /// A task that polls again and again while nothing changes waits once, not once per poll.
+    #[test]
+    fn repeated_polls_keep_one_waiter_each() {
+        let input = SessionInput::default();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut line = std::pin::pin!(input.read_line());
+        #[cfg(target_arch = "wasm32")]
+        let mut hang_up = std::pin::pin!(input.clone().hang_up_seen());
+        for _ in 0..1000 {
+            assert!(line.as_mut().poll(&mut cx).is_pending());
+            #[cfg(target_arch = "wasm32")]
+            assert!(hang_up.as_mut().poll(&mut cx).is_pending());
+        }
+        input.with(|shared| {
+            assert_eq!(shared.waiting.len(), 1);
+            assert_eq!(
+                shared.hang_up_waiter.is_some(),
+                cfg!(target_arch = "wasm32")
+            );
+        });
+        input.hang_up();
+        assert_eq!(line.as_mut().poll(&mut cx), Poll::Ready(None));
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(hang_up.as_mut().poll(&mut cx), Poll::Ready(()));
     }
 }

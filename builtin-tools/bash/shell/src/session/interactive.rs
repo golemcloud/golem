@@ -63,9 +63,9 @@ impl Session {
         self.input = Some(input.clone());
         let _ = self.shell.start_interactive_session();
         loop {
-            output
-                .stdout(self.prompt(identity).await.into_bytes())
-                .await;
+            if let Some(status) = self.write_prompt(false, identity, output).await {
+                return status;
+            }
             let mut command = String::new();
             let mut document: Option<HereDocumentBody> = None;
             let mut refused = false;
@@ -102,10 +102,9 @@ impl Session {
                         Completeness::More => {}
                     }
                 }
-                let continuation = self.shell.compose_continuation_prompt().await;
-                output
-                    .stdout(continuation.unwrap_or_default().into_bytes())
-                    .await;
+                if let Some(status) = self.write_prompt(true, identity, output).await {
+                    return status;
+                }
             };
             // Input that a hang-up cut off is lost, as a terminal's is.
             let hung_up = at_end && input.hung_up();
@@ -126,9 +125,7 @@ impl Session {
                 // A hang-up ends bash -i without `exit` on stderr: it runs the EXIT trap and dies
                 // of SIGHUP.
                 let hung_up = input.hung_up();
-                if !hung_up {
-                    output.stderr(b"exit\n".to_vec()).await;
-                }
+                self.exit_notice = !hung_up;
                 let status = self.exit(output).await;
                 return if hung_up { HUNG_UP } else { status };
             }
@@ -155,6 +152,11 @@ impl Session {
         params: &ExecutionParameters,
     ) -> Result<ExecutionResult, brush_core::Error> {
         let result = if self.ended {
+            if std::mem::take(&mut self.exit_notice) {
+                // Through the shell's descriptor 2, which `exec 2>&1` may have moved, as in bash.
+                use std::io::Write as _;
+                let _ = params.stderr(&self.shell).write_all(b"exit\n");
+            }
             let mut result = ExecutionResult::new(self.shell.last_exit_status());
             result.next_control_flow = ExecutionControlFlow::ExitShell;
             Ok(result)
@@ -173,13 +175,31 @@ impl Session {
         result
     }
 
-    /// `PS1` expanded, or the default prompt that names the agent when `PS1` is unset.
-    async fn prompt(&mut self, identity: &AgentIdentity) -> String {
-        if self.shell.env().is_set("PS1") {
-            return self.shell.compose_prompt().await.unwrap_or_default();
+    /// Writes the prompt: `PS2` when `continuation`, else `PS1`, or the default prompt that names
+    /// the agent when `PS1` is unset. `PS1` and `PS2` expand as a run of the shell, whose output
+    /// comes first. Returns the shell's status when that run ended the shell, as a hang-up does;
+    /// no prompt is written then.
+    async fn write_prompt(
+        &mut self,
+        continuation: bool,
+        identity: &AgentIdentity,
+        output: &mut impl SessionOutput,
+    ) -> Option<u8> {
+        if !continuation && !self.shell.env().is_set("PS1") {
+            let home = self.shell.env_str("HOME").map(|home| home.into_owned());
+            let prompt = prompt::default_prompt(identity, self.cwd(), home.as_deref());
+            output.stdout(prompt.into_bytes()).await;
+            return None;
         }
-        let home = self.shell.env_str("HOME").map(|home| home.into_owned());
-        prompt::default_prompt(identity, self.cwd(), home.as_deref())
+        let mut prompt = String::new();
+        let result = self.expand_prompt(continuation, &mut prompt).await;
+        output.stdout(result.stdout).await;
+        output.stderr(result.stderr).await;
+        if self.ended {
+            return Some(result.exit_code);
+        }
+        output.stdout(prompt.into_bytes()).await;
+        None
     }
 
     /// Whether `input` is a whole command, or the session reads another line before it runs it:

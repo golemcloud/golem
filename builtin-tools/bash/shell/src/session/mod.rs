@@ -77,6 +77,8 @@ pub struct Session {
     input: Option<SessionInput>,
     /// Whether the last line of an interactive session ended its shell.
     ended: bool,
+    /// Whether the shell's exit at the end of its input writes `exit` first, as bash -i does.
+    exit_notice: bool,
     /// The streams an interactive session's descriptors 1 and 2 point at. The session points its
     /// descriptors 0–2 once, so the `exec` redirections of one line stay for the next.
     line_output: Option<LineOutput>,
@@ -179,6 +181,7 @@ impl Session {
             stop_request: None,
             input: None,
             ended: false,
+            exit_notice: false,
             line_output: None,
         };
         session.set_identity()?;
@@ -432,7 +435,53 @@ impl Session {
                 ..Default::default()
             };
         }
-        self.execute_program(script, warnings).await
+        self.execute_program(Work::Script {
+            script,
+            here_document_warnings: warnings,
+        })
+        .await
+    }
+
+    /// Expands `PS1`, or `PS2` when `continuation`, into `prompt` as a run of the shell, so what
+    /// stops a command (a hang-up of the session's input) also stops a command that the prompt
+    /// runs. `$?` stays as it was.
+    pub(super) async fn expand_prompt(
+        &mut self,
+        continuation: bool,
+        prompt: &mut String,
+    ) -> LineResult {
+        self.execute_program(Work::Prompt {
+            continuation,
+            prompt,
+        })
+        .await
+    }
+
+    /// Does what one run of the shell does.
+    async fn perform(
+        &mut self,
+        work: Work<'_>,
+        params: &brush_core::ExecutionParameters,
+    ) -> Result<brush_core::ExecutionResult, brush_core::Error> {
+        match work {
+            Work::Script {
+                script,
+                here_document_warnings,
+            } => self.evaluate(script, here_document_warnings, params).await,
+            Work::Prompt {
+                continuation,
+                prompt,
+            } => {
+                let status = self.shell.last_exit_status();
+                let expanded = if continuation {
+                    self.shell.compose_continuation_prompt().await
+                } else {
+                    self.shell.compose_prompt().await
+                };
+                *prompt = expanded.unwrap_or_default();
+                Ok(brush_core::ExecutionResult::new(status))
+            }
+        }
     }
 
     async fn evaluate(
@@ -551,7 +600,7 @@ impl Session {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    async fn execute_program(&mut self, script: &str, here_document_warnings: &str) -> LineResult {
+    async fn execute_program(&mut self, work: Work<'_>) -> LineResult {
         use std::io::{Read, Seek, SeekFrom};
         let captured = async {
             let (mut stdout, mut stderr) = match &self.line_output {
@@ -576,7 +625,7 @@ impl Session {
             };
             let mut params = self.shell.default_exec_params();
             params.set_context(self.commands.clone());
-            let result = self.evaluate(script, here_document_warnings, &params).await;
+            let result = self.perform(work, &params).await;
             drop(params);
             let mut out = Vec::new();
             let mut err = Vec::new();
@@ -596,7 +645,7 @@ impl Session {
     }
 
     #[cfg(target_arch = "wasm32")]
-    async fn execute_program(&mut self, script: &str, here_document_warnings: &str) -> LineResult {
+    async fn execute_program(&mut self, work: Work<'_>) -> LineResult {
         let (stdout, stderr) = match &self.line_output {
             Some(output) => output.clone(),
             None => {
@@ -656,7 +705,7 @@ impl Session {
         let script = async {
             let result = process
                 .run(async {
-                    let result = self.evaluate(script, here_document_warnings, &params).await;
+                    let result = self.perform(work, &params).await;
                     completed.set(true);
                     result
                 })
@@ -865,6 +914,20 @@ impl Session {
             cwd: self.cwd().display().to_string(),
         }
     }
+}
+
+/// What one run of the shell does.
+enum Work<'a> {
+    /// A script, with bash's warnings for its here-documents that run to its end.
+    Script {
+        script: &'a str,
+        here_document_warnings: &'a str,
+    },
+    /// The expansion of `PS1`, or of `PS2` when `continuation`, into `prompt`.
+    Prompt {
+        continuation: bool,
+        prompt: &'a mut String,
+    },
 }
 
 /// The status of a session whose input hung up: a shell that SIGHUP ended.
@@ -1496,6 +1559,21 @@ mod end_of_run_tests {
             .iter()
             .filter(|sleep| **sleep == Duration::from_secs(300));
         assert_eq!(traps.count(), 1, "{sleeps:?}");
+    }
+
+    /// A hang-up while the prompt expands stops the command that `PS1` or `PS2` runs, as it
+    /// stops any other command: the shell runs its EXIT trap once and ends with 129 at once.
+    #[test]
+    fn a_hang_up_stops_the_prompt() {
+        for input in [
+            &b"trap 'echo bye' EXIT\nPS1='$(sleep 300)'\n"[..],
+            &b"trap 'echo bye' EXIT\nPS2='$(sleep 300)'\necho 'open\n"[..],
+        ] {
+            let started = std::time::Instant::now();
+            let (status, stdout) = interact(input, hang_up_after(STOP), None);
+            assert!(started.elapsed() < 30 * SECOND, "{:?}", started.elapsed());
+            assert_eq!((status, stdout.as_str()), (129, "bye\n"));
+        }
     }
 
     /// The time limit stops a session's shell with TERM, which the shell otherwise ignores for

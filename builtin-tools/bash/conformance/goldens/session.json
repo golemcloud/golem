@@ -250,6 +250,16 @@
     "text": "last\n"
    }
   },
+  "session: the end of the input writes exit to the shell's descriptor 2": {
+   "script": "e1f6d90c7cbe5c7a",
+   "status": 0,
+   "stderr": {
+    "text": ""
+   },
+   "stdout": {
+    "text": "hi\nexit\nbye\n"
+   }
+  },
   "session: the line reader finds a delimiter after a long line that escaped backslashes continue": {
    "script": "51c9098c70a0120a",
    "status": 0,

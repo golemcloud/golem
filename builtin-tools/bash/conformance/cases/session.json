@@ -271,6 +271,16 @@
       "options": {
         "session": true
       }
+    },
+    {
+      "name": "session: the end of the input writes exit to the shell's descriptor 2",
+      "script": "trap 'echo bye' EXIT\nexec 2>&1\necho hi\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
     }
   ]
 }
