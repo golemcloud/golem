@@ -3,7 +3,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { randomBytes } from "node:crypto"
 import { GitHubApp } from "../auth/GitHubApp.ts"
 import { COOKIE, Sessions } from "../auth/Session.ts"
-import { AppConfigRef } from "../sync/Sync.ts"
+import { AppConfigRef } from "../sync/LiveConfig.ts"
 
 // Creating the GitHub App, signing in with it, and signing out.
 

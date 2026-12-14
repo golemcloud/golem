@@ -12,6 +12,7 @@ import {
   ThreadsOutput,
   TicketsOutput
 } from "../domain/Notes.ts"
+import { Settings, type SettingsChange } from "../domain/Settings.ts"
 
 export class StoreError
   extends Schema.TaggedError<StoreError, { readonly brand: unique symbol }>()("StoreError", {
@@ -33,6 +34,8 @@ const LinearJson = Schema.fromJsonString(Schema.Record(Schema.String, LinearIssu
 const ScheduleJson = Schema.fromJsonString(Schedule)
 const DashboardJson = Schema.fromJsonString(Dashboard)
 const AppCredentialsJson = Schema.fromJsonString(AppCredentials)
+const SettingsJson = Schema.fromJsonString(Settings)
+const SummaryJson = Schema.fromJsonString(Schema.Array(Schema.String))
 
 // A signed-in person. The session ID is the cookie value; checkedAt is the last org membership check.
 export interface Session {
@@ -72,6 +75,12 @@ const Migrations = SqliteMigrator.layer({
       yield* sql`CREATE TABLE enrich_job (key TEXT PRIMARY KEY, pr_key TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, result TEXT, thread_id TEXT, error TEXT, started_at TEXT NOT NULL, finished_at TEXT)`
       yield* sql`CREATE TABLE ticket_link (pr_key TEXT NOT NULL, ticket TEXT NOT NULL, accepted_by TEXT NOT NULL, accepted_at TEXT NOT NULL, PRIMARY KEY (pr_key, ticket))`
       yield* sql`DELETE FROM snapshot WHERE name = 'dashboard'`
+    }),
+    // The settings the team edits on the settings page, one row per saved version. The latest row
+    // is the current settings; with none, config.json gives them.
+    "0006_create_settings": Effect.gen(function*() {
+      const sql = yield* SqlClient.SqlClient
+      yield* sql`CREATE TABLE settings_change (version INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, changed_by TEXT NOT NULL, changed_at TEXT NOT NULL, summary TEXT NOT NULL)`
     })
   })
 })
@@ -260,6 +269,64 @@ const enrichQueries = (sql: SqlClient.SqlClient) => ({
     )
 })
 
+// The latest saved settings.
+export interface SavedSettings {
+  readonly version: number
+  readonly settings: Settings
+}
+
+// Reads and writes of the settings_change table.
+const settingsQueries = (sql: SqlClient.SqlClient) => ({
+  settings: sql<{ version: number; body: string }>`SELECT version, body FROM settings_change
+      ORDER BY version DESC LIMIT 1`.pipe(
+    Effect.flatMap((rows) => {
+      const row = rows[0]
+      if (row === undefined) return Effect.succeed(null)
+      return Schema.decodeEffect(SettingsJson)(row.body).pipe(
+        Effect.map((settings): SavedSettings => ({ version: row.version, settings }))
+      )
+    }),
+    Effect.mapError(fail)
+  ),
+  // Adds a version only when the latest one is still `base`, in one transaction, so two people
+  // who edited the same version can't overwrite each other. Answers the new version, or null.
+  putSettings: (
+    base: number | null,
+    settings: Settings,
+    by: string,
+    at: string,
+    summary: ReadonlyArray<string>
+  ) =>
+    Effect.gen(function*() {
+      const rows = yield* sql<{ version: number }>`SELECT max(version) AS version
+          FROM settings_change`
+      if ((rows[0]?.version ?? null) !== base) return null
+      const body = yield* Schema.encodeEffect(SettingsJson)(settings)
+      const text = yield* Schema.encodeEffect(SummaryJson)(summary)
+      const added = yield* sql<{ version: number }>`INSERT INTO settings_change
+          (body, changed_by, changed_at, summary) VALUES (${body}, ${by}, ${at}, ${text})
+          RETURNING version`
+      return added[0]?.version ?? null
+    }).pipe(sql.withTransaction, Effect.mapError(fail)),
+  settingsHistory: (limit: number) =>
+    sql<{ version: number; changed_by: string; changed_at: string; summary: string }>`
+      SELECT version, changed_by, changed_at, summary FROM settings_change
+      ORDER BY version DESC LIMIT ${limit}`.pipe(
+      Effect.flatMap((rows) =>
+        Effect.forEach(rows, (r) =>
+          Schema.decodeEffect(SummaryJson)(r.summary).pipe(
+            Effect.map((summary): SettingsChange => ({
+              version: r.version,
+              by: r.changed_by,
+              at: r.changed_at,
+              summary
+            }))
+          ))
+      ),
+      Effect.mapError(fail)
+    )
+})
+
 // Reads and writes of the session table.
 const sessionQueries = (sql: SqlClient.SqlClient) => {
   const session = (id: string) =>
@@ -325,6 +392,16 @@ export class Store extends Context.Service<Store, {
   readonly links: Effect.Effect<Record<string, ReadonlyArray<string>>, StoreError>
   putLink(prKey: string, ticket: string, by: string, at: string): Effect.Effect<void, StoreError>
   deleteLink(prKey: string, ticket: string): Effect.Effect<void, StoreError>
+  // The latest saved settings, or null while config.json gives them.
+  readonly settings: Effect.Effect<SavedSettings | null, StoreError>
+  putSettings(
+    base: number | null,
+    settings: Settings,
+    by: string,
+    at: string,
+    summary: ReadonlyArray<string>
+  ): Effect.Effect<number | null, StoreError>
+  settingsHistory(limit: number): Effect.Effect<ReadonlyArray<SettingsChange>, StoreError>
 }>()("pr-dashboard/store/Store") {
   static readonly layer = Layer.effect(
     Store,
@@ -395,7 +472,8 @@ export class Store extends Context.Service<Store, {
         ...sessions,
         ...notificationQueries(sql),
         ...tokenQueries(sql),
-        ...enrichQueries(sql)
+        ...enrichQueries(sql),
+        ...settingsQueries(sql)
       })
     })
   )

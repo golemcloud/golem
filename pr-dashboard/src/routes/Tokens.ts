@@ -3,7 +3,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { Sessions } from "../auth/Session.ts"
 import { Tokens } from "../auth/Tokens.ts"
 import type { ApiToken } from "../store/Store.ts"
-import { AppConfigRef } from "../sync/Sync.ts"
+import { AppConfigRef } from "../sync/LiveConfig.ts"
 import { formatUtc } from "../ui/logic.ts"
 import { baseUrl, escape, page } from "./Auth.ts"
 

@@ -4,7 +4,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { Tokens } from "../auth/Tokens.ts"
 import { forViewer } from "../domain/Dashboard.ts"
 import { Store } from "../store/Store.ts"
-import { AppConfigRef } from "../sync/Sync.ts"
+import { AppConfigRef } from "../sync/LiveConfig.ts"
 import {
   detail,
   findRow,

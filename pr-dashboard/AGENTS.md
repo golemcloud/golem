@@ -21,9 +21,15 @@ The live Golem 2 PR dashboard: a separate pnpm project outside the Cargo build, 
   pass still computes.
 - The store is one SQLite file in `AMP_DEPLOYMENT_DATA_DIRECTORY`. It holds the API responses and
   the last computed dashboard.
-- `config.json` lists the watched repositories, the review rules and `ampKeyOwner`, the GitHub
-  login of the person whose Amp key runs the note jobs. Only that person gets links to the jobs'
-  private threads; `forViewer` removes the thread IDs from the page data and MCP for anyone else.
+- `config.json` holds the org, the Linear team, `ampKeyOwner` (the GitHub login whose Amp key runs
+  the note jobs; only that person gets links to the jobs' private threads, and `forViewer` removes
+  them for anyone else), and the starting repositories and review rules. Signed-in members edit the
+  repositories and rules on `/settings` (`src/ui/SettingsPage.ts`, `src/routes/Settings.ts`). Each
+  save is a row in `settings_change`, with who saved it and a summary; the latest row replaces the
+  file's values through `LiveConfig`, which the sync reads on every pass. A save carries the version
+  it was edited from and is refused when someone saved in between.
+- The page's controls are Effect UI Kit components (`effect/ui/kit`), drawn and styled once in
+  `src/ui/Kit.ts`. Style them through the data attributes the kit writes, such as `data-pressed`.
 - GitHub access and sign-in go through a GitHub App on the org. `/setup` creates it from a
   manifest and the store keeps its credentials (`github-app` snapshot), so no app secret is a
   deployment secret. Until the app exists, the service reads GitHub with `GITHUB_TOKEN`, skips

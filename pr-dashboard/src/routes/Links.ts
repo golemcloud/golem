@@ -3,7 +3,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { GitHubApp } from "../auth/GitHubApp.ts"
 import { Sessions } from "../auth/Session.ts"
 import { Store } from "../store/Store.ts"
-import { AppConfigRef } from "../sync/Sync.ts"
+import { AppConfigRef } from "../sync/LiveConfig.ts"
 import { Wakeups } from "../sync/Wakeups.ts"
 
 // POST /links: a signed-in member accepts a suggested ticket for a PR, or removes a link. A link

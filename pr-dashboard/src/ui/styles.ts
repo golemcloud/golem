@@ -96,4 +96,43 @@ body{margin:0;padding:24px clamp(12px,3vw,40px);background:var(--background);col
 .title-btn{font:inherit;color:inherit;background:none;border:0;padding:0;text-align:left;cursor:pointer}
 .title-btn:focus-visible{outline:2px solid var(--link);outline-offset:1px}
 .pr{cursor:default}
+/* Effect UI Kit parts (src/ui/Kit.ts). State comes from the data attributes the kit writes. */
+.filters button[data-pressed]{background:var(--muted);color:var(--foreground);box-shadow:0 0 0 1px var(--foreground) inset}
+.picker{display:inline-flex;gap:4px;align-items:center;font-size:12px}
+.picker-label{color:var(--muted-foreground)}
+.picker-trigger{font:inherit;font-size:12px;color:var(--foreground);background:var(--background);border:0;box-shadow:0 0 0 1px var(--border) inset;border-radius:6px;padding:2px 6px;display:inline-flex;gap:6px;align-items:center;max-width:14rem;cursor:pointer}
+.picker-trigger.on{box-shadow:0 0 0 1px var(--foreground) inset}
+.picker-trigger:focus-visible{outline:2px solid var(--link);outline-offset:1px}
+.picker-trigger > span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.picker-icon{color:var(--muted-foreground);font-size:10px}
+.picker-positioner{margin:0;padding:0;border:0;background:none;overflow:visible}
+.picker-popup{background:var(--background);border:1px solid var(--border);border-radius:8px;box-shadow:0 6px 24px rgb(0 0 0/.12);padding:4px;max-height:min(20rem,var(--available-height));overflow:auto;min-width:var(--anchor-width)}
+.picker-item{display:flex;gap:6px;align-items:center;padding:3px 8px;border-radius:4px;cursor:pointer;font-size:12px}
+.picker-item[data-highlighted]{background:var(--muted)}
+.picker-check{width:10px;color:var(--link)}
+.fold-trigger{font:inherit;font-size:12px;color:var(--muted-foreground);background:none;border:0;padding:0;cursor:pointer;display:inline-flex;gap:6px;align-items:baseline;text-align:left}
+.fold-trigger:focus-visible{outline:2px solid var(--link);outline-offset:1px}
+.fold-icon{width:10px}
+.action{font:inherit;font-size:12px;padding:3px 10px;border-radius:6px;border:1px solid var(--border);background:none;color:inherit;cursor:pointer}
+.action.primary{background:var(--foreground);color:var(--background);border-color:var(--foreground)}
+.action.danger{color:var(--destructive)}
+.action[data-disabled]{opacity:.5;cursor:default}
+.text-field{display:grid;gap:2px}
+.text-field-label{font-size:12px;color:var(--muted-foreground)}
+.text-field-input{font:inherit;color:var(--foreground);background:var(--background);border:0;box-shadow:0 0 0 1px var(--border) inset;border-radius:6px;padding:4px 8px}
+.text-field-input:focus-visible{outline:2px solid var(--link);outline-offset:1px}
+.text-field[data-invalid] .text-field-input{box-shadow:0 0 0 1px var(--destructive) inset}
+.text-field-hint{margin:0;font-size:11px;color:var(--muted-foreground)}
+.text-field-error{margin:0;font-size:11px;color:var(--destructive)}
+.settings{max-width:60rem}
+.settings a{color:var(--link)}
+.settings h2{font-size:13px;font-weight:600;margin:0 0 8px}
+.settings-section{display:grid;gap:10px;justify-items:start}
+.settings-row{display:grid;grid-template-columns:minmax(10rem,14rem) minmax(12rem,1fr) auto;gap:12px;align-items:start;width:100%}
+.settings-rule{width:100%;border-top:1px solid var(--border);padding-top:8px}
+.settings-rule .fold-trigger{color:var(--foreground);font-size:13px}
+.settings-grid{display:grid;align-items:start;grid-template-columns:repeat(auto-fill,minmax(16rem,1fr));gap:10px 16px;margin:10px 0}
+.settings-save{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.settings-problems{color:var(--destructive);margin:0;flex-basis:100%}
+.signed-in a{margin-right:8px}
 `

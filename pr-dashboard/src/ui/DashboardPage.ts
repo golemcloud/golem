@@ -31,6 +31,7 @@ import { PrRow } from "./PrRow.ts"
 const SignedIn = (h: H, viewer: string) =>
   h.form.class("signed-in").attrs({ method: "post", action: "/auth/signout" }).children(
     `Signed in as ${viewer} `,
+    h.a.attr("href", "/settings").children("Settings"),
     h.a.attr("href", "/settings/tokens").children("API tokens"),
     h.button.attr("type", "submit").children("Sign out")
   )
@@ -137,7 +138,7 @@ const List = (page: Page, model: PageModel, person: string | null) => {
 
 const Body = (h: H, model: PageModel, viewer: string | null, d: Dashboard) => {
   const now = d.sources.github ?? d.computedAt
-  const page: Page = { h, d, mode: model.mode, now, rank: ranks(d, model.mode) }
+  const page: Page = { h, d, model, mode: model.mode, now, rank: ranks(d, model.mode) }
   const everyone = pickable(viewer, people(d))
   const person = personOf(model, viewer, everyone)
   const work = model.view === "work"
@@ -170,7 +171,9 @@ export const DashboardPageNoDeps = Html.component({
     status: "all",
     person: null,
     open: [],
-    fields: emptyFilters
+    fields: emptyFilters,
+    picker: null,
+    rulesOpen: false
   }),
   update: {
     SelectedView: ($, { view }) => $.evolve({ view: () => view }),
@@ -181,7 +184,10 @@ export const DashboardPageNoDeps = Html.component({
       $.evolve({
         open: (open) => (open.includes(key) ? open.filter((k) => k !== key) : [...open, key])
       }),
-    ChangedField: ($, { field, value }) => $.evolve({ fields: (f) => ({ ...f, [field]: value }) }),
+    ChangedField: ($, { field, value }) =>
+      $.evolve({ fields: (f) => ({ ...f, [field]: value }), picker: () => null }),
+    OpenedPicker: ($, { field }) => $.evolve({ picker: () => field }),
+    ToggledRules: ($, { open }) => $.evolve({ rulesOpen: () => open }),
     ClearedFields: ($) => $.evolve({ fields: () => emptyFilters })
   },
   view: (h, model) =>

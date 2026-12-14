@@ -26,7 +26,10 @@ export const PageMessage = UiSchema.TaggedEnum({
   SelectedPerson: { person: Schema.String },
   ToggledRow: { key: Schema.String },
   ChangedField: { field: FieldName, value: Schema.String },
-  ClearedFields: {}
+  ClearedFields: {},
+  // Which filter select is open; null when none is.
+  OpenedPicker: { field: Schema.NullOr(Schema.String) },
+  ToggledRules: { open: Schema.Boolean }
 })
 
 export const Filters = Schema.Struct({
@@ -46,7 +49,9 @@ export const PageModel = Schema.Struct({
   status: Schema.String,
   person: Schema.NullOr(Schema.String),
   open: Schema.Array(Schema.String),
-  fields: Filters
+  fields: Filters,
+  picker: Schema.NullOr(Schema.String),
+  rulesOpen: Schema.Boolean
 })
 export type PageModel = typeof PageModel.Type
 
@@ -58,6 +63,7 @@ export type Child = UiView.Children<Msg, never>[number]
 export interface Page {
   readonly h: H
   readonly d: Dashboard
+  readonly model: PageModel
   readonly mode: Mode
   // The time the data is from, which relative ages count from.
   readonly now: string

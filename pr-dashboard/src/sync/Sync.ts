@@ -9,16 +9,13 @@ import { GitHub, type OpenPr } from "../sources/GitHub.ts"
 import { Linear } from "../sources/Linear.ts"
 import { Planning } from "../sources/Planning.ts"
 import { Store, type StoredPr } from "../store/Store.ts"
+import { AppConfigRef, LiveConfig } from "./LiveConfig.ts"
 import { Wakeups } from "./Wakeups.ts"
 
 export class SyncError
   extends Schema.TaggedError<SyncError, { readonly brand: unique symbol }>()("SyncError", {
     reason: Schema.String
   })
-{}
-
-export class AppConfigRef
-  extends Context.Service<AppConfigRef, AppConfig>()("pr-dashboard/sync/AppConfigRef")
 {}
 
 // Stable JSON: object keys sorted, so equal inputs always hash the same.
@@ -102,9 +99,24 @@ const syncOpenPrs = (
         ),
         Effect.ensuring(Effect.sync(() => unreached.delete(key)))
       )
+    // A repository that can't be listed, such as one the GitHub App can't read, keeps its stored
+    // PRs and doesn't stop the others.
+    const listed = (repo: string) =>
+      github.listOpen(repo).pipe(
+        Effect.catch((error) => {
+          for (const k of stored.keys()) if (k.startsWith(`${repo}#`)) open.add(k)
+          return Effect.as(
+            Effect.logWarning("listing open PRs failed, keeping the stored ones", {
+              repo,
+              reason: error.reason
+            }),
+            []
+          )
+        })
+      )
     yield* Effect.gen(function*() {
       for (const repo of config.repositories) {
-        for (const pr of yield* github.listOpen(repo.name)) {
+        for (const pr of yield* listed(repo.name)) {
           const key = `${repo.name}#${pr.number}`
           open.add(key)
           if (current(stored.get(key), pr) && !stale.has(key)) continue
@@ -167,7 +179,8 @@ export class Sync extends Context.Service<Sync, {
   static readonly layer = Layer.effect(
     Sync,
     Effect.gen(function*() {
-      const config = yield* AppConfigRef
+      const fileConfig = yield* AppConfigRef
+      const liveConfig = yield* LiveConfig
       const github = yield* GitHub
       const linear = yield* Linear
       const planning = yield* Planning
@@ -179,11 +192,14 @@ export class Sync extends Context.Service<Sync, {
         new SyncError({ reason: `${cause._tag}: ${cause.reason}` })
       const now = () => new Date().toISOString()
 
-      const syncGitHub = syncOpenPrs(config, github, store, wakeups, now)
+      // Linear's team is in config.json, which only a deploy changes.
+      const refreshSources = refreshOf(fileConfig, linear, planning, store, wakeups, now)
 
-      const refreshSources = refreshOf(config, linear, planning, store, wakeups, now)
-
+      // The repositories and review rules come from the live config, so a save on the settings
+      // page counts from the next pass on.
       const run = Effect.gen(function*() {
+        const config = yield* liveConfig.config
+        const syncGitHub = syncOpenPrs(config, github, store, wakeups, now)
         // A GitHub failure, such as a rate limit, keeps the stored PRs, so the pass still computes
         // with fresh Linear and schedule data; the page header shows when GitHub was last read.
         yield* syncGitHub.pipe(

@@ -7,7 +7,7 @@ import {
 } from "effect/http"
 import { GitHubApp } from "../auth/GitHubApp.ts"
 import { gitHubPrKeys, verifyGitHub, verifyLinear } from "../auth/Webhooks.ts"
-import { AppConfigRef } from "../sync/Sync.ts"
+import { AppConfigRef, LiveConfig } from "../sync/LiveConfig.ts"
 import { Wakeups } from "../sync/Wakeups.ts"
 
 // GitHub and Linear webhooks. Each verified delivery asks the sync for an early pass.
@@ -25,7 +25,7 @@ export const WebhookRoutes = HttpRouter.use(Effect.fn(function*(router) {
   const app = yield* GitHubApp
   const wakeups = yield* Wakeups
   const linearSecret = yield* Config.option(Config.Redacted("LINEAR_WEBHOOK_SECRET"))
-  const repositories = config.repositories.map((r) => r.name)
+  const live = yield* LiveConfig
   const status = (code: number) => HttpServerResponse.empty({ status: code })
 
   yield* router.add("POST", "/webhooks/github", (request) =>
@@ -36,6 +36,7 @@ export const WebhookRoutes = HttpRouter.use(Effect.fn(function*(router) {
       if (!verifyGitHub(credentials.webhookSecret, text, request.headers["x-hub-signature-256"])) {
         return status(401)
       }
+      const repositories = (yield* live.config).repositories.map((r) => r.name)
       const keys = gitHubPrKeys(text, config.org, repositories)
       if (keys.length > 0) yield* wakeups.wakeGitHub(keys)
       return status(204)

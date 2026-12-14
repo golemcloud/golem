@@ -1,67 +1,75 @@
 import type { Row } from "../domain/Dashboard.ts"
+import { ChoiceGroup, Picker } from "./Kit.ts"
 import { FIELDS, FILTERS } from "./logic.ts"
 import { type Page, PageMessage, type PageModel } from "./PageMessage.ts"
-import { pressed } from "./Parts.ts"
 
-// The buttons and selects above the list: view, whose work, filters and dependency mode.
-
-const Group = ({ h }: Page, label: string, ...classes: Array<string>) =>
-  h.div.class("filters", ...classes).attrs({ role: "group", "aria-label": label })
+// The controls above the list: view, whose work, filters and dependency mode. Each is an Effect UI
+// Kit component from `Kit.ts`, which handles the keyboard, focus and ARIA.
 
 const Label = ({ h }: Page, text: string) =>
   h.span.class("ui-label").style({ alignSelf: "center" }).children(text)
 
 export const ViewSwitch = (page: Page, work: boolean) =>
-  Group(page, "View", "views").children(
-    page.h.button.attr("aria-pressed", pressed(!work))
-      .on("click", PageMessage.SelectedView({ view: "order" }))
-      .children("Merge order"),
-    page.h.button.attr("aria-pressed", pressed(work))
-      .on("click", PageMessage.SelectedView({ view: "work" }))
-      .children("My work")
-  )
+  ChoiceGroup(page.h, {
+    key: "view",
+    label: "View",
+    className: "views",
+    value: work ? "work" : "order",
+    choices: [{ value: "order", label: "Merge order" }, { value: "work", label: "My work" }],
+    onPick: (view) => PageMessage.SelectedView({ view: view === "work" ? "work" : "order" })
+  })
 
 export const PersonPicker = (
   page: Page,
   everyone: ReadonlyArray<readonly [string, number]>,
   person: string | null
 ) =>
-  Group(page, "Whose work").children(
+  page.h.div.class("filters").children(
     Label(page, "Show the work of:"),
-    ...everyone.map(([p, n]) =>
-      page.h.button
-        .attrs({
-          "aria-pressed": pressed(person === p),
-          title: `PRs ${p} has to merge, review or fix`
-        })
-        .on("click", PageMessage.SelectedPerson({ person: p }))
-        .children(p, page.h.span.class("num").children(String(n)))
-    )
+    ChoiceGroup(page.h, {
+      key: "person",
+      label: "Whose work",
+      value: person ?? "",
+      choices: everyone.map(([p, n]) => ({
+        value: p,
+        label: p,
+        count: n,
+        title: `PRs ${p} has to merge, review or fix`
+      })),
+      onPick: (p) => PageMessage.SelectedPerson({ person: p })
+    })
   )
 
 const StatusFilters = (page: Page, model: PageModel, fieldRows: ReadonlyArray<Row>) =>
-  Group(page, "Filter by status").children(
-    ...FILTERS(page.d).map(([v, l, f]) =>
-      page.h.button.attr("aria-pressed", pressed(model.status === v))
-        .on("click", PageMessage.SelectedStatus({ status: v }))
-        .children(l, page.h.span.class("num").children(String(fieldRows.filter(f).length)))
-    )
-  )
+  ChoiceGroup(page.h, {
+    key: "status",
+    label: "Filter by status",
+    value: model.status,
+    choices: FILTERS(page.d).map(([value, label, f]) => ({
+      value,
+      label,
+      count: fieldRows.filter(f).length
+    })),
+    onPick: (status) => PageMessage.SelectedStatus({ status })
+  })
 
 const FieldBar = (page: Page, model: PageModel) => {
   const { h } = page
   const anyField = Object.values(model.fields).some((v) => v !== "")
   return h.div.class("fbar").children(
-    ...FIELDS(page.d, page.now).map(([k, l, opts]) =>
-      h.label.children(
-        l,
-        h.select.class(model.fields[k] !== "" && "on").value(model.fields[k])
-          .on("change", ({ value }) => PageMessage.ChangedField({ field: k, value }))
-          .children(
-            h.option.attr("value", "").children("any"),
-            ...opts.map(([v, text]) => h.option.attr("value", v).children(text))
-          )
-      )
+    ...FIELDS(page.d, page.now).map(([k, label, opts]) =>
+      Picker(h, {
+        key: `field-${k}`,
+        label,
+        value: model.fields[k],
+        choices: [
+          { value: "", label: "any" },
+          ...opts.map(([value, text]) => ({ value, label: text }))
+        ],
+        open: model.picker === k,
+        onOpen: (open) => PageMessage.OpenedPicker({ field: open ? k : null }),
+        onPick: (value) => PageMessage.ChangedField({ field: k, value })
+      })
     ),
     h.label.children(
       "Search",
@@ -83,22 +91,26 @@ export const OrderFilters = (page: Page, model: PageModel, fieldRows: ReadonlyAr
   )
 
 export const ModeSwitch = (page: Page) =>
-  Group(page, "Which dependencies count").children(
+  page.h.div.class("filters").children(
     Label(page, "Count dependencies:"),
-    page.h.button
-      .attrs({
-        "aria-pressed": pressed(page.mode === "t"),
-        title:
-          "Issues and PRs that wait on this PR directly or through a chain of other blocked issues and stacked PRs"
-      })
-      .on("click", PageMessage.SelectedMode({ mode: "t" }))
-      .children("All downstream"),
-    page.h.button
-      .attrs({
-        "aria-pressed": pressed(page.mode === "d"),
-        title:
-          "Only issues this PR's tickets block directly, and PRs stacked on or blocked by this one"
-      })
-      .on("click", PageMessage.SelectedMode({ mode: "d" }))
-      .children("Direct only")
+    ChoiceGroup(page.h, {
+      key: "mode",
+      label: "Which dependencies count",
+      value: page.mode,
+      choices: [
+        {
+          value: "t",
+          label: "All downstream",
+          title:
+            "Issues and PRs that wait on this PR directly or through a chain of other blocked issues and stacked PRs"
+        },
+        {
+          value: "d",
+          label: "Direct only",
+          title:
+            "Only issues this PR's tickets block directly, and PRs stacked on or blocked by this one"
+        }
+      ],
+      onPick: (mode) => PageMessage.SelectedMode({ mode: mode === "d" ? "d" : "t" })
+    })
   )

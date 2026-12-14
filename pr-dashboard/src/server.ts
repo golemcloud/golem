@@ -21,26 +21,32 @@ import { McpRoutes } from "./mcp/Mcp.ts"
 import { Notifier } from "./notify/Slack.ts"
 import { AuthRoutes, signInPage } from "./routes/Auth.ts"
 import { LinkRoutes } from "./routes/Links.ts"
+import { SettingsRoutes } from "./routes/Settings.ts"
 import { TokenRoutes } from "./routes/Tokens.ts"
 import { WebhookRoutes } from "./routes/Webhooks.ts"
 import { GitHub } from "./sources/GitHub.ts"
 import { Linear } from "./sources/Linear.ts"
 import { Planning } from "./sources/Planning.ts"
 import { Store } from "./store/Store.ts"
-import { AppConfigRef, Sync } from "./sync/Sync.ts"
+import { AppConfigRef, LiveConfig } from "./sync/LiveConfig.ts"
+import { Sync } from "./sync/Sync.ts"
 import { Wakeups } from "./sync/Wakeups.ts"
 import { DashboardPage } from "./ui/DashboardPage.ts"
+import { SettingsPage } from "./ui/SettingsPage.ts"
 import { styles } from "./ui/styles.ts"
 
 const port = Config.Port("PORT").pipe(Config.withDefault(3000))
 const publicDir = join(import.meta.dirname, "public")
 const dashboardJson = HttpServerResponse.schemaJson(Dashboard)
 
-const document = (rendered: HtmlServer.Rendered<unknown>) => `<!doctype html>
+const document = (
+  rendered: HtmlServer.Rendered<unknown>,
+  page: "dashboard" | "settings"
+) => `<!doctype html>
 <html lang="en" ${rendered.htmlAttributes}>
   <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Golem 2 PR dashboard</title><style>${styles}</style>${rendered.head}</head>
   <body ${rendered.bodyAttributes}>
-    <div id="app">${rendered.html}</div>
+    <div id="app" data-page="${page}">${rendered.html}</div>
     <script type="application/json" id="state">${HtmlServer.serializeState(rendered.state)}</script>
     <script type="module" src="/client.js"></script>
   </body>
@@ -54,6 +60,7 @@ const PageRoutes = HttpRouter.use(Effect.fn(function*(router) {
   const config = yield* AppConfigRef
   const app = yield* GitHubApp
   const sessions = yield* Sessions
+  const live = yield* LiveConfig
   // The server renders the same query the browser runs, so it calls its own `/api` route with the
   // visitor's cookie.
   const selfClient = (cookie: string | undefined) =>
@@ -105,7 +112,20 @@ const PageRoutes = HttpRouter.use(Effect.fn(function*(router) {
         { viewer: who === "owner" ? null : who },
         { budget: "2 seconds", includeProps: true }
       ).pipe(Effect.provide(selfClient(request.headers.cookie)))
-      return HttpServerResponse.html(document(rendered))
+      return HttpServerResponse.html(document(rendered, "dashboard"))
+    }).pipe(
+      Effect.catch((e) => Effect.succeed(HttpServerResponse.text(String(e), { status: 500 })))
+    ))
+  yield* router.add("GET", "/settings", (request) =>
+    Effect.gen(function*() {
+      const who = yield* viewer
+      if (who === null) return signInPage(config.org)
+      const rendered = yield* HtmlServer.renderToHtml(
+        SettingsPage,
+        { initial: yield* live.view },
+        { budget: "2 seconds", includeProps: true }
+      ).pipe(Effect.provide(selfClient(request.headers.cookie)))
+      return HttpServerResponse.html(document(rendered, "settings"))
     }).pipe(
       Effect.catch((e) => Effect.succeed(HttpServerResponse.text(String(e), { status: 500 })))
     ))
@@ -142,10 +162,20 @@ const Main = Layer.unwrap(
     port,
     (ownPort) =>
       HttpRouter.serve(
-        Layer.mergeAll(PageRoutes, AuthRoutes, WebhookRoutes, TokenRoutes, LinkRoutes, McpRoutes)
+        Layer.mergeAll(
+          PageRoutes,
+          AuthRoutes,
+          WebhookRoutes,
+          TokenRoutes,
+          LinkRoutes,
+          McpRoutes,
+          SettingsRoutes
+        )
       ).pipe(
         Layer.provide(NodeHttpServer.layer(createServer, { host: "0.0.0.0", port: ownPort })),
         Layer.merge(SyncLive),
+        Layer.provide(GitHub.layer),
+        Layer.provideMerge(LiveConfig.layer),
         Layer.provide(Services),
         Layer.provide(Store.layerSqlite),
         Layer.provide(NodeServices.layer)
