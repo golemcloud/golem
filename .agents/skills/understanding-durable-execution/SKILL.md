@@ -1833,10 +1833,17 @@ agents retain their clean fail-stop lifecycle and never append it. Every other a
 resume (of a suspended, idle or retrying agent, a forced resume, or a resume of an interrupted
 agent without running work) commits the status-neutral `ResumeRequested` hint with its requester
 under the instance lock instead, before it starts or wakes the agent. A refused resume writes
-nothing. `start_if_needed_by` sets `last_resume_request` before it takes the instance lock and
-before its own acceptance checks, so a resume refused by those checks still moves the resume
-timestamp, and the invocation loop can then ignore an older suspension request without a record
-of the resume.
+nothing. The invocation loop ignores a `TryStop` suspension that is older than the last published
+resume (`Worker::resumed_since`). Every start, also an internal one, takes its resume time before
+it waits for the instance lock, and `start_if_needed_by` publishes that time only after the start
+is accepted and its `Resumed` or `ResumeRequested` is committed, still under the lock; the publish
+keeps the later of two times. A start that is refused (deleting, retired, monthly cleanup failure,
+a failed start), whose record does not commit, or that is cancelled before then supersedes no
+suspension. A suspension that the loop decides while an accepted start commits its record goes
+ahead: its stop takes the lock after the publish, so the recheck in `stop_suspended` starts the
+agent again, or the start waits for the stop and starts the unloaded agent. A management resume
+runs its start in its own task (`Worker::start_for_resume`), so a request dropped during the
+commit still publishes and starts or wakes the agent.
 
 ### Resharding, revocation and the oplog epoch fence
 
