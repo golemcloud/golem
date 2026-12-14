@@ -464,8 +464,9 @@ struct OperandPage {
     end: Option<OplogIndex>,
     /// Where the look-ahead for the end of the first open call goes on.
     scanned: Option<OplogCursor>,
-    /// Where the look-ahead that found the end of the first item, an open call, started. A page
-    /// that aligns none of the items reads that end again from there.
+    /// Where the look-ahead that made the first item, an open call, ready started: the look-ahead
+    /// that read the end of the call, or the end of the oplog. A page that aligns none of the
+    /// items reads that end again from there.
     resolved_from: Option<OplogCursor>,
 }
 
@@ -817,9 +818,6 @@ async fn read_operand(
                 fold(&mut items, start, *index, entry);
             }
         }
-        if first_open && !open(&items[0]) {
-            resolved_from = Some(from.clone());
-        }
         if after.is_none() && end.is_none() {
             // The look-ahead reached the end of the oplog: the entries that the agent adds
             // after it do not count, as for a page that reaches the end.
@@ -830,6 +828,11 @@ async fn read_operand(
         }
         let reached_end = after.is_none()
             || end.is_some_and(|end| later.last().is_some_and(|(index, _)| *index >= end));
+        // The look-ahead made the first item ready: it read the end of the call, or the end of
+        // the oplog with the call still open.
+        if first_open && (reached_end || !open(&items[0])) {
+            resolved_from = Some(from.clone());
+        }
         if reached_end {
             ready = items.len();
         } else {

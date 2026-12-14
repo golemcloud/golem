@@ -1079,6 +1079,48 @@ async fn the_calls_of_an_invocation_include_the_calls_of_their_owners_across_pag
     }
 }
 
+/// Two calls that stay open to the end of oplogs of different lengths are the same item, and
+/// the diff goes on to the items after them, at any page size. When the look-ahead of one
+/// operand reaches the end of its oplog while the other operand holds the alignment, the next
+/// page reads that end again, so the look-aheads do not take turns forever.
+#[test]
+async fn a_diff_goes_on_when_one_operand_reaches_the_end_of_its_oplog_before_the_other() {
+    let send = "http::client::send";
+    let run = |after: usize| {
+        let mut oplog = items(&["x"]);
+        oplog.push(start(2, send, "r", None).1);
+        oplog.extend(items(&vec!["x"; after]));
+        oplog
+    };
+
+    for count in [1, 2, 3, 10] {
+        let mut oplogs = FakeOplogs::new(vec![(1, run(4)), (2, run(5))]);
+
+        let pages = follow(
+            &mut oplogs,
+            &agent_operand(1),
+            &agent_operand(2),
+            |_| count,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            result(&pages),
+            (
+                6,
+                vec![DiffPair {
+                    position: 7,
+                    a: None,
+                    b: Some(project(at(7), &item(0xa, "x"))),
+                }]
+            ),
+            "pages of {count}"
+        );
+    }
+}
+
 /// A cursor whose position the next page could carry past the largest position is invalid, also
 /// when the position is just below the largest one, and the diff fails with an invalid-cursor
 /// error instead of an overflow.
