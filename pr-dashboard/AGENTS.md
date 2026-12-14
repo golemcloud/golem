@@ -37,6 +37,17 @@ The live Golem 2 PR dashboard: a separate pnpm project outside the Cargo build, 
   member creates at `/settings/tokens` (`src/auth/Tokens.ts`). The store keeps only the token's
   SHA-256 hash. Like a session, a token rechecks its owner's org membership hourly, and the owner
   leaving the org deletes their tokens. `test/mcp.test.ts` covers the answers.
+- `src/enrich/` adds model notes to PRs: a summary (over 100 changed lines), a verdict on the open
+  review threads, and up to three suggested Linear tickets for a PR without one. Drafts get none.
+  `Jobs.ts` picks the jobs, builds the prompts and checks the answers; it is pure and
+  `test/enrich.test.ts` covers it. `Enricher.ts` runs one job at a time with `amp -x` (`AmpJob.ts`),
+  every tool disabled, on the model in `AMP_JOB_MODEL` (Haiku by default), with the deployment
+  secret `AMP_JOB_API_KEY`; without the secret it does nothing. A job's key hashes its prompt
+  version and the stored values it reads, and the `enrich_job` table keeps every result, failed or
+  not, so a key never runs twice. `AMP_JOB_DAILY_CAP` (default 200) limits jobs per UTC day. Bump a
+  prompt's version in `Jobs.ts` when you change it.
+- Notes never change the ranking. Accepting a suggested ticket on the page (`POST /links`) stores a
+  `ticket_link`, which compute treats like a ticket ID in the PR's title.
 - Run `pnpm format` after editing, then `pnpm lint` and `pnpm test`. Lint fails on unformatted code
   (dprint, width 100) and names its paths, because `oxlint .` runs out of memory.
 - Main validation runs `cargo make validate-pr-dashboard` (install, lint, test and build) in its

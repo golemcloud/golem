@@ -16,16 +16,19 @@ import { Sessions } from "./auth/Session.ts"
 import { Tokens } from "./auth/Tokens.ts"
 import { AppConfig } from "./domain/Config.ts"
 import { Dashboard } from "./domain/Dashboard.ts"
+import { Enricher } from "./enrich/Enricher.ts"
 import { McpRoutes } from "./mcp/Mcp.ts"
 import { Notifier } from "./notify/Slack.ts"
 import { AuthRoutes, signInPage } from "./routes/Auth.ts"
+import { LinkRoutes } from "./routes/Links.ts"
 import { TokenRoutes } from "./routes/Tokens.ts"
 import { WebhookRoutes } from "./routes/Webhooks.ts"
 import { GitHub } from "./sources/GitHub.ts"
 import { Linear } from "./sources/Linear.ts"
 import { Planning } from "./sources/Planning.ts"
 import { Store } from "./store/Store.ts"
-import { AppConfigRef, Sync, Wakeups } from "./sync/Sync.ts"
+import { AppConfigRef, Sync } from "./sync/Sync.ts"
+import { Wakeups } from "./sync/Wakeups.ts"
 import { DashboardPage } from "./ui/DashboardPage.ts"
 import { styles } from "./ui/styles.ts"
 
@@ -128,7 +131,9 @@ const Services = Layer.mergeAll(GitHubApp.layer, Wakeups.layer, AppConfigLive).p
 
 const SyncLive = Sync.loop.pipe(
   Layer.provide(Sync.layer),
-  Layer.provide([GitHub.layer, Linear.layer, Planning.layer, Notifier.layer])
+  Layer.provide(Enricher.layer),
+  Layer.provide(GitHub.layer),
+  Layer.provide([Linear.layer, Planning.layer, Notifier.layer])
 )
 
 const Main = Layer.unwrap(
@@ -136,7 +141,7 @@ const Main = Layer.unwrap(
     port,
     (ownPort) =>
       HttpRouter.serve(
-        Layer.mergeAll(PageRoutes, AuthRoutes, WebhookRoutes, TokenRoutes, McpRoutes)
+        Layer.mergeAll(PageRoutes, AuthRoutes, WebhookRoutes, TokenRoutes, LinkRoutes, McpRoutes)
       ).pipe(
         Layer.provide(NodeHttpServer.layer(createServer, { host: "0.0.0.0", port: ownPort })),
         Layer.merge(SyncLive),

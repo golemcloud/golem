@@ -64,6 +64,36 @@ const detailsQuery =
   comments(first:100){nodes{author{login} createdAt}}
 } } }`
 
+// The open review threads of a PR, with the comment bodies, for the thread summary job.
+export const ReviewThread = Schema.Struct({
+  isResolved: Schema.Boolean,
+  isOutdated: Schema.Boolean,
+  path: Schema.String,
+  comments: Schema.Struct({
+    nodes: Schema.Array(Schema.Struct({
+      author: Schema.NullOr(Schema.Struct({ login: Schema.String })),
+      body: Schema.String
+    }))
+  })
+})
+export type ReviewThread = typeof ReviewThread.Type
+
+const ThreadsResponse = Schema.Struct({
+  errors: GraphQlErrors,
+  data: Schema.NullOr(Schema.Struct({
+    repository: Schema.Struct({
+      pullRequest: Schema.Struct({
+        reviewThreads: Schema.Struct({ nodes: Schema.Array(ReviewThread) })
+      })
+    })
+  }))
+})
+
+const threadsQuery =
+  `query($org:String!,$repo:String!,$n:Int!){ repository(owner:$org,name:$repo){ pullRequest(number:$n){
+  reviewThreads(first:100){nodes{isResolved isOutdated path comments(first:20){nodes{author{login} body}}}}
+} } }`
+
 // Runs a GraphQL query and fails with the response's errors, if it has any.
 const graphqlClient =
   (client: HttpClient.HttpClient.With<HttpClientError.HttpClientError | GitHubError>) =>
@@ -91,10 +121,40 @@ const graphqlClient =
       )
     )
 
+// The reads that only the inference jobs need: the diff and the open review threads.
+const enrichmentReads = (
+  authed: HttpClient.HttpClient.With<HttpClientError.HttpClientError | GitHubError>,
+  graphql: ReturnType<typeof graphqlClient>,
+  org: string
+) => {
+  const diff = (repo: string, number: number) =>
+    authed.get(`/repos/${org}/${repo}/pulls/${number}`, {
+      headers: { accept: "application/vnd.github.diff" }
+    }).pipe(
+      Effect.flatMap((response) => response.text),
+      Effect.mapError((cause) => new GitHubError({ reason: cause.message }))
+    )
+
+  const openThreads = (repo: string, number: number) =>
+    graphql(ThreadsResponse, threadsQuery, { org, repo, n: number }).pipe(
+      Effect.map((data) =>
+        (data?.repository.pullRequest.reviewThreads.nodes ?? []).filter((t) =>
+          !t.isResolved && !t.isOutdated
+        )
+      )
+    )
+
+  return { diff, openThreads }
+}
+
 export class GitHub extends Context.Service<GitHub, {
   listOpen(repo: string): Effect.Effect<ReadonlyArray<OpenPr>, GitHubError>
   details(repo: string, number: number): Effect.Effect<PullRequestDetails, GitHubError>
   files(repo: string, number: number): Effect.Effect<ReadonlyArray<PrFile>, GitHubError>
+  // The unified diff; GitHub refuses very large diffs, which fail.
+  diff(repo: string, number: number): Effect.Effect<string, GitHubError>
+  // Unresolved review threads on current code.
+  openThreads(repo: string, number: number): Effect.Effect<ReadonlyArray<ReviewThread>, GitHubError>
 }>()("pr-dashboard/sources/GitHub") {
   static readonly layer = Layer.effect(
     GitHub,
@@ -111,18 +171,18 @@ export class GitHub extends Context.Service<GitHub, {
         ),
         Effect.mapError((e) => new GitHubError({ reason: e.reason }))
       )
-      const client = (yield* HttpClient.HttpClient).pipe(
+      const authed = (yield* HttpClient.HttpClient).pipe(
         HttpClient.mapRequestEffect((request) =>
           Effect.map(token, (t) =>
             request.pipe(
               HttpClientRequest.prependUrl("https://api.github.com"),
               HttpClientRequest.bearerToken(t),
-              HttpClientRequest.setHeader("user-agent", "golem-pr-dashboard"),
-              HttpClientRequest.acceptJson
+              HttpClientRequest.setHeader("user-agent", "golem-pr-dashboard")
             ))
         ),
         HttpClient.filterStatusOk
       )
+      const client = authed.pipe(HttpClient.mapRequest(HttpClientRequest.acceptJson))
 
       const graphql = graphqlClient(client)
 
@@ -177,7 +237,9 @@ export class GitHub extends Context.Service<GitHub, {
         }
       })
 
-      return GitHub.of({ listOpen, details, files })
+      const { diff, openThreads } = enrichmentReads(authed, graphql, org)
+
+      return GitHub.of({ listOpen, details, files, diff, openThreads })
     })
   ).pipe(Layer.provide(FetchHttpClient.layer))
 }

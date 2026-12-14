@@ -5,6 +5,13 @@ import { join } from "node:path"
 import { AppCredentials } from "../domain/AppCredentials.ts"
 import { Dashboard } from "../domain/Dashboard.ts"
 import { LinearIssue, PrSource, Schedule } from "../domain/Inputs.ts"
+import {
+  type JobKind,
+  type StoredNotes,
+  SummaryOutput,
+  ThreadsOutput,
+  TicketsOutput
+} from "../domain/Notes.ts"
 
 export class StoreError
   extends Schema.TaggedError<StoreError, { readonly brand: unique symbol }>()("StoreError", {
@@ -57,6 +64,14 @@ const Migrations = SqliteMigrator.layer({
     "0004_create_tokens": Effect.gen(function*() {
       const sql = yield* SqlClient.SqlClient
       yield* sql`CREATE TABLE api_token (id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, login TEXT NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT, checked_at TEXT NOT NULL)`
+    }),
+    // Inference jobs, one row per job key, and the ticket links people accepted. The computed
+    // dashboard gains the notes, so the stored one no longer decodes and is computed again.
+    "0005_create_enrichment": Effect.gen(function*() {
+      const sql = yield* SqlClient.SqlClient
+      yield* sql`CREATE TABLE enrich_job (key TEXT PRIMARY KEY, pr_key TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, result TEXT, thread_id TEXT, error TEXT, started_at TEXT NOT NULL, finished_at TEXT)`
+      yield* sql`CREATE TABLE ticket_link (pr_key TEXT NOT NULL, ticket TEXT NOT NULL, accepted_by TEXT NOT NULL, accepted_at TEXT NOT NULL, PRIMARY KEY (pr_key, ticket))`
+      yield* sql`DELETE FROM snapshot WHERE name = 'dashboard'`
     })
   })
 })
@@ -162,6 +177,89 @@ const tokenQueries = (sql: SqlClient.SqlClient) => ({
     sql`DELETE FROM api_token WHERE login = ${login}`.pipe(Effect.asVoid, Effect.mapError(fail))
 })
 
+// A finished or failed inference job.
+export interface JobRecord {
+  readonly key: string
+  readonly prKey: string
+  readonly kind: JobKind
+  readonly status: "done" | "failed"
+  // The model's answer as JSON when done, the reason when failed.
+  readonly result: string
+  readonly threadId: string | null
+  readonly startedAt: string
+  readonly finishedAt: string
+}
+
+const OUTPUT = {
+  summary: Schema.fromJsonString(SummaryOutput),
+  threads: Schema.fromJsonString(ThreadsOutput),
+  tickets: Schema.fromJsonString(TicketsOutput)
+}
+
+interface NoteRow {
+  pr_key: string
+  kind: JobKind
+  result: string
+  thread_id: string | null
+}
+
+// Adds one finished job's answer to its PR's notes; a later job of the same kind replaces it.
+const addNote = (notes: Record<string, StoredNotes>, row: NoteRow) => {
+  const thread = row.thread_id ?? ""
+  const decoded = Schema.decodeOption(OUTPUT[row.kind])(row.result)
+  if (decoded._tag === "None") return
+  notes[row.pr_key] = { ...notes[row.pr_key], [row.kind]: { ...decoded.value, thread } }
+}
+
+// Reads and writes of the enrich_job and ticket_link tables.
+const enrichQueries = (sql: SqlClient.SqlClient) => ({
+  jobKeys: sql<{ key: string }>`SELECT key FROM enrich_job`.pipe(
+    Effect.map((rows): ReadonlySet<string> => new Set(rows.map((r) => r.key))),
+    Effect.mapError(fail)
+  ),
+  jobsStartedSince: (at: string) =>
+    sql<{ n: number }>`SELECT count(*) AS n FROM enrich_job WHERE started_at >= ${at}`.pipe(
+      Effect.map((rows) => rows[0]?.n ?? 0),
+      Effect.mapError(fail)
+    ),
+  putJob: (j: JobRecord) =>
+    sql`INSERT INTO enrich_job (key, pr_key, kind, status, result, thread_id, error, started_at, finished_at)
+        VALUES (${j.key}, ${j.prKey}, ${j.kind}, ${j.status}, ${
+          j.status === "done" ? j.result : null
+        },
+          ${j.threadId}, ${
+            j.status === "failed" ? j.result : null
+          }, ${j.startedAt}, ${j.finishedAt})
+        ON CONFLICT (key) DO NOTHING`.pipe(Effect.asVoid, Effect.mapError(fail)),
+  notes: sql<NoteRow>`SELECT pr_key, kind, result, thread_id FROM enrich_job
+      WHERE status = 'done' ORDER BY finished_at, key`.pipe(
+    Effect.map((rows) => {
+      const notes: Record<string, StoredNotes> = {}
+      for (const row of rows) addNote(notes, row)
+      return notes
+    }),
+    Effect.mapError(fail)
+  ),
+  links: sql<{ pr_key: string; ticket: string }>`SELECT pr_key, ticket FROM ticket_link
+      ORDER BY pr_key, ticket`.pipe(
+    Effect.map((rows) => {
+      const links: Record<string, Array<string>> = {}
+      for (const r of rows) links[r.pr_key] = [...(links[r.pr_key] ?? []), r.ticket]
+      return links
+    }),
+    Effect.mapError(fail)
+  ),
+  putLink: (prKey: string, ticket: string, by: string, at: string) =>
+    sql`INSERT INTO ticket_link (pr_key, ticket, accepted_by, accepted_at)
+        VALUES (${prKey}, ${ticket}, ${by}, ${at}) ON CONFLICT DO NOTHING`
+      .pipe(Effect.asVoid, Effect.mapError(fail)),
+  deleteLink: (prKey: string, ticket: string) =>
+    sql`DELETE FROM ticket_link WHERE pr_key = ${prKey} AND ticket = ${ticket}`.pipe(
+      Effect.asVoid,
+      Effect.mapError(fail)
+    )
+})
+
 // Reads and writes of the session table.
 const sessionQueries = (sql: SqlClient.SqlClient) => {
   const session = (id: string) =>
@@ -217,6 +315,16 @@ export class Store extends Context.Service<Store, {
   // Deletes a token only when it belongs to the login.
   deleteToken(login: string, id: string): Effect.Effect<void, StoreError>
   deleteTokensOf(login: string): Effect.Effect<void, StoreError>
+  // Keys of every recorded inference job, finished or failed.
+  readonly jobKeys: Effect.Effect<ReadonlySet<string>, StoreError>
+  jobsStartedSince(at: string): Effect.Effect<number, StoreError>
+  putJob(job: JobRecord): Effect.Effect<void, StoreError>
+  // The latest note of each kind per PR key.
+  readonly notes: Effect.Effect<Record<string, StoredNotes>, StoreError>
+  // Accepted ticket links per PR key.
+  readonly links: Effect.Effect<Record<string, ReadonlyArray<string>>, StoreError>
+  putLink(prKey: string, ticket: string, by: string, at: string): Effect.Effect<void, StoreError>
+  deleteLink(prKey: string, ticket: string): Effect.Effect<void, StoreError>
 }>()("pr-dashboard/store/Store") {
   static readonly layer = Layer.effect(
     Store,
@@ -286,7 +394,8 @@ export class Store extends Context.Service<Store, {
           writeSnapshot("github-app", AppCredentialsJson, app, new Date().toISOString()),
         ...sessions,
         ...notificationQueries(sql),
-        ...tokenQueries(sql)
+        ...tokenQueries(sql),
+        ...enrichQueries(sql)
       })
     })
   )

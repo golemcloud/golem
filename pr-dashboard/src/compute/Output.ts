@@ -1,4 +1,5 @@
 import type { Mode, ModeStats, Phase, ReviewerLoad, Row, Track } from "../domain/Dashboard.ts"
+import type { RowNotes, StoredNotes } from "../domain/Notes.ts"
 import type { Context } from "./Context.ts"
 import type { Pr } from "./PullRequest.ts"
 import type { Facts, ModeResult } from "./Ranking.ts"
@@ -42,7 +43,37 @@ const directIssues = (ctx: Context, f: Facts): Row["direct"] =>
     .sort((a, b) => Number(b[3]) - Number(a[3]) || byKey(a[0], b[0]))
     .slice(0, 10)
 
-export const rowOf = (ctx: Context, p: Pr, f: Facts, results: Results): Row => {
+// A row's notes. Ticket suggestions show only while the PR has no ticket, and only open issues.
+const notesOf = (
+  ctx: Context,
+  p: Pr,
+  notes: { readonly stored: StoredNotes; readonly linked: ReadonlyArray<string> }
+): RowNotes => {
+  const { summary, threads, tickets } = notes.stored
+  const suggest = ctx.ticketsOf(p).length === 0 && tickets !== undefined
+  const suggestions = suggest
+    ? tickets.tickets.filter((t) => ctx.isOpen(t.id)).map((t) => ({
+      id: t.id,
+      title: ctx.issue(t.id)?.title ?? "",
+      reason: t.reason
+    }))
+    : []
+  return {
+    summary: summary ?? null,
+    threads: threads ?? null,
+    suggestions,
+    suggestionsThread: suggestions.length > 0 ? tickets?.thread ?? null : null,
+    linked: notes.linked.filter((t) => ctx.issue(t) !== undefined)
+  }
+}
+
+export const rowOf = (
+  ctx: Context,
+  p: Pr,
+  f: Facts,
+  results: Results,
+  notes: { readonly stored: StoredNotes; readonly linked: ReadonlyArray<string> }
+): Row => {
   const { links, review } = f
   return {
     n: p.key,
@@ -84,7 +115,8 @@ export const rowOf = (ctx: Context, p: Pr, f: Facts, results: Results): Row => {
     directCount: links.direct.length,
     readyCount: links.ready.length,
     blockers: links.blockers,
-    summary: p.summary
+    summary: p.summary,
+    notes: notesOf(ctx, p, notes)
   }
 }
 

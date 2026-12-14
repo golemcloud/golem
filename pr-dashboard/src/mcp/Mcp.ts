@@ -48,7 +48,8 @@ const GetOrder = Tool.make("get_order", {
 const GetPr = Tool.make("get_pr", {
   description: "Everything the dashboard knows about one PR: its rank in both modes, next step, " +
     "reviews, new commits since the last review, required reviewers, Linear tickets, which PRs " +
-    "must merge before or after it, and the Linear issues per track it unblocks. pr is " +
+    "must merge before or after it, the Linear issues per track it unblocks, and model notes " +
+    "(a summary, the open threads' verdict, suggested tickets). pr is " +
     "'golem#123', '#123', '123' (golem) or the GitHub URL.",
   parameters: Schema.Struct({ pr: Schema.String }),
   success: PrDetail,

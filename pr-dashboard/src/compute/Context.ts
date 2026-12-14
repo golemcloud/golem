@@ -68,7 +68,8 @@ export const makeContext = (
   config: AppConfig,
   sources: ReadonlyArray<PrSource>,
   linear: Readonly<Record<string, LinearIssue>>,
-  schedule: Schedule
+  schedule: Schedule,
+  links: Readonly<Record<string, ReadonlyArray<string>>>
 ): Context => {
   const numbers = projectNumbers(linear, schedule, config)
   const trackOf = (name: string | null): TrackInfo => {
@@ -96,11 +97,12 @@ export const makeContext = (
   const maintenanceBranches = (repo: string) => maintenance.get(repo) ?? []
   const isMaintenanceBase = (p: Pr) => maintenanceBranches(p.repo).includes(p.base)
 
-  // Primary tickets: IDs in the title or branch; else IDs in the body, except for maintenance branches.
+  // Primary tickets: IDs in the title or branch; else IDs in the body, except for maintenance
+  // branches. Tickets that a person linked on the dashboard always count.
   const tickets = new Map(prs.map((p) => {
     let ids = ticketIds(`${p.title} ${p.head}`)
     if (ids.length === 0 && !isMaintenanceBase(p)) ids = ticketIds(p.body)
-    return [p.key, ids.filter((t) => issue(t) !== undefined)]
+    return [p.key, uniq([...ids, ...(links[p.key] ?? [])]).filter((t) => issue(t) !== undefined)]
   }))
   const ticketsOf = (p: Pr) => tickets.get(p.key) ?? []
   const ticketPRs = new Map<string, Array<string>>()

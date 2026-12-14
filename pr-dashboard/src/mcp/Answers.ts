@@ -1,5 +1,6 @@
 import { Schema } from "effect"
 import type { Dashboard, Mode, ModeStats, Row } from "../domain/Dashboard.ts"
+import { RowNotes } from "../domain/Notes.ts"
 import {
   ACTION,
   emptyFilters,
@@ -146,7 +147,9 @@ export const PrDetail = Schema.Struct({
     Schema.Struct({ issue: Schema.String, title: Schema.String, track: Schema.String })
   ),
   unblocksTransitive: Unblocks,
-  unblocksDirect: Unblocks
+  unblocksDirect: Unblocks,
+  // Model notes: a summary, the open threads' verdict and suggested tickets. Not used in the rank.
+  notes: RowNotes
 })
 
 export const detail = (d: Dashboard, r: Row): typeof PrDetail.Type => ({
@@ -174,7 +177,8 @@ export const detail = (d: Dashboard, r: Row): typeof PrDetail.Type => ({
     .filter(([, , , startable]) => startable)
     .map(([issue, title, k]) => ({ issue, title, track: trackName(d, k) })),
   unblocksTransitive: unblocks(d, r.m.t),
-  unblocksDirect: unblocks(d, r.m.d)
+  unblocksDirect: unblocks(d, r.m.d),
+  notes: r.notes
 })
 
 export const WorkAnswer = Schema.Struct({

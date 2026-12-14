@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@ampcode/cli':
+        specifier: 0.0.1797264054-g4f961c
+        version: 0.0.1797264054-g4f961c
       '@effect/platform-node':
         specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)(redis@6.4.0)
@@ -44,6 +47,37 @@ importers:
         version: 5.1.2(@types/node@24.19.2)(vite@8.4.3(@types/node@24.19.2))
 
 packages:
+
+  '@ampcode/cli-darwin-arm64@0.0.1797264054-g4f961c':
+    resolution: {integrity: sha512-YUHYlU7cj4mw73CWRK10utGipfHBXfde2CGvTvfjXl6eqSIZ51DEY8i56zx9pl6r2gSYR4HcBQ26Gigel0dDfg==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@ampcode/cli-darwin-x64@0.0.1797264054-g4f961c':
+    resolution: {integrity: sha512-ZbzvH282+hchVH0ErlTxjKybvAskckyM/Mc8foPtZ2TdMZSkT5/Iiuc6NQDmNMRDOfwz/a4v8HO5GmXDFgiJvQ==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@ampcode/cli-linux-arm64@0.0.1797264054-g4f961c':
+    resolution: {integrity: sha512-nSHucUhThE3aEEKxYCWv/i8NqTsJ+yVsS8mXx8M3FgjrQDgM4AK4ooAIQVFMVEaK+zwnZvSmXOMReJZpN52+Ww==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@ampcode/cli-linux-x64@0.0.1797264054-g4f961c':
+    resolution: {integrity: sha512-7X3iSQdOY/7N4UIrP4x/GY5d8SF4aZy++BdZLqazSn9UTU0e7E6x7MSPhPq1djw34nvYFaBnQxawXTcsMxC5Dg==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@ampcode/cli-win32-x64@0.0.1797264054-g4f961c':
+    resolution: {integrity: sha512-zKJpSCqiGvNklvL12JafBf9b/LAVeGWTMDvR8N96Wm5Uz6mEud1KMFFF+0MjJtCH+Q1K5IP4uMqsBMJl28Zuug==}
+    cpu: [x64]
+    os: [win32]
+
+  '@ampcode/cli@0.0.1797264054-g4f961c':
+    resolution: {integrity: sha512-BeJvTCdoq0gcuLjsViT9YXGv0UD3qjoVJTb0EHvaFwd8wiaFScB8ssdJSrbYtNgL1jP6BhaDyMU3RH94XxLj9Q==}
+    hasBin: true
 
   '@dprint/android-arm64@0.67.1':
     resolution: {integrity: sha512-T+Fc1lDec3JqA97p/xt50MZ4PlZXMHxF3nX+UPMhUqQavmR7R3CJcRcKnVr3FzbQTSqbkHkNkMQhZKnYqVOsbA==}
@@ -1076,6 +1110,29 @@ packages:
         optional: true
 
 snapshots:
+
+  '@ampcode/cli-darwin-arm64@0.0.1797264054-g4f961c':
+    optional: true
+
+  '@ampcode/cli-darwin-x64@0.0.1797264054-g4f961c':
+    optional: true
+
+  '@ampcode/cli-linux-arm64@0.0.1797264054-g4f961c':
+    optional: true
+
+  '@ampcode/cli-linux-x64@0.0.1797264054-g4f961c':
+    optional: true
+
+  '@ampcode/cli-win32-x64@0.0.1797264054-g4f961c':
+    optional: true
+
+  '@ampcode/cli@0.0.1797264054-g4f961c':
+    optionalDependencies:
+      '@ampcode/cli-darwin-arm64': 0.0.1797264054-g4f961c
+      '@ampcode/cli-darwin-x64': 0.0.1797264054-g4f961c
+      '@ampcode/cli-linux-arm64': 0.0.1797264054-g4f961c
+      '@ampcode/cli-linux-x64': 0.0.1797264054-g4f961c
+      '@ampcode/cli-win32-x64': 0.0.1797264054-g4f961c
 
   '@dprint/android-arm64@0.67.1':
     optional: true

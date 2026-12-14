@@ -1,5 +1,6 @@
 import { Schema } from "effect"
 import { ReviewRule } from "./Config.ts"
+import { RowNotes } from "./Notes.ts"
 
 export const Action = Schema.Literals([
   "merge",
@@ -87,7 +88,8 @@ export const Row = Schema.Struct({
   blockers: Schema.Array(
     Schema.Struct({ id: Schema.String, status: Schema.String, prs: Schema.Array(Schema.String) })
   ),
-  summary: Schema.String
+  summary: Schema.String,
+  notes: RowNotes
 })
 export type Row = typeof Row.Type
 

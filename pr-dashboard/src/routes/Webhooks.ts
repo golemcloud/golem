@@ -2,7 +2,8 @@ import { Config, Effect, Option, Redacted } from "effect"
 import { HttpRouter, HttpServerResponse } from "effect/http"
 import { GitHubApp } from "../auth/GitHubApp.ts"
 import { gitHubPrKeys, verifyGitHub, verifyLinear } from "../auth/Webhooks.ts"
-import { AppConfigRef, Wakeups } from "../sync/Sync.ts"
+import { AppConfigRef } from "../sync/Sync.ts"
+import { Wakeups } from "../sync/Wakeups.ts"
 
 // GitHub and Linear webhooks. Each verified delivery asks the sync for an early pass.
 

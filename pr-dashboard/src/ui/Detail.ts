@@ -127,13 +127,71 @@ const Schedule = (page: Page, r: Row): Section => {
   )
 }
 
+// A small form that accepts or removes a ticket link; the server redirects back to the page.
+const LinkForm = ({ h }: Page, r: Row, ticket: string, op: "accept" | "remove") =>
+  h.form.class("link-form").attrs({ method: "post", action: "/links" }).children(
+    h.input.attrs({ type: "hidden", name: "pr", value: r.n }),
+    h.input.attrs({ type: "hidden", name: "ticket", value: ticket }),
+    h.input.attrs({ type: "hidden", name: "op", value: op }),
+    h.button.attr("type", "submit").children(op === "accept" ? "Accept" : "Remove")
+  )
+
+const ThreadLink = ({ h }: Page, thread: string | null) =>
+  thread === null || thread === "" ? "" : h.a.class("ui-muted").attrs({
+    href: `https://ampcode.com/threads/${thread}`,
+    target: "_blank",
+    rel: "noopener"
+  }).children(" (thread)")
+
+const VERDICT = {
+  changes: "Open threads ask for changes",
+  minor: "Open threads are minor"
+} as const
+
+// Notes from inference jobs. They never change the order; an accepted ticket link does.
+const ModelNotes = (page: Page, r: Row): Section => {
+  const { h } = page
+  const n = r.notes
+  const items = [
+    n.summary === null
+      ? null
+      : h.li.children(h.strong("Summary: "), n.summary.text, ThreadLink(page, n.summary.thread)),
+    n.threads === null || r.openThreads === 0 ? null : h.li.children(
+      h.strong(`${VERDICT[n.threads.verdict]}: `),
+      n.threads.text,
+      ThreadLink(page, n.threads.thread)
+    ),
+    ...n.suggestions.map((t) =>
+      h.li.children(
+        "Maybe implements ",
+        LinearLink(h, t.id),
+        ` ${t.title}: `,
+        h.span.class("ui-muted").children(t.reason),
+        ThreadLink(page, n.suggestionsThread),
+        " ",
+        LinkForm(page, r, t.id, "accept")
+      )
+    ),
+    ...n.linked.map((t) =>
+      h.li.children(
+        "Linked on the dashboard: ",
+        LinearLink(h, t),
+        " ",
+        LinkForm(page, r, t, "remove")
+      )
+    )
+  ].filter((x) => x !== null)
+  return items.length === 0 ? null : Sec(page, "Model notes", Items(page, items))
+}
+
 export const Detail = (page: Page, r: Row) => {
   const { h } = page
   const sections = [
     r.note === null ? null : Sec(page, "Why it ranks high", r.note),
     Mismatches(page, r),
     Rules(page, r),
-    r.summary === "" ? null : Sec(page, "Summary", r.summary),
+    ModelNotes(page, r),
+    r.summary === "" ? null : Sec(page, "Description", r.summary),
     Tickets(page, r),
     Dependencies(page, r),
     DirectIssues(page, r),

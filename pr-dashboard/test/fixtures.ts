@@ -1,6 +1,7 @@
 import { compute } from "../src/compute/Compute.ts"
 import type { AppConfig } from "../src/domain/Config.ts"
 import type { LinearIssue, PrSource, Schedule } from "../src/domain/Inputs.ts"
+import type { StoredNotes } from "../src/domain/Notes.ts"
 
 // A small world for compute: one repository, one track, Linear blocker chains and a PR builder.
 
@@ -133,12 +134,18 @@ export const linear: Record<string, LinearIssue> = {
   )
 }
 
-export const run = (prs: ReadonlyArray<PrSource>) =>
+export const run = (
+  prs: ReadonlyArray<PrSource>,
+  links: Readonly<Record<string, ReadonlyArray<string>>> = {},
+  notes: Readonly<Record<string, StoredNotes>> = {}
+) =>
   compute({
     config,
     prs,
     linear,
     schedule,
+    links,
+    notes,
     computedAt: "2026-12-14T00:00:00Z",
     inputHash: "h",
     sources: { github: null, linear: null, planning: null }

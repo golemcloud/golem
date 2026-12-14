@@ -38,6 +38,31 @@ describe("compute", () => {
     expect(base?.readyCount).toBe(1)
   })
 
+  it("ranks a linked ticket like one in the title, and drops suggestions once linked", () => {
+    // #9 names no ticket; linking it to GOL-110 gives it eight downstream issues.
+    const unlinked = pr({ number: 9, title: "speed things up", head: "speed" })
+    const notes = {
+      "golem#9": {
+        tickets: {
+          tickets: [{ id: "GOL-999", reason: "no such issue" }, { id: "GOL-110", reason: "same" }],
+          thread: "T-1"
+        }
+      }
+    }
+    const before = run([prs[0] as PrSource, unlinked], {}, notes)
+    expect(before.modes.t.order).toEqual(["golem#1", "golem#9"])
+    const row = before.rows.find((r) => r.n === "golem#9")
+    expect(row?.m.t.n).toBe(0)
+    expect(row?.notes.suggestions.map((t) => t.id)).toEqual(["GOL-110"])
+
+    const after = run([prs[0] as PrSource, unlinked], { "golem#9": ["GOL-110"] }, notes)
+    expect(after.modes.t.order).toEqual(["golem#9", "golem#1"])
+    const linked = after.rows.find((r) => r.n === "golem#9")
+    expect(linked?.tickets.map((t) => t.id)).toEqual(["GOL-110"])
+    expect(linked?.m.t.n).toBe(8)
+    expect(linked?.notes).toMatchObject({ suggestions: [], linked: ["GOL-110"] })
+  })
+
   it("keeps an approved PR out of ready to merge until the required reviewer approves", () => {
     const touching = pr({
       number: 4,

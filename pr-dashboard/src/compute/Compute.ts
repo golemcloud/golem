@@ -1,6 +1,7 @@
 import type { AppConfig } from "../domain/Config.ts"
 import type { Dashboard, Sources } from "../domain/Dashboard.ts"
 import type { LinearIssue, PrSource, Schedule } from "../domain/Inputs.ts"
+import type { StoredNotes } from "../domain/Notes.ts"
 import { makeContext } from "./Context.ts"
 import { linkAll } from "./Links.ts"
 import { phasesOf, reviewerLoadOf, rowOf, tracksOf } from "./Output.ts"
@@ -17,6 +18,10 @@ export interface ComputeInput {
   readonly prs: ReadonlyArray<PrSource>
   readonly linear: Readonly<Record<string, LinearIssue>>
   readonly schedule: Schedule
+  // Ticket links that people accepted, per PR key. They count like a ticket ID in the title.
+  readonly links: Readonly<Record<string, ReadonlyArray<string>>>
+  // Inference notes per PR key. Rows only carry them; the ranking never reads them.
+  readonly notes: Readonly<Record<string, StoredNotes>>
   readonly computedAt: string
   readonly inputHash: string
   readonly sources: Sources
@@ -24,7 +29,7 @@ export interface ComputeInput {
 
 export const compute = (input: ComputeInput): Dashboard => {
   const { config } = input
-  const ctx = makeContext(config, input.prs, input.linear, input.schedule)
+  const ctx = makeContext(config, input.prs, input.linear, input.schedule, input.links)
 
   const links = linkAll(ctx)
   const facts = new Map(ctx.prs.map((p): [string, Facts] => [
@@ -32,7 +37,12 @@ export const compute = (input: ComputeInput): Dashboard => {
     { links: links.get(p.key) as Facts["links"], review: review(ctx, p) }
   ]))
   const results = { t: rank(ctx, facts, "t"), d: rank(ctx, facts, "d") }
-  const rows = results.t.order.map((n) => rowOf(ctx, ctx.pr(n), facts.get(n) as Facts, results))
+  const rows = results.t.order.map((n) =>
+    rowOf(ctx, ctx.pr(n), facts.get(n) as Facts, results, {
+      stored: input.notes[n] ?? {},
+      linked: input.links[n] ?? []
+    })
+  )
 
   return {
     computedAt: input.computedAt,

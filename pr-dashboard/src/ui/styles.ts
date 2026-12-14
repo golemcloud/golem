@@ -25,6 +25,8 @@ body{margin:0;padding:24px clamp(12px,3vw,40px);background:var(--background);col
   .filters button:focus-visible { outline: 2px solid var(--link); outline-offset: 1px; }
   .dash [hidden] { display: none !important; }
   .signed-in { justify-self: end; font-size: 12px; color: var(--muted-foreground); display: flex; gap: 8px; align-items: center; margin-bottom: -12px; }
+  .link-form { display: inline; }
+  .link-form button { font: inherit; font-size: 12px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: none; color: inherit; cursor: pointer; }
   .signed-in button { font: inherit; padding: 2px 8px; border: 1px solid var(--border); border-radius: 6px; background: none; color: inherit; cursor: pointer; }
   .views button { font-size: 13px; padding: 3px 10px; }
   .fbar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 12px; }
