@@ -31,6 +31,7 @@ export { AgentIdentityError as ActorIdentityError } from "./internal/agentIdenti
 export {
   type AgentMethod as ActorMethod,
   type AgentType as ActorType,
+  type AgentTypeView as ActorTypeView,
   type ReflectedAgentClient as ReflectedActorClient,
   getAllAgentTypes as getAllActorTypes,
   getAgentType as getActorType,
@@ -200,6 +201,26 @@ export interface DurableClientFactory {
     input: JsonValue,
     config?: ReadonlyArray<ReflectedConfigJsonEntry>,
   ) => Effect.Effect<
+    ReflectedPhantomClient,
+    ReflectionError,
+    AgentHostClient | DurabilityModeClient | RpcClient | Scope.Scope
+  >
+  readonly newPhantomValue: (
+    input: CoreTypes.SchemaValueTree,
+    config?: ReadonlyArray<ReflectedConfigValueEntry>,
+  ) => Effect.Effect<
+    ReflectedPhantomClient,
+    ReflectionError,
+    AgentHostClient | DurabilityModeClient | RpcClient | Scope.Scope
+  >
+}
+
+/** SDK-produced durable factory with forwarding actor aliases. @since 1.6.0 @category models */
+export interface DurableClientFactoryView extends DurableClientFactory {
+  readonly newPhantom: (
+    input: JsonValue,
+    config?: ReadonlyArray<ReflectedConfigJsonEntry>,
+  ) => Effect.Effect<
     ReflectedPhantomClientView,
     ReflectionError,
     AgentHostClient | DurabilityModeClient | RpcClient | Scope.Scope
@@ -304,6 +325,13 @@ export type AgentType = AgentTypeMetadata &
       }
   )
 
+/** SDK-produced registration with enriched durable phantom allocations. @since 1.6.0 @category models */
+export type AgentTypeView =
+  | (Omit<Extract<AgentType, { mode: "durable" }>, "client"> & {
+      readonly client: DurableClientFactoryView
+    })
+  | Extract<AgentType, { mode: "ephemeral" }>
+
 const schemaError = (error: unknown): SchemaRenderError =>
   error instanceof SchemaRenderError
     ? error
@@ -334,7 +362,7 @@ const makeId = (typeName: string, input: CoreTypes.SchemaValueTree, phantomId?: 
     ...(phantomId === undefined ? {} : { phantomId }),
   })
 
-const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
+const wrap = (registration: AgentHost.RegisteredAgentType): AgentTypeView => {
   const raw = structuredClone(registration.agentType)
   const indices = raw.schema.typeNodes.map((_, index) => index)
   const tupleIndex = raw.schema.typeNodes.length
@@ -475,7 +503,7 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
       )
       return reflectedClient(result, rpc)
     })
-  const newPhantomValue: DurableClientFactory["newPhantomValue"] = (input, entries = []) =>
+  const newPhantomValue: DurableClientFactoryView["newPhantomValue"] = (input, entries = []) =>
     Effect.gen(function* () {
       const configEntries = yield* validateConfigValues(entries)
       const durability = yield* DurabilityModeClient
@@ -593,7 +621,7 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
               Effect.flatMap(validateConfigValues(entries), (configEntries) =>
                 bind(input, id, undefined, configEntries),
               ),
-          } satisfies DurableClientFactory),
+          } satisfies DurableClientFactoryView),
         }
   const bindExisting = (
     identity: AgentIdentity.Identity,
@@ -627,7 +655,7 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
     })
   const makeAgentId = (input: JsonValue, phantomId?: string) =>
     Effect.flatMap(pack(constructorInput, input), (value) => agentIdValue(value, phantomId))
-  const result: AgentType = Object.freeze(
+  const result: AgentTypeView = Object.freeze(
     nonEnumerableAliases(
       {
         name: raw.typeName,
@@ -752,7 +780,7 @@ const deepFreeze = <T>(value: T): T => {
 
 /** Discover every visible agent type. @since 1.6.0 @category discovery */
 export const getAllAgentTypes: Effect.Effect<
-  ReadonlyArray<AgentType>,
+  ReadonlyArray<AgentTypeView>,
   ReflectionHostError | ReflectionSchemaError,
   AgentHostClient
 > = Effect.gen(function* () {
@@ -771,7 +799,7 @@ export const getAllAgentTypes: Effect.Effect<
 export const getAgentType = (
   name: string,
 ): Effect.Effect<
-  AgentType | undefined,
+  AgentTypeView | undefined,
   ReflectionHostError | ReflectionSchemaError,
   AgentHostClient
 > =>
@@ -792,7 +820,7 @@ export const getAgentType = (
 export const getAgentTypeByAgentId = (
   identity: AgentIdentity.Identity,
 ): Effect.Effect<
-  AgentType | undefined,
+  AgentTypeView | undefined,
   ReflectionHostError | ReflectionSchemaError,
   AgentHostClient
 > =>

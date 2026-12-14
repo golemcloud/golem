@@ -20,6 +20,15 @@ const dynamicView: DynamicClient.DynamicAgentClientView = oldDynamic
 const remoteView: Bridge.RemoteAgentHandleView = oldRemote
 
 declare const factory: Reflection.DurableClientFactory
+const adaptedFactory: Reflection.DurableClientFactory = {
+  ...factory,
+  newPhantom: () => Effect.succeed(oldReflected),
+  newPhantomValue: () => Effect.succeed(oldReflected),
+}
+declare const registration: Extract<Reflection.AgentType, { mode: "durable" }>
+const adaptedType: Reflection.AgentType = { ...registration, client: adaptedFactory }
+// @ts-expect-error Caller-created factories need not return SDK aliases.
+const factoryView: Reflection.DurableClientFactoryView = adaptedFactory
 const check = Effect.gen(function* () {
   const dynamic = yield* identity.dynamicClient()
   const bound = yield* DynamicClient.bind(identity)
@@ -30,12 +39,23 @@ const check = Effect.gen(function* () {
     [],
     "durable",
   )
-  const phantom = yield* factory.newPhantom({})
-  const valuePhantom = yield* factory.newPhantomValue(identity.constructorValue)
   const ids: string[] = [dynamic.actorId, bound.actorId, remote.actorId]
-  const identities: AgentIdentity.Identity[] = [phantom.actorId, valuePhantom.actorId]
-  // @ts-expect-error The SDK-produced alias retains the identity type.
-  const invalid: number = phantom.actorId
-  void [ids, identities, invalid]
+  const types = [
+    ...(yield* Reflection.getAllAgentTypes),
+    yield* Reflection.getAgentType("Views"),
+    yield* Reflection.getAgentTypeByAgentId(identity),
+    yield* Reflection.getActorType("Views"),
+  ]
+  for (const type of types) {
+    if (type?.mode === "durable") {
+      const phantom = yield* type.client.newPhantom({})
+      const valuePhantom = yield* type.client.newPhantomValue(identity.constructorValue)
+      const identities: AgentIdentity.Identity[] = [phantom.actorId, valuePhantom.actorId]
+      // @ts-expect-error The SDK-produced alias retains the identity type.
+      const invalid: number = phantom.actorId
+      void [identities, invalid]
+    }
+  }
+  void ids
 })
-void [reflectedView, dynamicView, remoteView, check]
+void [adaptedType, factoryView, reflectedView, dynamicView, remoteView, check]

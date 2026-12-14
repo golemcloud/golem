@@ -98,8 +98,10 @@ export type {
 } from './httpRouterContract';
 export type {
   AgentDefinition,
+  AgentDefinitionView,
   MethodOnlyAgentClientDefinition,
   FullAgentClientDefinition,
+  FullAgentClientDefinitionView,
   AgentImpl,
   AgentImplementation,
   AgentSpec,
@@ -202,6 +204,7 @@ export { defineAgentClient, isRemoteCallError, RemoteCallError, RemoteOutputErro
 export type { ToolCallErrorCause, ToolClientOptions } from './toolClient';
 export type {
   FullAgentClientFactory,
+  FullAgentClientFactoryView,
   MethodOnlyAgentClientSpec,
   AgentConfigEntry,
   FullAgentClientSpec,
@@ -216,6 +219,7 @@ export type {
   RemoteClientOptions,
   RemoteClient,
   RemoteClientFactory,
+  RemoteClientFactoryView,
 } from './client';
 export {
   golemTool010ToolMiddlewareGuest,
@@ -252,16 +256,19 @@ export { ToolStreamError } from './internal/tool/startedToolInvocation';
 export { defineAgent as defineActor } from './defineAgent';
 export type {
   AgentDefinition as ActorDefinition,
+  AgentDefinitionView as ActorDefinitionView,
   AgentSpec as ActorSpec,
   AgentImpl as ActorImpl,
   AgentImplementation as ActorImplementation,
   AgentContext as ActorContext,
   MethodOnlyAgentClientDefinition as MethodOnlyActorClientDefinition,
   FullAgentClientDefinition as FullActorClientDefinition,
+  FullAgentClientDefinitionView as FullActorClientDefinitionView,
 } from './defineAgent';
 export { defineAgentClient as defineActorClient } from './client';
 export type {
   FullAgentClientFactory as FullActorClientFactory,
+  FullAgentClientFactoryView as FullActorClientFactoryView,
   MethodOnlyAgentClientSpec as MethodOnlyActorClientSpec,
   FullAgentClientSpec as FullActorClientSpec,
   AgentConfigEntry as ActorConfigEntry,

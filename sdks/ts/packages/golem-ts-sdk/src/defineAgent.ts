@@ -34,7 +34,7 @@ import type { Secret } from './secret';
 import { AgentTypeRegistry } from './internal/registry/agentTypeRegistry';
 import { buildAgentClientSurface } from './client';
 import type { RouterMountOptions } from './httpRouterContract';
-import type { FullAgentClientFactory } from './client';
+import type { FullAgentClientFactory, FullAgentClientFactoryView } from './client';
 import type { MultipartSnapshot } from './snapshot';
 
 export type { ConfigSpec } from './config';
@@ -265,6 +265,16 @@ export interface FullAgentClientDefinition<
   ): import('./client').RemoteClient<Methods, Mode>;
 }
 
+/** SDK-produced definition whose durable factory provides actor aliases. */
+export interface FullAgentClientDefinitionView<
+  Id extends IdRecord,
+  Methods extends MethodsRecord,
+  Config extends ConfigSpec = {},
+  Mode extends 'durable' | 'ephemeral' = 'durable',
+> extends FullAgentClientDefinition<Id, Methods, Config, Mode> {
+  readonly client: FullAgentClientFactoryView<Id, Methods, Config, Mode>;
+}
+
 export interface AgentDefinition<
   Id extends IdRecord,
   Methods extends MethodsRecord,
@@ -289,6 +299,18 @@ export interface AgentDefinition<
       SnapshotRestoreContextView<Id, Config>
     >,
   ): AgentImpl;
+}
+
+/** SDK-produced agent definition whose durable factory provides actor aliases. */
+export interface AgentDefinitionView<
+  Id extends IdRecord,
+  Methods extends MethodsRecord,
+  Config extends ConfigSpec = {},
+  StateSchema extends StandardSchemaV1 = StandardSchemaV1,
+  Mode extends 'durable' | 'ephemeral' = 'durable',
+  HasSnapshotState extends boolean | StandardSchemaV1 = false,
+> extends AgentDefinition<Id, Methods, Config, StateSchema, Mode, HasSnapshotState> {
+  readonly client: FullAgentClientFactoryView<Id, Methods, Config, Mode>;
 }
 
 /**
@@ -419,7 +441,7 @@ export function defineAgent<
   spec: AgentSpec<Id, Methods, Config, MV, WV, StateSchema, Mode> & {
     snapshotting: { policy?: SnapshotPolicy; multipart: { state: StateSchema }; state?: never };
   },
-): AgentDefinition<Id, Methods, Config, StateSchema, Mode, StateSchema>;
+): AgentDefinitionView<Id, Methods, Config, StateSchema, Mode, StateSchema>;
 export function defineAgent<
   Id extends IdRecord,
   Methods extends MethodsRecord,
@@ -432,7 +454,7 @@ export function defineAgent<
   spec: AgentSpec<Id, Methods, Config, MV, WV, StateSchema, Mode> & {
     snapshotting: { policy?: SnapshotPolicy; state: StateSchema };
   },
-): AgentDefinition<Id, Methods, Config, StateSchema, Mode, true>;
+): AgentDefinitionView<Id, Methods, Config, StateSchema, Mode, true>;
 export function defineAgent<
   Id extends IdRecord,
   Methods extends MethodsRecord,
@@ -443,7 +465,7 @@ export function defineAgent<
   Mode extends 'durable' | 'ephemeral' = 'durable',
 >(
   spec: AgentSpec<Id, Methods, Config, MV, WV, StateSchema, Mode>,
-): AgentDefinition<Id, Methods, Config, StateSchema, Mode, false>;
+): AgentDefinitionView<Id, Methods, Config, StateSchema, Mode, false>;
 export function defineAgent<
   Id extends IdRecord,
   Methods extends MethodsRecord,
@@ -454,7 +476,7 @@ export function defineAgent<
   Mode extends 'durable' | 'ephemeral' = 'durable',
 >(
   spec: AgentSpec<Id, Methods, Config, MV, WV, StateSchema, Mode>,
-): AgentDefinition<Id, Methods, Config, StateSchema, Mode, boolean | StateSchema> {
+): AgentDefinitionView<Id, Methods, Config, StateSchema, Mode, boolean | StateSchema> {
   const name = spec.name;
   let registered: RegisteredAgent | undefined;
   try {
@@ -490,7 +512,7 @@ export function defineAgent<
   let implemented = false;
   let surface:
     | {
-        client: FullAgentClientFactory<Id, Methods, Config, Mode>;
+        client: FullAgentClientFactoryView<Id, Methods, Config, Mode>;
         agentId: FullAgentClientDefinition<Id, Methods, Config, Mode>['agentId'];
         [bindAgentClient]: FullAgentClientDefinition<
           Id,

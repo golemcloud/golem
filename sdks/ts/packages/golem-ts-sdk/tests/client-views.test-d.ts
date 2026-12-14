@@ -1,13 +1,19 @@
 import {
+  defineAgent,
   defineAgentClient,
+  defineActorClient,
   ParsedAgentId,
   bridge,
   reflection,
+  type AgentDefinition,
+  type FullAgentClientDefinition,
   type ReflectedAgentClientFactory,
   type PhantomClientDetails,
   type PhantomClientDetailsView,
   type ReflectedPhantomClient,
   type ReflectedPhantomClientView,
+  type RemoteClientFactory,
+  type RemoteClientFactoryView,
 } from '../dist/index.mjs';
 
 declare const identity: ParsedAgentId;
@@ -22,6 +28,23 @@ const oldPhantom: PhantomClientDetails<{}> = {
   client: {},
   phantomId: reflected.phantomId,
 };
+declare const originalFactory: RemoteClientFactory<{}, {}, {}>;
+const adaptedFactory: RemoteClientFactory<{}, {}, {}> = {
+  ...originalFactory,
+  newPhantom: () => oldPhantom,
+};
+declare const originalDefinition: FullAgentClientDefinition<{}, {}>;
+const adaptedDefinition: FullAgentClientDefinition<{}, {}> = {
+  ...originalDefinition,
+  client: adaptedFactory,
+};
+declare const originalAgent: AgentDefinition<{}, {}>;
+const adaptedAgent: AgentDefinition<{}, {}> = {
+  ...originalAgent,
+  client: adaptedFactory,
+};
+// @ts-expect-error Caller-created factories need not return SDK aliases.
+const factoryView: RemoteClientFactoryView<{}, {}> = adaptedFactory;
 const oldDynamic: reflection.DynamicAgentClientSurface = {
   agentId: identity,
   method: identity.dynamicClient().method,
@@ -39,6 +62,10 @@ const remoteView: bridge.RemoteAgentHandleView = oldRemote;
 
 const definition = defineAgentClient({ name: 'Views', id: {}, methods: {} });
 const phantomAlias: ParsedAgentId = definition.client.newPhantom({}).actorId;
+const actorDefinition = defineActorClient({ name: 'Views', id: {}, methods: {} });
+const actorPhantomAlias: ParsedAgentId = actorDefinition.client.newPhantom({}).actorId;
+const agent = defineAgent({ name: 'Views', id: {}, methods: {} });
+const agentPhantomAlias: ParsedAgentId = agent.client.newPhantom({}).actorId;
 const dynamicAlias: ParsedAgentId = identity.dynamicClient().actorId;
 const remoteAlias: string = bridge.resolveRemoteAgent('Views', bridge.v.record([])).actorId;
 const fallibleAlias: string = bridge.resolveRemoteAgentFallibly(
@@ -55,12 +82,17 @@ for (const result of [factory.newPhantom({}), factory.newPhantomValue(bridge.v.r
   }
 }
 void [
+  adaptedDefinition,
+  adaptedAgent,
+  factoryView,
   oldRemote,
   phantomView,
   reflectedView,
   dynamicView,
   remoteView,
   phantomAlias,
+  actorPhantomAlias,
+  agentPhantomAlias,
   dynamicAlias,
   remoteAlias,
   fallibleAlias,
