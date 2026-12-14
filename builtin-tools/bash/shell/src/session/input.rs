@@ -8,16 +8,21 @@ use std::task::{Context, Poll, Waker};
 
 use brush_core::openfiles::{OpenFile, Stream};
 
+/// The most bytes [`SessionInput::send`] queues that the shell has not read.
+const CAPACITY: usize = 64 << 10;
+
 #[derive(Default)]
 struct Shared {
     buffer: VecDeque<u8>,
     ended: bool,
     hung_up: bool,
-    readers: Vec<Waker>,
+    /// The readers and senders that wait for a change.
+    waiting: Vec<Waker>,
 }
 
-/// The session's input. A clone is the same input; [`SessionInput::push`],
-/// [`SessionInput::end`] and [`SessionInput::hang_up`] are its writing side.
+/// The session's input. A clone is the same input; [`SessionInput::send`],
+/// [`SessionInput::push`], [`SessionInput::end`] and [`SessionInput::hang_up`] are its writing
+/// side.
 #[derive(Clone, Default)]
 pub struct SessionInput(Arc<Mutex<Shared>>);
 
@@ -26,22 +31,50 @@ impl SessionInput {
         f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn wake(readers: Vec<Waker>) {
-        for reader in readers {
-            reader.wake();
+    fn wake(waiting: Vec<Waker>) {
+        for waker in waiting {
+            waker.wake();
         }
     }
 
-    /// Adds bytes the caller sent.
+    /// Adds bytes the caller sent once the input has room for them: it queues at most 64 KiB
+    /// that the shell has not read, so a caller that sends faster than the shell reads waits.
+    /// Bytes sent after the input ended are dropped.
+    pub async fn send(&self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let taken = std::future::poll_fn(|cx| {
+                let (poll, waiting) = self.with(|shared| {
+                    if shared.ended {
+                        return (Poll::Ready(bytes.len()), Vec::new());
+                    }
+                    let room = CAPACITY.saturating_sub(shared.buffer.len());
+                    if room == 0 {
+                        shared.waiting.push(cx.waker().clone());
+                        return (Poll::Pending, Vec::new());
+                    }
+                    let count = room.min(bytes.len());
+                    shared.buffer.extend(&bytes[..count]);
+                    (Poll::Ready(count), std::mem::take(&mut shared.waiting))
+                });
+                Self::wake(waiting);
+                poll
+            })
+            .await;
+            bytes = &bytes[taken..];
+        }
+    }
+
+    /// Adds bytes at once, however many the shell has not read yet: for a caller that has the
+    /// whole input before the session starts.
     pub fn push(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        let readers = self.with(|shared| {
+        let waiting = self.with(|shared| {
             shared.buffer.extend(bytes);
-            std::mem::take(&mut shared.readers)
+            std::mem::take(&mut shared.waiting)
         });
-        Self::wake(readers);
+        Self::wake(waiting);
     }
 
     /// Marks the end of the caller's input: reads return what is left, then end of file.
@@ -49,8 +82,9 @@ impl SessionInput {
         self.close(false);
     }
 
-    /// Marks the caller's input as failed, as a terminal that goes away: reads return what is
-    /// left, then end of file, and the session then ends as bash does on a hang-up.
+    /// Marks the caller's input as failed, as a terminal that goes away: what the shell has not
+    /// read yet is lost, reads return end of file, and the session ends as bash does on a
+    /// hang-up.
     pub fn hang_up(&self) {
         self.close(true);
     }
@@ -60,11 +94,29 @@ impl SessionInput {
         self.with(|shared| shared.hung_up)
     }
 
+    /// Completes once the input hangs up.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn hang_up_seen(self) {
+        std::future::poll_fn(|cx| {
+            self.with(|shared| {
+                if shared.hung_up {
+                    return Poll::Ready(());
+                }
+                shared.waiting.push(cx.waker().clone());
+                Poll::Pending
+            })
+        })
+        .await;
+    }
+
     fn close(&self, hung_up: bool) {
         let readers = self.with(|shared| {
             shared.ended = true;
             shared.hung_up = hung_up;
-            std::mem::take(&mut shared.readers)
+            if hung_up {
+                shared.buffer.clear();
+            }
+            std::mem::take(&mut shared.waiting)
         });
         Self::wake(readers);
     }
@@ -75,47 +127,59 @@ impl SessionInput {
     }
 
     fn poll_bytes(&self, cx: Option<&Context<'_>>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
-        self.with(|shared| {
+        let (poll, waiting) = self.with(|shared| {
             if buf.is_empty() {
-                return Poll::Ready(Ok(0));
+                return (Poll::Ready(Ok(0)), Vec::new());
             }
             if shared.buffer.is_empty() {
                 if shared.ended {
-                    return Poll::Ready(Ok(0));
+                    return (Poll::Ready(Ok(0)), Vec::new());
                 }
                 return match cx {
                     Some(cx) => {
-                        shared.readers.push(cx.waker().clone());
-                        Poll::Pending
+                        shared.waiting.push(cx.waker().clone());
+                        (Poll::Pending, Vec::new())
                     }
-                    None => Poll::Ready(Err(std::io::ErrorKind::WouldBlock.into())),
+                    None => (
+                        Poll::Ready(Err(std::io::ErrorKind::WouldBlock.into())),
+                        Vec::new(),
+                    ),
                 };
             }
             let count = buf.len().min(shared.buffer.len());
             for (slot, byte) in buf.iter_mut().zip(shared.buffer.drain(..count)) {
                 *slot = byte;
             }
-            Poll::Ready(Ok(count))
-        })
+            // A sender waits for the room this made.
+            (Poll::Ready(Ok(count)), std::mem::take(&mut shared.waiting))
+        });
+        Self::wake(waiting);
+        poll
     }
 
-    /// The next line, with its newline, or what is left before the end of the input; `None` at
-    /// the end of the input. The line reader takes no byte past the newline, so the command that
-    /// the line runs reads what follows it.
+    /// The next line, with its newline; or, when the queue is full and holds no newline, the
+    /// part of a line it holds; or what is left before the end of the input. `None` at the end
+    /// of the input. The line reader takes no byte past the newline, so the command that the line
+    /// runs reads what follows it.
     pub(crate) async fn read_line(&self) -> Option<Vec<u8>> {
         std::future::poll_fn(|cx| {
-            self.with(|shared| {
-                if let Some(end) = shared.buffer.iter().position(|byte| *byte == b'\n') {
-                    return Poll::Ready(Some(shared.buffer.drain(..=end).collect()));
+            let (poll, waiting) = self.with(|shared| {
+                let end = match shared.buffer.iter().position(|byte| *byte == b'\n') {
+                    Some(newline) => newline + 1,
+                    None if shared.ended || shared.buffer.len() >= CAPACITY => shared.buffer.len(),
+                    None => {
+                        shared.waiting.push(cx.waker().clone());
+                        return (Poll::Pending, Vec::new());
+                    }
+                };
+                if end == 0 {
+                    return (Poll::Ready(None), Vec::new());
                 }
-                if shared.ended {
-                    return Poll::Ready(
-                        (!shared.buffer.is_empty()).then(|| shared.buffer.drain(..).collect()),
-                    );
-                }
-                shared.readers.push(cx.waker().clone());
-                Poll::Pending
-            })
+                let line = shared.buffer.drain(..end).collect();
+                (Poll::Ready(Some(line)), std::mem::take(&mut shared.waiting))
+            });
+            Self::wake(waiting);
+            poll
         })
         .await
     }

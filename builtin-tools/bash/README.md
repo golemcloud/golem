@@ -647,12 +647,13 @@ as well.
 
 The independent workspace commits its own `Cargo.lock`. Forks are pinned by git revision in the
 workspace `[patch.crates-io]`; no local dependency overrides are required. Each pinned revision of
-a `golemcloud` fork carries a release tag in that fork (`golem-v1`, `golem-v2`, …). The tag names
+a `golemcloud` fork carries a release tag in that fork (`golem-v1`, `golem-v2`, …). A tag with a
+point, such as `golem-v4.1`, names a revision that builds on the tag before the point. The tag names
 the revision, and the revision stays the pin.
 
 | Dependency | Repository | Tag | Revision |
 |---|---|---|---|
-| Brush | `golemcloud/brush` | `golem-v4` | `5e85191c29f06a10c3d3f3ed2fffc1fdd3d0cbc7` |
+| Brush | `golemcloud/brush` | `golem-v4.1` | `67a70a517adc798d84293c788351d38862408209` |
 | Coreutils | `golemcloud/coreutils` | `golem-v2` | `a90e83807f50171501d5d8f7da29469543b42e83` |
 | sed | `golemcloud/sed` | `golem-v1` | `794cb2bc9b00ba17432fda74f1bc74d0965e46dc` |
 | jaq-json, jaq-core, jaq-std | `golemcloud/jaq` | `golem-v1` | `c26f142e19128acda39f0c6668b38a581193b388` |

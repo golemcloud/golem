@@ -181,6 +181,96 @@
       "options": {
         "session": true
       }
+    },
+    {
+      "name": "session: a signal that ends the shell ends the session",
+      "script": "trap 'echo trap $?' EXIT\nkill -HUP $$; echo same $?\necho next\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: exit ends it also when it cannot write to stderr",
+      "script": "exec 2>&-\nexit 7\necho AFTER\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a signal the shell ignores leaves it running (TERM)",
+      "script": "trap 'echo trap $?' EXIT\nkill -TERM $$; echo same $?\necho next\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a signal the shell ignores leaves it running (QUIT)",
+      "script": "trap 'echo trap $?' EXIT\nkill -QUIT $$; echo same $?\necho next\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: INT ends the command line, not the shell",
+      "script": "trap 'echo trap $?' EXIT\nkill -INT $$; echo same $?\necho next $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: another signal that ends the shell ends the session (USR1)",
+      "script": "trap 'echo trap $?' EXIT\nkill -USR1 $$; echo same $?\necho next\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: the line reader finds the end of each here-document",
+      "script": "cat <<A <<B\na1\nA\nb1\nB\necho after\ncat <<EOF\nx\\\nEOF\nEOF\necho end\ncat <<-'T'\n\tquoted \\\n\tT\necho last\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a signal sent while the EXIT trap runs does not run it again",
+      "script": "trap 'kill -USR1 $$; echo in-trap' EXIT\nexit 3\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: the line reader finds a delimiter after a long line that escaped backslashes continue",
+      "script": "cat <<E\nx\\\\\\\n\nE\necho \"next $HISTCMD\"\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
     }
   ]
 }

@@ -8,10 +8,16 @@ use brush_core::{
     SourceInfo,
 };
 
-use super::{AgentIdentity, Session, SessionInput, SessionOutput, prompt, stateless};
+use super::{AgentIdentity, HUNG_UP, Session, SessionInput, SessionOutput, prompt, stateless};
 
-/// The status of a session whose input hung up: a shell that SIGHUP ended.
-const HUNG_UP: u8 = 128 + 1;
+/// The most text one command may hold. A longer command is refused and none of it runs.
+const MAX_COMMAND_BYTES: usize = 1 << 20;
+
+/// What the session writes when it refuses a command longer than [`MAX_COMMAND_BYTES`].
+const TOO_LONG: &str = "bash: a command exceeds the 1 MiB input limit of bash-tool\n";
+
+/// The status a refused command leaves, as for any command bash-tool refuses.
+const REFUSED: u8 = 2;
 
 /// The `exit` builtin as Brush runs it.
 static EXIT: LazyLock<CommandExecuteFunc<brush_core::extensions::DefaultShellExtensions>> =
@@ -44,6 +50,10 @@ impl Session {
     /// input the shell exits with the last command's status, after `exit` on stderr, as bash
     /// does; when the input hung up, it exits as bash does on SIGHUP. Returns the status the
     /// shell exits with.
+    ///
+    /// A command longer than 1 MiB is refused with status 2. In a here-document's body the reader
+    /// drops the body up to its delimiter and reads on, so no line of the refused command runs.
+    /// Elsewhere it cannot find where the refused text ends, so the shell exits with status 2.
     pub async fn interact(
         &mut self,
         input: SessionInput,
@@ -57,22 +67,51 @@ impl Session {
                 .stdout(self.prompt(identity).await.into_bytes())
                 .await;
             let mut command = String::new();
-            let mut at_end = false;
-            loop {
-                let Some(line) = input.read_line().await else {
-                    at_end = true;
-                    break;
+            let mut document: Option<HereDocumentBody> = None;
+            let mut refused = false;
+            let at_end = loop {
+                let Some((line, cut)) = read_whole_line(&input).await else {
+                    break true;
                 };
-                command.push_str(&String::from_utf8_lossy(&line));
-                if !self.needs_more_input(&command) {
-                    break;
+                let line = String::from_utf8_lossy(&line);
+                if let Some(body) = &mut document {
+                    if body.ends_with(&line) {
+                        command.push_str(&line);
+                        document = None;
+                    } else if !refused {
+                        command.push_str(&line);
+                        if cut || command.len() > MAX_COMMAND_BYTES {
+                            // The body is dropped; the rest of the command is read to its end.
+                            refused = true;
+                            command.truncate(body.start);
+                            output.stderr(TOO_LONG.as_bytes().to_vec()).await;
+                        }
+                    }
+                } else if cut || command.len() + line.len() > MAX_COMMAND_BYTES {
+                    output.stderr(TOO_LONG.as_bytes().to_vec()).await;
+                    self.shell.set_last_exit_status(REFUSED);
+                    return self.exit(output).await;
+                } else {
+                    command.push_str(&line);
+                }
+                // Within a body only its delimiter changes what the command is.
+                if document.is_none() {
+                    match self.completeness(&command) {
+                        Completeness::Complete => break false,
+                        Completeness::HereDocument(body) => document = Some(body),
+                        Completeness::More => {}
+                    }
                 }
                 let continuation = self.shell.compose_continuation_prompt().await;
                 output
                     .stdout(continuation.unwrap_or_default().into_bytes())
                     .await;
-            }
-            if !command.is_empty() {
+            };
+            // Input that a hang-up cut off is lost, as a terminal's is.
+            let hung_up = at_end && input.hung_up();
+            if refused {
+                self.shell.set_last_exit_status(REFUSED);
+            } else if !command.is_empty() && !hung_up {
                 let _ = self.shell.add_to_history(&command);
                 let lines = command.lines().count().max(1);
                 let result = self.run(&command).await;
@@ -90,13 +129,20 @@ impl Session {
                 if !hung_up {
                     output.stderr(b"exit\n".to_vec()).await;
                 }
-                self.ended = true;
-                let result = self.run("").await;
-                output.stdout(result.stdout).await;
-                output.stderr(result.stderr).await;
-                return if hung_up { HUNG_UP } else { result.exit_code };
+                let status = self.exit(output).await;
+                return if hung_up { HUNG_UP } else { status };
             }
         }
+    }
+
+    /// Ends the shell with the last command's status: runs its EXIT trap and writes the trap's
+    /// output. Returns the status the shell exits with.
+    async fn exit(&mut self, output: &mut impl SessionOutput) -> u8 {
+        self.ended = true;
+        let result = self.run("").await;
+        output.stdout(result.stdout).await;
+        output.stderr(result.stderr).await;
+        result.exit_code
     }
 
     /// Runs one command the session read, as `bash -i` runs it: an error ends the command, not the
@@ -136,20 +182,30 @@ impl Session {
         prompt::default_prompt(identity, self.cwd(), home.as_deref())
     }
 
-    /// Whether `input` is an incomplete command, so the session reads another line before it
-    /// runs it: an open quote, construct or here-document, or a trailing line continuation.
-    fn needs_more_input(&self, input: &str) -> bool {
+    /// Whether `input` is a whole command, or the session reads another line before it runs it:
+    /// for an open quote, construct or here-document, or a trailing line continuation.
+    fn completeness(&self, input: &str) -> Completeness {
         // Text nested too deeply to parse safely is complete: validation refuses it.
         if stateless::too_deep_to_parse(input) {
-            return false;
+            return Completeness::Complete;
         }
         match self.shell.parse_string(input) {
+            Err(brush_parser::ParseError::Tokenizing {
+                inner: brush_parser::TokenizerError::UnterminatedHereDocuments(documents),
+                ..
+            }) => match documents.first() {
+                Some(document) => {
+                    Completeness::HereDocument(HereDocumentBody::new(input, document))
+                }
+                None => Completeness::More,
+            },
             Err(brush_parser::ParseError::Tokenizing { inner, .. }) if inner.is_incomplete() => {
-                true
+                Completeness::More
             }
-            Err(brush_parser::ParseError::ParsingAtEndOfInput) => true,
-            Err(_) => false,
-            Ok(_) => self.ends_with_line_continuation(input),
+            Err(brush_parser::ParseError::ParsingAtEndOfInput) => Completeness::More,
+            Err(_) => Completeness::Complete,
+            Ok(_) if self.ends_with_line_continuation(input) => Completeness::More,
+            Ok(_) => Completeness::Complete,
         }
     }
 
@@ -176,9 +232,129 @@ impl Session {
     }
 }
 
+/// What the line reader still needs before it runs a command.
+enum Completeness {
+    Complete,
+    More,
+    /// The body of a here-document, up to its delimiter.
+    HereDocument(HereDocumentBody),
+}
+
+/// The body of a here-document that the line reader is in. It compares each line with the
+/// delimiter, as the tokenizer does, and parses the command again only once that line comes, so
+/// a long body is read in time that grows with its length.
+struct HereDocumentBody {
+    delimiter: String,
+    /// Whether leading tabs go, as with `<<-`.
+    strip_tabs: bool,
+    /// Whether a backslash-newline joins two lines, as in a document whose tag is not quoted.
+    joins_lines: bool,
+    /// The length of the command where the body begins.
+    start: usize,
+    /// The start of a line that a backslash-newline continues. Once it is longer than the
+    /// delimiter it is cut to the delimiter's length and ends with a NUL, which no delimiter
+    /// holds, so it never matches and no backslash of it joins the next line.
+    continued: Option<String>,
+}
+
+impl HereDocumentBody {
+    fn new(command: &str, document: &brush_parser::UnterminatedHereDocument) -> Self {
+        // The tokenizer reports the position after the tag; `<<-` comes before the tag.
+        let after_tag = command
+            .char_indices()
+            .nth(document.position.index)
+            .map_or(command.len(), |(index, _)| index);
+        let before_tag = &command[..after_tag];
+        let operator = before_tag
+            .rfind(document.tag.as_str())
+            .map_or(before_tag, |tag| &before_tag[..tag]);
+        Self {
+            delimiter: document.delimiter.clone(),
+            strip_tabs: operator.trim_end().ends_with("<<-"),
+            joins_lines: document.tag == document.delimiter,
+            start: command.len(),
+            continued: None,
+        }
+    }
+
+    /// Whether `line`, with its newline, ends the body.
+    fn ends_with(&mut self, line: &str) -> bool {
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let mut joined = match self.continued.take() {
+            Some(start) => start + text,
+            None if self.strip_tabs => text.trim_start_matches('\t').to_owned(),
+            None => text.to_owned(),
+        };
+        let continues = self.joins_lines
+            && line.ends_with('\n')
+            && joined.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1;
+        if continues {
+            joined.pop();
+            // A line longer than the delimiter never matches it, however it goes on.
+            if joined.len() > self.delimiter.len() {
+                joined.truncate(joined.floor_char_boundary(self.delimiter.len()));
+                joined.push('\0');
+            }
+            self.continued = Some(joined);
+            return false;
+        }
+        joined == self.delimiter
+    }
+}
+
+/// The next line of the session's input, with its newline, read in parts when it is longer than
+/// the input holds; `None` at the end of the input. A line longer than [`MAX_COMMAND_BYTES`] is
+/// read and dropped, and the flag says so. In its place comes what a here-document's reader
+/// needs of it: a NUL, which no delimiter holds, then a backslash if the line ends in an odd run
+/// of them, then its newline.
+async fn read_whole_line(input: &SessionInput) -> Option<(Vec<u8>, bool)> {
+    let mut line = input.read_line().await?;
+    // Once the line is cut: whether what was read of it ends in an odd run of backslashes.
+    let mut cut = None;
+    let mut ends = line.last() == Some(&b'\n');
+    while !ends {
+        let Some(part) = input.read_line().await else {
+            break;
+        };
+        ends = part.last() == Some(&b'\n');
+        cut = match cut {
+            None if line.len() + part.len() <= MAX_COMMAND_BYTES => {
+                line.extend(part);
+                None
+            }
+            None => Some(odd_backslashes(odd_backslashes(false, &line), &part)),
+            Some(odd) => Some(odd_backslashes(odd, &part)),
+        };
+    }
+    let Some(odd) = cut else {
+        return Some((line, false));
+    };
+    let mut stand_in = vec![0];
+    if odd {
+        stand_in.push(b'\\');
+    }
+    if ends {
+        stand_in.push(b'\n');
+    }
+    Some((stand_in, true))
+}
+
+/// Whether text ends in an odd run of backslashes once `part` follows it, given whether it did
+/// (`odd`). A newline that ends `part` does not count.
+fn odd_backslashes(odd: bool, part: &[u8]) -> bool {
+    let text = part.strip_suffix(b"\n").unwrap_or(part);
+    let run = text.iter().rev().take_while(|byte| **byte == b'\\').count();
+    if run == text.len() {
+        odd != (run % 2 == 1)
+    } else {
+        run % 2 == 1
+    }
+}
+
 /// `exit` in a session: the shell process itself writes `exit` on stderr as it exits, as an
 /// interactive bash does; a subshell, a substitution and a child shell (`bash -c`, which starts
-/// with the options of a shell that is not interactive) do not.
+/// with the options of a shell that is not interactive) do not. A failed write still exits, as
+/// in bash.
 fn exit(
     context: ExecutionContext<'_>,
     args: Vec<CommandArg>,
@@ -188,12 +364,12 @@ fn exit(
             #[cfg(target_arch = "wasm32")]
             {
                 use futures::io::AsyncWriteExt;
-                context.stderr().async_io().write_all(b"exit\n").await?;
+                let _ = context.stderr().async_io().write_all(b"exit\n").await;
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
                 use std::io::Write;
-                context.stderr().write_all(b"exit\n")?;
+                let _ = context.stderr().write_all(b"exit\n");
             }
         }
         (*EXIT)(context, args).await

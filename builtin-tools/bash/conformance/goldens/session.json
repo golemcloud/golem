@@ -1,5 +1,15 @@
 {
  "cases": {
+  "session: INT ends the command line, not the shell": {
+   "script": "eae616f4f8770ecf",
+   "status": 0,
+   "stderr": {
+    "text": "\nexit\n"
+   },
+   "stdout": {
+    "text": "next 130\ntrap 0\n"
+   }
+  },
   "session: a child shell, a subshell and a substitution exit without writing exit": {
    "script": "52b4ee735245e03c",
    "status": 0,
@@ -80,6 +90,46 @@
     "text": "line 2\nafter\n"
    }
   },
+  "session: a signal sent while the EXIT trap runs does not run it again": {
+   "script": "182d4aaf4510f336",
+   "status": 138,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": ""
+   }
+  },
+  "session: a signal that ends the shell ends the session": {
+   "script": "d69a18fdcee100d7",
+   "status": 129,
+   "stderr": {
+    "text": ""
+   },
+   "stdout": {
+    "text": "trap 0\n"
+   }
+  },
+  "session: a signal the shell ignores leaves it running (QUIT)": {
+   "script": "3133768be15015dd",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "same 0\nnext\ntrap 0\n"
+   }
+  },
+  "session: a signal the shell ignores leaves it running (TERM)": {
+   "script": "97519eb288d15035",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "same 0\nnext\ntrap 0\n"
+   }
+  },
   "session: a syntax error ends its line, not the session": {
    "script": "f20ab381e38b16d7",
    "status": 0,
@@ -98,6 +148,16 @@
    },
    "stdout": {
     "text": "after 1\nstatus 127\n"
+   }
+  },
+  "session: another signal that ends the shell ends the session (USR1)": {
+   "script": "58bcd063bc6a2f7f",
+   "status": 138,
+   "stderr": {
+    "text": ""
+   },
+   "stdout": {
+    "text": "trap 0\n"
    }
   },
   "session: comments and blank lines run nothing": {
@@ -140,6 +200,16 @@
     "text": "hi\ninto\nback\nread hi\nls: cannot access '/nosuch': No such file or directory\n"
    }
   },
+  "session: exit ends it also when it cannot write to stderr": {
+   "script": "2df2422027a3d330",
+   "status": 7,
+   "stderr": {
+    "text": ""
+   },
+   "stdout": {
+    "text": ""
+   }
+  },
   "session: exit ends it with its status and runs the EXIT trap": {
    "script": "a3790d8bd4aac468",
    "status": 3,
@@ -178,6 +248,26 @@
    },
    "stdout": {
     "text": "last\n"
+   }
+  },
+  "session: the line reader finds a delimiter after a long line that escaped backslashes continue": {
+   "script": "51c9098c70a0120a",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "x\\\nnext 2\n"
+   }
+  },
+  "session: the line reader finds the end of each here-document": {
+   "script": "df95781cef3be5b9",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "b1\nafter\nxEOF\nend\nquoted \\\nlast\n"
    }
   }
  },
