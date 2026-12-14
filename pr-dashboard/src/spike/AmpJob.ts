@@ -49,7 +49,7 @@ export class AmpJob extends Context.Service<AmpJob, {
     AmpJob,
     Effect.gen(function*() {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
-      const apiKey = yield* Config.Redacted("AMP_API_KEY")
+      const apiKey = yield* Config.Redacted("AMP_JOB_API_KEY")
       const model = yield* Config.String("AMP_JOB_MODEL").pipe(Config.withDefault("anthropic/claude-haiku-5-5"))
       const ampBin = join(dirname(createRequire(import.meta.url).resolve("@ampcode/cli/package.json")), "bin", "amp")
       const settingsFile = yield* Effect.promise(async () => {
