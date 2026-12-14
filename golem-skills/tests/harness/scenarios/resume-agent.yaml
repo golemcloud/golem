@@ -33,6 +33,22 @@ steps:
     expectedSkills:
       - "golem-resume-agent"
 
+  # An accepted resume of an idle agent writes a ResumeRequested entry.
+  - id: "verify-resume-in-oplog"
+    shell:
+      command: "golem"
+      args:
+        effect: ["agent", "oplog", "Counter(\"c1\")"]
+        rust: &oplog-counter-agent ["agent", "oplog", "CounterAgent(\"c1\")"]
+        ts: *oplog-counter-agent
+        scala: *oplog-counter-agent
+        moonbit: *oplog-counter-agent
+        go: *oplog-counter-agent
+      cwd: "test-app"
+    expect:
+      exit_code: 0
+      stdout_contains: "RESUME REQUESTED"
+
   - id: "verify-state-kept"
     invoke_json:
       agent:
