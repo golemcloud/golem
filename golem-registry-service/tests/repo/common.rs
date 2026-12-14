@@ -19474,3 +19474,49 @@ pub async fn test_card_token_keeps_typed_card_ids(deps: &Deps) {
         );
     }
 }
+
+pub async fn test_card_token_accepts_initial_cards_of_any_size(deps: &Deps) {
+    let service = card_token_service(card_token_repo(deps));
+    // Random text, so that no backend can compress it below its index entry limit.
+    let long = |prefix: &str| {
+        let mut text = prefix.to_string();
+        for _ in 0..250 {
+            text.push_str(&Uuid::new_v4().to_string());
+        }
+        text
+    };
+    let holder = Pair::new(long("https://login."), long(""));
+    let neighbour = Pair::new(holder.issuer.clone(), format!("{}-", holder.subject));
+    let declared_by = v2::TypeOrTool::Tool {
+        environment_id: EnvironmentId(Uuid::new_v4()),
+        tool_name: ToolName::try_from("pdf").unwrap(),
+    };
+    let initial = v2::CardId::Initial {
+        holder: holder.clone(),
+        declared_by: declared_by.clone(),
+    };
+    let other_initial = v2::CardId::Initial {
+        holder: neighbour,
+        declared_by,
+    };
+    let card = v2::Card {
+        id: initial.clone(),
+        ..token_card_v2()
+    };
+    let created = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        service.resolve(&created.value).await.unwrap().unwrap().card,
+        initial
+    );
+    assert_eq!(
+        service.list_by_card(&initial).await.unwrap(),
+        vec![created.metadata]
+    );
+    assert_eq!(
+        service.list_by_card(&other_initial).await.unwrap(),
+        Vec::new()
+    );
+}

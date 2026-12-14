@@ -28,6 +28,7 @@ use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{Pool, PoolApi};
 use golem_service_base::repo::{Blob, RepoError, RepoResult, ResultExt, SqlDateTime};
 use indoc::indoc;
+use sha2::{Digest, Sha256};
 use tracing::{Instrument, info_span};
 use uuid::Uuid;
 
@@ -132,6 +133,12 @@ impl TryFrom<TokenRow> for Token {
 
 fn timestamp(value: SqlDateTime) -> Timestamp {
     Timestamp::from(value.as_utc().as_millisecond() as u64)
+}
+
+/// The fixed-width index key of a card ID, whose text has no size limit: its SHA-256.
+fn card_key(card: &CardId) -> (Vec<u8>, String) {
+    let text = card.to_string();
+    (Sha256::digest(text.as_bytes()).to_vec(), text)
 }
 
 pub(crate) fn sql_date_time(timestamp: Timestamp) -> Result<SqlDateTime, anyhow::Error> {
@@ -241,18 +248,20 @@ impl CardTokenRepo for DbCardTokenRepo<PostgresPool> {
     async fn insert(&self, token: &Token) -> Result<(), CardTokenRepoError> {
         let expires_at = token.expires_at.map(sql_date_time).transpose()?;
         let revoked_at = token.revoked_at.map(sql_date_time).transpose()?;
+        let (card_key, card_id) = card_key(&token.card);
         self.with_rw("insert")
             .execute(
                 sqlx::query(indoc! { r#"
                     INSERT INTO card_tokens (
-                        token_id, value_hash, card_id, maker_issuer, maker_subject, expires_at,
-                        source_networks, session, revoked_at
+                        token_id, value_hash, card_key, card_id, maker_issuer, maker_subject,
+                        expires_at, source_networks, session, revoked_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                 "#})
                 .bind(token.id.0)
                 .bind(token.value_hash.as_slice())
-                .bind(token.card.to_string())
+                .bind(card_key)
+                .bind(card_id)
                 .bind(token.maker.as_ref().map(|maker| maker.issuer.as_str()))
                 .bind(token.maker.as_ref().map(|maker| maker.subject.as_str()))
                 .bind(expires_at)
@@ -298,6 +307,7 @@ impl CardTokenRepo for DbCardTokenRepo<PostgresPool> {
     }
 
     async fn list_by_card(&self, card: &CardId) -> RepoResult<Vec<CardTokenMetadata>> {
+        let (card_key, card_id) = card_key(card);
         let rows: Vec<MetadataRow> = self
             .with_ro("list_by_card")
             .fetch_all_as(
@@ -305,10 +315,11 @@ impl CardTokenRepo for DbCardTokenRepo<PostgresPool> {
                     SELECT token_id, card_id, maker_issuer, maker_subject, expires_at,
                            source_networks, session, revoked_at
                     FROM card_tokens
-                    WHERE card_id = $1
+                    WHERE card_key = $1 AND card_id = $2
                     ORDER BY token_id
                 "#})
-                .bind(card.to_string()),
+                .bind(card_key)
+                .bind(card_id),
             )
             .await?;
         rows.into_iter().map(CardTokenMetadata::try_from).collect()

@@ -351,6 +351,11 @@ async fn test_card_token_keeps_typed_card_ids(deps: &Deps) {
 }
 
 #[test]
+async fn test_card_token_accepts_initial_cards_of_any_size(deps: &Deps) {
+    crate::repo::common::test_card_token_accepts_initial_cards_of_any_size(deps).await;
+}
+
+#[test]
 async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(deps: &Deps) {
     crate::repo::common::test_card_store_accepts_holders_and_initial_cards_of_any_size(deps).await;
 }

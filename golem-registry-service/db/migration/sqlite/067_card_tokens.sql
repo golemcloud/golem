@@ -1,10 +1,12 @@
 -- Card tokens of the 2.0 card model. A row holds the SHA-256 hash of the token value, never the
 -- value. The card ID is the typed text form, because a token can present a card that has no
--- stored record. A revocation sets revoked_at and deletes nothing.
+-- stored record. A card ID has no size limit, so the index holds card_key, the SHA-256 of the card
+-- ID text, and every read also compares card_id. A revocation sets revoked_at and deletes nothing.
 CREATE TABLE card_tokens
 (
     token_id        UUID      NOT NULL,
     value_hash      BYTEA     NOT NULL,
+    card_key        BYTEA     NOT NULL,
     card_id         TEXT      NOT NULL,
     maker_issuer    TEXT,
     maker_subject   TEXT,
@@ -20,4 +22,4 @@ CREATE TABLE card_tokens
 );
 
 CREATE UNIQUE INDEX card_tokens_value_hash_uk ON card_tokens (value_hash);
-CREATE INDEX card_tokens_card_id_idx ON card_tokens (card_id);
+CREATE INDEX card_tokens_card_key_idx ON card_tokens (card_key);
