@@ -6160,8 +6160,9 @@ mod rejection_mapping_tests {
         Caller::try_from(caller).expect("executor rejects a malformed caller");
     }
 
-    /// An interrupt and a cancel carry their requester to the executor as the `caller`, and
-    /// the worker service's own work, which has no requester, sends none.
+    /// A simulated crash and a cancel carry their requester to the executor as the `caller`, and
+    /// the worker service's own work, which has no requester, sends none. An interrupt and a
+    /// simulated crash carry the expected fingerprint that they were given.
     #[test]
     #[test_r::timeout("30s")]
     async fn controls_reach_the_executor_call_of_their_kind_with_exactly_their_requester() {
@@ -6171,13 +6172,14 @@ mod rejection_mapping_tests {
         let cancels = executor.cancel_requests.clone();
         let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
         let requester = Caller::anonymous();
-        let fingerprint = || golem_common::model::AgentFingerprint(uuid::Uuid::new_v4());
+        let interrupted = golem_common::model::AgentFingerprint(uuid::Uuid::new_v4());
+        let crashed = golem_common::model::AgentFingerprint(uuid::Uuid::new_v4());
 
         client
             .interrupt(
                 &agent_id,
                 EnvironmentId::new(),
-                fingerprint(),
+                interrupted,
                 AuthCtx::system(),
             )
             .await
@@ -6186,7 +6188,7 @@ mod rejection_mapping_tests {
             .simulate_crash(
                 &agent_id,
                 EnvironmentId::new(),
-                fingerprint(),
+                crashed,
                 requester.clone(),
                 AuthCtx::system(),
             )
@@ -6209,7 +6211,24 @@ mod rejection_mapping_tests {
         let decoded = |caller: Option<golem_api_grpc::proto::golem::component::Caller>| {
             caller.map(|caller| Caller::try_from(caller).expect("a decodable caller"))
         };
-        assert_eq!(interrupts.lock().unwrap().len(), 1);
+        assert_eq!(
+            interrupts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.expected_fingerprint)
+                .collect::<Vec<_>>(),
+            vec![Some(interrupted.0.into())]
+        );
+        assert_eq!(
+            crashes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.expected_fingerprint)
+                .collect::<Vec<_>>(),
+            vec![Some(crashed.0.into())]
+        );
         assert_eq!(
             crashes
                 .lock()
