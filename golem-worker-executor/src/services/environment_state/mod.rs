@@ -22,15 +22,11 @@ use golem_common::model::agent_secret::{
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
-use golem_common::model::entity::FilesystemCapability;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::mcp_import::McpImportSource;
 use golem_common::model::retry_policy::NamedRetryPolicy;
-use golem_common::model::tool::{
-    CompiledToolBinding, ToolBindingOwner, ToolDeploymentState, ToolFilesystemAccess, ToolName,
-    ToolProvisionConfig, ToolRegistration,
-};
 pub use golem_common::model::tool::{ToolActivationSnapshot, ToolDispatchTarget};
+use golem_common::model::tool::{ToolBindingOwner, ToolDeploymentState, ToolName};
 use golem_common::schema::tool::DiscoveredTool;
 use golem_service_base::clients::registry::{RegistryService, RegistryServiceError};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -204,146 +200,25 @@ pub enum ToolActivationOutcome {
 }
 
 pub fn tool_activation_from_mcp(
-    mut source: McpImportSource,
+    source: McpImportSource,
     protocol_version: String,
     tool: golem_mcp_import::tool::ProjectedTool,
     deployment: &ToolDeploymentState,
     owner: &golem_service_base::model::component::Component,
     binding_owner: &ToolBindingOwner,
 ) -> Result<ToolActivationSnapshot, ToolDiscoveryError> {
-    use golem_common::model::entity::McpImportActivation;
-    use golem_common::model::mcp_import::mcp_import_bridge_source;
-    use golem_common::model::tool::{ConfigKeyScope, SecretKeyScope, TOOL_METADATA_WIT_VERSION};
-    let invalid = |details: String| ToolDiscoveryError::InconsistentSnapshot { details };
-    let tool_name = ToolName::try_from(
-        tool.definition
-            .name()
-            .ok_or_else(|| invalid("unnamed MCP projection".into()))?,
+    golem_service_base::model::mcp_import::tool_activation_from_mcp(
+        source,
+        protocol_version,
+        tool,
+        deployment,
+        owner,
+        binding_owner,
     )
-    .map_err(invalid)?;
-    let metadata_digest = tool
-        .digest
-        .parse()
-        .map_err(|error| invalid(format!("invalid MCP projection digest: {error}")))?;
-    let projected_tool = tool.to_json().map_err(|error| invalid(error.to_string()))?;
-    source.upstream_tool_name = tool.upstream_name;
-    let registered_tool = ToolRegistration {
-        deployment_revision: source.deployment_revision,
-        release_id: None,
-        definition: tool.definition,
-        provision: ToolProvisionConfig::default(),
-        component_bindings: BTreeMap::new(),
-        source: mcp_import_bridge_source(),
-        owner_account_id: owner.account_id,
-        owner_account_email: owner.account_email.clone(),
-        metadata_version: TOOL_METADATA_WIT_VERSION.into(),
-        metadata_digest,
-    };
-    let binding = CompiledToolBinding {
-        deployment_revision: source.deployment_revision,
-        release_id: None,
-        owner: binding_owner.clone(),
-        tool_name: tool_name.clone(),
-        version: registered_tool.definition.version.clone(),
-        metadata_version: registered_tool.metadata_version.clone(),
-        metadata_digest,
-        account_id: owner.account_id,
-        account_email: owner.account_email.clone(),
-        parameters: golem_common::model::json::NormalizedJsonValue::new(serde_json::json!({})),
-        config_keys_readable: ConfigKeyScope::Keys(BTreeSet::new()),
-        secret_keys_readable: SecretKeyScope::Keys(BTreeSet::new()),
-        secret_keys_revealable: SecretKeyScope::Keys(BTreeSet::new()),
-        filesystem_access: ToolFilesystemAccess::Denied,
-        source: mcp_import_bridge_source(),
-        shell: false,
-    };
-    let configuration = &deployment.tool_middleware_configuration;
-    let environment_binding = configuration.environment_bindings.get(&tool_name);
-    let owner_binding = match binding_owner {
-        ToolBindingOwner::AgentType { agent_type_name } => configuration
-            .agent_bindings
-            .get(agent_type_name)
-            .and_then(|bindings| bindings.get(&tool_name)),
-        ToolBindingOwner::ComponentBaseline { .. } => None,
-    };
-    let (config, readable, revealable) = mcp_binding_scopes(environment_binding, owner_binding);
-    let mut binding = binding;
-    binding.config_keys_readable = config;
-    binding.secret_keys_readable = readable;
-    binding.secret_keys_revealable = revealable;
-    let compiled = golem_common::model::tool_middleware::compile::compile_tool_middleware_chain(
-        deployment.deployment_revision,
-        &registered_tool.definition,
-        &binding,
-        &deployment
-            .registered_tool_middlewares
-            .values()
-            .cloned()
-            .collect::<Vec<_>>(),
-        &configuration.universal,
-        environment_binding,
-        owner_binding,
-        configuration.compatibility_mode,
-    );
-    if !compiled.errors.is_empty() {
-        return Err(invalid(format!(
-            "middleware for dynamic tool '{tool_name}' is incompatible: {}",
-            compiled
-                .errors
-                .iter()
-                .map(|diagnostic| diagnostic.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; ")
-        )));
-    }
-    Ok(ToolActivationSnapshot {
-        registered_tool,
-        binding,
-        middleware_chain: compiled.chains.into_iter().next(),
-        filesystem: FilesystemCapability::Incapable,
-        mcp_import: Some(Box::new(McpImportActivation {
-            source,
-            protocol_version,
-            projected_tool,
-        })),
-    })
+    .map_err(|details| ToolDiscoveryError::InconsistentSnapshot { details })
 }
 
-pub(crate) fn mcp_binding_scopes(
-    environment: Option<&golem_common::model::tool::ToolBindingInput>,
-    agent: Option<&golem_common::model::tool::ToolBindingInput>,
-) -> (
-    golem_common::model::tool::ConfigKeyScope,
-    golem_common::model::tool::SecretKeyScope,
-    golem_common::model::tool::SecretKeyScope,
-) {
-    use golem_common::model::tool::{ConfigKeyScope, SecretKeyScope};
-    let (config, readable, revealable) = match (environment, agent) {
-        (None, None) => (
-            ConfigKeyScope::Keys(BTreeSet::new()),
-            SecretKeyScope::Keys(BTreeSet::new()),
-            SecretKeyScope::Keys(BTreeSet::new()),
-        ),
-        (Some(binding), None) | (None, Some(binding)) => (
-            binding.config_keys_readable.clone(),
-            binding.secret_keys_readable.clone(),
-            binding.secret_keys_revealable.clone(),
-        ),
-        (Some(environment), Some(agent)) => (
-            environment
-                .config_keys_readable
-                .intersection(&agent.config_keys_readable),
-            environment
-                .secret_keys_readable
-                .intersection(&agent.secret_keys_readable),
-            environment
-                .secret_keys_revealable
-                .intersection(&agent.secret_keys_revealable),
-        ),
-    };
-    let revealable = revealable.intersection(&readable);
-    (config, readable, revealable)
-}
+pub use golem_service_base::model::mcp_import::mcp_binding_scopes;
 
 pub fn get_tool_activation_from_deployment(
     deployment: Option<&ToolDeploymentState>,
@@ -622,6 +497,74 @@ pub trait EnvironmentStateService: Send + Sync {
         ))
     }
 
+    async fn resolve_tool_type_id(
+        &self,
+        _environment_id: EnvironmentId,
+        _name: &ToolName,
+    ) -> Result<Option<golem_common::model::type_id::TypeId>, ToolDiscoveryError> {
+        Err(ToolDiscoveryError::InconsistentSnapshot {
+            details: "tool type ID resolution is unavailable".into(),
+        })
+    }
+
+    /// Resolves a new standalone owner's activation. Existing owners use their Create pin.
+    async fn resolve_fresh_tool_activation(
+        &self,
+        deployment: &ToolDeploymentState,
+        component: &golem_service_base::model::component::Component,
+        name: &ToolName,
+        auth: &AuthCtx,
+    ) -> Result<(golem_common::model::type_id::TypeId, ToolActivationOutcome), ToolDiscoveryError>
+    {
+        let owner = ToolBindingOwner::ComponentBaseline {
+            component_id: component.id,
+        };
+        let fixed = get_tool_activation_from_deployment(Some(deployment), &owner, name)?;
+        if let Some(registered) = deployment.registered_tools.get(name) {
+            return Ok((registered.type_id, fixed));
+        }
+        for index in 0..deployment.mcp_imports.len() {
+            let source = McpImportSource {
+                environment_id: component.environment_id,
+                deployment_revision: deployment.deployment_revision,
+                import_index: index.try_into().map_err(|_| {
+                    ToolDiscoveryError::InconsistentSnapshot {
+                        details: "too many MCP imports".into(),
+                    }
+                })?,
+                upstream_tool_name: String::new(),
+            };
+            let observation = self
+                .resolve_mcp_import(&source, auth, false)
+                .await
+                .map_err(ToolDiscoveryError::Mcp)?;
+            if let Some(tool) = observation
+                .tools
+                .into_iter()
+                .find(|tool| tool.definition.name() == Some(name.as_str()))
+            {
+                let activation = tool_activation_from_mcp(
+                    source,
+                    observation.protocol_version,
+                    tool,
+                    deployment,
+                    component,
+                    &owner,
+                )?;
+                let type_id = self
+                    .resolve_tool_type_id(component.environment_id, name)
+                    .await?
+                    .ok_or_else(|| ToolDiscoveryError::InconsistentSnapshot {
+                        details: format!("dynamic tool '{name}' has no registered type ID"),
+                    })?;
+                return Ok((type_id, ToolActivationOutcome::Ready(Box::new(activation))));
+            }
+        }
+        Err(ToolDiscoveryError::InconsistentSnapshot {
+            details: format!("tool '{name}' is not registered"),
+        })
+    }
+
     async fn get_mcp_runtime_credential(
         &self,
         _source: &McpImportSource,
@@ -784,6 +727,17 @@ impl GrpcEnvironmentStateService {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl EnvironmentStateService for GrpcEnvironmentStateService {
+    async fn resolve_tool_type_id(
+        &self,
+        environment_id: EnvironmentId,
+        name: &ToolName,
+    ) -> Result<Option<golem_common::model::type_id::TypeId>, ToolDiscoveryError> {
+        self.client
+            .resolve_tool_type_id(environment_id, name)
+            .await
+            .map_err(ToolDiscoveryError::Mcp)
+    }
+
     async fn get_environment_owner(
         &self,
         environment_id: EnvironmentId,

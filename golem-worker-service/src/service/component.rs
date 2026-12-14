@@ -19,10 +19,13 @@ use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, 
 use golem_common::model::component::ComponentId;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::mcp_import::McpImportSource;
 use golem_common::model::tool::ToolDeploymentState;
 use golem_common::{SafeDisplay, error_forwarding};
 use golem_service_base::clients::registry::{RegistryService, RegistryServiceError};
+use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::component::Component;
+use golem_service_base::model::mcp_import::McpImportObservation;
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -91,6 +94,16 @@ pub trait ComponentService: Send + Sync {
         Err(ComponentServiceError::InternalError(anyhow!(
             "tool deployment metadata is not supported by this component service"
         )))
+    }
+
+    async fn resolve_mcp_import(
+        &self,
+        _source: &McpImportSource,
+        _auth: &AuthCtx,
+    ) -> Result<McpImportObservation, RegistryServiceError> {
+        Err(RegistryServiceError::internal_client_error(
+            "MCP imports are not supported by this component service",
+        ))
     }
 }
 
@@ -393,6 +406,14 @@ impl ComponentService for RemoteComponentService {
                 ))
             })?;
         Ok(current.value.clone())
+    }
+
+    async fn resolve_mcp_import(
+        &self,
+        source: &McpImportSource,
+        auth: &AuthCtx,
+    ) -> Result<McpImportObservation, RegistryServiceError> {
+        self.client.resolve_mcp_import(source, auth, false).await
     }
 }
 

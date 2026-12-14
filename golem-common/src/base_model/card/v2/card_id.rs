@@ -42,6 +42,12 @@ pub enum CardId {
         fingerprint: AgentFingerprint,
         entry: OplogIndex,
     },
+    /// The child that attaching a card installs in an invocation wallet. Its record is the
+    /// invocation's acceptance record.
+    Lent {
+        invocation: InvocationRef,
+        ordinal: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -63,6 +69,7 @@ impl CardId {
             Self::Creation { .. } => 1,
             Self::Initial { .. } => 2,
             Self::Narrowing { .. } => 3,
+            Self::Lent { .. } => 4,
         }
     }
 
@@ -82,28 +89,7 @@ impl CardId {
                     }
                     EntityRef::Invocation(invocation) => {
                         out.push(1);
-                        match invocation {
-                            InvocationRef::Agent {
-                                agent_id,
-                                fingerprint,
-                                invocation_id,
-                            } => {
-                                out.push(0);
-                                out.extend(agent_id.as_uuid().as_bytes());
-                                out.extend(fingerprint.0.as_bytes());
-                                out.extend(invocation_id.0.as_bytes());
-                            }
-                            InvocationRef::Tool {
-                                environment_id,
-                                tool_name,
-                                invocation_id,
-                            } => {
-                                out.push(1);
-                                out.extend(environment_id.0.as_bytes());
-                                write_text(&mut out, tool_name.as_str());
-                                out.extend(invocation_id.0.as_bytes());
-                            }
-                        }
+                        write_invocation(&mut out, invocation);
                     }
                     EntityRef::Promise(id) => {
                         out.push(2);
@@ -162,17 +148,49 @@ impl CardId {
                 out.extend(fingerprint.0.as_bytes());
                 out.extend(entry.as_u64().to_be_bytes());
             }
+            Self::Lent {
+                invocation,
+                ordinal,
+            } => {
+                write_invocation(&mut out, invocation);
+                out.extend(ordinal.to_be_bytes());
+            }
         }
         out
     }
 }
 
 /// The text prefix of each kind, indexed by the kind byte.
-const PREFIXES: [&str; 4] = ["card_s_", "card_c_", "card_i_", "card_n_"];
+const PREFIXES: [&str; 5] = ["card_s_", "card_c_", "card_i_", "card_n_", "card_l_"];
 
 fn write_text(out: &mut Vec<u8>, text: &str) {
     out.extend((text.len() as u64).to_be_bytes());
     out.extend(text.as_bytes());
+}
+
+fn write_invocation(out: &mut Vec<u8>, invocation: &InvocationRef) {
+    match invocation {
+        InvocationRef::Agent {
+            agent_id,
+            fingerprint,
+            invocation_id,
+        } => {
+            out.push(0);
+            out.extend(agent_id.as_uuid().as_bytes());
+            out.extend(fingerprint.0.as_bytes());
+            out.extend(invocation_id.0.as_bytes());
+        }
+        InvocationRef::Tool {
+            environment_id,
+            tool_name,
+            invocation_id,
+        } => {
+            out.push(1);
+            out.extend(environment_id.0.as_bytes());
+            write_text(out, tool_name.as_str());
+            out.extend(invocation_id.0.as_bytes());
+        }
+    }
 }
 
 impl Display for CardId {
@@ -218,19 +236,7 @@ impl FromStr for CardId {
                         agent_id: input.agent()?,
                         fingerprint: AgentFingerprint(input.uuid()?),
                     },
-                    1 => EntityRef::Invocation(match input.array::<1>()?[0] {
-                        0 => InvocationRef::Agent {
-                            agent_id: input.agent()?,
-                            fingerprint: AgentFingerprint(input.uuid()?),
-                            invocation_id: InvocationId(input.uuid()?),
-                        },
-                        1 => InvocationRef::Tool {
-                            environment_id: EnvironmentId(input.uuid()?),
-                            tool_name: input.tool_name()?,
-                            invocation_id: InvocationId(input.uuid()?),
-                        },
-                        _ => return Err(CardIdError::Payload),
-                    }),
+                    1 => EntityRef::Invocation(input.invocation()?),
                     tag @ 2..=6 => {
                         let id = EntityIdText(input.text()?);
                         match tag {
@@ -270,6 +276,10 @@ impl FromStr for CardId {
                 agent_id: input.agent()?,
                 fingerprint: AgentFingerprint(input.uuid()?),
                 entry: OplogIndex::from_u64(u64::from_be_bytes(input.array()?)),
+            },
+            4 => Self::Lent {
+                invocation: input.invocation()?,
+                ordinal: u32::from_be_bytes(input.array()?),
             },
             _ => return Err(CardIdError::Payload),
         };
@@ -312,6 +322,21 @@ impl<'a> IdReader<'a> {
             .as_str()
             .try_into()
             .map_err(|_| CardIdError::Payload)
+    }
+    fn invocation(&mut self) -> Result<InvocationRef, CardIdError> {
+        Ok(match self.array::<1>()?[0] {
+            0 => InvocationRef::Agent {
+                agent_id: self.agent()?,
+                fingerprint: AgentFingerprint(self.uuid()?),
+                invocation_id: InvocationId(self.uuid()?),
+            },
+            1 => InvocationRef::Tool {
+                environment_id: EnvironmentId(self.uuid()?),
+                tool_name: self.tool_name()?,
+                invocation_id: InvocationId(self.uuid()?),
+            },
+            _ => return Err(CardIdError::Payload),
+        })
     }
 }
 

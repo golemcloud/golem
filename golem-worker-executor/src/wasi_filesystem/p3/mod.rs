@@ -32,23 +32,26 @@ use crate::durable_host::p3::{
 use crate::durable_host::tail_work::TailActivity;
 use crate::durable_host::with_import_access;
 use crate::durable_host::{
-    CallReplayOutcome, DurabilityHost, DurableCallSession, EffectHistory, EffectRelease,
-    FilesystemDelivery, FilesystemOrder, LiveAuthorizationPermit, NotCancellable,
-    TerminalCallError,
+    DurabilityHost, DurableCallSession, EffectHistory, EffectRelease, FilesystemDelivery,
+    FilesystemOrder, LiveAuthorizationPermit, NotCancellable, TerminalCallError,
 };
+#[cfg(test)]
+use crate::services::agent_filesystem::File as AgentFile;
 use crate::services::agent_filesystem::{
     self as agent_filesystem, AttributeChanges, Attributes as AgentAttributes,
-    Error as AgentFilesystemError, File as AgentFile, FilesystemGenerationHandle,
-    FilesystemStorageError, NamespaceEdit, NewObject, ObjectKind, OpenNode, PathTarget,
-    SymlinkTarget, Target as AgentTarget, TimeChange, TimeChanges, WritePlacement, WriteResult,
+    Error as AgentFilesystemError, FilesystemGenerationHandle, FilesystemStorageError,
+    NamespaceEdit, NewObject, ObjectKind, OpenNode, PathTarget, SymlinkTarget,
+    Target as AgentTarget, TimeChange, TimeChanges, WritePlacement, WriteResult,
 };
+#[cfg(test)]
+use crate::wasi_filesystem::route_agent_write;
 use crate::wasi_filesystem::{
     AgentDescriptor, AgentOpenRequest, AgentOpenRouteError, FilesystemInterruptSignal,
     advance_write_placement, agent_descriptor_guest_path, calculate_metadata_hash_parts,
     delete_agent_descriptor, filesystem_permission_targets, flush_level, get_agent_descriptor,
     observe_filesystem_operation, permission_check_request, push_agent_descriptor,
     resize_attribute_changes, route_agent_flush, route_agent_namespace_edit, route_agent_open,
-    route_agent_set_attributes, route_agent_write, run_agent_filesystem_call,
+    route_agent_set_attributes, run_agent_filesystem_call,
 };
 use crate::workerctx::WorkerCtx;
 use bytes::{Bytes, BytesMut};
@@ -85,12 +88,12 @@ mod stat;
 mod translate;
 mod write;
 
-use access::*;
-use read::*;
+pub use access::*;
+pub use read::*;
 pub(crate) use routes::*;
 use stat::*;
 use translate::*;
-use write::*;
+pub use write::*;
 
 /// Registers the WASI P3 filesystem types and preopens host interfaces.
 /// P3 accessors route descriptor ownership through `DurableP3` and the shared agent-filesystem table.
@@ -864,18 +867,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         flags: types::DescriptorFlags,
     ) -> FilesystemResult<Resource<Descriptor>> {
         let guest_path = descriptor_guest_path_from_accessor::<Ctx, U>(accessor, &fd, &path)?;
-        let mut permissions = Vec::new();
-        if flags.contains(types::DescriptorFlags::READ) {
-            permissions.push((FilesystemVerb::Read, guest_path.clone()));
-        }
-        if flags.contains(types::DescriptorFlags::WRITE)
-            || open_flags.intersects(types::OpenFlags::CREATE | types::OpenFlags::TRUNCATE)
-        {
-            permissions.push((FilesystemVerb::Write, guest_path.clone()));
-        }
-        if open_flags.contains(types::OpenFlags::DIRECTORY) {
-            permissions.push((FilesystemVerb::List, guest_path));
-        }
+        let permissions =
+            p3_agent_open_request(path_flags, open_flags, flags).permissions(guest_path);
         let (opened, descriptor_path) = run_ordered_effect(accessor, &permissions, || {
             accessor.with(|mut access| {
                 observe_function_call_store::<Ctx, U>(

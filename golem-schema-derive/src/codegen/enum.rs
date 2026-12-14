@@ -80,12 +80,7 @@ pub fn expand_enum_into_schema(
         }
     }
 
-    // A Rust enum whose variants are all unit cases maps to a schema `enum`
-    // (matching WIT `enum`) instead of a `variant`.
-    let all_unit = !variants.is_empty()
-        && variants
-            .iter()
-            .all(|v| matches!(v.payload, PayloadShape::Unit));
+    let all_unit = type_attrs.emits_enum(data)?;
 
     let body_expr: TokenStream = if all_unit {
         let case_names: Vec<&LitStr> = variants.iter().map(|v| &v.case_name_lit).collect();
@@ -175,12 +170,7 @@ pub fn expand_enum_from_schema(
 
     let case_count = variants.len() as u32;
 
-    // A Rust enum whose variants are all unit cases decodes from a schema
-    // `enum` value (matching the `IntoSchema` side).
-    let all_unit = !variants.is_empty()
-        && variants
-            .iter()
-            .all(|v| matches!(v.payload, PayloadShape::Unit));
+    let all_unit = type_attrs.emits_enum(data)?;
 
     if all_unit {
         let arms: Vec<TokenStream> = variants

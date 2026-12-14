@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod debug_render;
+mod fixture_config;
 pub mod invocation_error;
 pub mod invocation_session;
 pub mod output_ledger;
@@ -49,6 +50,7 @@ use golem_common::model::component::{
     ComponentRevision, ComponentUpdate, PluginComponentSource, PluginGrantSource,
     PluginInstallation, PluginInstallationSource, PluginPriority,
 };
+use golem_common::model::filesystem::FileReadSource;
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaValue, TypedSchemaValue, try_into_typed_schema_value,
 };
@@ -272,7 +274,6 @@ pub fn component_update(current_revision: ComponentRevision) -> ComponentUpdate 
     ComponentUpdate {
         current_revision,
         package_metadata: None,
-        config_schema: None,
         component_provision_config: None,
         agent_types: None,
         agent_type_provision_config_updates: None,
@@ -487,7 +488,7 @@ pub trait TestDsl {
         environment_id: &EnvironmentId,
         precompiled: &PrecompiledComponent,
     ) -> StoreComponentBuilder<'_, Self> {
-        StoreComponentBuilder::new(self, *environment_id, precompiled.wasm_name.clone())
+        self.component(environment_id, &precompiled.wasm_name)
             .name(&precompiled.package_name)
     }
 
@@ -1249,14 +1250,41 @@ pub trait TestDsl {
         idempotency_key: &golem_common::model::InvocationId,
     ) -> anyhow::Result<bool>;
 
+    /// Lists the node at `path` of the agent and gives where the listing found the files. Without
+    /// `latest`, an unloaded or failed agent lists its newest filesystem snapshot; with `latest`,
+    /// an agent that can run is loaded and lists its live files.
+    async fn list_files(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)>;
+
     async fn get_file_system_node(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Vec<AgentFileSystemNode>>;
+    ) -> anyhow::Result<Vec<AgentFileSystemNode>> {
+        Ok(self.list_files(agent_id, path, false).await?.1)
+    }
 
-    async fn get_file_contents(&self, agent_id: &OwnedAgentId, path: &str)
-    -> anyhow::Result<Bytes>;
+    /// Reads the file at `path` of the agent and gives where the read found it. Without `latest`,
+    /// an unloaded or failed agent gives the file of its newest filesystem snapshot; with
+    /// `latest`, an agent that can run is loaded and gives its live file.
+    async fn read_file(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Bytes)>;
+
+    async fn get_file_contents(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+    ) -> anyhow::Result<Bytes> {
+        Ok(self.read_file(agent_id, path, false).await?.1)
+    }
 
     /// Forks the agent at `oplog_index` into a new agent of the same type and environment.
     /// Golem issues the ID of the new agent.
@@ -1265,6 +1293,18 @@ pub trait TestDsl {
         source_agent_id: &OwnedAgentId,
         oplog_index: OplogIndex,
     ) -> anyhow::Result<OwnedAgentId>;
+
+    /// Forks the agent at `oplog_index` into a new never-live sandbox fork. Only the executor
+    /// test DSL can request the mark; the public fork API does not carry it yet.
+    async fn fork_worker_never_live(
+        &self,
+        _source_agent_id: &OwnedAgentId,
+        _oplog_index: OplogIndex,
+    ) -> anyhow::Result<OwnedAgentId> {
+        Err(anyhow::anyhow!(
+            "never-live forks are only available through the executor test DSL"
+        ))
+    }
 }
 
 #[async_trait]
@@ -1354,6 +1394,12 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
     /// Set the name of the component.
     pub fn name(mut self, name: &str) -> Self {
         self.name = name.to_string();
+        self
+    }
+
+    /// Upload another WASM file (without its extension) with this fixture's configuration.
+    pub fn wasm_name(mut self, wasm_name: &str) -> Self {
+        self.wasm_name = wasm_name.to_string();
         self
     }
 
@@ -1482,13 +1528,26 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
 
     pub fn with_agent_config(mut self, agent_type: &str, config: Vec<AgentConfigEntryDto>) -> Self {
         let entry = self.provision_config_entry_mut(agent_type);
-        entry.config = config;
+        entry.config = config
+            .into_iter()
+            .map(|value| golem_common::model::component::ConfigBindingDto {
+                path: value.path,
+                value: value.value,
+                origins: None,
+            })
+            .collect();
         self
     }
 
     pub fn add_agent_config(mut self, agent_type: &str, config_entry: AgentConfigEntryDto) -> Self {
         let entry = self.provision_config_entry_mut(agent_type);
-        entry.config.push(config_entry);
+        entry
+            .config
+            .push(golem_common::model::component::ConfigBindingDto {
+                path: config_entry.path,
+                value: config_entry.value,
+                origins: None,
+            });
         self
     }
 
@@ -1928,6 +1987,8 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
             "Failed to get current version of component: {:?}: {}",
             component_id, reason
         ),
+        error @ (WorkerExecutorError::AgentNeverLive { .. }
+        | WorkerExecutorError::NeverLiveEffectRefused { .. }) => error.to_string(),
         WorkerExecutorError::PromiseNotFound { promise_id } => {
             format!("Promise not found: {:?}", promise_id)
         }

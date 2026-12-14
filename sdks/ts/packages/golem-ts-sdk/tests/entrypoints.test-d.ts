@@ -23,10 +23,11 @@ import {
   Uuid,
   defineAgentClient,
   method,
+  s,
 } from '../dist/index.mjs';
 import { getAgentType } from '../dist/reflection.mjs';
 import { z } from 'zod';
-import { v } from '../dist/schema.mjs';
+import { v, type StandardSchemaV1 } from '../dist/schema.mjs';
 import * as durableStreams from 'golem:agent/durable-streams@2.0.0';
 import * as agentHost from 'golem:agent/host@2.0.0';
 
@@ -141,3 +142,37 @@ defineAgentClient({ mode: 'ephemeral', methods: definition.methods });
 defineAgentClient({ name: 'NamedContract', methods: definition.methods });
 // @ts-expect-error method-only clients cannot declare a name or lifecycle mode
 defineAgentClient({ name: 'NamedContract', mode: 'durable', methods: definition.methods });
+
+const delivery = s.variant({ disabled: undefined, retry: s.u32() });
+type Delivery = StandardSchemaV1.InferOutput<typeof delivery>;
+({ tag: 'disabled' }) satisfies Delivery;
+({ tag: 'retry', val: 7 }) satisfies Delivery;
+// @ts-expect-error a payload case requires its value
+({ tag: 'retry' }) satisfies Delivery;
+// @ts-expect-error a payloadless case has no value
+({ tag: 'disabled', val: 7 }) satisfies Delivery;
+// @ts-expect-error case names stay literal
+({ tag: 'unknown' }) satisfies Delivery;
+
+const mode = s.enum(['disabled', 'enabled']);
+'enabled' satisfies StandardSchemaV1.InferOutput<typeof mode>;
+// @ts-expect-error Enum names stay literal
+'unknown' satisfies StandardSchemaV1.InferOutput<typeof mode>;
+
+const pair = s.tuple([s.u32(), z.string()]);
+[7, 'retained'] satisfies StandardSchemaV1.InferOutput<typeof pair>;
+// @ts-expect-error tuple slots retain their individual types
+['retained', 7] satisfies StandardSchemaV1.InferOutput<typeof pair>;
+
+const routed = s.union([
+  {
+    tag: 'mail',
+    schema: s.record({ address: z.string() }),
+    discriminator: { tag: 'field-equals', val: { fieldName: 'address' } },
+  },
+  { tag: 'queue', schema: z.string(), discriminator: { tag: 'prefix', val: 'queue:' } },
+]);
+({ address: 'ops@example.test' }) satisfies StandardSchemaV1.InferOutput<typeof routed>;
+'queue:jobs' satisfies StandardSchemaV1.InferOutput<typeof routed>;
+// @ts-expect-error explicit Unions retain branch body types
+7 satisfies StandardSchemaV1.InferOutput<typeof routed>;

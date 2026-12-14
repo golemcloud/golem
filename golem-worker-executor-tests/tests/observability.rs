@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::Tracing;
+use crate::tool_streaming::standalone_fixture::{StandaloneFixture, StandaloneSetup};
 use axum::routing::post;
 use axum::{Json, Router};
 use golem_common::model::agent::{ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget};
@@ -20,11 +21,13 @@ use golem_common::model::caller::{ClaimVisibility, PublicCaller};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
 use golem_common::model::oplog::{
-    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-    PublicSpanOutcome,
+    OplogIndex, PublicAgentInvocation, PublicAttributeValue, PublicOplogEntry,
+    PublicOplogEntryWithIndex, PublicSpanData, PublicSpanOutcome,
 };
+use golem_common::model::tool::ToolName;
 use golem_common::model::{
-    AgentStatus, IdempotencyKey, InterruptKind, OwnedAgentId, PromiseId, Timestamp,
+    AgentId, AgentStatus, IdempotencyKey, InterruptKind, InvocationOwner, OwnedAgentId,
+    OwnedInvocationId, PromiseId, Timestamp,
 };
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::debug_render::debug_render_oplog_entry;
@@ -57,6 +60,14 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("tool_streaming_rust_provider")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("tool_streaming_rust_caller")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
@@ -176,6 +187,176 @@ async fn get_oplog_1(
         invoke_count >= 3,
         "Expected at least 3 AgentInvocationStarted entries with AgentMethodInvocation, got {invoke_count}"
     );
+
+    Ok(())
+}
+
+/// The attributes of the span that the executor opens for an invocation, as the invocation start
+/// records it and the `otlp-exporter` plugin exports it.
+fn invocation_span_attributes(
+    invocation_context: &[Vec<PublicSpanData>],
+) -> HashMap<String, String> {
+    let attributes = |span: &PublicSpanData| match span {
+        PublicSpanData::LocalSpan(span) => span
+            .attributes
+            .iter()
+            .map(|attribute| {
+                let PublicAttributeValue::String(value) = &attribute.value;
+                (attribute.key.clone(), value.value.clone())
+            })
+            .collect::<HashMap<_, _>>(),
+        PublicSpanData::ExternalSpan(_) => HashMap::new(),
+    };
+    let mut spans = invocation_context
+        .iter()
+        .flatten()
+        .map(attributes)
+        .filter(|attributes| {
+            attributes.get("name").map(String::as_str) == Some("invoke-exported-function")
+        });
+    let span = spans.next().expect("the invocation's span");
+    assert!(spans.next().is_none(), "one span per invocation");
+    span
+}
+
+/// An exported span of an agent invocation carries an ID that `golem invocation get` accepts: it
+/// parses as `<agent ID>.<UUID>`, and the agent it names finds the invocation by the UUID.
+#[test]
+#[tracing::instrument]
+async fn agent_invocation_span_leads_to_the_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
+    let agent = agent_key!("GolemHostApi", "invocation-span");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "generate_idempotency_keys",
+            data_value!(),
+        )
+        .await?;
+
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let method = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                invocation: PublicAgentInvocation::AgentMethodInvocation(method),
+                ..
+            }) => Some(method),
+            _ => None,
+        })
+        .expect("the method's invocation start");
+    let attributes = invocation_span_attributes(&method.invocation_context);
+    let reference = attributes
+        .get("golem.invocation.id")
+        .expect("the span carries the invocation ID")
+        .parse::<OwnedInvocationId>()
+        .map_err(anyhow::Error::msg)?;
+
+    assert_eq!(
+        reference,
+        OwnedInvocationId::new(worker_id.agent_id, method.invocation_id),
+        "the ID names the agent and the invocation"
+    );
+    assert_eq!(
+        attributes.get("golem.agent.id"),
+        Some(&worker_id.agent_id.to_string()),
+        "the span carries the target reference"
+    );
+    let InvocationOwner::Agent(owner) = reference.owner() else {
+        panic!("an agent invocation is owned by its agent: {reference}");
+    };
+    let found = executor
+        .get_invocation(owner, worker_id.environment_id, reference.id())
+        .await?
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?
+        .expect("the agent the ID names finds the invocation");
+    assert_eq!(
+        found.operation.as_deref(),
+        Some("generate_idempotency_keys")
+    );
+
+    Ok(())
+}
+
+/// An exported span of a standalone tool invocation carries an ID that `golem invocation get`
+/// accepts: it parses as `<tool name>.<UUID>`, and the owner that the tool name and the UUID
+/// address finds the invocation.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_tool_invocation_span_leads_to_the_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let StandaloneSetup { fixture, executor } =
+        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let call = fixture.call(&executor, &IdempotencyKey::fresh().value, "native-order")?;
+
+    call.result(&executor).await?;
+
+    let oplog = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    let tool = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                invocation: PublicAgentInvocation::ExternalTool(tool),
+                ..
+            }) => Some(tool),
+            _ => None,
+        })
+        .expect("the tool's invocation start");
+    let attributes = invocation_span_attributes(&tool.invocation_context);
+    let reference = attributes
+        .get("golem.invocation.id")
+        .expect("the span carries the invocation ID")
+        .parse::<OwnedInvocationId>()
+        .map_err(anyhow::Error::msg)?;
+
+    let tool_name = ToolName::try_from("streaming").map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        reference,
+        OwnedInvocationId::new(InvocationOwner::Tool(tool_name.clone()), call.invocation_id),
+        "the ID names the tool and the invocation"
+    );
+    assert_eq!(
+        attributes.get("golem.tool.name"),
+        Some(&tool_name.to_string()),
+        "the span carries the target reference"
+    );
+    assert_eq!(
+        attributes.get("golem.agent.id"),
+        None,
+        "the owner's agent ID is not the target of a standalone tool invocation"
+    );
+    let InvocationOwner::Tool(name) = reference.owner() else {
+        panic!("a standalone tool invocation is owned by its tool: {reference}");
+    };
+    let owner = AgentId::standalone_tool_invocation(
+        call.owned.environment_id,
+        fixture.tools.deployment.registered_tools[name].type_id,
+        reference.id(),
+    );
+    let found = executor
+        .get_invocation(&owner, call.owned.environment_id, reference.id())
+        .await?
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?
+        .expect("the owner the ID addresses finds the invocation");
+    assert_eq!(found.operation.as_deref(), Some("tool:streaming/no-stream"));
 
     Ok(())
 }

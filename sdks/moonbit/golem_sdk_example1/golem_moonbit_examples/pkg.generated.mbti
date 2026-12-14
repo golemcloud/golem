@@ -282,6 +282,7 @@ pub impl @tool-core.ToolErrorSchema for CanonicalStashError
 type ConfiguredAgent
 pub fn ConfiguredAgent::get_request_count(Self) -> UInt64
 pub fn ConfiguredAgent::handle_request(Self) -> Unit
+pub fn ConfiguredAgent::settings(Self) -> String
 
 pub(all) struct ConfiguredAgentClient {
   client : @rpc.AgentClient
@@ -294,15 +295,19 @@ pub fn ConfiguredAgentClient::get_by_id(@schema.AgentId) -> Self raise @host.Rpc
 pub fn ConfiguredAgentClient::get_get_request_count_invocation(@rpc.InvocationId) -> @rpc.Invocation[UInt64]
 pub fn ConfiguredAgentClient::get_handle_request_invocation(@rpc.InvocationId) -> @rpc.Invocation[Unit]
 pub async fn ConfiguredAgentClient::get_request_count(Self, scope_card? : @permissions.ScopeCard) -> UInt64
+pub fn ConfiguredAgentClient::get_settings_invocation(@rpc.InvocationId) -> @rpc.Invocation[String]
 pub async fn ConfiguredAgentClient::handle_request(Self, scope_card? : @permissions.ScopeCard) -> Unit
 pub async fn ConfiguredAgentClient::schedule_get_request_count(Self, @system-clock.Instant) -> @rpc.Invocation[UInt64]
 pub async fn ConfiguredAgentClient::schedule_handle_request(Self, @system-clock.Instant) -> @rpc.Invocation[Unit]
+pub async fn ConfiguredAgentClient::schedule_settings(Self, @system-clock.Instant) -> @rpc.Invocation[String]
 pub async fn[T] ConfiguredAgentClient::scoped_create(keyed? : Bool, config? : AppConfigOverride, env? : Array[(String, String)], async (Self) -> T) -> T
 pub async fn[T] ConfiguredAgentClient::scoped_get_by_id(@schema.AgentId, async (Self) -> T) -> T
 pub async fn[T] ConfiguredAgentClient::scoped_upsert(async (Self) -> T) -> T
 pub fn ConfiguredAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
+pub async fn ConfiguredAgentClient::settings(Self, scope_card? : @permissions.ScopeCard) -> String
 pub async fn ConfiguredAgentClient::trigger_get_request_count(Self) -> @rpc.Invocation[UInt64]
 pub async fn ConfiguredAgentClient::trigger_handle_request(Self) -> @rpc.Invocation[Unit]
+pub async fn ConfiguredAgentClient::trigger_settings(Self) -> @rpc.Invocation[String]
 pub fn ConfiguredAgentClient::upsert() -> Self raise
 
 #derive(@json.FromJson, @json.ToJson)

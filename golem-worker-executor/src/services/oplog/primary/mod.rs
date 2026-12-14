@@ -25,11 +25,11 @@ use crate::services::oplog::reader::{
     OplogReadError, OplogReadSource, UnreadableOplog, checked_range_end, exact_from_source,
 };
 use crate::services::oplog::{
-    AutoCommitListener, CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder,
-    OpenOplogs, Oplog, OplogAddReceipt, OplogCloseCompletion, OplogConstructor, OplogError,
-    OplogFence, OplogLifecycleGuard, OplogService, OrderedOplogStart, PendingUpload,
-    RawOplogPayloadDownloadError, ReservedPayload, ReservedRawStartBuilder, ScanPage,
-    StagePublication, decode_scan_cursor, next_scan_cursor, record_epoch_verdict,
+    ArchiveClaim, AutoCommitListener, CommitLevel, DurableStreamBatchBuilder,
+    IndexedReservedStartBuilder, OpenOplogs, Oplog, OplogAddReceipt, OplogCloseCompletion,
+    OplogConstructor, OplogError, OplogFence, OplogLifecycleGuard, OplogService, OrderedOplogStart,
+    PendingUpload, RawOplogPayloadDownloadError, ReservedPayload, ReservedRawStartBuilder,
+    ScanPage, StagePublication, decode_scan_cursor, next_scan_cursor, record_epoch_verdict,
     record_owning_epoch, refuse_if_fenced, retry_scan_storage_op,
 };
 use crate::services::shutdown::join_or_park_at_runtime_shutdown;
@@ -182,6 +182,9 @@ struct PrimaryOplog {
     max_payload_size: usize,
     /// The refusal the actor's state has latched, shared so the handle can report it.
     fence: Arc<std::sync::OnceLock<OplogFence>>,
+    /// The storage of the agent's archive write claim, which archive transfers take and release
+    /// on the handle, outside the actor.
+    indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,
     stream_session_index: Option<Arc<super::StreamSessionIndexService>>,
     /// Shared with the actor's state, which calls it after a commit outside an explicit one.
     auto_commit_listener: AutoCommitListener,
@@ -225,7 +228,8 @@ enum OplogJob {
     },
     DropPrefix {
         last_dropped_id: OplogIndex,
-        done: tokio::sync::oneshot::Sender<Result<u64, String>>,
+        claim: Option<super::ArchiveClaim>,
+        done: tokio::sync::oneshot::Sender<Result<u64, OplogError>>,
     },
     CurrentIndex {
         done: tokio::sync::oneshot::Sender<OplogIndex>,

@@ -204,7 +204,7 @@ publication starts only when a human publishes the prepared GitHub draft release
 | `golem-effect-v<x.y.z>`    | The Effect SDK (`@golemcloud/effect-golem`) on npmjs                  | `.github/workflows/publish-golem-effect.yaml`  |
 | `golem-scala-v<x.y.z>`     | The Scala SDK on Maven Central                                        | `.github/workflows/publish-golem-scala.yaml`   |
 | `golem-moonbit-v<x.y.z>`   | The MoonBit SDK on mooncakes.io                                       | `.github/workflows/publish-golem-moonbit.yaml` |
-| `sdks/go/{core,golem,bridge}/v<x.y.z>` | The three Go SDK modules through the Go proxy              | No publish workflow; push all three module tags |
+| `sdks/go/{core,golem,bridge}/v<x.y.z>` | The three Go SDK modules through the Go proxy              | No publish workflow; run `scripts/release-go-sdk.sh`, then push all three module tags |
 
 Most package manifests use placeholder versions. Release workflows replace them
 from the tag. There is no shared-version pin file. Consumers select the nearest
@@ -213,6 +213,9 @@ or if the selected commit has multiple shared tags. The tag supplies the version
 shared source snapshot and registry provenance checks still apply.
 `cli/golem-cli/src/versions.rs` records the six SDK versions that the CLI uses.
 Go module requirements must contain their release versions before you tag them.
+Git does not track the generated Go SDK WIT bindings, so `scripts/release-go-sdk.sh`
+commits them on top of the approved commit and creates the Go module tags at that
+release commit locally, without pushing them.
 
 ### Prerelease images for testing
 

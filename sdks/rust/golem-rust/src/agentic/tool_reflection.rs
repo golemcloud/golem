@@ -1908,7 +1908,7 @@ mod tests {
     #[test]
     fn json_schema_marks_defaulted_arguments_optional_with_their_default() {
         let command = bash_shaped().command(&["run"]).unwrap();
-        let schema = command.input_schema().to_json_schema(false);
+        let schema = command.input_schema().to_json_schema(false).unwrap();
         assert_eq!(schema["required"], serde_json::json!(["script"]));
         let properties = &schema["properties"];
         assert_eq!(properties["cwd"]["default"], serde_json::json!(""));
@@ -1927,7 +1927,8 @@ mod tests {
             command.tool.schema.clone(),
             command.input_schema().root().clone(),
         )
-        .to_json_schema(false);
+        .to_json_schema(false)
+        .unwrap();
         assert_eq!(
             plain["required"],
             serde_json::json!(["script", "cwd", "timeout", "login", "verbose"])
@@ -1935,7 +1936,7 @@ mod tests {
         plain["required"] = serde_json::json!(["script"]);
         assert_eq!(stripped, plain);
         assert_eq!(
-            command.input_schema().to_json_schema(true)["required"],
+            command.input_schema().to_json_schema(true).unwrap()["required"],
             serde_json::json!(["script"])
         );
     }
@@ -2039,7 +2040,7 @@ mod tests {
                 ))) if reason == format!("missing record field `{missing}`")
             ));
         }
-        let schema = command.input_schema().to_json_schema(false);
+        let schema = command.input_schema().to_json_schema(false).unwrap();
         assert_eq!(
             schema["required"],
             serde_json::json!(["script", "args", "env"])

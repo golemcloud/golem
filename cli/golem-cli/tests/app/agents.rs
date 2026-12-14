@@ -53,6 +53,12 @@ pub(super) async fn streaming_invocation_context() -> TestContext {
                 presets:
                   release: {{}}
 
+            agents:
+              ConfiguredRpcTarget:
+                config:
+                  count: 0
+                  label: streaming-fixture
+
             environments:
               local:
                 server: local
@@ -2346,14 +2352,11 @@ async fn test_generated_streaming_bridges_end_to_end() {
     let moonbit_module = "streaming-rpc-target-client";
     let moonbit_main_pkg = formatdoc! {r#"
         import {{
-          "moonbitlang/async",
           "{moonbit_module}/client" @client,
           "{moonbit_module}/runtime" @runtime,
         }}
 
-        options(
-          "is-main": true,
-        )
+        pkgtype(kind: "executable")
         "#};
     let moonbit_driver = formatdoc! {r#"
         fn uint_input(values : Array[UInt]) -> @runtime.AgentStream[UInt] {{
@@ -2508,14 +2511,11 @@ async fn test_generated_streaming_bridges_end_to_end() {
     let moonbit_config_module = "configured-rpc-target-client";
     let moonbit_config_main_pkg = formatdoc! {r#"
         import {{
-          "moonbitlang/async",
           "{moonbit_config_module}/client" @client,
           "{moonbit_config_module}/runtime" @runtime,
         }}
 
-        options(
-          "is-main": true,
-        )
+        pkgtype(kind: "executable")
         "#};
     let moonbit_config_driver = formatdoc! {r#"
         async fn main {{
@@ -5191,6 +5191,195 @@ async fn test_previous_invocation_failed_revert_workflow() {
     assert!(outputs.stdout_contains("1"));
 }
 
+/// The CLI shows the entry of each management control's effect with the profile's account as its
+/// requester, in text and in JSON, and the oplog search finds the entries by that account.
+#[test]
+async fn test_control_records_name_the_requesting_account() {
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+
+    let outputs = ctx
+        .cli([flag::YES, cmd::NEW, "control-records", flag::TEMPLATE, "ts"])
+        .await;
+    assert!(outputs.success_or_dump());
+    ctx.cd("control-records");
+
+    fs::write_str(
+        ctx.cwd_path_join("src/counter-agent.ts"),
+        indoc! { r#"
+            import { z } from 'zod';
+            import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+
+            export const CounterAgent = defineAgent({
+              name: 'CounterAgent',
+              id: { name: z.string() },
+              http: http.mount('/counters/{name}'),
+              methods: {
+                increment: method({ input: {}, returns: z.number() }),
+                slow: method({ input: {}, returns: z.number() }),
+              },
+            });
+
+            export const CounterAgentImpl = CounterAgent.implement({
+              init: () => ({ count: 0 }),
+              methods: {
+                increment() {
+                  this.count += 1;
+                  return this.count;
+                },
+                async slow() {
+                  await new Promise<void>((resolve) => setTimeout(resolve, 120_000));
+                  return this.count;
+                },
+              },
+            });
+        "# },
+    )
+    .unwrap();
+
+    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
+    assert!(outputs.success_or_dump());
+
+    let agent = r#"CounterAgent("controls")"#;
+    for _ in 0..2 {
+        let outputs = ctx
+            .cli([flag::YES, cmd::AGENT, cmd::INVOKE, agent, "increment"])
+            .await;
+        assert!(outputs.success_or_dump());
+    }
+    let outputs = ctx
+        .cli([
+            flag::YES,
+            cmd::AGENT,
+            "revert",
+            agent,
+            "--number-of-invocations",
+            "1",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+
+    let wait_for_call = || async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let status = get_update_await_metadata(&ctx, agent).await.status;
+                if status == "Running" || status == "Suspended" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the slow invocation must run before it is controlled");
+    };
+    let outputs = ctx
+        .cli([
+            flag::YES,
+            cmd::AGENT,
+            cmd::INVOKE,
+            agent,
+            "slow",
+            "--trigger",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+    wait_for_call().await;
+    let outputs = ctx.cli([flag::YES, cmd::AGENT, "interrupt", agent]).await;
+    assert!(outputs.success_or_dump());
+    let outputs = ctx.cli([flag::YES, cmd::AGENT, "resume", agent]).await;
+    assert!(outputs.success_or_dump());
+    wait_for_call().await;
+    let outputs = ctx
+        .cli([flag::YES, cmd::AGENT, "simulate-crash", agent])
+        .await;
+    assert!(outputs.success_or_dump());
+    wait_for_call().await;
+    let outputs = ctx.cli([flag::YES, cmd::AGENT, "interrupt", agent]).await;
+    assert!(outputs.success_or_dump());
+
+    // JSON: one entry with a requester per control, each requested by the profile's account in
+    // both roles.
+    let outputs = ctx
+        .cli([cmd::AGENT, "oplog", agent, flag::FORMAT, "json"])
+        .await;
+    assert!(outputs.success_or_dump());
+    let entries = outputs.stdout_json::<serde_json::Value>();
+    let records = entries
+        .iter()
+        .filter(|entry| !entry["entry"]["requester"].is_null())
+        .collect::<Vec<_>>();
+    let types = records
+        .iter()
+        .map(|entry| entry["entry"]["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        types,
+        [
+            "Revert",
+            "Interrupted",
+            "Resumed",
+            "SimulatedCrash",
+            "Interrupted"
+        ],
+        "{entries:#?}"
+    );
+    let requester = &records[0]["entry"]["requester"];
+    assert_eq!(requester["original"]["kind"], "account", "{requester}");
+    assert_eq!(requester["original"], requester["immediate"]);
+    for record in &records {
+        assert_eq!(&record["entry"]["requester"], requester, "{record}");
+    }
+    let account_id = requester["original"]["accountId"]
+        .as_str()
+        .expect("an account requester names its account")
+        .to_string();
+
+    // Text: every record shows its requester under "requested by:".
+    let outputs = ctx.cli([cmd::AGENT, "oplog", agent]).await;
+    assert!(outputs.success_or_dump());
+    let text = outputs.stdout_text();
+    let lines = text.lines().collect::<Vec<_>>();
+    let requested = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim() == "requested by:")
+        .map(|(index, _)| lines[index + 1].trim())
+        .collect::<Vec<_>>();
+    assert_eq!(requested.len(), 5, "{text}");
+    assert!(
+        requested
+            .iter()
+            .all(|line| line.starts_with("original caller:   account")),
+        "{text}"
+    );
+
+    // The search by the requesting account finds exactly the records.
+    let outputs = ctx
+        .cli([
+            cmd::AGENT,
+            "oplog",
+            agent,
+            "--query",
+            &format!("requester.original:{account_id}"),
+            flag::FORMAT,
+            "json",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+    let found = outputs
+        .stdout_json::<serde_json::Value>()
+        .into_iter()
+        .map(|entry| entry["index"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found,
+        records
+            .iter()
+            .map(|entry| entry["index"].clone())
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test]
 async fn test_long_agent_key_rejected_in_invoke_repl_and_rpc() {
     let mut ctx = TestContext::new();
@@ -5414,13 +5603,13 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
         &ctx,
         "funOptional",
         &[
-            r#"{tag: "case0", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"{a: "foo"}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
             r#"{a: "foo"}"#,
             r#""foo""#,
-            r#"{tag: "case1", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
         ],
     )
     .await;
@@ -5443,19 +5632,25 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
 
     // function with a very complex object
     let argument = r#"
-      {a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "case1", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}
+      {a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "text", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}
     "#;
 
     run_and_assert(&ctx, "funObjectComplexType", &[argument]).await;
 
-    // union type that has anonymous terms
-    run_and_assert(&ctx, "funUnionType", &[r#"{tag: "case1", value: "foo"}"#]).await;
+    // Explicitly named cases replace anonymous sum branches.
+    run_and_assert(&ctx, "funUnionType", &[r#"{tag: "text", value: "foo"}"#]).await;
 
     // A complex union type
     run_and_assert(
         &ctx,
         "funUnionComplexType",
-        &[r#"{tag: "case1", value: "foo"}"#],
+        &[r#"{tag: "text", value: "foo"}"#],
+    )
+    .await;
+    run_and_assert(
+        &ctx,
+        "funUnionComplexType",
+        &[r#"{tag: "union", value: {tag: "text", value: "nested"}}"#],
     )
     .await;
 
@@ -5463,7 +5658,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funUnionWithLiterals",
-        &[r#"{tag: "case0", value: "lit1"}"#],
+        &[r#"{tag: "lit1", value: "lit1"}"#],
     )
     .await;
 
@@ -5471,7 +5666,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funUnionWithLiterals",
-        &[r#"{tag: "case3", value: true}"#],
+        &[r#"{tag: "boolean", value: true}"#],
     )
     .await;
 
@@ -5544,12 +5739,8 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     assert!(outputs.success_or_dump());
 
     // A tagged union
-    run_and_assert(
-        &ctx,
-        "funTaggedUnion",
-        &[r#"{tag: "case0", value: {tag: "a", val: "foo"}}"#],
-    )
-    .await;
+    run_and_assert(&ctx, "funTaggedUnion", &[r#"{tag: "a", value: "foo"}"#]).await;
+    run_and_assert(&ctx, "funTaggedUnion", &[r#"{tag: "i"}"#]).await;
 
     assert!(outputs.success_or_dump());
 
@@ -5581,7 +5772,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funResultExact",
-        &[r#"{tag: "case0", value: {tag: "ok", value: "foo"}}"#],
+        &[r#"{tag: "ok", value: {value: "foo"}}"#],
     )
     .await;
 
@@ -5601,13 +5792,13 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funResultLikeWithVoid",
-        &[r#"{tag: "case1", value: {tag: "err", errVal: {}}}"#],
+        &[r#"{tag: "err", value: {errVal: {}}}"#],
     )
     .await;
     run_and_assert(
         &ctx,
         "funResultLikeWithVoid",
-        &[r#"{tag: "case0", value: {tag: "ok", okVal: {}}}"#],
+        &[r#"{tag: "ok", value: {okVal: {}}}"#],
     )
     .await;
 
@@ -5619,9 +5810,9 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
         &ctx,
         "funAll",
         &[
-            r#"{a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "case1", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}"#,
-            r#"{tag: "case1", value: "foo"}"#,
-            r#"{tag: "case1", value: "foo"}"#,
+            r#"{a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "text", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}"#,
+            r#"{tag: "text", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"42"#,
             r#""foo""#,
             r#"true"#,
@@ -5630,16 +5821,16 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
             r#"["foo", 42, true]"#,
             r#"[{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}]"#,
             r#"{a: "foo", b: 42, c: true}"#,
-            r#"{tag: "case0", value: {tag: "okay", value: "foo"}}"#,
+            r#"{tag: "okay", value: {value: "foo"}}"#,
             r#"{ok: "foo", err: "foo"}"#,
-            r#"{tag: "case0", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"{a: "foo"}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
             r#"{a: "foo"}"#,
             r#""foo""#,
-            r#"{tag: "case1", value: "foo"}"#,
-            r#"{tag: "case0", value: {tag: "a", val: "foo"}}"#
+            r#"{tag: "text", value: "foo"}"#,
+            r#"{tag: "a", value: "foo"}"#
         ],
     )
         .await;

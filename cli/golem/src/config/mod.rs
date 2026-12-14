@@ -842,8 +842,6 @@ pub fn load_server_config(
 
 /// Refuses PostgreSQL state with Litestream without creating state or a repository key.
 pub fn check_litestream_config(args: &RunArgs) -> anyhow::Result<()> {
-    use golem_worker_service::mcp::session::McpSessionStorageConfig;
-
     let config = load_server_config(None, args, SnapshotRepositoryKeySource::ValidationOnly)?;
     let key_value = match &config.worker_executor.key_value_storage {
         KeyValueStorageConfig::Postgres(_) => Some("worker_executor.key_value_storage"),
@@ -877,15 +875,6 @@ pub fn check_litestream_config(args: &RunArgs) -> anyhow::Result<()> {
             SessionStoreConfig::Postgres(_)
         )
         .then_some("worker_service.gateway_session_storage"),
-        matches!(
-            config
-                .worker_service
-                .mcp
-                .session
-                .effective_session_storage(&config.worker_service.gateway_session_storage),
-            McpSessionStorageConfig::Postgres(_)
-        )
-        .then_some("worker_service.mcp.session_storage"),
         key_value,
         matches!(
             config.worker_executor.indexed_storage,

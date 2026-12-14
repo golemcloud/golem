@@ -13,7 +13,6 @@
 // limitations under the License.
 
 mod handler;
-mod mcp_session_store;
 mod session_store;
 mod sql_session_store;
 
@@ -32,9 +31,6 @@ use golem_worker_service::custom_api::oidc::session_store::SessionStore;
 use golem_worker_service::custom_api::oidc::session_store::{
     PostgresSessionStore, RedisSessionStore, SqliteSessionStore, migrated_postgres_pool,
     migrated_sqlite_pool,
-};
-use golem_worker_service::mcp::session::store::{
-    McpSessionStore, PostgresMcpSessionStore, RedisMcpSessionStore, SqliteMcpSessionStore,
 };
 use rustls::RootCertStore;
 use std::sync::{Arc, Once};
@@ -476,28 +472,6 @@ async fn redis_store_fast_expiry(
     redis_pool: &RedisPool,
 ) -> Arc<dyn SessionStore> {
     Arc::new(redis_store(redis_pool, 100).await)
-}
-
-#[test_dep(scope = Shared, tagged_as = "mcp_redis")]
-async fn mcp_redis_store(_tracing: &Tracing, redis_pool: &RedisPool) -> Arc<dyn McpSessionStore> {
-    Arc::new(RedisMcpSessionStore::new(redis_pool.clone()))
-}
-
-#[test_dep(scope = PerWorker, tagged_as = "mcp_sqlite")]
-async fn mcp_sqlite_store(_tracing: &Tracing, config: &DbSqliteConfig) -> Arc<dyn McpSessionStore> {
-    let pool = migrated_sqlite_pool(config).await.unwrap();
-    Arc::new(SqliteMcpSessionStore::new(pool, CLEANUP_INTERVAL))
-}
-
-#[test_dep(scope = Shared, tagged_as = "mcp_postgres")]
-async fn mcp_postgres_store(
-    _tracing: &Tracing,
-    postgres: &DockerPostgresRdb,
-) -> Arc<dyn McpSessionStore> {
-    let pool = migrated_postgres_pool(&unique_postgres_config(postgres))
-        .await
-        .unwrap();
-    Arc::new(PostgresMcpSessionStore::new(pool, CLEANUP_INTERVAL))
 }
 
 #[test_dep(scope = Shared, tagged_as = "tls")]

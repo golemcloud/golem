@@ -35,6 +35,36 @@ describe("SchemaRef", () => {
     })
   })
 
+  it.each(["constructor", "toString", "hasOwnProperty"])(
+    "selects Union branches using only own JSON fields for %s",
+    (name) => {
+      const schema = ref(
+        t.union([
+          {
+            tag: "present",
+            body: t.record([field(name, t.string())]),
+            discriminator: { tag: "field-equals", val: { fieldName: name } },
+            metadata: { aliases: [], examples: [] },
+          },
+          {
+            tag: "absent",
+            body: t.record([field("id", t.string())]),
+            discriminator: { tag: "field-absent", val: name },
+            metadata: { aliases: [], examples: [] },
+          },
+        ]),
+      )
+      for (const [input, tag] of [
+        [{ id: "plain" }, "absent"],
+        [{ [name]: "own" }, "present"],
+      ] as const) {
+        const wire = schema.packJson(input)
+        expect(wire.valueNodes[wire.root]).toMatchObject({ tag: "union-value", val: { tag } })
+        expect(schema.unpackJson(wire)).toEqual(input)
+      }
+    },
+  )
+
   it("renders numeric restrictions and optional nullable fields", () => {
     const schema = ref(
       t.record([

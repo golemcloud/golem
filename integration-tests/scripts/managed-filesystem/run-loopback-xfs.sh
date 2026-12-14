@@ -949,10 +949,8 @@ for interruption_test in \
   host::sleep::p2::storage::ephemeral_p2_sleep_managed_xfs_storage_quota \
   host::sleep::p3::storage::durable_p3_sleep_managed_xfs_storage_quota \
   host::sleep::p3::storage::ephemeral_p3_sleep_managed_xfs_storage_quota \
-  host::rpc::storage::durable_sync_rpc_managed_xfs_storage_quota \
-  host::rpc::storage::ephemeral_sync_rpc_managed_xfs_storage_quota \
-  host::rpc::storage::durable_async_rpc_managed_xfs_storage_quota \
-  host::rpc::storage::ephemeral_async_rpc_managed_xfs_storage_quota \
+  host::rpc::storage::durable_rpc_managed_xfs_storage_quota \
+  host::rpc::storage::ephemeral_rpc_managed_xfs_storage_quota \
   host::p2::tcp::poll::storage::durable_p2_block_managed_xfs_storage_quota \
   host::p2::tcp::poll::storage::ephemeral_p2_block_managed_xfs_storage_quota \
   host::p2::tcp::multi_poll::storage::durable_p2_multi_poll_managed_xfs_storage_quota \

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 mod error;
-mod worker;
+pub(crate) mod worker;
 
 use crate::bootstrap::Services;
 use crate::config::GrpcApiConfig;
@@ -307,6 +307,12 @@ pub fn error_to_status(error: AgentError) -> Status {
                 }
                 worker_execution_error::Error::PermissionDenied(err) => {
                     format!("Permission Denied: {}", err.details)
+                }
+                worker_execution_error::Error::AgentNeverLive(err) => {
+                    format!("Agent Never Live: Worker ID = {:?}", err.agent_id)
+                }
+                worker_execution_error::Error::NeverLiveEffectRefused(err) => {
+                    format!("Never-Live Effect Refused: Boundary = {}", err.boundary)
                 }
                 worker_execution_error::Error::OplogExpired(err) => format!(
                     "Oplog Expired: Worker ID = {:?}, Retained Start = {}",

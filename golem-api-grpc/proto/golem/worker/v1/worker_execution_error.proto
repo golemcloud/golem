@@ -47,6 +47,8 @@ message WorkerExecutionError {
     CannotCancelRunningInvocation cannot_cancel_running_invocation = 35;
     NotAnAgent not_an_agent = 36;
     OplogExpired oplog_expired = 37;
+    AgentNeverLive agent_never_live = 38;
+    NeverLiveEffectRefused never_live_effect_refused = 39;
   }
 }
 
@@ -59,6 +61,18 @@ message NotAnAgent {
 message OplogExpired {
   AgentId agent_id = 1;
   uint64 retained_start = 2;
+}
+
+// The agent is a never-live sandbox fork: it refuses new work and reads that need a running
+// instance.
+message AgentNeverLive {
+  AgentId agent_id = 1;
+}
+
+// A never-live agent reached a host call or a native operation that would reach a peer. The
+// boundary names the host function or the native operation.
+message NeverLiveEffectRefused {
+  string boundary = 1;
 }
 
 // An oplog read refuses its cursor: the cursor did not come from a page of this read.

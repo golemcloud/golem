@@ -21,6 +21,7 @@ mod tests;
 
 pub mod denial;
 pub mod surface;
+pub mod tool_invocation;
 
 pub use compatibility::{CompatibilityAuthorizer, decide_with_todays_checks};
 

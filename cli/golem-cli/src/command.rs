@@ -20,6 +20,7 @@ use crate::command::api::secret::SecretSubcommand;
 use crate::command::api_token::ApiTokenSubcommand;
 use crate::command::card::CardSubcommand;
 use crate::command::component::ComponentSubcommand;
+use crate::command::config::ConfigSubcommand;
 use crate::command::environment::EnvironmentSubcommand;
 use crate::command::exec::ExecSubcommand;
 use crate::command::invocation::InvocationSubcommand;
@@ -34,6 +35,7 @@ use crate::command::shared_args::{
     BuildArgs, ForceBuildArg, OptionalComponentName, OptionalComponentNames, PostDeployArgs,
 };
 use crate::command::tool::ToolSubcommand;
+use crate::command::volume::VolumeSubcommand;
 use crate::command::worker::AgentSubcommand;
 use crate::config::ProfileName;
 use crate::error::ShowClapHelpTarget;
@@ -1012,10 +1014,24 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: SecretSubcommand,
     },
+    /// Inspect static config resolved from local manifests and built owner schemas
+    Config {
+        #[clap(subcommand)]
+        subcommand: ConfigSubcommand,
+    },
     /// Manage retry policies
     RetryPolicy {
         #[clap(subcommand)]
         subcommand: RetryPolicySubcommand,
+    },
+    /// Manage the environment's volume catalog
+    ///
+    /// With a manifest environment, volume commands can create a missing application or
+    /// environment without a deployment. Qualified environment references only look up
+    /// existing records.
+    Volume {
+        #[clap(subcommand)]
+        subcommand: VolumeSubcommand,
     },
     /// Manage quota resource definitions
     Resource {
@@ -1125,6 +1141,9 @@ pub mod shared_args {
         /// faster start. Mutually exclusive with `--step`.
         #[clap(long, default_value = "false", conflicts_with = "step")]
         pub skip_check: bool,
+        /// Calculate and report gzip sizes of final components, reusing cached measurements when unchanged.
+        #[arg(long)]
+        pub gzip_size: bool,
         #[command(flatten)]
         pub force_build: ForceBuildArg,
         /// Internal flag for REPL reload
@@ -1646,8 +1665,8 @@ pub mod component {
         ManifestTrace {
             #[command(flatten)]
             component_name: OptionalComponentNames,
-            /// Build the selected components first, so that the trace includes the agent types of
-            /// every component. Up-to-date components are not rebuilt.
+            /// Build the selected components and resolve static config using their schemas and
+            /// code defaults. Up-to-date components are not rebuilt. Does not inspect deployed state.
             #[clap(long, default_value = "false")]
             build: bool,
         },
@@ -2021,6 +2040,10 @@ pub mod worker {
             /// `/data`). Always starts with `/`.
             #[arg(default_value = "/")]
             path: String,
+            /// List the live directory: load an unloaded agent instead of listing its newest
+            /// filesystem snapshot. A failed agent still lists the directory of its newest snapshot.
+            #[arg(long)]
+            latest: bool,
         },
         /// Get contents of a file in an agent.
         ///
@@ -2041,6 +2064,10 @@ pub mod worker {
             /// or output.bin if no basename is available.
             #[arg(long)]
             output: Option<String>,
+            /// Read the live file: load an unloaded agent instead of reading its newest
+            /// filesystem snapshot. A failed agent still gives the file of its newest snapshot.
+            #[arg(long)]
+            latest: bool,
         },
         /// Activate an oplog processor installation for a specific agent instance.
         ///
@@ -2292,10 +2319,8 @@ pub mod api {
             Create {
                 /// Path of the secret (dot-separated, e.g. "apiKey" or "db.password").
                 ///
-                /// Each segment is normalized to lowerCamelCase on creation, so
-                /// `db.password`, `Db.Password` and `db.PASSWORD` all resolve to the
-                /// same canonical path `db.password`. The canonical form is what is
-                /// used for lookups and shown in `secret get` / `secret list`.
+                /// Each segment is case-sensitive, so `db.password` and `Db.Password`
+                /// identify different secrets.
                 #[arg(value_parser = parse_secret_path)]
                 path: AgentSecretPath,
                 /// Type of the secret, in the source language of the current
@@ -2719,6 +2744,33 @@ pub mod resource_definition {
     }
 }
 
+pub mod config {
+    use clap::Subcommand;
+    use golem_common::model::agent::AgentTypeName;
+    use golem_common::model::component::ComponentName;
+
+    #[derive(Debug, Subcommand)]
+    pub enum ConfigSubcommand {
+        /// List static field types, resolved fills and source layers
+        List {
+            /// Limit inspection to one agent type, using its exact declared name
+            #[arg(long)]
+            agent_type: Option<AgentTypeName>,
+            /// Limit inspection to one component
+            #[arg(long)]
+            component: Option<ComponentName>,
+        },
+        /// Inspect an exact AgentType.field path
+        Get {
+            /// Exact AgentType.field path to inspect
+            field: String,
+            /// Limit inspection to one component
+            #[arg(long)]
+            component: Option<ComponentName>,
+        },
+    }
+}
+
 pub mod invocation {
     use crate::model::agent::RawAgentId;
     use clap::{Args, Subcommand, ValueEnum};
@@ -2780,6 +2832,21 @@ pub mod invocation {
             #[command(flatten)]
             selector: InvocationSelector,
         },
+        /// Show the call tree below an invocation
+        ///
+        /// Follows the calls that the invocation made, and the calls that those made, through
+        /// the oplogs of the agents. Each agent needs `oplog : read`; an agent without it shows
+        /// as opaque. A tool that agent code calls shows as a node of the agent that hosts it.
+        #[command(after_help = crate::command_examples::INVOCATION_TRACE)]
+        Trace {
+            /// Invocation ID, `<agent ID>.<UUID>`.
+            /// It is resolved in the current environment; select another one with
+            /// `--environment`.
+            invocation_id: String,
+            /// The largest number of nodes in the tree, at most 1000
+            #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
+            max_nodes: u32,
+        },
     }
 
     #[derive(Debug, Args)]
@@ -2835,6 +2902,62 @@ pub mod invocation {
         Method,
         Constructor,
         Tool,
+    }
+}
+
+pub mod volume {
+    #[derive(Debug, Clone, clap::Subcommand)]
+    pub enum VolumeSubcommand {
+        /// Register an S3 volume
+        Create {
+            /// Name of the volume in the environment's volume catalog
+            name: String,
+            #[clap(flatten)]
+            target: VolumeTargetArgs,
+        },
+        /// Replace the full storage target. Omit --prefix for the bucket root and --endpoint to remove the custom endpoint.
+        Update {
+            /// Name of the volume in the environment's volume catalog
+            name: String,
+            #[clap(flatten)]
+            target: VolumeTargetArgs,
+        },
+        /// Retire the name without deleting files or entry revisions
+        Delete {
+            /// Name of the volume in the environment's volume catalog
+            name: String,
+        },
+        /// List active catalog entries
+        List,
+    }
+
+    #[derive(Clone, clap::Args)]
+    pub struct VolumeTargetArgs {
+        /// S3 bucket name
+        #[clap(long)]
+        pub bucket: String,
+        /// Empty for the bucket root, or a relative directory path ending in '/' (at most 1024 bytes)
+        #[clap(long, default_value = "")]
+        pub prefix: String,
+        /// AWS signing region
+        #[clap(long)]
+        pub region: String,
+        /// S3-compatible endpoint, if different from AWS
+        #[clap(long)]
+        pub endpoint: Option<String>,
+        /// Exact dot-separated environment secret path, for example aws.corpus-reader
+        #[clap(long, allow_hyphen_values = true)]
+        pub auth: String,
+    }
+
+    impl std::fmt::Debug for VolumeTargetArgs {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("VolumeTargetArgs")
+                .field("bucket", &self.bucket)
+                .field("prefix", &self.prefix)
+                .field("region", &self.region)
+                .finish_non_exhaustive()
+        }
     }
 }
 

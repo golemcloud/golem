@@ -31,7 +31,7 @@ import (
 // The cross-SDK reflection conformance corpus: the same cases every SDK runs
 // against its canonical JSON, validation and JSON Schema, so they cannot drift
 // apart. Each case names a fixture that each SDK builds from its own model.
-const conformanceCorpus = "../../../../test-data/reflection-conformance/v1.json"
+const conformanceCorpus = "../../../../test-data/schema-conformance/model-v1.json"
 
 // kindsBeyondCorpus are schema kinds the shared corpus does not enumerate yet.
 var kindsBeyondCorpus = []string{"uuid", "json"}
@@ -47,6 +47,16 @@ type conformanceCase struct {
 }
 
 type conformanceFile struct {
+	MetadataExamples struct {
+		Valid   []string `json:"valid"`
+		Invalid []string `json:"invalid"`
+		Paired  []struct {
+			Child      []string `json:"child"`
+			Field      []string `json:"field"`
+			Accepted   bool     `json:"accepted"`
+			ChildFirst []any    `json:"childFirst"`
+		} `json:"paired"`
+	} `json:"metadataExamples"`
 	Version          string            `json:"version"`
 	SchemaKinds      []string          `json:"schemaKinds"`
 	RestrictionKinds []string          `json:"restrictionKinds"`
@@ -363,6 +373,50 @@ func sameSet(a, b []string) bool {
 
 func TestReflectionConformanceCorpus(t *testing.T) {
 	corpus := loadConformance(t)
+	for _, pair := range corpus.MetadataExamples.Paired {
+		child := SchemaType{Body: StringType{}, Metadata: MetadataEnvelope{Examples: pair.Child}}
+		root := typ(RecordType{Fields: []NamedField{{Name: "name", Body: child, Metadata: MetadataEnvelope{Examples: pair.Field}}}})
+		rendered, err := NewRef(SchemaGraph{Root: root}).ToJSONSchema(false)
+		if (err == nil) != pair.Accepted {
+			t.Fatalf("paired examples %+v: error=%v", pair, err)
+		}
+		if pair.Accepted {
+			examples := rendered.(obj)["properties"].(obj)["name"].(obj)["examples"]
+			if !reflect.DeepEqual(examples, pair.ChildFirst) {
+				t.Fatalf("paired examples %+v rendered as %v", pair, examples)
+			}
+		}
+	}
+	for _, group := range []struct {
+		examples []string
+		accepted bool
+	}{{corpus.MetadataExamples.Valid, true}, {corpus.MetadataExamples.Invalid, false}} {
+		for _, example := range group.examples {
+			md := MetadataEnvelope{Examples: []string{example}}
+			for _, root := range []SchemaType{
+				{Body: StringType{}, Metadata: md},
+				typ(RecordType{Fields: []NamedField{{Name: "name", Body: typ(StringType{}), Metadata: md}}}),
+			} {
+				rendered, err := NewRef(SchemaGraph{Root: root}).ToJSONSchema(false)
+				if (err == nil) != group.accepted {
+					t.Fatalf("example %q: accepted=%v, error=%v", example, group.accepted, err)
+				}
+				if group.accepted {
+					target := rendered.(obj)
+					if props, ok := target["properties"].(obj); ok {
+						target = props["name"].(obj)
+					}
+					var expected any
+					if err := json.Unmarshal([]byte(example), &expected); err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(target["examples"], []any{expected}) {
+						t.Fatalf("example %q rendered as %v", example, target["examples"])
+					}
+				}
+			}
+		}
+	}
 	if corpus.Version != "1.0.0" {
 		t.Fatalf("corpus version %s; this runner reads 1.0.0", corpus.Version)
 	}

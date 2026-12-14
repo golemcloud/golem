@@ -11,7 +11,187 @@ use test_r::{test, timeout};
 
 #[test]
 #[timeout("5 minutes")]
-async fn standalone_host_result_is_readable_on_tag_zero() {
+async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handler = axum::routing::post({
+        let calls = calls.clone();
+        move |axum::Json(body): axum::Json<Value>| {
+            let calls = calls.clone();
+            async move {
+                let result = match body["method"].as_str() {
+                    Some("tools/list") => json!({"tools":[{
+                        "name":"ping",
+                        "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+                    }]}),
+                    Some("tools/call") => {
+                        assert_eq!(body["params"]["name"], "ping");
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        json!({"content":[{"type":"text","text":"standalone-mcp-result"}]})
+                    }
+                    _ => return StatusCode::BAD_REQUEST.into_response(),
+                };
+                axum::Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})).into_response()
+            }
+        }
+    });
+    let mut upstream = tokio::task::JoinSet::new();
+    upstream.spawn(async move {
+        axum::serve(listener, axum::Router::new().route("/mcp", handler))
+            .await
+            .unwrap();
+    });
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    let wasm = crate::workspace_path()
+        .join("test-components/golem_it_tool_streaming_rust_caller_release.wasm");
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+        manifestVersion: {version}
+        app: standalone-mcp
+        environments:
+          local:
+            server: local
+            tools:
+              defaults: []
+        secretDefaults:
+          local:
+            secret: fixture
+            toolSecret: fixture
+        components:
+          standalone-mcp:owner:
+            componentWasm: {wasm}
+            dependencies:
+              tools: [legacy-ping]
+        agents:
+          EnvironmentProbeCaller:
+            config:
+              marker: tag-zero-fixture
+        mcp:
+          imports:
+            local:
+              - name: legacy-control
+                url: http://127.0.0.1:{port}/mcp
+                prefix: legacy
+    "#, version = versions::sdk::MANIFEST, wasm = wasm.display()},
+    )
+    .unwrap();
+    assert!(ctx.cli([flag::YES, cmd::DEPLOY]).await.success_or_dump());
+
+    let missing = ctx
+        .cli([
+            "--format",
+            "json",
+            "invocation",
+            "get",
+            "--tool",
+            "legacy-ping",
+            "--command",
+            "",
+            "--idempotency-key",
+            "fresh-mcp-smoke",
+        ])
+        .await;
+    assert!(!missing.success());
+    assert!(says(&missing, "No invocation matches the idempotency key"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let output = ctx
+        .cli_with_input(
+            [
+                flag::YES,
+                "--format",
+                "json",
+                "tool",
+                "invoke",
+                "--component",
+                "standalone-mcp:owner",
+                "--idempotency-key",
+                "fresh-mcp-smoke",
+                "--stdout",
+                "--output",
+                "mcp-stdout.txt",
+                "legacy-ping",
+            ],
+            &[],
+        )
+        .await;
+    assert!(output.success(), "{}", output.stderr_text());
+    let document: Value = serde_json::from_slice(output.stdout()).unwrap();
+    assert_eq!(
+        std::fs::read(ctx.cwd_path_join("mcp-stdout.txt")).unwrap(),
+        b"standalone-mcp-result"
+    );
+    assert_eq!(document["$type"], "tool.invoke-session");
+    assert_eq!(document["target"]["kind"], "component");
+    let invocation: golem_common::model::OwnedInvocationId =
+        document["invocationId"].as_str().unwrap().parse().unwrap();
+    assert!(
+        matches!(
+            invocation.owner(),
+            golem_common::model::InvocationOwner::Tool(name) if name.as_str() == "legacy-ping"
+        ),
+        "{document}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let public_id = document["invocationId"].as_str().unwrap();
+    let found = ctx
+        .cli(["--format", "json", "invocation", "get", public_id])
+        .await;
+    assert!(found.success_or_dump());
+    let found = found.stdout_json::<Value>().pop().unwrap();
+    assert_eq!(found["summary"]["invocationId"], public_id);
+    assert_eq!(found["summary"]["state"], "completed");
+    assert_eq!(found["result"]["type"], "Tool");
+    assert!(!found["result"]["result"].is_null(), "{found}");
+    let keyed = ctx
+        .cli([
+            "--format",
+            "json",
+            "invocation",
+            "get",
+            "--tool",
+            "legacy-ping",
+            "--command",
+            "",
+            "--idempotency-key",
+            "fresh-mcp-smoke",
+        ])
+        .await;
+    assert!(keyed.success_or_dump());
+    let keyed = keyed.stdout_json::<Value>().pop().unwrap();
+    assert_eq!(keyed["summary"]["invocationId"], public_id);
+    assert_eq!(keyed["result"], found["result"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let manifest = std::fs::read_to_string(ctx.cwd_path_join("golem.yaml")).unwrap();
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        format!(
+            "{manifest}\n  deployments:\n    local:\n      - domain: localhost:{}\n        tools:\n          legacy-ping:\n            ownerComponent: standalone-mcp:owner\n",
+            ctx.mcp_port()
+        ),
+    )
+    .unwrap();
+    let exported = ctx.cli([flag::YES, cmd::DEPLOY]).await;
+    assert!(
+        !exported.success(),
+        "a reachable imported tool cannot be directly exported"
+    );
+    assert!(says(&exported, "legacy-ping"));
+    assert!(says(
+        &exported,
+        "effective component-baseline binding is missing"
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[timeout("5 minutes")]
+async fn standalone_host_result_is_readable_by_tool_identity() {
     let mut ctx = TestContext::new();
     ctx.enable_native_conformance_tool();
     ctx.start_server().await;
@@ -21,18 +201,34 @@ async fn standalone_host_result_is_readable_on_tag_zero() {
         ctx.cwd_path_join("golem.yaml"),
         formatdoc! {r#"
         manifestVersion: {version}
-        app: tag-zero-results
+        app: standalone-results
         environments:
           local:
             server: local
             tools:
               defaults: []
+        secretDefaults:
+          local:
+            secret: fixture
+            toolSecret: fixture
         components:
-          tag-zero-results:owner:
+          standalone-results:owner:
             componentWasm: {wasm}
             tools:
               native-conformance: {{}}
-        "#, version = versions::sdk::MANIFEST, wasm = wasm.display()},
+        agents:
+          EnvironmentProbeCaller:
+            config:
+              marker: tag-zero-fixture
+        mcp:
+          deployments:
+            local:
+              - domain: localhost:{mcp_port}
+                tools:
+                  native-conformance:
+                    ownerComponent: standalone-results:owner
+                    include: [structured]
+        "#, version = versions::sdk::MANIFEST, wasm = wasm.display(), mcp_port = ctx.mcp_port()},
     )
     .unwrap();
     assert!(ctx.cli([flag::YES, cmd::DEPLOY]).await.success_or_dump());
@@ -45,9 +241,9 @@ async fn standalone_host_result_is_readable_on_tag_zero() {
                 "tool",
                 "invoke",
                 "--component",
-                "tag-zero-results:owner",
+                "standalone-results:owner",
                 "--idempotency-key",
-                "tag-zero-read-control",
+                "standalone-read-control",
                 "native-conformance",
                 "--",
                 "structured",
@@ -62,7 +258,7 @@ async fn standalone_host_result_is_readable_on_tag_zero() {
     let receipt = &document["response"];
     let owner: golem_common::model::AgentId =
         serde_json::from_value(receipt["agentId"].clone()).unwrap();
-    assert!(owner.type_id().is_none(), "{receipt}");
+    assert!(owner.type_id().is_some(), "{receipt}");
     let id = format!("{owner}.{}", receipt["idempotencyKey"].as_str().unwrap());
     let found = ctx
         .cli(["--format", "json", "invocation", "get", &id])
@@ -72,6 +268,181 @@ async fn standalone_host_result_is_readable_on_tag_zero() {
     assert_eq!(found["summary"]["invocationId"], id);
     assert_eq!(found["result"]["result"], receipt["result"]);
     assert!(found.to_string().contains("host-asymmetric"), "{found}");
+
+    let public_id = receipt["invocationId"].as_str().unwrap();
+    let public_found = ctx
+        .cli(["--format", "json", "invocation", "get", public_id])
+        .await;
+    assert!(public_found.success_or_dump());
+    let public_found = public_found.stdout_json::<Value>().pop().unwrap();
+    assert_eq!(public_found["summary"]["invocationId"], public_id);
+    assert_eq!(public_found["result"]["result"], receipt["result"]);
+
+    let keyed = ctx
+        .cli([
+            "--format",
+            "json",
+            "invocation",
+            "get",
+            "--tool",
+            "native-conformance",
+            "--idempotency-key",
+            "standalone-read-control",
+        ])
+        .await;
+    assert!(keyed.success_or_dump());
+    assert_eq!(keyed.stdout_json::<Value>()[0], public_found);
+
+    let client = reqwest::Client::new();
+    let url = format!("http://localhost:{}/mcp", ctx.mcp_port());
+    let listed = mcp_request(&client, &url, "tools/list", json!({})).await;
+    let tools = listed["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1, "{listed}");
+    let result = mcp_request(
+        &client,
+        &url,
+        "tools/call",
+        json!({
+            "name": tools[0]["name"],
+            "arguments": {"value": "mcp-host-asymmetric", "count": "29"}
+        }),
+    )
+    .await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["structuredContent"]["value"], "mcp-host-asymmetric");
+    assert_eq!(result["structuredContent"]["count"], "29");
+
+    let component = ctx
+        .cli([
+            "--format",
+            "json",
+            "component",
+            "get",
+            "standalone-results:owner",
+        ])
+        .await;
+    assert!(component.success_or_dump());
+    let component = &component.stdout_json::<Value>()[0];
+    let environment = component["environmentId"].as_str().unwrap();
+    #[derive(golem_common::schema::IntoSchema)]
+    struct Input {
+        value: String,
+        count: u64,
+    }
+    use golem_common::schema::IntoTypedSchemaValue;
+    let input: golem_common::schema::ExternalTypedSchemaValue = Input {
+        value: "rest-host-asymmetric".into(),
+        count: 43,
+    }
+    .into_typed_schema_value()
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let response = client
+        .post(format!(
+            "{}/v1/runtime/envs/{environment}/invoke-tool",
+            ctx.worker_service_url()
+        ))
+        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+        .header("Idempotency-Key", "rest-host-restart")
+        .json(&json!({
+            "componentId": component["componentId"],
+            "toolName": "native-conformance",
+            "commandPath": ["structured"],
+            "input": input,
+            "mode": "await"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{response:?}");
+    let invocation_id = response.headers()["Golem-Invocation-Id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(response.headers()["Golem-Environment-Id"], environment);
+    let invoked: Value = response.json().await.unwrap();
+    assert_eq!(invoked["invocationId"], invocation_id);
+    let rest_owner: golem_common::model::AgentId =
+        serde_json::from_value(invoked["agentId"].clone()).unwrap();
+    assert!(rest_owner.type_id().is_some());
+    assert_ne!(rest_owner, owner);
+
+    let get_path = format!("/v1/runtime/envs/{environment}/invocations/{invocation_id}");
+    let before: Value = client
+        .get(format!("{}{get_path}", ctx.worker_service_url()))
+        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(before["summary"]["invocationId"], invocation_id);
+    assert_eq!(before["summary"]["state"], "completed");
+    assert_eq!(before["result"]["result"], invoked["result"]);
+    assert!(before.to_string().contains("rest-host-asymmetric"));
+    let agent_path = format!("/v1/runtime/envs/{environment}/agents/{rest_owner}");
+    let not_agent = client
+        .get(format!("{}{agent_path}", ctx.worker_service_url()))
+        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_agent.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        not_agent.json::<Value>().await.unwrap()["code"],
+        "AGENT_NOT_FOUND"
+    );
+
+    // The single server process contains the worker service and the executor. Retain its
+    // databases, but destroy both services and all their resident routing/runtime state.
+    let original_pid = ctx.server_process.as_ref().unwrap().id().unwrap();
+    ctx.stop_server().await;
+    ctx.start_server().await;
+    assert_ne!(
+        ctx.server_process.as_ref().unwrap().id().unwrap(),
+        original_pid
+    );
+    let after: Value = client
+        .get(format!("{}{get_path}", ctx.worker_service_url()))
+        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+    let not_agent = client
+        .get(format!("{}{agent_path}", ctx.worker_service_url()))
+        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_agent.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        not_agent.json::<Value>().await.unwrap()["code"],
+        "AGENT_NOT_FOUND"
+    );
+    let keyed_after_restart = ctx
+        .cli([
+            "--format",
+            "json",
+            "invocation",
+            "get",
+            "--tool",
+            "native-conformance",
+            "--idempotency-key",
+            "standalone-read-control",
+        ])
+        .await;
+    assert!(keyed_after_restart.success_or_dump());
+    assert_eq!(keyed_after_restart.stdout_json::<Value>()[0], public_found);
 }
 
 #[test]

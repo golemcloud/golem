@@ -1,6 +1,7 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
 use golem_common::model::InvocationId;
+use golem_common::model::agent::RpcWaiter;
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
@@ -606,11 +607,58 @@ pub(super) fn calculate_update_fields(
         })
 }
 
+/// The waiters after `entries`. A registration is added unless the waiter is already there, or
+/// `invocation_results`, the results after `entries`, still hold a result position of the
+/// invocation before it; `RpcWaitersWoken` removes the invocation's waiters. Results that the
+/// membership no longer holds are not checked, so a registration after an old result can stay
+/// until the start of the agent wakes the waiters of the invocations that have a result.
+///
+/// Deleted regions do not apply: a registration is not agent state but another agent's wait, and a
+/// revert that drops the result lets a new result come, whose waiters must still be woken.
+pub(super) fn calculate_rpc_waiters(
+    mut rpc_waiters: HashMap<InvocationId, Vec<RpcWaiter>>,
+    invocation_results: &InvocationResultMembership,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> HashMap<InvocationId, Vec<RpcWaiter>> {
+    for (index, entry) in entries {
+        match entry {
+            OplogEntry::RpcWaiterRegistered {
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+                ..
+            } => {
+                if invocation_results
+                    .get(invocation_id)
+                    .is_some_and(|terminal| terminal < index)
+                {
+                    continue;
+                }
+                let waiter = RpcWaiter {
+                    owned_agent_id: OwnedAgentId::new(*waiter_environment_id, waiter_agent_id),
+                    fingerprint: *waiter_fingerprint,
+                };
+                let waiters = rpc_waiters.entry(*invocation_id).or_default();
+                if !waiters.contains(&waiter) {
+                    waiters.push(waiter);
+                }
+            }
+            OplogEntry::RpcWaitersWoken { invocation_id, .. } => {
+                rpc_waiters.remove(invocation_id);
+            }
+            _ => {}
+        }
+    }
+    rpc_waiters
+}
+
 pub(super) fn calculate_invocation_results(
     invocation_results: InvocationResultMembership,
     requests: InvocationRequests,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
+    invocations_since_snapshot: &mut u64,
 ) -> (InvocationResultMembership, InvocationRequests, RunningAfter) {
     let mut invocation_results = invocation_results;
     let revert_count = entries
@@ -624,6 +672,15 @@ pub(super) fn calculate_invocation_results(
     );
     let mut requests = requests;
 
+    let last_snapshot = entries.iter().rev().find_map(|(index, entry)| {
+        (matches!(entry, OplogEntry::Snapshot { .. })
+            && !deleted_regions.is_in_deleted_region(*index))
+        .then_some(*index)
+    });
+    if last_snapshot.is_some() {
+        *invocations_since_snapshot = 0;
+    }
+
     let running_after =
         fold_invocation_result_entries(&mut requests, deleted_regions, entries, |key, position| {
             // A withdrawal never replaces a result the membership holds. A key that only the
@@ -632,6 +689,34 @@ pub(super) fn calculate_invocation_results(
             // answer a miss from them.
             if position.end == InvocationEnd::Cancelled && invocation_results.contains_key(key) {
                 return;
+            }
+            // Count only completions accepted by the result fold. In particular, a rejection
+            // after a user cancellation is not another completed invocation.
+            if last_snapshot.is_none_or(|snapshot| position.terminal > snapshot)
+                && matches!(
+                    position.end,
+                    InvocationEnd::Completed | InvocationEnd::Failed
+                )
+                && matches!(
+                    entries.get(&position.terminal),
+                    Some(
+                        OplogEntry::AgentInvocationFinished { .. }
+                            | OplogEntry::AgentInvocationFailed {
+                                entity_parent_start_index: None,
+                                ..
+                            }
+                            | OplogEntry::Error {
+                                kind: OplogErrorKind::Invocation,
+                                invocation_id: Some(_),
+                                entity_parent_start_index: None,
+                                error: AgentError::InvalidRequest(_)
+                                    | AgentError::PermissionDenied(_),
+                                ..
+                            }
+                    )
+                )
+            {
+                *invocations_since_snapshot = invocations_since_snapshot.saturating_add(1);
             }
             // A rejection `Error` names its cancelled request only when the cancellation was
             // folded with it; otherwise the earlier fold has recorded the request.

@@ -17,7 +17,7 @@ use crate::custom_api::oidc::model::{McpPendingAuth, McpProxyCodeEntry};
 use crate::custom_api::oidc::session_store::SessionStore;
 use crate::ingress::PublicOrigin;
 use crate::mcp::McpRequest;
-use crate::mcp::serving::{McpServing, StatelessServing};
+use crate::mcp::serving::StatelessServing;
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_service_base::custom_api::SecuritySchemeDetails;
 use golem_service_base::mcp::CompiledMcp;
@@ -174,9 +174,7 @@ impl<E: Endpoint> Endpoint for McpBearerAuthEndpoint<E> {
             }
         }
 
-        let serving: Arc<dyn McpServing> = Arc::new(StatelessServing(deployment.clone()));
-        req.extensions_mut().insert(deployment);
-        req.extensions_mut().insert(serving);
+        req.extensions_mut().insert(StatelessServing(deployment));
         self.inner.call(req).await.map(|resp| resp.into_response())
     }
 }
@@ -828,7 +826,7 @@ mod tests {
         let middleware =
             McpBearerAuth::new(Arc::new(crate::custom_api::oidc::DefaultIdentityProvider));
         let endpoint = middleware.transform(poem::endpoint::make_sync(move |req: Request| {
-            let deployment = req.extensions().get::<Arc<McpDeployment>>().unwrap();
+            let StatelessServing(deployment) = req.extensions().get::<StatelessServing>().unwrap();
             assert_eq!(deployment.compiled.environment_id, expected_environment);
             Response::builder()
                 .status(http::StatusCode::NO_CONTENT)

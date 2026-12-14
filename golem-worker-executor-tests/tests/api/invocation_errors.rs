@@ -462,7 +462,9 @@ async fn invoke_with_non_existing_function(
             jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
         )
         .await?;
-    worker.cancel_invocation(cancelled_key).await?;
+    worker
+        .cancel_invocation(cancelled_key, Some(&Caller::anonymous()))
+        .await?;
 
     // The public ingress still returns a typed error for the same invalid method.
     let failure = executor

@@ -41,7 +41,7 @@ impl StreamSession {
     /// Drives output streams from committed producer history into transport callbacks.
     pub async fn pump_output_streams(
         &self,
-        responses: &mpsc::Sender<InvocationResponse>,
+        responses: &crate::grpc::InvocationSessionSender,
     ) -> Result<(), SessionError> {
         self.recover_session_mappings().await?;
         let root_output_mapping_ids = self.session_root_output_mapping_ids().await?;
@@ -62,6 +62,7 @@ impl StreamSession {
     /// observes the same tree order as during the original invocation. Output streams that were
     /// already mapped but are not reached by that traversal, because a cursor skipped the parent
     /// item that introduced them, are pumped afterwards.
+    #[cfg(test)]
     pub async fn pump_output_streams_from(
         &self,
         cursors: &HashMap<
@@ -70,7 +71,7 @@ impl StreamSession {
         >,
         root_output_mapping_ids: &[u64],
         known_output_mapping_ids: &[u64],
-        responses: &mpsc::Sender<InvocationResponse>,
+        responses: &crate::grpc::InvocationSessionSender,
     ) -> Result<(), SessionError> {
         self.pump_output_streams_once(
             cursors,
@@ -92,7 +93,7 @@ impl StreamSession {
         root_output_mapping_ids: &[u64],
         known_output_mapping_ids: &[u64],
         seen: &std::sync::Mutex<HashSet<u64>>,
-        responses: &mpsc::Sender<InvocationResponse>,
+        responses: &crate::grpc::InvocationSessionSender,
     ) -> Result<(), SessionError> {
         self.recover_session_mappings().await?;
         self.pump_output_stream_trees(cursors, root_output_mapping_ids, seen, responses)
@@ -109,7 +110,7 @@ impl StreamSession {
         >,
         output_mapping_ids: &[u64],
         seen: &std::sync::Mutex<HashSet<u64>>,
-        responses: &mpsc::Sender<InvocationResponse>,
+        responses: &crate::grpc::InvocationSessionSender,
     ) -> Result<(), SessionError> {
         let mut pending = output_mapping_ids
             .iter()
@@ -148,7 +149,7 @@ impl StreamSession {
     /// would violate the strictly increasing offset rule of the session protocol.
     pub async fn pump_input_cancellations(
         &self,
-        responses: &mpsc::Sender<InvocationResponse>,
+        responses: &crate::grpc::InvocationSessionSender,
         announced_high_waters: &HashMap<u64, InputStreamHighWater>,
     ) -> Result<(), SessionError> {
         self.recover_session_mappings().await?;
@@ -217,7 +218,7 @@ impl StreamSession {
         transport_stream_id: u64,
         handle: DurableStreamHandle,
         after: Option<golem_common::model::durable_stream::StreamOffset>,
-        responses: &mpsc::Sender<InvocationResponse>,
+        responses: &crate::grpc::InvocationSessionSender,
     ) -> Result<Vec<StreamSessionMappingRecord>, SessionError> {
         let durable_stream_id = handle.stream_id;
         let item_producer = handle.producer;

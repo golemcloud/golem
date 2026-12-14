@@ -20,8 +20,8 @@ use super::containment::{exact_environment, places, resource_contains, resources
 use super::grant::domain_text_fits;
 use super::{
     AccountPattern, AgentPlace, Bound, Card, CardId, Condition, Directory, EntityOwner,
-    EnvironmentPlace, Grant, InvocationRef, Limit, OwnerPattern, PairPart, PairPattern, ParseError,
-    PrincipalPattern, Recipient, ResourcePattern, SourceNetwork, Token,
+    EnvironmentPlace, Grant, InvocationRef, InvocationWallet, Limit, OwnerPattern, PairPart,
+    PairPattern, ParseError, PrincipalPattern, Recipient, ResourcePattern, SourceNetwork, Token,
 };
 use crate::base_model::account::AccountId;
 use crate::base_model::account_path::AccountPath;
@@ -127,6 +127,10 @@ pub struct Check<'a> {
     /// The authenticated principal, or `None` for an anonymous presenter.
     pub principal: Option<&'a Pair>,
     pub candidates: &'a [Candidate<'a>],
+    /// The invocation wallet of the invocation that the operation is attributed to, or `None`
+    /// when no invocation is attributed. Its cards cover only the parts that no candidate
+    /// covers.
+    pub invocation: Option<&'a InvocationWallet>,
     /// Every limit that applies to the principal. An anonymous presenter has none.
     pub limits: &'a [Limit],
     pub parts: &'a [Part],
@@ -179,8 +183,11 @@ pub enum EvaluationError {
     PartResource,
 }
 
-/// Evaluates the check. The request authority is the union of the usable candidates, each
-/// after its own `except`, intersected with every limit. An error in any step denies.
+/// Evaluates the check. The request authority is the union of the usable candidates and the
+/// usable cards of the invocation wallet, each after its own `except`, intersected with every
+/// limit. A part that a candidate covers is supported by candidates only, so an invocation
+/// wallet card supports only the parts that the candidates do not cover, and the invocation
+/// wallet is observed only when such a part exists. An error in any step denies.
 pub fn evaluate<'a>(
     check: &Check<'a>,
     directory: &dyn Directory,
@@ -210,10 +217,11 @@ fn try_evaluate<'a>(
     }
     let mut usable = Vec::new();
     for candidate in check.candidates {
-        if is_usable(candidate, check, observations)? {
-            usable.push(candidate);
+        if is_usable(candidate, None, check, observations)? {
+            usable.push(*candidate);
         }
     }
+    let mut lent: Option<Vec<Candidate<'a>>> = None;
     let recipient = match check.principal {
         Some(pair) => Recipient::Set(vec![PrincipalPattern::Pair(PairPattern {
             issuer: PairPart::Text(pair.issuer.clone()),
@@ -233,32 +241,41 @@ fn try_evaluate<'a>(
         let part = &check.parts[index];
         let request = request_grant(part, recipient.clone())?;
         let withheld = check.principal.is_none() && withheld_from_anonymous(part.verb);
-        let mut covered = false;
-        for candidate in &usable {
-            if withheld && candidate.provenance == Provenance::Courtesy {
-                continue;
-            }
-            if allowed_by(
-                &candidate.card.grants,
-                &candidate.card.except,
-                &request,
-                part,
-                directory,
-                observations,
-            )? {
-                covered = true;
-                let support = Support {
-                    card: candidate.card,
-                    token: match candidate.provenance {
-                        Provenance::Token(token) => Some(token.id),
-                        _ => None,
-                    },
-                };
-                if !supports.contains(&support) {
-                    supports.push(support);
+        let mut cover = |candidates: &[Candidate<'a>]| -> Result<bool, EvaluationError> {
+            let mut covered = false;
+            for candidate in candidates {
+                if withheld && candidate.provenance == Provenance::Courtesy {
+                    continue;
+                }
+                if allowed_by(
+                    &candidate.card.grants,
+                    &candidate.card.except,
+                    &request,
+                    part,
+                    directory,
+                    observations,
+                )? {
+                    covered = true;
+                    let support = Support {
+                        card: candidate.card,
+                        token: match candidate.provenance {
+                            Provenance::Token(token) => Some(token.id),
+                            _ => None,
+                        },
+                    };
+                    if !supports.contains(&support) {
+                        supports.push(support);
+                    }
                 }
             }
-        }
+            Ok(covered)
+        };
+        let covered = cover(&usable)? || {
+            if lent.is_none() {
+                lent = Some(usable_lent(check, observations)?);
+            }
+            cover(lent.as_deref().unwrap_or_default())?
+        };
         let mut capped = true;
         for limit in check.limits {
             capped &= allowed_by(
@@ -275,6 +292,27 @@ fn try_evaluate<'a>(
         }
     }
     Ok(Evaluation::Allow(supports))
+}
+
+/// The usable cards of the invocation wallet. A card confined to the wallet's own invocation is
+/// usable here.
+fn usable_lent<'a>(
+    check: &Check<'a>,
+    observations: &dyn Observations,
+) -> Result<Vec<Candidate<'a>>, EvaluationError> {
+    let mut lent = Vec::new();
+    if let Some(wallet) = check.invocation {
+        for card in wallet.cards() {
+            let candidate = Candidate {
+                card,
+                provenance: Provenance::Wallet,
+            };
+            if is_usable(&candidate, Some(wallet.invocation()), check, observations)? {
+                lent.push(candidate);
+            }
+        }
+    }
+    Ok(lent)
 }
 
 /// Whether the part's resource is in the form that matching assumes: the resource kind of the
@@ -429,12 +467,13 @@ pub fn usable_here(
 }
 
 /// Whether the candidate can give authority at all: no tombstone on it or its ancestors, usable
-/// by [`usable_here`], every condition met by the trusted source address, and a valid token. No
-/// candidate here comes with an attributed invocation, so a confined card gives nothing, except
-/// through a token: a token's presenter runs no code of the invocation, and the token gives
-/// authority until the card ends.
+/// by [`usable_here`] for `attributed`, every condition met by the trusted source address, and a
+/// valid token. A confined card gives authority only from the wallet of its invocation, which
+/// passes the invocation as `attributed`, and through a token: a token's presenter runs no code
+/// of the invocation, and the token gives authority until the card ends.
 fn is_usable(
     candidate: &Candidate<'_>,
+    attributed: Option<&InvocationRef>,
     check: &Check<'_>,
     observations: &dyn Observations,
 ) -> Result<bool, EvaluationError> {
@@ -471,7 +510,7 @@ fn is_usable(
             return Ok(false);
         }
     }
-    match usable_here(card, None, check.now, observations)? {
+    match usable_here(card, attributed, check.now, observations)? {
         Usability::Usable => {}
         Usability::ConfinedElsewhere if matches!(candidate.provenance, Provenance::Token(_)) => {}
         Usability::Ended | Usability::ConfinedElsewhere => return Ok(false),

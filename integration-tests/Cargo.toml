@@ -19,6 +19,7 @@ golem-schema = { workspace = true, features = ["protobuf"] }
 golem-service-base = { workspace = true }
 golem-size-analysis = { workspace = true }
 golem-test-framework = { workspace = true }
+golem-worker-executor = { workspace = true }
 
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -49,13 +50,13 @@ tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 serde_yaml = { workspace = true }
+wasmtime = { workspace = true }
 
 [dev-dependencies]
 golem-shard-manager = { workspace = true }
 
 aws-sdk-s3 = { workspace = true }
 golem-cli = { workspace = true }
-golem-worker-executor = { workspace = true }
 flate2 = { workspace = true }
 goldenfile = { workspace = true }
 h2 = { workspace = true }

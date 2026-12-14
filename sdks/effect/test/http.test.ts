@@ -528,7 +528,7 @@ describe("Http defineAgent integration", () => {
       [Wit.Map(Schema.String, Schema.Number), true],
       [Schema.NullOr(Wit.Map(Schema.String, Schema.Boolean)), true],
       [Schema.Tuple([Schema.String, Schema.Number]), false],
-      [Schema.Union([Schema.String, Schema.Number]), false],
+      [Wit.Variant({ text: Schema.String, count: Schema.Number }), false],
       [Schema.Array(Schema.Array(Schema.String)), false],
       [Wit.Text(), false],
       [Schema.Array(Wit.Text()), false],

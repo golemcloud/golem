@@ -342,9 +342,7 @@ async fn granted_secret_view_works_without_environment_view(
 
 #[test]
 #[tracing::instrument]
-async fn secret_path_is_canonicalized_when_reading(
-    deps: &EnvBasedTestDependencies,
-) -> anyhow::Result<()> {
+async fn secret_path_is_exact_when_reading(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
     let creation = secret_creation(
@@ -362,8 +360,8 @@ async fn secret_path_is_canonicalized_when_reading(
         result.path,
         CanonicalAgentSecretPath(vec![
             "firstPathSegment".to_string(),
-            "secondPathSegment".to_string(),
-            "thirdPathSegment".to_string()
+            "SecondPathSegment".to_string(),
+            "third_path_segment".to_string()
         ])
     );
     assert_eq!(result.secret_type, creation.secret_type);
@@ -430,17 +428,27 @@ async fn creating_same_path_twice_should_fail(
 }
 
 #[test]
-async fn creating_same_path_in_different_casing_should_fail(
+async fn creating_secrets_with_different_spellings_creates_distinct_secrets(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
-    client
-        .create_agent_secret(&env.id.0, &secret_creation(&["secret_path"], Some(true)))
-        .await?;
-
+    let mut ids = std::collections::HashSet::new();
+    for path in ["MySecret", "mySecret", "my_secret"] {
+        let creation = secret_creation(&[path], Some(true));
+        let created = client.create_agent_secret(&env.id.0, &creation).await?;
+        assert!(ids.insert(created.id));
+        let fetched = client
+            .get_environment_agent_secret(&env.id.0, &creation.path.0)
+            .await?;
+        assert_eq!(fetched, created);
+    }
+    let missing = client
+        .get_environment_agent_secret(&env.id.0, &["MYSECRET".into()])
+        .await;
+    assert_api_error(&missing, 404, error_code::AGENT_SECRET_NOT_FOUND);
     let result = client
-        .create_agent_secret(&env.id.0, &secret_creation(&["secretPath"], Some(true)))
+        .create_agent_secret(&env.id.0, &secret_creation(&["my_secret"], Some(true)))
         .await;
 
     assert_api_error(&result, 409, error_code::AGENT_SECRET_ALREADY_EXISTS);
@@ -836,6 +844,18 @@ async fn apply_accepted_updates(
             Some(value.unwrap_or(original.clone()))
         );
         current = updated;
+        let mut repeated = current.destinations.clone();
+        repeated.reverse();
+        repeated.extend(current.destinations.first().cloned());
+        let same = rest
+            .patch(
+                &current,
+                &json!({"currentRevision": current.revision, "destinations": repeated}),
+                StatusCode::OK,
+            )
+            .await?;
+        let same: AgentSecretDto = serde_json::from_value(same)?;
+        assert_eq!(same, current);
     }
     Ok(current)
 }
@@ -873,6 +893,11 @@ async fn rejected_updates_leave_secret_unchanged(
         RejectedUpdate {
             update: json!({"currentRevision": stale_revision, "destinations": ["https://stale.example.com"],
             "secretValue": {"op": "set", "value": external(replacement.clone())}}),
+            status: StatusCode::CONFLICT,
+            invalid_destination: false,
+        },
+        RejectedUpdate {
+            update: json!({"currentRevision": stale_revision, "destinations": current.destinations}),
             status: StatusCode::CONFLICT,
             invalid_destination: false,
         },

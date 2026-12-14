@@ -23,6 +23,9 @@ use base64::Engine;
 use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::host_functions;
+use golem_common::model::oplog::payload::{
+    HostResponseGolemRpcResolvedAgentType, RpcAgentTypeReference,
+};
 use golem_common::model::oplog::public_oplog_entry::*;
 use golem_common::model::oplog::types::{
     FileSystemError, SerializableFsErrorCode, SerializableHttpErrorCode, SerializableHttpMethod,
@@ -1566,8 +1569,11 @@ fn agent_type_only_on_own_reference() {
         4,
         response(HostResponse::GolemRpcCreated(HostResponseGolemRpcCreated {
             result: Ok((same_tag, AgentFingerprint(Uuid::from_u128(0xF1F1)))),
-            agent_type: Some(billing),
-            type_id: None,
+            agent_type: Some(golem_common::model::oplog::payload::RpcAgentTypeReference {
+                agent_type_name: billing.agent_type.type_name,
+                type_id: same_tag.type_id().unwrap(),
+                implemented_by: billing.implemented_by,
+            }),
             target_environment_id: EnvironmentId(other_environment),
         })),
     );
@@ -2469,6 +2475,7 @@ fn rpc_typed_and_generic_give_same_tokens() {
         3,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(0),
+            invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: PublicAgentInvocation::AgentMethodInvocation(
                 AgentMethodInvocationParameters {
                     invocation_id: InvocationId(Uuid::from_u128(1)),
@@ -2910,6 +2917,43 @@ fn registered_agent_type_is_described_on_host_paths() {
 }
 
 #[test]
+fn rpc_reference_keeps_the_type_but_removes_ownership_on_host_paths() {
+    let schema = registered_agent_type();
+    let reference = RpcAgentTypeReference {
+        agent_type_name: schema.agent_type.type_name,
+        type_id: 17u32.try_into().unwrap(),
+        implemented_by: schema.implemented_by,
+    };
+    let entry = end(
+        4,
+        response(HostResponse::GolemRpcResolvedAgentType(
+            HostResponseGolemRpcResolvedAgentType {
+                result: Ok(Some(reference.clone())),
+            },
+        )),
+    );
+    for keep in all_keep() {
+        let out = rendered(
+            keep,
+            &entry,
+            Some(fqfn::<host_functions::GolemRpcResolveAgentType>()),
+        );
+        let output = json(&out.entry);
+        assert!(output.contains("\"counter\""), "{output}");
+        assert!(output.contains("componentRevision"), "{output}");
+        assert_no_marker(&output, "MARKER");
+        assert!(!output.contains(&reference.implemented_by.component_id.to_string()));
+        assert!(!output.contains(&reference.implemented_by.account_id.to_string()));
+    }
+    let typed = reference.into_typed_schema_value().unwrap();
+    let output = json(&render_typed(KeepFlags::default(), &typed));
+    assert!(
+        !output.contains("counter"),
+        "a customer value is not a trusted reference"
+    );
+}
+
+#[test]
 fn rpc_method_and_config_names_kept() {
     let out = rendered(
         KeepFlags::default(),
@@ -3091,7 +3135,6 @@ fn fingerprints_in_clear_on_trusted_paths() {
         response(HostResponse::GolemRpcCreated(HostResponseGolemRpcCreated {
             result: Ok((created_agent, AgentFingerprint(fingerprint))),
             agent_type: None,
-            type_id: None,
             target_environment_id: EnvironmentId(environment),
         })),
     );
@@ -3655,6 +3698,10 @@ fn report_entry_json_shape() {
                     start_index: OplogIndex::from_u64(2),
                     call_mode: golem_common::model::oplog::PublicEntityCallMode::Synchronous,
                     operation: None,
+                    env_overlay: Some(std::collections::BTreeMap::from([(
+                        "COLUMNS".to_string(),
+                        "MARKEROVERLAY".to_string(),
+                    )])),
                 },
                 ancestors: vec![],
             },
@@ -3688,11 +3735,14 @@ fn report_entry_json_shape() {
     assert_eq!(value["attribution"]["case"], "Entity");
     assert_eq!(value["attribution"]["payload"]["kind"], "record");
     assert_no_marker(&value.to_string(), "MARKERTOOL");
+    assert_no_marker(&value.to_string(), "MARKEROVERLAY");
+    assert!(value["attribution"].to_string().contains("COLUMNS"));
 
     let invocation = with_entry(
         4,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(0),
+            invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(
                 golem_common::model::oplog::AgentMethodInvocationParameters {
                     invocation_id: InvocationId(Uuid::from_u128(1)),
@@ -4247,7 +4297,10 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: Some(invocation_id()),
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: ts() }),
-        PublicOplogEntry::Interrupted(InterruptedParams { timestamp: ts() }),
+        PublicOplogEntry::Interrupted(InterruptedParams {
+            timestamp: ts(),
+            requester: Some(marker_user_caller()),
+        }),
         PublicOplogEntry::Exited(ExitedParams { timestamp: ts() }),
         PublicOplogEntry::SuccessfulUpdate(SuccessfulUpdateParams {
             timestamp: ts(),
@@ -4332,10 +4385,12 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
             timestamp: ts(),
             plugin: marker_plugin(),
+            requester: marker_account_caller(),
         }),
         PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
             timestamp: ts(),
             plugin: marker_plugin(),
+            requester: marker_user_caller(),
         }),
         PublicOplogEntry::Revert(RevertParams {
             timestamp: ts(),
@@ -4344,10 +4399,20 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                 end: OplogIndex::from_u64(10),
             },
             restored_revision: golem_common::model::component::ComponentRevision::new(3).unwrap(),
+            requester: marker_user_caller(),
+        }),
+        PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
+            timestamp: ts(),
+            requester: marker_user_caller(),
+        }),
+        PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+            timestamp: ts(),
+            requester: marker_user_caller(),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: ts(),
             invocation_id: invocation_id(),
+            requester: Some(marker_user_caller()),
         }),
         PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
             timestamp: ts(),
@@ -4489,12 +4554,27 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             resource_start_index: Some(OplogIndex::from_u64(12)),
             span_finished: marker_span_finished(),
         }),
-        PublicOplogEntry::Resumed(ResumedParams { timestamp: ts() }),
+        PublicOplogEntry::RpcWaiterRegistered(RpcWaiterRegisteredParams {
+            timestamp: ts(),
+            invocation_id: invocation_id(),
+            waiter_agent_id: marker_agent,
+            waiter_environment_id: EnvironmentId(secret_uuid(120)),
+            waiter_fingerprint: AgentFingerprint(secret_uuid(121)),
+        }),
+        PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+            timestamp: ts(),
+            invocation_id: invocation_id(),
+        }),
+        PublicOplogEntry::Resumed(ResumedParams {
+            timestamp: ts(),
+            requester: Some(marker_account_caller()),
+        }),
     ];
     for invocation in invocations {
         entries.push(PublicOplogEntry::AgentInvocationStarted(
             AgentInvocationStartedParams {
                 timestamp: ts(),
+                invocation_id: invocation_id(),
                 invocation: invocation.clone(),
                 wallet_pin: golem_common::model::card::PublicInvocationWalletPin {
                     wallet_token: golem_common::model::card::WalletVersionToken {
@@ -4613,6 +4693,10 @@ fn entity_invocation() -> golem_common::model::oplog::PublicEntityInvocation {
         },
         start_index: OplogIndex::from_u64(2),
         call_mode: PublicEntityCallMode::Synchronous,
+        env_overlay: Some(std::collections::BTreeMap::from([(
+            "COLUMNS".to_string(),
+            "MARKER".to_string(),
+        )])),
         operation: Some(PublicEntityInvocationOperation::Tool(
             PublicToolInvocationOperation {
                 command_path: vec!["MARKER".into()],
@@ -4652,7 +4736,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 57, "{kinds:?}");
+    assert_eq!(kinds.len(), 61, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =
@@ -4834,6 +4918,7 @@ fn public_json_method_input_case(raw: &[u8], typed: bool) {
         3,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(0),
+            invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: PublicAgentInvocation::AgentMethodInvocation(
                 AgentMethodInvocationParameters {
                     invocation_id: InvocationId(Uuid::from_u128(1)),
@@ -4959,6 +5044,45 @@ fn update_requester_keeps_kinds_and_turns_pairs_into_tokens() {
     );
 }
 
+/// The requester on the entry of a control's effect is exported as a caller: kinds kept, pairs as
+/// tokens, no claims.
+#[test]
+fn control_requester_keeps_kinds_and_turns_pairs_into_tokens() {
+    let entries = every_entry_kind();
+    for (entry_type, original_kind, immediate_kind) in [
+        ("Interrupted", "user", "agent"),
+        ("Resumed", "account", "tool"),
+        ("CancelPendingInvocation", "user", "agent"),
+        ("SimulatedCrash", "user", "agent"),
+        ("ResumeRequested", "user", "agent"),
+        ("Revert", "user", "agent"),
+        ("ActivatePlugin", "account", "tool"),
+        ("DeactivatePlugin", "user", "agent"),
+    ] {
+        let entry = entries
+            .iter()
+            .find(|e| e.entry.entry_type() == entry_type)
+            .unwrap_or_else(|| panic!("an entry of type {entry_type}"));
+        let out = rendered(KeepFlags::default(), entry, None);
+        let report = json(&out.entry);
+        assert!(!report.contains("claims"), "{entry_type}: {report}");
+        assert_no_marker(&report, "MARKER");
+        let requester = field(&out.entry, "requester");
+        let original = as_case(record_field(requester, "original"));
+        let immediate = as_case(record_field(requester, "immediate"));
+        assert_eq!(
+            original.case.as_deref(),
+            Some(original_kind),
+            "{entry_type}"
+        );
+        assert_eq!(
+            immediate.case.as_deref(),
+            Some(immediate_kind),
+            "{entry_type}"
+        );
+    }
+}
+
 #[test]
 fn caller_keeps_kinds_and_turns_pairs_into_tokens() {
     let key = key();
@@ -4971,6 +5095,7 @@ fn caller_keeps_kinds_and_turns_pairs_into_tokens() {
             2,
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
                 timestamp: Timestamp::from(TS),
+                invocation_id: InvocationId(Uuid::from_u128(1)),
                 invocation: golem_common::model::oplog::PublicAgentInvocation::SaveSnapshot(
                     golem_common::model::oplog::SaveSnapshotParameters { caller },
                 ),

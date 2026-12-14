@@ -101,6 +101,6 @@ secretDefaults:
 - `Secret` handles refuse serialization, so a stray log of `this.config` cannot leak a secret.
 - Secret values are stored **per-environment**, not per-agent-instance.
 - Secrets are **not** stored in the `config` section of `golem.yaml` — use `secretDefaults` for dev environments only.
-- Missing required secrets cause agent creation to fail.
+- Deployment rejects a missing required secret unless a matching default initializes it. An existing secret without a value can still fail at agent startup.
 - The `--type` flag accepts TypeScript type names: `string`, `s32`, `boolean`, `string[]` (if parsing as TypeScript fails, the other supported languages' type syntax is tried).
 - If the agent also needs non-secret typed config guidance, use `golem-add-config-ts` alongside this skill.

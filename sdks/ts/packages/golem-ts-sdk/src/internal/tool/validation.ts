@@ -565,7 +565,7 @@ function validateCodec(codec: SchemaCodec, position: string): void {
   toolBuildError(schemaErrorCode(error), `schema at ${position}: ${error.message}`);
 }
 
-function schemaErrorCode(
+export function schemaErrorCode(
   error: SchemaValidationError,
 ): 'unresolved-type-ref' | 'ill-formed-schema' {
   return error.code === 'dangling-ref' ? 'unresolved-type-ref' : 'ill-formed-schema';

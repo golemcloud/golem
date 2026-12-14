@@ -903,7 +903,7 @@ async fn a_crash_during_an_upload_restarts_with_the_tree_of_a_run_without_a_cras
                 Agent::start(&executor, &context, initial_file_system, "crashing", &[]).await?;
             let (before, last) = operations.split_at(operations.len() - 1);
             agent.apply_all(&executor, before).await?;
-            let confirmed = agent.confirmed(&executor).await?;
+            agent.confirmed(&executor).await?;
             let held = store.hold_next_save();
             agent.apply_all(&executor, last).await?;
             // The snapshot of the last operation can be skipped, when the job before it still deletes
@@ -915,7 +915,19 @@ async fn a_crash_during_an_upload_restarts_with_the_tree_of_a_run_without_a_cras
                 }
             })
             .await?;
-            let newest = agent.records(&executor).await?.newest_name();
+            // An upload that was still running when the wait above returned can confirm a newer
+            // snapshot before the held one starts, so the restart restores the newest snapshot
+            // that is confirmed at the crash.
+            let records = agent.records(&executor).await?;
+            let newest = records.newest_name();
+            let confirmed = records
+                .snapshots
+                .iter()
+                .rev()
+                .flatten()
+                .find(|name| records.is_confirmed(name))
+                .map(|name| name.to_string())
+                .expect("a confirmed snapshot before the crash");
             // The crash: the executor goes away while the upload of the last snapshot is held.
             executor.release().await?;
             drop(held);
@@ -1055,7 +1067,7 @@ async fn a_start_during_an_upload_waits_for_it_and_then_confirms_its_snapshot(
         let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent =
             Agent::start(&executor, &context, initial_file_system, "start-waits", &[]).await?;
-        store.set_save_delay(Duration::from_secs(3));
+        let held = store.hold_next_save();
         agent
             .apply_all(
                 &executor,
@@ -1066,9 +1078,8 @@ async fn a_start_during_an_upload_waits_for_it_and_then_confirms_its_snapshot(
             )
             .await?;
         let live = agent.describe(&executor).await?;
-        let named = poll_some(SNAPSHOT_TIMEOUT, "a named snapshot", || async {
-            let records = agent.records(&executor).await?;
-            Ok(records.newest_name())
+        let named = poll_some(SNAPSHOT_TIMEOUT, "the held upload", || async {
+            Ok(held.name())
         })
         .await?;
         let (owned, fingerprint) = agent.incarnation(&executor, &context).await?;
@@ -1079,12 +1090,15 @@ async fn a_start_during_an_upload_waits_for_it_and_then_confirms_its_snapshot(
             .contains(&named);
         let restores = store.restored_names().len();
 
+        // The start begins while the upload is still held; the test then lets the upload go on.
         let started = std::time::Instant::now();
-        executor.resume(&agent.worker_id, false).await?;
+        let (resumed, ()) = futures::join!(executor.resume(&agent.worker_id, false), async {
+            held.release()
+        });
+        resumed?;
         let after_start = agent.describe(&executor).await?;
         let waited = started.elapsed();
         let records = agent.records(&executor).await?;
-        store.set_save_delay(Duration::ZERO);
 
         assert!(!stored_at_start);
         assert!(records.is_confirmed(&named), "{records:?}");
