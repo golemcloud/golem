@@ -28,6 +28,8 @@ export class ToolProblem
   })
 {}
 
+// The tools only read the stored dashboard: no writes, the same answer until the next compute, and
+// no calls to outside services.
 const GetOrder = Tool.make("get_order", {
   description: "The open PRs in the dashboard's review and merge order, best first. " +
     "mode: 'transitive' (default) ranks by all Linear work a PR unblocks through chains of " +
@@ -39,7 +41,9 @@ const GetOrder = Tool.make("get_order", {
   parameters: OrderQuery,
   success: OrderAnswer,
   failure: ToolProblem
-})
+}).annotate(Tool.Readonly, true)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
 
 const GetPr = Tool.make("get_pr", {
   description: "Everything the dashboard knows about one PR: its rank in both modes, next step, " +
@@ -49,7 +53,9 @@ const GetPr = Tool.make("get_pr", {
   parameters: Schema.Struct({ pr: Schema.String }),
   success: PrDetail,
   failure: ToolProblem
-})
+}).annotate(Tool.Readonly, true)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
 
 const MyWork = Tool.make("my_work", {
   description: "A person's tasks, grouped as on the dashboard's My work view: PRs to merge, " +
@@ -60,7 +66,9 @@ const MyWork = Tool.make("my_work", {
   success: WorkAnswer,
   failure: ToolProblem,
   dependencies: [Caller]
-})
+}).annotate(Tool.Readonly, true)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
 
 export const DashboardTools = Toolkit.make(GetOrder, GetPr, MyWork)
 
