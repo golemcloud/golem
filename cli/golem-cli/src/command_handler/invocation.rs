@@ -86,7 +86,7 @@ impl InvocationCommandHandler {
                 b,
                 align,
                 cursor,
-            } => self.cmd_diff(a, b, align, cursor).await,
+            } => self.cmd_diff(a, b, align, cursor.map(|cursor| *cursor)).await,
         }
     }
 

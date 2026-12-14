@@ -2094,8 +2094,8 @@ pub mod worker {
             align: DiffAlignment,
             /// The `cursor` of the previous page: reads the page after it. Pass it back
             /// unchanged, with the same agents and the same `--align`.
-            #[arg(long)]
-            cursor: Option<DiffCursor>,
+            #[arg(long, value_parser = |value: &str| value.parse::<DiffCursor>().map(Box::new))]
+            cursor: Option<Box<DiffCursor>>,
         },
         /// DESTRUCTIVE: Rewrites the agent's oplog by undoing recent operations. Reverted entries are lost. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_REVERT)]
@@ -2996,8 +2996,8 @@ pub mod invocation {
             align: DiffAlignment,
             /// The `cursor` of the previous page: reads the page after it. Pass it back
             /// unchanged, with the same invocations and the same `--align`.
-            #[arg(long)]
-            cursor: Option<DiffCursor>,
+            #[arg(long, value_parser = |value: &str| value.parse::<DiffCursor>().map(Box::new))]
+            cursor: Option<Box<DiffCursor>>,
         },
     }
 

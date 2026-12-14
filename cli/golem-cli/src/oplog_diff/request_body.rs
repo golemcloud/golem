@@ -118,8 +118,8 @@ impl RequestBody {
             return None;
         }
         let mut words = [0u32; 8];
-        for (word, bytes) in words.iter_mut().zip(state.chunks_exact(4)) {
-            *word = u32::from_be_bytes(bytes.try_into().ok()?);
+        for (word, bytes) in words.iter_mut().zip(state.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
         }
         let tail = unhex(tail)?;
         if tail.len() as u64 != length % 64 {
@@ -182,7 +182,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     (0..text.len())
@@ -232,7 +232,7 @@ impl Sha256Stream {
         last.extend_from_slice(&(self.length * 8).to_be_bytes());
         compress(&mut state, &last);
         let mut digest = [0; 32];
-        for (word, bytes) in state.iter().zip(digest.chunks_exact_mut(4)) {
+        for (word, bytes) in state.iter().zip(digest.as_chunks_mut::<4>().0) {
             bytes.copy_from_slice(&word.to_be_bytes());
         }
         digest
@@ -242,8 +242,10 @@ impl Sha256Stream {
 /// Compresses `blocks`, a whole number of 64-byte blocks, into `state`.
 fn compress(state: &mut [u32; 8], blocks: &[u8]) {
     let blocks = blocks
-        .chunks_exact(64)
-        .map(sha2::digest::generic_array::GenericArray::clone_from_slice)
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .map(|block| sha2::digest::generic_array::GenericArray::clone_from_slice(block))
         .collect::<Vec<_>>();
     sha2::compress256(state, &blocks);
 }
