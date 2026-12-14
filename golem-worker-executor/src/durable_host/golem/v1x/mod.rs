@@ -872,6 +872,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
             let retry_properties = RetryContext::golem_api("revert-agent");
             let owned_agent_id = OwnedAgentId::new(self.owned_agent_id.environment_id, &agent_id);
+            // The requester is the caller of every call that this code makes: the original
+            // caller of the chain, and this code as the immediate one.
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let result = loop {
                 let result = self
                     .worker_proxy()
@@ -879,9 +882,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         &owned_agent_id,
                         target.clone(),
                         resolved_revert.clone(),
-                        // The requester is the caller of every call that this code makes:
-                        // the original caller of the chain, and this code as the immediate one.
-                        self.outgoing_caller(),
+                        caller.clone(),
                         handle.agent_auth_ctx(),
                     )
                     .await;
