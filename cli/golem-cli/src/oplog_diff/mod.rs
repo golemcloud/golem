@@ -887,6 +887,11 @@ async fn diff_page(
             b: seek(reads, b, None).await?,
         },
     };
+    // A page aligns at most `count` positions: each operand has at most one item for each entry
+    // of its oplog page.
+    if cursor.position.checked_add(count).is_none() {
+        bail!("Invalid diff cursor: {cursor}");
+    }
     let a_page = read_operand(reads, a, cursor.a.clone(), count).await?;
     let b_page = read_operand(reads, b, cursor.b.clone(), count).await?;
     Ok(align(cursor, a_page, b_page))

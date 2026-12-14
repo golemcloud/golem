@@ -1079,6 +1079,30 @@ async fn the_calls_of_an_invocation_include_the_calls_of_their_owners_across_pag
     }
 }
 
+/// A cursor whose position the next page could carry past the largest position is invalid, also
+/// when the position is just below the largest one, and the diff fails with an invalid-cursor
+/// error instead of an overflow.
+#[test]
+async fn a_cursor_whose_position_would_overflow_is_invalid() {
+    let oplog = items(&["x"]);
+    for (position, count) in [(u64::MAX, 1), (u64::MAX - 1, 2)] {
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
+        let cursor = DiffCursor::from_str(&format!("{position}.0.r.n.n.r.n.n")).unwrap();
+
+        let error = diff_page(
+            &mut oplogs,
+            &agent_operand(1),
+            &agent_operand(2),
+            Some(&cursor),
+            count,
+        )
+        .await
+        .expect_err("the position would overflow");
+
+        assert!(error.to_string().contains("Invalid diff cursor"), "{error}");
+    }
+}
+
 /// Two runs that did the same, whose calls end in another order on each side, have no pairs at
 /// any page size. When one operand finds the end of its open call while the other still looks
 /// for it, the diff aligns nothing on that page, and the next page reads that end again instead
