@@ -21,8 +21,12 @@ export interface DynamicInvocation<T> {
 
 export interface DynamicAgentClientSurface {
   readonly agentId: ParsedAgentId;
-  readonly actorId: ParsedAgentId;
   method(name: string): DynamicAgentMethodSurface;
+}
+
+/** SDK-produced dynamic client with forwarding actor aliases. */
+export interface DynamicAgentClientView extends DynamicAgentClientSurface {
+  readonly actorId: ParsedAgentId;
 }
 
 export interface DynamicAgentMethodSurface {
@@ -37,7 +41,7 @@ export interface DynamicAgentMethodSurface {
   scheduleValue(at: Datetime, input: SchemaValue): CancelableScheduledInvocationReceipt;
 }
 
-export class DynamicAgentClient implements DynamicAgentClientSurface {
+export class DynamicAgentClient implements DynamicAgentClientView {
   readonly agentId: ParsedAgentId;
   private readonly remote: RemoteAgentHandle;
 

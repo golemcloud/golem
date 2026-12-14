@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { nonEnumerableAliases } from './internal/nonEnumerableAliases';
 import {
   getAllAgentTypes as hostGetAllAgentTypes,
   getAgentType as hostGetAgentType,
@@ -64,6 +65,7 @@ export {
   DynamicAgentClient,
   DynamicAgentMethod,
   type DynamicAgentClientSurface,
+  type DynamicAgentClientView,
   type DynamicAgentMethodSurface,
   type DynamicInvocation,
 } from './dynamicClient';
@@ -95,6 +97,7 @@ export {
   DynamicAgentClient as DynamicActorClient,
   DynamicAgentMethod as DynamicActorMethod,
   type DynamicAgentClientSurface as DynamicActorClientSurface,
+  type DynamicAgentClientView as DynamicActorClientView,
   type DynamicAgentMethodSurface as DynamicActorMethodSurface,
 } from './dynamicClient';
 export type { RemoteAgentError as RemoteActorError } from './bridge/agent';
@@ -280,9 +283,13 @@ export class AgentType {
 
 export interface ReflectedPhantomClient {
   readonly agentId: ParsedAgentId;
-  readonly actorId: ParsedAgentId;
   readonly phantomId: Uuid;
   readonly client: ReflectedAgentClient;
+}
+
+/** SDK-produced phantom allocation with forwarding actor aliases. */
+export interface ReflectedPhantomClientView extends ReflectedPhantomClient {
+  readonly actorId: ParsedAgentId;
 }
 
 export class ReflectedAgentClientFactory {
@@ -325,7 +332,7 @@ export class ReflectedAgentClientFactory {
   newPhantom(
     input: JsonValue,
     config: readonly ReflectedConfigJsonEntry[] = [],
-  ): ReflectedPhantomClient | ReflectedAgentClient {
+  ): ReflectedPhantomClientView | ReflectedAgentClient {
     return this.newPhantomValue(
       this.agentType.constructorInput.packJson(input),
       this.agentType.packConfigJson(config),
@@ -335,18 +342,21 @@ export class ReflectedAgentClientFactory {
   newPhantomValue(
     input: SchemaValue,
     config: readonly AgentConfigEntry[] = [],
-  ): ReflectedPhantomClient | ReflectedAgentClient {
+  ): ReflectedPhantomClientView | ReflectedAgentClient {
     if (this.agentType.mode === 'ephemeral') return this.create(input, undefined, config);
     const phantomId = Uuid.generate();
     const agentId = this.agentType.agentIdValue(input, phantomId);
-    return {
-      agentId,
-      get actorId() {
-        return agentId;
+    return nonEnumerableAliases(
+      {
+        agentId,
+        get actorId() {
+          return agentId;
+        },
+        phantomId,
+        client: this.create(input, phantomId, config),
       },
-      phantomId,
-      client: this.create(input, phantomId, config),
-    };
+      'actorId',
+    );
   }
 
   private create(

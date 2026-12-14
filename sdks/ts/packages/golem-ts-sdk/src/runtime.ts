@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { nonEnumerableAliases } from './internal/nonEnumerableAliases';
 // Self-contained SDK runtime, built ONLY on the new schema model: it compiles
 // id/method schemas to `SchemaCodec`s, assembles the WIT `AgentType` via
 // `GraphEncoder`, and dispatches decode → handler (`this` = state) → encode.
@@ -1062,16 +1063,19 @@ export function registerAgentInitiator(
           ).load;
           state = await load(
             { state: savedState, parts },
-            {
-              id: idRecord as never,
-              agentId: resolved.val.agentId,
-              get actorId() {
-                return resolved.val.agentId;
+            nonEnumerableAliases(
+              {
+                id: idRecord as never,
+                agentId: resolved.val.agentId,
+                get actorId() {
+                  return resolved.val.agentId;
+                },
+                principal: sdkPrincipal,
+                phantomId,
+                config,
               },
-              principal: sdkPrincipal,
-              phantomId,
-              config,
-            },
+              'actorId',
+            ),
           );
         } else {
           if (parts.size > 0) {
@@ -1092,16 +1096,22 @@ export function registerAgentInitiator(
               >['snapshot']
             >;
             const load = snapshot.load;
-            state = await load(bytes, {
-              id: idRecord as never,
-              agentId: resolved.val.agentId,
-              get actorId() {
-                return resolved.val.agentId;
-              },
-              principal: sdkPrincipal,
-              phantomId,
-              config,
-            });
+            state = await load(
+              bytes,
+              nonEnumerableAliases(
+                {
+                  id: idRecord as never,
+                  agentId: resolved.val.agentId,
+                  get actorId() {
+                    return resolved.val.agentId;
+                  },
+                  principal: sdkPrincipal,
+                  phantomId,
+                  config,
+                },
+                'actorId',
+              ),
+            );
           } else if (reg.snapshotStateSchema) {
             state = await validateSnapshotState(
               reg.snapshotStateSchema,

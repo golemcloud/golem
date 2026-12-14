@@ -75,6 +75,11 @@ describe("actor and function terminology", () => {
     expect(Actor.dispatchDiscoverActorTypes()).toEqual(Golem.Agent.dispatchDiscoverAgentTypes())
     const client = Golem.defineActorClient({ name: spec.name, id: {}, methods: spec.methods })
     expect(client.actorId).toBe(client.agentId)
+    for (const surface of [spec, implemented, client]) {
+      expect(Object.getOwnPropertyDescriptor(surface, "actorId")?.enumerable).toBe(false)
+      expect(Object.keys(surface)).not.toContain("actorId")
+      expect({ ...surface }).not.toHaveProperty("actorId")
+    }
     const ephemeral = Golem.defineAgentClient({
       name: "Ephemeral",
       mode: "ephemeral",

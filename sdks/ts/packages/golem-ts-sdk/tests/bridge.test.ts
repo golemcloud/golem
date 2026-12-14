@@ -753,6 +753,10 @@ describe('public bridge runtime', () => {
 
   it('wraps malformed raw agent output with agent and method context', async () => {
     const remote = bridge.resolveRemoteAgent('Example', bridge.v.tuple([]));
+    expect(remote.actorId).toBe(remote.agentId);
+    expect(Object.getOwnPropertyDescriptor(remote, 'actorId')?.enumerable).toBe(false);
+    expect({ ...remote }).not.toHaveProperty('actorId');
+    expect(JSON.parse(JSON.stringify(remote))).toEqual({ agentId: remote.agentId });
     const rpc = vi.mocked(WasmRpc).mock.results.at(-1)!.value as {
       asyncInvokeAndAwait: ReturnType<typeof vi.fn>;
     };

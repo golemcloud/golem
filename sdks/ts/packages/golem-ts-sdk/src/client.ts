@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { nonEnumerableAliases } from './internal/nonEnumerableAliases';
 // Wasm-RPC clients attached to agent definitions. `def.client.get(id)` returns a
 // typed proxy that calls a remote agent declared with the same definition. The wire encoding
 // is built from the LOCAL def's `SchemaCodec`s — the same codecs the exported
@@ -157,8 +158,14 @@ export type RemoteClient<
 export interface PhantomClientDetails<Methods extends MethodsRecord> {
   readonly client: RemoteClient<Methods>;
   readonly agentId: ParsedAgentId;
-  readonly actorId: ParsedAgentId;
   readonly phantomId: Uuid;
+}
+
+/** SDK-produced phantom allocation with forwarding actor aliases. */
+export interface PhantomClientDetailsView<
+  Methods extends MethodsRecord,
+> extends PhantomClientDetails<Methods> {
+  readonly actorId: ParsedAgentId;
 }
 
 /** Address existing agents or create a fresh phantom agent client. */
@@ -207,7 +214,7 @@ export interface RemoteClientFactory<
     id: InferRecord<CallerInput<Id>>,
     config?: ConfigOverrides<Config>,
     options?: RemoteClientOptions,
-  ): PhantomClientDetails<Methods>;
+  ): PhantomClientDetailsView<Methods>;
 }
 
 /** Creates logical ephemeral clients whose final identity is allocated per invocation. */
@@ -311,7 +318,19 @@ function defineAgentClientImpl(spec: {
         config: spec.config,
         mode: spec.mode ?? 'durable',
       };
-    return Object.freeze({ ...full, ...buildAgentClientSurface(full, true) });
+    const surface = buildAgentClientSurface(full, true);
+    return Object.freeze(
+      nonEnumerableAliases(
+        {
+          ...full,
+          ...surface,
+          get actorId() {
+            return surface.agentId;
+          },
+        },
+        'actorId',
+      ),
+    );
   }
   if (
     spec.name !== undefined ||
@@ -718,20 +737,23 @@ export function buildAgentClientSurface<
     id: InferRecord<CallerInput<Id>>,
     config?: ConfigOverrides<Config>,
     options?: RemoteClientOptions,
-  ): PhantomClientDetails<Methods> | RemoteClient<Methods, 'ephemeral'> => {
+  ): PhantomClientDetailsView<Methods> | RemoteClient<Methods, 'ephemeral'> => {
     if (def.mode === 'ephemeral') {
       return createClient(id, undefined, config, options) as RemoteClient<Methods, 'ephemeral'>;
     }
     const phantomId = Uuid.generate();
     const agentId = createAgentId(id, phantomId);
-    return {
-      client: createClient(id, phantomId, config, options) as RemoteClient<Methods>,
-      agentId,
-      get actorId() {
-        return agentId;
+    return nonEnumerableAliases(
+      {
+        client: createClient(id, phantomId, config, options) as RemoteClient<Methods>,
+        agentId,
+        get actorId() {
+          return agentId;
+        },
+        phantomId,
       },
-      phantomId,
-    };
+      'actorId',
+    );
   };
 
   let client;
@@ -751,30 +773,33 @@ export function buildAgentClientSurface<
     } as RemoteClientFactory<Id, Methods, Config>;
   }
 
-  return {
-    client: client as Mode extends 'ephemeral'
-      ? EphemeralRemoteClientFactory<Id, Methods, Config>
-      : RemoteClientFactory<Id, Methods, Config>,
-    agentId: createAgentId as Mode extends 'ephemeral'
-      ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
-      : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId,
-    get actorId() {
-      return this.agentId;
+  return nonEnumerableAliases(
+    {
+      client: client as Mode extends 'ephemeral'
+        ? EphemeralRemoteClientFactory<Id, Methods, Config>
+        : RemoteClientFactory<Id, Methods, Config>,
+      agentId: createAgentId as Mode extends 'ephemeral'
+        ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
+        : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId,
+      get actorId() {
+        return this.agentId;
+      },
+      [bindAgentClient](agentId, config, options) {
+        const entries = config
+          ? encodeConfigOverrides(configDecls, config as Record<string, unknown>)
+          : [];
+        return bindExistingAgent(
+          def.name,
+          idCodecs,
+          methodCodecs,
+          fallible,
+          agentId,
+          def.mode,
+          entries,
+          options,
+        );
+      },
     },
-    [bindAgentClient](agentId, config, options) {
-      const entries = config
-        ? encodeConfigOverrides(configDecls, config as Record<string, unknown>)
-        : [];
-      return bindExistingAgent(
-        def.name,
-        idCodecs,
-        methodCodecs,
-        fallible,
-        agentId,
-        def.mode,
-        entries,
-        options,
-      );
-    },
-  };
+    'actorId',
+  );
 }

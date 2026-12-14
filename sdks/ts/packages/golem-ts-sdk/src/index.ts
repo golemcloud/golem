@@ -209,6 +209,7 @@ export type {
   EphemeralInvocationResult,
   EphemeralRemoteClientFactory,
   PhantomClientDetails,
+  PhantomClientDetailsView,
   RemoteAgentError,
   RemoteCallErrorCause,
   RemoteCallOptions,
@@ -240,7 +241,11 @@ export {
   getAgentType as getReflectedAgentType,
   getToolType as getReflectedToolType,
 } from './reflection';
-export type { ReflectedInvocation, ReflectedPhantomClient } from './reflection';
+export type {
+  ReflectedInvocation,
+  ReflectedPhantomClient,
+  ReflectedPhantomClientView,
+} from './reflection';
 export type { CollectedToolInvocation, StartedToolInvocation } from './bridge/tool';
 export { ToolStreamError } from './internal/tool/startedToolInvocation';
 

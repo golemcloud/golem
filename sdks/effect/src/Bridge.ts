@@ -1,5 +1,6 @@
 /** Effect-native runtime used by generated guest agent bridges. @since 1.6.0 */
 import { Effect, Schema, SchemaGetter, Scope, Stream } from "effect"
+import { nonEnumerableAliases } from "./internal/nonEnumerableAliases.js"
 import type * as AgentHost from "golem:agent/host@2.0.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
 import { parseUuid, uuidToString } from "golem:core/types@2.0.0"
@@ -356,8 +357,6 @@ export interface ScopeCardOptions {
 /** Definition-independent generated guest RPC handle. @since 1.6.0 @category clients */
 export interface RemoteAgentHandle {
   readonly agentId: string
-  /** Bound actor identity. @since 1.6.0 @category models */
-  readonly actorId: string
   readonly invokeAndAwait: <A>(
     name: string,
     input: SchemaValue,
@@ -427,7 +426,12 @@ export const decodeWire = <A>(
   }
 }
 
-const remote = (rpc: RpcConnection, agentId: string): RemoteAgentHandle => {
+/** SDK-produced remote handle with forwarding actor aliases. @since 1.6.0 @category clients */
+export interface RemoteAgentHandleView extends RemoteAgentHandle {
+  readonly actorId: string
+}
+
+const remote = (rpc: RpcConnection, agentId: string): RemoteAgentHandleView => {
   const awaitWithMetadata = <A>(
     name: string,
     input: SchemaValue,
@@ -456,20 +460,23 @@ const remote = (rpc: RpcConnection, agentId: string): RemoteAgentHandle => {
       Effect.flatMap((time) => encode(input).pipe(Effect.map((tree) => [time, tree] as const))),
       Effect.flatMap(([time, tree]) => scheduleCancelableInvocation(rpc, time, name, tree)),
     )
-  return {
-    agentId,
-    get actorId() {
-      return this.agentId
+  return nonEnumerableAliases<RemoteAgentHandleView>(
+    {
+      agentId,
+      get actorId() {
+        return this.agentId
+      },
+      invokeAndAwait: (name, input, decode, options) =>
+        Effect.map(awaitWithMetadata(name, input, decode, options), ({ value }) => value),
+      invokeAndAwaitWithMetadata: awaitWithMetadata,
+      invoke: (name, input) => Effect.asVoid(invokeWithMetadata(name, input)),
+      invokeWithMetadata,
+      scheduleCancelable: (at, name, input) =>
+        Effect.map(scheduleWithMetadata(at, name, input), ({ cancel }) => ({ cancel })),
+      scheduleCancelableWithMetadata: scheduleWithMetadata,
     },
-    invokeAndAwait: (name, input, decode, options) =>
-      Effect.map(awaitWithMetadata(name, input, decode, options), ({ value }) => value),
-    invokeAndAwaitWithMetadata: awaitWithMetadata,
-    invoke: (name, input) => Effect.asVoid(invokeWithMetadata(name, input)),
-    invokeWithMetadata,
-    scheduleCancelable: (at, name, input) =>
-      Effect.map(scheduleWithMetadata(at, name, input), ({ cancel }) => ({ cancel })),
-    scheduleCancelableWithMetadata: scheduleWithMetadata,
-  }
+    "actorId",
+  )
 }
 
 /** Resolve a remote guest agent using injected host services and scoped ownership. @since 1.6.0 @category clients */
@@ -479,7 +486,11 @@ export const resolveRemoteAgent = (
   phantomId: string | undefined,
   configs: readonly AgentConfigEntry[],
   mode: "durable" | "ephemeral",
-): Effect.Effect<RemoteAgentHandle, RemoteCallError, RpcClient | AgentHostClient | Scope.Scope> =>
+): Effect.Effect<
+  RemoteAgentHandleView,
+  RemoteCallError,
+  RpcClient | AgentHostClient | Scope.Scope
+> =>
   Effect.suspend(() =>
     Effect.gen(function* () {
       const constructorTree = yield* encode(constructor)
@@ -530,5 +541,6 @@ export {
   agentStreamFromHandle as actorStreamFromHandle,
   type AgentConfigEntry as ActorConfigEntry,
   type RemoteAgentHandle as RemoteActorHandle,
+  type RemoteAgentHandleView as RemoteActorHandleView,
   resolveRemoteAgent as resolveRemoteActor,
 } from "./Bridge.js"

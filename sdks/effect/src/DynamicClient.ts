@@ -1,5 +1,6 @@
 /** Schema-value RPC for callers that only have an environment-scoped agent ID. @since 1.6.0 */
 import { Effect, Scope } from "effect"
+import { nonEnumerableAliases } from "./internal/nonEnumerableAliases.js"
 import type * as AgentHost from "golem:agent/host@2.0.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
 import type { Identity } from "./AgentIdentity.js"
@@ -59,9 +60,12 @@ export interface DynamicMethod {
 /** @since 1.6.0 @category models */
 export interface DynamicAgentClient {
   readonly agentId: string
-  /** Bound actor identity. @since 1.6.0 @category models */
-  readonly actorId: string
   readonly method: (name: string) => DynamicMethod
+}
+
+/** SDK-produced dynamic client with forwarding actor aliases. @since 1.6.0 @category models */
+export interface DynamicAgentClientView extends DynamicAgentClient {
+  readonly actorId: string
 }
 
 /**
@@ -73,7 +77,7 @@ export interface DynamicAgentClient {
 export const bind = (
   identity: Identity,
 ): Effect.Effect<
-  DynamicAgentClient,
+  DynamicAgentClientView,
   RemoteCallError | AgentIdentityError,
   RpcClient | Scope.Scope
 > =>
@@ -90,15 +94,23 @@ export const bind = (
       ),
       (connection) => Effect.sync(() => connection.drop()),
     )
-    return Object.freeze({
-      agentId: identity.encoded,
-      get actorId() {
-        return this.agentId
-      },
-      method: (name: string) => dynamicMethod(rpc, name),
-    })
+    return Object.freeze(
+      nonEnumerableAliases(
+        {
+          agentId: identity.encoded,
+          get actorId() {
+            return this.agentId
+          },
+          method: (name: string) => dynamicMethod(rpc, name),
+        },
+        "actorId",
+      ),
+    )
   })
 /** Actor identity failure; retains its original tag. @since 1.6.0 @category errors */
 export { AgentIdentityError as ActorIdentityError } from "./internal/agentIdentityError.js"
 /** Schema-native actor client. @since 1.6.0 @category models */
-export type { DynamicAgentClient as DynamicActorClient } from "./DynamicClient.js"
+export type {
+  DynamicAgentClient as DynamicActorClient,
+  DynamicAgentClientView as DynamicActorClientView,
+} from "./DynamicClient.js"

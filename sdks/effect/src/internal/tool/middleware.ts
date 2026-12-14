@@ -4,6 +4,7 @@ import type * as StreamsWit from "golem:tool/streams@0.1.0"
 import type * as Agent from "golem:agent/common@2.0.0"
 import { Cause, Context, Effect, Exit, Layer, Schema, Scope, Stream } from "effect"
 import { AbortableStreamIterable } from "../abortableStreamIterable.js"
+import { nonEnumerableAliases } from "../nonEnumerableAliases.js"
 import { schemaShapesMatch } from "../schema-model/model.js"
 import { schemaGraphFromWit } from "../schema-model/wit.js"
 import { type CompiledWitCodec, compile } from "../../WitCodec.js"
@@ -831,23 +832,27 @@ export const toolMiddlewareGuest = {
         ),
       )
       return yield* entry.handler(
-        {
-          toolName,
-          tool,
-          get functionName() {
-            return this.toolName
+        nonEnumerableAliases(
+          {
+            toolName,
+            tool,
+            get functionName() {
+              return this.toolName
+            },
+            get function() {
+              return this.tool
+            },
+            commandPath,
+            input,
+            stdin: middlewareStdin,
+            stdout,
+            stderr,
+            principal,
+            parameters: decodedParameters,
           },
-          get function() {
-            return this.tool
-          },
-          commandPath,
-          input,
-          stdin: middlewareStdin,
-          stdout,
-          stderr,
-          principal,
-          parameters: decodedParameters,
-        },
+          "functionName",
+          "function",
+        ),
         underlying,
       )
     })

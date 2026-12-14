@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { nonEnumerableAliases } from './internal/nonEnumerableAliases';
 // The config-object authoring surface. A `defineAgent` definition carries the
 // structural definition (name + identity + methods); the paired
 // `.implement({ init, methods })` carries plain-async handlers whose `this` is
@@ -500,64 +501,68 @@ export function defineAgent<
       }
     | undefined;
   const getSurface = () => (surface ??= buildAgentClientSurface(clientDefinition, false));
-  return {
-    ...clientDefinition,
-    get agentId() {
-      return getSurface().agentId;
-    },
-    get actorId() {
-      return getSurface().agentId;
-    },
-    get client() {
-      return getSurface().client;
-    },
-    [bindAgentClient](agentId, config) {
-      return getSurface()[bindAgentClient](agentId, config);
-    },
-    implement(impl) {
-      if (implemented) {
-        AgentTypeRegistry.recordRegistrationError(
-          name,
-          'Implementation failed: implement() was called more than once for this definition',
-        );
-        return { name };
-      }
-      implemented = true;
-      if (registered) {
-        try {
-          const policy = spec.snapshotting;
-          const enabled = policy !== undefined && policy !== 'disabled';
-          const hasStateSchema = typeof policy === 'object' && policy !== null && 'state' in policy;
-          const hasCustomSnapshot = impl.snapshot !== undefined;
-          if (
-            hasCustomSnapshot &&
-            (typeof impl.snapshot?.load !== 'function' ||
-              (typeof impl.snapshot?.save !== 'function' &&
-                !(hasStateSchema && impl.snapshot?.save === undefined)))
-          ) {
-            throw new Error('custom snapshotting requires both snapshot.save and snapshot.load');
-          }
-          if (
-            enabled &&
-            !hasStateSchema &&
-            (!hasCustomSnapshot || typeof impl.snapshot?.save !== 'function')
-          ) {
-            throw new Error(
-              'snapshotting without a state schema requires snapshot.save and snapshot.load',
-            );
-          }
-          registerAgentInitiator(
-            registered,
-            impl as unknown as Parameters<typeof registerAgentInitiator>[1],
-          );
-        } catch (error) {
+  return nonEnumerableAliases(
+    {
+      ...clientDefinition,
+      get agentId() {
+        return getSurface().agentId;
+      },
+      get actorId() {
+        return getSurface().agentId;
+      },
+      get client() {
+        return getSurface().client;
+      },
+      [bindAgentClient](agentId, config) {
+        return getSurface()[bindAgentClient](agentId, config);
+      },
+      implement(impl) {
+        if (implemented) {
           AgentTypeRegistry.recordRegistrationError(
             name,
-            `Implementation failed: ${error instanceof Error ? error.message : String(error)}`,
+            'Implementation failed: implement() was called more than once for this definition',
           );
+          return { name };
         }
-      }
-      return { name };
+        implemented = true;
+        if (registered) {
+          try {
+            const policy = spec.snapshotting;
+            const enabled = policy !== undefined && policy !== 'disabled';
+            const hasStateSchema =
+              typeof policy === 'object' && policy !== null && 'state' in policy;
+            const hasCustomSnapshot = impl.snapshot !== undefined;
+            if (
+              hasCustomSnapshot &&
+              (typeof impl.snapshot?.load !== 'function' ||
+                (typeof impl.snapshot?.save !== 'function' &&
+                  !(hasStateSchema && impl.snapshot?.save === undefined)))
+            ) {
+              throw new Error('custom snapshotting requires both snapshot.save and snapshot.load');
+            }
+            if (
+              enabled &&
+              !hasStateSchema &&
+              (!hasCustomSnapshot || typeof impl.snapshot?.save !== 'function')
+            ) {
+              throw new Error(
+                'snapshotting without a state schema requires snapshot.save and snapshot.load',
+              );
+            }
+            registerAgentInitiator(
+              registered,
+              impl as unknown as Parameters<typeof registerAgentInitiator>[1],
+            );
+          } catch (error) {
+            AgentTypeRegistry.recordRegistrationError(
+              name,
+              `Implementation failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+        return { name };
+      },
     },
-  };
+    'actorId',
+  );
 }

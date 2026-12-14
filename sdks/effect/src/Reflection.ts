@@ -1,6 +1,7 @@
 /** Effect-native runtime agent reflection and schema-checked clients. @since 1.6.0 */
 export * from "./ToolReflection.js"
 import { Effect, Scope } from "effect"
+import { nonEnumerableAliases } from "./internal/nonEnumerableAliases.js"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as AgentHost from "golem:agent/host@2.0.0"
 import * as CoreTypes from "golem:core/types@2.0.0"
@@ -131,10 +132,13 @@ export interface ReflectedAgentClient {
 /** Durable phantom allocation result. @since 1.6.0 @category models */
 export interface ReflectedPhantomClient {
   readonly agentId: AgentIdentity.Identity
-  /** Allocated actor identity. @since 1.6.0 @category models */
-  readonly actorId: AgentIdentity.Identity
   readonly phantomId: string
   readonly client: ReflectedAgentClient
+}
+
+/** SDK-produced phantom allocation with forwarding actor aliases. @since 1.6.0 @category models */
+export interface ReflectedPhantomClientView extends ReflectedPhantomClient {
+  readonly actorId: AgentIdentity.Identity
 }
 
 /** Canonical JSON override for a declared local configuration path. @since 1.6.0 @category models */
@@ -196,7 +200,7 @@ export interface DurableClientFactory {
     input: JsonValue,
     config?: ReadonlyArray<ReflectedConfigJsonEntry>,
   ) => Effect.Effect<
-    ReflectedPhantomClient,
+    ReflectedPhantomClientView,
     ReflectionError,
     AgentHostClient | DurabilityModeClient | RpcClient | Scope.Scope
   >
@@ -204,7 +208,7 @@ export interface DurableClientFactory {
     input: CoreTypes.SchemaValueTree,
     config?: ReadonlyArray<ReflectedConfigValueEntry>,
   ) => Effect.Effect<
-    ReflectedPhantomClient,
+    ReflectedPhantomClientView,
     ReflectionError,
     AgentHostClient | DurabilityModeClient | RpcClient | Scope.Scope
   >
@@ -482,14 +486,19 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
       const phantomId = uuidToString(uuid)
       const agentId = yield* agentIdValue(input, phantomId)
       const client = yield* bind(input, phantomId, undefined, configEntries)
-      return Object.freeze({
-        agentId,
-        get actorId() {
-          return agentId
-        },
-        phantomId,
-        client,
-      })
+      return Object.freeze(
+        nonEnumerableAliases(
+          {
+            agentId,
+            get actorId() {
+              return agentId
+            },
+            phantomId,
+            client,
+          },
+          "actorId",
+        ),
+      )
     })
   const factoryBase = {
     newPhantom: (input: JsonValue, entries: ReadonlyArray<ReflectedConfigJsonEntry> = []) =>
@@ -504,14 +513,19 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
             const phantomId = uuidToString(uuid)
             const agentId = yield* agentIdValue(value, phantomId)
             const client = yield* bind(value, phantomId, undefined, configEntries)
-            return Object.freeze({
-              agentId,
-              get actorId() {
-                return agentId
-              },
-              phantomId,
-              client,
-            })
+            return Object.freeze(
+              nonEnumerableAliases(
+                {
+                  agentId,
+                  get actorId() {
+                    return agentId
+                  },
+                  phantomId,
+                  client,
+                },
+                "actorId",
+              ),
+            )
           }),
         ),
       ),
@@ -613,40 +627,46 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
     })
   const makeAgentId = (input: JsonValue, phantomId?: string) =>
     Effect.flatMap(pack(constructorInput, input), (value) => agentIdValue(value, phantomId))
-  const result: AgentType = Object.freeze({
-    name: raw.typeName,
-    description: raw.description,
-    sourceLanguage: raw.sourceLanguage,
-    ...lifecycle,
-    implementedBy: deepFreeze(structuredClone(registration.implementedBy)),
-    constructorInput,
-    methods,
-    config,
-    method: (name: string) => methods.find((method) => method.name === name),
-    bindWithConfig: (
-      identity: AgentIdentity.Identity,
-      entries: ReadonlyArray<ReflectedConfigValueEntry>,
-    ) =>
-      Effect.flatMap(validateConfigValues(entries), (configEntries) =>
-        bindExisting(identity, configEntries),
-      ),
-    bindWithJsonConfig: (
-      identity: AgentIdentity.Identity,
-      entries: ReadonlyArray<ReflectedConfigJsonEntry>,
-    ) =>
-      Effect.flatMap(packConfigJson(entries), (configEntries) =>
-        bindExisting(identity, configEntries),
-      ),
-    agentId: makeAgentId,
-    agentIdValue,
-    get actorId() {
-      return makeAgentId
-    },
-    get actorIdValue() {
-      return agentIdValue
-    },
-    [bindIdentity]: (identity: AgentIdentity.Identity) => bindExisting(identity, []),
-  })
+  const result: AgentType = Object.freeze(
+    nonEnumerableAliases(
+      {
+        name: raw.typeName,
+        description: raw.description,
+        sourceLanguage: raw.sourceLanguage,
+        ...lifecycle,
+        implementedBy: deepFreeze(structuredClone(registration.implementedBy)),
+        constructorInput,
+        methods,
+        config,
+        method: (name: string) => methods.find((method) => method.name === name),
+        bindWithConfig: (
+          identity: AgentIdentity.Identity,
+          entries: ReadonlyArray<ReflectedConfigValueEntry>,
+        ) =>
+          Effect.flatMap(validateConfigValues(entries), (configEntries) =>
+            bindExisting(identity, configEntries),
+          ),
+        bindWithJsonConfig: (
+          identity: AgentIdentity.Identity,
+          entries: ReadonlyArray<ReflectedConfigJsonEntry>,
+        ) =>
+          Effect.flatMap(packConfigJson(entries), (configEntries) =>
+            bindExisting(identity, configEntries),
+          ),
+        agentId: makeAgentId,
+        agentIdValue,
+        get actorId() {
+          return makeAgentId
+        },
+        get actorIdValue() {
+          return agentIdValue
+        },
+        [bindIdentity]: (identity: AgentIdentity.Identity) => bindExisting(identity, []),
+      },
+      "actorId",
+      "actorIdValue",
+    ),
+  )
   return result
 }
 

@@ -2,6 +2,7 @@
  * @since 1.5.0
  */
 import { Cause, Effect, Exit, Layer, ManagedRuntime, Schema, Scope } from "effect"
+import { nonEnumerableAliases } from "./nonEnumerableAliases.js"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as ApiHost from "golem:api/host@1.5.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
@@ -646,31 +647,41 @@ export const defineAgent = <
     }
     // Erase the `MV` / `WV` mount-vars phantoms — the public
     // {@link ImplementedAgent} surfaces only the user-visible fields.
-    return Object.freeze({
-      ...canonical,
-      client: sharedClient,
-      agentId,
-      get actorId() {
-        return agentId
-      },
-      [bindIdentity]: sharedBinding[bindIdentity],
-      spec,
-    }) as unknown as ImplementedAgent<C, Methods, M, F, S>
+    return Object.freeze(
+      nonEnumerableAliases(
+        {
+          ...canonical,
+          client: sharedClient,
+          agentId,
+          get actorId() {
+            return agentId
+          },
+          [bindIdentity]: sharedBinding[bindIdentity],
+          spec,
+        },
+        "actorId",
+      ),
+    ) as unknown as ImplementedAgent<C, Methods, M, F, S>
   }
 
   // Erase the `MV` / `WV` phantoms as above; the public
   // {@link AgentSpec} surface is generic only over the user-visible
   // parameters.
-  const spec = Object.freeze({
-    ...canonical,
-    client: sharedClient,
-    agentId,
-    get actorId() {
-      return agentId
-    },
-    [bindIdentity]: sharedBinding[bindIdentity],
-    implement,
-  }) as unknown as AgentSpec<C, Methods, M, F, S>
+  const spec = Object.freeze(
+    nonEnumerableAliases(
+      {
+        ...canonical,
+        client: sharedClient,
+        agentId,
+        get actorId() {
+          return agentId
+        },
+        [bindIdentity]: sharedBinding[bindIdentity],
+        implement,
+      },
+      "actorId",
+    ),
+  ) as unknown as AgentSpec<C, Methods, M, F, S>
   return spec
 }
 
@@ -1090,20 +1101,27 @@ const initAgentInstance = async (
         ? compiled.impl.init(constructorInput)
         : compiled.impl.snapshot === undefined
           ? Effect.succeed(restoration.saved)
-          : compiled.impl.snapshot.restore(restoration.saved as never, {
-              id: constructorInput,
-              principal,
-              phantomId: restoration.phantomId,
-              agentId: await runUserPromise(SelfAgentId),
-              parsedAgentId: restoration.parsedAgentId,
-              get actorId() {
-                return this.agentId
-              },
-              get parsedActorId() {
-                return this.parsedAgentId
-              },
-              config: configShape as never,
-            })
+          : compiled.impl.snapshot.restore(
+              restoration.saved as never,
+              nonEnumerableAliases(
+                {
+                  id: constructorInput,
+                  principal,
+                  phantomId: restoration.phantomId,
+                  agentId: await runUserPromise(SelfAgentId),
+                  parsedAgentId: restoration.parsedAgentId,
+                  get actorId() {
+                    return this.agentId
+                  },
+                  get parsedActorId() {
+                    return this.parsedAgentId
+                  },
+                  config: configShape as never,
+                },
+                "actorId",
+                "parsedActorId",
+              ),
+            )
     let program = Effect.gen(function* () {
       const state = yield* stateProgram
       if (compiled.compiledSnapshot !== null) {

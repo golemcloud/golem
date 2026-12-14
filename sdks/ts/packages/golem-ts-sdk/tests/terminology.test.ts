@@ -52,6 +52,22 @@ describe('actor and function public terminology', () => {
       methods: definition.methods,
     });
     expect(client.actorId).toBe(client.agentId);
+    for (const surface of [definition, client]) {
+      expect(Object.getOwnPropertyDescriptor(surface, 'actorId')?.enumerable).toBe(false);
+      expect(Object.keys(surface)).not.toContain('actorId');
+      expect({ ...surface }).not.toHaveProperty('actorId');
+    }
+    const phantom = client.client.newPhantom({ name: 'test' });
+    expect(phantom.actorId).toBe(phantom.agentId);
+    expect(Object.keys(phantom)).toEqual(['client', 'agentId', 'phantomId']);
+    expect({ ...phantom }).not.toHaveProperty('actorId');
+    expect(
+      JSON.parse(
+        JSON.stringify(phantom, (_key, value) =>
+          typeof value === 'bigint' ? value.toString() : value,
+        ),
+      ),
+    ).not.toHaveProperty('actorId');
     const fn = sdk
       .functionDefinition('terminology-function')
       .body((body) => body.returns(z.void()));

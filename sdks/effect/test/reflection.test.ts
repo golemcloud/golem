@@ -188,6 +188,12 @@ describe("reflection", () => {
     return Effect.gen(function* () {
       const ephemeral = (yield* getAgentType("Recursive"))!
       if (ephemeral.mode !== "ephemeral") throw new Error("expected ephemeral mode")
+      for (const key of ["actorId", "actorIdValue"]) {
+        expect(Object.getOwnPropertyDescriptor(ephemeral, key)?.enumerable).toBe(false)
+        expect({ ...ephemeral }).not.toHaveProperty(key)
+      }
+      expect(ephemeral.actorId).toBe(ephemeral.agentId)
+      expect(ephemeral.actorIdValue).toBe(ephemeral.agentIdValue)
       expect("get" in ephemeral.client).toBe(false)
       expect("getPhantom" in ephemeral.client).toBe(true)
       yield* Effect.scoped(
@@ -203,11 +209,23 @@ describe("reflection", () => {
       raw.agentType.mode = "durable"
       const durable = (yield* getAgentType("Recursive"))!
       if (durable.mode !== "durable") throw new Error("expected durable mode")
+      expect(durable.actorId).toBe(durable.agentId)
+      expect(durable.actorIdValue).toBe(durable.agentIdValue)
+      expect(Object.keys(durable)).not.toContain("actorId")
+      expect(Object.keys(durable)).not.toContain("actorIdValue")
       yield* Effect.scoped(
         Effect.gen(function* () {
           const phantom = yield* durable.client.newPhantom({ name: "unique" })
           expect(phantom.agentId.encoded).toBe("durable-phantom")
           expect(phantom.actorId).toBe(phantom.agentId)
+          expect(Object.keys(phantom)).toEqual(["agentId", "phantomId", "client"])
+          expect({ ...phantom }).not.toHaveProperty("actorId")
+          expect(JSON.parse(JSON.stringify(phantom))).not.toHaveProperty("actorId")
+          const valuePhantom = yield* durable.client.newPhantomValue(
+            phantom.agentId.constructorValue,
+          )
+          expect(valuePhantom.actorId).toBe(valuePhantom.agentId)
+          expect(Object.keys(valuePhantom)).toEqual(["agentId", "phantomId", "client"])
           expect(phantom.phantomId).toBe("00000000-0000-0001-0000-000000000007")
         }),
       )
@@ -215,8 +233,9 @@ describe("reflection", () => {
         { highBits: 1311768465173123636n, lowBits: 1311693407469998251n },
         undefined,
         { highBits: 1n, lowBits: 7n },
+        { highBits: 1n, lowBits: 7n },
       ])
-      expect(dropped).toBe(3)
+      expect(dropped).toBe(4)
     }).pipe(Effect.provide(Layer.mergeAll(host, rpc, durability)))
   })
 

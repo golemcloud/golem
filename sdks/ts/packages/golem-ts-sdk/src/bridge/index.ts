@@ -44,6 +44,7 @@ export type {
   RemoteAgentError as RemoteActorError,
   AgentConfigEntry as ActorConfigEntry,
   RemoteAgentHandle as RemoteActorHandle,
+  RemoteAgentHandleView as RemoteActorHandleView,
 } from './agent';
 export {
   wireRemoteAgent as wireRemoteActor,

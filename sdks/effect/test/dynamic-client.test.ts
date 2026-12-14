@@ -86,6 +86,10 @@ describe("DynamicClient", () => {
         Effect.gen(function* () {
           const identity = yield* parse("valid")
           const client = yield* identity.dynamicClient()
+          expect(client.actorId).toBe(client.agentId)
+          expect(Object.keys(client)).toEqual(["agentId", "method"])
+          expect({ ...client }).not.toHaveProperty("actorId")
+          expect(JSON.parse(JSON.stringify(client))).toEqual({ agentId: "valid" })
           const triggered = yield* client.method("run").trigger(tree)
           expect(triggered).toEqual(metadata)
           expect(triggered).not.toBe(metadata)
