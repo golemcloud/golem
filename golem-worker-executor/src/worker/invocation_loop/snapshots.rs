@@ -1,5 +1,4 @@
 use super::*;
-use crate::durable_host::snapshot_hook_error_text;
 use crate::model::event::InternalWorkerEvent;
 use golem_common::model::LogLevel;
 
@@ -541,7 +540,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .await;
 
         if let Some(outcome) = periodic_snapshot_failure_outcome(&result) {
-            let message = match &result {
+            let (message, error_kind) = match &result {
                 Ok(InvokeResult::Failed { error, .. }) => {
                     let stderr = self
                         .store
@@ -549,15 +548,21 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         .get_public_state()
                         .event_service()
                         .get_last_invocation_errors();
-                    let error = snapshot_hook_error_text(error, &stderr);
-                    format!("Periodic snapshot save function failed: {error}")
+                    let error = error.to_string(&stderr);
+                    (
+                        format!("Periodic snapshot save function failed: {error}"),
+                        "guest_error",
+                    )
                 }
-                Err(err) => format!("Periodic snapshot save invocation error: {err}"),
+                Err(err) => (
+                    format!("Periodic snapshot save invocation error: {err}"),
+                    "invocation_error",
+                ),
                 _ => unreachable!(),
             };
             warn!(
                 agent_id = %self.owned_agent_id.agent_id,
-                error = %message,
+                error_kind,
                 "Periodic snapshot save function failed; restarting worker to recover the store"
             );
             self.store

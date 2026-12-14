@@ -67,9 +67,9 @@ pub(crate) use replay_to_live::{
 };
 #[cfg(test)]
 use resources::validate_unshared_memory_growth;
+pub(crate) use snapshots::perform_at_update_point;
 #[cfg(test)]
 use snapshots::{payload_download_failure, snapshot_entry_read_failure};
-pub(crate) use snapshots::{perform_at_update_point, snapshot_hook_error_text};
 mod cli;
 mod clocks;
 pub(crate) mod concurrent;

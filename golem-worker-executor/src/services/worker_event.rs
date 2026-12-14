@@ -198,6 +198,10 @@ impl WorkerEventService for WorkerEventServiceDefault {
                 _ => {}
             }
         }
+        // The bounded history can retain stderr after its InvocationStart was evicted.
+        if first_seen_invocation.is_none() {
+            stderr_chunks.extend(current_stderr_chunks_batch);
+        }
         stderr_chunks.reverse();
         String::from_utf8_lossy(&stderr_chunks.concat()).to_string()
     }
@@ -226,6 +230,42 @@ mod tests {
     use test_r::{test, timeout};
     use tokio::sync::Mutex;
     use tracing::Instrument;
+
+    #[test]
+    fn last_invocation_errors_retain_stderr_after_the_start_is_evicted() {
+        let key = golem_common::model::IdempotencyKey::fresh();
+        for (count, expected) in [
+            (3, "line 0\nline 1\nline 2\n"),
+            (4, "line 0\nline 1\nline 2\nline 3\n"),
+            (5, "line 1\nline 2\nline 3\nline 4\n"),
+        ] {
+            let svc = WorkerEventServiceDefault::new(4, 4);
+            svc.emit_invocation_start("save-snapshot", &key, true);
+            for line in 0..count {
+                svc.emit_event(
+                    InternalWorkerEvent::stderr(format!("line {line}\n").into_bytes()),
+                    true,
+                );
+            }
+            assert_eq!(svc.get_last_invocation_errors(), expected, "{count} events");
+        }
+
+        let svc = WorkerEventServiceDefault::new(8, 8);
+        svc.emit_event(
+            InternalWorkerEvent::stderr(b"previous invocation\n".to_vec()),
+            true,
+        );
+        svc.emit_invocation_start("save-snapshot", &key, true);
+        svc.emit_event(
+            InternalWorkerEvent::stderr(b"current invocation\n".to_vec()),
+            true,
+        );
+        svc.emit_event(
+            InternalWorkerEvent::stderr(b"replayed stderr\n".to_vec()),
+            false,
+        );
+        assert_eq!(svc.get_last_invocation_errors(), "current invocation\n");
+    }
 
     #[test]
     #[timeout(120000)]

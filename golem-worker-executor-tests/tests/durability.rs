@@ -2174,22 +2174,29 @@ async fn periodic_snapshot_failure_reports_error_and_agent(
         panic!("the agent stream ended before the snapshot warning");
     })
     .await;
-    let server_warning = tokio::time::timeout(Duration::from_secs(10), server_log.error())
+    let server_warning = tokio::time::timeout(Duration::from_secs(10), server_log.fields())
         .await
-        .expect("the server warning must have an explicit agent_id and error")?;
-    assert!(server_warning.contains("unreachable"), "{server_warning}");
-    assert!(
-        server_warning.contains("snapshot save exploded"),
-        "{server_warning}"
-    );
-    assert!(
-        server_warning.contains("snapshot save stderr detail"),
-        "{server_warning}"
+        .expect("the server warning must have an explicit agent_id")?;
+    assert_eq!(
+        server_warning,
+        HashMap::from([
+            ("agent_id".to_owned(), worker_id.to_string()),
+            ("error_kind".to_owned(), "guest_error".to_owned()),
+            (
+                "message".to_owned(),
+                "Periodic snapshot save function failed; restarting worker to recover the store"
+                    .to_owned(),
+            ),
+        ]),
     );
     let warning = warning.expect("the periodic save must emit a save-snapshot warning");
     assert!(warning.contains("unreachable"), "{warning}");
     assert!(warning.contains("snapshot save exploded"), "{warning}");
     assert!(warning.contains("snapshot save stderr detail"), "{warning}");
+    assert!(
+        warning.contains("snapshot save stderr line 255"),
+        "{warning}"
+    );
     assert!(
         !executor
             .get_oplog(&worker_id, OplogIndex::INITIAL)

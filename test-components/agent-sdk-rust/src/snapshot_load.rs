@@ -29,6 +29,9 @@ impl SnapshotSaveFailure for SnapshotSaveFailureImpl {
     }
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        for line in 0..256 {
+            eprintln!("snapshot save stderr line {line}");
+        }
         eprintln!("snapshot save stderr detail");
         panic!("snapshot save exploded");
     }
