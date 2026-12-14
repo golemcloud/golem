@@ -96,6 +96,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         ),
                     )
                     .await;
+                    self.restart_if_resumed_since(ts).await;
                     StartupStep::Stop
                 }
             }

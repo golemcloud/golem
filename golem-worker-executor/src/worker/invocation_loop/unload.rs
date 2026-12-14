@@ -195,16 +195,23 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             .await;
     }
 
-    /// Stops the worker for a suspension requested at `requested_at`. A resume requested after
-    /// it, such as an RPC waiter's wake, could have found the worker still running before it
-    /// stopped, and did not start it; such a resume is repeated once the worker has stopped, with
-    /// the wake's own filter, so the worker does not wait for its next timed wake-up.
+    /// Stops the worker for a suspension requested at `requested_at`, and starts it again when a
+    /// resume published meanwhile (`restart_if_resumed_since`).
     pub(super) async fn stop_suspended(
         &self,
         requested_at: Timestamp,
         pending_live_invocations: PendingLiveInvocationDisposition,
     ) {
         self.stop_closed(None, None, pending_live_invocations).await;
+        self.restart_if_resumed_since(requested_at).await;
+    }
+
+    /// Called after a stop for a suspension requested at `requested_at`. A resume published after
+    /// it, such as an RPC waiter's wake or a management resume, could have found the worker still
+    /// running before it stopped, and did not start it; such a resume is repeated once the worker
+    /// has stopped, with the wake's own filter, so the worker does not wait for its next timed
+    /// wake-up.
+    pub(super) async fn restart_if_resumed_since(&self, requested_at: Timestamp) {
         if self.parent.resumed_since(requested_at).await {
             let deps = crate::services::UsesAllDeps::all(self.parent.as_ref()).clone();
             let waiter = crate::services::rpc_waiters::RpcWaiter {

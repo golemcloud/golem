@@ -37,9 +37,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// the suspension checks (`resumed_since`) only once it accepted the start and stored its
     /// record, still under the lock. A start that is refused, fails its record or is cancelled
     /// before then supersedes no suspension. A suspension that the loop decides in between goes
-    /// ahead: its stop takes the instance lock after the publish, so the recheck in
-    /// `stop_suspended` starts the agent again, or this start waits for that stop and starts the
-    /// unloaded agent.
+    /// ahead: its stop takes the instance lock after the publish, and the recheck after every stop
+    /// for a suspension (`restart_if_resumed_since`) starts the agent again, or this start waits
+    /// for that stop and starts the unloaded agent.
     pub(in crate::worker) async fn start_if_needed_by(
         this: Arc<Worker<Ctx>>,
         oom_retry_count: u32,

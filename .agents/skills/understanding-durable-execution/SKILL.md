@@ -1840,8 +1840,9 @@ is accepted and its `Resumed` or `ResumeRequested` is committed, still under the
 keeps the later of two times. A start that is refused (deleting, retired, monthly cleanup failure,
 a failed start), whose record does not commit, or that is cancelled before then supersedes no
 suspension. A suspension that the loop decides while an accepted start commits its record goes
-ahead: its stop takes the lock after the publish, so the recheck in `stop_suspended` starts the
-agent again, or the start waits for the stop and starts the unloaded agent. A management resume
+ahead: its stop takes the lock after the publish, and every stop for a suspension, also one
+during instantiation, rechecks the resume after it (`restart_if_resumed_since`) and starts the
+agent again; or the start waits for the stop and starts the unloaded agent. A management resume
 runs its start in its own task (`Worker::start_for_resume`), so a request dropped during the
 commit still publishes and starts or wakes the agent.
 

@@ -1491,8 +1491,8 @@ async fn a_resume_cancelled_while_it_waits_for_the_instance_lock_does_not_supers
 /// A suspension that the loop decides while an accepted management resume commits its
 /// `ResumeRequested` goes ahead, because the resume has not published its time yet. The resume
 /// holds the instance lock until it published, so the stop of that suspension takes the lock
-/// after the publish, and its recheck (`stop_suspended`) sees the resume and starts the agent
-/// again. Once the resume returns, it supersedes the suspension.
+/// after the publish, and its recheck (`restart_if_resumed_since`) sees the resume and starts
+/// the agent again. Once the resume returns, it supersedes the suspension.
 #[test]
 #[test_r::timeout("60s")]
 async fn a_suspension_decided_while_a_resume_commits_its_record_goes_ahead() {
