@@ -27,8 +27,8 @@ use golem_common::model::oplog::payload::types::{
 };
 use golem_common::model::oplog::public_oplog_entry::*;
 use golem_common::model::oplog::{
-    AgentMethodInvocationParameters, DurableInvocationId, PublicAgentInvocation,
-    PublicDurableFunctionType,
+    AgentInvocationOutputParameters, AgentMethodInvocationParameters, DurableInvocationId,
+    PublicAgentInvocation, PublicAgentInvocationResult, PublicDurableFunctionType,
 };
 use golem_common::schema::IntoTypedSchemaValue;
 use golem_common::schema::validation::validate_value;
@@ -387,6 +387,81 @@ async fn the_item_of_a_send_leaves_out_the_recording_flag(cancelled_send: bool) 
         assert!(json.contains("SuccessWithRecordedRequestBody"), "{json}");
         assert!(!json.contains("recording_complete_at_end"), "{json}");
     }
+}
+
+/// Two calls whose request and result hold equal maps are the same item, whatever order the
+/// entries of the maps come in. The order of the values of one key still counts.
+#[test]
+async fn the_entries_of_a_map_compare_by_key() {
+    let map = |pairs: &[(&str, &[&str])]| {
+        pairs
+            .iter()
+            .map(|(key, values)| {
+                let values = values.iter().map(|value| value.to_string());
+                (key.to_string(), values.collect::<Vec<_>>())
+            })
+            .collect::<HashMap<_, _>>()
+            .into_typed_schema_value()
+            .unwrap()
+    };
+    let reversed = |value: &TypedSchemaValue| {
+        let (graph, mut value) = value.clone().into_parts();
+        if let SchemaValue::Map { entries } = &mut value {
+            entries.reverse();
+        }
+        TypedSchemaValue::new(graph, value)
+    };
+    let call = async |index: u64, request: TypedSchemaValue, response: TypedSchemaValue| {
+        let (start_index, mut start) = start(index, "f", "", None);
+        if let PublicOplogEntry::Start(params) = &mut start {
+            params.request = Some(request);
+        }
+        let (end_index, mut end) = end(index + 1, index, "");
+        if let PublicOplogEntry::End(params) = &mut end {
+            params.response = Some(response);
+        }
+        let (items, _) =
+            entries_of(None, vec![(start_index, start), (end_index, end)], vec![]).await;
+        items[0].clone()
+    };
+    let headers = map(&[("a", &["1"]), ("b", &["2"]), ("c", &["3", "4"])]);
+    let other_order = reversed(&headers);
+    assert_ne!(headers, other_order, "the entries come in another order");
+
+    let one = call(1, headers.clone(), headers.clone()).await;
+    let other = call(5, other_order.clone(), other_order).await;
+    let swapped = map(&[("a", &["1"]), ("b", &["2"]), ("c", &["4", "3"])]);
+    let changed = call(9, headers.clone(), swapped.clone()).await;
+
+    assert!(one.same(&other), "two calls with equal maps");
+    assert_eq!((&one.request, &one.result), (&other.request, &other.result));
+    assert!(
+        !one.same(&changed),
+        "the values of one key in another order"
+    );
+
+    let finished = |index: u64, output: TypedSchemaValue| {
+        let entry = PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
+            timestamp: Timestamp::from(index * 1000),
+            invocation_id: Uuid::from_u128(1).into(),
+            result: PublicAgentInvocationResult::AgentMethod(AgentInvocationOutputParameters {
+                output,
+            }),
+            method_name: Some("f".to_string()),
+            consumed_fuel: 0,
+            component_revision: ComponentRevision::INITIAL,
+        });
+        project(at(index), &entry)
+    };
+    let one = finished(1, headers.clone());
+    assert!(
+        one.same(&finished(2, reversed(&headers))),
+        "two invocation results with equal maps"
+    );
+    assert!(
+        !one.same(&finished(3, swapped)),
+        "an invocation result with another value"
+    );
 }
 
 /// The items of an invocation are its own steps and its calls; the calls of an overlapping

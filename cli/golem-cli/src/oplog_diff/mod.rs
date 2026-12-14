@@ -29,7 +29,9 @@
 //! result are the same; their oplog indexes, timestamps and IDs do not count, so that two runs of
 //! one method, or an agent and its fork, compare equal where they did the same. The result of an
 //! HTTP `send` leaves out `recording_complete_at_end`: the worker sets it by timing, and the guest
-//! does not see it.
+//! does not see it. The entries of each map in a request or result are in the order of their
+//! keys, because the worker records them in the order of a hash map; the values of one key keep
+//! their order.
 //!
 //! One page of a diff reads one oplog page of each operand, and aligns the items of both operands
 //! that start on the two pages. When a call on a page is open at the end of the page, the diff
@@ -174,8 +176,8 @@ fn project(index: OplogIndex, entry: &PublicOplogEntry) -> DiffEntry {
         end_index: None,
         kind: entry.entry_type().to_string(),
         function,
-        request,
-        result,
+        request: request.map(with_sorted_maps),
+        result: result.map(result_with_sorted_maps),
     }
 }
 
@@ -209,9 +211,73 @@ fn fold(items: &mut [DiffEntry], start: OplogIndex, index: OplogIndex, entry: &P
         item.kind = entry.entry_type().to_string();
         item.end_index = Some(index);
         item.result = result.clone().map(|result| match item.function.as_deref() {
-            Some(SEND) => DiffResult::Value(without_recording_progress(result)),
-            _ => DiffResult::Value(result),
+            Some(SEND) => DiffResult::Value(with_sorted_maps(without_recording_progress(result))),
+            _ => DiffResult::Value(with_sorted_maps(result)),
         });
+    }
+}
+
+/// `result` with the entries of each map in the order of their keys, as
+/// [`with_sorted_maps`] gives them.
+fn result_with_sorted_maps(result: DiffResult) -> DiffResult {
+    use golem_common::model::oplog::{PublicAgentInvocationResult as R, PublicExternalToolResult};
+    match result {
+        DiffResult::Value(value) => DiffResult::Value(with_sorted_maps(value)),
+        DiffResult::Invocation(mut result) => {
+            match &mut result {
+                R::AgentInitialization(params) | R::AgentMethod(params) => {
+                    params.output = with_sorted_maps(params.output.clone());
+                }
+                R::ExternalTool(params) => {
+                    if let PublicExternalToolResult::Success(success) = &mut params.result
+                        && let Some(value) = &mut success.result
+                    {
+                        **value = with_sorted_maps((**value).clone());
+                    }
+                }
+                _ => {}
+            }
+            DiffResult::Invocation(result)
+        }
+        DiffResult::Text(text) => DiffResult::Text(text),
+    }
+}
+
+/// `value` with the entries of each map, at any depth, in the order of the canonical JSON of
+/// their keys. A map value holds its entries in the order the worker read them from a hash
+/// map, so two runs that saw the same map can record its entries in different orders. The sort
+/// is stable, so entries with equal keys keep their order.
+fn with_sorted_maps(value: TypedSchemaValue) -> TypedSchemaValue {
+    let (graph, mut value) = value.into_parts();
+    sort_maps(&mut value);
+    TypedSchemaValue::new(graph, value)
+}
+
+fn sort_maps(value: &mut SchemaValue) {
+    use golem_common::schema::schema_value::ResultValuePayload as R;
+    match value {
+        SchemaValue::Record { fields: values }
+        | SchemaValue::Tuple { elements: values }
+        | SchemaValue::List { elements: values }
+        | SchemaValue::FixedList { elements: values } => values.iter_mut().for_each(sort_maps),
+        SchemaValue::Map { entries } => {
+            for (key, value) in entries.iter_mut() {
+                sort_maps(key);
+                sort_maps(value);
+            }
+            entries.sort_by_cached_key(|(key, _)| serde_json::to_string(key).unwrap_or_default());
+        }
+        SchemaValue::Option { inner: Some(value) }
+        | SchemaValue::Result(R::Ok { value: Some(value) } | R::Err { value: Some(value) }) => {
+            sort_maps(value)
+        }
+        SchemaValue::Variant(variant) => {
+            if let Some(value) = &mut variant.payload {
+                sort_maps(value)
+            }
+        }
+        SchemaValue::Union(union) => sort_maps(&mut union.body),
+        _ => {}
     }
 }
 
