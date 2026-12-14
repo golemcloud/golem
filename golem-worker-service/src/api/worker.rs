@@ -17,7 +17,9 @@ use crate::config::WebSocketTransportLimits;
 use crate::metrics::{ActiveHttpApiStream, HttpApiStreamKind};
 use crate::service::auth::AuthService;
 use crate::service::worker::ConnectWorkerStream;
-use crate::service::worker::{OplogRangeRead, WorkerService, proxy_worker_connection};
+use crate::service::worker::{
+    OplogRangeRead, RequestOrigin, WorkerService, proxy_worker_connection,
+};
 use futures::StreamExt;
 use futures::TryStreamExt;
 use golem_common::base_model::api;
@@ -96,7 +98,13 @@ impl WorkerApi {
 
         let response = async {
             self.worker_service
-                .delete(&agent_id, expected_fingerprint.0, auth, Surface::Rest)
+                .delete(
+                    &agent_id,
+                    expected_fingerprint.0,
+                    auth,
+                    Surface::Rest,
+                    RequestOrigin::EntryPoint,
+                )
                 .await?;
             Ok(Json(DeleteWorkerResponse {}))
         }
@@ -184,6 +192,7 @@ impl WorkerApi {
                     expected_fingerprint.0,
                     auth,
                     Surface::Rest,
+                    RequestOrigin::EntryPoint,
                 )
                 .await?;
             Ok(Json(InterruptResponse {}))
@@ -754,6 +763,7 @@ impl WorkerApi {
                     expected_fingerprint.0,
                     auth,
                     Surface::Rest,
+                    RequestOrigin::EntryPoint,
                 )
                 .await?;
             Ok(Json(RevertWorkerResponse {}))
