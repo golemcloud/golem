@@ -441,6 +441,7 @@ async fn diff_of(
         after: start(),
         end: None,
         scanned: None,
+        resolved_from: None,
     };
     let cursor = DiffCursor {
         position: 0,
@@ -1075,6 +1076,50 @@ async fn the_calls_of_an_invocation_include_the_calls_of_their_owners_across_pag
              read {}",
             page.read
         );
+    }
+}
+
+/// Two runs that did the same, whose calls end in another order on each side, have no pairs at
+/// any page size. When one operand finds the end of its open call while the other still looks
+/// for it, the diff aligns nothing on that page, and the next page reads that end again instead
+/// of looking for it from the start, so the look-aheads of the operands do not take turns
+/// forever.
+#[test]
+async fn a_diff_goes_on_when_one_operand_finds_the_end_of_its_call_before_the_other() {
+    let send = "http::client::send";
+    let run = |x_ends_first: bool| {
+        let mut oplog = items(&["log"; 48]);
+        oplog.push(start(49, send, "x", None).1);
+        if x_ends_first {
+            oplog.extend([end(50, 49, "x").1, start(51, send, "y", None).1]);
+        } else {
+            oplog.extend([start(50, send, "y", None).1, end(51, 49, "x").1]);
+        }
+        oplog.extend(items(&["log"; 98]));
+        let y = if x_ends_first { 51 } else { 50 };
+        if x_ends_first {
+            oplog.extend([delivered(150, 49).1, end(151, y, "y").1]);
+        } else {
+            oplog.extend([end(150, y, "y").1, delivered(151, 49).1]);
+        }
+        oplog.extend(items(&["log"; 60]));
+        oplog
+    };
+
+    for count in [50, 51] {
+        let mut oplogs = FakeOplogs::new(vec![(1, run(false)), (2, run(true))]);
+
+        let pages = follow(
+            &mut oplogs,
+            &agent_operand(1),
+            &agent_operand(2),
+            |_| count,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result(&pages), (208, vec![]), "pages of {count}");
     }
 }
 

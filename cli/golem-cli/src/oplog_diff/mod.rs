@@ -464,6 +464,9 @@ struct OperandPage {
     end: Option<OplogIndex>,
     /// Where the look-ahead for the end of the first open call goes on.
     scanned: Option<OplogCursor>,
+    /// Where the look-ahead that found the end of the first item, an open call, started. A page
+    /// that aligns none of the items reads that end again from there.
+    resolved_from: Option<OplogCursor>,
 }
 
 impl OperandPage {
@@ -472,7 +475,13 @@ impl OperandPage {
         match self.items.get(consumed) {
             Some(_) => OperandPosition::At {
                 start: self.starts[consumed].clone(),
-                scanned: self.scanned.filter(|_| consumed == self.ready),
+                scanned: if consumed == self.ready {
+                    self.scanned
+                } else if consumed == 0 {
+                    self.resolved_from
+                } else {
+                    None
+                },
                 end: self.end,
             },
             None => self.after,
@@ -719,6 +728,7 @@ async fn read_operand(
         after: position,
         end: None,
         scanned: None,
+        resolved_from: None,
     };
     let (start, scanned, end) = match position {
         OperandPosition::Seeking(search) => match seek(reads, operand, Some(search)).await? {
@@ -755,6 +765,7 @@ async fn read_operand(
             },
             end: Some(end),
             scanned: None,
+            resolved_from: None,
         });
     }
     let before_start = start_index(&start).map_or(0, |index| index.as_u64().saturating_sub(1));
@@ -792,6 +803,7 @@ async fn read_operand(
     let mut items = items;
     let mut ready = items.iter().position(open).unwrap_or(items.len());
     let mut scanned_to = None;
+    let mut resolved_from = None;
     if !ended
         && ready < items.len()
         && let Some(from) = scanned.clone().or(next.clone())
@@ -799,10 +811,14 @@ async fn read_operand(
         let (later, after) = reads
             .page(operand, &PageStart::Cursor(from.clone()), None, count)
             .await?;
+        let first_open = items.first().is_some_and(open);
         for (index, entry) in later.iter().filter(|(index, _)| counts(index, end)) {
             if let Some(start) = call_start(entry) {
                 fold(&mut items, start, *index, entry);
             }
+        }
+        if first_open && !open(&items[0]) {
+            resolved_from = Some(from.clone());
         }
         if after.is_none() && end.is_none() {
             // The look-ahead reached the end of the oplog: the entries that the agent adds
@@ -837,6 +853,7 @@ async fn read_operand(
         after,
         end,
         scanned: scanned_to,
+        resolved_from,
     })
 }
 
