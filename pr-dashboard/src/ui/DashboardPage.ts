@@ -78,17 +78,19 @@ const ColumnHeader = ({ h, mode }: Page) => {
   )
 }
 
-// The person whose work My work shows: the one picked, else the signed-in person, else the
-// busiest. Before sign-in is set up, the Box owner is the only visitor, so vigoo stands in.
+// The person whose work My work shows: the one picked, else the signed-in person, even with no
+// work, else the busiest.
 const personOf = (
   model: PageModel,
   viewer: string | null,
   everyone: ReadonlyArray<readonly [string, number]>
-) => {
-  if (model.person !== null) return model.person
-  const me = viewer ?? "vigoo"
-  return everyone.some(([p]) => p === me) ? me : everyone[0]?.[0] ?? null
-}
+) => model.person ?? viewer ?? everyone[0]?.[0] ?? null
+
+// The picker lists the signed-in person first, also when nothing waits on them.
+const pickable = (viewer: string | null, everyone: ReadonlyArray<readonly [string, number]>) =>
+  viewer === null || everyone.some(([p]) => p === viewer)
+    ? everyone
+    : [[viewer, 0] as const, ...everyone]
 
 const workRows = (page: Page, person: string | null): Array<Row> => {
   if (person === null) return []
@@ -135,7 +137,7 @@ const List = (page: Page, model: PageModel, person: string | null) => {
 const Body = (h: H, model: PageModel, viewer: string | null, d: Dashboard) => {
   const now = d.sources.github ?? d.computedAt
   const page: Page = { h, d, mode: model.mode, now, rank: ranks(d, model.mode) }
-  const everyone = people(d)
+  const everyone = pickable(viewer, people(d))
   const person = personOf(model, viewer, everyone)
   const work = model.view === "work"
   const fieldRows = d.rows.filter(passFields(d, now, model.fields, model.mode))
