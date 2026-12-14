@@ -1537,6 +1537,43 @@ async fn a_suspension_decided_while_a_resume_commits_its_record_goes_ahead() {
     resident.stop().await;
 }
 
+/// A management resume whose request is dropped while it commits its `ResumeRequested` still
+/// completes: the stored record gets its effect, so the resume supersedes a suspension requested
+/// before it and wakes the running loop.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_resume_dropped_while_it_commits_its_record_still_takes_effect() {
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let mut commands = resident.install_running().await;
+    let requester = crate::test_callers::sample_caller();
+    let tail = resident.oplog.current_oplog_index().await;
+    let suspended_at = suspension_requested_now();
+    let (held, release) = resident.indexed.pause_next_append_many();
+    let mut resume = std::pin::pin!(worker.clone().start_for_resume(requester.clone()));
+    tokio::select! {
+        biased;
+        _ = held => {},
+        result = resume.as_mut() => panic!("the resume returned before its commit: {result:?}"),
+    }
+    drop(resume);
+    release.send(()).unwrap();
+
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(10), commands.recv()).await;
+    assert!(
+        matches!(woken, Ok(Some(WorkerCommand::WorkAvailable))),
+        "the dropped resume must still wake the loop"
+    );
+    assert!(worker.resumed_since(suspended_at).await);
+    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
+    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
+        "{recorded:?}"
+    );
+    resident.stop().await;
+}
+
 /// A simulated crash whose request is dropped after its first poll still completes: it stores
 /// one `SimulatedCrash` and registers its `Restart`.
 #[test]
