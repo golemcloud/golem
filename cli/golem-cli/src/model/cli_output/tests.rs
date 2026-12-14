@@ -7,6 +7,8 @@ use crate::model::masking::MaskingConfig;
 use golem_common::model::card::{
     CardId, PolymorphicCard, PublicInvocationWalletPin, WalletVersionToken,
 };
+use golem_common::model::component_metadata::OplogProcessorConfigDeclaration;
+use golem_common::schema::IntoSchema;
 use jiff::Timestamp as JiffTimestamp;
 use proptest::prelude::*;
 use quote::ToTokens;
@@ -1158,6 +1160,21 @@ fn component_metadata_displays_tools_middlewares_and_files() {
     use golem_common::model::component_metadata::ComponentMetadata;
 
     let sample = sample_component_view();
+    let mut metadata = ComponentMetadata::from_parts_with_tools_and_middlewares(
+        Default::default(),
+        vec![],
+        vec![],
+        BTreeMap::new(),
+        sample.tools.clone(),
+        sample.tool_middlewares.clone(),
+    )
+    .with_component_provision_config(
+        golem_common::model::component_metadata::ComponentProvisionConfig {
+            files: sample.files.clone(),
+            ..Default::default()
+        },
+    );
+    metadata.set_oplog_processor_config(sample.oplog_processor_config.clone().unwrap());
     let component = ComponentView::new(golem_common::model::component::ComponentDto {
         id: sample.component_id,
         revision: golem_common::model::component::ComponentRevision::new(sample.component_revision)
@@ -1171,21 +1188,7 @@ fn component_metadata_displays_tools_middlewares_and_files() {
         account_id: golem_common::model::account::AccountId(uuid::Uuid::nil()),
         component_size: sample.component_size,
         created_at: sample.created_at,
-        metadata: ComponentMetadata::from_parts_with_tools_and_middlewares(
-            Default::default(),
-            vec![],
-            vec![],
-            BTreeMap::new(),
-            sample.tools.clone(),
-            sample.tool_middlewares.clone(),
-        )
-        .with_component_provision_config(
-            golem_common::model::component_metadata::ComponentProvisionConfig {
-                files: sample.files.clone(),
-                ..Default::default()
-            },
-        )
-        .into(),
+        metadata: metadata.into(),
     });
     assert_eq!(component.tools, sample.tools);
     assert_eq!(component.tool_middlewares, sample.tool_middlewares);
@@ -1231,6 +1234,10 @@ fn component_metadata_displays_tools_middlewares_and_files() {
         assert!(validator.is_valid(&list));
         for value in [&get, &list["components"][0]] {
             assert_eq!(value["files"], serde_json::to_value(&sample.files).unwrap());
+            assert_eq!(
+                value["oplogProcessorConfig"]["fields"][0]["default_value"],
+                json!({"kind": "u32", "value": 7})
+            );
             assert_eq!(
                 value["tools"]["grep"]["provision"]["files"][0]["size"],
                 json!(304087040)
@@ -1683,6 +1690,15 @@ fn sample_component_view() -> crate::model::component::ComponentView {
         environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
         exports: vec![],
         agent_types: vec![sample_agent_type_schema(agent_type_name.clone())],
+        oplog_processor_config: Some(OplogProcessorConfigDeclaration {
+            schema: golem_common::schema::SchemaGraph::empty(),
+            fields: vec![golem_common::schema::agent::AgentConfigDeclarationSchema {
+                source: golem_common::model::agent::AgentConfigSource::Local,
+                path: vec!["limit".into()],
+                value_type: golem_common::schema::SchemaType::u32(),
+                default_value: Some(7u32.to_value()),
+            }],
+        }),
         agent_type_provision_configs: BTreeMap::from_iter([(
             agent_type_name,
             golem_common::model::component_metadata::AgentTypeProvisionConfig {
@@ -7719,6 +7735,7 @@ fn arb_component_view() -> BoxedStrategy<crate::model::component::ComponentView>
                     environment_id: golem_common::model::environment::EnvironmentId(environment_id),
                     exports,
                     agent_types,
+                    oplog_processor_config: sample.oplog_processor_config,
                     agent_type_provision_configs,
                     tools: sample.tools,
                     tool_middlewares,

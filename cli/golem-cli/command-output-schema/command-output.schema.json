@@ -4761,6 +4761,7 @@
         "environmentId",
         "exports",
         "agentTypes",
+        "oplogProcessorConfig",
         "agentTypeProvisionConfigs",
         "tools",
         "toolMiddlewares",
@@ -4800,6 +4801,7 @@
           "type": "array",
           "items": { "$ref": "#/definitions/AgentType" }
         },
+        "oplogProcessorConfig": { "oneOf": [{ "$ref": "#/definitions/OplogProcessorConfigDeclaration" }, { "type": "null" }] },
         "agentTypeProvisionConfigs": {
           "type": "object",
           "additionalProperties": {
@@ -6683,6 +6685,7 @@
         "environmentId",
         "exports",
         "agentTypes",
+        "oplogProcessorConfig",
         "agentTypeProvisionConfigs",
         "tools",
         "toolMiddlewares",
@@ -6697,6 +6700,7 @@
         "environmentId": { "type": "string" },
         "exports": { "type": "array", "items": { "type": "string" } },
         "agentTypes": { "type": "array", "items": { "$ref": "#/definitions/AgentType" } },
+        "oplogProcessorConfig": { "oneOf": [{ "$ref": "#/definitions/OplogProcessorConfigDeclaration" }, { "type": "null" }] },
         "agentTypeProvisionConfigs": { "type": "object", "additionalProperties": { "$ref": "#/definitions/AgentTypeProvisionConfig" } },
         "tools": {
           "type": "object",
@@ -6707,6 +6711,15 @@
           "additionalProperties": { "$ref": "#/definitions/ToolMiddlewareDeploymentMetadata" }
         },
         "files": { "type": "array", "items": { "$ref": "#/definitions/InitialAgentFile" } }
+      },
+      "additionalProperties": false
+    },
+    "OplogProcessorConfigDeclaration": {
+      "type": "object",
+      "required": ["schema", "fields"],
+      "properties": {
+        "schema": { "$ref": "#/definitions/SchemaGraph" },
+        "fields": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigDeclarationSchema" } }
       },
       "additionalProperties": false
     },

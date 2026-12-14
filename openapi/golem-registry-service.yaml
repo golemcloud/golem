@@ -17051,6 +17051,13 @@ components:
           default: []
           items:
             $ref: '#/components/schemas/ComponentAgentTypeDto'
+        oplogProcessorConfig:
+          description: The installation config declaration for this oplog processor revision.
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/OplogProcessorConfigDeclaration'
+          - description: The installation config declaration for this oplog processor revision.
+            nullable: true
         agentMethodStreams:
           type: object
           additionalProperties:

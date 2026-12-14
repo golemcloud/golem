@@ -139,6 +139,7 @@ impl Debug for ComponentMetadata {
             .field("producers", &self.data.producers)
             .field("memories", &self.data.memories)
             .field("agent_types", &self.data.agent_types)
+            .field("oplog_processor_config", &self.data.oplog_processor_config)
             .field("agent_method_streams", &self.data.agent_method_streams)
             .field(
                 "agent_type_provision_configs",
@@ -239,6 +240,9 @@ crate::declare_structs! {
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub agent_types: Vec<ComponentAgentTypeDto>,
+        /// The installation config declaration for this oplog processor revision.
+        #[cfg_attr(feature = "full", oai(nullable))]
+        pub oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
         pub agent_method_streams: BTreeMap<AgentTypeName, BTreeMap<String, AgentMethodStreamMetadata>>,
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
@@ -282,6 +286,7 @@ impl From<ComponentMetadata> for ComponentMetadataDto {
                     declaration,
                 })
                 .collect(),
+            oplog_processor_config: data.oplog_processor_config,
             agent_method_streams: data.agent_method_streams,
             agent_type_provision_configs: data.agent_type_provision_configs,
             tools: data
@@ -330,7 +335,7 @@ impl From<ComponentMetadataDto> for ComponentMetadata {
         Self {
             data: Arc::new(ComponentMetadataInnerData {
                 known_exports: value.known_exports,
-                oplog_processor_config: None,
+                oplog_processor_config: value.oplog_processor_config,
                 producers: value.producers,
                 memories: value.memories,
                 component_provision_config: value.component_provision_config,

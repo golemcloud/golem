@@ -32,7 +32,7 @@ use anyhow::bail;
 use colored::Colorize;
 use colored::control::SHOULD_COLORIZE;
 use golem_common::base_model::component_metadata::{
-    AgentTypeProvisionConfig, ConfigBinding, ConfigBindingSource,
+    AgentTypeProvisionConfig, ConfigBinding, ConfigBindingSource, OplogProcessorConfigDeclaration,
 };
 use golem_common::model::AgentId;
 use golem_common::model::agent::{AgentConfigSource, AgentFileContentHash, AgentTypeName};
@@ -186,6 +186,7 @@ pub struct ComponentView {
     pub environment_id: EnvironmentId,
     pub exports: Vec<String>,
     pub agent_types: Vec<AgentTypeSchema>,
+    pub oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
     pub agent_type_provision_configs: BTreeMap<AgentTypeName, AgentTypeProvisionConfig>,
     pub tools: BTreeMap<ToolName, ToolDeploymentMetadata>,
     pub tool_middlewares: BTreeMap<ToolMiddlewareName, ToolMiddlewareDeploymentMetadata>,
@@ -267,6 +268,7 @@ impl ComponentView {
             environment_id: value.environment_id,
             exports,
             agent_types,
+            oplog_processor_config: metadata.oplog_processor_config().cloned(),
             agent_type_provision_configs: metadata.agent_type_provision_configs().clone(),
             tools: metadata.tools().clone(),
             tool_middlewares: metadata.tool_middlewares().clone(),

@@ -30232,6 +30232,13 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ComponentAgentTypeDto'
+        oplogProcessorConfig:
+          nullable: true
+          description: The installation config declaration for this oplog processor revision.
+          allOf:
+          - $ref: '#/components/schemas/OplogProcessorConfigDeclaration'
+          - nullable: true
+            description: The installation config declaration for this oplog processor revision.
         agentMethodStreams:
           type: object
           additionalProperties:
