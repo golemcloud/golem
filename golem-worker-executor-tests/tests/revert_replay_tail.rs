@@ -30,9 +30,9 @@ use golem_test_framework::dsl::poll_until;
 use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::{
-    EmulatedRegistryService, LastUniqueId, PrecompiledComponent, TestContext,
-    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, initial_card,
-    sqlite_storage_config, start_with_overrides,
+    EmulatedRegistryService, EmulatedWorkerService, LastUniqueId, PrecompiledComponent,
+    TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
+    WorkerServiceOptions, initial_card, sqlite_storage_config, start_with_overrides,
 };
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
@@ -165,10 +165,13 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let registry = EmulatedRegistryService::start().await?;
+    let worker_service = EmulatedWorkerService::start(WorkerServiceOptions::default()).await?;
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides::default().with_registry(&registry),
+        TestExecutorOverrides::default()
+            .with_registry(&registry)
+            .with_worker_service(&worker_service),
     )
     .await?;
     let component = executor
@@ -322,11 +325,29 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
             start.request.as_ref().expect("recorded request").value(),
         )?;
         assert_eq!(request.resolved_revert.unwrap().last_oplog_index, retained);
+        let target_after = settled_oplog(&executor, &target_id).await?;
         if allowed {
-            // The worker-service emulator does not implement the admitted revert.
             assert_eq!(
                 start.denial, None,
                 "an exact-index grant must admit the call"
+            );
+            assert_eq!(result, Ok(()), "the admitted revert must succeed");
+            assert_eq!(
+                target_after[..target_before.len()],
+                target_before[..],
+                "a revert keeps the earlier history"
+            );
+            let dropped = target_after[target_before.len()..]
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::Revert(revert) => Some(revert.dropped_region.start),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                dropped,
+                vec![retained.next()],
+                "the target must drop everything after the authorized index"
             );
         } else {
             assert_eq!(
@@ -337,9 +358,9 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
                 start.denial.as_deref(),
                 Some("agent operation permission denied")
             );
+            assert_eq!(target_after, target_before, "a denial must not revert");
         }
         OplogShape::of(&oplog).assert_settled();
-        assert_eq!(settled_oplog(&executor, &target_id).await?, target_before);
     }
     Ok(())
 }
