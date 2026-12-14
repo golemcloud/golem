@@ -51,7 +51,11 @@ export const PullRequestDetails = Schema.Struct({
 })
 export type PullRequestDetails = typeof PullRequestDetails.Type
 
-export const PrFile = Schema.Struct({ path: Schema.String, additions: Schema.Int, deletions: Schema.Int })
+export const PrFile = Schema.Struct({
+  path: Schema.String,
+  additions: Schema.Int,
+  deletions: Schema.Int
+})
 export type PrFile = typeof PrFile.Type
 
 export const PrSource = Schema.Struct({
@@ -99,7 +103,14 @@ export type ScheduleProject = typeof ScheduleProject.Type
 export const Schedule = Schema.Struct({
   checkedAt: Schema.String,
   phases: Schema.Record(Schema.String, SchedulePhase),
-  edges: Schema.Array(Schema.Struct({ from: Schema.String, to: Schema.String, label: Schema.String, hard: Schema.Boolean })),
+  edges: Schema.Array(
+    Schema.Struct({
+      from: Schema.String,
+      to: Schema.String,
+      label: Schema.String,
+      hard: Schema.Boolean
+    })
+  ),
   // Keyed by the Linear project number, such as "53".
   projects: Schema.Record(Schema.String, ScheduleProject),
   issuePhase: Schema.Record(Schema.String, Schema.String)

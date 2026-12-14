@@ -5,17 +5,15 @@
   "description": "Live Golem 2 PR dashboard: merge order, review state and unblocked tracks for the open golemcloud PRs.",
   "license": "SEE LICENSE IN ../LICENSE",
   "type": "module",
-  "packageManager": "pnpm@10.33.0",
-  "engines": {
-    "node": ">=24"
-  },
   "scripts": {
     "prepare": "effect-tsgo patch --oxlint",
     "start": "node src/server.ts",
     "build": "rolldown -c rolldown.config.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint src test rolldown.config.ts && tsc --noEmit",
-    "test": "vitest run"
+    "lint": "dprint check && oxlint src test rolldown.config.ts && tsc --noEmit",
+    "test": "vitest run",
+    "format": "dprint fmt",
+    "format:check": "dprint check"
   },
   "dependencies": {
     "@effect/platform-node": "4.2.1",
@@ -25,10 +23,15 @@
   "devDependencies": {
     "@effect/tsgo": "0.78.0",
     "@types/node": "24.19.2",
+    "dprint": "0.67.1",
     "oxlint": "1.97.0",
     "oxlint-tsgolint": "7.0.2009",
     "rolldown": "1.5.0",
     "typescript": "7.0.2",
     "vitest": "5.1.2"
+  },
+  "packageManager": "pnpm@10.33.0",
+  "engines": {
+    "node": ">=24"
   }
 }

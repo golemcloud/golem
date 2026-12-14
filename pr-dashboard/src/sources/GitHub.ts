@@ -2,11 +2,17 @@ import { Config, Context, Effect, Layer, Redacted, Schema } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { PrFile, PullRequestDetails } from "../domain/Inputs.ts"
 
-export class GitHubError extends Schema.TaggedError<GitHubError, { readonly brand: unique symbol }>()("GitHubError", {
-  reason: Schema.String
-}) {}
+export class GitHubError
+  extends Schema.TaggedError<GitHubError, { readonly brand: unique symbol }>()("GitHubError", {
+    reason: Schema.String
+  })
+{}
 
-export const OpenPr = Schema.Struct({ number: Schema.Int, updatedAt: Schema.String, headRefOid: Schema.String })
+export const OpenPr = Schema.Struct({
+  number: Schema.Int,
+  updatedAt: Schema.String,
+  headRefOid: Schema.String
+})
 export type OpenPr = typeof OpenPr.Type
 
 const GraphQlErrors = Schema.optional(Schema.Array(Schema.Struct({ message: Schema.String })))
@@ -17,7 +23,10 @@ const ListResponse = Schema.Struct({
     repository: Schema.Struct({
       pullRequests: Schema.Struct({
         nodes: Schema.Array(OpenPr),
-        pageInfo: Schema.Struct({ hasNextPage: Schema.Boolean, endCursor: Schema.NullOr(Schema.String) })
+        pageInfo: Schema.Struct({
+          hasNextPage: Schema.Boolean,
+          endCursor: Schema.NullOr(Schema.String)
+        })
       })
     })
   }))
@@ -25,16 +34,22 @@ const ListResponse = Schema.Struct({
 
 const DetailsResponse = Schema.Struct({
   errors: GraphQlErrors,
-  data: Schema.NullOr(Schema.Struct({ repository: Schema.Struct({ pullRequest: PullRequestDetails }) }))
+  data: Schema.NullOr(
+    Schema.Struct({ repository: Schema.Struct({ pullRequest: PullRequestDetails }) })
+  )
 })
 
-const FilesPage = Schema.Array(Schema.Struct({ filename: Schema.String, additions: Schema.Int, deletions: Schema.Int }))
+const FilesPage = Schema.Array(
+  Schema.Struct({ filename: Schema.String, additions: Schema.Int, deletions: Schema.Int })
+)
 
-const listQuery = `query($org:String!,$repo:String!,$after:String){ repository(owner:$org,name:$repo){
+const listQuery =
+  `query($org:String!,$repo:String!,$after:String){ repository(owner:$org,name:$repo){
   pullRequests(states:OPEN, first:100, after:$after){ nodes{ number updatedAt headRefOid } pageInfo{ hasNextPage endCursor } } } }`
 
 // The same fields the prototype's fetch script read, in the shape of PullRequestDetails.
-const detailsQuery = `query($org:String!,$repo:String!,$n:Int!){ repository(owner:$org,name:$repo){ pullRequest(number:$n){
+const detailsQuery =
+  `query($org:String!,$repo:String!,$n:Int!){ repository(owner:$org,name:$repo){ pullRequest(number:$n){
   number title body isDraft url createdAt updatedAt baseRefName headRefName mergeStateStatus additions deletions author{login}
   commits(last:100){totalCount nodes{commit{oid committedDate statusCheckRollup{state}}}}
   reviews(first:100){nodes{author{login} state submittedAt commit{oid}}}
@@ -64,7 +79,12 @@ export class GitHub extends Context.Service<GitHub, {
         HttpClient.filterStatusOk
       )
 
-      const graphql = <A extends { readonly errors?: ReadonlyArray<{ readonly message: string }> | undefined; readonly data: unknown }>(
+      const graphql = <
+        A extends {
+          readonly errors?: ReadonlyArray<{ readonly message: string }> | undefined
+          readonly data: unknown
+        }
+      >(
         schema: Schema.Codec<A, unknown>,
         query: string,
         variables: Record<string, unknown>
@@ -76,7 +96,9 @@ export class GitHub extends Context.Service<GitHub, {
           Effect.mapError((cause) => new GitHubError({ reason: cause.message })),
           Effect.flatMap((response) =>
             response.errors !== undefined && response.errors.length > 0
-              ? Effect.fail(new GitHubError({ reason: response.errors.map((e) => e.message).join("; ") }))
+              ? Effect.fail(
+                new GitHubError({ reason: response.errors.map((e) => e.message).join("; ") })
+              )
               : Effect.succeed(response.data)
           )
         )
@@ -85,29 +107,48 @@ export class GitHub extends Context.Service<GitHub, {
         const out: Array<OpenPr> = []
         let after: string | null = null
         for (;;) {
-          const data: typeof ListResponse.Type["data"] = yield* graphql(ListResponse, listQuery, { org, repo, after })
+          const data: typeof ListResponse.Type["data"] = yield* graphql(ListResponse, listQuery, {
+            org,
+            repo,
+            after
+          })
           if (data === null) return yield* new GitHubError({ reason: `${org}/${repo} not found` })
           out.push(...data.repository.pullRequests.nodes)
-          const page: { readonly hasNextPage: boolean; readonly endCursor: string | null } = data.repository.pullRequests.pageInfo
+          const page: { readonly hasNextPage: boolean; readonly endCursor: string | null } =
+            data.repository.pullRequests.pageInfo
           if (!page.hasNextPage) return out
           after = page.endCursor
         }
       })
 
       const details = Effect.fn("GitHub.details")(function*(repo: string, number: number) {
-        const data: typeof DetailsResponse.Type["data"] = yield* graphql(DetailsResponse, detailsQuery, { org, repo, n: number })
-        if (data === null) return yield* new GitHubError({ reason: `${org}/${repo}#${number} not found` })
+        const data: typeof DetailsResponse.Type["data"] = yield* graphql(
+          DetailsResponse,
+          detailsQuery,
+          { org, repo, n: number }
+        )
+        if (data === null) {
+          return yield* new GitHubError({ reason: `${org}/${repo}#${number} not found` })
+        }
         return data.repository.pullRequest
       })
 
       const files = Effect.fn("GitHub.files")(function*(repo: string, number: number) {
         const out: Array<PrFile> = []
-        for (let page = 1; ; page++) {
-          const batch = yield* client.get(`/repos/${org}/${repo}/pulls/${number}/files`, { urlParams: { per_page: 100, page } }).pipe(
+        for (let page = 1;; page++) {
+          const batch = yield* client.get(`/repos/${org}/${repo}/pulls/${number}/files`, {
+            urlParams: { per_page: 100, page }
+          }).pipe(
             Effect.flatMap(HttpClientResponse.schemaBodyJson(FilesPage)),
             Effect.mapError((cause) => new GitHubError({ reason: cause.message }))
           )
-          out.push(...batch.map((f) => ({ path: f.filename, additions: f.additions, deletions: f.deletions })))
+          out.push(
+            ...batch.map((f) => ({
+              path: f.filename,
+              additions: f.additions,
+              deletions: f.deletions
+            }))
+          )
           // GitHub lists at most 3000 files of a pull request.
           if (batch.length < 100 || page >= 30) return out
         }

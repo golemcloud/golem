@@ -1,7 +1,16 @@
 import { Schema } from "effect"
 import { ReviewRule } from "./Config.ts"
 
-export const Action = Schema.Literals(["merge", "merge-after-base", "conflicts", "re-review", "review", "author", "required", "draft"])
+export const Action = Schema.Literals([
+  "merge",
+  "merge-after-base",
+  "conflicts",
+  "re-review",
+  "review",
+  "author",
+  "required",
+  "draft"
+])
 export type Action = typeof Action.Type
 
 export const RuleStatus = Schema.Literals(["author", "ok", "stale", "commented", "missing"])
@@ -40,14 +49,31 @@ export const Row = Schema.Struct({
   approved: Schema.Boolean,
   maintenance: Schema.Boolean,
   note: Schema.NullOr(Schema.String),
-  reviewers: Schema.Array(Schema.Struct({ who: Schema.String, state: Schema.NullOr(Schema.String) })),
+  reviewers: Schema.Array(
+    Schema.Struct({ who: Schema.String, state: Schema.NullOr(Schema.String) })
+  ),
   lastReview: Schema.NullOr(Schema.String),
   newCommits: Schema.NullOr(Schema.Union([Count, Schema.Literal("rebased")])),
-  rules: Schema.Array(Schema.Struct({ id: Schema.String, reviewer: Schema.String, lines: Count, share: Count, status: RuleStatus })),
+  rules: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      reviewer: Schema.String,
+      lines: Count,
+      share: Count,
+      status: RuleStatus
+    })
+  ),
   mismatches: Schema.Array(Schema.String),
   openThreads: Count,
   threads: Count,
-  tickets: Schema.Array(Schema.Struct({ id: Schema.String, title: Schema.String, status: Schema.String, statusType: Schema.String })),
+  tickets: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      title: Schema.String,
+      status: Schema.String,
+      statusType: Schema.String
+    })
+  ),
   ownTracks: Schema.Array(Schema.String),
   phase: Schema.NullOr(Schema.String),
   hardEdges: Schema.Array(Schema.String),
@@ -58,7 +84,9 @@ export const Row = Schema.Struct({
   direct: Schema.Array(Schema.Tuple([Schema.String, Schema.String, Schema.String, Schema.Boolean])),
   directCount: Count,
   readyCount: Count,
-  blockers: Schema.Array(Schema.Struct({ id: Schema.String, status: Schema.String, prs: Schema.Array(Schema.String) })),
+  blockers: Schema.Array(
+    Schema.Struct({ id: Schema.String, status: Schema.String, prs: Schema.Array(Schema.String) })
+  ),
   summary: Schema.String
 })
 export type Row = typeof Row.Type

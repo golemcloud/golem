@@ -1,6 +1,12 @@
 import { NodeHttpServer, NodeRuntime, NodeServices } from "@effect/platform-node"
 import { Config, Effect, Layer, Schema } from "effect"
-import { FetchHttpClient, HttpClient, HttpClientRequest, HttpRouter, HttpServerResponse } from "effect/http"
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientRequest,
+  HttpRouter,
+  HttpServerResponse
+} from "effect/http"
 import { HtmlServer } from "effect/ui/html"
 import { readFileSync } from "node:fs"
 import { createServer } from "node:http"
@@ -19,8 +25,7 @@ const port = Config.Port("PORT").pipe(Config.withDefault(3000))
 const publicDir = join(import.meta.dirname, "public")
 const dashboardJson = HttpServerResponse.schemaJson(Dashboard)
 
-const document = (rendered: HtmlServer.Rendered<unknown>) =>
-  `<!doctype html>
+const document = (rendered: HtmlServer.Rendered<unknown>) => `<!doctype html>
 <html lang="en" ${rendered.htmlAttributes}>
   <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Golem 2 PR dashboard</title><style>${styles}</style>${rendered.head}</head>
   <body ${rendered.bodyAttributes}>
@@ -36,7 +41,10 @@ const Routes = HttpRouter.use(Effect.fn(function*(router) {
   // The server renders the same query the browser runs, so it calls its own `/api` route.
   const selfClient = Layer.effect(
     HttpClient.HttpClient,
-    Effect.map(HttpClient.HttpClient, HttpClient.mapRequest(HttpClientRequest.prependUrl(`http://127.0.0.1:${ownPort}`)))
+    Effect.map(
+      HttpClient.HttpClient,
+      HttpClient.mapRequest(HttpClientRequest.prependUrl(`http://127.0.0.1:${ownPort}`))
+    )
   ).pipe(Layer.provide(FetchHttpClient.layer))
 
   yield* router.add("GET", "/health", Effect.succeed(HttpServerResponse.text("ok")))
@@ -44,11 +52,23 @@ const Routes = HttpRouter.use(Effect.fn(function*(router) {
     "GET",
     "/api/dashboard",
     store.dashboard.pipe(
-      Effect.flatMap((d) => (d === null ? Effect.succeed(HttpServerResponse.text("not computed yet", { status: 503 })) : dashboardJson(d))),
-      Effect.catchTag("StoreError", (e) => Effect.succeed(HttpServerResponse.text(e.reason, { status: 500 })))
+      Effect.flatMap((
+        d
+      ) => (d === null
+        ? Effect.succeed(HttpServerResponse.text("not computed yet", { status: 503 }))
+        : dashboardJson(d))
+      ),
+      Effect.catchTag(
+        "StoreError",
+        (e) => Effect.succeed(HttpServerResponse.text(e.reason, { status: 500 }))
+      )
     )
   )
-  yield* router.add("GET", "/client.js", HttpServerResponse.file(join(publicDir, "client.js"), { contentType: "text/javascript" }))
+  yield* router.add(
+    "GET",
+    "/client.js",
+    HttpServerResponse.file(join(publicDir, "client.js"), { contentType: "text/javascript" })
+  )
   yield* router.add(
     "GET",
     "/",
@@ -63,7 +83,9 @@ const Routes = HttpRouter.use(Effect.fn(function*(router) {
 const AppConfigLive = Layer.effect(
   AppConfigRef,
   Effect.gen(function*() {
-    const path = yield* Config.String("PR_DASHBOARD_CONFIG").pipe(Config.withDefault(join(import.meta.dirname, "..", "config.json")))
+    const path = yield* Config.String("PR_DASHBOARD_CONFIG").pipe(
+      Config.withDefault(join(import.meta.dirname, "..", "config.json"))
+    )
     const text = yield* Effect.sync(() => readFileSync(path, "utf8"))
     return yield* Schema.decodeEffect(Schema.fromJsonString(AppConfig))(text)
   })

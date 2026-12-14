@@ -8,18 +8,26 @@ import { Linear } from "../sources/Linear.ts"
 import { Planning } from "../sources/Planning.ts"
 import { Store, type StoredPr } from "../store/Store.ts"
 
-export class SyncError extends Schema.TaggedError<SyncError, { readonly brand: unique symbol }>()("SyncError", {
-  reason: Schema.String
-}) {}
+export class SyncError
+  extends Schema.TaggedError<SyncError, { readonly brand: unique symbol }>()("SyncError", {
+    reason: Schema.String
+  })
+{}
 
-export class AppConfigRef extends Context.Service<AppConfigRef, AppConfig>()("pr-dashboard/sync/AppConfigRef") {}
+export class AppConfigRef
+  extends Context.Service<AppConfigRef, AppConfig>()("pr-dashboard/sync/AppConfigRef")
+{}
 
 // Stable JSON: object keys sorted, so equal inputs always hash the same.
 const stable = (value: unknown): string =>
   Array.isArray(value)
     ? `[${value.map(stable).join(",")}]`
     : value !== null && typeof value === "object"
-    ? `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${stable((value as Record<string, unknown>)[k])}`).join(",")}}`
+    ? `{${
+      Object.keys(value).sort().map((k) =>
+        `${JSON.stringify(k)}:${stable((value as Record<string, unknown>)[k])}`
+      ).join(",")
+    }}`
     : JSON.stringify(value)
 
 const LINEAR_EVERY_MS = 60 * 60 * 1000
@@ -37,9 +45,11 @@ export class Sync extends Context.Service<Sync, {
       const linear = yield* Linear
       const planning = yield* Planning
       const store = yield* Store
-      const toError = (cause: { readonly reason: string; readonly _tag: string }) => new SyncError({ reason: `${cause._tag}: ${cause.reason}` })
+      const toError = (cause: { readonly reason: string; readonly _tag: string }) =>
+        new SyncError({ reason: `${cause._tag}: ${cause.reason}` })
       const now = () => new Date().toISOString()
-      const due = (last: string | undefined, everyMs: number) => last === undefined || Date.now() - Date.parse(last) >= everyMs
+      const due = (last: string | undefined, everyMs: number) =>
+        last === undefined || Date.now() - Date.parse(last) >= everyMs
 
       const syncGitHub = Effect.gen(function*() {
         const stored = new Map((yield* store.prs).map((p) => [p.key, p]))
@@ -50,10 +60,17 @@ export class Sync extends Context.Service<Sync, {
             open.add(key)
             const old = stored.get(key)
             // GitHub bumps updatedAt on pushes, reviews, comments and edits; the head covers the rest.
-            if (old !== undefined && old.updatedAt === pr.updatedAt && old.headOid === pr.headRefOid) continue
+            if (
+              old !== undefined && old.updatedAt === pr.updatedAt && old.headOid === pr.headRefOid
+            ) continue
             const details = yield* github.details(repo.name, pr.number)
             const files = yield* github.files(repo.name, pr.number)
-            const next: StoredPr = { key, updatedAt: pr.updatedAt, headOid: pr.headRefOid, source: { repo: repo.name, details: { ...details, body: details.body }, files } }
+            const next: StoredPr = {
+              key,
+              updatedAt: pr.updatedAt,
+              headOid: pr.headRefOid,
+              source: { repo: repo.name, details: { ...details, body: details.body }, files }
+            }
             yield* store.putPr(next, now())
           }
         }
@@ -76,17 +93,30 @@ export class Sync extends Context.Service<Sync, {
         const issues = (yield* store.linear) ?? {}
         const schedule = yield* store.schedule
         if (schedule === null) return yield* new SyncError({ reason: "no schedule stored" })
-        const inputHash = createHash("sha256").update(stable({ config, prs, issues, schedule })).digest("hex").slice(0, 16)
+        const inputHash = createHash("sha256").update(stable({ config, prs, issues, schedule }))
+          .digest("hex").slice(0, 16)
         const previous = yield* store.dashboard
         const after = yield* store.synced
-        const sources = { github: after.github ?? null, linear: after.linear ?? null, planning: after.planning ?? null }
+        const sources = {
+          github: after.github ?? null,
+          linear: after.linear ?? null,
+          planning: after.planning ?? null
+        }
         // Equal inputs give the same dashboard, so only the source times change.
         if (previous !== null && previous.inputHash === inputHash) {
           const kept = { ...previous, sources }
           yield* store.putDashboard(kept)
           return kept
         }
-        const dashboard = compute({ config, prs, linear: issues, schedule, computedAt: now(), inputHash, sources })
+        const dashboard = compute({
+          config,
+          prs,
+          linear: issues,
+          schedule,
+          computedAt: now(),
+          inputHash,
+          sources
+        })
         yield* store.putDashboard(dashboard)
         yield* Effect.logInfo("computed dashboard", { rows: dashboard.rows.length, inputHash })
         return dashboard

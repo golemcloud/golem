@@ -2,9 +2,11 @@ import { Config, Context, Effect, Layer, Redacted, Schema } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import type { LinearIssue } from "../domain/Inputs.ts"
 
-export class LinearError extends Schema.TaggedError<LinearError, { readonly brand: unique symbol }>()("LinearError", {
-  reason: Schema.String
-}) {}
+export class LinearError
+  extends Schema.TaggedError<LinearError, { readonly brand: unique symbol }>()("LinearError", {
+    reason: Schema.String
+  })
+{}
 
 const Relation = Schema.Struct({ type: Schema.String })
 
@@ -17,15 +19,33 @@ const IssuesPage = Schema.Struct({
         title: Schema.String,
         state: Schema.Struct({ name: Schema.String, type: Schema.String }),
         project: Schema.NullOr(Schema.Struct({ name: Schema.String, slugId: Schema.String })),
-        relations: Schema.Struct({ nodes: Schema.Array(Schema.Struct({ ...Relation.fields, relatedIssue: Schema.Struct({ identifier: Schema.String }) })) }),
-        inverseRelations: Schema.Struct({ nodes: Schema.Array(Schema.Struct({ ...Relation.fields, issue: Schema.Struct({ identifier: Schema.String }) })) })
+        relations: Schema.Struct({
+          nodes: Schema.Array(
+            Schema.Struct({
+              ...Relation.fields,
+              relatedIssue: Schema.Struct({ identifier: Schema.String })
+            })
+          )
+        }),
+        inverseRelations: Schema.Struct({
+          nodes: Schema.Array(
+            Schema.Struct({
+              ...Relation.fields,
+              issue: Schema.Struct({ identifier: Schema.String })
+            })
+          )
+        })
       })),
-      pageInfo: Schema.Struct({ hasNextPage: Schema.Boolean, endCursor: Schema.NullOr(Schema.String) })
+      pageInfo: Schema.Struct({
+        hasNextPage: Schema.Boolean,
+        endCursor: Schema.NullOr(Schema.String)
+      })
     })
   }))
 })
 
-const issuesQuery = `query($team:String!,$after:String){ issues(first:50, after:$after, filter:{ team:{ key:{ eq:$team } } }){
+const issuesQuery =
+  `query($team:String!,$after:String){ issues(first:50, after:$after, filter:{ team:{ key:{ eq:$team } } }){
   nodes{ identifier title state{ name type } project{ name slugId }
     relations(first:50){ nodes{ type relatedIssue{ identifier } } }
     inverseRelations(first:50){ nodes{ type issue{ identifier } } } }
@@ -42,7 +62,10 @@ export class Linear extends Context.Service<Linear, {
       const client = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk)
 
       type IssuesConnection = NonNullable<typeof IssuesPage.Type["data"]>["issues"]
-      const page = (team: string, after: string | null): Effect.Effect<IssuesConnection, LinearError> =>
+      const page = (
+        team: string,
+        after: string | null
+      ): Effect.Effect<IssuesConnection, LinearError> =>
         HttpClientRequest.post("https://api.linear.app/graphql").pipe(
           HttpClientRequest.setHeader("authorization", Redacted.value(apiKey)),
           HttpClientRequest.bodyJsonUnsafe({ query: issuesQuery, variables: { team, after } }),
@@ -51,7 +74,11 @@ export class Linear extends Context.Service<Linear, {
           Effect.mapError((cause) => new LinearError({ reason: cause.message })),
           Effect.flatMap((response) =>
             response.data === null || (response.errors?.length ?? 0) > 0
-              ? Effect.fail(new LinearError({ reason: (response.errors ?? []).map((e) => e.message).join("; ") || "no data" }))
+              ? Effect.fail(
+                new LinearError({
+                  reason: (response.errors ?? []).map((e) => e.message).join("; ") || "no data"
+                })
+              )
               : Effect.succeed(response.data.issues)
           )
         )
@@ -69,8 +96,12 @@ export class Linear extends Context.Service<Linear, {
               statusType: i.state.type,
               project: i.project?.name ?? null,
               projectSlug: i.project?.slugId ?? null,
-              blocks: i.relations.nodes.filter((r) => r.type === "blocks").map((r) => r.relatedIssue.identifier).sort(),
-              blockedBy: i.inverseRelations.nodes.filter((r) => r.type === "blocks").map((r) => r.issue.identifier).sort()
+              blocks: i.relations.nodes.filter((r) => r.type === "blocks").map((r) =>
+                r.relatedIssue.identifier
+              ).sort(),
+              blockedBy: i.inverseRelations.nodes.filter((r) => r.type === "blocks").map((r) =>
+                r.issue.identifier
+              ).sort()
             }
           }
           if (!result.pageInfo.hasNextPage) return out
