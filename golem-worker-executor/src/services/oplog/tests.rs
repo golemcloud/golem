@@ -816,6 +816,14 @@ pub(crate) struct ReadCountingIndexedStorage {
     append_failures: StdMutex<VecDeque<InjectedAppendFailure>>,
     append_many_failures: StdMutex<VecDeque<InjectedAppendFailure>>,
     held_appends: StdMutex<Vec<HeldAppend>>,
+    /// Holds the next `append_many` before it writes: it reports its start on the first sender
+    /// and writes once the second receiver gets a value.
+    pause_append_many: StdMutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     hold_drop_prefix: AtomicBool,
     held_drop_prefixes: StdMutex<Vec<HeldDropPrefix>>,
     /// Fails the next release of an archive write claim, as a transfer stopped before its
@@ -884,6 +892,27 @@ impl ReadCountingIndexedStorage {
 
     fn inject_append_failure(&self, failure: InjectedAppendFailure) {
         self.append_failures.lock().unwrap().push_back(failure);
+    }
+
+    /// Fences the next `append_many`, the write of an oplog commit, as the storage refuses the
+    /// write of an executor that lost the shard. It is the one storage failure that an oplog
+    /// commit returns instead of retrying it or panicking.
+    pub(crate) fn fence_next_append_many(&self) {
+        self.inject_append_many_failure(InjectedAppendFailure::Fenced);
+    }
+
+    /// Holds the next `append_many`, the write of an oplog commit, before it writes. The first
+    /// receiver completes when it is held, and it writes once the sender is sent to.
+    pub(crate) fn pause_next_append_many(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.pause_append_many.lock().unwrap() = Some((started_tx, release_rx));
+        (started_rx, release_tx)
     }
 
     fn inject_append_many_failure(&self, failure: InjectedAppendFailure) {
@@ -1196,6 +1225,11 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
         self.append_many_attempts.fetch_add(1, Ordering::Relaxed);
+        let pause = self.pause_append_many.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            let _ = started.send(());
+            let _ = release.await;
+        }
         if self.discard_compressed_appends
             && matches!(namespace, IndexedStorageNamespace::CompressedOpLog { .. })
         {

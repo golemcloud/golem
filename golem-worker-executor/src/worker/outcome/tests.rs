@@ -1323,9 +1323,20 @@ async fn a_simulated_crash_after_a_failed_report_still_registers_its_restart() {
     resident.stop().await;
 }
 
+/// A suspension requested now. The clock moves on before this returns, so a start that takes its
+/// resume time later takes a later time.
+fn suspension_requested_now() -> Timestamp {
+    let requested_at = Timestamp::now_utc();
+    while Timestamp::now_utc() <= requested_at {
+        std::hint::spin_loop();
+    }
+    requested_at
+}
+
 /// A start that failed publishes its failure before its stop takes the instance lock, so a
-/// management resume can still find the generation running. That resume returns the failure and
-/// writes no `ResumeRequested`. After a start that did not fail, the same resume writes one.
+/// management resume can still find the generation running. That resume returns the failure,
+/// writes no `ResumeRequested` and does not supersede a suspension requested before it. After a
+/// start that did not fail, the same resume writes one and supersedes the suspension.
 #[test]
 #[test_r::timeout("60s")]
 async fn a_resume_of_a_running_generation_whose_start_failed_writes_no_resume_requested() {
@@ -1334,6 +1345,7 @@ async fn a_resume_of_a_running_generation_whose_start_failed_writes_no_resume_re
     let _commands = resident.install_running().await;
     let requester = crate::test_callers::sample_caller();
     let tail = resident.oplog.current_oplog_index().await;
+    let suspended_at = suspension_requested_now();
 
     let failed = worker.startup_attempt.begin(None);
     worker.complete_startup(failed, Err(WorkerExecutorError::runtime("start failed")));
@@ -1344,12 +1356,178 @@ async fn a_resume_of_a_running_generation_whose_start_failed_writes_no_resume_re
         "{refused:?}"
     );
     assert_eq!(resident.oplog.current_oplog_index().await, tail);
+    assert!(!worker.resumed_since(suspended_at).await);
 
     let succeeded = worker.startup_attempt.begin(None);
     worker.complete_startup(succeeded, Ok(()));
     let accepted =
         Worker::start_if_needed_by(worker.clone(), 0, None, Some(requester.clone())).await;
     assert!(matches!(accepted, Ok(None)), "{accepted:?}");
+    assert!(worker.resumed_since(suspended_at).await);
+    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
+    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
+        "{recorded:?}"
+    );
+    resident.stop().await;
+}
+
+/// Resumes a running generation after `refuse` made the start refuse it, and checks that the
+/// resume writes no record and does not supersede a suspension requested before it, so the
+/// generation still stops for that suspension.
+async fn assert_a_refused_resume_does_not_supersede_a_suspension(
+    refuse: impl AsyncFnOnce(&ResidentWorker),
+) {
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let _commands = resident.install_running().await;
+    refuse(&resident).await;
+    let tail = resident.oplog.current_oplog_index().await;
+    let suspended_at = suspension_requested_now();
+    let resume = Worker::start_if_needed_by(
+        worker.clone(),
+        0,
+        None,
+        Some(crate::test_callers::sample_caller()),
+    )
+    .await;
+    assert!(resume.is_err(), "{resume:?}");
+    assert_eq!(resident.oplog.current_oplog_index().await, tail);
+    assert!(
+        !worker.resumed_since(suspended_at).await,
+        "a refused resume must not supersede the suspension"
+    );
+    resident.stop().await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn a_resume_of_a_deleting_worker_does_not_supersede_a_suspension() {
+    assert_a_refused_resume_does_not_supersede_a_suspension(async |resident| {
+        let claimed = resident.worker.instance.lock().await.claim_deletion();
+        assert!(claimed.is_some());
+    })
+    .await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn a_resume_of_a_retired_generation_does_not_supersede_a_suspension() {
+    assert_a_refused_resume_does_not_supersede_a_suspension(async |resident| {
+        resident.worker.owner_retirement_requested.cancel()
+    })
+    .await;
+}
+
+/// The monthly monitor of a running generation records its cleanup failure while the generation
+/// still runs, and suspends the generation in the same step (`fail_monthly_monitor`).
+#[test]
+#[test_r::timeout("60s")]
+async fn a_resume_after_a_monthly_cleanup_failure_does_not_supersede_a_suspension() {
+    assert_a_refused_resume_does_not_supersede_a_suspension(async |resident| {
+        *resident.worker.monthly_window.lock().unwrap() = Some(
+            crate::worker::monthly_limits::MonthlyWindowTarget::failed_cleanup(
+                uuid::Uuid::new_v4(),
+                WorkerExecutorError::runtime("monthly window cleanup failed"),
+            ),
+        );
+    })
+    .await;
+}
+
+/// The storage refuses the commit of the `ResumeRequested`, as it refuses the writes of an
+/// executor that lost the shard. The refused entry keeps the index it was given, but it is not
+/// stored.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_resume_whose_record_does_not_commit_does_not_supersede_a_suspension() {
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let mut commands = resident.install_running().await;
+    let suspended_at = suspension_requested_now();
+    resident.indexed.fence_next_append_many();
+    let resume = Worker::start_if_needed_by(
+        worker.clone(),
+        0,
+        None,
+        Some(crate::test_callers::sample_caller()),
+    )
+    .await;
+    assert!(resume.is_err(), "{resume:?}");
+    assert!(
+        !worker.resumed_since(suspended_at).await,
+        "a resume whose record did not commit must not supersede the suspension"
+    );
+    assert!(commands.try_recv().is_err());
+    resident.stop().await;
+}
+
+/// A management resume that is cancelled while it waits for the instance lock writes nothing and
+/// does not supersede a suspension requested before it.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_resume_cancelled_while_it_waits_for_the_instance_lock_does_not_supersede_a_suspension() {
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let _commands = resident.install_running().await;
+    let tail = resident.oplog.current_oplog_index().await;
+    let suspended_at = suspension_requested_now();
+    let lifecycle = worker.instance.lock().await;
+    let mut resume = std::pin::pin!(Worker::start_if_needed_by(
+        worker.clone(),
+        0,
+        None,
+        Some(crate::test_callers::sample_caller()),
+    ));
+    assert!(futures::poll!(resume.as_mut()).is_pending());
+    drop(resume);
+    drop(lifecycle);
+    assert_eq!(resident.oplog.current_oplog_index().await, tail);
+    assert!(!worker.resumed_since(suspended_at).await);
+    resident.stop().await;
+}
+
+/// A suspension that the loop decides while an accepted management resume commits its
+/// `ResumeRequested` goes ahead, because the resume has not published its time yet. The resume
+/// holds the instance lock until it published, so the stop of that suspension takes the lock
+/// after the publish, and its recheck (`stop_suspended`) sees the resume and starts the agent
+/// again. Once the resume returns, it supersedes the suspension.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_suspension_decided_while_a_resume_commits_its_record_goes_ahead() {
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let mut commands = resident.install_running().await;
+    let requester = crate::test_callers::sample_caller();
+    let tail = resident.oplog.current_oplog_index().await;
+    let suspended_at = suspension_requested_now();
+    let (held, release) = resident.indexed.pause_next_append_many();
+    let resume = tokio::spawn(Worker::start_if_needed_by(
+        worker.clone(),
+        0,
+        None,
+        Some(requester.clone()),
+    ));
+    held.await.unwrap();
+
+    assert!(
+        !worker.resumed_since(suspended_at).await,
+        "the suspension goes ahead while the resume commits its record"
+    );
+    assert!(
+        worker.instance.try_lock().is_err(),
+        "the stop of the suspension waits for the resume to publish"
+    );
+
+    release.send(()).unwrap();
+    let accepted = resume.await.unwrap();
+    assert!(matches!(accepted, Ok(None)), "{accepted:?}");
+    assert!(worker.resumed_since(suspended_at).await);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(WorkerCommand::WorkAvailable)
+    ));
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
     let recorded = resident.oplog.read(tail.next()).await.unwrap();
     assert!(

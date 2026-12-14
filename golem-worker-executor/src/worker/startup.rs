@@ -32,16 +32,21 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// it. Every other start or wake that a management resume asked for commits a
     /// `ResumeRequested` with the requester under the instance lock first. A start that no resume
     /// asked for passes none.
+    ///
+    /// The start takes its resume time before it waits for the instance lock, and publishes it to
+    /// the suspension checks (`resumed_since`) only once it accepted the start and stored its
+    /// record, still under the lock. A start that is refused, fails its record or is cancelled
+    /// before then supersedes no suspension. A suspension that the loop decides in between goes
+    /// ahead: its stop takes the instance lock after the publish, so the recheck in
+    /// `stop_suspended` starts the agent again, or this start waits for that stop and starts the
+    /// unloaded agent.
     pub(in crate::worker) async fn start_if_needed_by(
         this: Arc<Worker<Ctx>>,
         oom_retry_count: u32,
         existing_start_attempt: Option<Uuid>,
         requester: Option<Caller>,
     ) -> Result<Option<Uuid>, WorkerExecutorError> {
-        {
-            *this.last_resume_request.lock().await = Timestamp::now_utc();
-        }
-
+        let resumed_at = Timestamp::now_utc();
         let mut instance_guard = this.lock_non_stopping_worker().await;
         if let Some(error) = this.monthly_cleanup_failure() {
             return Err(error);
@@ -116,6 +121,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     this.add_and_commit_oplog_internal(unloaded.lifecycle(), entry, None)
                         .await?;
                 }
+                this.publish_resume(resumed_at).await;
                 let start_attempt = this.startup_attempt.begin(start_attempt);
                 this.mark_as_loading(start_attempt);
                 crate::metrics::workers::inc_worker_waiting_for_memory();
@@ -138,6 +144,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     )
                     .await?;
                 }
+                this.publish_resume(resumed_at).await;
                 Ok(Some(start_attempt))
             }
             LifecycleTransition::Running(running) => {
@@ -151,6 +158,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         None,
                     )
                     .await?;
+                }
+                if current.is_ok() {
+                    this.publish_resume(resumed_at).await;
                 }
                 sender.send(WorkerCommand::WorkAvailable).unwrap();
                 current
@@ -170,6 +180,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// then, so that the agent goes on instead of stopping.
     pub(in crate::worker) async fn resumed_since(&self, requested_at: Timestamp) -> bool {
         requested_at < *self.last_resume_request.lock().await
+    }
+    /// Publishes a start that took its resume time at `resumed_at` to `resumed_since`. A start
+    /// that took a later time and published first keeps that time.
+    async fn publish_resume(&self, resumed_at: Timestamp) {
+        let mut last_resume_request = self.last_resume_request.lock().await;
+        *last_resume_request = (*last_resume_request).max(resumed_at);
     }
     pub(in crate::worker) fn mark_as_loading(&self, start_attempt: Uuid) {
         self.startup_attempt.begin(Some(start_attempt));
