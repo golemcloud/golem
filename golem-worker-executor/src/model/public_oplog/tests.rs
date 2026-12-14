@@ -440,6 +440,46 @@ fn invocation_return_and_both_finished_results_survive_wit_roundtrips() {
     assert_eq!(Uuid::from(wire.invocation_id), expected.invocation_id.0);
 }
 
+/// An oplog processor receives the raw invocation terminals, and `enrich-oplog-entries` turns
+/// them back into public entries, so both directions keep `awaits_settlement`.
+#[test]
+fn invocation_terminals_keep_awaits_settlement_through_raw_wit_roundtrips() {
+    use crate::preview2::golem_api_1_x::oplog;
+    use golem_common::model::oplog::{AgentError, FinishedResult};
+    let invocation_id = Uuid::from_u128(42).into();
+    for awaits_settlement in [false, true] {
+        let entries = [
+            OplogEntry::AgentInvocationFinished {
+                timestamp: Timestamp::from(1_000),
+                invocation_id,
+                result: FinishedResult::Returned(OplogIndex::from_u64(7)),
+                method_name: Some("stream".into()),
+                consumed_fuel: 19,
+                component_revision: ComponentRevision::INITIAL,
+                awaits_settlement,
+            },
+            OplogEntry::AgentInvocationFailed {
+                timestamp: Timestamp::from(1_000),
+                entity_parent_start_index: None,
+                invocation_id,
+                error: AgentError::InternalError("stream failed".to_string()),
+                start_index: OplogIndex::from_u64(3),
+                awaits_settlement,
+            },
+        ];
+        for entry in entries {
+            let wire: oplog::OplogEntry = entry.clone().try_into().unwrap();
+            let restored =
+                golem_common::model::oplog::OplogEnrichmentEntry::try_from(wire).unwrap();
+            assert_eq!(
+                restored,
+                entry.into(),
+                "awaits_settlement: {awaits_settlement}"
+            );
+        }
+    }
+}
+
 #[test]
 fn raw_stream_telemetry_survives_uncached_payload_roundtrips() {
     use crate::preview2::golem_api_1_x::oplog;
