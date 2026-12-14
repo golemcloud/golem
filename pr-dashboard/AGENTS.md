@@ -22,6 +22,8 @@ The live Golem 2 PR dashboard: a separate pnpm project outside the Cargo build, 
 - The service needs the deployment secrets `GITHUB_TOKEN` and `LINEAR_API_KEY`.
 - Run `pnpm format` after editing, then `pnpm lint` and `pnpm test`. Lint fails on unformatted code
   (dprint, width 100) and names its paths, because `oxlint .` runs out of memory.
+- Main validation runs `cargo make validate-pr-dashboard` (install, lint, test and build) in its
+  language lane. Pull requests run no checks, so run that task or the pnpm scripts before merging.
 
 ## Style
 
