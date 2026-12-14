@@ -3829,6 +3829,9 @@ async fn background_work_after_the_result_calls_out_with_its_invocations_caller(
         !sibling.is_finished(),
         "the overlapping invocation runs while the background work calls out"
     );
+    // The probe's call finishes before the background work receives its result and records it,
+    // so Bob is released only after both of Alice's reports are in.
+    await_probe_reports(&executor, &component, &agent, 2).await?;
     executor
         .complete_promise(&component.environment_id, &release_b, vec![1])
         .await?;
