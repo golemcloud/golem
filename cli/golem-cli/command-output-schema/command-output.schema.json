@@ -2184,7 +2184,7 @@
     },
     "DiffEntry": {
       "type": "object",
-      "description": "What a diff compares of an item: its kind, host function, request, result and request body. Two items are the same when these are the same. Aligned by call, an item is a host call or one other oplog entry; the completion hints of a call do not count, and the frames of the request body of a `send` count as its `requestBody`, whatever the worker cut them into. Aligned by entry, an item is one oplog entry.",
+      "description": "What a diff compares of an item: its kind, host function, request, result, request body and, aligned by entry, the call that an entry ends or continues (`startOffset`). Two items are the same when these are the same. Aligned by call, an item is a host call or one other oplog entry; the completion hints of a call do not count, and the frames of the request body of a `send` count as its `requestBody`, whatever the worker cut them into. Aligned by entry, an item is one oplog entry.",
       "required": ["oplogIndex", "kind"],
       "properties": {
         "oplogIndex": {
@@ -2216,6 +2216,11 @@
             { "type": "string" }
           ],
           "description": "The result of a host call or of an invocation, the error of a failure, or what a recorded read or log line holds. Aligned by entry, an `End` or `Cancelled` holds the result of its call."
+        },
+        "startOffset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Aligned by entry, the call of an entry that ends or continues a call, such as an `End`, a delivery of a completion or a frame of a request body: the distance in oplog indexes back to the `Start` of the call. Two such entries of other calls differ in it. In an invocation diff it also counts the entries of other invocations and of the agent between the `Start` and the entry, so two runs that did the same can differ in it."
         },
         "requestBody": {
           "$ref": "#/definitions/DiffRequestBody",

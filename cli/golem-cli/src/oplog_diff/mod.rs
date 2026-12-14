@@ -33,8 +33,11 @@
 //!
 //! Aligned by entry (D17), each oplog entry is an item, in oplog order, also an `End` or
 //! `Cancelled` with the result of its call, the delivery or discard of a completion, and a frame
-//! of a request body with its payload. This alignment answers where the recorded histories first
-//! differ. It also reports orders that differ only in recording, such as an `End` before or after
+//! of a request body with its payload. Such an entry names its call by the distance in oplog
+//! indexes back to the `Start` of the call, so the deliveries of two calls in another order
+//! differ, while the same call at other indexes in two runs does not. In an invocation diff the
+//! distance also counts the entries of other invocations and of the agent between the `Start` and
+//! the entry. This alignment answers where the recorded histories first differ. It also reports orders that differ only in recording, such as an `End` before or after
 //! the delivery of another call's completion, so two runs that did the same can part. A page
 //! aligned by entry needs no look-ahead.
 //!
@@ -171,11 +174,17 @@ pub struct DiffEntry {
     /// two items compare by its bytes and its other frames.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_body: Option<RequestBody>,
+    /// Aligned by entry, the call of an entry that ends or continues a call, such as an `End` or
+    /// the delivery of a completion: the distance in oplog indexes back to the `Start` of the
+    /// call. In an invocation diff it also counts the entries of other invocations and of the
+    /// agent between the `Start` and the entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_offset: Option<u64>,
 }
 
 impl DiffEntry {
-    /// Whether the two items have the same kind, host function, request, result and request
-    /// body.
+    /// Whether the two items have the same kind, host function, request, result, request body
+    /// and call.
     pub fn same(&self, other: &DiffEntry) -> bool {
         (
             &self.kind,
@@ -183,12 +192,14 @@ impl DiffEntry {
             &self.request,
             &self.result,
             &self.request_body,
+            &self.start_offset,
         ) == (
             &other.kind,
             &other.function,
             &other.request,
             &other.result,
             &other.request_body,
+            &other.start_offset,
         )
     }
 }
@@ -244,6 +255,7 @@ fn project(index: OplogIndex, entry: &PublicOplogEntry) -> DiffEntry {
         request: request.map(with_sorted_maps),
         result: result.map(result_with_sorted_maps),
         request_body: None,
+        start_offset: call_start(entry).map(|start| index.as_u64().saturating_sub(start.as_u64())),
     }
 }
 

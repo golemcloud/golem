@@ -105,6 +105,7 @@ fn differences(pair: &DiffPair) -> String {
                 ("request", a.request != b.request),
                 ("result", a.result != b.result),
                 ("request body", a.request_body != b.request_body),
+                ("call", a.start_offset != b.start_offset),
             ];
             differ
                 .iter()

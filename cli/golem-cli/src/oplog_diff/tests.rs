@@ -177,6 +177,7 @@ fn entry(
         request: request.map(text_value),
         result: result.map(|result| DiffResult::Value(text_value(result))),
         request_body: None,
+        start_offset: None,
     }
 }
 
@@ -1095,11 +1096,18 @@ async fn follow_aligned(
     }
 }
 
-/// An item of a diff aligned by entry: the entry at `index` of `kind`, with `request` and
-/// `result`.
-fn marker(index: u64, kind: &str, request: Option<&str>, result: Option<&str>) -> DiffEntry {
+/// An item of a diff aligned by entry: the entry at `index` of `kind`, `offset` entries after the
+/// `Start` of its call, with `request` and `result`.
+fn marker(
+    index: u64,
+    offset: u64,
+    kind: &str,
+    request: Option<&str>,
+    result: Option<&str>,
+) -> DiffEntry {
     DiffEntry {
         function: None,
+        start_offset: Some(offset),
         ..entry(index, kind, "", request, result)
     }
 }
@@ -1207,21 +1215,55 @@ async fn aligned_by_entry_each_entry_is_an_item() {
             vec![
                 DiffPair {
                     position: 5,
-                    a: Some(marker(5, "End", None, Some("200"))),
-                    b: Some(marker(5, "End", None, Some("201"))),
+                    a: Some(marker(5, 3, "End", None, Some("200"))),
+                    b: Some(marker(5, 2, "End", None, Some("201"))),
                 },
                 DiffPair {
                     position: 6,
-                    a: Some(marker(6, "CompletionDelivered", None, None)),
-                    b: Some(marker(6, "End", None, Some("200"))),
+                    a: Some(marker(6, 4, "CompletionDelivered", None, None)),
+                    b: Some(marker(6, 4, "End", None, Some("200"))),
                 },
                 DiffPair {
                     position: 7,
-                    a: Some(marker(7, "End", None, Some("201"))),
-                    b: Some(marker(7, "CompletionDelivered", None, None)),
+                    a: Some(marker(7, 4, "End", None, Some("201"))),
+                    b: Some(marker(7, 5, "CompletionDelivered", None, None)),
                 },
             ]
         )
+    );
+}
+
+/// Two calls end in the same order with the same results, but their completions are delivered
+/// in another order: A before B in one run, and B before A in the other. Aligned by entry, the
+/// diff parts at the first delivery, because the deliveries belong to other calls. Aligned by
+/// call, the runs have no pair, although a guest that waits for the first result can take
+/// another branch.
+#[test]
+async fn deliveries_in_another_order_part_only_aligned_by_entry() {
+    let send = "http::client::send";
+    let run = |first: u64, second: u64| {
+        vec![
+            started(1, 0xa, "input"),
+            start(2, send, "a", Some(1)),
+            start(3, send, "b", Some(1)),
+            end(4, 2, "200"),
+            end(5, 3, "201"),
+            delivered(6, first),
+            delivered(7, second),
+        ]
+    };
+    let (a, b) = (run(2, 3), run(3, 2));
+
+    assert_eq!(
+        paged_aligned(DiffAlignment::Call, &a, &b).await,
+        (DiffAlignment::Call, 3, vec![])
+    );
+    let (alignment, common, pairs) = paged_aligned(DiffAlignment::Entry, &a, &b).await;
+    assert_eq!((alignment, common), (DiffAlignment::Entry, 5));
+    assert_eq!(
+        pairs.iter().map(|pair| pair.position).collect::<Vec<_>>(),
+        vec![6, 7],
+        "the runs part at the first delivery"
     );
 }
 
@@ -1250,13 +1292,13 @@ async fn aligned_by_entry_frames_and_ends_compare_by_payload_and_kind() {
             vec![
                 DiffPair {
                     position: 2,
-                    a: Some(marker(2, "HostStreamFrame", Some("abc"), None)),
-                    b: Some(marker(2, "HostStreamFrame", Some("abd"), None)),
+                    a: Some(marker(2, 1, "HostStreamFrame", Some("abc"), None)),
+                    b: Some(marker(2, 1, "HostStreamFrame", Some("abd"), None)),
                 },
                 DiffPair {
                     position: 3,
-                    a: Some(marker(3, "End", None, Some("200"))),
-                    b: Some(marker(3, "End", None, Some("200"))),
+                    a: Some(marker(3, 2, "End", None, Some("200"))),
+                    b: Some(marker(3, 2, "End", None, Some("200"))),
                 },
             ]
         )
@@ -1268,8 +1310,8 @@ async fn aligned_by_entry_frames_and_ends_compare_by_payload_and_kind() {
             2,
             vec![DiffPair {
                 position: 3,
-                a: Some(marker(3, "End", None, Some("200"))),
-                b: Some(marker(3, "Cancelled", None, Some("200"))),
+                a: Some(marker(3, 2, "End", None, Some("200"))),
+                b: Some(marker(3, 2, "Cancelled", None, Some("200"))),
             }]
         )
     );
