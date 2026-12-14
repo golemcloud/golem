@@ -10985,6 +10985,9 @@ async fn assert_kept_rpc_call_is_not_found(
         is_rpc_not_found(&result),
         "{method} through a handle to a deleted incarnation must fail as not found: {result:?}"
     );
+    executor
+        .invoke_and_await_agent(caller_component, caller, "get_self_uri", data_value!())
+        .await?;
     Ok(())
 }
 
@@ -11121,6 +11124,15 @@ async fn rpc_handle_does_not_reach_a_recreated_child(
         .invoke_and_await_typed::<u32>(&counter_component, &counter, "increment", data_value!())
         .await?;
     assert_eq!(recreated, 1);
+    assert!(
+        executor
+            .worker_is_loaded(&crate::agent::keyed_agent_id(
+                caller_component.environment_id,
+                &caller
+            ))
+            .await,
+        "the stale-client check must run with the caller still loaded"
+    );
 
     for method in KEPT_RPC_CALLS {
         assert_kept_rpc_call_is_not_found(&executor, &caller_component, &caller, method).await?;
