@@ -71,7 +71,7 @@ pub enum WorkerServiceError {
         agent_id: AgentId,
         target: UnknownId,
     },
-    /// An agent asked to delete, revert, interrupt or crash itself through a management surface.
+    /// An agent asked to delete, revert or crash itself through a management surface.
     /// No grant removes the refusal, so it is a bad request, never a denial or "not found".
     #[error("{}", golem_service_base::model::auth::denial::SELF_TARGET_MESSAGE)]
     SelfTarget,

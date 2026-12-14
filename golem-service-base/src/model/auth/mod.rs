@@ -210,7 +210,7 @@ pub enum AuthorizationError {
     AuthContextHasNoCards(String),
     #[error("The audit record of this operation cannot be written; retry after {} seconds", .0.retry_after.as_secs())]
     AuditUnavailable(audit::AuditUnavailable),
-    /// An agent asked to delete, revert, interrupt or crash itself through a management surface
+    /// An agent asked to delete, revert or crash itself through a management surface
     /// ([`Denial::SelfTarget`](golem_common::model::authority::Denial::SelfTarget)). No grant
     /// removes it, so it is a bad request, never a `403`.
     #[error("{}", denial::SELF_TARGET_MESSAGE)]
