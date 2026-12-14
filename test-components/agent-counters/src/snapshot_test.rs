@@ -71,6 +71,8 @@ fn initializer_environment_size() -> u32 {
 trait SnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
+    fn create_promise(&self) -> golem_rust::PromiseId;
+    async fn increment_after_promise(&mut self, promise: golem_rust::PromiseId) -> u32;
     fn get(&self) -> u32;
     /// Differs between agent-counters and agent-counters-v2, so a replay across
     /// a build change is detectable.
@@ -99,6 +101,16 @@ impl SnapshotCounter for SnapshotCounterImpl {
     fn increment(&mut self) -> u32 {
         self.count += 1;
         self.count
+    }
+
+    fn create_promise(&self) -> golem_rust::PromiseId {
+        golem_rust::create_promise()
+    }
+
+    async fn increment_after_promise(&mut self, promise: golem_rust::PromiseId) -> u32 {
+        println!("snapshot counter waiting for promise");
+        golem_rust::get_promise(&promise).get().await;
+        self.increment()
     }
 
     fn get(&self) -> u32 {

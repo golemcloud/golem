@@ -797,7 +797,11 @@ async fn the_revert_walk_counts_invocations_back_to_the_retained_start() {
         (4, invocation_started()),
         (
             6,
-            OplogEntry::revert(OplogRegion::from_range(2..=5), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                OplogRegion::from_range(2..=5),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
         ),
     ]
     .into_iter()
@@ -811,7 +815,11 @@ async fn the_revert_walk_counts_invocations_back_to_the_retained_start() {
         (4, invocation_started()),
         (
             6,
-            OplogEntry::revert(OplogRegion::from_range(5..=5), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                OplogRegion::from_range(5..=5),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
         ),
     ]
     .into_iter()

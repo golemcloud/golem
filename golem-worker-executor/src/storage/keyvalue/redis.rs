@@ -120,12 +120,6 @@ impl RedisKeyValueStorage {
                 "agent:durable_stream_session_index:{}:{fingerprint}",
                 owned_agent_id.storage_key()
             )),
-            KeyValueStorageNamespace::AgentRejectedPeriodicSnapshots { owned_agent_id } => {
-                Some(format!(
-                    "agent:rejected_periodic_snapshots:{}",
-                    owned_agent_id.storage_key()
-                ))
-            }
             KeyValueStorageNamespace::AgentOplogRetention { owned_agent_id } => Some(format!(
                 "agent:oplog_retention:{}",
                 owned_agent_id.storage_key()

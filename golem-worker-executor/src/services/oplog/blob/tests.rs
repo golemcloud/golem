@@ -15,8 +15,9 @@
 //! The compressed oplog archive through `OplogArchiveService`, on the in-memory, the filesystem
 //! and the SQLite blob storage. Each backend runs in the process of the test.
 
-use super::BlobOplogArchiveService;
+use super::{BlobOplogArchiveService, incarnation_directory};
 use crate::services::oplog::OplogArchiveService;
+use crate::services::oplog::tests::TEST_FINGERPRINT;
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use futures::StreamExt;
 use golem_common::config::DbSqliteConfig;
@@ -28,7 +29,7 @@ use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
-use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace, agent_path_segment};
+use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace};
 use pretty_assertions::assert_eq;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -39,7 +40,7 @@ use test_r::test;
 
 const MODE: AgentMode = AgentMode::Durable;
 
-/// A blob archive at level 0 whose manifests are in a new in-memory indexed storage. A storage
+/// A blob archive at level 0 whose fences are in a new in-memory indexed storage. A storage
 /// call runs once, without a retry.
 fn blob_archive(storage: Arc<dyn BlobStorage + Send + Sync>) -> BlobOplogArchiveService {
     BlobOplogArchiveService::new(
@@ -81,7 +82,7 @@ async fn scan(
     service: &BlobOplogArchiveService,
     environment_id: EnvironmentId,
 ) -> BTreeSet<OwnedAgentId> {
-    let (cursor, agents) = service
+    let page = service
         .scan_for_type(
             &environment_id,
             golem_common::model::type_id::TypeId::try_from(7u32).unwrap(),
@@ -91,8 +92,8 @@ async fn scan(
         )
         .await
         .unwrap();
-    assert!(cursor.is_finished());
-    agents.into_iter().collect()
+    assert!(page.cursor.is_finished());
+    page.agent_ids.into_iter().collect()
 }
 
 async fn observe(service: &BlobOplogArchiveService, agent: &OwnedAgentId) -> Observed {
@@ -154,7 +155,7 @@ async fn check_that_each_agent_gets_its_own_archive(storage: Arc<dyn BlobStorage
             let service = &service;
             async move {
                 service
-                    .open(agent, MODE, None)
+                    .open(agent, MODE, TEST_FINGERPRINT, None)
                     .await
                     .unwrap()
                     .append(&[(OplogIndex::INITIAL, entry.clone())])
@@ -166,14 +167,32 @@ async fn check_that_each_agent_gets_its_own_archive(storage: Arc<dyn BlobStorage
     let made = (observe_all().await, scan(&service, environment_id).await);
 
     let first_deleted = &archives[3].0;
-    service.delete(first_deleted, MODE).await.unwrap();
+    service
+        .delete(
+            first_deleted,
+            MODE,
+            crate::services::oplog::ArchiveIncarnations::Only(TEST_FINGERPRINT),
+            None,
+        )
+        .await
+        .unwrap();
     let after_one_delete = (observe_all().await, scan(&service, environment_id).await);
 
     futures::stream::iter(archives.iter())
         .filter(|(agent, _)| futures::future::ready(agent != first_deleted))
         .for_each(|(agent, _)| {
             let service = &service;
-            async move { service.delete(agent, MODE).await.unwrap() }
+            async move {
+                service
+                    .delete(
+                        agent,
+                        MODE,
+                        crate::services::oplog::ArchiveIncarnations::Only(TEST_FINGERPRINT),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+            }
         })
         .await;
     let after_all_deletes = (observe_all().await, scan(&service, environment_id).await);
@@ -226,16 +245,19 @@ async fn each_agent_gets_its_own_archive_on_the_sqlite_backend() {
     .await;
 }
 
-/// `drop_prefix` deletes the manifest of the archive that it empties. The next append on the same
-/// archive lists its chunk in the manifest again. So the archive exists, and the scan lists the
-/// agent again.
+/// `drop_prefix` deletes the last chunk of the archive that it empties. The next append on the
+/// same archive publishes a chunk again. So the archive exists, and the scan lists the agent
+/// again.
 #[test]
 async fn an_archive_that_drop_prefix_empties_comes_back_on_the_next_append() {
     let service = blob_archive(Arc::new(InMemoryBlobStorage::new()));
     let environment_id = EnvironmentId::new();
     let agent = owned_agent_id(environment_id, 1);
     let second = log_entry("second");
-    let archive = service.open(&agent, MODE, None).await.unwrap();
+    let archive = service
+        .open(&agent, MODE, TEST_FINGERPRINT, None)
+        .await
+        .unwrap();
 
     archive
         .append(&[(OplogIndex::INITIAL, log_entry("first"))])
@@ -273,39 +295,44 @@ async fn an_archive_that_drop_prefix_empties_comes_back_on_the_next_append() {
     );
 }
 
-/// A process that stops after it stores the object of a chunk and before the manifest lists it
-/// leaves an object in the directory of the archive that no manifest entry refers to. The test
-/// makes such an object. The directory holds no archive: `exists` gives false, and the scan skips
-/// the agent. The next append lists its own chunk, although the object is there.
+/// A process that stops after it reserves the key of a chunk and before the chunk lands leaves a
+/// zero-byte reservation in the directory of the archive. The test makes such a reservation and
+/// an object whose name is not a chunk key. The directory holds no archive: `exists` gives false,
+/// and the scan skips the agent. The next append publishes its own chunk.
 #[test]
-async fn a_directory_without_a_manifest_holds_no_archive() {
+async fn a_directory_without_a_published_chunk_holds_no_archive() {
     let storage = Arc::new(InMemoryBlobStorage::new());
     let service = blob_archive(storage.clone());
     let environment_id = EnvironmentId::new();
     let agent = owned_agent_id(environment_id, 1);
     let entry = log_entry("entry");
 
-    storage
-        .put_raw(
-            "test",
-            "test",
-            BlobStorageNamespace::CompressedOplog {
-                environment_id,
-                type_tag: agent.agent_id.type_tag(),
-                agent_mode: MODE,
-                level: 0,
-            },
-            &Path::new(&agent_path_segment(&agent.agent_id)).join("0-unlisted"),
-            b"not-an-oplog-chunk",
-        )
-        .await
-        .unwrap();
+    for (name, bytes) in [
+        ("0-unlisted".to_string(), &b"not-an-oplog-chunk"[..]),
+        (format!("chunk-1-1-{}", uuid::Uuid::new_v4()), &b""[..]),
+    ] {
+        storage
+            .put_raw(
+                "test",
+                "test",
+                BlobStorageNamespace::CompressedOplog {
+                    environment_id,
+                    type_tag: agent.agent_id.type_tag(),
+                    agent_mode: MODE,
+                    level: 0,
+                },
+                &Path::new(&incarnation_directory(&agent.agent_id, TEST_FINGERPRINT)).join(name),
+                bytes,
+            )
+            .await
+            .unwrap();
+    }
     let before = (
         service.exists(&agent, MODE).await.unwrap(),
         scan(&service, environment_id).await,
     );
     service
-        .open(&agent, MODE, None)
+        .open(&agent, MODE, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .append(&[(OplogIndex::INITIAL, entry.clone())])
@@ -331,4 +358,108 @@ async fn a_directory_without_a_manifest_holds_no_archive() {
             )
         )
     );
+}
+
+/// A scan charges the keys that it listed, not the agents that it found: an agent with three
+/// chunks costs three keys. Over all pages, the scan charges each object of the level once.
+#[test]
+async fn a_scan_charges_every_listed_chunk_of_an_agent() {
+    let storage: Arc<dyn BlobStorage + Send + Sync> = Arc::new(InMemoryBlobStorage::new());
+    let service = blob_archive(storage.clone());
+    let environment_id = EnvironmentId::new();
+    let agents = (1..=4)
+        .map(|h| owned_agent_id(environment_id, h))
+        .collect::<BTreeSet<_>>();
+    for agent in &agents {
+        let archive = service
+            .open(agent, MODE, TEST_FINGERPRINT, None)
+            .await
+            .unwrap();
+        for index in 1..=3 {
+            archive
+                .append(&[(
+                    OplogIndex::from_u64(index),
+                    log_entry(&format!("entry-{index}")),
+                )])
+                .await
+                .unwrap();
+        }
+    }
+    let listed_objects = storage
+        .list_blobs_below(
+            "test",
+            "count",
+            BlobStorageNamespace::CompressedOplog {
+                environment_id,
+                type_tag: 7,
+                agent_mode: MODE,
+                level: 0,
+            },
+            Path::new(""),
+        )
+        .await
+        .unwrap()
+        .len() as u64;
+    assert_eq!(listed_objects, 12, "each agent holds three chunks");
+
+    let mut cursor = ScanCursor::default();
+    let mut pages = Vec::new();
+    loop {
+        let page = service
+            .scan_for_type(
+                &environment_id,
+                golem_common::model::type_id::TypeId::try_from(7u32).unwrap(),
+                Some(MODE),
+                cursor,
+                6,
+            )
+            .await
+            .unwrap();
+        pages.push((page.agent_ids, page.examined_keys));
+        if page.cursor.is_finished() {
+            break;
+        }
+        cursor = page.cursor;
+    }
+
+    let first_page = (pages[0].0.len(), pages[0].1);
+    let found = pages
+        .iter()
+        .flat_map(|(agents, _)| agents.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    let charged = pages.iter().map(|(_, examined)| examined).sum::<u64>();
+    assert_eq!(
+        (first_page, found, charged),
+        ((2, 6), agents, listed_objects)
+    );
+}
+
+/// A release whose handle has no retention record removes the record of the blob level. A record
+/// that an earlier incarnation left there, such as after a delete that stopped, would otherwise
+/// be read as the retention of the agent.
+#[test]
+async fn a_release_without_a_retention_record_removes_a_stale_one() {
+    use crate::services::oplog::retention::OplogRetention;
+    use golem_common::model::ShardEpoch;
+    use golem_common::model::component::ComponentRevision;
+
+    let service = blob_archive(Arc::new(InMemoryBlobStorage::new()));
+    let agent = owned_agent_id(EnvironmentId::new(), 1);
+    let archive = service
+        .open(&agent, MODE, TEST_FINGERPRINT, Some(ShardEpoch(1)))
+        .await
+        .unwrap();
+    archive
+        .append(&[(OplogIndex::INITIAL, log_entry("create"))])
+        .await
+        .unwrap();
+    let stale =
+        OplogRetention::at_boundary(OplogIndex::from_u64(5), ComponentRevision::new(1).unwrap());
+
+    assert!(archive.keep_released_retention(Some(stale)).await.unwrap());
+    let kept = service.released_retention(&agent, MODE).await.unwrap();
+    assert!(archive.keep_released_retention(None).await.unwrap());
+    let after = service.released_retention(&agent, MODE).await.unwrap();
+
+    assert_eq!((kept, after), (Some(stale), None));
 }

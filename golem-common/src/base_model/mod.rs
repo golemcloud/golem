@@ -24,6 +24,7 @@ pub mod api;
 pub mod application;
 pub mod auth;
 pub mod authority;
+pub mod base62;
 pub mod base64;
 pub mod caller;
 pub mod card;
@@ -61,6 +62,7 @@ pub mod quota;
 pub mod regions;
 pub mod reports;
 pub mod retry_policy;
+pub mod sealed_id;
 pub mod security_scheme;
 pub mod shard_lease;
 pub mod tool;
@@ -915,6 +917,22 @@ mod sql {
 
 pub fn render_config_path(path: &[String]) -> String {
     path.join(".")
+}
+
+/// Split an exact dotted config path without CLI quoting, escaping or recasing.
+pub fn split_config_path(input: &str) -> anyhow::Result<Vec<String>> {
+    input
+        .split('.')
+        .map(|segment| {
+            if segment.is_empty() {
+                anyhow::bail!("empty path segment");
+            }
+            if segment.contains(['"', '\\']) {
+                anyhow::bail!("config paths do not support quoting or escaping");
+            }
+            Ok(segment.to_owned())
+        })
+        .collect()
 }
 
 #[cfg(feature = "full")]

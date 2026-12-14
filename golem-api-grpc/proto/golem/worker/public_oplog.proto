@@ -33,7 +33,7 @@ message OplogEntry {
     AgentInvocationReturnedParameters AgentInvocationReturned = 74;
     TimestampParameter Suspend = 5;
     ErrorParameters Error = 6;
-    TimestampParameter Interrupted = 9;
+    InterruptedParameters Interrupted = 9;
     TimestampParameter Exited = 10;
     PendingAgentInvocationParameters PendingAgentInvocation = 16;
     PendingUpdateParameters PendingUpdate = 17;
@@ -77,7 +77,7 @@ message OplogEntry {
     DurableStreamRecordParameters StreamItems = 61;
     DurableStreamRecordParameters StreamTerminal = 62;
     DurableStreamRecordParameters StreamSession = 64;
-    TimestampParameter Resumed = 65;
+    ResumedParameters Resumed = 65;
     TimestampParameter RecoverySucceeded = 66;
     SnapshotConfirmedParameters SnapshotConfirmed = 67;
     ToolAttachmentReadParameters ToolAttachmentRead = 68;
@@ -86,6 +86,11 @@ message OplogEntry {
     MemorySizeReconciledParameters MemorySizeReconciled = 72;
     FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
     SecretStandInCreatedParameters SecretStandInCreated = 76;
+    RpcWaiterRegisteredParameters RpcWaiterRegistered = 77;
+    RpcWaitersWokenParameters RpcWaitersWoken = 78;
+    PeriodicSnapshotRejectionsParameters PeriodicSnapshotRejections = 79;
+    SimulatedCrashParameters SimulatedCrash = 80;
+    ResumeRequestedParameters ResumeRequested = 81;
   }
 }
 
@@ -334,6 +339,7 @@ message AgentInvocationStartedParameters {
   google.protobuf.Timestamp timestamp = 1;
   PublicAgentInvocation invocation = 2;
   PublicInvocationWalletPin wallet_pin = 3;
+  golem.common.UUID invocation_id = 4;
 }
 
 message WalletVersionToken {
@@ -830,11 +836,15 @@ message TimestampParameter {
 message ActivatePluginParameters {
   google.protobuf.Timestamp timestamp = 1;
   PluginInstallationDescription plugin = 2;
+  // Who requested the activation. Required.
+  golem.component.PublicCaller requester = 3;
 }
 
 message DeactivatePluginParameters {
   google.protobuf.Timestamp timestamp = 1;
   PluginInstallationDescription plugin = 2;
+  // Who requested the deactivation. Required.
+  golem.component.PublicCaller requester = 3;
 }
 
 message RevertParameters {
@@ -842,11 +852,41 @@ message RevertParameters {
   uint64 start = 2;
   uint64 end = 3;
   uint64 restored_revision = 4;
+  // Who requested the revert. Required.
+  golem.component.PublicCaller requester = 5;
+}
+
+message InterruptedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  // Who asked for the interrupt. Absent for an internal interrupt.
+  optional golem.component.PublicCaller requester = 2;
+}
+
+message ResumedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  // Who asked for the start with a management resume. Absent for a start that no resume asked for.
+  optional golem.component.PublicCaller requester = 2;
+}
+
+// An accepted simulated crash and who requested it.
+message SimulatedCrashParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  // Required.
+  golem.component.PublicCaller requester = 2;
+}
+
+// An accepted management resume that continues no interrupted invocation, and who requested it.
+message ResumeRequestedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  // Required.
+  golem.component.PublicCaller requester = 2;
 }
 
 message CancelInvocationParameters {
   google.protobuf.Timestamp timestamp = 1;
   golem.common.UUID invocation_id = 2;
+  // Who asked for the cancel. Absent for internal cleanup.
+  optional golem.component.PublicCaller requester = 3;
 }
 
 enum OplogLogLevel {
@@ -887,6 +927,27 @@ message SnapshotDataParameters {
 message SnapshotConfirmedParameters {
   google.protobuf.Timestamp timestamp = 1;
   string filesystem_snapshot = 2;
+}
+
+// An agent waiting on the result of `invocation_id` asked to be woken when it is committed.
+message RpcWaiterRegisteredParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  AgentId waiter_agent_id = 3;
+  golem.common.EnvironmentId waiter_environment_id = 4;
+  golem.common.UUID waiter_fingerprint = 5;
+}
+
+// The waiters registered on `invocation_id` before this entry are no longer registered: they were
+// woken after its result was committed, or the entry replaces a registration that a fork copied.
+message RpcWaitersWokenParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+}
+
+message PeriodicSnapshotRejectionsParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  repeated uint64 indexes = 2;
 }
 
 // The agent released a host resource whose only durable content is its span, and the span closed.

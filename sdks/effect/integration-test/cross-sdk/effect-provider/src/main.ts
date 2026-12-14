@@ -67,7 +67,7 @@ const RichCorpus = Schema.Struct({
   char: WitTypes.Char,
   enumValue: Schema.Literals(["amber", "violet", "cyan"]),
   flags: GolemSchema.Flags(["read", "write", "admin"]),
-  variant: Schema.Union([Schema.String, Schema.Number]),
+  variant: WitTypes.Variant({ text: Schema.String, number: Schema.Number }),
   tuple: Schema.Tuple([Schema.String, WitTypes.Int32, Schema.Boolean]),
   list: Schema.Array(WitTypes.Uint16),
   fixed: GolemSchema.FixedList(Schema.String, 2),

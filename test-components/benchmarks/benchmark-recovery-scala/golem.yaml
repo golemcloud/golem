@@ -1,0 +1,30 @@
+manifestVersion: 2.0.0
+app: benchmark-recovery-scala
+
+componentTemplates:
+  scala-recovery:
+    guestLanguage: scala
+    presets:
+      release:
+        default: true
+        build:
+        - command: sbt -batch -no-colors -Dsbt.supershell=false "golemBuildComponent benchmark:recovery-scala .golem/scala.js"
+          sources: [src, build.sbt, project]
+          targets: [.golem/scala.js]
+        - preinitializeJs: .generated/agent_guest.wasm
+          module: .golem/scala.js
+          into: "{{ golemTempDir }}/agents/benchmark_recovery_scala.preinitialized.wasm"
+        componentWasm: "{{ golemTempDir }}/agents/benchmark_recovery_scala.preinitialized.wasm"
+        customCommands:
+          copy:
+          - command: cp "{{ golemTempDir }}/agents/benchmark_recovery_scala.preinitialized.wasm" "{{ appRootDir }}/../../benchmark_recovery_scala.wasm"
+
+components:
+  benchmark:recovery-scala:
+    dir: .
+    templates: scala-recovery
+
+environments:
+  local:
+    server: local
+    componentPresets: release

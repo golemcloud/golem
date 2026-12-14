@@ -130,6 +130,131 @@ class CodegenPipelineSpec extends munit.FunSuite {
     assert(result.rpc.files.head.content.contains("CounterAgentClient"))
   }
 
+  test("creation overrides retain config-package types throughout composite type expressions") {
+    val config = SourceDiscovery.SourceInput(
+      "Settings.scala",
+      """package settings
+        |import golem.schema.WrapperMapping
+        |case class Detail(count: Int)
+        |case class Pair[A, B](first: A, second: B)
+        |case class WrappedDetail(value: Detail)
+        |object WrappedDetail { given mapping: WrapperMapping[WrappedDetail, Detail] = supplied }
+        |type DetailAlias = Detail
+        |case class Values(
+        |  detail: Detail,
+        |  optional: Option[Detail],
+        |  many: List[Detail],
+        |  pair: (Detail, Option[Detail]),
+        |  nested: Option[List[(Detail, List[Option[Detail]])]],
+        |  aliased: List[DetailAlias],
+        |  infix: Int Pair String,
+        |  wrapped: WrappedDetail
+        |)
+        |case class WrappedValues(value: Values)
+        |object WrappedValues { given mapping: WrapperMapping[WrappedValues, Values] = supplied }
+        |""".stripMargin
+    )
+    val agent = SourceDiscovery.SourceInput(
+      "Agent.scala",
+      """package demo
+        |case class Detail(label: String)
+        |case class DetailAlias(label: String)
+        |case class Pair[A, B](second: B)
+        |@agentDefinition()
+        |trait ConfigAgent extends AgentConfig[settings.WrappedValues] {
+        |  class Id()
+        |  def read(): String
+        |}
+        |""".stripMargin
+    )
+    val generated = CodegenPipeline.run(discover(config, agent), None, rpcEnabled = true)
+    assertEquals(generated.rpc.files.map(_.relativePath), Seq("demo/ConfigAgentClient.scala"))
+    val content = generated.rpc.files.head.content
+    List(
+      "detail"   -> "_root_.settings.Detail",
+      "optional" -> "_root_.scala.Option[_root_.settings.Detail]",
+      "many"     -> "_root_.scala.List[_root_.settings.Detail]",
+      "pair"     -> "(_root_.settings.Detail, _root_.scala.Option[_root_.settings.Detail])",
+      "nested"   -> "_root_.scala.Option[_root_.scala.List[(_root_.settings.Detail, _root_.scala.List[_root_.scala.Option[_root_.settings.Detail]])]]",
+      "aliased"  -> "_root_.scala.List[_root_.settings.DetailAlias]",
+      "infix"    -> "_root_.settings.Pair[_root_.scala.Int, _root_.java.lang.String]",
+      "wrapped"  -> "_root_.settings.WrappedDetail"
+    ).foreach { case (name, tpe) =>
+      assert(content.contains(s"$name: _root_.scala.Option[$tpe] = _root_.scala.None"), content)
+      assert(content.contains(s"""ConfigOverride[$tpe](_root_.scala.List("$name"), v)"""), content)
+    }
+    assert(!content.contains("_root_.demo.Detail"), content)
+    assert(!content.contains("List[Detail]"), content)
+    assert(!content.contains("Option[Detail]"), content)
+  }
+
+  test("external wildcard static config types stop generation before a client can bind a colliding type") {
+    val config = SourceDiscovery.SourceInput(
+      "Settings.scala",
+      """package settings
+        |import com.vendor.limits._
+        |case class Values(limit: RateLimit, maybe: Option[RateLimit], nested: Map[String, List[(Int, RateLimit)]])
+        |""".stripMargin
+    )
+    val agent = SourceDiscovery.SourceInput(
+      "Agent.scala",
+      """package demo
+        |case class RateLimit(label: String)
+        |@agentDefinition() trait ConfigAgent extends AgentConfig[settings.Values] { class Id() }
+        |""".stripMargin
+    )
+    val error = intercept[CodegenPipeline.PipelineException] {
+      CodegenPipeline.run(discover(config, agent), Some("demo"), rpcEnabled = true)
+    }
+    List("limit", "maybe", "nested").foreach { path =>
+      assert(error.getMessage.contains(s"Unresolved static config type RateLimit at $path;"), error.getMessage)
+    }
+    assert(error.getMessage.contains("explicit import"), error.getMessage)
+    assert(error.getMessage.contains("fully qualified"), error.getMessage)
+  }
+
+  test("external static config explicit imports and fully qualified names generate rooted overrides") {
+    List("import com.vendor.limits.RateLimit", "import com.vendor.limits.{RateLimit => Limit}").foreach { imported =>
+      val name   = if (imported.contains("=>")) "Limit" else "RateLimit"
+      val config = SourceDiscovery.SourceInput(
+        "Settings.scala",
+        s"""package settings
+           |$imported
+           |case class Values(limit: $name, nested: Option[List[(Int, $name)]], fully: com.vendor.limits.RateLimit)
+           |""".stripMargin
+      )
+      val agent = SourceDiscovery.SourceInput(
+        "Agent.scala",
+        """package demo
+          |case class RateLimit(label: String)
+          |@agentDefinition() trait ConfigAgent extends AgentConfig[settings.Values] { class Id(); def read(): String }
+          |""".stripMargin
+      )
+      val generated = CodegenPipeline.run(discover(config, agent), None, rpcEnabled = true)
+      val content   = generated.rpc.files.head.content
+      List(
+        "limit"  -> "_root_.com.vendor.limits.RateLimit",
+        "nested" -> "_root_.scala.Option[_root_.scala.List[(_root_.scala.Int, _root_.com.vendor.limits.RateLimit)]]",
+        "fully"  -> "_root_.com.vendor.limits.RateLimit"
+      ).foreach { case (field, tpe) =>
+        assert(content.contains(s"$field: _root_.scala.Option[$tpe] = _root_.scala.None"), content)
+        assert(content.contains(s"""ConfigOverride[$tpe](_root_.scala.List("$field"), v)"""), content)
+      }
+      assert(!content.contains("_root_.demo.RateLimit"), content)
+    }
+  }
+
+  test("unsupported config mapping discovery stops the pipeline before emitting files") {
+    val source = SourceDiscovery.SourceInput(
+      "Dependency.scala",
+      "package demo; @agentDefinition() trait ConfigAgent extends AgentConfig[dependency.Wrapped] { class Id() }"
+    )
+    val error = intercept[CodegenPipeline.PipelineException] {
+      CodegenPipeline.run(discover(source), None, rpcEnabled = true)
+    }
+    assert(error.getMessage.contains("source-visible"), error.getMessage)
+  }
+
   test("auto-register includes tool implementations") {
     val discovered = discover(toolSource)
     val result     = CodegenPipeline.run(discovered, Some("example"), rpcEnabled = false)

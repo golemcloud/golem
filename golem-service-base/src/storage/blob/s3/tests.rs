@@ -80,6 +80,7 @@ struct SentRequest {
     range: Option<String>,
     copy_source: Option<String>,
     if_none_match: Option<String>,
+    if_match: Option<String>,
     body: String,
 }
 
@@ -95,6 +96,7 @@ impl SentRequest {
                 .get("x-amz-copy-source")
                 .map(str::to_string),
             if_none_match: request.headers().get("if-none-match").map(str::to_string),
+            if_match: request.headers().get("if-match").map(str::to_string),
             body: request
                 .body()
                 .bytes()
@@ -109,6 +111,10 @@ impl SentRequest {
 
     fn is_delete_objects(&self) -> bool {
         self.method == "POST" && self.uri.contains("?delete")
+    }
+
+    fn object_uri(&self) -> &str {
+        self.uri.split_once('?').map_or(&self.uri, |(uri, _)| uri)
     }
 
     /// Gives the keys in the body of a `DeleteObjects` request, in the order of the body.
@@ -157,6 +163,13 @@ impl Answer {
             pending_body: false,
             response_headers: None,
         }
+    }
+
+    fn with_etag(mut self, etag: &'static str) -> Self {
+        self.response_headers
+            .get_or_insert_with(http::HeaderMap::new)
+            .insert("etag", http::HeaderValue::from_static(etag));
+        self
     }
 
     /// The response to a `HEAD` of an object that is in the bucket. `get_metadata` reads the
@@ -2682,6 +2695,96 @@ async fn list_blobs_below_skips_directory_markers_and_keeps_sizes() {
 }
 
 #[test]
+async fn list_page_sends_bounded_seek_requests_and_resumes_after_delete() {
+    let expected_prefix = format!("objects/{}/tree/", namespace_prefix());
+    let (storage, requests) = scripted_storage("objects", move |request, index| {
+        let uri = url::Url::parse(&request.uri).unwrap();
+        if index == 4 {
+            assert_eq!(request.method, "DELETE");
+            assert!(uri.path().ends_with(&format!("/{expected_prefix}a")));
+            return Answer::new(204, "");
+        }
+        let (limit, after, entries, next) = match index {
+            0 => ("1", None, vec![("", 0)], Some("unused")),
+            1 => ("1", Some(""), vec![("/", 0)], Some("unused")),
+            2 => ("1", Some("/"), vec![("__dir_marker", 0)], Some("unused")),
+            3 => ("1", Some("__dir_marker"), vec![("a", 7)], Some("unused")),
+            5 => ("2", Some("a"), vec![("a-", 8), ("a/b", 9)], None),
+            _ => panic!("unexpected request {request:?}"),
+        };
+        let key = |suffix| format!("{expected_prefix}{suffix}");
+        let query = uri
+            .query_pairs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            query.get("list-type").map(|value| value.as_ref()),
+            Some("2")
+        );
+        assert_eq!(
+            query.get("max-keys").map(|value| value.as_ref()),
+            Some(limit)
+        );
+        assert_eq!(
+            query.get("prefix").map(|value| value.as_ref()),
+            Some(expected_prefix.as_str())
+        );
+        assert_eq!(
+            query.get("start-after").map(|value| value.as_ref()),
+            after.map(key).as_deref()
+        );
+        assert!(!query.contains_key("continuation-token"));
+        assert!(!query.contains_key("delimiter"));
+        let entries = entries
+            .into_iter()
+            .map(|(suffix, size)| (key(suffix), size))
+            .collect::<Vec<_>>();
+        Answer::new(200, list_page(&entries, next))
+    });
+
+    let prefix = Path::new("tree");
+    let mut cursor = None;
+    for request_count in 1..=3 {
+        let markers = storage
+            .list_page("test", "page", namespace(), prefix, cursor.as_ref(), 1)
+            .await
+            .unwrap();
+        assert!(markers.blobs.is_empty());
+        assert!(markers.next_cursor.is_some());
+        assert_eq!(sent(&requests).len(), request_count);
+        cursor = markers.next_cursor;
+    }
+    let first = storage
+        .list_page("test", "page", namespace(), prefix, cursor.as_ref(), 1)
+        .await
+        .unwrap();
+    assert_eq!(first.blobs, vec![listed_blob("tree/a", 7)]);
+    assert_eq!(sent(&requests).len(), 4);
+    let cursor = first.next_cursor.unwrap();
+    storage
+        .delete("test", "delete", namespace(), &first.blobs[0].path)
+        .await
+        .unwrap();
+    let second = storage
+        .list_page(
+            "test",
+            "page",
+            namespace(),
+            Path::new("./tree/"),
+            Some(&cursor),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second.blobs,
+        vec![listed_blob("tree/a-", 8), listed_blob("tree/a/b", 9)]
+    );
+    assert_eq!(second.next_cursor, None);
+    assert_eq!(sent(&requests).len(), 6);
+}
+
+#[test]
 async fn list_blobs_below_fails_when_a_key_has_no_size() {
     let key = format!("{}/tree/a", namespace_prefix());
     let page = list_page_without_size(&key);
@@ -3986,6 +4089,264 @@ async fn put_raw_golem_retries_preserve_empty_payload_and_final_error() {
         bodies.lock().unwrap().as_slice(),
         [Bytes::new(), Bytes::new(), Bytes::new()]
     );
+}
+
+#[test]
+async fn archive_reservation_is_never_retried_and_upload_requires_its_etag() {
+    let (storage, requests) = scripted_storage_with(
+        RetryConfig::standard().with_max_attempts(3),
+        3,
+        "",
+        |request, _| {
+            if request.body == "lost-reply" {
+                return Answer::new(500, INTERNAL_ERROR);
+            }
+            if request.if_none_match.is_some() {
+                Answer::new(200, "").with_etag("\"reservation\"")
+            } else if request.body == "before-delete" {
+                Answer::new(200, "")
+            } else if request.body == "after-delete" {
+                Answer::new(404, NO_SUCH_KEY)
+            } else {
+                Answer::new(412, PRECONDITION_FAILED)
+            }
+        },
+    );
+    let ns = BlobStorageNamespace::CompressedOplog {
+        environment_id: EnvironmentId(Uuid::nil()),
+        type_tag: 7,
+        agent_mode: golem_common::model::agent::AgentMode::Durable,
+        level: 0,
+    };
+    let path = Path::new("chunk");
+    let storage: &dyn BlobStorage = &storage;
+    assert!(
+        storage
+            .reserve_archive_chunk_once(&namespace(), path, b"invalid")
+            .await
+            .is_err()
+    );
+    assert!(
+        storage
+            .replace_archive_chunk_reservation(&namespace(), path, "\"reservation\"", b"invalid")
+            .await
+            .is_err()
+    );
+    for etag in ["*", "\"\"", "W/\"weak\"", "\"first\", \"second\""] {
+        assert!(
+            storage
+                .replace_archive_chunk_reservation(&ns, path, etag, b"chunk")
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        storage
+            .reserve_archive_chunk_once(&ns, Path::new("uncertain"), b"lost-reply")
+            .await
+            .is_err()
+    );
+    let etag = storage
+        .reserve_archive_chunk_once(&ns, path, b"placeholder")
+        .await
+        .unwrap();
+    assert_eq!(etag, "\"reservation\"");
+    assert!(
+        storage
+            .replace_archive_chunk_reservation(&ns, path, &etag, b"before-delete")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .replace_archive_chunk_reservation(&ns, path, &etag, b"after-delete")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .replace_archive_chunk_reservation(&ns, path, &etag, b"superseded")
+            .await
+            .unwrap()
+    );
+    assert!(
+        storage
+            .replace_archive_chunk_reservation(&ns, path, &etag, b"lost-reply")
+            .await
+            .is_err()
+    );
+
+    let requests = sent(&requests);
+    assert_eq!(requests.len(), 6);
+    for request in &requests[..2] {
+        assert_eq!(request.if_none_match.as_deref(), Some("*"));
+        assert_eq!(request.if_match, None);
+    }
+    for request in &requests[2..] {
+        assert_eq!(request.if_match.as_deref(), Some(etag.as_str()));
+        assert_eq!(request.if_none_match, None);
+    }
+}
+
+/// The empty validator reads the key and replaces it with `If-Match` on the ETag it read, only
+/// while the key holds zero bytes. A landed chunk or a missing key gets no write.
+#[test]
+async fn an_empty_validator_replaces_only_a_zero_byte_reservation() {
+    let (storage, requests) = scripted_storage_with(
+        RetryConfig::standard().with_max_attempts(1),
+        1,
+        "",
+        |request, _| match (
+            request.method.as_str(),
+            request
+                .uri
+                .split('?')
+                .next()
+                .and_then(|path| path.rsplit('/').next()),
+        ) {
+            ("HEAD", Some("pending")) => Answer {
+                content_length: Some(0),
+                ..Answer::new(200, "").with_etag("\"empty\"")
+            },
+            ("HEAD", Some("landed")) => Answer {
+                content_length: Some(5),
+                ..Answer::new(200, "").with_etag("\"chunk\"")
+            },
+            ("HEAD", _) => Answer::new(404, ""),
+            ("PUT", Some("pending")) => Answer::new(200, "").with_etag("\"killed\""),
+            _ => Answer::new(500, INTERNAL_ERROR),
+        },
+    );
+    let ns = BlobStorageNamespace::CompressedOplog {
+        environment_id: EnvironmentId(Uuid::nil()),
+        type_tag: 7,
+        agent_mode: golem_common::model::agent::AgentMode::Durable,
+        level: 0,
+    };
+    let storage: &dyn BlobStorage = &storage;
+    for (key, replaced) in [("pending", true), ("landed", false), ("missing", false)] {
+        assert_eq!(
+            storage
+                .replace_archive_chunk_reservation(&ns, Path::new(key), "", b"k")
+                .await
+                .unwrap(),
+            replaced,
+            "{key}"
+        );
+    }
+    let requests = sent(&requests);
+    let methods: Vec<_> = requests.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["HEAD", "PUT", "HEAD", "HEAD"]);
+    assert_eq!(requests[1].if_match.as_deref(), Some("\"empty\""));
+    assert_eq!(requests[1].body, "k");
+}
+
+#[test]
+async fn archive_write_capability_checks_exact_replacement_on_fresh_signed_keys() {
+    let (mut storage, requests) = scripted_storage("objects", |_, index| match index % 5 {
+        0 => Answer::new(200, "").with_etag("\"reservation\""),
+        1 => Answer::new(200, "").with_etag("\"chunk\""),
+        2 => Answer::new(412, PRECONDITION_FAILED),
+        3 => Answer::new(204, ""),
+        4 if index < 5 => Answer::new(404, NO_SUCH_KEY),
+        4 => Answer::new(412, PRECONDITION_FAILED),
+        _ => unreachable!(),
+    });
+    storage.config.namespace_prefixes = true;
+    storage
+        .config
+        .compressed_oplog_buckets
+        .push("archive-next".into());
+
+    assert!(storage.check_archive_write_capability(2).await.is_err());
+    assert!(sent(&requests).is_empty());
+    storage.check_archive_write_capability(1).await.unwrap();
+    storage.check_archive_write_capability(1).await.unwrap();
+
+    let requests = sent(&requests);
+    assert_eq!(requests.len(), 10);
+    for run in requests.as_chunks::<5>().0 {
+        let uuid = run[0]
+            .object_uri()
+            .strip_prefix("http://s3.test/archive-next/objects/compressed_oplog/durable/00000000-0000-0000-0000-000000000000/00000000/1/golem-archive-write-probe-")
+            .unwrap();
+        Uuid::parse_str(uuid).unwrap();
+        assert_eq!(run[0].body, format!("golem-archive-write-probe-{uuid}"));
+        assert_eq!(run[0].method, "PUT");
+        assert_eq!(run[0].if_match, None);
+        assert_eq!(run[0].if_none_match.as_deref(), Some("*"));
+        for (index, body) in [(1, "current"), (2, "stale"), (4, "deleted")] {
+            assert_eq!(run[index].method, "PUT");
+            assert_eq!(run[index].if_match.as_deref(), Some("\"reservation\""));
+            assert_eq!(run[index].if_none_match, None);
+            assert_eq!(run[index].body, body);
+        }
+        assert_eq!(run[3].method, "DELETE");
+        assert!(
+            run.iter()
+                .all(|request| request.object_uri() == run[0].object_uri())
+        );
+        assert!(run.iter().all(|request| request.authorization.is_some()));
+    }
+    assert_ne!(requests[0].object_uri(), requests[5].object_uri());
+}
+
+#[test]
+async fn archive_write_capability_rejects_bad_endpoints_and_cleans_up_the_exact_key() {
+    for (failed_step, status, body, expected_error) in [
+        (
+            0,
+            500,
+            INTERNAL_ERROR,
+            "Failed to create the probe reservation",
+        ),
+        (0, 200, "", "S3 did not return a reservation ETag"),
+        (
+            1,
+            412,
+            PRECONDITION_FAILED,
+            "S3 refused If-Match with the current ETag",
+        ),
+        (2, 200, "", "S3 accepted If-Match with a stale ETag"),
+        (4, 200, "", "S3 accepted If-Match on a deleted object"),
+    ] {
+        let (storage, requests) = scripted_storage_with(
+            RetryConfig::standard().with_max_attempts(3),
+            3,
+            "",
+            move |_, index| {
+                if index == failed_step {
+                    return Answer::new(status, body);
+                }
+                if index == failed_step + 1 {
+                    return if failed_step == 4 {
+                        Answer::new(403, "<Error><Code>AccessDenied</Code></Error>")
+                    } else {
+                        Answer::new(204, "")
+                    };
+                }
+                match index {
+                    0 => Answer::new(200, "").with_etag("\"reservation\""),
+                    1 => Answer::new(200, "").with_etag("\"chunk\""),
+                    2 => Answer::new(412, PRECONDITION_FAILED),
+                    3 => Answer::new(204, ""),
+                    _ => panic!("unexpected request {index}"),
+                }
+            },
+        );
+        let error = storage.check_archive_write_capability(0).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(expected_error), "{error}");
+        assert_eq!(
+            error.contains("Probe cleanup also failed"),
+            failed_step == 4
+        );
+        let requests = sent(&requests);
+        assert_eq!(requests.len(), failed_step + 2);
+        let cleanup = requests.last().unwrap();
+        assert_eq!(cleanup.method, "DELETE");
+        assert_eq!(cleanup.object_uri(), requests[0].object_uri());
+    }
 }
 
 #[test]

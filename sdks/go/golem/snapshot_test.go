@@ -83,6 +83,41 @@ func TestSnapshotReflectiveDefaultCoversExportedFields(t *testing.T) {
 	}
 }
 
+func TestSnapshotReflectiveDefaultSavesPrincipalRefAsRecord(t *testing.T) {
+	type State struct {
+		Creator   PrincipalRef
+		Approvers []PrincipalRef
+	}
+	creator := PrincipalRef{Issuer: "https://login.example/", Subject: "Subject-1"}
+	approver := PrincipalRef{Issuer: "https://other.example/", Subject: "Subject-2"}
+	snap, err := saveState(&State{Creator: creator, Approvers: []PrincipalRef{approver}})
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	state, err := splitSnapshot(snap)
+	if err != nil {
+		t.Fatalf("split: %v", err)
+	}
+	want := `{"Creator":{"issuer":"https://login.example/","subject":"Subject-1"},` +
+		`"Approvers":[{"issuer":"https://other.example/","subject":"Subject-2"}]}`
+	if string(state.Payload) != want {
+		t.Errorf("saved state = %s, want %s", state.Payload, want)
+	}
+	dst := &State{}
+	restore(t, dst, snap)
+	if !dst.Creator.Equals(creator) || len(dst.Approvers) != 1 || !dst.Approvers[0].Equals(approver) {
+		t.Errorf("round trip = %+v", *dst)
+	}
+	for _, other := range []PrincipalRef{
+		{Issuer: "https://login.example", Subject: "Subject-1"},
+		{Issuer: "https://login.example/", Subject: "subject-1"},
+	} {
+		if dst.Creator.Equals(other) {
+			t.Errorf("restored %v equals %v", dst.Creator, other)
+		}
+	}
+}
+
 // TestSnapshotReflectiveDefaultDropsUnexportedFields — The documented caveat: without a Snapshotter, unexported fields are invisible
 // to reflection and are NOT captured.
 func TestSnapshotReflectiveDefaultDropsUnexportedFields(t *testing.T) {

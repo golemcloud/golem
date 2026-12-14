@@ -988,6 +988,38 @@ test "JSON packing errors carry the path of the rejected value" {
 }
 
 ///|
+test "JSON Schema renders root and field examples as JSON values" {
+  let metadata = @model.empty_metadata()
+  let schema = SchemaRef::new({
+    defs: [],
+    root: {
+      body: Record([
+        {
+          name: "name",
+          body: {
+            body: String,
+            metadata: { ..metadata, examples: ["\"worker\""], },
+          },
+          metadata,
+        },
+      ]),
+      metadata: { ..metadata, examples: ["{\"name\":\"worker\"}"], },
+    },
+  })
+  guard schema.to_json_schema()
+    is {
+      "examples": Array([example]),
+      "properties": { "name": { "examples": Array([name]), .. }, .. },
+      ..
+    } else {
+    fail("expected root and field examples")
+  }
+  json_inspect(example, content={ "name": "worker" })
+  json_inspect(name, content="worker")
+  schema.validate_value(schema.pack_json(example))
+}
+
+///|
 test "root defaults fill omitted JSON fields with independent copies" {
   let metadata = @model.empty_metadata()
   let schema = SchemaRef::new(

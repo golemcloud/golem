@@ -35,6 +35,7 @@ use crate::model::oplog::{
     HostRequestEntityInvocation, HostStreamKind, OplogEntry, OplogPayload, PayloadId,
     RawSnapshotData, StandaloneToolInvocation, UpdateDescription,
 };
+use crate::model::regions::OplogRegion;
 use crate::model::tool::{
     CompiledToolBinding, ToolActivationSnapshot, ToolBindingOwner, ToolFilesystemAccess,
     ToolProvisionConfig, ToolRegistration, ToolSource,
@@ -550,6 +551,83 @@ fn an_update_requester_reaches_a_processor_without_the_users_claims() {
         panic!("expected a pending update, got {received:?}")
     };
     assert_same_record(requester, &sample_caller_without_claims());
+}
+
+#[test]
+fn a_control_requester_reaches_a_processor_without_the_users_claims() {
+    let timestamp = Timestamp::now_utc().rounded();
+    let requester = Box::new(sample_caller());
+    let installation_id = PluginInstallationId(Uuid::from_u128(0x77));
+    let entries = [
+        OplogEntry::Interrupted {
+            timestamp,
+            requester: Some(requester.clone()),
+        },
+        OplogEntry::Resumed {
+            timestamp,
+            requester: Some(requester.clone()),
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp,
+            invocation_id: InvocationId::new(),
+            requester: Some(requester.clone()),
+        },
+        OplogEntry::SimulatedCrash {
+            timestamp,
+            requester: requester.clone(),
+        },
+        OplogEntry::ResumeRequested {
+            timestamp,
+            requester: requester.clone(),
+        },
+        OplogEntry::Revert {
+            timestamp,
+            dropped_region: OplogRegion {
+                start: OplogIndex::from_u64(2),
+                end: OplogIndex::from_u64(3),
+            },
+            restored_revision: ComponentRevision::new(4).unwrap(),
+            requester: requester.clone(),
+        },
+        OplogEntry::ActivatePlugin {
+            timestamp,
+            installation_id,
+            requester: requester.clone(),
+        },
+        OplogEntry::DeactivatePlugin {
+            timestamp,
+            installation_id,
+            requester,
+        },
+    ];
+    for entry in entries {
+        assert!(holds_claims(&entry));
+
+        let received = entry.for_oplog_processor().unwrap();
+
+        assert!(!holds_claims(&received), "{received:?}");
+        let (OplogEntry::Interrupted {
+            requester: Some(requester),
+            ..
+        }
+        | OplogEntry::Resumed {
+            requester: Some(requester),
+            ..
+        }
+        | OplogEntry::CancelPendingInvocation {
+            requester: Some(requester),
+            ..
+        }
+        | OplogEntry::SimulatedCrash { requester, .. }
+        | OplogEntry::ResumeRequested { requester, .. }
+        | OplogEntry::Revert { requester, .. }
+        | OplogEntry::ActivatePlugin { requester, .. }
+        | OplogEntry::DeactivatePlugin { requester, .. }) = &received
+        else {
+            panic!("expected a control record, got {received:?}")
+        };
+        assert_same_record(requester, &sample_caller_without_claims());
+    }
 }
 
 #[test]

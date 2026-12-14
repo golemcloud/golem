@@ -364,6 +364,41 @@ async fn first_flush_uses_persisted_baseline_when_known() {
     assert_eq!(ws.flushed_oplog_idxs(), vec![OplogIndex::from_u64(8)]);
 }
 
+/// After the archival removed the cached status, a forced flush at a lifecycle boundary writes
+/// nothing back, and the first write after the status changes again is a full one.
+#[test]
+async fn a_removed_cache_is_written_again_only_after_a_change_and_in_full() {
+    let ws = MockWorkerService::arc();
+    let queue = test_queue();
+    let (flusher, current, _) = make_flusher(false, true, ws.clone(), queue.clone());
+    current.store(Arc::new(status(AgentStatus::Idle, 1)));
+    flusher.mark_dirty();
+    queue.sweep().await;
+    assert_eq!(ws.previous_flags(), vec![false]);
+
+    let removed = std::sync::atomic::AtomicBool::new(false);
+    flusher
+        .remove_cached(async {
+            removed.store(true, Ordering::Release);
+            Ok::<(), ()>(())
+        })
+        .await
+        .unwrap();
+    assert!(removed.load(Ordering::Acquire));
+    flusher.flush(FlushReason::Forced).await.unwrap();
+    assert_eq!(ws.previous_flags(), vec![false], "nothing is written back");
+
+    current.store(Arc::new(status(AgentStatus::Running, 2)));
+    flusher.mark_dirty();
+    queue.sweep().await;
+    flusher.flush(FlushReason::Forced).await.unwrap();
+    assert_eq!(
+        ws.previous_flags(),
+        vec![false, false, true],
+        "the write after the change is a full one, and later writes are deltas again"
+    );
+}
+
 #[test]
 async fn coalesces_multiple_changes_into_one_flush() {
     let ws = MockWorkerService::arc();

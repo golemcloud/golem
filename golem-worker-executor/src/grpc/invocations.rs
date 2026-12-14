@@ -218,8 +218,6 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let worker = Worker::get_exact_existing_suspended(self, owned_agent_id).await?;
         match worker.get_initial_worker_metadata().owner_kind {
             golem_common::model::agent::OwnerKind::StandaloneTool => {}
-            golem_common::model::agent::OwnerKind::EphemeralExternalTool
-                if operation == "get invocation" => {}
             _ => worker.ensure_component_agent_ingress(operation)?,
         }
         if worker.answers_as_deleted().await {

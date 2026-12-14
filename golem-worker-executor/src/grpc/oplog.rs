@@ -65,11 +65,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .worker_service()
             .resolve_agent_identity(&owned_agent_id)
             .await?
-            .ok_or_else(|| {
-                WorkerExecutorError::invalid_request(format!(
-                    "agent {owned_agent_id} does not exist"
-                ))
-            })?;
+            .ok_or_else(|| WorkerExecutorError::worker_not_found(owned_agent_id.agent_id()))?;
         let agent_mode = identity.agent_mode;
         let agent_type_name = &identity.create_parameters().agent_type_name;
 
@@ -176,11 +172,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .worker_service()
             .resolve_agent_identity(&owned_agent_id)
             .await?
-            .ok_or_else(|| {
-                WorkerExecutorError::invalid_request(format!(
-                    "agent {owned_agent_id} does not exist"
-                ))
-            })?;
+            .ok_or_else(|| WorkerExecutorError::worker_not_found(owned_agent_id.agent_id()))?;
         let agent_type_name = &identity.create_parameters().agent_type_name;
 
         let component_revision = request
@@ -232,11 +224,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .worker_service()
             .resolve_agent_identity(&owned_agent_id)
             .await?
-            .ok_or_else(|| {
-                WorkerExecutorError::invalid_request(format!(
-                    "agent {owned_agent_id} does not exist"
-                ))
-            })?;
+            .ok_or_else(|| WorkerExecutorError::worker_not_found(owned_agent_id.agent_id()))?;
         let agent_mode = identity.agent_mode;
         let agent_type_name = &identity.create_parameters().agent_type_name;
 

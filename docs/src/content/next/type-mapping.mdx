@@ -28,6 +28,7 @@ For a record with one `u32` field named `count`:
 - Records use schema field names. Optional fields appear as `null` when absent on output; input may omit an optional record field.
 - Options use the inner value or `null`. Results use `{"ok":value}` or `{"err":value}`. A result arm with no schema payload uses `{"ok":null}` or `{"err":null}`. This is distinct from a payload whose schema is an empty tuple or record; consult the SDK's result schema rather than assuming that every language unit type becomes a payloadless arm.
 - A variant case with a payload uses a single-key object, such as `{"Text":"hi"}`. A **payloadless case is a string**, such as `"Empty"`, even in a variant that also has payload cases. All-unit enums likewise use strings. Names and casing come from the schema.
+- A Union uses the complete branch body without an outer case-name object. Each named branch declares a discriminator rule; exactly one rule must match. Variant payloads are not implicitly unwrapped or flattened: a record payload remains a record, and a tuple payload remains a tuple. The same rules apply to schema-directed manifest YAML.
 - Tuples use fixed-order arrays, lists use arrays, maps use arrays of key-value pairs, and flags use arrays of selected names.
 
 ### Composite examples
@@ -103,8 +104,8 @@ TypeScript agents declare runtime schemas. An arbitrary interface, type alias, o
 | `z.array(z.string())`                                 | `["hi"]`                              | Array                                                        |
 | `z.tuple([z.string(), z.number()])`                   | `["hi",5]`                            | Tuple                                                        |
 | `z.enum(["low", "high"])`                             | `"low"`                               | String enum                                                  |
-| `z.union([z.string(), z.number()])`                   | `{"case0":"hi"}` or `{"case1":5}`     | Generic zero-based case names; no type-alias prefix          |
-| `z.discriminatedUnion("tag", [...])`                  | `{"case0":{"tag":"text","val":"hi"}}` | Ordinary branch records; no automatic `tag`/`val` unwrapping |
+| `s.variant({text: z.string(), count: z.number()})`    | `{"text":"hi"}` or `{"count":5}`       | Guest `{tag: "text", val: "hi"}`; explicit scalar payloads |
+| `z.discriminatedUnion("tag", [...])`                  | `{"text":{"val":"hi"}}`               | The literal `tag` names the case; other fields form a record payload |
 | `z.optional(T)`, `s.option(T)`                        | inner value or `null`                 | Missing value is guest `undefined`                           |
 | `z.nullable(T)`                                       | inner value or `null`                 | Missing value is guest `null`                                |
 | `z.record(K,V)`, `z.map(K,V)`                         | `[["key",5]]`                         | Map schema; guest object or `Map` respectively               |
@@ -112,6 +113,24 @@ TypeScript agents declare runtime schemas. An arbitrary interface, type alias, o
 | `z.void()` as method return                           | no result                             | Not an ordinary JSON `null` value                            |
 
 Use `s.uint8Array()`, `s.int8Array()`, `s.uint16Array()`, `s.int16Array()`, `s.uint32Array()`, `s.int32Array()`, `s.float32Array()`, `s.float64Array()`, `s.bigInt64Array()`, and `s.bigUint64Array()` for typed arrays. All produce lists. The bigint constructors produce decimal-string elements, for example `["-1","0","1"]`. `s.bytes()` aliases the `list<u8>` constructor, not rich binary.
+
+String-literal sums infer Enum; tagged object sums infer Enum when every case is payloadless and Variant otherwise. Valibot `variant` and ArkType objects with a distinct string-literal discriminator follow the same record-payload convention. Use `s.enum(...)` or `s.variant(...)` to select the kind explicitly. An unnamed payload sum such as `z.union([z.string(), z.number()])` is rejected; the SDK does not generate case names.
+
+ArkType sorts inferred cases in its native normalized order, not source order. Use `s.enum(...)` or `s.variant(...)` when the wire case order must follow an explicit declaration.
+
+Use `s.union(...)` for unwrapped bodies with declared branch names and rules:
+
+```typescript
+import { s } from "@golemcloud/golem-ts-sdk"
+import { z } from "zod"
+
+const Destination = s.union([
+  { tag: "mail", schema: z.string(), discriminator: { tag: "prefix", val: "mail:" } },
+  { tag: "queue", schema: z.string(), discriminator: { tag: "prefix", val: "queue:" } },
+])
+```
+
+Both the guest value and canonical JSON for the first branch are `"mail:ops"`, not `{"mail":"mail:ops"}`. Use `s.record`, `s.tuple`, `s.list`, and `s.option` to compose Golem markers with vendor schemas; a marker is a Standard Schema, not a Zod schema.
 
 | Rich schema / export                  | Category                           |
 | ------------------------------------- | ---------------------------------- |
@@ -170,9 +189,11 @@ Effect agents use `Schema` values. Custom schemas work only when the SDK codec s
 | `WitTypes.FixedList(T, length)`                    | `[1,2]`                          | Array of the specified length                   |
 | `WitTypes.Flags(["read","write"])`                 | `["read"]`                       | Guest boolean tuple in declaration order        |
 
-Tagged unions require a literal `_tag`. The remaining fields form a **record payload**: a branch with `_tag: "Text"` and `text: "hi"` becomes `{"Text":{"text":"hi"}}`. A `_tag`-only branch becomes `"Empty"`. Generic unions use `case0`, `case1`, and so on; case names can be configured with `WitTypes.withVariantCaseName`.
+Tagged unions require a literal `_tag`. The remaining fields form a **record payload**: a branch with `_tag: "Text"` and `text: "hi"` becomes `{"Text":{"text":"hi"}}`. A `_tag`-only branch becomes `"Empty"`; an all-unit tagged sum infers Enum. `WitTypes.Variant({Text: Schema.String, Empty: undefined})` explicitly selects Variant with a scalar payload: the guest value `{_tag: "Text", value: "hi"}` becomes `{"Text":"hi"}`. `WitTypes.Enum(["Low", "High"])` explicitly selects Enum.
 
-Numeric pins are `WitTypes.Int8`, `Int16`, `Int32`, `Int64`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `Float32`, and `Float64`. Typed-array schemas such as `WitTypes.Uint8ArraySchema` and `WitTypes.BigInt64ArraySchema` use lists; 64-bit elements remain decimal strings. `Schema.NullishOr(T)` preserves `null` and `undefined` as distinct variant cases rather than collapsing both into one option.
+Generic payload sums require names through `WitTypes.withVariantCaseName`; the SDK does not generate `case0` names. For unwrapped Union bodies, use `WitTypes.DiscriminatedUnion` (also exported through the SDK's `Schema` namespace) with a named schema and discriminator rule for each branch. The complete branch body is retained.
+
+Numeric pins are `WitTypes.Int8`, `Int16`, `Int32`, `Int64`, `Uint8`, `Uint16`, `Uint32`, `Uint64`, `Float32`, and `Float64`. Typed-array schemas such as `WitTypes.Uint8ArraySchema` and `WitTypes.BigInt64ArraySchema` use lists; 64-bit elements remain decimal strings. `Schema.NullishOr(T)` does not collapse `null` and `undefined` into one option; express that distinction with explicitly named cases.
 
 | Rich schema                                                    | Category            |
 | -------------------------------------------------------------- | ------------------- |
@@ -280,7 +301,9 @@ Custom Scala types need a `zio.blocks.schema.Schema` instance, for example `deri
 | All-unit enum                               | String, e.g. `"Low"`                                 |
 | Payload enum / sealed trait                 | Named payload object or payloadless string `"Empty"` |
 
-Case names are preserved. `Text(text: String)` becomes `{"Text":{"text":"hi"}}`. **Only** a single field specifically named `value` unwraps: `Text(value: String)` becomes `{"Text":"hi"}`.
+Case names are preserved. Both `Text(text: String)` and `Text(value: String)` retain a record payload: `{"Text":{"text":"hi"}}` and `{"Text":{"value":"hi"}}`. Add `@unwrappedPayload` to a case with exactly one constructor field to use the field's type directly as its payload, regardless of the field name; its JSON becomes `{"Text":"hi"}`. The annotation is in `golem.runtime.annotations`.
+
+All-unit sums infer Enum; payload sums infer Variant. Use `@schemaKind("enum")` or `@schemaKind("variant")` to select the kind explicitly. An explicit Enum cannot have payloads. For an unwrapped Union, use `@schemaKind("union")` and one `@unionCase` rule per case; use `@unwrappedPayload` when the branch body is the sole constructor field rather than the case record.
 
 | Rich Scala type                                                      | Category            |
 | -------------------------------------------------------------------- | ------------------- |
@@ -332,6 +355,24 @@ Custom MoonBit records and enums use `#derive.golem_schema`. Case names are pres
 | All-unit enum                                | String, e.g. `"High"`                               |
 | `Coordinates(x~ : Double, y~ : Double)` case | `{"Coordinates":{"x":12.5,"y":7}}`                  |
 | Payloadless `Empty` case in a mixed enum     | `"Empty"`                                           |
+
+All-unit sums infer Enum; payload sums infer Variant. Select the kind explicitly with `#derive.golem_schema(kind="enum")` or `#derive.golem_schema(kind="variant")`. Positional constructor arguments give scalar or tuple payloads; labelled arguments give record payloads.
+
+An explicit Union needs a rule on each named case:
+
+```moonbit
+#derive.golem_schema(kind="union")
+enum Destination {
+  #derive.case("mail")
+  #derive.union_case(prefix="mail:")
+  Mail(String)
+  #derive.case("queue")
+  #derive.union_case(prefix="queue:")
+  Queue(String)
+} derive(Eq, Debug)
+```
+
+`Mail("mail:ops")` has canonical JSON `"mail:ops"`. There is no extra Union wrapper.
 
 | Rich MoonBit type                                    | Category            |
 | ---------------------------------------------------- | ------------------- |
@@ -401,6 +442,23 @@ const (
 )
 var _ = golem.DefineEnum[Status]("active", "closed")
 ```
+
+Use `DefineUnion` with a named rule for each branch when canonical JSON must retain the complete branch body. `Branch` keeps a record; `WrappedBranch` uses the sole exported field as the body:
+
+```go
+type Destination interface{ isDestination() }
+type Mail struct{ Value string }
+type Queue struct{ Value string }
+func (Mail) isDestination() {}
+func (Queue) isDestination() {}
+
+var _ = golem.DefineUnion[Destination](
+    golem.WrappedBranch[Mail]("mail", golem.ByPrefix("mail:")),
+    golem.WrappedBranch[Queue]("queue", golem.ByPrefix("queue:")),
+)
+```
+
+`Mail{Value: "mail:ops"}` has canonical JSON `"mail:ops"`, not `{"mail":"mail:ops"}`. Exactly one rule must match. Variant cases keep their named envelopes for payloads.
 
 | Rich Go type                                   | Category                 |
 | ---------------------------------------------- | ------------------------ |

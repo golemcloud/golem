@@ -24,10 +24,12 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::model::account::AccountId;
 use golem_common::model::account_usage::{AccountUsagePeriod, MonthlyUsageMode};
 use golem_common::model::agent::{
-    AgentConfigEntryDto, AgentKey, AgentMethodInput, AgentMode, NativeMethodInput, ParsedAgentKey,
-    RevertLastInvocations, RevertWorkerTarget,
+    AgentConfigEntryDto, AgentKey, AgentMethodInput, AgentMode, AgentTypeName, NativeMethodInput,
+    ParsedAgentKey, RevertLastInvocations, RevertWorkerTarget,
 };
-use golem_common::model::component::{ComponentDto, ComponentRevision};
+use golem_common::model::component::{
+    AgentTypeProvisionConfigUpdate, ComponentDto, ComponentRevision, ConfigBindingDto,
+};
 use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
@@ -146,6 +148,14 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("static_config_scala")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_config_moonbit")]
     PrecompiledComponent
 );
 inherit_test_dep!(
@@ -1261,7 +1271,14 @@ async fn ephemeral_method_failure_keeps_archived_results(
         .await
         .expect_err("an ephemeral method failure must remain terminal");
     assert_ephemeral_method_failure(&failure, incomplete);
-    wait_for_ephemeral_archive(&executor, deps, &context, &worker).await?;
+    if let Err(error) = wait_for_ephemeral_archive(&executor, deps, &context, &worker).await {
+        let cached = executor.worker_is_cached(&worker).await;
+        let layer_rows =
+            crate::oplog_sweep::ephemeral_layer_rows(deps, &context, &worker.agent_id).await?;
+        anyhow::bail!(
+            "ephemeral cleanup failed: incomplete={incomplete}, cached={cached}, layer_rows={layer_rows}: {error}"
+        );
+    }
     let invocation_id = executor
         .external_invocation_key(&worker.agent_id, &key, "fail_after_http")
         .await?;
@@ -1839,6 +1856,399 @@ method_failure_test!(
     "declared_error",
     "fail"
 );
+
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn static_config_defaults_and_creation_overrides_survive_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_static_config_reconstruction(last_unique_id, deps, agent_sdk_rust).await
+}
+
+#[test]
+#[timeout("120s")]
+async fn scala_static_config_defaults_and_creation_overrides_survive_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("static_config_scala")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let entry = |path: &str, value: serde_json::Value| AgentConfigEntryDto {
+        path: vec![path.into()],
+        value: value.into(),
+    };
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let mut component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .with_agent_config(
+            "StaticConfigAgent",
+            vec![entry(
+                "settings",
+                serde_json::json!({ "label": "deployment", "count": 43 }),
+            )],
+        )
+        .store()
+        .await?;
+    let agent_id = agent_key!("StaticConfigAgent", "creation");
+    let worker_id = executor
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            HashMap::new(),
+            vec![
+                entry(
+                    "settings",
+                    serde_json::json!({ "label": "creation", "count": 59 }),
+                ),
+                entry("maxChars", serde_json::json!(0)),
+                entry("enabled", serde_json::json!(false)),
+            ],
+        )
+        .await?;
+    let deployed_agent_id = agent_key!("StaticConfigAgent", "deployment");
+    let deployed_worker_id = executor
+        .start_agent(&component.id, deployed_agent_id.clone())
+        .await?;
+    let workers = [&deployed_worker_id, &worker_id];
+    let mut reads = [
+        (
+            &deployed_agent_id,
+            "deployment|deployment|UInt(43)|(None,Some(7),retained)|4000|None|true",
+        ),
+        (
+            &agent_id,
+            "creation|creation|UInt(59)|(None,Some(7),retained)|0|None|false",
+        ),
+    ]
+    .map(|(id, expected)| (id, format!("{expected};{expected}")));
+    for (id, expected) in &reads {
+        let actual = executor
+            .invoke_and_await_agent(&component, id, "read", data_value!())
+            .await?
+            .into_typed::<String>()?;
+        assert_eq!(&actual, expected);
+    }
+    let peer = executor
+        .invoke_and_await_agent(&component, &deployed_agent_id, "readPeer", data_value!())
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(
+        peer,
+        "peer|typed-peer|UInt(71)|(None,Some(7),retained)|0|None|false"
+    );
+    let mut fresh_reads = Vec::new();
+    for (snapshot, label, count, config) in [
+        (
+            false,
+            "new-revision",
+            0,
+            Some(vec![ConfigBindingDto {
+                path: vec!["settings".into()],
+                value: serde_json::json!({"label": "new-revision", "count": 0}).into(),
+                origins: None,
+            }]),
+        ),
+        (true, "new-revision", 0, None),
+        (true, "code-default", 31, Some(vec![])),
+    ] {
+        component = executor
+            .update_component_with(
+                &component.id,
+                component.revision,
+                None,
+                Some(BTreeMap::from([(
+                    AgentTypeName("StaticConfigAgent".into()),
+                    AgentTypeProvisionConfigUpdate {
+                        config,
+                        ..Default::default()
+                    },
+                )])),
+                vec![],
+            )
+            .await?;
+        if snapshot {
+            reads[0].1 = format!(
+                "deployment|deployment|UInt(43)|(None,Some(7),retained)|4000|None|true;deployment|{label}|UInt({count})|(None,Some(7),retained)|4000|None|true"
+            );
+        }
+        for ((id, expected), worker) in reads.iter().zip(workers) {
+            if snapshot {
+                executor
+                    .manual_update_worker(worker, component.revision, false)
+                    .await?;
+            } else {
+                executor
+                    .auto_update_worker(worker, component.revision, false)
+                    .await?;
+            }
+            let actual = executor
+                .invoke_and_await_agent(&component, id, "read", data_value!())
+                .await?
+                .into_typed::<String>()?;
+            assert_eq!(&actual, expected);
+            assert_eq!(
+                executor
+                    .get_worker_metadata(worker)
+                    .await?
+                    .component_revision,
+                component.revision
+            );
+        }
+        let name = format!("fresh-{}", component.revision);
+        let fresh_id = agent_key!("StaticConfigAgent", name.clone());
+        executor
+            .start_agent(&component.id, fresh_id.clone())
+            .await?;
+        let expected =
+            format!("{name}|{label}|UInt({count})|(None,Some(7),retained)|4000|None|true");
+        let expected = format!("{expected};{expected}");
+        let actual = executor
+            .invoke_and_await_agent(&component, &fresh_id, "read", data_value!())
+            .await?
+            .into_typed::<String>()?;
+        assert_eq!(actual, expected);
+        fresh_reads.push((fresh_id, expected));
+    }
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    for (id, expected) in reads
+        .iter()
+        .map(|(id, expected)| (*id, expected))
+        .chain(fresh_reads.iter().map(|(id, expected)| (id, expected)))
+    {
+        let actual = executor
+            .invoke_and_await_agent(&component, id, "read", data_value!())
+            .await?
+            .into_typed::<String>()?;
+        assert_eq!(&actual, expected);
+    }
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    OplogShape::of(&oplog).assert_settled();
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(finished) if finished.method_name.as_deref() == Some("read")))
+            .count(),
+        5,
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn moonbit_static_config_defaults_and_creation_overrides_survive_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_config_moonbit")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_static_config_reconstruction(last_unique_id, deps, component).await
+}
+
+async fn check_static_config_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("../../test-data/config-conformance/v1.json"))?;
+    let reference = &corpus["reference"];
+    let agent_type = reference["agentType"].as_str().unwrap();
+    let entries = |layer: &str| {
+        reference[layer]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(path, value)| AgentConfigEntryDto {
+                path: vec![path.clone()],
+                value: value.clone().into(),
+            })
+            .collect()
+    };
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .with_agent_config(agent_type, entries("deployment"))
+        .store()
+        .await?;
+    let agent_id = agent_key!(agent_type, "captured-defaults");
+    let worker_id = executor
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            HashMap::new(),
+            entries("creation"),
+        )
+        .await?;
+    let deployed_agent_id = agent_key!(agent_type, "deployment-defaults");
+    let reads = [
+        (&deployed_agent_id, &reference["expectedDeploymentRead"]),
+        (&agent_id, &reference["expectedRead"]),
+    ];
+    for (id, expected) in reads {
+        let actual = executor
+            .invoke_and_await_agent(&component, id, "read", data_value!())
+            .await?
+            .into_typed::<String>()?;
+        assert_eq!(
+            &serde_json::from_str::<serde_json::Value>(&actual)?,
+            expected
+        );
+    }
+
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    for (id, expected) in reads {
+        let actual = executor
+            .invoke_and_await_agent(&component, id, "read", data_value!())
+            .await?
+            .into_typed::<String>()?;
+        assert_eq!(
+            &serde_json::from_str::<serde_json::Value>(&actual)?,
+            expected
+        );
+    }
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    OplogShape::of(&oplog).assert_settled();
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+            .count(),
+        3,
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("300s")]
+async fn rust_static_corpus_values_survive_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+
+    let corpus: Value =
+        serde_json::from_str(include_str!("../../test-data/config-conformance/v1.json"))?;
+    let mut executed = 0;
+    for case in corpus["staticCases"].as_array().unwrap() {
+        // The CLI corpus runner owns manifest and catalog rejection, before owner creation.
+        if case.get("error").is_some() {
+            continue;
+        }
+        let agent_type = match case["schema"].as_str().unwrap() {
+            "reference" => "StaticDefaultsAgent",
+            "recordUnion" => "StaticDeliveryAgent",
+            "recursive" => "StaticRecursiveAgent",
+            "canonicalName" => "StaticNamedAgent",
+            "required" => "StaticRequiredAgent",
+            "optionalDefault" => "StaticOptionalAgent",
+            "emptyValues" => "StaticEmptyAgent",
+            other => anyhow::bail!("uncovered static schema {other}"),
+        };
+        let id = case["id"].as_str().unwrap();
+        let layers = case["layers"].as_array().unwrap();
+        let mut fills = Vec::new();
+        for (name, value) in case["expected"].as_object().unwrap() {
+            // Supply independently resolved values; leave absent fields to metadata defaults.
+            if !layers.iter().any(|layer| layer.get(name).is_some()) {
+                continue;
+            }
+            fills.push(AgentConfigEntryDto {
+                path: vec![name.clone()],
+                value: value.clone().into(),
+            });
+        }
+        let mut expected = case["expected"].clone();
+        if case["schema"] == "reference" {
+            let choice = expected["choice"].as_str().unwrap().to_string();
+            let tag = if choice.starts_with("selected:") {
+                "Text"
+            } else {
+                assert!(choice.starts_with("other:"));
+                "Other"
+            };
+            expected["choice"] = json!({tag: choice});
+        }
+        for mode in ["deployment", "creation"] {
+            let context = TestContext::new(last_unique_id);
+            let executor = start(deps, &context).await?;
+            let component = executor
+                .component_dep(&context.default_environment_id, agent_sdk_rust)
+                .with_agent_config(
+                    agent_type,
+                    if mode == "deployment" {
+                        fills.clone()
+                    } else {
+                        vec![]
+                    },
+                )
+                .store()
+                .await?;
+            let agent_id = agent_key!(agent_type, format!("{id}-{mode}"));
+            let worker_id = executor
+                .start_agent_with(
+                    &component.id,
+                    agent_id.clone(),
+                    HashMap::new(),
+                    if mode == "creation" {
+                        fills.clone()
+                    } else {
+                        vec![]
+                    },
+                )
+                .await?;
+            let actual = executor
+                .invoke_and_await_agent(&component, &agent_id, "read", data_value!())
+                .await?
+                .into_typed::<String>()?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&actual)?,
+                expected,
+                "{id}/{mode}"
+            );
+            executor.shutdown_and_wait_for_invocation_loops().await?;
+            drop(executor);
+            let executor = start(deps, &context).await?;
+            let actual = executor
+                .invoke_and_await_agent(&component, &agent_id, "read", data_value!())
+                .await?
+                .into_typed::<String>()?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&actual)?,
+                expected,
+                "{id}/{mode}/reconstructed"
+            );
+            let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+            OplogShape::of(&oplog).assert_settled();
+            assert_eq!(
+                oplog
+                    .iter()
+                    .filter(|entry| matches!(
+                        &entry.entry,
+                        PublicOplogEntry::AgentInvocationFinished(_)
+                    ))
+                    .count(),
+                3,
+                "{id}/{mode}: constructor and two reads must finish"
+            );
+            executor.shutdown_and_wait_for_invocation_loops().await?;
+            executed += 1;
+        }
+    }
+    assert_eq!(executed, 22);
+    Ok(())
+}
 
 #[test]
 #[tracing::instrument]
@@ -3723,6 +4133,73 @@ async fn expected_fingerprint_admits_only_the_named_incarnation(
         1,
         "no refused call ran on the new incarnation"
     );
+    Ok(())
+}
+
+/// The worker service checks an oplog read against the agent's metadata before it asks the
+/// executor. An agent deleted between the two is not found, as it is for the metadata check, and
+/// not an invalid request: `golem invocation trace` shows a node that is not found as opaque.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn an_oplog_read_of_a_deleted_agent_is_agent_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
+    let agent = agent_key!("Counter", "deleted-oplog-read");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_typed::<u32>(&component, &agent, "increment", data_value!())
+        .await?;
+
+    executor.delete_worker(&worker_id).await?;
+
+    let reads = [
+        (
+            "get_oplog",
+            executor
+                .get_oplog(&worker_id, OplogIndex::INITIAL)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "get_oplog_entry",
+            executor
+                .get_oplog_entry(
+                    &worker_id.agent_id,
+                    worker_id.environment_id,
+                    OplogIndex::INITIAL,
+                    None,
+                )
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "search_oplog",
+            executor
+                .search_oplog(&worker_id, "increment")
+                .await
+                .map(|_| ()),
+        ),
+    ];
+    for (read, result) in reads {
+        let error = result.expect_err("the agent is deleted");
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::AgentNotFound { agent_id })
+                    if *agent_id == worker_id.agent_id
+            ),
+            "{read} of the deleted agent must be agent not found: {error:#}"
+        );
+    }
     Ok(())
 }
 

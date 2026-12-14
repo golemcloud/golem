@@ -546,7 +546,6 @@ fn package_test_config(wasm: String) -> golem_package::PackageConfig {
                     tools: vec![],
                     tool_middlewares: vec![],
                 },
-                config_schema: Default::default(),
                 provision: Default::default(),
                 agents: Default::default(),
                 tools: Default::default(),
@@ -2608,6 +2607,22 @@ pub async fn test_card_store_keeps_the_full_ancestor_list(deps: &Deps) {
     assert!(!store.revoke(&initial).await.unwrap());
     assert!(store.is_revoked(&stored).await.unwrap());
 
+    let lent = v2::CardId::Lent {
+        invocation: v2::InvocationRef::Agent {
+            agent_id,
+            fingerprint,
+            invocation_id: InvocationId(Uuid::new_v4()),
+        },
+        ordinal: 0,
+    };
+    assert!(matches!(
+        store.revoke(&lent).await,
+        Err(CardStoreError::Store(CardStoreRepoError::NoTombstoneHere(
+            _
+        )))
+    ));
+    assert!(!store.is_revoked(&stored_card_v2(vec![lent])).await.unwrap());
+
     assert!(matches!(
         store
             .store(v2::Card {
@@ -2701,6 +2716,99 @@ pub async fn test_card_store_writes_no_row_per_agent(deps: &Deps) {
     assert!(store.is_revoked(&derived).await.unwrap());
 }
 
+pub async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    // Random text, so that no backend can compress it below its index entry limit.
+    let long = |prefix: &str| {
+        let mut text = prefix.to_string();
+        for _ in 0..250 {
+            text.push_str(&Uuid::new_v4().to_string());
+        }
+        text
+    };
+    let holder = Pair::new(long("https://login."), long(""));
+    let neighbour = Pair::new(holder.issuer.clone(), format!("{}-", holder.subject));
+    let card = stored_card_v2(Vec::new());
+    store.store(card.clone()).await.unwrap();
+
+    store.install(&holder, &card.id).await.unwrap();
+    assert_eq!(store.wallet(&holder).await.unwrap(), vec![card.clone()]);
+    assert_eq!(store.wallet(&neighbour).await.unwrap(), Vec::new());
+    assert!(!store.uninstall(&neighbour, &card.id).await.unwrap());
+    assert!(store.uninstall(&holder, &card.id).await.unwrap());
+
+    let initial = v2::CardId::Initial {
+        holder: holder.clone(),
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let other_initial = v2::CardId::Initial {
+        holder: neighbour,
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let derived = stored_card_v2(vec![initial.clone()]);
+    assert!(store.revoke(&initial).await.unwrap());
+    assert!(!store.revoke(&initial).await.unwrap());
+    assert!(store.is_revoked(&derived).await.unwrap());
+    assert!(
+        !store
+            .is_revoked(&stored_card_v2(vec![other_initial]))
+            .await
+            .unwrap()
+    );
+}
+
+pub async fn test_card_store_revoke_racing_store_leaves_a_tombstone(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    for _ in 0..200 {
+        let card = stored_card_v2(Vec::new());
+        // Polling the revoke first sends its update before the insert, which opens the window
+        // where the update finds no record and the follow-up read finds a live one.
+        let (revoked, stored) = tokio::join!(store.revoke(&card.id), store.store(card.clone()));
+        stored.unwrap();
+        match revoked {
+            Ok(_) => {
+                let record = store.get(&card.id).await.unwrap().unwrap();
+                assert!(
+                    record.revoked_at.is_some(),
+                    "revoke of {} returned Ok but left the card live",
+                    card.id
+                );
+            }
+            Err(CardStoreError::Store(CardStoreRepoError::UnknownCard(_))) => {}
+            Err(other) => panic!("unexpected revoke error: {other}"),
+        }
+    }
+}
+
+pub async fn test_card_store_install_racing_store_leaves_a_wallet_entry(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    for _ in 0..200 {
+        let holder = person_pair();
+        let card = stored_card_v2(Vec::new());
+        // Polling the install first sends its statements before the insert of the record, which
+        // opens the window where install looks for the card before the record commits.
+        let (installed, stored) =
+            tokio::join!(store.install(&holder, &card.id), store.store(card.clone()));
+        stored.unwrap();
+        match installed {
+            Ok(()) => assert_eq!(
+                store.wallet(&holder).await.unwrap(),
+                vec![card.clone()],
+                "install of {} returned Ok but left no wallet entry",
+                card.id
+            ),
+            Err(CardStoreError::Store(CardStoreRepoError::UnknownCard(_))) => {}
+            Err(other) => panic!("unexpected install error: {other}"),
+        }
+    }
+}
+
 pub async fn test_component_deletion_racing_runtime_derivation(deps: &Deps) {
     let TestDb::Postgres(pool) = &deps.test_db else {
         panic!("this race depends on PostgreSQL row-lock and statement-snapshot semantics");
@@ -2736,7 +2844,7 @@ pub async fn test_component_deletion_racing_runtime_derivation(deps: &Deps) {
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -2893,7 +3001,7 @@ pub async fn test_component_deletion_racing_multi_parent_runtime_derivation(deps
     let provision_config = |card: PolymorphicCard| AgentTypeProvisionConfig {
         initial_permissions: card,
         env: BTreeMap::new(),
-        config: Vec::new(),
+        config: Default::default(),
         plugins: Vec::new(),
         files: Vec::new(),
     };
@@ -3068,7 +3176,7 @@ pub async fn test_component_deletion_racing_runtime_derivation_from_descendant(d
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -6001,7 +6109,7 @@ pub async fn test_environment_deletion_revokes_component_card_runtime_descendant
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -6528,7 +6636,8 @@ pub async fn test_component_stage(deps: &Deps) {
     let component_name = "test-component";
     let component_id = new_repo_uuid();
 
-    deps.plugin_repo
+    let plugin = deps
+        .plugin_repo
         .create(PluginRecord {
             plugin_id: new_repo_uuid(),
             account_id: app.account_id,
@@ -6550,6 +6659,38 @@ pub async fn test_component_stage(deps: &Deps) {
         .await
         .unwrap()
         .unwrap();
+
+    assert_eq!(
+        deps.plugin_repo
+            .create(PluginRecord {
+                plugin_id: new_repo_uuid(),
+                description: "must not overwrite the existing plugin".into(),
+                ..plugin.clone()
+            })
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        deps.plugin_repo
+            .get_by_name_and_version(app.account_id, "a", "1.0.0")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin,
+        plugin
+    );
+
+    assert_eq!(
+        deps.plugin_repo
+            .create(PluginRecord {
+                name: "same-id-other-name".into(),
+                ..plugin.clone()
+            })
+            .await
+            .unwrap(),
+        None
+    );
 
     deps.plugin_repo
         .create(PluginRecord {
@@ -6862,7 +7003,7 @@ pub async fn test_initial_permission_card_ids_by_account_are_unique(deps: &Deps)
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -6958,7 +7099,7 @@ pub async fn test_agent_initial_card_from_older_component_revision_remains_live(
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -7163,7 +7304,7 @@ pub async fn test_initial_permission_card_ids_by_account_excludes_deleted_compon
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -7254,7 +7395,7 @@ pub async fn test_deleted_component_agent_initial_card_is_not_reported_existing(
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -7366,7 +7507,7 @@ pub async fn test_component_delete_does_not_revoke_reused_agent_initial_card_id(
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -7480,7 +7621,7 @@ pub async fn test_initial_permission_card_ids_by_account_excludes_pre_recreate_r
             AgentTypeProvisionConfig {
                 initial_permissions: initial_card.clone(),
                 env: BTreeMap::new(),
-                config: Vec::new(),
+                config: Default::default(),
                 plugins: Vec::new(),
                 files: Vec::new(),
             },
@@ -16884,6 +17025,171 @@ pub async fn test_environment_type_ids_rollback_and_environment_isolation(deps: 
                 .is_none()
         );
     }
+}
+
+pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
+    let env = setup_resolve_env(deps).await;
+    use golem_service_base::model::auth::tool_invocation::{
+        ImportedToolInvocation, ToolTypeIdAllocation,
+    };
+    let registered = deps
+        .full_deployment_repo
+        .list_deployment_agent_types(env.environment_id, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let component = deps
+        .component_repo
+        .get_by_id_and_revision(registered.component_id, registered.component_revision_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .record
+        .try_into_model()
+        .unwrap();
+    let invocation = |name: &str| ImportedToolInvocation {
+        environment_id: EnvironmentId(env.environment_id),
+        component_id: component.id,
+        component_revision: component.revision,
+        tool_name: ToolName::try_from(name).unwrap(),
+        command_path: Vec::new(),
+        unique: golem_common::model::InvocationId(Uuid::new_v4()),
+        method_name: None,
+    };
+    let epoch = deps
+        .full_deployment_repo
+        .get_http_routing_epoch(env.environment_id)
+        .await
+        .unwrap();
+    let creation = type_id_deployment(deps, &env, 2, "shared-name").await;
+    let shared_request = invocation("shared-name");
+    let first_request = invocation("discovered-a");
+    let second_request = invocation("discovered-b");
+    let (first, second, deployed) = tokio::join!(
+        deps.full_deployment_repo.allocate_imported_tool_type_id(
+            &first_request,
+            &component,
+            &AuthCtx::System,
+            epoch,
+        ),
+        deps.full_deployment_repo.allocate_imported_tool_type_id(
+            &second_request,
+            &component,
+            &AuthCtx::System,
+            epoch,
+        ),
+        deps.full_deployment_repo.deploy(creation, false, epoch),
+    );
+    deployed
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    for (request, result) in [(&first_request, first), (&second_request, second)] {
+        match result {
+            Ok(ToolTypeIdAllocation::Allowed(_)) | Err(DeployRepoError::ConcurrentModification) => {
+            }
+            other => panic!("unexpected allocation outcome: {other:?}"),
+        }
+        deps.full_deployment_repo
+            .allocate_imported_tool_type_id(request, &component, &AuthCtx::System, epoch + 1)
+            .await
+            .unwrap();
+    }
+    let rows = deps
+        .full_deployment_repo
+        .list_environment_type_ids(env.environment_id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(
+        rows.iter().map(|row| row.type_id).collect::<BTreeSet<_>>(),
+        BTreeSet::from([1, 2, 3, 4, 5])
+    );
+    let shared = rows
+        .iter()
+        .find(|row| row.kind == "tool" && row.name == "shared-name")
+        .unwrap();
+    let agent = rows
+        .iter()
+        .find(|row| row.kind == "agent-type" && row.name == "shared-name")
+        .unwrap();
+    assert_ne!(shared.type_id, agent.type_id);
+    let registered = deps
+        .full_deployment_repo
+        .list_deployment_registered_tools(env.environment_id, 2)
+        .await
+        .unwrap();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(
+        registered[0].type_id,
+        Some(shared.type_id),
+        "static and discovered names share the retained Tool identity"
+    );
+    assert!(matches!(
+        deps.full_deployment_repo
+            .allocate_imported_tool_type_id(
+                &invocation("stale-snapshot"),
+                &component,
+                &AuthCtx::System,
+                epoch,
+            )
+            .await,
+        Err(DeployRepoError::ConcurrentModification),
+    ));
+    assert!(
+        deps.full_deployment_repo
+            .get_environment_tool_type_id(env.environment_id, "never-discovered")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        deps.full_deployment_repo
+            .list_environment_type_ids(env.environment_id)
+            .await
+            .unwrap(),
+        rows
+    );
+    assert_eq!(
+        deps.full_deployment_repo
+            .get_http_routing_epoch(env.environment_id)
+            .await
+            .unwrap(),
+        epoch + 1,
+        "admission shares deployment's row lock but does not mutate the routing epoch"
+    );
+    for request in [&shared_request, &first_request] {
+        deps.full_deployment_repo
+            .allocate_imported_tool_type_id(request, &component, &AuthCtx::System, epoch + 1)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        deps.full_deployment_repo
+            .list_environment_type_ids(env.environment_id)
+            .await
+            .unwrap(),
+        rows
+    );
+    deps.full_deployment_repo
+        .deploy_current(
+            type_id_deployment(deps, &env, 3, "replacement").await,
+            false,
+        )
+        .await
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    deps.full_deployment_repo
+        .allocate_imported_tool_type_id(&shared_request, &component, &AuthCtx::System, epoch + 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        deps.full_deployment_repo
+            .get_environment_tool_type_id(env.environment_id, "shared-name")
+            .await
+            .unwrap()
+            .unwrap(),
+        *shared
+    );
 }
 
 pub async fn test_environment_type_ids_concurrent_deployments(deps: &Deps) {

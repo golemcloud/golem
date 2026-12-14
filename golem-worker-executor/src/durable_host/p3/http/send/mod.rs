@@ -17,10 +17,9 @@ use super::rebuild::P3HttpSendRebuild;
 use super::serialization::{serialize_error_code, serialize_request, serialize_response_headers};
 use super::*;
 use crate::durable_host::authorization::targets::http_target;
-use crate::durable_host::concurrent::initiation::InitiationAccess;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessPermissionCheck, CallSpanObserver, Cancellable,
-    DeferredCallReplayOutcome, DropPolicy, DurableCallSession, access_invocation_id,
+    DeferredCallReplayOutcome, DropPolicy, DurableCallSession, InvocationIdSource,
     finish_span_in_memory,
 };
 use crate::durable_host::durability::{
@@ -43,7 +42,7 @@ use golem_common::model::oplog::host_functions::P3HttpClientSend;
 use golem_common::model::oplog::payload::HostPayloadPair;
 use golem_common::model::oplog::payload::types::{
     SerializableHttpMethod, SerializableP3HttpClientSend, SerializableP3HttpClientSendResult,
-    SerializableP3HttpScheme,
+    SerializableP3HttpScheme, SerializableResponseHeaders,
 };
 use golem_common::model::oplog::{
     AttributeMap, DeniablePair, DurableFunctionType, HostRequestP3HttpClientSend,
@@ -75,11 +74,13 @@ use wasmtime_wasi_http::p3::bindings::http::types::{ErrorCode, Request, Response
 mod headers;
 mod observation;
 mod retry;
+pub mod runtime;
 mod transport;
 
 pub(super) use headers::*;
 pub(super) use observation::*;
 pub(super) use retry::*;
+pub use runtime::{HttpResendAccess, HttpSendAccess};
 pub(super) use transport::*;
 
 impl<Ctx: WorkerCtx> client::Host for DurableP3View<'_, Ctx> {}
@@ -89,24 +90,29 @@ impl<U: Send + 'static, Ctx: WorkerCtx> client::HostWithStore<U> for DurableP3<C
         store: &Accessor<U, Self>,
         req: Resource<Request>,
     ) -> HttpResult<Resource<Response>> {
-        send_with_durability::<Ctx, U, Cancellable>(store, req, DurableFunctionType::WriteRemote)
+        send_with_durability::<Ctx, U, Cancellable, _>(store, req, DurableFunctionType::WriteRemote)
             .await
     }
 }
 
-pub(super) async fn send_with_durability<Ctx, U, P>(
-    store: &Accessor<U, DurableP3<Ctx>>,
-    mut req: Resource<Request>,
+pub async fn send_with_durability<Ctx, U, P, A>(
+    store: &A,
+    mut req: A::Request,
     function_type: DurableFunctionType,
-) -> HttpResult<Resource<Response>>
+) -> HttpResult<A::Response>
 where
     Ctx: WorkerCtx,
     U: Send + 'static,
     P: DropPolicy,
+    A: HttpSendAccess<Ctx, U>,
 {
     // The body transmission recorded after the send carries the same invocation id.
-    let invocation_id =
-        access_invocation_id(store, durable_worker_ctx::<Ctx, U>).map_err(HttpError::trap)?;
+    let custom_scope = store.custom_invocation_scope().map_err(HttpError::trap)?;
+    let invocation_id = InvocationIdSource::Reserved(
+        store
+            .call_invocation_id(durable_worker_ctx::<Ctx, U>, custom_scope.is_some())
+            .map_err(HttpError::trap)?,
+    );
 
     // Detach the request's body-transmission wiring (installed by the durable
     // `request::new`) *before* anything else: the inner `WasiHttp::send` deletes
@@ -122,10 +128,7 @@ where
     // `request::new` wrapper (e.g. a forwarded incoming request); such a request
     // has no guest-held transmission future wired through us, so there is
     // nothing to record — deterministically on both live and replay paths.
-    let mut pending_transmission = store.with(|mut access| {
-        let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
-        ctx.state.p3_http_transmissions.requests.remove(&req.rep())
-    });
+    let mut pending_transmission = store.prepare_request(&req)?;
     // A never-live owner refuses a send that executes now before the read-only check, so that a
     // send in its load hook is not replayable rather than a read-only violation.
     if let Err(error) = store.with(|mut access| {
@@ -153,14 +156,6 @@ where
             host_function,
         }));
     }
-    // Install contents then trailers before the first await and before the native send
-    // constructs GuestBody or pipes its trailers. Pending writes take their identity here;
-    // later writes take it at issue, before consumer polling can reorder them.
-    if let Some(pending) = &mut pending_transmission {
-        store
-            .with(|mut access| pending.install_write_interceptors(access.as_context_mut()))
-            .map_err(HttpError::trap)?;
-    }
 
     // The request head is serialized (and recorded) exactly as the guest built
     // it. The send's `outgoing-http-request` invocation-context span is
@@ -176,18 +171,18 @@ where
     // state — the trace context of the send span (same derived/recorded span
     // id) and the idempotency key derived from the call's own `Start` index
     // or the entity Store's logical key position.
-    let serialized_request =
-        serialize_request::<Ctx, U>(store, borrow_resource(&req)).map_err(|err| {
-            HttpError::trap(WorkerExecutorError::runtime(format!(
-                "failed to serialize outgoing p3 HTTP request: {err}"
-            )))
-        })?;
+    let mut serialized_request = store.request_head(&req).map_err(|err| {
+        HttpError::trap(WorkerExecutorError::runtime(format!(
+            "failed to serialize outgoing p3 HTTP request: {err}"
+        )))
+    })?;
     // Reserve before the first await, in guest import order. Admission, completion and
     // cancellation can finish in another order on replay. A denied send reserves too,
     // but a guest key or disabled injection consumes no logical position.
     let key_position = store.with(|mut access| {
         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
-        let logical = if ctx.state.set_outgoing_http_idempotency_key
+        let logical = if custom_scope.is_none()
+            && ctx.state.set_outgoing_http_idempotency_key
             && !serialized_request.headers.contains_key("idempotency-key")
         {
             ctx.state.take_logical_key_position()
@@ -244,37 +239,21 @@ where
         )
     });
     let lifecycle = Arc::new(P3SendSpanLifecycle::new(cleanup_recorder));
-    let send_terminal =
-        SendTerminalObserver::register(store, lifecycle.clone()).map_err(HttpError::trap)?;
+    let send_terminal = store
+        .register_send_terminal(lifecycle.clone())
+        .map_err(HttpError::trap)?;
     let span_started_at = golem_common::model::Timestamp::now_utc();
     // Start admission itself can await a replay claim while the guest drops this send.
     // Keep request cleanup owned by the Store until either replay or live send takes it.
     let (disarm_leak_guard_tx, disarm_leak_guard_rx) = oneshot::channel();
-    spawn_replayed_request_leak_guard::<Ctx, U>(store, req.rep(), disarm_leak_guard_rx)
+    store
+        .guard_request(&req, disarm_leak_guard_rx)
         .map_err(HttpError::trap)?;
-    let quota_request = host_request.clone();
-    let mut handle =
-        DurableCallSession::<P3HttpClientSend, P>::start_access_with_options_and_indexed_span(
-            store,
-            durable_worker_ctx::<Ctx, U>,
+    let mut handle = store
+        .start_send::<P>(
             function_type.clone(),
             claim_options,
-            move |start, mut access| {
-                Box::pin(async move {
-                    if start.is_live && !start.is_denied {
-                        access
-                            .window(|ctx| {
-                                ctx.state
-                                    .check_and_increment_http_call_count()
-                                    .map_err(wasmtime::Error::from)?;
-                                ctx.record_monthly_http_call()
-                                    .map_err(wasmtime::Error::from_anyhow)
-                            })
-                            .await??;
-                    }
-                    Ok(quota_request)
-                })
-            },
+            host_request.clone(),
             move |start_index| {
                 let (owned_agent_id, trace_id, trace_states, parent_span_id) = span_seed;
                 Ok(SpanStarted {
@@ -295,6 +274,7 @@ where
             lifecycle.clone(),
         )
         .await
+        .map_err(wasmtime::Error::from_anyhow)
         .map_err(HttpError::trap)?;
     let send_start_index = handle.start_index();
     let observational_owner = handle.observational_owner();
@@ -385,15 +365,10 @@ where
             Vec::new()
         };
         let set_outgoing_http_idempotency_key = ctx.state.set_outgoing_http_idempotency_key;
-        let view = wasi_http_view::<Ctx, U>(access.data_mut());
-        let request = view.table.get(&Resource::<wasmtime_wasi_http::p3::Request>::new_borrow(req.rep()))
-            .map_err(|err| HttpError::trap(WorkerExecutorError::runtime(format!(
-                "failed to get outgoing p3 HTTP request from table: {err}"
-            ))))?;
-        Ok::<_, HttpError>(golem_outgoing_http_headers(
-            request,
+        Ok::<_, HttpError>(golem_managed_http_headers(
             trace_headers,
             set_outgoing_http_idempotency_key,
+            serialized_request.headers.contains_key("idempotency-key"),
             send_start_index,
             &key_position,
         ))
@@ -405,17 +380,17 @@ where
         // call after its last write, whose retained completion must advance the replay cursor
         // before this send can be classified as incomplete.
         let _ = disarm_leak_guard_tx.send(());
-        let replayed_request_body_drain = consume_replayed_request::<Ctx, U>(
-            store,
-            req,
-            Some(ReplayedRequestBodyRecording {
-                send_start_index,
-                trap_context: handle.trap_context(),
-                recording_complete_at_end: false,
-            }),
-        )
-        .await
-        .map_err(|error| HttpError::trap(wasmtime::Error::from_anyhow(handle.trap(error))))?;
+        let replayed_request_body_drain = store
+            .consume_request(
+                req,
+                Some(ReplayedRequestBodyRecording {
+                    send_start_index,
+                    trap_context: handle.trap_context(),
+                    recording_complete_at_end: false,
+                }),
+            )
+            .await
+            .map_err(|error| HttpError::trap(wasmtime::Error::from_anyhow(handle.trap(error))))?;
         if let Some(drain) = &replayed_request_body_drain {
             let progress = drain.progress.clone();
             handle.require_incomplete_repair_readiness(
@@ -442,9 +417,9 @@ where
                     } => headers.status,
                     SerializableP3HttpClientSendResult::HttpError(_) => 0,
                 };
-                let result = replay_send_response::<Ctx, U>(store, response.result);
+                let result = store.replay_response(response.result);
                 match result {
-                    Ok(response) => {
+                    Ok(mut response) => {
                         // The replayed response carries an empty placeholder body:
                         // the recorded chunks are delivered by the durable
                         // consume-body scope on replay. If that scope turns out to
@@ -459,9 +434,8 @@ where
                         // completes; hand it to the replayed response so the
                         // consume-body / drop paths finish it at the same
                         // point as the live path.
-                        register_open_response::<Ctx, U>(
-                            store,
-                            &response,
+                        store.register_response(
+                            &mut response,
                             OpenP3HttpResponseState {
                                 span: span.clone(),
                                 method: serialized_request.method.to_string(),
@@ -481,8 +455,7 @@ where
                         // Spawns the demand-gated transmission recorder
                         // at the same point as the live path, so a demanded
                         // recording's `Start` is claimed where it was appended.
-                        if let Err(error) = start_transmission_recording::<Ctx, U>(
-                            store,
+                        if let Err(error) = store.start_transmission(
                             pending_transmission,
                             observational_owner,
                             invocation_id,
@@ -497,15 +470,15 @@ where
                             // bookkeeping, recorder spawned); park instead of returning the
                             // response, so the deterministic guest drops this future at the
                             // same point it did live.
-                            send_terminal
-                                .attach(store, delivery)
+                            store
+                                .deliver_send(send_terminal, delivery)
                                 .await
                                 .map_err(HttpError::trap)?;
                             std::future::pending::<()>().await;
                             unreachable!("std::future::pending never completes")
                         }
-                        send_terminal
-                            .attach(store, delivery)
+                        store
+                            .deliver_send(send_terminal, delivery)
                             .await
                             .map_err(HttpError::trap)?;
                         return Ok(response);
@@ -519,8 +492,7 @@ where
                         // Spawns the demand-gated transmission recorder
                         // at the same point as the live path, so a demanded
                         // recording's `Start` is claimed where it was appended.
-                        if let Err(error) = start_transmission_recording::<Ctx, U>(
-                            store,
+                        if let Err(error) = store.start_transmission(
                             pending_transmission,
                             observational_owner,
                             invocation_id,
@@ -537,8 +509,8 @@ where
                             unreachable!("std::future::pending never completes")
                         }
                         span.claim_closure();
-                        send_terminal
-                            .attach(store, delivery)
+                        store
+                            .deliver_send(send_terminal, delivery)
                             .await
                             .map_err(HttpError::trap)?;
                         return Err(error);
@@ -547,6 +519,14 @@ where
             }
             DeferredCallReplayOutcome::Incomplete(live_handle) => {
                 handle = live_handle;
+                serialized_request.substitutions = handle
+                    .recorded_request_access(store, durable_worker_ctx::<Ctx, U>)
+                    .await
+                    .map_err(|error| {
+                        HttpError::trap(wasmtime::Error::from_anyhow(handle.trap(error)))
+                    })?
+                    .request
+                    .substitutions;
                 let continuation = replayed_request_body_drain
                     .as_ref()
                     .and_then(|drain| drain.progress.take_continuation());
@@ -594,8 +574,7 @@ where
                         delivery.suppress();
                         return Err(HttpError::trap(error));
                     }
-                    if let Err(error) = start_transmission_recording::<Ctx, U>(
-                        store,
+                    if let Err(error) = store.start_transmission(
                         pending_transmission,
                         observational_owner,
                         invocation_id,
@@ -604,8 +583,8 @@ where
                         return Err(HttpError::trap(error));
                     }
                     span.claim_closure();
-                    send_terminal
-                        .attach(store, delivery)
+                    store
+                        .deliver_send(send_terminal, delivery)
                         .await
                         .map_err(HttpError::trap)?;
                     return Err(error_code.into());
@@ -647,24 +626,13 @@ where
                     scan,
                     recovery,
                 ));
-                let request = store
-                    .with(|mut access| {
-                        let view = wasi_http_view::<Ctx, U>(access.data_mut());
-                        build_rebuilt_request(
-                            view.hooks,
-                            &rebuild,
-                            &[],
-                            restored_body.as_ref().unwrap().replayer().boxed_unsync(),
-                        )
-                    })
-                    .map_err(|error| {
-                        HttpError::trap(wasmtime::Error::from_anyhow(
-                            handle.trap(WorkerExecutorError::runtime(error)),
-                        ))
-                    })?;
                 req = store
-                    .with_getter::<WasiHttp>(wasi_http_view::<Ctx, U>)
-                    .with(|mut access| access.get().table.push(request))
+                    .rebuild_request(
+                        &rebuild.request,
+                        &rebuild.injected_headers,
+                        &[],
+                        restored_body.as_ref().unwrap().replayer().boxed_unsync(),
+                    )
                     .map_err(|error| {
                         HttpError::trap(wasmtime::Error::from_anyhow(handle.trap(error)))
                     })?;
@@ -675,7 +643,7 @@ where
     }
 
     if let Some(denied) = denied {
-        let _ = consume_replayed_request::<Ctx, U>(store, req, None).await?;
+        let _ = store.consume_request(req, None).await?;
         let (response, delivery) = handle
             .complete_access_deferred_with_span(
                 store,
@@ -695,21 +663,18 @@ where
                 .await
                 .map_err(HttpError::trap)?;
         }
-        if let Err(error) = start_transmission_recording::<Ctx, U>(
-            store,
-            pending_transmission,
-            observational_owner,
-            invocation_id,
-        ) {
+        if let Err(error) =
+            store.start_transmission(pending_transmission, observational_owner, invocation_id)
+        {
             delivery.suppress();
             return Err(HttpError::trap(error));
         }
         span.claim_closure();
-        send_terminal
-            .attach(store, delivery)
+        store
+            .deliver_send(send_terminal, delivery)
             .await
             .map_err(HttpError::trap)?;
-        return replay_send_response::<Ctx, U>(store, response.result);
+        return store.replay_response(response.result);
     }
 
     if let Err(error) = store.with(|mut access| {
@@ -724,15 +689,9 @@ where
 
     // Fresh sends and incomplete-call repair use the same prepared headers.
     let (retry_method, retry_uri) = {
-        let request_head = serialize_request::<Ctx, U>(store, borrow_resource(&req))?;
+        let request_head = store.request_head(&req)?;
         store
-            .with(|mut access| {
-                apply_headers_to_request_resource(
-                    wasi_http_view::<Ctx, U>(access.data_mut()),
-                    &req,
-                    &injected_headers,
-                )
-            })
+            .apply_headers(&mut req, &injected_headers)
             .map_err(HttpError::trap)?;
         (
             request_head.method.to_string(),
@@ -754,7 +713,7 @@ where
             .state
             .durability_is_suppressed()
     });
-    let converted = match convert_physical_send_request::<Ctx, U>(
+    let converted = match convert_physical_send_request::<Ctx, U, _>(
         store,
         req,
         handle.start_index(),
@@ -798,8 +757,7 @@ where
                     delivery.suppress();
                     return Err(HttpError::trap(error));
                 }
-                if let Err(error) = start_transmission_recording::<Ctx, U>(
-                    store,
+                if let Err(error) = store.start_transmission(
                     pending_transmission,
                     observational_owner,
                     invocation_id,
@@ -811,8 +769,8 @@ where
                 // and terminal-consumption boundary: hand the token to the terminal
                 // observer instead of consuming it here.
                 span.claim_closure();
-                send_terminal
-                    .attach(store, delivery)
+                store
+                    .deliver_send(send_terminal, delivery)
                     .await
                     .map_err(HttpError::trap)?;
             } else {
@@ -821,8 +779,7 @@ where
                 finish_p3_send_span::<Ctx, U>(store, &span)
                     .await
                     .map_err(HttpError::trap)?;
-                if let Err(error) = start_transmission_recording::<Ctx, U>(
-                    store,
+                if let Err(error) = store.start_transmission(
                     pending_transmission,
                     observational_owner,
                     invocation_id,
@@ -913,7 +870,7 @@ where
                         "HTTP status {status} matched a status-code retry policy in an observational call"
                     ));
                     handle
-                        .try_trigger_retry_access(
+                        .try_trigger_retry_context(
                             store,
                             durable_worker_ctx::<Ctx, U>,
                             &for_retry,
@@ -961,8 +918,7 @@ where
                             poison_p3_pooled_connection(&pooled_connection);
                             drop(response);
                             drop(io);
-                            physical.body.abandon_active_live_view();
-                            match physical.body.drain_to_terminal().await {
+                            match drain_retry_body(store, &mut handle, &physical.body).await? {
                                 DurableRequestBodyDrainOutcome::Replayable => {
                                     if let Err(interrupt_kind) = wait_retry_backoff(
                                         store,
@@ -1071,18 +1027,15 @@ where
                     .await
                 {
                     AsyncRetryDecision::RetryAfterDelay(delay) => {
-                        // A durable wait was allowed for a body that can still become
-                        // replayable: when the attempt failed while the body was streaming,
-                        // drain it to its terminal, as a status-code retry does, instead of
-                        // failing a send that the trap fallback would have repaired.
+                        // A retry needs the body terminal even if the transport stopped
+                        // polling after its last data frame. Drain recorded bodies as for
+                        // status retries; this does not require a durable backoff timer.
                         let replayable = physical.body.can_replay_after_send_failure()
-                            || (retry_task_ctx.durable_wait && {
-                                physical.body.abandon_active_live_view();
-                                matches!(
-                                    physical.body.drain_to_terminal().await,
+                            || (physical.body.may_replay_after_send_failure()
+                                && matches!(
+                                    drain_retry_body(store, &mut handle, &physical.body).await?,
                                     DurableRequestBodyDrainOutcome::Replayable
-                                )
-                            });
+                                ));
                         if !replayable {
                             break Err(error_code);
                         }
@@ -1122,14 +1075,14 @@ where
         Ok((http_response, io)) => {
             let response_status = http_response.status().as_u16();
             let send_start_index = handle.start_index();
-            let response = response_resource_from_http::<Ctx, U>(
+            let mut response = response_resource_from_http::<Ctx, U, _>(
                 store,
                 http_response,
                 io,
                 physical.final_transmission_tx,
                 physical.body.recovery.clone(),
             )?;
-            let headers = serialize_response_headers::<Ctx, U>(store, borrow_resource(&response))?;
+            let headers = store.response_head(&response)?;
             // When the request body was recorded as durable frames, the
             // recorded result says so, letting replay self-heal an
             // interrupted recording and letting a restart rebuild resend the
@@ -1157,9 +1110,8 @@ where
             // durable consume-body terminal or an unconsumed drop). The resend descriptor
             // lets a failed live body read resume via a ranged re-send; the
             // response body itself is the real network body (no placeholder).
-            register_open_response::<Ctx, U>(
-                store,
-                &response,
+            store.register_response(
+                &mut response,
                 OpenP3HttpResponseState {
                     span: span.clone(),
                     method: retry_method.clone(),
@@ -1180,20 +1132,17 @@ where
             // deterministic point (right after the send `End`, mirrored by the
             // replay arm above): if the guest reads the transmission future,
             // the result is recorded here; otherwise no entries are written.
-            if let Err(error) = start_transmission_recording::<Ctx, U>(
-                store,
-                pending_transmission,
-                observational_owner,
-                invocation_id,
-            ) {
+            if let Err(error) =
+                store.start_transmission(pending_transmission, observational_owner, invocation_id)
+            {
                 delivery.suppress();
                 return Err(HttpError::trap(error));
             }
             // Everything since the `End` was synchronous, so no tear window remains between
             // here and handing the token to Wasmtime's terminal observer, which settles it
             // when the guest actually consumes (or discards) the lowered response.
-            send_terminal
-                .attach(store, delivery)
+            store
+                .deliver_send(send_terminal, delivery)
                 .await
                 .map_err(HttpError::trap)?;
             Ok(response)
@@ -1284,12 +1233,9 @@ where
             // send consumed the request even on failure, so a demanded
             // transmission result — `Ok(())` from the dropped I/O wiring,
             // or a deterministic body-validation error — still resolves.
-            if let Err(error) = start_transmission_recording::<Ctx, U>(
-                store,
-                pending_transmission,
-                observational_owner,
-                invocation_id,
-            ) {
+            if let Err(error) =
+                store.start_transmission(pending_transmission, observational_owner, invocation_id)
+            {
                 delivery.suppress();
                 return Err(HttpError::trap(error));
             }
@@ -1297,8 +1243,8 @@ where
             // terminal-consumption boundary: hand the token to the terminal observer instead
             // of consuming it here.
             span.claim_closure();
-            send_terminal
-                .attach(store, delivery)
+            store
+                .deliver_send(send_terminal, delivery)
                 .await
                 .map_err(HttpError::trap)?;
             Err(error_code.into())
@@ -1349,12 +1295,12 @@ pub(crate) struct P3HttpSendSpan {
     closure_claimed: Arc<AtomicBool>,
 }
 
-struct SendTerminalObserver {
+pub struct SendTerminalObserver {
     state: Arc<Mutex<SendTerminalState>>,
     registered: bool,
 }
 
-struct P3SendSpanLifecycle {
+pub struct P3SendSpanLifecycle {
     state: Mutex<P3SendSpanLifecycleState>,
     closure_claimed: Arc<AtomicBool>,
 }

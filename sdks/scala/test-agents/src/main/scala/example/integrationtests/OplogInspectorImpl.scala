@@ -174,11 +174,16 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.RolledBackRemoteTransaction(p)  => s"ROLLED_BACK_TX @ $ts begin=${p.beginIndex}"
       case OplogApi.OplogEntry.Snapshot(t, data, mime, fs)     =>
         s"SNAPSHOT @ ${t.seconds}s ${data.length}B mime=$mime fs=${fs.getOrElse("none")}"
-      case OplogApi.OplogEntry.SnapshotConfirmed(t, fs) => s"SNAPSHOT_CONFIRMED @ ${t.seconds}s fs=$fs"
-      case OplogApi.OplogEntry.SpanClosed(t, idx, sf)   =>
+      case OplogApi.OplogEntry.SnapshotConfirmed(t, fs)               => s"SNAPSHOT_CONFIRMED @ ${t.seconds}s fs=$fs"
+      case OplogApi.OplogEntry.PeriodicSnapshotRejections(t, indexes) =>
+        s"PERIODIC_SNAPSHOT_REJECTIONS @ ${t.seconds}s indexes=${indexes.mkString(",")}"
+      case OplogApi.OplogEntry.SpanClosed(t, idx, sf) =>
         s"SPAN_CLOSED @ ${t.seconds}s start=${idx.getOrElse("none")} span=${sf.spanId} outcome=${sf.outcome}"
       case OplogApi.OplogEntry.FilesystemOrderingPoint(t, anchor, point) =>
         s"FILESYSTEM_ORDERING_POINT @ ${t.seconds}s anchor=$anchor point=$point"
+      case OplogApi.OplogEntry.RpcWaiterRegistered(t, inv, waiter, _, _) =>
+        s"RPC_WAITER_REGISTERED @ ${t.seconds}s inv=$inv waiter=$waiter"
+      case OplogApi.OplogEntry.RpcWaitersWoken(t, inv) => s"RPC_WAITERS_WOKEN @ ${t.seconds}s inv=$inv"
       case OplogApi.OplogEntry.OplogProcessorCheckpoint(p) =>
         s"OPLOG_CHECKPOINT @ $ts plugin=${p.plugin.name} confirmed=${p.confirmedUpTo}"
     }

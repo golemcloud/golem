@@ -549,20 +549,20 @@ mod tests {
             (
                 ToolMiddlewareMergeMode::Prepend,
                 vec![
-                    ("agentReadable", "agentRevealable"),
-                    ("environmentReadable", "environmentRevealable"),
+                    ("agent-readable", "agent-revealable"),
+                    ("environment-readable", "environment-revealable"),
                 ],
             ),
             (
                 ToolMiddlewareMergeMode::Append,
                 vec![
-                    ("environmentReadable", "environmentRevealable"),
-                    ("agentReadable", "agentRevealable"),
+                    ("environment-readable", "environment-revealable"),
+                    ("agent-readable", "agent-revealable"),
                 ],
             ),
             (
                 ToolMiddlewareMergeMode::Replace,
-                vec![("agentReadable", "agentRevealable")],
+                vec![("agent-readable", "agent-revealable")],
             ),
         ] {
             let mut state = super::ToolBindingState::default();

@@ -9,6 +9,7 @@
  * @internal
  * @since 1.5.0
  */
+import { Effect } from "effect"
 import {
   AuthenticationError,
   ConnectionError,
@@ -20,6 +21,36 @@ import {
 import type * as PostgresHost from "golem:rdbms/postgres@1.5.0"
 import type * as MysqlHost from "golem:rdbms/mysql@1.5.0"
 import type * as IgniteHost from "golem:rdbms/ignite2@1.5.0"
+import { withSignal } from "wasm-rquickjs:import-abort"
+
+// ---------------------------------------------------------------------------
+// Host calls
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs one async RDBMS host import as an interruptible Effect. `call` must
+ * start the import before its first `await`, because only then does the
+ * import take the fiber's abort signal. Interrupting the fiber drops the import: an operation
+ * that still waits for its turn on its connection, transaction or stream never
+ * reaches the database, and one that already runs finishes with its result
+ * discarded. A throw from `call` before the import starts, such as a
+ * {@link ParamEncodingError}, fails through `onError` as well.
+ */
+export const hostCall = <A, E>(
+  call: () => Promise<A>,
+  onError: (cause: unknown) => E,
+): Effect.Effect<A, E> =>
+  Effect.tryPromise({ try: (signal) => withSignal(signal, call), catch: onError })
+
+/**
+ * Drops a host resource such as a `DbResultStream` at once instead of at
+ * garbage collection. A Postgres or MySQL stream that a transaction opened
+ * holds the transaction until it is read to the end or dropped, so a stream
+ * that ends early must be dropped before the transaction can continue.
+ */
+export const dropHostResource = (resource: unknown): void => {
+  ;(resource as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.()
+}
 
 // ---------------------------------------------------------------------------
 // Read-vs-write SQL classification

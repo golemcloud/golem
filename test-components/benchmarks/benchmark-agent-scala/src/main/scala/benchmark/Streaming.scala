@@ -1,7 +1,7 @@
 package benchmark
 
 import golem.{BaseAgent, HostApi, UByte, UInt, ULong}
-import golem.schema.AgentStream
+import golem.schema.{AgentStream, FromSchema, NamedFieldType, SchemaBuilder, TypedSchemaValue, t, v}
 import golem.runtime.annotations.*
 import golem.concurrent.Implicits.global
 import scala.concurrent.Future
@@ -106,7 +106,6 @@ final class StreamingRpcCallerImpl(name: String) extends StreamingRpcCaller {
   }
 }
 
-final case class ProduceInput(chunk_count: UInt, chunk_size: UInt) derives Schema
 final case class ToolSummary(chunks_read: UInt, bytes_read: ULong, output_closed: Boolean) derives Schema
 
 @agentDefinition()
@@ -117,13 +116,19 @@ trait ToolStreamingCaller extends BaseAgent {
 
 @agentImplementation()
 final class ToolStreamingCallerImpl(name: String) extends ToolStreamingCaller {
+  private val produceInput = SchemaBuilder.graphOf(_ => t.record(List(
+    NamedFieldType("chunk-count", t.u32),
+    NamedFieldType("chunk-size", t.u32)
+  )))
+
   def benchmark_producer(chunk_count: UInt, chunk_size: UInt): Future[StreamReport] = {
     import golem.runtime.tool.client.ToolRpcClient
-    import golem.schema.{IntoSchema, FromSchema}
     require(chunk_count.value > 0 && chunk_size.value > 0, "chunk dimensions must be positive")
     val started = System.nanoTime()
     val invocation = ToolRpcClient.transport("streaming").start(
-      List("produce"), IntoSchema[ProduceInput].toTyped(ProduceInput(chunk_count, chunk_size)),
+      List("produce"), TypedSchemaValue(produceInput, v.record(List(
+        v.u32(chunk_count.value), v.u32(chunk_size.value)
+      ))),
       None, stdout = true, stderr = false
     ).fold(error => throw new IllegalStateException(s"tool start: $error"), identity)
     val stdout = invocation.stdout.getOrElse(throw new IllegalStateException("tool stdout missing"))
@@ -134,16 +139,15 @@ final class ToolStreamingCallerImpl(name: String) extends ToolStreamingCaller {
       require((byte & 0xff) == (bytes / chunk_size.value) % 251, "incorrect tool byte")
       bytes += 1
       zio.blocks.async.Async.succeed(bytes)
-    }.toFuture.flatMap {
-      case Left(error) => Future.failed(new IllegalStateException(s"tool stdout: $error"))
-      case Right(_) => invocation.result.map { result =>
-        val value = result.fold(error => throw new IllegalStateException(s"tool result: $error"), identity).result.get
-        val summary = FromSchema[ToolSummary].fromValue(value.value).fold(error => throw new IllegalStateException(s"tool summary: $error"), identity)
-        require(bytes == chunk_count.value * chunk_size.value && summary.chunks_read == chunk_count &&
-          summary.bytes_read.value == BigInt(bytes) && !summary.output_closed, "incorrect tool summary")
-        StreamReport(ULong(BigInt(first)), ULong(BigInt(System.nanoTime() - started)), chunk_count)
-      }
+    }.toFuture
+    val report = read.zip(invocation.result).map { case (stdoutResult, toolResult) =>
+      val value = toolResult.fold(error => throw new IllegalStateException(s"tool result: $error"), identity).result.get
+      stdoutResult.fold(error => throw new IllegalStateException(s"tool stdout: $error"), identity)
+      val summary = FromSchema[ToolSummary].fromValue(value.value).fold(error => throw new IllegalStateException(s"tool summary: $error"), identity)
+      require(bytes == chunk_count.value * chunk_size.value && summary.chunks_read == chunk_count &&
+        summary.bytes_read.value == BigInt(bytes) && !summary.output_closed, "incorrect tool summary")
+      StreamReport(ULong(BigInt(first)), ULong(BigInt(System.nanoTime() - started)), chunk_count)
     }
-    read.transformWith(result => stdout.cancel().flatMap { _ => invocation.cancel(); Future.fromTry(result) })
+    report.transformWith(result => stdout.cancel().flatMap { _ => invocation.cancel(); Future.fromTry(result) })
   }
 }

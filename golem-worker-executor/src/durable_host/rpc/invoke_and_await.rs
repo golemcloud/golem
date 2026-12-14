@@ -20,12 +20,12 @@
 //! to withdraw the invocation if it has not started yet. A running invocation keeps running.
 
 use super::{
-    CallResolution, CallerStreamsContext, CompletedReplay, DurableStreamingTaskParams,
+    AwaitedRpc, CallResolution, CallerStreamsContext, CompletedReplay, DurableStreamingTaskParams,
     PreparedRpcInvocation, RpcCall, RpcCallKind, RpcCallOpening, RpcTask, WasmRpcEntry,
     admit_rpc_result_secret_holds, caller_durable_rpc_streams, deliver_rpc_result,
     invocation_metadata, invoke_and_await_response_to_wire, open_rpc_call, retry_after_backoff,
-    rpc_input_root, rpc_output_root, rpc_span_finished, spawn_invoke_and_await_task,
-    spawn_streaming_invoke_and_await_task, suspendable,
+    rpc_input_root, rpc_output_root, rpc_span_finished, rpc_wait_target,
+    spawn_invoke_and_await_task, spawn_streaming_invoke_and_await_task, suspendable,
 };
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::{
@@ -283,6 +283,9 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
     let spawn = |handle: &InvokeAndAwaitCall| {
         with_import_access(accessor, |mut access| {
             let ctx = access.get();
+            // An ephemeral target wakes nobody, so its caller polls.
+            let wake_target = (!prepared.is_ephemeral())
+                .then(|| rpc_wait_target(ctx, final_id.clone(), auth_ctx.clone()));
             match &streaming {
                 Some(params) => spawn_streaming_invoke_and_await_task(
                     ctx,
@@ -296,6 +299,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     call.span_id(),
                     scope_card.clone(),
                     auth_ctx.clone(),
+                    wake_target,
                 ),
                 None => spawn_invoke_and_await_task(
                     ctx,
@@ -314,6 +318,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     InvocationFreshnessDisposition::MayExist,
                     scope_card.clone(),
                     auth_ctx.clone(),
+                    wake_target,
                 ),
             }
         })
@@ -401,7 +406,8 @@ async fn await_task<U: Send + 'static, Ctx: WorkerCtx>(
 ) -> anyhow::Result<Result<SchemaValue, InternalRpcError>> {
     loop {
         let mut task = spawn(handle);
-        let result = match suspendable(accessor, &mut task).await {
+        let awaited = AwaitedRpc::Task(task.revoker.clone());
+        let result = match suspendable(accessor, awaited, &mut task).await {
             Ok(result) => result.map_err(|error| handle.trap(error))?,
             Err(interrupt) => {
                 drop(task);

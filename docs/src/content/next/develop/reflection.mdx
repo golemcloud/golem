@@ -111,9 +111,9 @@ let available = get_all_agent_types()?;
 let counter_type = get_agent_type("CounterAgent")?;
 let add = counter_type.method("add")?;
 let args = json!({ "by": 5 });
-let input_schema = add.input().to_json_schema(true);
-let output_schema = add.output().map(|schema| schema.to_json_schema(true));
-let constructor_schema = counter_type.constructor_input().to_json_schema(true);
+let input_schema = add.input().to_json_schema(true)?;
+let output_schema = add.output().map(|schema| schema.to_json_schema(true)).transpose()?;
+let constructor_schema = counter_type.constructor_input().to_json_schema(true)?;
 
 let client = counter_type.client().upsert_json(&json!({ "name": "main" }))?;
 let result = client.method("add")?.invoke_json(&args).await?;
@@ -121,6 +121,8 @@ println!("{:?}: {:?}", result.metadata, result.value);
 ```
 
 Missing types and methods return errors. Inspect `name()`, `mode()`, `source_language()`, `implemented_by()`, `methods()`, and `config()`. Schema `pack_json` validates and packs input; `validate_value` validates a native value.
+
+Malformed JSON examples in schema metadata make `to_json_schema` return `GolemReflectError::SchemaRender`.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -1030,7 +1032,7 @@ Inside an async function whose error type can contain tool reflection errors:
 ```rust
 let reports = golem_rust::get_tool_type("reports")?;
 let summary = reports.command(&["summary"])?;
-let input_schema = summary.input_schema().to_json_schema(true);
+let input_schema = summary.input_schema().to_json_schema(true)?;
 let result = summary.invoke_json(&json!({ "name": "main" })).await?;
 ```
 

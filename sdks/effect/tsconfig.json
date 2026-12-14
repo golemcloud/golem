@@ -5,7 +5,7 @@
     "moduleResolution": "NodeNext",
     "lib": ["ES2022"],
     "outDir": "dist",
-    "rootDir": ".",
+    "rootDir": "../..",
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
@@ -19,9 +19,26 @@
     "declaration": true,
     "sourceMap": true,
     "types": ["node"],
-    "baseUrl": ".",
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "allowedUnstableApis": [
+          "effect/sql",
+          "effect/reactivity",
+          "effect/http",
+          "effect/http-api",
+          "effect/ai",
+          "effect/socket",
+          "effect/ErrorReporter",
+          "effect/Path",
+          "effect/FileSystem",
+          "@effect/vitest"
+        ]
+      }
+    ],
     "paths": {
-      "@golemcloud/effect-golem": ["./src/index.ts"]
+      "@golemcloud/effect-golem": ["./src/index.ts"],
+      "effect": ["./node_modules/effect/dist/index.d.ts"]
     }
   },
   "include": ["src/**/*", "test/**/*", "golem-types/**/*"],

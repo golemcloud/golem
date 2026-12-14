@@ -18,7 +18,8 @@ use super::{
     validate_protobuf_owned_agent_id,
 };
 use crate::service::worker::{
-    InvocationRequestStream, InvocationResponseStream, WorkerService, WorkerServiceError,
+    InvocationRequestStream, InvocationResponseStream, RequestOrigin, WorkerService,
+    WorkerServiceError,
 };
 use futures::{FutureExt, Stream, StreamExt, stream};
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
@@ -970,12 +971,23 @@ impl WorkerGrpcApi {
             .try_into()
             .map_err(|e| bad_request_error(format!("failed converting auth_ctx: {e}")))?;
         let agent_id = validate_protobuf_owned_agent_id(request.agent_id, request.environment_id)?;
+        // A wake records no requester, so it needs no caller.
+        let caller = if request.wake {
+            None
+        } else {
+            Some(required_caller(request.caller)?)
+        };
 
+        let expected_fingerprint = request
+            .expected_fingerprint
+            .map(|fingerprint| AgentFingerprint(fingerprint.into()));
         self.worker_service
             .resume(
                 &agent_id,
                 request.force.unwrap_or(false),
-                None,
+                request.wake,
+                expected_fingerprint,
+                caller,
                 auth,
                 Surface::Internal,
             )
@@ -1068,6 +1080,7 @@ impl WorkerGrpcApi {
                 .map(|resolved| golem_common::model::agent::ResolvedRevert {
                     last_oplog_index: OplogIndex::from_u64(resolved.last_oplog_index),
                 });
+        let caller = required_caller(request.caller)?;
 
         self.worker_service
             .revert_worker_prepared(
@@ -1075,8 +1088,10 @@ impl WorkerGrpcApi {
                 target,
                 resolved_revert,
                 None,
+                Some(caller),
                 auth,
                 Surface::Internal,
+                RequestOrigin::EntryPoint,
             )
             .await?;
 
@@ -1360,6 +1375,7 @@ impl WorkerGrpcApi {
             .idempotency_key
             .ok_or_else(|| bad_request_error("Missing idempotency_key"))?
             .into();
+        let caller = required_caller(request.caller)?;
 
         let environment_id = validate_protobuf_environment_id(request.environment_id)?;
         let canceled = self
@@ -1368,6 +1384,7 @@ impl WorkerGrpcApi {
                 &OwnedAgentId::new(environment_id, &agent_id),
                 &IdempotencyKey::new(idempotency_key.to_string()),
                 None,
+                Some(caller),
                 auth,
                 Surface::Internal,
             )

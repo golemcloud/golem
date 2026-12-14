@@ -533,6 +533,27 @@ async fn test_limit_store_refuses_agent_rows(#[dimension(postgres_variant)] deps
 }
 
 #[test]
+async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_store_accepts_holders_and_initial_cards_of_any_size(deps).await;
+}
+
+#[test]
+async fn test_card_store_revoke_racing_store_leaves_a_tombstone(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_store_revoke_racing_store_leaves_a_tombstone(deps).await;
+}
+
+#[test]
+async fn test_card_store_install_racing_store_leaves_a_wallet_entry(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_store_install_racing_store_leaves_a_wallet_entry(deps).await;
+}
+
+#[test]
 async fn test_runtime_card_parent_integrity(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::test_runtime_card_parent_integrity(deps).await;
 }
@@ -1660,6 +1681,11 @@ async fn test_pg_notify_propagates_through_notifier(db: &PostgresDb) {
     ));
 
     join_set.abort_all();
+}
+
+#[test]
+async fn test_environment_discovered_tool_type_ids(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_environment_discovered_tool_type_ids(deps).await;
 }
 
 #[test]

@@ -43,6 +43,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ReadStreamSlotSuccess, ResolveRevertLastInvocationsRequest, ResumeWorkerRequest,
     RevertWorkerRequest, SearchOplogResponse, UpdateWorkerRequest,
 };
+use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::RetryConfig;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentConfigEntryDto;
@@ -58,7 +59,7 @@ use golem_common::model::component::{
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{
     FILE_READ_CHUNK_SIZE, FileByteSelection, FileReadError, FileReadExtent, FileReadHead,
-    validate_file_read_path,
+    FileReadMode, FileReadSource, validate_file_read_path,
 };
 use golem_common::model::oplog::{
     OplogCursor, OplogIndex, OplogScan, OplogScanAllowance, PublicOplogEntryWithIndex,
@@ -80,7 +81,10 @@ use golem_service_base::service::routing_table::{HasRoutingTableService, Routing
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
@@ -126,7 +130,7 @@ async fn decode_file_read_response(
     let first = first
         .ok_or(WorkerServiceError::FileRead(FileReadError::InvalidResponse))?
         .map_err(|_| WorkerServiceError::FileRead(FileReadError::Lifecycle))?;
-    let head = match first.result {
+    let (head, source) = match first.result {
         Some(Frame::Failure(error)) => {
             return Err(WorkerExecutorError::try_from(error)
                 .map_err(|_| WorkerServiceError::FileRead(FileReadError::InvalidResponse))?
@@ -136,7 +140,15 @@ async fn decode_file_read_response(
             return Err(WorkerServiceError::FileRead(decode_file_read_error(error)));
         }
         Some(Frame::Header(head)) => {
-            FileReadHead::try_from(head).map_err(WorkerServiceError::FileRead)?
+            let source = head
+                .source
+                .ok_or(FileReadError::InvalidResponse)
+                .and_then(FileReadSource::try_from)
+                .map_err(WorkerServiceError::FileRead)?;
+            (
+                FileReadHead::try_from(head).map_err(WorkerServiceError::FileRead)?,
+                source,
+            )
         }
         _ => return Err(WorkerServiceError::FileRead(FileReadError::InvalidResponse)),
     };
@@ -180,6 +192,7 @@ async fn decode_file_read_response(
     });
     Ok(FileReadResponse {
         head,
+        source,
         body: Box::pin(body),
     })
 }
@@ -274,7 +287,7 @@ async fn dispatch_invocation_session(
 enum OneShotInvocationSessionResult {
     Success(Box<AgentInvocationOutput>),
     Rejected(InvocationRejected),
-    Failure(InvocationFailure),
+    Failure(WorkerExecutorError),
     ProtocolFailure(String),
 }
 
@@ -348,6 +361,17 @@ fn decode_invocation_rejection(rejected: InvocationRejected) -> WorkerServiceErr
             None => WorkerServiceError::Internal(rejected.error),
         },
         _ => WorkerServiceError::TypeChecker(rejected.error),
+    }
+}
+
+/// An executor aborts a session with a status when the session cannot finish, as when it lost
+/// the agent's shard. The status carries the typed worker error, and the session fails with it,
+/// so routing retries a routing miss on the shard's owner. A status without one stays a
+/// transport error.
+fn aborted_session_outcome(status: Status) -> Result<OneShotInvocationSessionResult, Status> {
+    match WorkerExecutorError::from_status_details(&status) {
+        Some(error) => Ok(OneShotInvocationSessionResult::Failure(error)),
+        None => Err(status),
     }
 }
 
@@ -502,7 +526,11 @@ where
     let mut result = None;
     let mut terminal_outcome = None;
 
-    while let Some(response) = responses.next().await.transpose()? {
+    while let Some(response) = responses.next().await {
+        let response = match response {
+            Ok(response) => response,
+            Err(status) => return aborted_session_outcome(status),
+        };
         if let Err(details) = state.validate_response(&response) {
             return Ok(protocol_failure(details));
         }
@@ -533,7 +561,9 @@ where
                         if failure.kind == InvocationFailureKind::Transport as i32 {
                             Err(Status::unavailable(failure.message))
                         } else {
-                            Ok(OneShotInvocationSessionResult::Failure(failure))
+                            Ok(OneShotInvocationSessionResult::Failure(
+                                decode_invocation_failure(failure),
+                            ))
                         }
                     }
                     None => Ok(protocol_failure("invocation completion has no outcome")),
@@ -689,6 +719,7 @@ pub trait WorkerClient: Send + Sync {
         recover_immediately: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Option<Caller>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -716,12 +747,16 @@ pub trait WorkerClient: Send + Sync {
         auth_ctx: AuthCtx,
     ) -> WorkerResult<FoundAgents<ExistingAgent>>;
 
+    /// With `wake`, a wake of an RPC waiter: the executor activates the agent only when it is
+    /// suspended or on its way to a suspension.
     async fn resume(
         &self,
         agent_id: &AgentId,
         force: bool,
+        wake: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -780,14 +815,17 @@ pub trait WorkerClient: Send + Sync {
         auth_ctx: AuthCtx,
     ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError>;
 
+    /// Lists the node at `path` of the agent in `mode`, as a file read in that mode finds the
+    /// files, and gives where the listing found them.
     async fn get_file_system_node(
         &self,
         agent_id: &AgentId,
         path: CanonicalFilePath,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>>;
+    ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)>;
 
     async fn get_agent_wallet(
         &self,
@@ -802,6 +840,7 @@ pub trait WorkerClient: Send + Sync {
         target: &RoutedTarget,
         path: CanonicalFilePath,
         selection: FileByteSelection,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
@@ -813,6 +852,7 @@ pub trait WorkerClient: Send + Sync {
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -822,6 +862,7 @@ pub trait WorkerClient: Send + Sync {
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -845,6 +886,7 @@ pub trait WorkerClient: Send + Sync {
         resolved_revert: Option<ResolvedRevert>,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -861,6 +903,7 @@ pub trait WorkerClient: Send + Sync {
         agent_id: &AgentId,
         idempotency_key: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        requester: Option<Caller>,
         auth_ctx: AuthCtx,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool>;
@@ -1052,6 +1095,79 @@ pub struct WorkerExecutorWorkerClient {
     routing_table_service: Arc<RoutingTableService>,
     /// Admits oplog entry reads, each of which holds one full oplog entry in memory.
     oplog_entry_reads: Arc<Semaphore>,
+    running_snapshots: Cache<RunningSnapshotKey, (), Arc<Vec<ExistingAgent>>, WorkerExecutorError>,
+    listings: Cache<ListingKey, (), Arc<tokio::sync::Mutex<Listing>>, WorkerExecutorError>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ListingKey {
+    id: uuid::Uuid,
+    environment_id: EnvironmentId,
+    type_id: TypeId,
+    filter: Option<AgentFilter>,
+    precise: bool,
+    caller: AuthCtx,
+}
+
+/// The worker service owns the walk: two successive storage pages may come from different
+/// executors. Only the most recent continuation can be retried, with its original limits.
+#[derive(Default)]
+struct Listing {
+    seen: HashSet<AgentId>,
+    storage_cursor: Option<ScanCursor>,
+    next_page: u64,
+    last_response: Option<(u64, Option<PageScanRequest>, FoundAgents<ExistingAgent>)>,
+}
+
+const MAX_LISTING_IDS: usize = 65_536;
+
+impl Listing {
+    /// Do not refill a short or empty page: the executor's grant bounds the original scan.
+    /// Commit the new IDs and the next storage cursor together, only after a successful scan.
+    fn finish_page(
+        &mut self,
+        id: uuid::Uuid,
+        count: u64,
+        page_scan: Option<PageScanRequest>,
+        mut response: FoundAgents<ExistingAgent>,
+    ) -> WorkerResult<FoundAgents<ExistingAgent>> {
+        let mut new_ids = HashSet::new();
+        response.agents.retain(|agent| {
+            let id = agent.metadata.agent_id;
+            !self.seen.contains(&id) && new_ids.insert(id)
+        });
+        let first = self.next_page == 0;
+        if first && response.cursor.is_none() {
+            return Ok(response);
+        }
+        if self.seen.len() + new_ids.len() > MAX_LISTING_IDS {
+            return Err(WorkerExecutorError::invalid_request(
+                "Agent listing reached its in-memory ID limit; restart with a narrower filter",
+            )
+            .into());
+        }
+        self.next_page += 1;
+        self.storage_cursor = response.cursor.take();
+        if self.storage_cursor.is_some() {
+            self.seen.extend(new_ids);
+            response.cursor = Some(ScanCursor::new(format!("list1_{id}:{}", self.next_page)));
+        } else {
+            self.seen = HashSet::new();
+        }
+        if !first {
+            self.last_response = Some((count, page_scan, response.clone()));
+        }
+        Ok(response)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RunningSnapshotKey {
+    id: uuid::Uuid,
+    environment_id: EnvironmentId,
+    type_id: TypeId,
+    filter: AgentFilter,
+    caller: AuthCtx,
 }
 
 impl WorkerExecutorWorkerClient {
@@ -1068,6 +1184,24 @@ impl WorkerExecutorWorkerClient {
             worker_executor_retries,
             routing_table_service,
             oplog_entry_reads: Arc::new(Semaphore::new(max_concurrent_oplog_entry_reads)),
+            running_snapshots: Cache::new(
+                Some(64),
+                FullCacheEvictionMode::LeastRecentlyUsed(1),
+                BackgroundEvictionMode::OlderThan {
+                    ttl: std::time::Duration::from_secs(60),
+                    period: std::time::Duration::from_secs(10),
+                },
+                "running_agent_snapshots",
+            ),
+            listings: Cache::new(
+                Some(64),
+                FullCacheEvictionMode::LeastRecentlyUsed(1),
+                BackgroundEvictionMode::OlderThan {
+                    ttl: std::time::Duration::from_secs(60),
+                    period: std::time::Duration::from_secs(10),
+                },
+                "agent_listing_sessions",
+            ),
         }
     }
 
@@ -1077,9 +1211,10 @@ impl WorkerExecutorWorkerClient {
         environment_id: EnvironmentId,
         filter: Option<AgentFilter>,
         auth_ctx: AuthCtx,
+        replayable: bool,
     ) -> WorkerResult<Vec<ExistingAgent>> {
         let result = self.call_worker_executor(
-            AllExecutors,
+            AllExecutors { replayable },
             "get_running_workers_metadata",
             move |worker_executor_client| {
                 Box::pin(
@@ -1545,6 +1680,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         recover_immediately: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Option<Caller>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -1560,7 +1696,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         expected_fingerprint: Some(expected_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        caller: Some(Caller::anonymous().into()),
+                        caller: requester.clone().map(Into::into),
                     }),
                 )
             },
@@ -1648,46 +1784,154 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         validate_agent_enumeration_count(count)?;
         validate_page_scan(page_scan)?;
 
-        if let Some(running_filter) =
-            running_metadata_fast_path_filter(&filter, &cursor, page_scan.is_some())
-        {
-            let result = self
-                .find_running_metadata_internal(
-                    type_id,
-                    environment_id,
-                    Some(running_filter),
-                    auth_ctx.clone(),
+        if let Some(running_filter) = running_metadata_fast_path_filter(&filter) {
+            // One resident fan-out uses the whole call allowance. It does not examine stored keys.
+            let grant = page_scan.map(|r| PageScanGrant {
+                calls: 1,
+                keys: r.keys,
+                millis: r.millis,
+            });
+            let invalid = || {
+                WorkerExecutorError::invalid_request(
+                    "Invalid or expired running-agent snapshot cursor; restart the listing",
                 )
-                .await?;
-            // The fast path returns no cursor, so it is only complete when every match fits in
-            // one page.
-            if result.len() <= count as usize {
-                return Ok(FoundAgents {
-                    cursor: None,
-                    agents: result,
-                    page_scan: None,
-                });
+            };
+            let (id, offset) = if cursor.is_finished() {
+                (uuid::Uuid::new_v4(), 0usize)
+            } else {
+                let (id, offset) = cursor
+                    .as_str()
+                    .strip_prefix("run1_")
+                    .and_then(|s| s.split_once(':'))
+                    .ok_or_else(invalid)?;
+                (
+                    id.parse().map_err(|_| invalid())?,
+                    offset.parse().map_err(|_| invalid())?,
+                )
+            };
+            let key = RunningSnapshotKey {
+                id,
+                environment_id,
+                type_id,
+                filter: running_filter,
+                caller: auth_ctx,
+            };
+            let snapshot = if cursor.is_finished() {
+                let mut agents = self
+                    .find_running_metadata_internal(
+                        type_id,
+                        environment_id,
+                        Some(key.filter.clone()),
+                        key.caller.clone(),
+                        page_scan.is_none(),
+                    )
+                    .await?;
+                agents.sort_unstable_by_key(|a| a.metadata.agent_id);
+                agents.dedup_by_key(|a| a.metadata.agent_id);
+                if agents.len() as u64 <= count {
+                    return Ok(FoundAgents {
+                        cursor: None,
+                        agents,
+                        page_scan: grant,
+                    });
+                }
+                self.running_snapshots
+                    .get_or_insert_simple(&key, async move || Ok(Arc::new(agents)))
+                    .await?
+            } else {
+                self.running_snapshots.get(&key).await.ok_or_else(invalid)?
+            };
+            if offset >= snapshot.len() {
+                return Err(invalid().into());
             }
+            let end = offset
+                .saturating_add(usize::try_from(count).unwrap_or(usize::MAX))
+                .min(snapshot.len());
+            return Ok(FoundAgents {
+                cursor: (end < snapshot.len()).then(|| ScanCursor::new(format!("run1_{id}:{end}"))),
+                agents: snapshot[offset..end].to_vec(),
+                page_scan: grant,
+            });
         }
-        self.find_metadata_internal(
+        let invalid = || {
+            WorkerExecutorError::invalid_request(
+                "Invalid or expired agent listing cursor; restart the listing",
+            )
+        };
+        let first = cursor.is_finished();
+        let (id, page) = if first {
+            (uuid::Uuid::new_v4(), 0u64)
+        } else {
+            let (id, page) = cursor
+                .as_str()
+                .strip_prefix("list1_")
+                .and_then(|s| s.split_once(':'))
+                .ok_or_else(invalid)?;
+            (
+                id.parse().map_err(|_| invalid())?,
+                page.parse().map_err(|_| invalid())?,
+            )
+        };
+        let key = ListingKey {
+            id,
+            environment_id,
             type_id,
             filter,
-            cursor,
-            count,
             precise,
-            page_scan,
-            environment_id,
-            auth_ctx,
-        )
-        .await
+            caller: auth_ctx,
+        };
+        let session = if first {
+            Arc::default()
+        } else {
+            self.listings.get(&key).await.ok_or_else(invalid)?
+        };
+        let mut listing = session.lock().await;
+        if !first && page.checked_add(1) == Some(listing.next_page) {
+            let (previous_count, previous_scan, response) =
+                listing.last_response.as_ref().ok_or_else(invalid)?;
+            if (*previous_count, *previous_scan) != (count, page_scan) {
+                return Err(invalid().into());
+            }
+            return Ok(response.clone());
+        }
+        if page != listing.next_page {
+            return Err(invalid().into());
+        }
+        let storage_cursor = if first {
+            ScanCursor::default()
+        } else {
+            listing.storage_cursor.clone().ok_or_else(invalid)?
+        };
+        let response = self
+            .find_metadata_internal(
+                type_id,
+                key.filter.clone(),
+                storage_cursor,
+                count,
+                precise,
+                page_scan,
+                environment_id,
+                key.caller.clone(),
+            )
+            .await?;
+        let response = listing.finish_page(id, count, page_scan, response)?;
+        drop(listing);
+        if first && response.cursor.is_some() {
+            self.listings
+                .get_or_insert_simple(&key, async move || Ok(session))
+                .await?;
+        }
+        Ok(response)
     }
 
     async fn resume(
         &self,
         agent_id: &AgentId,
         force: bool,
+        wake: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -1702,7 +1946,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     environment_id: Some(environment_id.into()),
                     expected_fingerprint: Some(expected_fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    caller: Some(Caller::anonymous().into()),
+                    caller: Some(requester.clone().into()),
+                    wake,
                 }))
             },
             |response| match response.into_inner() {
@@ -1981,10 +2226,11 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         &self,
         agent_id: &AgentId,
         path: CanonicalFilePath,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+    ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
         let agent_id = *agent_id;
         let path_clone = path.clone();
         self.call_worker_executor(
@@ -1992,52 +2238,82 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             "get_file_system_node",
             move |worker_executor_client| {
                 let agent_id = agent_id;
-                Box::pin(
-                    worker_executor_client.get_file_system_node(workerexecutor::v1::GetFileSystemNodeRequest {
+                Box::pin(worker_executor_client.get_file_system_node(
+                    workerexecutor::v1::GetFileSystemNodeRequest {
                         agent_id: Some(agent_id.into()),
                         component_owner_account_id: Some(account_id.into()),
                         path: path_clone.to_string(),
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
                         caller: Some(Caller::anonymous().into()),
-                    }),
-                )
+                        mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
+                    },
+                ))
             },
-            |response| match response.into_inner() {
-                workerexecutor::v1::GetFileSystemNodeResponse {
-                    result: Some(golem_api_grpc::proto::golem::workerexecutor::v1::get_file_system_node_response::Result::DirSuccess(success)),
-                } => {
-                    success.nodes
-                        .into_iter()
-                        .map(|v|
-                            v
-                                .try_into()
-                                .map_err(|_| "Failed to convert node".into())
-                        )
-                        .collect::<Result<Vec<_>, _>>()
+            |response| {
+                let response = response.into_inner();
+                let source = || {
+                    response
+                        .source
+                        .ok_or(FileReadError::InvalidResponse)
+                        .and_then(FileReadSource::try_from)
+                        .map_err(WorkerServiceError::FileRead)
+                };
+                match response.result.clone() {
+                    Some(
+                        workerexecutor::v1::get_file_system_node_response::Result::DirSuccess(
+                            success,
+                        ),
+                    ) => {
+                        let nodes = success
+                            .nodes
+                            .into_iter()
+                            .map(|v| {
+                                ComponentFileSystemNode::try_from(v).map_err(|_| {
+                                    WorkerServiceError::Internal(
+                                        "Failed to convert node".to_string(),
+                                    )
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok((source()?, nodes))
+                    }
+                    Some(workerexecutor::v1::get_file_system_node_response::Result::Failure(
+                        err,
+                    )) => Err(err.into()),
+                    Some(workerexecutor::v1::get_file_system_node_response::Result::ReadError(
+                        err,
+                    )) => Err(WorkerServiceError::FileRead(
+                        FileReadError::try_from(err).unwrap_or(FileReadError::InvalidResponse),
+                    )
+                    .into()),
+                    Some(workerexecutor::v1::get_file_system_node_response::Result::NotFound(
+                        _,
+                    )) => Err(WorkerServiceError::FileNotFound(path.clone()).into()),
+                    Some(
+                        workerexecutor::v1::get_file_system_node_response::Result::FileSuccess(
+                            file_response,
+                        ),
+                    ) => {
+                        let file_node = file_response
+                            .file
+                            .ok_or(WorkerServiceError::Internal(
+                                "Missing file data in response".to_string(),
+                            ))?
+                            .try_into()
+                            .map_err(|_| {
+                                WorkerServiceError::Internal(
+                                    "Failed to convert file node".to_string(),
+                                )
+                            })?;
+                        Ok((source()?, vec![file_node]))
+                    }
+                    None => Err("Empty response".into()),
                 }
-                workerexecutor::v1::GetFileSystemNodeResponse {
-                    result: Some(workerexecutor::v1::get_file_system_node_response::Result::Failure(err)),
-                } => Err(err.into()),
-                workerexecutor::v1::GetFileSystemNodeResponse {
-                    result: Some(workerexecutor::v1::get_file_system_node_response::Result::NotFound(_)),
-                } => Err(WorkerServiceError::FileNotFound(path.clone()).into()),
-                workerexecutor::v1::GetFileSystemNodeResponse {
-                    result: Some(workerexecutor::v1::get_file_system_node_response::Result::FileSuccess(file_response)),
-                } => {
-                    let file_node = file_response.file
-                        .ok_or(WorkerServiceError::Internal("Missing file data in response".to_string()))?
-                        .try_into()
-                        .map_err(|_| WorkerServiceError::Internal("Failed to convert file node".to_string()))?;
-                    Ok(vec![file_node])
-                },
-                workerexecutor::v1::GetFileSystemNodeResponse {
-                    result: None
-                } => Err("Empty response".into()),
             },
             WorkerServiceError::InternalCallError,
         )
-            .await
+        .await
     }
 
     async fn get_agent_wallet(
@@ -2098,6 +2374,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         target: &RoutedTarget,
         path: CanonicalFilePath,
         selection: FileByteSelection,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
@@ -2121,6 +2398,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                             auth_ctx: Some(auth_ctx.clone().into()),
                             caller: Some(Caller::anonymous().into()),
                             selection: Some(selection.into()),
+                            mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
                         };
                     Box::pin(async move {
                         let mut stream = worker_executor_client.get_file_contents(request).await?.into_inner();
@@ -2153,6 +2431,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -2168,7 +2447,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         expected_fingerprint: Some(expected_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        caller: Some(Caller::anonymous().into()),
+                        caller: Some(requester.clone().into()),
                     }),
                 )
             },
@@ -2195,6 +2474,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -2210,7 +2490,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         expected_fingerprint: Some(expected_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        caller: Some(Caller::anonymous().into()),
+                        caller: Some(requester.clone().into()),
                     }),
                 )
             },
@@ -2287,6 +2567,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         resolved_revert: Option<ResolvedRevert>,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -2303,7 +2584,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     environment_id: Some(environment_id.into()),
                     expected_fingerprint: Some(expected_fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    caller: Some(Caller::anonymous().into()),
+                    caller: Some(requester.clone().into()),
                     resolved_revert: resolved_revert.map(|resolved| {
                         golem_api_grpc::proto::golem::common::ResolvedRevert {
                             last_oplog_index: resolved.last_oplog_index.as_u64(),
@@ -2381,6 +2662,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         idempotency_key: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        requester: Option<Caller>,
         auth_ctx: AuthCtx,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {
@@ -2397,7 +2679,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     environment_id: Some(environment_id.into()),
                     expected_fingerprint: expected_fingerprint.map(|fingerprint| fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    caller: Some(Caller::anonymous().into()),
+                    caller: requester.clone().map(Into::into),
                 }))
             },
             |response| match response.into_inner() {
@@ -2789,9 +3071,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                             None => Err(decode_invocation_rejection(rejected).into()),
                         }
                     }
-                    OneShotInvocationSessionResult::Failure(failure) => {
-                        Err(decode_invocation_failure(failure).into())
-                    }
+                    OneShotInvocationSessionResult::Failure(error) => Err(error.into()),
                     OneShotInvocationSessionResult::ProtocolFailure(details) => {
                         Err(protocol_executor_error(details).into())
                     }
@@ -2929,9 +3209,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         None => Err(decode_invocation_rejection(rejected).into()),
                     }
                 }
-                OneShotInvocationSessionResult::Failure(failure) => {
-                    Err(decode_invocation_failure(failure).into())
-                }
+                OneShotInvocationSessionResult::Failure(error) => Err(error.into()),
                 OneShotInvocationSessionResult::ProtocolFailure(details) => {
                     Err(WorkerExecutorError::invalid_request(details).into())
                 }
@@ -3381,21 +3659,12 @@ fn is_filter_with_running_status(filter: &AgentFilter) -> bool {
     }
 }
 
-/// The filter for the running-agents fast path, when the request can use it. The enumeration of
+/// The filter for a resident running-agent snapshot. The enumeration of
 /// running agents has no default durability mode, so the filter gets the default of the full
 /// enumeration: durable agents only, unless the filter mentions a mode.
-fn running_metadata_fast_path_filter(
-    filter: &Option<AgentFilter>,
-    cursor: &ScanCursor,
-    page_call: bool,
-) -> Option<AgentFilter> {
-    // The fast path asks every executor for all of its active agents, so a call of a listing
-    // page, which scans within a page share, does not take it.
-    if page_call {
-        return None;
-    }
+fn running_metadata_fast_path_filter(filter: &Option<AgentFilter>) -> Option<AgentFilter> {
     let filter = filter.as_ref()?;
-    if !cursor.is_finished() || !is_filter_with_running_status(filter) {
+    if !is_filter_with_running_status(filter) {
         return None;
     }
     Some(if filter.mentions_mode() {
@@ -3413,7 +3682,7 @@ mod running_metadata_fast_path_tests {
     use super::running_metadata_fast_path_filter;
     use golem_common::base_model::worker_filter::FilterComparator;
     use golem_common::model::agent::AgentMode;
-    use golem_common::model::{AgentFilter, AgentStatus, ScanCursor};
+    use golem_common::model::{AgentFilter, AgentStatus};
     use test_r::test;
 
     fn running() -> AgentFilter {
@@ -3425,35 +3694,9 @@ mod running_metadata_fast_path_tests {
     }
 
     #[test]
-    fn running_filter_uses_fast_path_only_without_a_cursor() {
-        assert!(
-            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), false)
-                .is_some()
-        );
-        assert!(
-            running_metadata_fast_path_filter(
-                &Some(running()),
-                &ScanCursor::new("malformed".to_string()),
-                false
-            )
-            .is_none()
-        );
-    }
-
-    /// The fast path asks every executor for all of its active agents with no scan budget, so a
-    /// call of a listing page never takes it.
-    #[test]
-    fn a_page_call_does_not_take_the_fast_path() {
-        assert!(
-            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), true)
-                .is_none()
-        );
-    }
-
-    #[test]
     fn fast_path_lists_durable_agents_unless_the_filter_mentions_a_mode() {
         assert_eq!(
-            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), false),
+            running_metadata_fast_path_filter(&Some(running())),
             Some(AgentFilter::new_and(vec![
                 running(),
                 mode(AgentMode::Durable)
@@ -3464,11 +3707,7 @@ mod running_metadata_fast_path_tests {
             AgentFilter::new_or(vec![mode(AgentMode::Ephemeral), mode(AgentMode::Durable)]),
         ]);
         assert_eq!(
-            running_metadata_fast_path_filter(
-                &Some(ephemeral.clone()),
-                &ScanCursor::default(),
-                false
-            ),
+            running_metadata_fast_path_filter(&Some(ephemeral.clone())),
             Some(ephemeral)
         );
     }
@@ -3840,8 +4079,8 @@ mod one_shot_session_tests {
             .unwrap();
         assert!(matches!(
             result,
-            OneShotInvocationSessionResult::Failure(failure)
-                if failure.message == "failed after result"
+            OneShotInvocationSessionResult::Failure(WorkerExecutorError::Unknown { details })
+                if details == "failed after result"
         ));
     }
 
@@ -3931,10 +4170,10 @@ mod one_shot_session_tests {
         let result = collect_one_shot_invocation_session(responses, state_after_start())
             .await
             .unwrap();
-        let OneShotInvocationSessionResult::Failure(failure) = result else {
+        let OneShotInvocationSessionResult::Failure(error) = result else {
             panic!("expected an invocation failure");
         };
-        assert_eq!(decode_invocation_failure(failure), expected);
+        assert_eq!(error, expected);
     }
 
     #[test]
@@ -4007,6 +4246,33 @@ mod one_shot_session_tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
+    }
+
+    #[test]
+    async fn an_aborted_session_fails_with_the_worker_error_of_its_status() {
+        let status: Status = WorkerExecutorError::ShardingNotReady.into();
+        let details = golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError::from(
+            WorkerExecutorError::ShardingNotReady,
+        );
+        let responses = stream::iter([
+            frame(accepted()),
+            Err(Status::with_details(
+                status.code(),
+                status.message(),
+                prost::Message::encode_to_vec(&details).into(),
+            )),
+        ]);
+
+        let result = collect_one_shot_invocation_session(responses, state_after_start())
+            .await
+            .unwrap();
+        let OneShotInvocationSessionResult::Failure(error) = result else {
+            panic!("an abort with a worker error must fail the session, got {result:?}");
+        };
+        assert!(
+            matches!(error, WorkerExecutorError::ShardingNotReady),
+            "routing retries only the typed routing miss"
+        );
     }
 
     #[test]
@@ -4288,6 +4554,7 @@ mod rejection_mapping_tests {
         delete_requests: Arc<std::sync::Mutex<Vec<DeleteWorkerRequest>>>,
         delete_sharding_error: bool,
         cancel_requests: Arc<std::sync::Mutex<Vec<CancelInvocationRequest>>>,
+        interrupt_requests: Arc<std::sync::Mutex<Vec<InterruptWorkerRequest>>>,
         handle_requests: Arc<std::sync::Mutex<Vec<InvocationHandleRequest>>>,
         handle_responses: Arc<
             std::sync::Mutex<std::collections::VecDeque<Result<InvocationHandleResponse, Status>>>,
@@ -4310,6 +4577,8 @@ mod rejection_mapping_tests {
         /// the semaphore, and returns a `Log` entry at the requested index.
         oplog_entry_release: Option<Arc<tokio::sync::Semaphore>>,
         listing_failure: Option<tonic::Code>,
+        residents: Arc<std::sync::Mutex<Vec<golem_api_grpc::proto::golem::worker::AgentMetadata>>>,
+        listing_pages: BTreeMap<String, GetWorkersMetadataSuccessResponse>,
     }
 
     macro_rules! unimplemented_unary {
@@ -4429,11 +4698,22 @@ mod rejection_mapping_tests {
             CompletePromiseRequest,
             CompletePromiseResponse
         );
-        unimplemented_unary!(
-            interrupt_worker,
-            InterruptWorkerRequest,
-            InterruptWorkerResponse
-        );
+        async fn interrupt_worker(
+            &self,
+            request: Request<InterruptWorkerRequest>,
+        ) -> Result<Response<InterruptWorkerResponse>, Status> {
+            self.interrupt_requests
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            Ok(Response::new(InterruptWorkerResponse {
+                result: Some(
+                    golem_api_grpc::proto::golem::workerexecutor::v1::interrupt_worker_response::Result::Success(
+                        Default::default(),
+                    ),
+                ),
+            }))
+        }
         unimplemented_unary!(revoke_shards, RevokeShardsRequest, RevokeShardsResponse);
         unimplemented_unary!(assign_shards, AssignShardsRequest, AssignShardsResponse);
         unimplemented_unary!(
@@ -4458,11 +4738,18 @@ mod rejection_mapping_tests {
                 .map(Response::new)
         }
         unimplemented_unary!(resume_worker, ResumeWorkerRequest, ResumeWorkerResponse);
-        unimplemented_unary!(
-            get_running_workers_metadata,
-            GetRunningWorkersMetadataRequest,
-            GetRunningWorkersMetadataResponse
-        );
+        async fn get_running_workers_metadata(
+            &self,
+            _: Request<GetRunningWorkersMetadataRequest>,
+        ) -> Result<Response<GetRunningWorkersMetadataResponse>, Status> {
+            Ok(Response::new(GetRunningWorkersMetadataResponse {
+                result: Some(get_running_workers_metadata_response::Result::Success(
+                    GetRunningWorkersMetadataSuccessResponse {
+                        workers: self.residents.lock().unwrap().clone(),
+                    },
+                )),
+            }))
+        }
         async fn get_workers_metadata(
             &self,
             request: Request<GetWorkersMetadataRequest>,
@@ -4471,22 +4758,24 @@ mod rejection_mapping_tests {
             if let Some(code) = self.listing_failure {
                 return Err(Status::new(code, "connection reset"));
             }
-            let page_scan = request
-                .into_inner()
-                .page_scan
-                .map(|page_scan| PageScanGrant {
-                    calls: 1,
-                    keys: page_scan.keys,
-                    millis: page_scan.millis,
-                });
+            let request = request.into_inner();
+            let page_scan = request.page_scan.map(|page_scan| PageScanGrant {
+                calls: 1,
+                keys: page_scan.keys,
+                millis: page_scan.millis,
+            });
+            let mut page = if self.listing_pages.is_empty() {
+                GetWorkersMetadataSuccessResponse::default()
+            } else {
+                let cursor: super::ScanCursor = request.cursor.unwrap().into();
+                self.listing_pages
+                    .get(cursor.as_str())
+                    .cloned()
+                    .ok_or_else(|| Status::invalid_argument("unexpected storage cursor"))?
+            };
+            page.page_scan = page_scan;
             Ok(Response::new(GetWorkersMetadataResponse {
-                result: Some(get_workers_metadata_response::Result::Success(
-                    GetWorkersMetadataSuccessResponse {
-                        workers: vec![],
-                        cursor: None,
-                        page_scan,
-                    },
-                )),
+                result: Some(get_workers_metadata_response::Result::Success(page)),
             }))
         }
         unimplemented_unary!(update_worker, UpdateWorkerRequest, UpdateWorkerResponse);
@@ -4760,6 +5049,127 @@ mod rejection_mapping_tests {
         crate::api::common::ApiEndpointError::from(error)
             .into_response()
             .status()
+    }
+
+    #[test]
+    async fn running_pages_keep_the_original_resident_snapshot() {
+        use golem_common::base_model::worker_filter::FilterComparator;
+        use golem_common::model::{AgentFilter, AgentStatus, PageScanRequest, ScanCursor};
+        let env = EnvironmentId::new();
+        let executor = RejectingExecutor::default();
+        let residents = executor.residents.clone();
+        let general_calls = executor.calls.clone();
+        let agent = |n| golem_api_grpc::proto::golem::worker::AgentMetadata {
+            agent_id: Some(AgentId::from_parts(7, n).into()),
+            component_id: Some(super::ComponentId::new().into()),
+            environment_id: Some(env.into()),
+            created_by: Some(AccountId::new().into()),
+            created_at: Some(Default::default()),
+            component_revision: 1,
+            ..Default::default()
+        };
+        *residents.lock().unwrap() = vec![agent(2), agent(1)];
+        let (client, _) = client_against(executor, 32 * 1024 * 1024).await;
+        let page = |env, cursor| {
+            client.find_metadata(
+                7u32.try_into().unwrap(),
+                Some(AgentFilter::new_status(
+                    FilterComparator::Equal,
+                    AgentStatus::Running,
+                )),
+                cursor,
+                1,
+                false,
+                Some(PageScanRequest::FIRST),
+                env,
+                AuthCtx::System,
+            )
+        };
+        let first = page(env, ScanCursor::default()).await.unwrap();
+        assert_eq!(first.agents[0].metadata.agent_id, AgentId::from_parts(7, 1));
+        let cursor = first.cursor.unwrap();
+        *residents.lock().unwrap() = vec![agent(3)];
+        assert!(page(EnvironmentId::new(), cursor.clone()).await.is_err());
+        for _ in 0..2 {
+            let last = page(env, cursor.clone()).await.unwrap();
+            assert!(last.cursor.is_none());
+            assert_eq!(last.agents[0].metadata.agent_id, AgentId::from_parts(7, 2));
+        }
+        let fresh = page(env, ScanCursor::default()).await.unwrap();
+        assert_eq!(fresh.agents[0].metadata.agent_id, AgentId::from_parts(7, 3));
+        assert_eq!(general_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    async fn general_listing_skips_archived_prefix_of_an_agent_already_returned() {
+        use golem_common::model::{PageScanRequest, ScanCursor};
+        let env = EnvironmentId::new();
+        let agent = |n| golem_api_grpc::proto::golem::worker::AgentMetadata {
+            agent_id: Some(AgentId::from_parts(7, n).into()),
+            component_id: Some(super::ComponentId::new().into()),
+            environment_id: Some(env.into()),
+            created_by: Some(AccountId::new().into()),
+            created_at: Some(Default::default()),
+            component_revision: 1,
+            ..Default::default()
+        };
+        let storage_page = |ids: &[u64], next: Option<&str>| GetWorkersMetadataSuccessResponse {
+            workers: ids.iter().map(|n| agent((*n).into())).collect(),
+            cursor: next.map(|s| ScanCursor::new(s.to_string()).into()),
+            page_scan: None,
+        };
+        let executor = RejectingExecutor {
+            listing_pages: BTreeMap::from([
+                (String::new(), storage_page(&[1, 2], Some("archive"))),
+                ("archive".into(), storage_page(&[1], Some("archive-next"))),
+                ("archive-next".into(), storage_page(&[3, 2], None)),
+            ]),
+            ..Default::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, _) = client_against(executor, 32 * 1024 * 1024).await;
+        let page = |env, cursor| {
+            client.find_metadata(
+                7u32.try_into().unwrap(),
+                None,
+                cursor,
+                2,
+                false,
+                Some(PageScanRequest {
+                    keys: 2,
+                    millis: 10,
+                }),
+                env,
+                AuthCtx::System,
+            )
+        };
+        let ids = |p: &super::FoundAgents<super::ExistingAgent>| {
+            p.agents
+                .iter()
+                .map(|a| a.metadata.agent_id)
+                .collect::<Vec<_>>()
+        };
+        let first = page(env, ScanCursor::default()).await.unwrap();
+        assert_eq!(
+            ids(&first),
+            [AgentId::from_parts(7, 1), AgentId::from_parts(7, 2)]
+        );
+        let cursor = first.cursor.unwrap();
+        assert!(page(EnvironmentId::new(), cursor.clone()).await.is_err());
+        let second = page(env, cursor.clone()).await.unwrap();
+        assert!(second.agents.is_empty());
+        assert_eq!(second.page_scan.unwrap().keys, 2);
+        let retry = page(env, cursor.clone()).await.unwrap();
+        assert!(retry.agents.is_empty());
+        assert_eq!(retry.cursor, second.cursor);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let next = second.cursor.unwrap();
+        let last = page(env, next.clone()).await.unwrap();
+        assert!(last.cursor.is_none());
+        assert_eq!(ids(&last), [AgentId::from_parts(7, 3)]);
+        assert_eq!(ids(&page(env, next).await.unwrap()), ids(&last));
+        assert!(page(env, cursor).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     /// A page call that found no executor fails at once: the routing would retry it with no end,
@@ -5436,6 +5846,7 @@ mod rejection_mapping_tests {
                 &agent_id,
                 &golem_common::model::InvocationId(uuid::Uuid::new_v4()),
                 EnvironmentId::new(),
+                Some(Caller::anonymous()),
                 AuthCtx::system(),
                 Some(golem_common::model::AgentFingerprint(uuid::Uuid::new_v4())),
             )
@@ -5448,6 +5859,64 @@ mod rejection_mapping_tests {
             .clone()
             .expect("executor rejects a missing caller");
         Caller::try_from(caller).expect("executor rejects a malformed caller");
+    }
+
+    /// An interrupt and a cancel carry their requester to the executor as the `caller`, and
+    /// the worker service's own work, which has no requester, sends none.
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn interrupt_and_cancel_requests_carry_exactly_their_requester() {
+        let executor = RejectingExecutor::default();
+        let interrupts = executor.interrupt_requests.clone();
+        let cancels = executor.cancel_requests.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        let requester = Caller::anonymous();
+        for sent in [Some(requester.clone()), None] {
+            client
+                .interrupt(
+                    &agent_id,
+                    false,
+                    EnvironmentId::new(),
+                    golem_common::model::AgentFingerprint(uuid::Uuid::new_v4()),
+                    sent.clone(),
+                    AuthCtx::system(),
+                )
+                .await
+                .unwrap();
+            client
+                .cancel_invocation(
+                    &agent_id,
+                    &golem_common::model::InvocationId(uuid::Uuid::new_v4()),
+                    EnvironmentId::new(),
+                    sent,
+                    AuthCtx::system(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let decoded = |caller: Option<golem_api_grpc::proto::golem::component::Caller>| {
+            caller.map(|caller| Caller::try_from(caller).expect("a decodable caller"))
+        };
+        let expected = vec![Some(requester), None];
+        assert_eq!(
+            interrupts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| decoded(request.caller.clone()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            cancels
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| decoded(request.caller.clone()))
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]
@@ -5735,6 +6204,121 @@ mod rejection_mapping_tests {
     }
 
     #[test]
+    async fn a_rejection_that_is_not_a_routing_miss_is_not_dispatched_again() {
+        // An executor that cannot read a resumed session's input streams rejects the resume with
+        // the storage failure. Another executor would read the same storage, so the caller must
+        // get that cause from the one dispatch instead of retrying.
+        let cause = WorkerExecutorError::oplog_failed(
+            AgentId::from_parts(7, 19),
+            "input terminal is unreadable",
+        );
+        let attempts = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            vec![Ok(InvocationResponse {
+                response: Some(invocation_response::Response::Rejected(
+                    InvocationRejected {
+                        reason: InvocationRejectionReason::Internal as i32,
+                        error: cause.to_string(),
+                        worker_error: Some(cause.clone().into()),
+                        ..Default::default()
+                    },
+                )),
+            })],
+        ])));
+        let executor = RejectingExecutor {
+            one_shot_responses: Some(attempts),
+            ..Default::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        let Some(invocation_request::Request::Start(start)) = session_start(&agent_id).request
+        else {
+            unreachable!()
+        };
+
+        let error = client
+            .invoke_agent_session_one_shot(&agent_id, start)
+            .await
+            .expect_err("the fake executor rejects the invocation");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the rejection must not be retried"
+        );
+        // An oplog failure crosses the wire as a runtime error with the failure's text.
+        let expected = cause.to_string();
+        assert!(
+            matches!(
+                &error,
+                WorkerServiceError::GolemError(WorkerExecutorError::Runtime { details })
+                    if *details == expected
+            ),
+            "the caller must get the rejection's cause, got {error:?}"
+        );
+    }
+
+    #[test]
+    async fn an_attachment_aborted_after_acceptance_keeps_its_cause_and_is_not_dispatched_again() {
+        // Once the executor accepted, a storage failure ends only the attachment. The caller
+        // gets the accepted invocation with the status's cause, and no completion is invented.
+        let owner = AgentId::from_parts(7, 19);
+        let invocation = golem_common::model::InvocationId(uuid::Uuid::from_u128(91));
+        let cause = WorkerExecutorError::oplog_failed(owner, "input terminal is unreadable");
+        let status: Status = cause.clone().into();
+        let details =
+            golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError::from(cause.clone());
+        let attempts = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            vec![
+                Ok(InvocationResponse {
+                    response: Some(invocation_response::Response::Accepted(
+                        InvocationAccepted {
+                            agent_id: Some(owner.into()),
+                            idempotency_key: Some(invocation.into()),
+                            component_revision: Some(3),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                Err(Status::with_details(
+                    status.code(),
+                    status.message(),
+                    prost::Message::encode_to_vec(&details).into(),
+                )),
+            ],
+        ])));
+        let executor = RejectingExecutor {
+            one_shot_responses: Some(attempts),
+            ..Default::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, target) = client_against(executor, 32 * 1024 * 1024).await;
+
+        let error = invoke_once(&client, target, EnvironmentId::new(), None)
+            .await
+            .expect_err("the attachment was aborted");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the abort must not be retried"
+        );
+        let WorkerServiceError::AcceptedInvocation { accepted, source } = error else {
+            panic!("the abort must keep the accepted identity, got {error:?}");
+        };
+        assert_eq!(accepted.id.id(), invocation);
+        // An oplog failure crosses the wire as a runtime error with the failure's text.
+        let expected = cause.to_string();
+        assert!(
+            matches!(
+                &*source,
+                WorkerServiceError::GolemError(WorkerExecutorError::Runtime { details })
+                    if *details == expected
+            ),
+            "the caller must get the status's cause, got {source:?}"
+        );
+    }
+
+    #[test]
     async fn session_input_reaches_only_the_executor_that_accepted() {
         // No input may precede acceptance, so the executor that turned the session away must have
         // seen the opening frame alone, and the caller's input must reach the one that accepted.
@@ -5975,14 +6559,15 @@ mod file_read_tests {
     }
 
     fn head(total_size: u64, offset: u64, length: u64) -> Result<Response, Status> {
-        frame(Frame::Header(
+        let mut header: golem_api_grpc::proto::golem::worker::FileReadHead =
             FileReadHead::File(FileReadMetadata {
                 total_size,
                 selection: FileReadExtent::Selected { offset, length },
                 modified_at: None,
             })
-            .into(),
-        ))
+            .into();
+        header.source = Some(FileReadSource::Live.into());
+        frame(Frame::Header(header))
     }
 
     #[test]
