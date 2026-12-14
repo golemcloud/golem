@@ -21,10 +21,12 @@ use golem_common::model::caller::{
 use golem_common::model::card::{PublicInvocationWalletPin, WalletVersionToken};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::invocation_context::TraceId;
-use golem_common::model::oplog::payload::HostResponseP3HttpClientSendResult;
 use golem_common::model::oplog::payload::types::{
     SerializableP3HttpClientSendResult, SerializableP3HttpRequestBodyFrame,
     SerializableResponseHeaders,
+};
+use golem_common::model::oplog::payload::{
+    HostRequestP3HttpClientRequestBodyFrame, HostResponseP3HttpClientSendResult,
 };
 use golem_common::model::oplog::public_oplog_entry::*;
 use golem_common::model::oplog::{
@@ -1317,7 +1319,8 @@ async fn aligned_by_entry_frames_and_ends_compare_by_payload_and_kind() {
     );
 }
 
-/// A frame of the request body of the send that started at `start`.
+/// A frame of the request body of the send that started at `start`, recorded as the worker
+/// records it.
 fn body_frame(
     index: u64,
     start: u64,
@@ -1327,7 +1330,9 @@ fn body_frame(
         timestamp: Timestamp::from(index * 1000),
         parent_start_index: at(start),
         kind: HostStreamKind::P3HttpRequestBody,
-        payload: frame.into_typed_schema_value().unwrap(),
+        payload: HostRequestP3HttpClientRequestBodyFrame { frame }
+            .into_typed_schema_value()
+            .unwrap(),
     });
     (at(index), entry)
 }

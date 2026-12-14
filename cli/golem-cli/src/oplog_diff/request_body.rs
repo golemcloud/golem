@@ -14,6 +14,7 @@
 
 //! The request body of an HTTP `send`, as the frames under its `Start` record it.
 
+use golem_common::model::oplog::payload::HostRequestP3HttpClientRequestBodyFrame;
 use golem_common::model::oplog::payload::types::SerializableP3HttpRequestBodyFrame;
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use serde::ser::SerializeStruct;
@@ -36,14 +37,15 @@ pub struct RequestBody {
 }
 
 impl RequestBody {
-    /// Adds the frame `payload`, the next frame of the body. A frame after the terminal frame
-    /// does not count.
+    /// Adds the frame `payload`, the next frame of the body, as the worker records it. A frame
+    /// after the terminal frame does not count.
     pub(crate) fn add(&mut self, payload: &TypedSchemaValue) {
         if self.complete {
             return;
         }
         use SerializableP3HttpRequestBodyFrame as F;
-        match F::from_value(payload.value()) {
+        let frame = HostRequestP3HttpClientRequestBodyFrame::from_value(payload.value());
+        match frame.map(|recorded| recorded.frame) {
             Ok(F::Data { offset, bytes }) if offset <= self.bytes.length => {
                 let covered = (self.bytes.length - offset) as usize;
                 if let Some(new) = bytes.get(covered..) {
@@ -150,8 +152,9 @@ impl RequestBody {
         let mut body = Self::default();
         body.bytes.update(bytes);
         if complete {
+            let frame = SerializableP3HttpRequestBodyFrame::End;
             body.add(
-                &SerializableP3HttpRequestBodyFrame::End
+                &HostRequestP3HttpClientRequestBodyFrame { frame }
                     .into_typed_schema_value()
                     .unwrap(),
             );
