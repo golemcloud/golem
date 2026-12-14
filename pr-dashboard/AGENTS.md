@@ -27,6 +27,10 @@ The live Golem 2 PR dashboard: a separate pnpm project outside the Cargo build, 
 - `/webhooks/github` and `/webhooks/linear` check signatures and only wake the sync loop for an
   early pass; the sync still reads everything from the APIs. The Linear webhook needs the
   deployment secret `LINEAR_WEBHOOK_SECRET`; `LINEAR_API_KEY` stays for reads.
+- `src/notify/Slack.ts` posts to the Slack incoming webhook in the deployment secret
+  `SLACK_WEBHOOK_URL` (`#golem-dev-pr`) when a PR's next step becomes "Ready to merge" after a
+  compute. The `notification` table records each message by PR and head commit, so a restart never
+  sends twice. Without the secret it sends nothing.
 - Run `pnpm format` after editing, then `pnpm lint` and `pnpm test`. Lint fails on unformatted code
   (dprint, width 100) and names its paths, because `oxlint .` runs out of memory.
 - Main validation runs `cargo make validate-pr-dashboard` (install, lint, test and build) in its

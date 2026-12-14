@@ -47,6 +47,11 @@ const Migrations = SqliteMigrator.layer({
     "0002_create_sessions": Effect.gen(function*() {
       const sql = yield* SqlClient.SqlClient
       yield* sql`CREATE TABLE session (id TEXT PRIMARY KEY, login TEXT NOT NULL, checked_at TEXT NOT NULL, expires_at TEXT NOT NULL)`
+    }),
+    // One row per Slack message sent, so a restart or refetch never sends the same message twice.
+    "0003_create_notifications": Effect.gen(function*() {
+      const sql = yield* SqlClient.SqlClient
+      yield* sql`CREATE TABLE notification (pr_key TEXT NOT NULL, head_oid TEXT NOT NULL, sent_at TEXT NOT NULL, PRIMARY KEY (pr_key, head_oid))`
     })
   })
 })
@@ -79,6 +84,20 @@ const snapshotQueries = (sql: SqlClient.SqlClient) => {
     )
   return { readSnapshot, writeSnapshot }
 }
+
+// Reads and writes of the notification table.
+const notificationQueries = (sql: SqlClient.SqlClient) => ({
+  notified: sql<{ pr_key: string; head_oid: string }>`SELECT pr_key, head_oid FROM notification`
+    .pipe(
+      Effect.map((rows): ReadonlySet<string> =>
+        new Set(rows.map((r) => `${r.pr_key}@${r.head_oid}`))
+      ),
+      Effect.mapError(fail)
+    ),
+  markNotified: (prKey: string, headOid: string, at: string) =>
+    sql`INSERT INTO notification (pr_key, head_oid, sent_at) VALUES (${prKey}, ${headOid}, ${at}) ON CONFLICT DO NOTHING`
+      .pipe(Effect.asVoid, Effect.mapError(fail))
+})
 
 // Reads and writes of the session table.
 const sessionQueries = (sql: SqlClient.SqlClient) => {
@@ -125,6 +144,9 @@ export class Store extends Context.Service<Store, {
   session(id: string): Effect.Effect<Session | null, StoreError>
   putSession(session: Session): Effect.Effect<void, StoreError>
   deleteSession(id: string): Effect.Effect<void, StoreError>
+  // Keys of the sent notifications, as "<PR key>@<head commit>".
+  readonly notified: Effect.Effect<ReadonlySet<string>, StoreError>
+  markNotified(prKey: string, headOid: string, at: string): Effect.Effect<void, StoreError>
 }>()("pr-dashboard/store/Store") {
   static readonly layer = Layer.effect(
     Store,
@@ -192,7 +214,8 @@ export class Store extends Context.Service<Store, {
         appCredentials: readSnapshot("github-app", AppCredentialsJson),
         putAppCredentials: (app) =>
           writeSnapshot("github-app", AppCredentialsJson, app, new Date().toISOString()),
-        ...sessions
+        ...sessions,
+        ...notificationQueries(sql)
       })
     })
   )

@@ -15,6 +15,7 @@ import { GitHubApp } from "./auth/GitHubApp.ts"
 import { Sessions } from "./auth/Session.ts"
 import { AppConfig } from "./domain/Config.ts"
 import { Dashboard } from "./domain/Dashboard.ts"
+import { Notifier } from "./notify/Slack.ts"
 import { AuthRoutes, signInPage } from "./routes/Auth.ts"
 import { WebhookRoutes } from "./routes/Webhooks.ts"
 import { GitHub } from "./sources/GitHub.ts"
@@ -122,7 +123,7 @@ const Services = Layer.mergeAll(GitHubApp.layer, Wakeups.layer, AppConfigLive).p
 
 const SyncLive = Sync.loop.pipe(
   Layer.provide(Sync.layer),
-  Layer.provide([GitHub.layer, Linear.layer, Planning.layer])
+  Layer.provide([GitHub.layer, Linear.layer, Planning.layer, Notifier.layer])
 )
 
 const Main = Layer.unwrap(

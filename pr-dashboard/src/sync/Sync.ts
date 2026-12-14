@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import { compute } from "../compute/Compute.ts"
 import type { AppConfig } from "../domain/Config.ts"
 import type { Dashboard } from "../domain/Dashboard.ts"
+import { Notifier } from "../notify/Slack.ts"
 import { GitHub, type OpenPr } from "../sources/GitHub.ts"
 import { Linear } from "../sources/Linear.ts"
 import { Planning } from "../sources/Planning.ts"
@@ -27,6 +28,17 @@ const stable = (value: unknown): string => {
   )
   return `{${entries.join(",")}}`
 }
+
+// When each source was last read, for the page header.
+const sourcesOf = (synced: Record<string, string>) => ({
+  github: synced.github ?? null,
+  linear: synced.linear ?? null,
+  planning: synced.planning ?? null
+})
+
+// The first 16 hex digits of the SHA-256 of the stable JSON of every compute input.
+const hashInputs = (inputs: unknown) =>
+  createHash("sha256").update(stable(inputs)).digest("hex").slice(0, 16)
 
 const LINEAR_EVERY_MS = 60 * 60 * 1000
 const PLANNING_EVERY_MS = 6 * 60 * 60 * 1000
@@ -56,6 +68,7 @@ export class Sync extends Context.Service<Sync, {
       const planning = yield* Planning
       const store = yield* Store
       const wakeups = yield* Wakeups
+      const notifier = yield* Notifier
       const toError = (cause: { readonly reason: string; readonly _tag: string }) =>
         new SyncError({ reason: `${cause._tag}: ${cause.reason}` })
       const now = () => new Date().toISOString()
@@ -100,19 +113,14 @@ export class Sync extends Context.Service<Sync, {
       const run = Effect.gen(function*() {
         yield* syncGitHub
         yield* refreshSources
-        const prs = (yield* store.prs).map((p) => p.source)
+        const stored = yield* store.prs
+        const prs = stored.map((p) => p.source)
         const issues = (yield* store.linear) ?? {}
         const schedule = yield* store.schedule
         if (schedule === null) return yield* new SyncError({ reason: "no schedule stored" })
-        const inputHash = createHash("sha256").update(stable({ config, prs, issues, schedule }))
-          .digest("hex").slice(0, 16)
+        const inputHash = hashInputs({ config, prs, issues, schedule })
         const previous = yield* store.dashboard
-        const after = yield* store.synced
-        const sources = {
-          github: after.github ?? null,
-          linear: after.linear ?? null,
-          planning: after.planning ?? null
-        }
+        const sources = sourcesOf(yield* store.synced)
         // Equal inputs give the same dashboard, so only the source times change.
         if (previous !== null && previous.inputHash === inputHash) {
           const kept = { ...previous, sources }
@@ -130,6 +138,7 @@ export class Sync extends Context.Service<Sync, {
         })
         yield* store.putDashboard(dashboard)
         yield* Effect.logInfo("computed dashboard", { rows: dashboard.rows.length, inputHash })
+        yield* notifier.notify(previous, dashboard, new Map(stored.map((p) => [p.key, p.headOid])))
         return dashboard
       }).pipe(Effect.mapError(toError), Effect.withSpan("Sync.run"))
 
