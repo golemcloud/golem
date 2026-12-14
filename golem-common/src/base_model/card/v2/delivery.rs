@@ -282,7 +282,11 @@ impl DeliveredCards {
         }
     }
 
-    fn insert(&mut self, delivery: Delivery) {
+    /// The one entry point for the fold and the decoder. It rounds the expiry down to a whole
+    /// millisecond, so the binary and JSON snapshots keep it exactly, also for a delivery that
+    /// was decoded on its own.
+    fn insert(&mut self, mut delivery: Delivery) {
+        delivery.expires_at = delivery.expires_at.map(floor_millis);
         let card_id = delivery.card_id.clone();
         let sequence = match self.deliveries.remove(&card_id) {
             Some((sequence, replaced)) => {

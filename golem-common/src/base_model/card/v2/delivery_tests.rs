@@ -522,4 +522,26 @@ fn a_decoded_set_refuses_deliveries_that_its_fold_never_adds() {
     assert!(serde_json::from_value::<DeliveredCards>(duplicate).is_err());
 
     assert_eq!(serde_json::from_value::<DeliveredCards>(json).unwrap(), set);
+
+    // A decoded expiry that is not a whole millisecond is rounded down, so the decoded set and
+    // its binary copy prune alike.
+    let ending = card(
+        11,
+        vec![Bound::Time("1969-12-31T23:59:59.998Z".parse().unwrap())],
+        None,
+    );
+    let set = DeliveredCards::fold(a.clone(), [delivered(&ending, &a, DeliveryVia::Input)]);
+    let mut fractional = serde_json::to_value(&set).unwrap();
+    fractional["deliveries"][0]["expires_at"] = "1969-12-31T23:59:59.998100Z".into();
+    let decoded: DeliveredCards = serde_json::from_value(fractional).unwrap();
+    let from_binary: DeliveredCards =
+        desert_rust::deserialize(&desert_rust::serialize_to_byte_vec(&decoded).unwrap()).unwrap();
+    assert_eq!(decoded, set);
+    assert_eq!(from_binary, set);
+    for mut copy in [decoded, from_binary] {
+        copy.apply(DeliveryEvent::Snapshot {
+            at: "1969-12-31T23:59:59.999Z".parse().unwrap(),
+        });
+        assert!(!copy.contains(&ending.id));
+    }
 }
