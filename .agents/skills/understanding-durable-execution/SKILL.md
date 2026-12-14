@@ -1844,7 +1844,9 @@ ahead: its stop takes the lock after the publish, and every stop for a suspensio
 during instantiation, rechecks the resume after it (`restart_if_resumed_since`) and starts the
 agent again; or the start waits for the stop and starts the unloaded agent. A management resume
 runs its start in its own task (`Worker::start_for_resume`), so a request dropped during the
-commit still publishes and starts or wakes the agent.
+commit still publishes and starts or wakes the agent. A record that the commit stored but whose
+status report failed also takes its effect; the start returns the report error after it, as a
+simulated crash does.
 
 ### Resharding, revocation and the oplog epoch fence
 

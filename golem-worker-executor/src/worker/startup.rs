@@ -117,10 +117,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     Some(requester) => Some(OplogEntry::resume_requested(Box::new(requester))),
                     None => None,
                 };
-                if let Some(entry) = entry {
-                    this.add_and_commit_oplog_internal(unloaded.lifecycle(), entry, None)
-                        .await?;
-                }
+                let unreported = match entry {
+                    Some(entry) => {
+                        this.commit_resume_record(unloaded.lifecycle(), entry)
+                            .await?
+                    }
+                    None => None,
+                };
                 this.publish_resume(resumed_at).await;
                 let start_attempt = this.startup_attempt.begin(start_attempt);
                 this.mark_as_loading(start_attempt);
@@ -131,39 +134,43 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     oom_retry_count,
                     start_attempt,
                 ));
-                Ok(Some(start_attempt))
+                unreported.map_or(Ok(Some(start_attempt)), Err)
             }
             LifecycleTransition::CleanupFailed(error) => Err(error.clone()),
             LifecycleTransition::WaitingForPermit(waiting) => {
                 let start_attempt = waiting.start_attempt();
-                if let Some(requester) = requester {
-                    this.add_and_commit_oplog_internal(
-                        &instance_guard,
-                        OplogEntry::resume_requested(Box::new(requester)),
-                        None,
-                    )
-                    .await?;
-                }
+                let unreported = match requester {
+                    Some(requester) => {
+                        this.commit_resume_record(
+                            &instance_guard,
+                            OplogEntry::resume_requested(Box::new(requester)),
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
                 this.publish_resume(resumed_at).await;
-                Ok(Some(start_attempt))
+                unreported.map_or(Ok(Some(start_attempt)), Err)
             }
             LifecycleTransition::Running(running) => {
                 let sender = running.sender.clone();
                 // A start that already failed refuses the resume, so it is read before the record.
                 let current = this.startup_attempt.current();
-                if let (Ok(_), Some(requester)) = (&current, requester) {
-                    this.add_and_commit_oplog_internal(
-                        &instance_guard,
-                        OplogEntry::resume_requested(Box::new(requester)),
-                        None,
-                    )
-                    .await?;
-                }
+                let unreported = match (&current, requester) {
+                    (Ok(_), Some(requester)) => {
+                        this.commit_resume_record(
+                            &instance_guard,
+                            OplogEntry::resume_requested(Box::new(requester)),
+                        )
+                        .await?
+                    }
+                    _ => None,
+                };
                 if current.is_ok() {
                     this.publish_resume(resumed_at).await;
                 }
                 sender.send(WorkerCommand::WorkAvailable).unwrap();
-                current
+                unreported.map_or(current, Err)
             }
             LifecycleTransition::Deleting => Err(WorkerExecutorError::invalid_request(
                 "Worker is being deleted",
@@ -175,6 +182,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 Err(WorkerExecutorError::runtime("Worker is stopping"))
             }
         }
+    }
+    /// Commits the `Resumed` or `ResumeRequested` of a resume. A record that the commit stored
+    /// but whose status report failed is returned as `Ok(Some(error))`: the start still takes its
+    /// effect, and returns the error after it, as a simulated crash does.
+    async fn commit_resume_record(
+        &self,
+        lifecycle: &WorkerLifecycle,
+        entry: OplogEntry,
+    ) -> Result<Option<WorkerExecutorError>, WorkerExecutorError> {
+        Ok(
+            match self.add_and_commit_stored(lifecycle, entry, None).await? {
+                super::state_actor::StoredAppend::Reported(_) => None,
+                super::state_actor::StoredAppend::Unreported(unreadable) => {
+                    Some(OplogError::Unreadable(unreadable).into())
+                }
+            },
+        )
     }
     /// Whether a start of the agent after `requested_at` supersedes the suspension requested
     /// then, so that the agent goes on instead of stopping.

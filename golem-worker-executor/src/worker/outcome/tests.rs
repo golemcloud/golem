@@ -1537,6 +1537,45 @@ async fn a_suspension_decided_while_a_resume_commits_its_record_goes_ahead() {
     resident.stop().await;
 }
 
+/// A management resume whose `ResumeRequested` the commit stored, but whose status after the
+/// commit did not read, still takes its effect: it supersedes a suspension requested before it
+/// and wakes the running loop. It then returns the read error.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_resume_whose_stored_record_is_not_reported_still_takes_effect() {
+    use crate::storage::indexed::IndexedStorageError;
+
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let mut commands = resident.install_running().await;
+    let requester = crate::test_callers::sample_caller();
+    let tail = resident.oplog.current_oplog_index().await;
+    let suspended_at = suspension_requested_now();
+    resident
+        .indexed
+        .set_read_error(Some(IndexedStorageError::Transient(
+            "resume report unavailable".into(),
+        )));
+    let resume = Worker::start_if_needed_by(worker.clone(), 0, None, Some(requester.clone())).await;
+    resident.indexed.set_read_error(None);
+    assert!(
+        matches!(&resume, Err(WorkerExecutorError::RecoveryRequired { .. })),
+        "{resume:?}"
+    );
+    assert!(worker.resumed_since(suspended_at).await);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(WorkerCommand::WorkAvailable)
+    ));
+    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
+    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
+        "{recorded:?}"
+    );
+    resident.stop().await;
+}
+
 /// A management resume whose request is dropped while it commits its `ResumeRequested` still
 /// completes: the stored record gets its effect, so the resume supersedes a suspension requested
 /// before it and wakes the running loop.
