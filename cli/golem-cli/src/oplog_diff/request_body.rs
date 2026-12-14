@@ -14,63 +14,178 @@
 
 //! The request body of an HTTP `send`, as the frames under its `Start` record it.
 
+use crate::timeline::PageStart;
 use golem_common::model::oplog::payload::HostRequestP3HttpClientRequestBodyFrame;
 use golem_common::model::oplog::payload::types::SerializableP3HttpRequestBodyFrame;
+use golem_common::model::oplog::{OplogCursor, OplogIndex};
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
-/// The request body of a send: the SHA-256 of its bytes, merged from its `Data` frames by offset,
-/// and a SHA-256 chain over its other frames, the trailers and the terminal frame. Two bodies
-/// with the same bytes and the same other frames are equal, however the worker cut the bytes
-/// into frames. A restart that resumed the recording at an offset that an earlier frame covered
-/// adds only the bytes after the covered part, as the guest produces the same bytes again.
+/// The most data frames that a body holds while it waits for the bytes before them. The worker
+/// records at most four frames of a body at a time, so the frames of one recording need at most
+/// three; the rest leaves room for frames that a restart recorded again.
+const MAX_HELD: usize = 16;
+
+/// The request body of a send, from the frames under its `Start` before its `End`: the SHA-256
+/// of its bytes, merged from its `Data` frames by offset, its first trailers and its terminal
+/// frame, `End` or `Error`. The worker records the frames by concurrent appends, so the oplog
+/// can hold them in another order than their offsets, and the terminal frame before the last
+/// data. A data frame after the covered bytes waits until the bytes before it come. Two bodies
+/// with the same bytes, trailers and terminal frame are equal, however the worker cut the bytes
+/// into frames and in whatever order it recorded them. A restart that resumed the recording at
+/// an offset that an earlier frame covered adds only the bytes after the covered part, as the
+/// guest produces the same bytes again.
+///
+/// The diff compares a body only where the oplog shows that it is complete
+/// ([`RequestBody::finish`]); otherwise the output marks it as not compared.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RequestBody {
     bytes: Sha256Stream,
-    /// The chain over the frames that are not `Data` at the end of the covered bytes, in frame
-    /// order.
+    /// The data frames after the covered bytes, until the bytes before them come.
+    held: Vec<HeldFrame>,
+    /// The SHA-256 of the payload of the first trailers frame.
     trailers: Option<[u8; 32]>,
-    /// Whether the body has its terminal frame, `End` or `Error`.
-    complete: bool,
+    terminal: Option<Terminal>,
+    /// The frames do not show the body: a frame that the diff cannot read, more than
+    /// [`MAX_HELD`] held frames, or a held frame that a later page did not find again.
+    lost: bool,
+    /// Whether the diff compares the body.
+    compared: bool,
+}
+
+/// A data frame after the covered bytes of a body.
+#[derive(Debug, Clone, PartialEq)]
+struct HeldFrame {
+    offset: u64,
+    /// Where a page that reads the frame again starts: the index of the frame, with the
+    /// component revision there when the diff knows it.
+    at: PageStart,
+    /// The bytes of the frame, or `None` after a cursor until a page reads the frame again.
+    bytes: Option<Vec<u8>>,
+}
+
+/// The terminal frame of a body: an `Error` holds the SHA-256 of its payload.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Terminal {
+    End,
+    Error([u8; 32]),
 }
 
 impl RequestBody {
-    /// Adds the frame `payload`, the next frame of the body, as the worker records it. A frame
-    /// after the terminal frame does not count.
-    pub(crate) fn add(&mut self, payload: &TypedSchemaValue) {
-        if self.complete {
+    /// Adds the frame at `index` with `payload`, a frame of the body, as the worker records it.
+    /// The first trailers count, and an `Error` counts over an `End`, as for the worker.
+    pub(crate) fn add(&mut self, index: OplogIndex, payload: &TypedSchemaValue) {
+        if self.lost {
             return;
         }
         use SerializableP3HttpRequestBodyFrame as F;
         let frame = HostRequestP3HttpClientRequestBodyFrame::from_value(payload.value());
         match frame.map(|recorded| recorded.frame) {
-            Ok(F::Data { offset, bytes }) if offset <= self.bytes.length => {
-                let covered = (self.bytes.length - offset) as usize;
-                if let Some(new) = bytes.get(covered..) {
-                    self.bytes.update(new);
-                }
+            Ok(F::Data { offset, bytes }) => {
+                self.held.push(HeldFrame {
+                    offset,
+                    at: PageStart::From(index),
+                    bytes: Some(bytes),
+                });
+                self.release();
             }
-            Ok(F::End | F::Error(_)) => {
-                self.chain(payload);
-                self.complete = true;
+            Ok(F::Trailers(_)) => {
+                self.trailers.get_or_insert_with(|| digest(payload));
             }
-            _ => self.chain(payload),
+            Ok(F::End) => {
+                self.terminal.get_or_insert(Terminal::End);
+            }
+            Ok(F::Error(_)) => self.terminal = Some(Terminal::Error(digest(payload))),
+            Err(_) => self.lose(),
         }
     }
 
-    fn chain(&mut self, payload: &TypedSchemaValue) {
-        let value = super::with_sorted_maps(payload.clone());
-        let mut hash = Sha256::new();
-        hash.update(self.trailers.unwrap_or_default());
-        hash.update(serde_json::to_vec(value.value()).unwrap_or_default());
-        self.trailers = Some(hash.finalize().into());
+    /// Hashes the held frames that the covered bytes reach, in the order of their offsets.
+    fn release(&mut self) {
+        self.held.sort_by_key(|frame| frame.offset);
+        while let Some(frame) = self.held.first()
+            && frame.offset <= self.bytes.length
+        {
+            let frame = self.held.remove(0);
+            let Some(bytes) = frame.bytes else {
+                return self.lose();
+            };
+            let covered = (self.bytes.length - frame.offset) as usize;
+            if let Some(new) = bytes.get(covered..) {
+                self.bytes.update(new);
+            }
+        }
+        if self.held.len() > MAX_HELD {
+            self.lose();
+        }
     }
 
-    /// Whether the body has its terminal frame.
-    pub(crate) fn complete(&self) -> bool {
-        self.complete
+    fn lose(&mut self) {
+        *self = Self {
+            lost: true,
+            ..Self::default()
+        };
+    }
+
+    /// Ends the body at the end of its send, whose result has `recording_complete_at_end` set
+    /// to `complete_at_end`. The oplog shows the body complete when the flag is true, so that
+    /// every frame lies before the `End`, and those frames hold the terminal frame and every
+    /// byte up to the last. Only then does the diff compare the body.
+    pub(crate) fn finish(&mut self, complete_at_end: Option<bool>) {
+        self.compared = complete_at_end == Some(true)
+            && !self.lost
+            && self.held.is_empty()
+            && self.terminal.is_some();
+        if !self.compared {
+            self.lose();
+        }
+    }
+
+    /// Whether the diff compares the body.
+    pub(crate) fn compared(&self) -> bool {
+        self.compared
+    }
+
+    /// Sets where a page reads each held frame again, from `starts`, the starts of the entries
+    /// that the diff read, so that the worker does not scan the oplog before a frame for its
+    /// component revision.
+    pub(crate) fn locate(&mut self, starts: &HashMap<OplogIndex, PageStart>) {
+        for frame in &mut self.held {
+            if let PageStart::From(index) = frame.at
+                && let Some(start) = starts.get(&index)
+            {
+                frame.at = start.clone();
+            }
+        }
+    }
+
+    /// Where a page reads again each held frame that a cursor left without its bytes.
+    pub(crate) fn unread(&self) -> Vec<PageStart> {
+        self.held
+            .iter()
+            .filter(|frame| frame.bytes.is_none())
+            .map(|frame| frame.at.clone())
+            .collect()
+    }
+
+    /// Puts back the bytes of the held frame at `at` from `payload`, the payload of the frame of
+    /// this body that a page read there, or `None` when the page read no such frame.
+    pub(crate) fn read_again(&mut self, at: &PageStart, payload: Option<&TypedSchemaValue>) {
+        let frame = payload.and_then(|payload| {
+            HostRequestP3HttpClientRequestBodyFrame::from_value(payload.value()).ok()
+        });
+        match (self.held.iter_mut().find(|held| &held.at == at), frame) {
+            (
+                Some(held),
+                Some(HostRequestP3HttpClientRequestBodyFrame {
+                    frame: SerializableP3HttpRequestBodyFrame::Data { offset, bytes },
+                }),
+            ) if offset == held.offset => held.bytes = Some(bytes),
+            _ => self.lose(),
+        }
     }
 
     /// The length of the body in bytes.
@@ -83,11 +198,37 @@ impl RequestBody {
         self.bytes.finalize()
     }
 
-    /// The body as a part of a diff cursor: `<length>-<state>-<tail>-<trailers>-<complete>`.
-    /// The state of the digest, the bytes after its last full block and the chain over the
-    /// trailers are hexadecimal, `n` stands for no trailers, and `c` or `o` for a body that has
-    /// or has not its terminal frame.
+    /// The SHA-256 of the trailers and the terminal frame of the body.
+    fn trailers_sha256(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        match &self.trailers {
+            Some(trailers) => {
+                hash.update([1]);
+                hash.update(trailers);
+            }
+            None => hash.update([0]),
+        }
+        match &self.terminal {
+            Some(Terminal::End) => hash.update([1]),
+            Some(Terminal::Error(error)) => {
+                hash.update([2]);
+                hash.update(error);
+            }
+            None => hash.update([0]),
+        }
+        hash.finalize().into()
+    }
+
+    /// The body as a part of a diff cursor: `x` for a lost body, and otherwise
+    /// `<length>-<state>-<tail>-<trailers>-<terminal>-<held>`. The state of the digest, the bytes
+    /// after its last full block and the digest of the trailers are hexadecimal, and `n` stands
+    /// for no trailers, no terminal frame or no held frame. The terminal frame is `e` for `End`
+    /// and `f<digest>` for `Error`. The held frames are `<offset>@<index>`, with `r<revision>`
+    /// when the component revision at the frame is known, separated by `,`.
     pub(crate) fn to_cursor(&self) -> String {
+        if self.lost {
+            return "x".to_string();
+        }
         let state = self
             .bytes
             .state
@@ -97,18 +238,47 @@ impl RequestBody {
         let trailers = self
             .trailers
             .as_ref()
-            .map_or("n".to_string(), |chain| hex(chain));
-        let complete = if self.complete { "c" } else { "o" };
+            .map_or("n".to_string(), |trailers| hex(trailers));
+        let terminal = match &self.terminal {
+            None => "n".to_string(),
+            Some(Terminal::End) => "e".to_string(),
+            Some(Terminal::Error(error)) => format!("f{}", hex(error)),
+        };
+        let held = self
+            .held
+            .iter()
+            .map(|frame| match &frame.at {
+                PageStart::Cursor(cursor) => format!(
+                    "{}@{}r{}",
+                    frame.offset, cursor.next_oplog_index, cursor.current_component_revision
+                ),
+                PageStart::From(index) => format!("{}@{index}", frame.offset),
+                PageStart::RetainedStart => unreachable!("a held frame has an index"),
+            })
+            .collect::<Vec<_>>();
+        let held = if held.is_empty() {
+            "n".to_string()
+        } else {
+            held.join(",")
+        };
         format!(
-            "{}-{state}-{}-{trailers}-{complete}",
+            "{}-{state}-{}-{trailers}-{terminal}-{held}",
             self.bytes.length,
             hex(&self.bytes.tail)
         )
     }
 
-    /// The body that [`RequestBody::to_cursor`] wrote, or `None` when `value` is not one.
+    /// The body that [`RequestBody::to_cursor`] wrote, or `None` when `value` is not one. Its
+    /// held frames have no bytes until a page reads them again.
     pub(crate) fn from_cursor(value: &str) -> Option<Self> {
-        let [length, state, tail, trailers, complete] = value.split('-').collect::<Vec<_>>()[..]
+        if value == "x" {
+            return Some(Self {
+                lost: true,
+                ..Self::default()
+            });
+        }
+        let [length, state, tail, trailers, terminal, held] =
+            value.split('-').collect::<Vec<_>>()[..]
         else {
             return None;
         };
@@ -127,12 +297,36 @@ impl RequestBody {
         }
         let trailers = match trailers {
             "n" => None,
-            chain => Some(<[u8; 32]>::try_from(unhex(chain)?).ok()?),
+            trailers => Some(<[u8; 32]>::try_from(unhex(trailers)?).ok()?),
         };
-        let complete = match complete {
-            "c" => true,
-            "o" => false,
-            _ => return None,
+        let terminal = match terminal {
+            "n" => None,
+            "e" => Some(Terminal::End),
+            error => Some(Terminal::Error(
+                <[u8; 32]>::try_from(unhex(error.strip_prefix('f')?)?).ok()?,
+            )),
+        };
+        let held = match held {
+            "n" => Vec::new(),
+            held => held
+                .split(',')
+                .map(|frame| {
+                    let (offset, at) = frame.split_once('@')?;
+                    let at = match at.split_once('r') {
+                        Some((index, revision)) => PageStart::Cursor(OplogCursor {
+                            next_oplog_index: index.parse().ok()?,
+                            current_component_revision: revision.parse().ok()?,
+                            query_hash: String::new(),
+                        }),
+                        None => PageStart::From(OplogIndex::from_u64(at.parse().ok()?)),
+                    };
+                    Some(HeldFrame {
+                        offset: offset.parse().ok()?,
+                        at,
+                        bytes: None,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
         };
         Some(Self {
             bytes: Sha256Stream {
@@ -140,41 +334,62 @@ impl RequestBody {
                 tail,
                 length,
             },
+            held,
             trailers,
-            complete,
+            terminal,
+            lost: false,
+            compared: false,
         })
     }
 
-    /// The body of `bytes`, with its terminal frame `End` when `complete`.
+    /// The body of `bytes` as the frames before the `End` of a send record it, with its terminal
+    /// frame `End` when `complete`, and compared when the frames show it complete.
     #[cfg(test)]
     pub(crate) fn of(bytes: &[u8], complete: bool) -> Self {
-        use golem_common::schema::IntoTypedSchemaValue;
         let mut body = Self::default();
         body.bytes.update(bytes);
         if complete {
-            let frame = SerializableP3HttpRequestBodyFrame::End;
-            body.add(
-                &HostRequestP3HttpClientRequestBodyFrame { frame }
-                    .into_typed_schema_value()
-                    .unwrap(),
-            );
+            body.terminal = Some(Terminal::End);
         }
+        body.finish(Some(true));
+        body
+    }
+
+    /// A body whose recording is still open, with `bytes`, and a data frame at `offset` held
+    /// from the frame at `at`, as a cursor reads it back.
+    #[cfg(test)]
+    pub(crate) fn open(bytes: &[u8], offset: u64, at: PageStart) -> Self {
+        let mut body = Self::default();
+        body.bytes.update(bytes);
+        body.held.push(HeldFrame {
+            offset,
+            at,
+            bytes: None,
+        });
         body
     }
 }
 
 impl Serialize for RequestBody {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut body = serializer.serialize_struct("RequestBody", 3)?;
+        if !self.compared {
+            let mut body = serializer.serialize_struct("RequestBody", 1)?;
+            body.serialize_field("compared", &false)?;
+            return body.end();
+        }
+        let mut body = serializer.serialize_struct("RequestBody", 4)?;
+        body.serialize_field("compared", &true)?;
         body.serialize_field("length", &self.length())?;
         body.serialize_field("sha256", &hex(&self.sha256()))?;
-        if let Some(trailers) = &self.trailers {
-            body.serialize_field("trailersSha256", &hex(trailers))?;
-        } else {
-            body.skip_field("trailersSha256")?;
-        }
+        body.serialize_field("trailersSha256", &hex(&self.trailers_sha256()))?;
         body.end()
     }
+}
+
+/// The SHA-256 of the JSON of `payload`, with the entries of each map in the order of their keys.
+fn digest(payload: &TypedSchemaValue) -> [u8; 32] {
+    let value = super::with_sorted_maps(payload.clone());
+    Sha256::digest(serde_json::to_vec(value.value()).unwrap_or_default()).into()
 }
 
 fn hex(bytes: &[u8]) -> String {

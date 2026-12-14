@@ -835,8 +835,15 @@ fn a_cursor_reads_back_as_itself() {
             }),
             scanned: Some(cursor_at(205)),
             progress: CallProgress {
-                end: Some(at(150)),
-                body: Some(RequestBody::of(&[7; 100], false)),
+                body: Some(Box::new(RequestBody::open(
+                    &[7; 100],
+                    120,
+                    PageStart::Cursor(OplogCursor {
+                        next_oplog_index: 150,
+                        current_component_revision: 2,
+                        query_hash: String::new(),
+                    }),
+                ))),
             },
             end: None,
         },
@@ -860,8 +867,7 @@ fn a_cursor_reads_back_as_itself() {
             start: PageStart::RetainedStart,
             scanned: Some(cursor_at(3)),
             progress: CallProgress {
-                end: None,
-                body: Some(RequestBody::of(b"", true)),
+                body: Some(Box::new(RequestBody::open(b"", 3, PageStart::From(at(2))))),
             },
             end: None,
         },
@@ -869,14 +875,14 @@ fn a_cursor_reads_back_as_itself() {
 
     let progress = cursor.to_string();
     assert!(
-        progress.starts_with("call.41.40.c101-2-.c205-0-~150~100-")
-            && progress.ends_with("-n-o.n.f7.n.9"),
+        progress.starts_with("call.41.40.c101-2-.c205-0-~100-")
+            && progress.ends_with(&format!("-{}-n-n-120@150r2.n.f7.n.9", "07".repeat(36))),
         "{progress}"
     );
     let seeking_progress = seeking.to_string();
     assert!(
-        seeking_progress.starts_with("call.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~n~0-")
-            && seeking_progress.ends_with("-c.n"),
+        seeking_progress.starts_with("call.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~0-")
+            && seeking_progress.ends_with("--n-n-3@2.n"),
         "{seeking_progress}"
     );
     for cursor in [cursor, seeking] {
@@ -897,7 +903,7 @@ fn a_cursor_reads_back_as_itself() {
         "call.1.1.r.c3-0-~n~0-00-zz-n-c.n.r.n.n",
         "call.1.1.r.c3-0-~n~n~n.n.r.n.n",
         // Aligned by entry, the diff never looks ahead for the end of a call.
-        "entry.0.0.c1-0-.c3-0-~2~n.n.r.n.n",
+        "entry.0.0.c1-0-.c3-0-~x.n.r.n.n",
         "entry.0.0.c1-0-.c3-0-.n.r.n.n",
     ] {
         assert!(DiffCursor::from_str(invalid).is_err(), "{invalid}");
@@ -1094,8 +1100,10 @@ async fn follow_aligned(
         between(pages.len(), oplogs);
         match next {
             Some(next) => {
-                assert_eq!(DiffCursor::from_str(&next.to_string()), Ok(next.clone()));
-                cursor = Some(next);
+                // The next page goes on from the text of the cursor, as the command does.
+                let parsed = DiffCursor::from_str(&next.to_string()).unwrap();
+                assert_eq!(parsed.to_string(), next.to_string());
+                cursor = Some(parsed);
             }
             None => return Ok(pages),
         }
@@ -1369,34 +1377,24 @@ fn send_end(index: u64, start: u64, complete: bool) -> (OplogIndex, PublicOplogE
     (index, entry)
 }
 
-/// A run that sends a `POST` with `body` in two frames, whose recording ends after the `End`
-/// of the send and after `gap` other entries, then has one more item.
+/// A run that sends a `POST` with `body` in two frames and its terminal frame, each after `gap`
+/// other entries, all before the `End` of the send, then has one more item: `3 * gap + 2` items.
 fn post(body: &str, gap: usize) -> Vec<(OplogIndex, PublicOplogEntry)> {
-    let send = "http::client::send";
     let (first, second) = body.split_at(body.len() / 2);
-    let mut run = vec![
-        start(1, send, "POST", None),
-        body_frame(2, 1, data(0, first)),
-        send_end(3, 1, false),
+    let frames = vec![
+        data(0, first),
+        data(first.len() as u64, second),
+        SerializableP3HttpRequestBodyFrame::End,
     ];
-    for _ in 0..gap {
-        let index = run.len() as u64 + 1;
-        run.push((at(index), item(0xb, "other")));
-    }
-    let index = run.len() as u64 + 1;
-    run.extend([
-        body_frame(index, 1, data(first.len() as u64, second)),
-        body_frame(index + 1, 1, SerializableP3HttpRequestBodyFrame::End),
-        (at(index + 2), item(0xa, "after")),
-    ]);
-    run
+    recorded_send(frames, vec![], gap, true)
 }
 
 /// A page large enough to hold every entry of a test oplog.
 const ONE_PAGE: u64 = 64;
 
-/// Aligned by call, the item of a send holds the request body of its frames, also of the frames
-/// after its `End`, and two sends whose bodies have the same length but other bytes differ in it.
+/// Aligned by call, the item of a send holds the request body of its frames, also of frames with
+/// other entries between them, and two sends whose bodies have the same length but other bytes
+/// differ in it.
 /// The output shows the length of the body and its SHA-256, not its bytes.
 #[test]
 async fn aligned_by_call_a_send_compares_its_whole_request_body() {
@@ -1409,7 +1407,7 @@ async fn aligned_by_call_a_send_compares_its_whole_request_body() {
         )
         .await;
 
-        assert_eq!((common, pairs.len()), (0, gap + 2), "gap {gap}");
+        assert_eq!((common, pairs.len()), (0, 3 * gap + 2), "gap {gap}");
         let (a, b) = (pairs[0].a.as_ref().unwrap(), pairs[0].b.as_ref().unwrap());
         assert_eq!((a.kind.as_str(), b.kind.as_str()), ("End", "End"));
         assert_eq!((&a.request, &a.result), (&b.request, &b.result));
@@ -1429,13 +1427,14 @@ async fn aligned_by_call_a_send_compares_its_whole_request_body() {
             [ONE_PAGE],
         )
         .await;
-        assert_eq!((common, pairs), (gap as u64 + 2, vec![]), "gap {gap}");
+        assert_eq!((common, pairs), (3 * gap as u64 + 2, vec![]), "gap {gap}");
     }
 }
 
 /// The request body of a send merges its frames by offset: a recording that a restart resumed
 /// at an offset that an earlier frame covered gives the body that one recording gives. The
-/// trailers and the terminal frame count too.
+/// trailers and the terminal frame count too. A body without its terminal frame is not
+/// compared.
 #[test]
 async fn the_request_body_of_a_send_merges_its_frames_by_offset() {
     let send = "http::client::send";
@@ -1463,15 +1462,18 @@ async fn the_request_body_of_a_send_merges_its_frames_by_offset() {
         paged_at(DiffAlignment::Call, &once, &resumed, [ONE_PAGE]).await,
         (DiffAlignment::Call, 1, vec![])
     );
-    for (name, other) in [("trailers", &trailers), ("no terminal frame", &unfinished)] {
-        let (_, common, pairs) = paged_at(DiffAlignment::Call, &once, other, [ONE_PAGE]).await;
-        assert_eq!((common, pairs.len()), (0, 1), "{name}");
-    }
+    let (_, common, pairs) = paged_at(DiffAlignment::Call, &once, &trailers, [ONE_PAGE]).await;
+    assert_eq!((common, pairs.len()), (0, 1), "trailers");
+    assert_eq!(
+        paged_at(DiffAlignment::Call, &once, &unfinished, [ONE_PAGE]).await,
+        (DiffAlignment::Call, 1, vec![]),
+        "no terminal frame"
+    );
 }
 
 /// The request body of a send crosses diff pages: at every page size, the diff gives what one
-/// page gives, also when the `End` of the send and frames of its body lie on earlier pages than
-/// its terminal frame, and the next page looks on after them.
+/// page gives, also when frames of its body lie on earlier pages than its `End`, and the next
+/// page looks on after them.
 #[test]
 async fn a_request_body_crosses_diff_pages() {
     for gap in [0, 9] {
@@ -1508,7 +1510,7 @@ async fn a_request_body_crosses_diff_pages() {
     // count once.
     let with_trailers = |gap: usize| {
         let mut run = post("abcd", gap);
-        let terminal = run.len() - 2;
+        let terminal = run.len() - 3;
         let trailers = SerializableP3HttpRequestBodyFrame::Trailers(Some(HashMap::new()));
         run.insert(terminal, body_frame(0, 1, trailers));
         run
@@ -1521,17 +1523,125 @@ async fn a_request_body_crosses_diff_pages() {
         whole,
         "the end of one send is found first"
     );
-    // The oplog of one operand ends before the terminal frame of its body: the send is complete
-    // there, and the next page looks ahead again from where this look-ahead started.
+    // The oplog of one operand ends before the `End` of its send: the send is complete there,
+    // and the next page looks ahead again from where this look-ahead started.
     let mut ending = near.clone();
     ending.truncate(near.len() - 2);
     let whole = paged_at(DiffAlignment::Call, &ending, &far, [ONE_PAGE]).await;
-    assert_eq!(whole.1, 0, "only one body has its terminal frame");
+    assert_eq!(whole.1, 0, "only one send has its end");
     assert_eq!(
         paged_aligned(DiffAlignment::Call, &ending, &far).await,
         whole,
         "the oplog of one operand ends first"
     );
+}
+
+/// A run that sends a `POST` with the frames `before` between its `Start` and its `End`, `gap`
+/// other entries before each of them, and the frames `after` after the `End`, whose result has
+/// `recording_complete_at_end` set to `complete`. One more item follows.
+fn recorded_send(
+    before: Vec<SerializableP3HttpRequestBodyFrame>,
+    after: Vec<SerializableP3HttpRequestBodyFrame>,
+    gap: usize,
+    complete: bool,
+) -> Vec<(OplogIndex, PublicOplogEntry)> {
+    let mut run = vec![start(1, "http::client::send", "POST", None)];
+    let next = |run: &Vec<(OplogIndex, PublicOplogEntry)>| run.len() as u64 + 1;
+    for frame in before {
+        for _ in 0..gap {
+            run.push((at(next(&run)), item(0xb, "other")));
+        }
+        run.push(body_frame(next(&run), 1, frame));
+    }
+    run.push(send_end(next(&run), 1, complete));
+    for frame in after {
+        run.push(body_frame(next(&run), 1, frame));
+    }
+    run.push((at(next(&run)), item(0xa, "after")));
+    run
+}
+
+/// The request body of the item of the send in `run`, as the output shows it.
+async fn shown_body(run: Vec<(OplogIndex, PublicOplogEntry)>) -> serde_json::Value {
+    let (items, _) = entries_of(None, run, vec![]).await;
+    serde_json::to_value(&items[0]).unwrap()["requestBody"].clone()
+}
+
+/// The worker records the frames of a body by concurrent appends, so the oplog can hold them in
+/// another order than their offsets, and the terminal frame before the last data frames.
+/// Two bodies with the same bytes are the same, and two bodies with other bytes differ, in
+/// whatever order their frames were recorded, also when the frames cross diff pages.
+#[test]
+async fn request_bodies_compare_whatever_order_their_frames_were_recorded_in() {
+    let end = || SerializableP3HttpRequestBodyFrame::End;
+    for gap in [0, 5] {
+        let send = |frames| recorded_send(frames, vec![], gap, true);
+        let ordered = send(vec![data(0, "abc"), data(3, "def"), end()]);
+        let reordered = send(vec![data(3, "def"), data(0, "abc"), end()]);
+        let early_end = send(vec![end(), data(3, "def"), data(0, "abc")]);
+        let other = send(vec![data(3, "deX"), data(0, "abc"), end()]);
+        let secret = send(vec![end(), data(0, "SECRET")]);
+        let different = send(vec![end(), data(0, "OTHER!")]);
+
+        // The send, the other entries before its three frames, and the item after it.
+        let items = 3 * gap as u64 + 2;
+        for same in [&reordered, &early_end] {
+            assert_eq!(
+                paged_aligned(DiffAlignment::Call, &ordered, same).await,
+                (DiffAlignment::Call, items, vec![]),
+                "gap {gap}"
+            );
+        }
+        for (a, b) in [(&ordered, &other), (&secret, &different)] {
+            let (_, common, pairs) = paged_aligned(DiffAlignment::Call, a, b).await;
+            assert_eq!(common, 0, "gap {gap}");
+            let (a, b) = (pairs[0].a.as_ref().unwrap(), pairs[0].b.as_ref().unwrap());
+            assert_eq!((&a.request, &a.result), (&b.request, &b.result));
+            assert_ne!(a.request_body, b.request_body);
+        }
+        let json = shown_body(secret).await;
+        assert_eq!(json["compared"], true, "{json}");
+        assert_eq!(json["length"], 6, "{json}");
+    }
+}
+
+/// A body counts only where the oplog shows that it is complete: the result of the send says
+/// that its recording was complete at the `End`, and the frames before the `End` hold its
+/// terminal frame and every byte up to the last. Elsewhere the output marks the body as not
+/// compared, and the diff compares the rest of the send.
+#[test]
+async fn a_request_body_that_the_oplog_does_not_show_complete_is_not_compared() {
+    let end = || SerializableP3HttpRequestBodyFrame::End;
+    let late = |bytes| recorded_send(vec![], vec![end(), data(0, bytes)], 0, false);
+    assert_eq!(
+        paged_aligned(DiffAlignment::Call, &late("SECRET"), &late("OTHER!")).await,
+        (DiffAlignment::Call, 2, vec![]),
+        "the rest of the sends is the same"
+    );
+    let mut open = recorded_send(vec![data(0, "abc"), end()], vec![], 0, true);
+    open.truncate(3);
+    for (name, run) in [
+        ("finished after the End", late("SECRET")),
+        (
+            "complete before the End by its frames, but not by its result",
+            recorded_send(vec![data(0, "abc"), end()], vec![data(3, "def")], 0, false),
+        ),
+        (
+            "no terminal frame",
+            recorded_send(vec![data(0, "abc")], vec![], 0, true),
+        ),
+        (
+            "bytes missing before the last frame",
+            recorded_send(vec![data(3, "def"), end()], vec![], 0, true),
+        ),
+        ("open at the end of the oplog", open),
+    ] {
+        assert_eq!(
+            shown_body(run).await,
+            serde_json::json!({ "compared": false }),
+            "{name}"
+        );
+    }
 }
 
 /// A cursor goes on only with the alignment that made it: a cursor of a diff aligned by entry
@@ -1578,7 +1688,10 @@ async fn the_text_output_reads_the_next_page_with_the_alignment_of_the_cursor() 
         let page = diff_page(&mut oplogs, &a, &b, alignment, None, 1)
             .await
             .unwrap();
-        let cursor = page.cursor.clone().expect("the agents have items after the page");
+        let cursor = page
+            .cursor
+            .clone()
+            .expect("the agents have items after the page");
 
         let capture = crate::log::OutputCapture::new();
         capture.start_call(tokio_util::sync::CancellationToken::new());

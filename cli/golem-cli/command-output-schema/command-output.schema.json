@@ -2230,27 +2230,45 @@
       "additionalProperties": false
     },
     "DiffRequestBody": {
-      "type": "object",
-      "description": "The request body of an HTTP `send`, as a diff shows it: the bytes of its `Data` frames merged by offset, and its other frames.",
-      "required": ["length", "sha256"],
-      "properties": {
-        "length": {
-          "type": "integer",
-          "minimum": 0,
-          "description": "The length of the body in bytes."
+      "description": "The request body of an HTTP `send`, as a diff shows it. The diff compares a body only when the oplog shows it complete: the result of the send says that its recording was complete at its `End`, and the frames before the `End` hold its terminal frame and every byte. A compared body has its length and digests; a body that the diff did not compare differs from no other body.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["compared", "length", "sha256", "trailersSha256"],
+          "properties": {
+            "compared": {
+              "const": true
+            },
+            "length": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The length of the body in bytes."
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "The SHA-256 of the bytes of the body, merged from its `Data` frames by offset, in hexadecimal."
+            },
+            "trailersSha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "A SHA-256 over the first trailers of the body and its terminal frame, in hexadecimal."
+            }
+          },
+          "additionalProperties": false
         },
-        "sha256": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
-          "description": "The SHA-256 of the bytes of the body, in hexadecimal."
-        },
-        "trailersSha256": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
-          "description": "A SHA-256 chain over the frames of the body that are not data, the trailers and the terminal frame, in frame order; absent when the body has none of them yet."
+        {
+          "type": "object",
+          "required": ["compared"],
+          "properties": {
+            "compared": {
+              "const": false,
+              "description": "The oplog does not show the body complete, so the diff did not compare it."
+            }
+          },
+          "additionalProperties": false
         }
-      },
-      "additionalProperties": false
+      ]
     },
     "agent.create": {
       "type": "object",

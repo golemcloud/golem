@@ -20,10 +20,12 @@
 //! oplog entry, such as an invocation step. A call is one item: its `Start` with the request, and
 //! the `End` or `Cancelled` that ends it with the result. The completion hints of a call fold
 //! into it and do not count. The frames of the request body of an HTTP `send` fold into its
-//! item as its request body ([`RequestBody`]): the bytes merged by offset and the other frames,
-//! whatever the worker cut the bytes into. Frames can come after the `End`, so the item of a send
-//! is complete only when its `End` and the terminal frame of its body are read, or the oplog
-//! ends. Items are in the order of their first entry,
+//! item as its request body ([`RequestBody`]): the bytes merged by offset, the trailers and the
+//! terminal frame, whatever the worker cut the bytes into and in whatever order it recorded the
+//! frames. The diff compares a body only when the oplog shows it complete: the result of the send
+//! says that its recording was complete at the `End`, so every frame lies between the `Start` and
+//! the `End`, and those frames hold the terminal frame and every byte. A body whose recording
+//! finished after the `End` is not compared. Items are in the order of their first entry,
 //! the `Start` of a call. This alignment answers which operation first had another request or
 //! result: the worker records the delivery of a completion and the ends of concurrent calls in an
 //! order that the guest does not decide, so two runs that did the same can have their entries in
@@ -66,10 +68,10 @@
 //! the alignment, so that a cursor goes on only with the alignment that made it. It
 //! also holds the last index of an operand whose oplog ended, on a page or in the look-ahead, so
 //! that an operand that ended stays ended. While the look-ahead for an open call goes on, the
-//! cursor also holds what the diff read of the call before the look-ahead: the index of the
-//! entry that ended it and the state of its request body, a resumable SHA-256 of the bytes and
-//! the chain over the other frames. The next page reads the `Start` of the call and that one
-//! entry again, and no entry between them. Each page reads both operands, so a page needs
+//! cursor also holds what the diff read of the call before the look-ahead: the state of its
+//! request body, a resumable SHA-256 of the bytes, the digests of the trailers and the terminal
+//! frame, and where the data frames that wait for the bytes before them lie. The next page reads
+//! the `Start` of the call and those frames again, one entry each, and no entry between them. Each page reads both operands, so a page needs
 //! `oplog : read` on both.
 
 use crate::timeline::{
@@ -170,8 +172,10 @@ pub struct DiffEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<DiffResult>,
     /// Aligned by call, the request body of an HTTP `send` that recorded one, from the frames
-    /// under its `Start`, also those after its `End`. The output shows its length and digests;
-    /// two items compare by its bytes and its other frames.
+    /// under its `Start` before its `End`. The diff compares it only when the oplog shows it
+    /// complete: the result of the send says that its recording was complete at the `End`,
+    /// and those frames hold its terminal frame and every byte. The output shows its length and
+    /// digests, or that the diff did not compare it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_body: Option<RequestBody>,
     /// Aligned by entry, the call of an entry that ends or continues a call, such as an `End` or
@@ -191,16 +195,23 @@ impl DiffEntry {
             &self.function,
             &self.request,
             &self.result,
-            &self.request_body,
             &self.start_offset,
         ) == (
             &other.kind,
             &other.function,
             &other.request,
             &other.result,
-            &other.request_body,
             &other.start_offset,
-        )
+        ) && !self.request_body_differs(other)
+    }
+
+    /// Whether the request bodies of the two items differ: a body that the diff does not
+    /// compare differs from no other body.
+    pub fn request_body_differs(&self, other: &DiffEntry) -> bool {
+        match (&self.request_body, &other.request_body) {
+            (Some(a), _) | (_, Some(a)) if !a.compared() => false,
+            (a, b) => a != b,
+        }
     }
 }
 
@@ -284,15 +295,14 @@ fn fold(items: &mut [DiffEntry], start: OplogIndex, index: OplogIndex, entry: &P
     let result = match entry {
         PublicOplogEntry::End(params) => &params.response,
         PublicOplogEntry::Cancelled(params) => &params.partial,
-        // A frame counts while the call is open, or while its body waits for its terminal
-        // frame; after an end that left no body open, a frame does not count on any page.
+        // A frame counts while the call is open. A frame after the end does not count: the
+        // diff compares a body only when every frame of it came before the end.
         PublicOplogEntry::HostStreamFrame(params)
-            if params.kind == HostStreamKind::P3HttpRequestBody
-                && (open(item) || item.request_body.is_some()) =>
+            if params.kind == HostStreamKind::P3HttpRequestBody && open(item) =>
         {
             item.request_body
                 .get_or_insert_default()
-                .add(&params.payload);
+                .add(index, &params.payload);
             return;
         }
         _ => return,
@@ -300,15 +310,15 @@ fn fold(items: &mut [DiffEntry], start: OplogIndex, index: OplogIndex, entry: &P
     if item.kind == "Start" {
         item.kind = entry.entry_type().to_string();
         item.end_index = Some(index);
+        let complete = result.as_ref().and_then(recording_complete);
+        if complete.is_some() && item.function.as_deref() == Some(SEND) {
+            item.request_body.get_or_insert_default();
+        }
+        if let Some(body) = &mut item.request_body {
+            body.finish(complete);
+        }
         item.result = result.clone().map(|result| match item.function.as_deref() {
-            Some(SEND) => {
-                // The recording of the body goes on after the end: the item waits for the
-                // terminal frame.
-                if recording_complete(&result) == Some(false) {
-                    item.request_body.get_or_insert_default();
-                }
-                DiffResult::Value(with_sorted_maps(without_recording_progress(result)))
-            }
+            Some(SEND) => DiffResult::Value(with_sorted_maps(without_recording_progress(result))),
             _ => DiffResult::Value(with_sorted_maps(result)),
         });
     }
@@ -543,32 +553,25 @@ enum OperandPosition {
     },
 }
 
-/// What a diff read of an open call before where its look-ahead goes on: the index of the entry
-/// that ended the call, and its request body. A page that starts at the call reads its `Start`
-/// again, and takes these instead of the entries between the `Start` and the look-ahead, so the
-/// call keeps its end and every frame of its body.
+/// What a diff read of an open call before where its look-ahead goes on: its request body. A
+/// page that starts at the call reads its `Start` again, and takes the body instead of the
+/// entries between the `Start` and the look-ahead, so the call keeps every frame of its body.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct CallProgress {
-    end: Option<OplogIndex>,
-    body: Option<RequestBody>,
+    body: Option<Box<RequestBody>>,
 }
 
 impl CallProgress {
     fn of(item: &DiffEntry) -> Self {
         Self {
-            end: item.end_index,
-            body: item.request_body.clone(),
+            body: item.request_body.clone().map(Box::new),
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.end.is_none() && self.body.is_none()
     }
 }
 
 /// The cursor of a diff page. It reads `<alignment>.<position>.<common>.<a>.<b>`, where each
 /// operand is `<start>.<scanned>.<end>`, with `n` for an absent part. A `scanned` part with the
-/// progress of its call reads `c<cursor>~<end>~<body>`.
+/// request body of its call reads `c<cursor>~<body>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffCursor {
     /// How the diff aligns the operands: a cursor goes on only with the same alignment.
@@ -595,17 +598,10 @@ impl Display for DiffCursor {
                     PageStart::From(index) => format!("f{index}"),
                     PageStart::RetainedStart => "r".to_string(),
                 };
-                let scanned = match scanned {
-                    None => "n".to_string(),
-                    Some(cursor) if progress.is_empty() => format!("c{cursor}"),
-                    Some(cursor) => format!(
-                        "c{cursor}~{}~{}",
-                        progress.end.map_or("n".to_string(), |end| end.to_string()),
-                        progress
-                            .body
-                            .as_ref()
-                            .map_or("n".to_string(), RequestBody::to_cursor)
-                    ),
+                let scanned = match (scanned, &progress.body) {
+                    (None, _) => "n".to_string(),
+                    (Some(cursor), None) => format!("c{cursor}"),
+                    (Some(cursor), Some(body)) => format!("c{cursor}~{}", body.to_cursor()),
                 };
                 let end = end.map_or("n".to_string(), |end| end.to_string());
                 format!("{start}.{scanned}.{end}")
@@ -646,24 +642,17 @@ impl FromStr for DiffCursor {
             let (scanned, progress) = match scanned {
                 "n" => (None, CallProgress::default()),
                 scanned => {
-                    let mut parts = scanned.split('~');
-                    let scanned = parts.next().unwrap_or_default();
-                    let scanned = cursor(scanned.strip_prefix('c').ok_or_else(invalid)?)?;
-                    let progress = match (parts.next(), parts.next(), parts.next()) {
-                        (None, _, _) => CallProgress::default(),
-                        (Some(end), Some(body), None) => CallProgress {
-                            end: match end {
-                                "n" => None,
-                                end => Some(OplogIndex::from_u64(number(end)?)),
-                            },
-                            body: match body {
-                                "n" => None,
-                                body => Some(RequestBody::from_cursor(body).ok_or_else(invalid)?),
-                            },
-                        },
-                        _ => return Err(invalid()),
+                    let (scanned, body) = match scanned.split_once('~') {
+                        Some((scanned, body)) => (
+                            scanned,
+                            Some(Box::new(
+                                RequestBody::from_cursor(body).ok_or_else(invalid)?,
+                            )),
+                        ),
+                        None => (scanned, None),
                     };
-                    (Some(scanned), progress)
+                    let scanned = cursor(scanned.strip_prefix('c').ok_or_else(invalid)?)?;
+                    (Some(scanned), CallProgress { body })
                 }
             };
             let end = match end {
@@ -997,14 +986,9 @@ fn resume_starts(
     starts
 }
 
-/// Whether `item` is a call whose end the diff did not read, or whose request body did not
-/// reach its terminal frame.
+/// Whether `item` is a call whose end the diff did not read.
 fn open(item: &DiffEntry) -> bool {
     item.kind == "Start"
-        || item
-            .request_body
-            .as_ref()
-            .is_some_and(|body| !body.complete())
 }
 
 /// Reads the items of `operand` that start on the oplog page at `position`. While a call among
@@ -1105,20 +1089,33 @@ async fn read_operand(
         .map(|item| resume[&item.oplog_index].clone())
         .collect();
     let mut items = items;
+    for body in items
+        .iter_mut()
+        .filter_map(|item| item.request_body.as_mut())
+    {
+        body.locate(&resume);
+    }
     // The page holds only the open call at `start`: the entries between its `Start` and
-    // `scanned` count through what the previous page read of them.
+    // `scanned` count through what the previous page read of them. The data frames of its body
+    // that wait for the bytes before them are read again, one oplog entry each.
     if scanned.is_some()
         && let Some(item) = items.first_mut()
+        && let Some(mut body) = progress.body
     {
-        if let Some(index) = progress.end
-            && let Some(entry) = reads.entry(operand, index).await?
-            && let Some(start) = call_start(&entry)
-        {
-            fold(std::slice::from_mut(item), start, index, &entry);
+        for at in body.unread() {
+            let (frame, _) = reads.page(operand, &at, None, 1).await?;
+            let payload = frame.first().and_then(|(_, entry)| match entry {
+                PublicOplogEntry::HostStreamFrame(params)
+                    if params.parent_start_index == item.oplog_index
+                        && params.kind == HostStreamKind::P3HttpRequestBody =>
+                {
+                    Some(&params.payload)
+                }
+                _ => None,
+            });
+            body.read_again(&at, payload);
         }
-        if progress.body.is_some() {
-            item.request_body = progress.body;
-        }
+        item.request_body = Some(*body);
     }
     // Aligned by entry, no item waits for the end of a call.
     let mut ready = match alignment {
@@ -1142,6 +1139,13 @@ async fn read_operand(
             if let Some(start) = call_start(entry) {
                 fold(&mut items, start, *index, entry);
             }
+        }
+        let later_starts = resume_starts(&PageStart::Cursor(from.clone()), &later, after.as_ref());
+        for body in items
+            .iter_mut()
+            .filter_map(|item| item.request_body.as_mut())
+        {
+            body.locate(&later_starts);
         }
         if after.is_none() && end.is_none() {
             // The look-ahead reached the end of the oplog: the entries that the agent adds
