@@ -24,7 +24,9 @@ The CLI includes the config declaration when it uploads a processor component. I
 
 If you call the REST API directly, encode each `parameters` value as JSON inside the string. For example, `{"endpoint":"\"https://collector.example\"","settings":"{\"batchLimit\":12}"}` supplies a string and an object. Use `"null"` for an absent optional value and `"\"null\""` for the literal string `null`.
 
-The processor reads the installation's values through the SDK config accessor while it handles a batch. Golem keeps the same values if it retries that batch.
+The public oplog uses the same encoding in `PluginInstallationDescription.parameters`. JSON-decode each map value to recover the original value. For example, a map value such as `"\"audit\""` in JSON decodes to the string `audit` after you parse the oplog entry and then parse the map value.
+
+The processor reads typed configuration through the SDK config accessor while it handles a batch. The public batch invocation does not carry that configuration as an argument. Golem keeps the same values if it retries that batch.
 
 ## Plugin lifecycle
 
