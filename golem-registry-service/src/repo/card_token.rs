@@ -14,13 +14,14 @@
 
 //! The card tokens of the 2.0 card model. A row holds the hash of the token value and never the
 //! value. Every read is by token ID, by value hash or by card ID, and a revocation sets one
-//! tombstone and deletes nothing.
+//! tombstone and deletes nothing. The token of a lent child also keeps the complete child card,
+//! because the registry holds no record of that card.
 
 use async_trait::async_trait;
 use conditional_trait_gen::trait_gen;
 use golem_common::base_model::authority::{CardTokenId, SessionRef};
 use golem_common::base_model::caller::Pair;
-use golem_common::base_model::card::v2::{CardId, SourceNetwork, Token};
+use golem_common::base_model::card::v2::{Card, CardId, SourceNetwork, Token};
 use golem_common::error_forwarding;
 use golem_common::model::Timestamp;
 use golem_service_base::db::postgres::PostgresPool;
@@ -36,13 +37,55 @@ use uuid::Uuid;
 pub enum CardTokenRepoError {
     #[error("Card token {0} or its value hash already exists")]
     TokenAlreadyExists(CardTokenId),
+    #[error("Card token {0} has an invalid lent child copy: {1}")]
+    InvalidLentChild(CardTokenId, &'static str),
     #[error(transparent)]
     InternalError(#[from] anyhow::Error),
 }
 
 error_forwarding!(CardTokenRepoError, RepoError);
 
-/// What a listing shows of a token: everything but the value hash.
+/// A token and, for a lent child, the complete child card. A lent child's token needs the copy,
+/// whose ID is the token's card ID and whose confinement is the invocation of that ID. No other
+/// token has a copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardTokenRecord {
+    token: Token,
+    lent_child: Option<Card>,
+}
+
+impl CardTokenRecord {
+    pub fn new(token: Token, lent_child: Option<Card>) -> Result<Self, CardTokenRepoError> {
+        let refusal = match (&token.card, &lent_child) {
+            (CardId::Lent { invocation, .. }, Some(child)) => {
+                if child.id != token.card {
+                    Some("the copy has another card ID")
+                } else if child.confinement.as_ref() != Some(invocation) {
+                    Some("the copy is not confined to the invocation of its ID")
+                } else {
+                    None
+                }
+            }
+            (CardId::Lent { .. }, None) => Some("the token of a lent child needs the copy"),
+            (_, Some(_)) => Some("only the token of a lent child has a copy"),
+            (_, None) => None,
+        };
+        match refusal {
+            Some(reason) => Err(CardTokenRepoError::InvalidLentChild(token.id, reason)),
+            None => Ok(Self { token, lent_child }),
+        }
+    }
+
+    pub fn token(&self) -> &Token {
+        &self.token
+    }
+
+    pub fn lent_child(&self) -> Option<&Card> {
+        self.lent_child.as_ref()
+    }
+}
+
+/// What a listing shows of a token: everything but the value hash and the lent child copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardTokenMetadata {
     pub id: CardTokenId,
@@ -69,6 +112,7 @@ struct MetadataRow {
 #[derive(sqlx::FromRow)]
 struct TokenRow {
     value_hash: Vec<u8>,
+    lent_child: Option<Blob<Card>>,
     #[sqlx(flatten)]
     metadata: MetadataRow,
 }
@@ -106,7 +150,7 @@ impl TryFrom<MetadataRow> for CardTokenMetadata {
     }
 }
 
-impl TryFrom<TokenRow> for Token {
+impl TryFrom<TokenRow> for CardTokenRecord {
     type Error = RepoError;
 
     fn try_from(row: TokenRow) -> Result<Self, Self::Error> {
@@ -118,7 +162,7 @@ impl TryFrom<TokenRow> for Token {
             ))
         })?;
         let metadata = CardTokenMetadata::try_from(row.metadata)?;
-        Ok(Token {
+        let token = Token {
             id: metadata.id,
             value_hash,
             card: metadata.card,
@@ -127,7 +171,9 @@ impl TryFrom<TokenRow> for Token {
             source_networks: metadata.source_networks,
             session: metadata.session,
             revoked_at: metadata.revoked_at,
-        })
+        };
+        Self::new(token, row.lent_child.map(Blob::into_value))
+            .map_err(|error| RepoError::InternalError(error.into()))
     }
 }
 
@@ -149,11 +195,12 @@ pub(crate) fn sql_date_time(timestamp: Timestamp) -> Result<SqlDateTime, anyhow:
 #[async_trait]
 pub trait CardTokenRepo: Send + Sync {
     /// Writes a new token. A token ID or a value hash that already exists fails the write.
-    async fn insert(&self, token: &Token) -> Result<(), CardTokenRepoError>;
+    async fn insert(&self, record: &CardTokenRecord) -> Result<(), CardTokenRepoError>;
 
-    async fn get(&self, id: CardTokenId) -> RepoResult<Option<Token>>;
+    async fn get(&self, id: CardTokenId) -> RepoResult<Option<CardTokenRecord>>;
 
-    async fn get_by_value_hash(&self, value_hash: &[u8; 32]) -> RepoResult<Option<Token>>;
+    async fn get_by_value_hash(&self, value_hash: &[u8; 32])
+    -> RepoResult<Option<CardTokenRecord>>;
 
     /// The tokens of one card, revoked and expired tokens included, ordered by token ID.
     async fn list_by_card(&self, card: &CardId) -> RepoResult<Vec<CardTokenMetadata>>;
@@ -178,21 +225,24 @@ impl<Repo: CardTokenRepo> LoggedCardTokenRepo<Repo> {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl<Repo: CardTokenRepo> CardTokenRepo for LoggedCardTokenRepo<Repo> {
-    async fn insert(&self, token: &Token) -> Result<(), CardTokenRepoError> {
+    async fn insert(&self, record: &CardTokenRecord) -> Result<(), CardTokenRepoError> {
         self.repo
-            .insert(token)
-            .instrument(info_span!(SPAN_NAME, token_id = %token.id))
+            .insert(record)
+            .instrument(info_span!(SPAN_NAME, token_id = %record.token.id))
             .await
     }
 
-    async fn get(&self, id: CardTokenId) -> RepoResult<Option<Token>> {
+    async fn get(&self, id: CardTokenId) -> RepoResult<Option<CardTokenRecord>> {
         self.repo
             .get(id)
             .instrument(info_span!(SPAN_NAME, token_id = %id))
             .await
     }
 
-    async fn get_by_value_hash(&self, value_hash: &[u8; 32]) -> RepoResult<Option<Token>> {
+    async fn get_by_value_hash(
+        &self,
+        value_hash: &[u8; 32],
+    ) -> RepoResult<Option<CardTokenRecord>> {
         self.repo
             .get_by_value_hash(value_hash)
             .instrument(info_span!(SPAN_NAME))
@@ -245,7 +295,8 @@ impl<DBP: Pool> DbCardTokenRepo<DBP> {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl CardTokenRepo for DbCardTokenRepo<PostgresPool> {
-    async fn insert(&self, token: &Token) -> Result<(), CardTokenRepoError> {
+    async fn insert(&self, record: &CardTokenRecord) -> Result<(), CardTokenRepoError> {
+        let token = &record.token;
         let expires_at = token.expires_at.map(sql_date_time).transpose()?;
         let revoked_at = token.revoked_at.map(sql_date_time).transpose()?;
         let (card_key, card_id) = card_key(&token.card);
@@ -254,9 +305,9 @@ impl CardTokenRepo for DbCardTokenRepo<PostgresPool> {
                 sqlx::query(indoc! { r#"
                     INSERT INTO card_tokens (
                         token_id, value_hash, card_key, card_id, maker_issuer, maker_subject,
-                        expires_at, source_networks, session, revoked_at
+                        expires_at, source_networks, session, revoked_at, lent_child
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 "#})
                 .bind(token.id.0)
                 .bind(token.value_hash.as_slice())
@@ -267,43 +318,47 @@ impl CardTokenRepo for DbCardTokenRepo<PostgresPool> {
                 .bind(expires_at)
                 .bind(Blob::new(token.source_networks.clone()))
                 .bind(token.session.as_ref().map(|session| session.0.as_str()))
-                .bind(revoked_at),
+                .bind(revoked_at)
+                .bind(record.lent_child.clone().map(Blob::new)),
             )
             .await
             .to_error_on_unique_violation(CardTokenRepoError::TokenAlreadyExists(token.id))?;
         Ok(())
     }
 
-    async fn get(&self, id: CardTokenId) -> RepoResult<Option<Token>> {
+    async fn get(&self, id: CardTokenId) -> RepoResult<Option<CardTokenRecord>> {
         let row: Option<TokenRow> = self
             .with_ro("get")
             .fetch_optional_as(
                 sqlx::query_as(indoc! { r#"
                     SELECT token_id, value_hash, card_id, maker_issuer, maker_subject, expires_at,
-                           source_networks, session, revoked_at
+                           source_networks, session, revoked_at, lent_child
                     FROM card_tokens
                     WHERE token_id = $1
                 "#})
                 .bind(id.0),
             )
             .await?;
-        row.map(Token::try_from).transpose()
+        row.map(CardTokenRecord::try_from).transpose()
     }
 
-    async fn get_by_value_hash(&self, value_hash: &[u8; 32]) -> RepoResult<Option<Token>> {
+    async fn get_by_value_hash(
+        &self,
+        value_hash: &[u8; 32],
+    ) -> RepoResult<Option<CardTokenRecord>> {
         let row: Option<TokenRow> = self
             .with_ro("get_by_value_hash")
             .fetch_optional_as(
                 sqlx::query_as(indoc! { r#"
                     SELECT token_id, value_hash, card_id, maker_issuer, maker_subject, expires_at,
-                           source_networks, session, revoked_at
+                           source_networks, session, revoked_at, lent_child
                     FROM card_tokens
                     WHERE value_hash = $1
                 "#})
                 .bind(value_hash.as_slice()),
             )
             .await?;
-        row.map(Token::try_from).transpose()
+        row.map(CardTokenRecord::try_from).transpose()
     }
 
     async fn list_by_card(&self, card: &CardId) -> RepoResult<Vec<CardTokenMetadata>> {

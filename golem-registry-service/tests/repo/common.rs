@@ -95,7 +95,7 @@ use golem_registry_service::repo::card_store::{
     CardStoreRepo, CardStoreRepoError, DbCardStoreRepo,
 };
 use golem_registry_service::repo::card_token::{
-    CardTokenMetadata, CardTokenRepo, CardTokenRepoError, DbCardTokenRepo,
+    CardTokenMetadata, CardTokenRecord, CardTokenRepo, CardTokenRepoError, DbCardTokenRepo,
 };
 use golem_registry_service::repo::component::{ComponentRepo, DbComponentRepo};
 use golem_registry_service::repo::deployment::{DbDeploymentRepo, DeploymentRepo};
@@ -18971,6 +18971,69 @@ async fn card_token_row(deps: &Deps, id: CardTokenId) -> CardTokenRow {
     }
 }
 
+async fn card_token_lent_child_is_null(deps: &Deps, id: CardTokenId) -> bool {
+    let query = "SELECT lent_child IS NULL FROM card_tokens WHERE token_id = $1";
+    match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            let (null,): (bool,) = pool
+                .with_ro("test", "card_token_lent_child_is_null")
+                .fetch_one_as(sqlx::query_as(query).bind(id.0))
+                .await
+                .unwrap();
+            null
+        }
+        TestDb::Sqlite(pool) => {
+            let (null,): (bool,) = pool
+                .with_ro("test", "card_token_lent_child_is_null")
+                .fetch_one_as(sqlx::query_as(query).bind(id.0))
+                .await
+                .unwrap();
+            null
+        }
+    }
+}
+
+fn invocation_v2() -> v2::InvocationRef {
+    let (agent_id, fingerprint) = agent_v2();
+    v2::InvocationRef::Agent {
+        agent_id,
+        fingerprint,
+        invocation_id: InvocationId(Uuid::new_v4()),
+    }
+}
+
+/// A lent child whose every field differs from the defaults of the other test cards.
+fn lent_child_v2(lender: &v2::Card, invocation: &v2::InvocationRef, ordinal: u32) -> v2::Card {
+    v2::Card {
+        id: v2::CardId::Lent {
+            invocation: invocation.clone(),
+            ordinal,
+        },
+        ancestors: lender
+            .ancestors
+            .iter()
+            .cloned()
+            .chain([lender.id.clone()])
+            .collect(),
+        grants: vec!["filesystem(?agent) @ * : write : /data/**".parse().unwrap()],
+        except: vec![
+            "filesystem(?agent) @ * : write : /data/secret/**"
+                .parse()
+                .unwrap(),
+        ],
+        conditions: vec![v2::Condition::SourceNetworks(vec![
+            "192.168.0.0/16".parse().unwrap(),
+        ])],
+        bounds: vec![
+            v2::Bound::Time(millis_from_now(3_600_000)),
+            v2::Bound::Invocation(invocation.clone()),
+        ],
+        token_permission: true,
+        confinement: Some(invocation.clone()),
+        revoked_at: None,
+    }
+}
+
 /// Counts the reads that reach the store.
 struct CountingCardTokenRepo {
     inner: Arc<dyn CardTokenRepo>,
@@ -18979,16 +19042,19 @@ struct CountingCardTokenRepo {
 
 #[async_trait]
 impl CardTokenRepo for CountingCardTokenRepo {
-    async fn insert(&self, token: &v2::Token) -> Result<(), CardTokenRepoError> {
-        self.inner.insert(token).await
+    async fn insert(&self, record: &CardTokenRecord) -> Result<(), CardTokenRepoError> {
+        self.inner.insert(record).await
     }
 
-    async fn get(&self, id: CardTokenId) -> RepoResult<Option<v2::Token>> {
+    async fn get(&self, id: CardTokenId) -> RepoResult<Option<CardTokenRecord>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.get(id).await
     }
 
-    async fn get_by_value_hash(&self, value_hash: &[u8; 32]) -> RepoResult<Option<v2::Token>> {
+    async fn get_by_value_hash(
+        &self,
+        value_hash: &[u8; 32],
+    ) -> RepoResult<Option<CardTokenRecord>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.get_by_value_hash(value_hash).await
     }
@@ -19023,7 +19089,7 @@ impl CardTokenRecoveryLog for FakeCardTokenRecoveryLog {
             .get(id)
             .await
             .unwrap()
-            .is_some_and(|token| token.revoked_at.is_none());
+            .is_some_and(|record| record.token().revoked_at.is_none());
         self.records.lock().unwrap().push((id, revoked_at, live));
         if self.fail.load(Ordering::SeqCst) {
             Err(anyhow::anyhow!("the recovery log is unavailable"))
@@ -19080,8 +19146,8 @@ pub async fn test_card_token_hash_only_and_metadata_listing(deps: &Deps) {
             );
         }
         let resolved = service.resolve(&created.value).await.unwrap().unwrap();
-        assert_eq!(resolved.id, created.metadata.id);
-        assert_eq!(resolved.value_hash, sha256_of(value));
+        assert_eq!(resolved.token().id, created.metadata.id);
+        assert_eq!(resolved.token().value_hash, sha256_of(value));
     }
 
     assert_eq!(
@@ -19125,7 +19191,7 @@ pub async fn test_card_token_format_and_checksum(deps: &Deps) {
         let digits = value.strip_prefix("golem_ct_").unwrap();
         assert!(digits.bytes().all(|b| b.is_ascii_alphanumeric()), "{value}");
         let resolved = service.resolve(&created.value).await.unwrap().unwrap();
-        assert_eq!(resolved.id, created.metadata.id);
+        assert_eq!(resolved.token().id, created.metadata.id);
     }
 
     for (value, hash_hex) in CARD_TOKEN_VECTORS {
@@ -19140,13 +19206,16 @@ pub async fn test_card_token_format_and_checksum(deps: &Deps) {
             session: None,
             revoked_at: None,
         };
-        match repo.insert(&token).await {
+        match repo
+            .insert(&CardTokenRecord::new(token, None).unwrap())
+            .await
+        {
             Ok(()) | Err(CardTokenRepoError::TokenAlreadyExists(_)) => {}
             Err(error) => panic!("{error}"),
         }
         let resolved = service.resolve(&PresentedToken::new(value)).await.unwrap();
         assert_eq!(
-            resolved.map(|token| token.value_hash),
+            resolved.map(|record| record.token().value_hash),
             Some(value_hash),
             "{value}"
         );
@@ -19214,19 +19283,21 @@ pub async fn test_card_token_unique_hash_and_id(deps: &Deps) {
     let same_hash = v2::Token {
         id: CardTokenId(Uuid::new_v4()),
         card: token_card_v2().id,
-        ..first_token.clone()
+        ..first_token.token().clone()
     };
     assert!(matches!(
-        repo.insert(&same_hash).await,
+        repo.insert(&CardTokenRecord::new(same_hash, None).unwrap())
+            .await,
         Err(CardTokenRepoError::TokenAlreadyExists(_))
     ));
     let same_id = v2::Token {
         value_hash: sha256_of(&Uuid::new_v4().to_string()),
         card: token_card_v2().id,
-        ..second_token.clone()
+        ..second_token.token().clone()
     };
     assert!(matches!(
-        repo.insert(&same_id).await,
+        repo.insert(&CardTokenRecord::new(same_id.clone(), None).unwrap())
+            .await,
         Err(CardTokenRepoError::TokenAlreadyExists(_))
     ));
 
@@ -19365,6 +19436,7 @@ pub async fn test_card_token_revoke_preserves_card_and_first_time(deps: &Deps) {
         .await
         .unwrap()
         .unwrap()
+        .token()
         .revoked_at;
     assert!(revoked_at.is_some());
 
@@ -19379,12 +19451,13 @@ pub async fn test_card_token_revoke_preserves_card_and_first_time(deps: &Deps) {
     assert!(!service.revoke(CardTokenId(Uuid::new_v4())).await.unwrap());
 
     let resolved = service.resolve(&first.value).await.unwrap().unwrap();
-    assert_eq!(resolved.revoked_at, revoked_at);
+    assert_eq!(resolved.token().revoked_at, revoked_at);
     assert_eq!(
         repo.get(second.metadata.id)
             .await
             .unwrap()
             .unwrap()
+            .token()
             .revoked_at,
         None
     );
@@ -19417,6 +19490,7 @@ pub async fn test_card_token_recovery_failure_prevents_revoke(deps: &Deps) {
             .await
             .unwrap()
             .unwrap()
+            .token()
             .revoked_at,
         None
     );
@@ -19431,7 +19505,7 @@ pub async fn test_card_token_recovery_failure_prevents_revoke(deps: &Deps) {
             .all(|(record_id, _, live)| *record_id == id && *live)
     );
     assert_eq!(
-        repo.get(id).await.unwrap().unwrap().revoked_at,
+        repo.get(id).await.unwrap().unwrap().token().revoked_at,
         Some(records[1].1)
     );
 
@@ -19443,6 +19517,13 @@ pub async fn test_card_token_keeps_typed_card_ids(deps: &Deps) {
     let service = card_token_service(card_token_repo(deps));
     let issuer = GolemIssuer::generate();
     let (agent_id, fingerprint) = agent_v2();
+    let invocation = invocation_v2();
+    let confined = v2::Card {
+        ancestors: vec![v2::CardId::Stored(Uuid::new_v4())],
+        bounds: vec![v2::Bound::Invocation(invocation.clone())],
+        confinement: Some(invocation),
+        ..token_card_v2()
+    };
     let initial = v2::CardId::Initial {
         holder: tool_pair(&issuer),
         declared_by: v2::TypeOrTool::Tool {
@@ -19455,19 +19536,26 @@ pub async fn test_card_token_keeps_typed_card_ids(deps: &Deps) {
         fingerprint,
         entry: OplogIndex::from_u64(9),
     };
-    for card_id in [initial, narrowing] {
-        let card = v2::Card {
-            id: card_id.clone(),
+    for card in [
+        confined,
+        v2::Card {
+            id: initial,
             ..token_card_v2()
-        };
+        },
+        v2::Card {
+            id: narrowing,
+            ..token_card_v2()
+        },
+    ] {
+        let card_id = card.id.clone();
         let created = service
             .create(&card, None, CardTokenOptions::default())
             .await
             .unwrap();
-        assert_eq!(
-            service.resolve(&created.value).await.unwrap().unwrap().card,
-            card_id
-        );
+        let resolved = service.resolve(&created.value).await.unwrap().unwrap();
+        assert_eq!(resolved.token().card, card_id);
+        assert_eq!(resolved.lent_child(), None);
+        assert!(card_token_lent_child_is_null(deps, created.metadata.id).await);
         assert_eq!(
             service.list_by_card(&card_id).await.unwrap(),
             vec![created.metadata]
@@ -19508,7 +19596,13 @@ pub async fn test_card_token_accepts_initial_cards_of_any_size(deps: &Deps) {
         .await
         .unwrap();
     assert_eq!(
-        service.resolve(&created.value).await.unwrap().unwrap().card,
+        service
+            .resolve(&created.value)
+            .await
+            .unwrap()
+            .unwrap()
+            .token()
+            .card,
         initial
     );
     assert_eq!(
@@ -19518,5 +19612,155 @@ pub async fn test_card_token_accepts_initial_cards_of_any_size(deps: &Deps) {
     assert_eq!(
         service.list_by_card(&other_initial).await.unwrap(),
         Vec::new()
+    );
+}
+
+pub async fn test_card_token_lent_child_copy_and_ancestors(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let service = card_token_service(repo.clone());
+    let (store, _) = card_store_v2(deps);
+    let root = token_card_v2();
+    let lender = v2::Card {
+        token_permission: true,
+        ..derived_card_v2(&[&root])
+    };
+    store.store(root.clone()).await.unwrap();
+    store.store(lender.clone()).await.unwrap();
+    let invocation = invocation_v2();
+    let child = lent_child_v2(&lender, &invocation, 3);
+    assert_eq!(child.ancestors, vec![root.id.clone(), lender.id.clone()]);
+
+    let created = service
+        .create(&child, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let resolved = service.resolve(&created.value).await.unwrap().unwrap();
+    assert_eq!(resolved.token().card, child.id);
+    assert_eq!(resolved.lent_child(), Some(&child));
+    assert!(!card_token_lent_child_is_null(deps, created.metadata.id).await);
+    assert_eq!(
+        repo.get(created.metadata.id).await.unwrap(),
+        Some(resolved.clone())
+    );
+    assert_eq!(
+        service.list_by_card(&child.id).await.unwrap(),
+        vec![created.metadata]
+    );
+    assert!(matches!(
+        store.get(&child.id).await,
+        Err(CardStoreError::Store(CardStoreRepoError::NotStored(_)))
+    ));
+
+    let copy = resolved.lent_child().unwrap();
+    assert!(!store.is_revoked(copy).await.unwrap());
+    assert!(store.revoke(&root.id).await.unwrap());
+    assert!(store.is_revoked(copy).await.unwrap());
+
+    let token = resolved.token().clone();
+    let sibling = lent_child_v2(&lender, &invocation, 4);
+    let elsewhere = v2::Card {
+        confinement: Some(invocation_v2()),
+        ..child.clone()
+    };
+    let refusals = [
+        (token.clone(), None),
+        (token.clone(), Some(sibling)),
+        (token.clone(), Some(elsewhere.clone())),
+        (
+            token.clone(),
+            Some(v2::Card {
+                confinement: None,
+                ..child.clone()
+            }),
+        ),
+        (
+            v2::Token {
+                card: lender.id.clone(),
+                ..token.clone()
+            },
+            Some(child.clone()),
+        ),
+    ];
+    for (token, lent_child) in refusals {
+        assert!(matches!(
+            CardTokenRecord::new(token, lent_child),
+            Err(CardTokenRepoError::InvalidLentChild(..))
+        ));
+    }
+
+    assert!(matches!(
+        service
+            .create(&elsewhere, None, CardTokenOptions::default())
+            .await,
+        Err(CardTokenError::Store(CardTokenRepoError::InvalidLentChild(
+            ..
+        )))
+    ));
+    assert_eq!(service.list_by_card(&child.id).await.unwrap().len(), 1);
+}
+
+pub async fn test_card_token_final_outcome_ends_only_child_tokens(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let recovery = Arc::new(FakeCardTokenRecoveryLog {
+        repo: repo.clone(),
+        fail: AtomicBool::new(true),
+        records: std::sync::Mutex::new(Vec::new()),
+    });
+    let service = CardTokenService::new(repo.clone(), recovery.clone());
+    let lender = token_card_v2();
+    let child = lent_child_v2(&lender, &invocation_v2(), 0);
+    let other = lent_child_v2(&lender, &invocation_v2(), 0);
+    let mut tokens = Vec::new();
+    for card in [&child, &child, &child, &other] {
+        tokens.push(
+            service
+                .create(card, None, CardTokenOptions::default())
+                .await
+                .unwrap()
+                .metadata
+                .id,
+        );
+    }
+    let revoked_at = |id| {
+        let repo = repo.clone();
+        async move { repo.get(id).await.unwrap().unwrap().token().revoked_at }
+    };
+    let at = GolemTimestamp::from_str("2026-01-02T03:04:05.006007008Z").unwrap();
+    let stored_at = GolemTimestamp::from_str("2026-01-02T03:04:05.006Z").unwrap();
+
+    assert!(matches!(
+        service.end_lent_child(&lender.id, at).await,
+        Err(CardTokenError::NotLentChild)
+    ));
+    assert!(matches!(
+        service.end_lent_child(&child.id, at).await,
+        Err(CardTokenError::RecoveryRecord(_))
+    ));
+    for id in &tokens {
+        assert_eq!(revoked_at(*id).await, None);
+    }
+
+    recovery.fail.store(false, Ordering::SeqCst);
+    assert!(service.revoke(tokens[1]).await.unwrap());
+    let first_revocation = revoked_at(tokens[1]).await;
+    assert!(first_revocation.is_some_and(|first| first != stored_at));
+
+    assert_eq!(service.end_lent_child(&child.id, at).await.unwrap(), 2);
+    assert_eq!(revoked_at(tokens[0]).await, Some(stored_at));
+    assert_eq!(revoked_at(tokens[1]).await, first_revocation);
+    assert_eq!(revoked_at(tokens[2]).await, Some(stored_at));
+    assert_eq!(revoked_at(tokens[3]).await, None);
+
+    let records = recovery.records.lock().unwrap().len();
+    assert_eq!(service.end_lent_child(&child.id, at).await.unwrap(), 0);
+    assert_eq!(service.end_lent_child(&other.id, at).await.unwrap(), 1);
+    assert_eq!(revoked_at(tokens[3]).await, Some(stored_at));
+    let recorded = recovery.records.lock().unwrap().clone();
+    assert_eq!(recorded.len(), records + 1);
+    assert!(
+        recorded
+            .iter()
+            .filter(|(id, _, _)| *id != tokens[1])
+            .all(|(_, time, live)| *time == stored_at && *live)
     );
 }

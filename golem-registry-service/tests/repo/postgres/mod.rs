@@ -559,6 +559,18 @@ async fn test_card_token_accepts_initial_cards_of_any_size(
 }
 
 #[test]
+async fn test_card_token_lent_child_copy_and_ancestors(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_card_token_lent_child_copy_and_ancestors(deps).await;
+}
+
+#[test]
+async fn test_card_token_final_outcome_ends_only_child_tokens(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_token_final_outcome_ends_only_child_tokens(deps).await;
+}
+
+#[test]
 async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {

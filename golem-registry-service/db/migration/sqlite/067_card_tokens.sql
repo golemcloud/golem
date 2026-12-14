@@ -2,6 +2,8 @@
 -- value. The card ID is the typed text form, because a token can present a card that has no
 -- stored record. A card ID has no size limit, so the index holds card_key, the SHA-256 of the card
 -- ID text, and every read also compares card_id. A revocation sets revoked_at and deletes nothing.
+-- The registry holds no record of a lent child, so its token keeps the complete child card in
+-- lent_child. No other token has a copy.
 CREATE TABLE card_tokens
 (
     token_id        UUID      NOT NULL,
@@ -14,6 +16,7 @@ CREATE TABLE card_tokens
     source_networks BYTEA     NOT NULL,
     session         TEXT,
     revoked_at      TIMESTAMP,
+    lent_child      BYTEA,
 
     CONSTRAINT card_tokens_pk
         PRIMARY KEY (token_id),

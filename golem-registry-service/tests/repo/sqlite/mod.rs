@@ -356,6 +356,16 @@ async fn test_card_token_accepts_initial_cards_of_any_size(deps: &Deps) {
 }
 
 #[test]
+async fn test_card_token_lent_child_copy_and_ancestors(deps: &Deps) {
+    crate::repo::common::test_card_token_lent_child_copy_and_ancestors(deps).await;
+}
+
+#[test]
+async fn test_card_token_final_outcome_ends_only_child_tokens(deps: &Deps) {
+    crate::repo::common::test_card_token_final_outcome_ends_only_child_tokens(deps).await;
+}
+
+#[test]
 async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(deps: &Deps) {
     crate::repo::common::test_card_store_accepts_holders_and_initial_cards_of_any_size(deps).await;
 }

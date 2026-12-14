@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::repo::card_token::{
-    CardTokenMetadata, CardTokenRepo, CardTokenRepoError, sql_date_time,
+    CardTokenMetadata, CardTokenRecord, CardTokenRepo, CardTokenRepoError, sql_date_time,
 };
 use async_trait::async_trait;
 use golem_common::base_model::authority::{CardTokenId, PresentedToken, SessionRef};
@@ -46,6 +46,8 @@ pub enum CardTokenError {
     CardEnded,
     #[error("The token expiry must be after its issuance and within the card's time bounds")]
     InvalidExpiry,
+    #[error("Only the tokens of a lent child end with an invocation")]
+    NotLentChild,
     #[error("The recovery record of the revocation could not be written")]
     RecoveryRecord(#[source] anyhow::Error),
     #[error(transparent)]
@@ -62,6 +64,7 @@ impl SafeDisplay for CardTokenError {
             | Self::UnresolvedSelfBound
             | Self::CardEnded
             | Self::InvalidExpiry
+            | Self::NotLentChild
             | Self::RecoveryRecord(_)
             | Self::Store(_) => self.to_string(),
             Self::InternalError(_) => "Internal error".to_string(),
@@ -122,6 +125,9 @@ pub struct CreatedCardToken {
 /// The card tokens of the 2.0 card model. A token value is `golem_ct_`, 43 base62 digits of a
 /// 256-bit random number, and 6 base62 digits of the CRC32 of those 43 digits. The store keeps
 /// the SHA-256 hash of the whole value.
+///
+/// The token of a lent child keeps the complete child card. `end_lent_child` ends the tokens of
+/// a lent child at the final outcome of its invocation.
 ///
 /// The service checks only what the card itself says. Its callers check the maker's authority,
 /// the card's live bounds and its confinement before a creation, and check the token and its
@@ -189,7 +195,10 @@ impl CardTokenService {
             session: options.session,
             revoked_at: None,
         };
-        self.repo.insert(&token).await?;
+        let lent_child = matches!(card.id, CardId::Lent { .. }).then(|| card.clone());
+        self.repo
+            .insert(&CardTokenRecord::new(token.clone(), lent_child)?)
+            .await?;
         Ok(CreatedCardToken {
             metadata: CardTokenMetadata {
                 id: token.id,
@@ -206,7 +215,10 @@ impl CardTokenService {
 
     /// The token record of a presented value, revoked tokens included. A value that does not
     /// have the token form, or whose checksum fails, is refused before the store is read.
-    pub async fn resolve(&self, value: &PresentedToken) -> Result<Option<Token>, CardTokenError> {
+    pub async fn resolve(
+        &self,
+        value: &PresentedToken,
+    ) -> Result<Option<CardTokenRecord>, CardTokenError> {
         let Some(value_hash) = checked_value_hash(value.value()) else {
             return Ok(None);
         };
@@ -226,11 +238,35 @@ impl CardTokenService {
     /// The card does not change.
     pub async fn revoke(&self, id: CardTokenId) -> Result<bool, CardTokenError> {
         match self.repo.get(id).await? {
-            Some(token) if token.revoked_at.is_none() => {}
+            Some(record) if record.token().revoked_at.is_none() => {}
             _ => return Ok(false),
         }
+        self.revoke_at(id, Timestamp::now_utc()).await
+    }
+
+    /// Ends every live token of a lent child at the time of its invocation's final outcome, with
+    /// the recovery record of each, and returns how many tombstones this call wrote. A failure
+    /// leaves the remaining tokens live; a retry skips the revoked tokens and ends the rest.
+    pub async fn end_lent_child(
+        &self,
+        child: &CardId,
+        at: Timestamp,
+    ) -> Result<usize, CardTokenError> {
+        if !matches!(child, CardId::Lent { .. }) {
+            return Err(CardTokenError::NotLentChild);
+        }
+        let mut ended = 0;
+        for token in self.repo.list_by_card(child).await? {
+            if token.revoked_at.is_none() && self.revoke_at(token.id, at).await? {
+                ended += 1;
+            }
+        }
+        Ok(ended)
+    }
+
+    async fn revoke_at(&self, id: CardTokenId, at: Timestamp) -> Result<bool, CardTokenError> {
         // The store keeps milliseconds, so the recovery record gets the time the tombstone keeps.
-        let revoked_at = Timestamp::now_utc().rounded();
+        let revoked_at = at.rounded();
         self.recovery
             .record_revocation(id, revoked_at)
             .await
