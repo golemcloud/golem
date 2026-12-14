@@ -320,9 +320,10 @@ export const witQuotaTokenAnnotationKey = WIT_QUOTA_TOKEN_ANNOTATION_KEY
 
 /**
  * Annotation key marking a schema as a `PrincipalRef` carried as ordinary structured data (the
- * named record `principal-ref { issuer, subject }`). Schemas carrying this annotation are compiled
- * by the codec to that record and their values round-trip a `PrincipalRef` to/from the
- * corresponding `SchemaValue`.
+ * named record `principal-ref { issuer, subject }`). The codec compiles a schema carrying this
+ * annotation to that record and converts its encoded `{ issuer, subject }` value to and from the
+ * corresponding `SchemaValue`; {@link InvocationContext.PrincipalRefSchema} converts that record
+ * to and from a `PrincipalRef`.
  *
  * Unlike the numeric / typed-array hints there is no payload: the presence of the key alone
  * selects the shape. See {@link InvocationContext.PrincipalRefSchema}.

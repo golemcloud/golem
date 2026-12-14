@@ -21,8 +21,9 @@ fn test_golem_issuer() -> GolemIssuer {
 }
 
 use super::{
-    AgentBinding, PublicAgentSessionStart, PublicAgentSessionStartError, WorkerService,
-    agent_verb_for_invocation_mode, decode_public_agent_config, decode_public_schema_value,
+    AgentBinding, PublicAgentSessionStart, PublicAgentSessionStartError, RequestOrigin,
+    WorkerService, agent_verb_for_invocation_mode, decode_public_agent_config,
+    decode_public_schema_value,
 };
 use crate::api::agents::{
     AgentInvocationMode, AgentInvocationRequest, AgentKeyRequest, CreateAgentRequest,
@@ -2890,12 +2891,25 @@ async fn service_operations_use_exact_agent_oplog_and_filesystem_resources() {
 
     harness
         .worker_service
-        .delete(&owned, None, auth_ctx.clone(), Surface::Rest)
+        .delete(
+            &owned,
+            None,
+            auth_ctx.clone(),
+            Surface::Rest,
+            RequestOrigin::EntryPoint,
+        )
         .await
         .unwrap();
     harness
         .worker_service
-        .interrupt(&owned, false, None, auth_ctx.clone(), Surface::Rest)
+        .interrupt(
+            &owned,
+            false,
+            None,
+            auth_ctx.clone(),
+            Surface::Rest,
+            RequestOrigin::EntryPoint,
+        )
         .await
         .unwrap();
     harness
@@ -3023,6 +3037,9 @@ async fn service_operations_use_exact_agent_oplog_and_filesystem_resources() {
 
 #[path = "tests/retention/tests.rs"]
 mod retention;
+
+#[path = "tests/self_target/tests.rs"]
+mod self_target;
 
 #[test]
 async fn oplog_entry_reads_require_permission_for_the_exact_oplog_index() {
@@ -3341,6 +3358,7 @@ async fn revert_uses_the_concrete_cutoff_for_index_and_count_targets() {
             None,
             auth_ctx_with_permissions(vec![exact_permission.clone()]),
             Surface::Rest,
+            RequestOrigin::EntryPoint,
         )
         .await
         .unwrap();
@@ -3354,6 +3372,7 @@ async fn revert_uses_the_concrete_cutoff_for_index_and_count_targets() {
             None,
             auth_ctx_with_permissions(vec![exact_permission]),
             Surface::Rest,
+            RequestOrigin::EntryPoint,
         )
         .await
         .unwrap();
@@ -3373,6 +3392,7 @@ async fn revert_uses_the_concrete_cutoff_for_index_and_count_targets() {
                     AgentResourcePattern::OplogIndex(OplogIndex::from_u64(41).into()),
                 )]),
                 Surface::Rest,
+                RequestOrigin::EntryPoint,
             )
             .await
             .is_err(),
@@ -3399,7 +3419,14 @@ async fn a_failed_count_revert_resolution_is_denied_to_an_unauthorized_caller() 
 
     let missing = harness
         .worker_service
-        .revert_worker(&owned, target(), None, unauthorized.clone(), Surface::Rest)
+        .revert_worker(
+            &owned,
+            target(),
+            None,
+            unauthorized.clone(),
+            Surface::Rest,
+            RequestOrigin::EntryPoint,
+        )
         .await;
     assert!(
         matches!(missing, Err(WorkerServiceError::AgentAccessDenied { .. })),
@@ -3416,7 +3443,14 @@ async fn a_failed_count_revert_resolution_is_denied_to_an_unauthorized_caller() 
         .unwrap() = Some("Could not find 1000 invocations to revert".to_string());
     let existing = harness
         .worker_service
-        .revert_worker(&owned, target(), None, unauthorized, Surface::Rest)
+        .revert_worker(
+            &owned,
+            target(),
+            None,
+            unauthorized,
+            Surface::Rest,
+            RequestOrigin::EntryPoint,
+        )
         .await;
     assert!(
         matches!(existing, Err(WorkerServiceError::AgentAccessDenied { .. })),
@@ -3425,7 +3459,14 @@ async fn a_failed_count_revert_resolution_is_denied_to_an_unauthorized_caller() 
 
     let authorized = harness
         .worker_service
-        .revert_worker(&owned, target(), None, AuthCtx::system(), Surface::Rest)
+        .revert_worker(
+            &owned,
+            target(),
+            None,
+            AuthCtx::system(),
+            Surface::Rest,
+            RequestOrigin::EntryPoint,
+        )
         .await;
     assert!(
         matches!(authorized, Err(WorkerServiceError::GolemError(_))),
@@ -4068,12 +4109,26 @@ async fn send_every_control(
     service.decisions.lock().unwrap().clear();
 
     service
-        .interrupt(&owned, false, None, auth.clone(), Surface::Rest)
+        .interrupt(
+            &owned,
+            false,
+            None,
+            auth.clone(),
+            Surface::Rest,
+            RequestOrigin::EntryPoint,
+        )
         .await
         .unwrap();
     decided(service);
     service
-        .interrupt(&owned, true, None, auth.clone(), Surface::Rest)
+        .interrupt(
+            &owned,
+            true,
+            None,
+            auth.clone(),
+            Surface::Rest,
+            RequestOrigin::EntryPoint,
+        )
         .await
         .unwrap();
     decided(service);
@@ -4123,6 +4178,7 @@ async fn send_every_control(
             None,
             auth.clone(),
             Surface::Rest,
+            RequestOrigin::EntryPoint,
         )
         .await
         .unwrap();
@@ -4179,7 +4235,14 @@ async fn the_services_own_interrupt_and_cancel_send_no_requester() {
     harness.worker_client.effects.lock().unwrap().clear();
 
     service
-        .interrupt(&owned, false, None, AuthCtx::System, Surface::HttpRoute)
+        .interrupt(
+            &owned,
+            false,
+            None,
+            AuthCtx::System,
+            Surface::HttpRoute,
+            RequestOrigin::EntryPoint,
+        )
         .await
         .unwrap();
     service
@@ -4299,6 +4362,7 @@ async fn an_impersonated_control_is_decided_by_the_target_account() {
             None,
             impersonating(AccountId::new(), AccountId::new(), without_interrupt),
             Surface::Rest,
+            RequestOrigin::EntryPoint,
         )
         .await;
 
@@ -4349,6 +4413,7 @@ async fn a_control_that_names_its_caller_records_that_caller() {
             Some(named.clone()),
             AuthCtx::system(),
             Surface::Rest,
+            RequestOrigin::EntryPoint,
         )
         .await
         .unwrap();
@@ -6935,6 +7000,7 @@ async fn unknown_agent_ids_require_environment_access_before_tag_resolution() {
                         None,
                         auth.clone(),
                         Surface::Rest,
+                        RequestOrigin::EntryPoint,
                     )
                     .await
                     .unwrap_err(),
@@ -6994,7 +7060,7 @@ async fn unknown_agent_ids_require_environment_access_before_tag_resolution() {
                 .await;
             let delete = harness
                 .worker_service
-                .delete(&agent, None, auth, Surface::Rest)
+                .delete(&agent, None, auth, Surface::Rest, RequestOrigin::EntryPoint)
                 .await;
             for error in [read.unwrap_err(), delete.unwrap_err()] {
                 if allowed {
@@ -7027,7 +7093,13 @@ async fn unknown_agent_ids_require_environment_access_before_tag_resolution() {
             .await;
         let delete = harness
             .worker_service
-            .delete(&missing_environment_agent, None, auth, Surface::Rest)
+            .delete(
+                &missing_environment_agent,
+                None,
+                auth,
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
+            )
             .await;
         for error in [read.unwrap_err(), delete.unwrap_err()] {
             assert!(
@@ -7141,7 +7213,7 @@ async fn a_denied_invocation_or_promise_id_gets_the_answer_of_an_unknown_one() {
                 "complete, {case}"
             );
             let delete = service
-                .delete(&agent, None, auth, Surface::Rest)
+                .delete(&agent, None, auth, Surface::Rest, RequestOrigin::EntryPoint)
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -7178,6 +7250,7 @@ async fn deleting_an_agent_that_never_existed_still_reports_it_missing() {
             None,
             AuthCtx::system(),
             Surface::Rest,
+            RequestOrigin::EntryPoint,
         )
         .await
         .expect_err("deleting an agent that is not there must fail");
@@ -7216,7 +7289,13 @@ async fn deleting_an_existing_agent_dispatches_the_delete() {
 
     harness
         .worker_service
-        .delete(&agent_id, None, AuthCtx::system(), Surface::Rest)
+        .delete(
+            &agent_id,
+            None,
+            AuthCtx::system(),
+            Surface::Rest,
+            RequestOrigin::EntryPoint,
+        )
         .await
         .unwrap();
 
@@ -8545,6 +8624,7 @@ async fn tool_addresses_are_not_agents_even_when_metadata_exists() {
                 None,
                 AuthCtx::system(),
                 Surface::Rest,
+                RequestOrigin::EntryPoint,
             )
             .await;
         for error in [update.unwrap_err(), fork.unwrap_err(), revert.unwrap_err()] {
@@ -8860,6 +8940,7 @@ mod audit {
                 None,
                 auth_ctx,
                 Surface::Rest,
+                RequestOrigin::EntryPoint,
             )
             .await
             .unwrap_err();
@@ -8899,6 +8980,7 @@ mod audit {
                 None,
                 auth_ctx,
                 Surface::Rest,
+                RequestOrigin::EntryPoint,
             )
             .await
             .unwrap();

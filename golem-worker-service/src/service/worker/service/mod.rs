@@ -482,6 +482,20 @@ fn component_agents_check(
     })
 }
 
+/// Where a management request comes from. Every caller states it; there is no default.
+#[derive(Clone, Debug)]
+pub enum RequestOrigin {
+    /// An entry point: REST, or a service that acts for itself.
+    EntryPoint,
+    /// A typed internal call made for an invocation, such as a command of the `golem` tool: the
+    /// caller chain and the attributed invocation, both from the executor's attribution, never
+    /// from a field that the client sets.
+    Invocation {
+        caller: Box<Caller>,
+        invocation: InvocationTarget,
+    },
+}
+
 /// An agent operation as the decision request names it, with the card checks that today's code
 /// makes for it on the agent.
 #[derive(Clone, Debug)]
@@ -495,6 +509,9 @@ pub(crate) struct AgentAccess {
     /// The caller that the request names, such as the calling agent of a fork or an update that
     /// an agent asks for. Without it, the decision names the account of the request's token.
     caller: Option<Caller>,
+    /// The invocation that the request is attributed to, for a typed internal call made for an
+    /// invocation.
+    invocation: Option<InvocationTarget>,
 }
 
 #[derive(Clone, Debug)]
@@ -531,6 +548,7 @@ impl AgentAccess {
             other: AccessTarget::Agent,
             permissions: permissions.into_iter().collect(),
             caller: None,
+            invocation: None,
         }
     }
 
@@ -547,16 +565,34 @@ impl AgentAccess {
             .unwrap_or_else(|| auth.acting_caller(issuer))
     }
 
+    /// The same access, made from `origin`: for an invocation, decided for its caller and
+    /// attributed to it.
+    fn with_origin(self, origin: &RequestOrigin) -> Self {
+        match origin {
+            RequestOrigin::EntryPoint => self,
+            RequestOrigin::Invocation { caller, invocation } => Self {
+                caller: Some(caller.as_ref().clone()),
+                invocation: Some(invocation.clone()),
+                ..self
+            },
+        }
+    }
+
     /// The decision request of `operation`: the caller that the request names asks on its own
-    /// authority, else `entry` gives the request of the account of the request's token.
+    /// authority, else `entry` gives the request of the account of the request's token. It names
+    /// the invocation that the request is attributed to, if any.
     fn decision_request(
         &self,
         operation: Operation,
         entry: impl FnOnce(Operation) -> AuthorizationRequest,
     ) -> AuthorizationRequest {
-        match &self.caller {
+        let request = match &self.caller {
             Some(caller) => AuthorizationRequest::new(caller.clone(), operation),
             None => entry(operation),
+        };
+        match &self.invocation {
+            Some(invocation) => request.with_invocation(invocation.clone()),
+            None => request,
         }
     }
 
@@ -955,8 +991,8 @@ pub enum AgentBinding {
 }
 
 /// The requester that an interrupt or a cancel gives to its effect. The worker service's own
-/// work, which asks as `AuthCtx::System` and names no caller, such as the cleanup of an
-/// unfinished HTTP session, gives none.
+/// work, which asks as `AuthCtx::System` and names no caller or invocation origin, such as the
+/// cleanup of an unfinished HTTP session, gives none.
 fn effect_requester(auth: &AuthCtx, named: bool, requester: Caller) -> Option<Caller> {
     (named || !matches!(auth, AuthCtx::System)).then_some(requester)
 }
@@ -1996,6 +2032,7 @@ impl WorkerService {
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
+        origin: RequestOrigin,
     ) -> WorkerResult<()> {
         // Deleting an agent that does not exist is an error, and that answer has to survive
         // the routing layer's retries. A retried delete cannot tell "I already deleted it"
@@ -2010,7 +2047,8 @@ impl WorkerService {
                     CatalogOperation::DeleteAgent,
                     AgentVerb::Delete,
                     AgentResourcePattern::Empty,
-                ),
+                )
+                .with_origin(&origin),
                 surface,
             )
             .await?;
@@ -2063,6 +2101,7 @@ impl WorkerService {
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
+        origin: RequestOrigin,
     ) -> WorkerResult<()> {
         // An interrupt that recovers immediately is a simulated crash, which today's interrupt
         // check allows.
@@ -2076,7 +2115,8 @@ impl WorkerService {
                 agent_id,
                 expected_fingerprint,
                 &auth_ctx,
-                &AgentAccess::agent(operation, AgentVerb::Interrupt, AgentResourcePattern::Empty),
+                &AgentAccess::agent(operation, AgentVerb::Interrupt, AgentResourcePattern::Empty)
+                    .with_origin(&origin),
                 surface,
             )
             .await?;
@@ -2087,7 +2127,11 @@ impl WorkerService {
                 recover_immediately,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
-                effect_requester(&auth_ctx, false, agent.requester),
+                effect_requester(
+                    &auth_ctx,
+                    matches!(origin, RequestOrigin::Invocation { .. }),
+                    agent.requester,
+                ),
                 auth_ctx,
             )
             .await?;
@@ -2966,6 +3010,7 @@ impl WorkerService {
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
+        origin: RequestOrigin,
     ) -> WorkerResult<()> {
         self.revert_worker_prepared(
             agent_id,
@@ -2975,6 +3020,7 @@ impl WorkerService {
             None,
             auth_ctx,
             surface,
+            origin,
         )
         .await
     }
@@ -2990,6 +3036,7 @@ impl WorkerService {
         caller: Option<Caller>,
         auth_ctx: AuthCtx,
         surface: Surface,
+        origin: RequestOrigin,
     ) -> WorkerResult<()> {
         self.require_agent_address(
             agent_id,
@@ -3002,6 +3049,7 @@ impl WorkerService {
         let access = |resource| {
             AgentAccess::agent(CatalogOperation::RevertAgent, AgentVerb::Revert, resource)
                 .called_by(caller.clone())
+                .with_origin(&origin)
         };
         let agent = self
             .read_agent(

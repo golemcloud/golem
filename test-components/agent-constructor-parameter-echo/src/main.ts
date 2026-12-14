@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { defineAgent, method, openBucket } from '@golemcloud/golem-ts-sdk';
+import { defineAgent, method, openBucket, s, type PrincipalRef } from '@golemcloud/golem-ts-sdk';
 import { DatabaseSync } from 'node:sqlite';
 import { trap } from 'golem:api/host@1.5.0';
 import { mkdirSync } from 'node:fs';
@@ -77,6 +77,34 @@ export const SnapshotCounterAgentImpl = SnapshotCounterAgent.implement({
         },
         async get() {
             return this.count;
+        },
+    },
+});
+
+// `claim` keeps the caller's `PrincipalRef` in the snapshotted state, and `isCreator` compares the
+// current caller with it, so a recovered agent shows whether the default snapshot restored an
+// equal `PrincipalRef`.
+export const CreatorSnapshotAgent = defineAgent({
+    name: 'CreatorSnapshotAgent',
+    id: { id: z.string() },
+    snapshotting: {
+        policy: { everyNInvocations: 1 },
+        state: z.object({ creator: s.option(s.principalRef()) }),
+    },
+    methods: {
+        claim: method({ input: {}, returns: z.void() }),
+        isCreator: method({ input: {}, returns: z.boolean() }),
+    },
+});
+
+export const CreatorSnapshotAgentImpl = CreatorSnapshotAgent.implement({
+    init: () => ({ creator: undefined as PrincipalRef | undefined }),
+    methods: {
+        async claim(_input, ctx) {
+            this.creator = ctx.caller.original.ref;
+        },
+        async isCreator(_input, ctx) {
+            return this.creator !== undefined && ctx.caller.original.equals(this.creator);
         },
     },
 });
