@@ -888,6 +888,14 @@ fn a_cursor_reads_back_as_itself() {
     for cursor in [cursor, seeking] {
         assert_eq!(DiffCursor::from_str(&cursor.to_string()), Ok(cursor));
     }
+    let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
+    let held = |held: &str| format!("call.1.1.r.c3-0-~3-{state}-616263-n-n-{held}.n.r.n.n");
+    assert!(DiffCursor::from_str(&held("4@2")).is_ok());
+    let too_many = (0..17).map(|n| format!("{}@2", n + 4)).collect::<Vec<_>>();
+    // A frame waits only for bytes after the covered ones, and a body holds at most 16.
+    for invalid in [held("3@2"), held(&too_many.join(","))] {
+        assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
+    }
     for invalid in [
         "",
         "1.1.r.n.n.r.n.n",
@@ -1642,6 +1650,46 @@ async fn a_request_body_that_the_oplog_does_not_show_complete_is_not_compared() 
             "{name}"
         );
     }
+}
+
+/// SHA-256 hashes at most `u64::MAX / 8` bytes. A cursor whose body is longer is refused, and a
+/// body that a frame makes longer is not compared, so the output never computes its length in
+/// bits.
+#[test]
+async fn a_request_body_longer_than_sha256_hashes_is_not_compared() {
+    let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
+    let cursor = |length: u64| format!("call.0.0.r.c2-0-~{length}-{state}--n-n-n.n.r.n.n");
+    assert!(DiffCursor::from_str(&cursor(1 << 61)).is_err());
+
+    let send = "http::client::send";
+    let near = (1u64 << 61) - 64;
+    let a = vec![
+        start(1, send, "POST", None).1,
+        body_frame(2, 1, data(near, &"x".repeat(100))).1,
+        body_frame(3, 1, SerializableP3HttpRequestBodyFrame::End).1,
+        send_end(4, 1, true).1,
+    ];
+    let b = vec![start(1, send, "GET", None).1, send_end(2, 1, true).1];
+    let mut oplogs = FakeOplogs::new(vec![(1, a), (2, b)]);
+    let cursor = DiffCursor::from_str(&cursor(near)).unwrap();
+
+    let page = diff_page(
+        &mut oplogs,
+        &agent_operand(1),
+        &agent_operand(2),
+        DiffAlignment::Call,
+        Some(&cursor),
+        ONE_PAGE,
+    )
+    .await
+    .unwrap();
+
+    let json = serde_json::to_value(&page.pairs).unwrap();
+    assert_eq!(
+        json[0]["a"]["requestBody"],
+        serde_json::json!({ "compared": false }),
+        "{json}"
+    );
 }
 
 /// A cursor goes on only with the alignment that made it: a cursor of a diff aligned by entry

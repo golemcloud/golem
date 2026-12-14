@@ -29,6 +29,9 @@ use std::collections::HashMap;
 /// three; the rest leaves room for frames that a restart recorded again.
 const MAX_HELD: usize = 16;
 
+/// The most bytes that SHA-256 hashes: their length in bits fits in 64 bits.
+const MAX_LENGTH: u64 = u64::MAX / 8;
+
 /// The request body of a send, from the frames under its `Start` before its `End`: the SHA-256
 /// of its bytes, merged from its `Data` frames by offset, its first trailers and its terminal
 /// frame, `End` or `Error`. The worker records the frames by concurrent appends, so the oplog
@@ -114,8 +117,10 @@ impl RequestBody {
                 return self.lose();
             };
             let covered = (self.bytes.length - frame.offset) as usize;
-            if let Some(new) = bytes.get(covered..) {
-                self.bytes.update(new);
+            if let Some(new) = bytes.get(covered..)
+                && !self.bytes.update(new)
+            {
+                return self.lose();
             }
         }
         if self.held.len() > MAX_HELD {
@@ -282,7 +287,10 @@ impl RequestBody {
         else {
             return None;
         };
-        let length = length.parse::<u64>().ok()?;
+        let length = length
+            .parse::<u64>()
+            .ok()
+            .filter(|length| *length <= MAX_LENGTH)?;
         let state = unhex(state)?;
         if state.len() != 32 {
             return None;
@@ -328,6 +336,10 @@ impl RequestBody {
                 })
                 .collect::<Option<Vec<_>>>()?,
         };
+        // A frame waits only for bytes before it, and a body holds a bounded number of frames.
+        if held.len() > MAX_HELD || held.iter().any(|frame| frame.offset <= length) {
+            return None;
+        }
         Some(Self {
             bytes: Sha256Stream {
                 state: words,
@@ -347,7 +359,7 @@ impl RequestBody {
     #[cfg(test)]
     pub(crate) fn of(bytes: &[u8], complete: bool) -> Self {
         let mut body = Self::default();
-        body.bytes.update(bytes);
+        assert!(body.bytes.update(bytes));
         if complete {
             body.terminal = Some(Terminal::End);
         }
@@ -360,7 +372,7 @@ impl RequestBody {
     #[cfg(test)]
     pub(crate) fn open(bytes: &[u8], offset: u64, at: PageStart) -> Self {
         let mut body = Self::default();
-        body.bytes.update(bytes);
+        assert!(body.bytes.update(bytes));
         body.held.push(HeldFrame {
             offset,
             at,
@@ -429,12 +441,23 @@ impl Default for Sha256Stream {
 }
 
 impl Sha256Stream {
-    fn update(&mut self, bytes: &[u8]) {
-        self.length += bytes.len() as u64;
+    /// Hashes `bytes` after the bytes before, or returns `false` when the body would grow longer
+    /// than SHA-256 hashes.
+    #[must_use]
+    fn update(&mut self, bytes: &[u8]) -> bool {
+        let Some(length) = self
+            .length
+            .checked_add(bytes.len() as u64)
+            .filter(|length| *length <= MAX_LENGTH)
+        else {
+            return false;
+        };
+        self.length = length;
         self.tail.extend_from_slice(bytes);
         let full = self.tail.len() / 64 * 64;
         compress(&mut self.state, &self.tail[..full]);
         self.tail.drain(..full);
+        true
     }
 
     fn finalize(&self) -> [u8; 32] {
