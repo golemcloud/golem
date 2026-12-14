@@ -2645,7 +2645,8 @@ impl WorkerService {
             )
             .await?;
 
-        self.worker_client
+        match self
+            .worker_client
             .get_file_system_node(
                 &agent_id.agent_id,
                 raw_path,
@@ -2655,6 +2656,10 @@ impl WorkerService {
                 auth_ctx,
             )
             .await
+        {
+            Err(WorkerServiceError::FileNotFound(_)) => Err(WorkerServiceError::FileNotFound(path)),
+            result => result,
+        }
     }
 
     pub async fn get_agent_wallet(
@@ -6965,6 +6970,7 @@ mod tests {
         retained_metadata: Mutex<HashMap<AgentId, ExistingAgent>>,
         listed_agents: Mutex<(Option<ScanCursor>, Vec<ExistingAgent>)>,
         file_read_missing: Mutex<bool>,
+        file_listing_missing: Mutex<bool>,
         /// The paths of the file reads and listings that reached the executor, in order.
         file_paths: Mutex<Vec<String>>,
         find_calls: std::sync::atomic::AtomicUsize,
@@ -7025,6 +7031,7 @@ mod tests {
                 retained_metadata: Mutex::new(HashMap::new()),
                 listed_agents: Mutex::new((None, Vec::new())),
                 file_read_missing: Mutex::new(false),
+                file_listing_missing: Mutex::new(false),
                 file_paths: Mutex::new(Vec::new()),
                 find_calls: std::sync::atomic::AtomicUsize::new(0),
                 deleted_agent_ids: Mutex::new(Vec::new()),
@@ -7594,6 +7601,9 @@ mod tests {
         ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
             self.effects.lock().unwrap().push("filesystem-node");
             self.file_paths.lock().unwrap().push(path.to_abs_string());
+            if *self.file_listing_missing.lock().unwrap() {
+                return Err(WorkerServiceError::FileNotFound(path));
+            }
             Ok((FileReadSource::Live, Vec::new()))
         }
 
@@ -15522,6 +15532,47 @@ mod tests {
                     .iter()
                     .map(|(escaped, _)| escaped.to_string())
                     .collect::<HashSet<_>>()
+            );
+        }
+
+        #[test]
+        async fn a_missing_listing_names_the_escaped_path() {
+            let harness = RestHarness::new(AgentMode::Durable);
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            *harness.worker_client.file_listing_missing.lock().unwrap() = true;
+            let agent_id = harness.keyed_agent_id();
+            let owned = harness.owned(&agent_id);
+            let auth_ctx = auth_ctx_with_permissions(
+                [FilesystemVerb::Stat, FilesystemVerb::List]
+                    .map(|verb| filesystem_target(&agent_id, verb, "/**"))
+                    .to_vec(),
+            );
+
+            let result = harness
+                .worker_service
+                .get_file_system_node(
+                    &owned,
+                    CanonicalFilePath::from_abs_str("/logs/a\\nb").unwrap(),
+                    FileReadMode::NewestSnapshot,
+                    None,
+                    auth_ctx,
+                    Surface::Rest,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(
+                    &result,
+                    WorkerServiceError::FileNotFound(path) if path.as_abs_str() == "/logs/a\\nb"
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                *harness.worker_client.file_paths.lock().unwrap(),
+                vec!["/logs/a\nb".to_string()]
             );
         }
 
