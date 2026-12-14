@@ -228,6 +228,11 @@ pub trait BaseAgent {
     /// phantom ID.
     fn get_agent_id(&self) -> String;
 
+    /// Actor spelling of [`BaseAgent::get_agent_id`].
+    ///
+    /// If an agent trait also declares `get_actor_id`, method syntax can be ambiguous when both
+    /// traits are in scope. Use `BaseAgent::get_actor_id(self)` for this identity accessor, or
+    /// qualify the call with the agent trait for the user-defined method.
     fn get_actor_id(&self) -> String {
         self.get_agent_id()
     }
