@@ -15,10 +15,20 @@ export class GitHubError
   })
 {}
 
+// The list fields that decide whether a stored PR is still current. CI results and GitHub's
+// merge state change without bumping updatedAt, so they are listed too.
 export const OpenPr = Schema.Struct({
   number: Schema.Int,
   updatedAt: Schema.String,
-  headRefOid: Schema.String
+  headRefOid: Schema.String,
+  mergeStateStatus: Schema.String,
+  commits: Schema.Struct({
+    nodes: Schema.Array(Schema.Struct({
+      commit: Schema.Struct({
+        statusCheckRollup: Schema.NullOr(Schema.Struct({ state: Schema.String }))
+      })
+    }))
+  })
 })
 export type OpenPr = typeof OpenPr.Type
 
@@ -52,17 +62,36 @@ const FilesPage = Schema.Array(
 
 const listQuery =
   `query($org:String!,$repo:String!,$after:String){ repository(owner:$org,name:$repo){
-  pullRequests(states:OPEN, first:100, after:$after){ nodes{ number updatedAt headRefOid } pageInfo{ hasNextPage endCursor } } } }`
+  pullRequests(states:OPEN, first:100, after:$after){ nodes{ number updatedAt headRefOid mergeStateStatus
+    commits(last:1){nodes{commit{statusCheckRollup{state}}}} } pageInfo{ hasNextPage endCursor } } } }`
 
 // The same fields the prototype's fetch script read, in the shape of PullRequestDetails.
 const detailsQuery =
   `query($org:String!,$repo:String!,$n:Int!){ repository(owner:$org,name:$repo){ pullRequest(number:$n){
   number title body isDraft url createdAt updatedAt baseRefName headRefName mergeStateStatus additions deletions author{login}
   commits(last:100){totalCount nodes{commit{oid committedDate statusCheckRollup{state}}}}
-  reviews(first:100){nodes{author{login} state submittedAt commit{oid}}}
-  reviewThreads(first:100){nodes{isResolved isOutdated comments(first:1){nodes{author{login} createdAt}}}}
-  comments(first:100){nodes{author{login} createdAt}}
+  reviews(last:100){nodes{author{login} state submittedAt commit{oid}}}
+  reviewThreads(last:100){nodes{isResolved isOutdated comments(first:1){nodes{author{login} createdAt}}}}
+  comments(last:100){nodes{author{login} createdAt}}
 } } }`
+
+// One changed file with its patch; GitHub leaves out the patch of a very large or binary file.
+export const FilePatch = Schema.Struct({
+  path: Schema.String,
+  additions: Schema.Int,
+  deletions: Schema.Int,
+  patch: Schema.NullOr(Schema.String)
+})
+export type FilePatch = typeof FilePatch.Type
+
+const PatchPage = Schema.Array(
+  Schema.Struct({
+    filename: Schema.String,
+    additions: Schema.Int,
+    deletions: Schema.Int,
+    patch: Schema.optional(Schema.String)
+  })
+)
 
 // The open review threads of a PR, with the comment bodies, for the thread summary job.
 export const ReviewThread = Schema.Struct({
@@ -91,7 +120,7 @@ const ThreadsResponse = Schema.Struct({
 
 const threadsQuery =
   `query($org:String!,$repo:String!,$n:Int!){ repository(owner:$org,name:$repo){ pullRequest(number:$n){
-  reviewThreads(first:100){nodes{isResolved isOutdated path comments(first:20){nodes{author{login} body}}}}
+  reviewThreads(last:100){nodes{isResolved isOutdated path comments(first:20){nodes{author{login} body}}}}
 } } }`
 
 // Runs a GraphQL query and fails with the response's errors, if it has any.
@@ -121,19 +150,31 @@ const graphqlClient =
       )
     )
 
-// The reads that only the inference jobs need: the diff and the open review threads.
+// The reads that only the inference jobs need: the file patches and the open review threads.
 const enrichmentReads = (
   authed: HttpClient.HttpClient.With<HttpClientError.HttpClientError | GitHubError>,
   graphql: ReturnType<typeof graphqlClient>,
   org: string
 ) => {
-  const diff = (repo: string, number: number) =>
-    authed.get(`/repos/${org}/${repo}/pulls/${number}`, {
-      headers: { accept: "application/vnd.github.diff" }
-    }).pipe(
-      Effect.flatMap((response) => response.text),
-      Effect.mapError((cause) => new GitHubError({ reason: cause.message }))
-    )
+  const patches = Effect.fn("GitHub.patches")(function*(repo: string, number: number) {
+    const out: Array<FilePatch> = []
+    for (let page = 1;; page++) {
+      const batch = yield* authed.get(`/repos/${org}/${repo}/pulls/${number}/files`, {
+        urlParams: { per_page: 100, page },
+        headers: { accept: "application/vnd.github+json" }
+      }).pipe(
+        Effect.flatMap(HttpClientResponse.schemaBodyJson(PatchPage)),
+        Effect.mapError((cause) => new GitHubError({ reason: cause.message }))
+      )
+      out.push(...batch.map((f) => ({
+        path: f.filename,
+        additions: f.additions,
+        deletions: f.deletions,
+        patch: f.patch ?? null
+      })))
+      if (batch.length < 100 || page >= 30) return out
+    }
+  })
 
   const openThreads = (repo: string, number: number) =>
     graphql(ThreadsResponse, threadsQuery, { org, repo, n: number }).pipe(
@@ -144,15 +185,16 @@ const enrichmentReads = (
       )
     )
 
-  return { diff, openThreads }
+  return { patches, openThreads }
 }
 
 export class GitHub extends Context.Service<GitHub, {
   listOpen(repo: string): Effect.Effect<ReadonlyArray<OpenPr>, GitHubError>
   details(repo: string, number: number): Effect.Effect<PullRequestDetails, GitHubError>
   files(repo: string, number: number): Effect.Effect<ReadonlyArray<PrFile>, GitHubError>
-  // The unified diff; GitHub refuses very large diffs, which fail.
-  diff(repo: string, number: number): Effect.Effect<string, GitHubError>
+  // Every changed file with its patch. Unlike the diff endpoint, which refuses PRs with more than
+  // 300 files, this works for every PR, up to GitHub's 3000 listed files.
+  patches(repo: string, number: number): Effect.Effect<ReadonlyArray<FilePatch>, GitHubError>
   // Unresolved review threads on current code.
   openThreads(repo: string, number: number): Effect.Effect<ReadonlyArray<ReviewThread>, GitHubError>
 }>()("pr-dashboard/sources/GitHub") {
@@ -237,9 +279,9 @@ export class GitHub extends Context.Service<GitHub, {
         }
       })
 
-      const { diff, openThreads } = enrichmentReads(authed, graphql, org)
+      const { patches, openThreads } = enrichmentReads(authed, graphql, org)
 
-      return GitHub.of({ listOpen, details, files, diff, openThreads })
+      return GitHub.of({ listOpen, details, files, patches, openThreads })
     })
   ).pipe(Layer.provide(FetchHttpClient.layer))
 }

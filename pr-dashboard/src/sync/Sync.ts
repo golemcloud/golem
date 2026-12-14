@@ -1,4 +1,4 @@
-import { Config, Context, Effect, Layer, Queue, Ref, Schema } from "effect"
+import { Cause, Config, Context, Effect, Layer, Queue, Ref, Schema } from "effect"
 import { createHash } from "node:crypto"
 import { compute } from "../compute/Compute.ts"
 import type { AppConfig } from "../domain/Config.ts"
@@ -43,7 +43,7 @@ const hashInputs = (inputs: unknown) =>
   createHash("sha256").update(stable(inputs)).digest("hex").slice(0, 16)
 
 const LINEAR_EVERY_MS = 60 * 60 * 1000
-const PLANNING_EVERY_MS = 6 * 60 * 60 * 1000
+const PLANNING_EVERY_MS = 60 * 60 * 1000
 
 const fetchPr = (github: GitHub["Service"], repo: string, key: string, pr: OpenPr) =>
   Effect.gen(function*() {
@@ -57,34 +57,108 @@ const fetchPr = (github: GitHub["Service"], repo: string, key: string, pr: OpenP
     } satisfies StoredPr
   })
 
-// Refetches the open PRs that changed or that a webhook marked stale, and drops closed ones.
+// GitHub bumps updatedAt on pushes, reviews, comments and edits, and the head covers force-pushes.
+// CI results and the merge state change without either, so they are compared too. A merge state
+// of UNKNOWN means GitHub has not computed it yet; the next list shows the computed one.
+const current = (old: StoredPr | undefined, pr: OpenPr) => {
+  if (old === undefined) return false
+  const details = old.source.details
+  const ci = (rollup: { readonly state: string } | null | undefined) => rollup?.state ?? null
+  return old.updatedAt === pr.updatedAt && old.headOid === pr.headRefOid &&
+    details.mergeStateStatus === pr.mergeStateStatus &&
+    ci(details.commits.nodes.at(-1)?.commit.statusCheckRollup) ===
+      ci(pr.commits.nodes.at(-1)?.commit.statusCheckRollup)
+}
+
+// Refetches the open PRs that changed or that a webhook marked stale, and drops closed ones. The
+// pass takes the marks at its start, so a webhook that arrives meanwhile marks the PR for the next
+// pass. A PR whose fetch fails keeps its mark and its stored copy, and the other PRs go on; if the
+// pass stops, the marks it did not reach go back.
 const syncOpenPrs = (
   config: AppConfig,
   github: GitHub["Service"],
   store: Store["Service"],
   wakeups: Wakeups["Service"],
   now: () => string
-) =>
-  Effect.gen(function*() {
+) => {
+  const remark = (keys: Iterable<string>) =>
+    Ref.update(wakeups.stalePrs, (marked) => new Set([...marked, ...keys]))
+  return Effect.gen(function*() {
     const stale = yield* Ref.getAndSet(wakeups.stalePrs, new Set<string>())
+    const unreached = new Set(stale)
     const stored = new Map((yield* store.prs).map((p) => [p.key, p]))
     const open = new Set<string>()
-    for (const repo of config.repositories) {
-      for (const pr of yield* github.listOpen(repo.name)) {
-        const key = `${repo.name}#${pr.number}`
-        open.add(key)
-        const old = stored.get(key)
-        // GitHub bumps updatedAt on pushes, reviews, comments and edits; the head covers the rest.
-        if (
-          old !== undefined && old.updatedAt === pr.updatedAt &&
-          old.headOid === pr.headRefOid && !stale.has(key)
-        ) continue
-        yield* store.putPr(yield* fetchPr(github, repo.name, key, pr), now())
+    const refetch = (repo: string, key: string, pr: OpenPr) =>
+      fetchPr(github, repo, key, pr).pipe(
+        Effect.flatMap((fetched) => store.putPr(fetched, now())),
+        Effect.catch((error) =>
+          Effect.andThen(
+            remark([key]),
+            Effect.logWarning("PR fetch failed, keeping the stored copy", {
+              pr: key,
+              reason: error.reason
+            })
+          )
+        ),
+        Effect.ensuring(Effect.sync(() => unreached.delete(key)))
+      )
+    yield* Effect.gen(function*() {
+      for (const repo of config.repositories) {
+        for (const pr of yield* github.listOpen(repo.name)) {
+          const key = `${repo.name}#${pr.number}`
+          open.add(key)
+          if (current(stored.get(key), pr) && !stale.has(key)) continue
+          yield* refetch(repo.name, key, pr)
+        }
       }
-    }
+    }).pipe(Effect.onError(() => remark(unreached)))
     yield* store.deletePrs([...stored.keys()].filter((k) => !open.has(k)))
     yield* store.markSynced("github", now())
   })
+}
+
+// A failed read keeps the stored copy, so fresh GitHub data still reaches the dashboard, and the
+// source is tried again on the next pass. The page header shows its last read time.
+const refreshOf = (
+  config: AppConfig,
+  linear: Linear["Service"],
+  planning: Planning["Service"],
+  store: Store["Service"],
+  wakeups: Wakeups["Service"],
+  now: () => string
+) => {
+  const due = (last: string | undefined, everyMs: number) =>
+    last === undefined || Date.now() - Date.parse(last) >= everyMs
+  const keepStored = (source: string) =>
+    Effect.catch((error: { readonly _tag: string; readonly reason: string }) =>
+      Effect.logWarning("source read failed, keeping the stored copy", {
+        source,
+        error: error._tag,
+        reason: error.reason
+      })
+    )
+
+  // Rereads Linear and the schedule when they are due, missing, or a webhook asked for it.
+  return Effect.gen(function*() {
+    const synced = yield* store.synced
+    const linearAsked = yield* Ref.getAndSet(wakeups.linearDue, false)
+    if (linearAsked || due(synced.linear, LINEAR_EVERY_MS) || (yield* store.linear) === null) {
+      yield* linear.issues(config.linearTeam).pipe(
+        Effect.flatMap((issues) => store.putLinear(issues, now())),
+        Effect.andThen(store.markSynced("linear", now())),
+        Effect.tapError(() => Ref.set(wakeups.linearDue, linearAsked)),
+        keepStored("linear")
+      )
+    }
+    if (due(synced.planning, PLANNING_EVERY_MS) || (yield* store.schedule) === null) {
+      yield* planning.load.pipe(
+        Effect.flatMap((schedule) => store.putSchedule(schedule, now())),
+        Effect.andThen(store.markSynced("planning", now())),
+        keepStored("planning")
+      )
+    }
+  })
+}
 
 export class Sync extends Context.Service<Sync, {
   // One pass: refetch changed PRs, refresh Linear and the schedule when they are due, recompute.
@@ -104,27 +178,22 @@ export class Sync extends Context.Service<Sync, {
       const toError = (cause: { readonly reason: string; readonly _tag: string }) =>
         new SyncError({ reason: `${cause._tag}: ${cause.reason}` })
       const now = () => new Date().toISOString()
-      const due = (last: string | undefined, everyMs: number) =>
-        last === undefined || Date.now() - Date.parse(last) >= everyMs
 
       const syncGitHub = syncOpenPrs(config, github, store, wakeups, now)
 
-      // Rereads Linear and the schedule when they are due, missing, or a webhook asked for it.
-      const refreshSources = Effect.gen(function*() {
-        const synced = yield* store.synced
-        const linearAsked = yield* Ref.getAndSet(wakeups.linearDue, false)
-        if (linearAsked || due(synced.linear, LINEAR_EVERY_MS) || (yield* store.linear) === null) {
-          yield* store.putLinear(yield* linear.issues(config.linearTeam), now())
-          yield* store.markSynced("linear", now())
-        }
-        if (due(synced.planning, PLANNING_EVERY_MS) || (yield* store.schedule) === null) {
-          yield* store.putSchedule(yield* planning.load, now())
-          yield* store.markSynced("planning", now())
-        }
-      })
+      const refreshSources = refreshOf(config, linear, planning, store, wakeups, now)
 
       const run = Effect.gen(function*() {
-        yield* syncGitHub
+        // A GitHub failure, such as a rate limit, keeps the stored PRs, so the pass still computes
+        // with fresh Linear and schedule data; the page header shows when GitHub was last read.
+        yield* syncGitHub.pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("GitHub sync failed, keeping the stored PRs", {
+              error: error._tag,
+              reason: error.reason
+            })
+          )
+        )
         yield* refreshSources
         const stored = yield* store.prs
         const prs = stored.map((p) => p.source)
@@ -134,7 +203,16 @@ export class Sync extends Context.Service<Sync, {
         const links = yield* store.links
         const notes = yield* store.notes
         const inputHash = hashInputs({ config, prs, issues, schedule, links, notes })
-        const previous = yield* store.dashboard
+        // A stored dashboard that no longer decodes, such as after a deploy that changed its
+        // shape, is replaced by this compute instead of failing every pass.
+        const previous = yield* store.dashboard.pipe(
+          Effect.catch((error) =>
+            Effect.as(
+              Effect.logWarning("stored dashboard unreadable", { reason: error.reason }),
+              null
+            )
+          )
+        )
         const sources = sourcesOf(yield* store.synced)
         // Equal inputs give the same dashboard, so only the source times change.
         if (previous !== null && previous.inputHash === inputHash) {
@@ -172,9 +250,10 @@ export class Sync extends Context.Service<Sync, {
       const sync = yield* Sync
       const wakeups = yield* Wakeups
       const minutes = yield* Config.Int("POLL_MINUTES").pipe(Config.withDefault(5))
+      // A defect is logged like a failure, so it cannot end the loop and freeze the dashboard.
       const pass = sync.run.pipe(
-        Effect.tapError((error) => Effect.logError("sync failed", { reason: error.reason })),
-        Effect.ignore
+        Effect.catch((error) => Effect.logError("sync failed", { reason: error.reason })),
+        Effect.catchCause((cause) => Effect.logError("sync broke", { cause: Cause.pretty(cause) }))
       )
       const nextWakeup = Queue.take(wakeups.queue).pipe(
         Effect.andThen(Effect.sleep("3 seconds")),

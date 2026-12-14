@@ -1,6 +1,6 @@
 import { Config, Context, Effect, Layer, Schema } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
-import { runInNewContext } from "node:vm"
+import JSON5 from "json5"
 import { Schedule } from "../domain/Inputs.ts"
 
 export class PlanningError
@@ -42,18 +42,24 @@ const decode = <A>(schema: Schema.Codec<A, unknown>, value: unknown, what: strin
     Effect.mapError((e) => new PlanningError({ reason: `${what}: ${e.message}` }))
   )
 
-// The planning site publishes its data as scripts that assign plain objects to `window`, and the
-// schedule page keeps its bars and edges in inline `const groups=[...]` and `const edges=[...]`.
-// Both are evaluated in an empty context, which has no access to this process, then decoded.
-const evaluate = (source: string, what: string) =>
+// The planning site publishes its data as JavaScript object literals: scripts that assign one
+// literal to `window.<name>`, and inline `const groups=[...]` and `const edges=[...]` on the
+// schedule page. They are parsed as JSON5, which reads that literal syntax as data and never runs
+// code, so a changed or hostile planning site cannot reach this process.
+const parseLiteral = (source: string, what: string) =>
   Effect.try({
-    try: () => {
-      const context: { window: Record<string, unknown> } = { window: {} }
-      runInNewContext(source, context, { timeout: 1000 })
-      return context.window
-    },
-    catch: (cause) => new PlanningError({ reason: `${what} did not evaluate: ${String(cause)}` })
+    try: (): unknown => JSON5.parse(source),
+    catch: (cause) =>
+      new PlanningError({ reason: `${what} is not a data literal: ${String(cause)}` })
   })
+
+const assigned = (script: string, name: string) => {
+  const marker = `window.${name} =`
+  const at = script.indexOf(marker)
+  return at < 0
+    ? Effect.fail(new PlanningError({ reason: `the script does not assign window.${name}` }))
+    : parseLiteral(script.slice(at + marker.length).trim().replace(/;\s*$/, ""), name)
+}
 
 const inlineArray = (page: string, name: string) =>
   Effect.gen(function*() {
@@ -66,9 +72,7 @@ const inlineArray = (page: string, name: string) =>
       if (page[i] === "[") depth++
       else if (page[i] === "]" && --depth === 0) break
     }
-    return yield* evaluate(`window.value = ${page.slice(from, i + 1)}`, name).pipe(
-      Effect.map((w) => w.value)
-    )
+    return yield* parseLiteral(page.slice(from, i + 1), name)
   })
 
 export const toSchedule = (
@@ -81,11 +85,11 @@ export const toSchedule = (
     const edges = yield* inlineArray(input.page, "edges").pipe(
       Effect.flatMap((v) => decode(Edges, v, "edges"))
     )
-    const progress = yield* evaluate(input.progressJs, "progress").pipe(
-      Effect.flatMap((w) => decode(Progress, w.golemProgress, "progress"))
+    const progress = yield* assigned(input.progressJs, "golemProgress").pipe(
+      Effect.flatMap((v) => decode(Progress, v, "progress"))
     )
-    const estimates = yield* evaluate(input.estimatesJs, "estimates").pipe(
-      Effect.flatMap((w) => decode(Estimates, w.golemEstimates, "estimates"))
+    const estimates = yield* assigned(input.estimatesJs, "golemEstimates").pipe(
+      Effect.flatMap((v) => decode(Estimates, v, "estimates"))
     )
 
     const phases: Record<string, Schedule["phases"][string]> = {}

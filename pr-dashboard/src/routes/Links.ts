@@ -1,5 +1,6 @@
 import { Effect, Schedule, Schema } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
+import { GitHubApp } from "../auth/GitHubApp.ts"
 import { Sessions } from "../auth/Session.ts"
 import { Store } from "../store/Store.ts"
 import { AppConfigRef } from "../sync/Sync.ts"
@@ -28,6 +29,7 @@ const shown = (store: Store["Service"], form: typeof LinkForm.Type) =>
 export const LinkRoutes = HttpRouter.use(Effect.fn(function*(router) {
   const config = yield* AppConfigRef
   const sessions = yield* Sessions
+  const app = yield* GitHubApp
   const store = yield* Store
   const wakeups = yield* Wakeups
 
@@ -35,7 +37,8 @@ export const LinkRoutes = HttpRouter.use(Effect.fn(function*(router) {
     "POST",
     "/links",
     Effect.gen(function*() {
-      const login = yield* sessions.viewer(config.org)
+      // The same rule as the page, which shows the forms: "owner" until sign-in is set up.
+      const login = (yield* app.credentials) === null ? "owner" : yield* sessions.viewer(config.org)
       if (login === null) return HttpServerResponse.text("sign in first", { status: 401 })
       const form = yield* HttpServerRequest.schemaBodyUrlParams(LinkForm)
       const open = (yield* store.dashboard)?.rows.some((r) => r.n === form.pr) ?? false

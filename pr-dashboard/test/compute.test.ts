@@ -100,6 +100,21 @@ describe("compute", () => {
     expect(rows.find((r) => r.n === "golem#6")?.action).toBe("merge")
   })
 
+  it("marks an approved PR ready to merge only once CI is green or it has no checks", () => {
+    const states = [
+      ["SUCCESS", "merge"],
+      [null, "merge"],
+      ["PENDING", "ci-running"],
+      ["EXPECTED", "ci-running"],
+      ["ERROR", "author"],
+      ["FAILURE", "author"]
+    ] as const
+    states.forEach(([ci, action], i) => {
+      const source = pr({ number: 20 + i, title: "fix", head: `ci${i}`, approvedBy: "bob", ci })
+      expect([ci, run([source]).rows[0]?.action]).toEqual([ci, action])
+    })
+  })
+
   it("gives the same dashboard whatever order the inputs arrive in", () => {
     expect(run([...prs].reverse())).toEqual(run(prs))
   })

@@ -39,11 +39,17 @@ const ruleMatcher = (rule: ReviewRule): (file: string) => boolean => {
 
 const hasNewCommits = (newCommits: NewCommits) => newCommits === "rebased" || (newCommits ?? 0) > 0
 
+// CI states of GitHub's status rollup. No rollup means the PR has no checks, which counts as green,
+// because pull requests to main run none. PENDING and EXPECTED mean checks are still to report.
+const CI_RED = ["FAILURE", "ERROR"]
+const ciGreen = (ci: string | null) => ci === null || ci === "SUCCESS"
+
 const nextAction = (p: Pr, approved: boolean, fresh: boolean, reviewed: boolean): Action => {
   if (p.draft) return "draft"
-  if (p.ci === "FAILURE") return "author"
+  if (p.ci !== null && CI_RED.includes(p.ci)) return "author"
   if (approved && !fresh && p.openThreadsCurrent === 0) {
-    return p.mergeState === "DIRTY" ? "conflicts" : "merge"
+    if (p.mergeState === "DIRTY") return "conflicts"
+    return ciGreen(p.ci) ? "merge" : "ci-running"
   }
   if (fresh) return "re-review"
   if (!reviewed) return "review"
@@ -124,7 +130,7 @@ const commitsToReview = (p: Pr): number | "rebased" =>
     ? "rebased"
     : (p.commitsAfterReviewedHead ?? p.commitsSince ?? 0)
 
-const MERGEABLE: ReadonlyArray<Action> = ["merge", "merge-after-base", "conflicts"]
+const MERGEABLE: ReadonlyArray<Action> = ["merge", "merge-after-base", "ci-running", "conflicts"]
 
 export const review = (ctx: Context, p: Pr): ReviewState => {
   const states = Object.values(p.reviewers).map((r) => r.state)

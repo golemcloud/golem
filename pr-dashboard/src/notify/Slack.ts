@@ -69,8 +69,14 @@ export class Notifier extends Context.Service<Notifier, {
             store.markNotified(ready.row.n, ready.headOid, new Date().toISOString())
           ),
           Effect.andThen(Effect.logInfo("sent Slack message", { pr: ready.row.n })),
+          // The webhook URL is the secret and errors print the request URL, so log only the kind of
+          // failure and the status.
           Effect.catch((error) =>
-            Effect.logError("Slack message failed", { pr: ready.row.n, reason: String(error) })
+            Effect.logError("Slack message failed", {
+              pr: ready.row.n,
+              error: error._tag,
+              status: "response" in error ? (error.response?.status ?? null) : null
+            })
           )
         )
 

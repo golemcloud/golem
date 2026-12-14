@@ -75,6 +75,7 @@ export const formatUtc = (iso: string | null) => {
 export const ACTION: Record<Action, readonly [string, "success" | "info" | "warning" | null]> = {
   merge: ["Ready to merge", "success"],
   "merge-after-base": ["Approved, merge after base", "info"],
+  "ci-running": ["Approved, CI running", "info"],
   conflicts: ["Approved, has conflicts", "warning"],
   "re-review": ["Re-review", "warning"],
   review: ["Needs first review", "info"],
@@ -93,6 +94,7 @@ const flagged = (r: Row) =>
 const GROUP: Record<Action, string> = {
   merge: "Ready to merge",
   "merge-after-base": "Ready to merge",
+  "ci-running": "Ready to merge",
   required: "Needs review",
   "re-review": "Needs review",
   review: "Needs review",
@@ -102,7 +104,7 @@ const GROUP: Record<Action, string> = {
 }
 export const GROUP_SUB: Record<string, string> = {
   "Fix first": "unblocks every other merge",
-  "Ready to merge": "approved by everyone required, CI green, no new commits",
+  "Ready to merge": "approved by everyone required, no new commits; merge once CI is green",
   "Needs review": "first review, re-review after new commits, or a required reviewer",
   "Waiting on author": "open threads, conflicts or red CI",
   Drafts: "not ready for review"

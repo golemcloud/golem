@@ -62,6 +62,7 @@ interface PrSpec {
   readonly base?: string
   readonly author?: string
   readonly approvedBy?: string
+  readonly ci?: string | null
   readonly files?: Array<[string, number]>
 }
 export const pr = (s: PrSpec): PrSource => {
@@ -69,7 +70,7 @@ export const pr = (s: PrSpec): PrSource => {
   const commit = {
     oid: `c${s.number}`,
     committedDate: "2026-12-10T00:00:00Z",
-    statusCheckRollup: { state: "SUCCESS" }
+    statusCheckRollup: s.ci === null ? null : { state: s.ci ?? "SUCCESS" }
   }
   return {
     repo: "golem",

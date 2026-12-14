@@ -1,4 +1,4 @@
-import { Config, Context, Effect, Layer, Option, Queue, Ref, Schema } from "effect"
+import { Cause, Config, Context, Effect, Layer, Option, Queue, Ref, Schema } from "effect"
 import type { Row } from "../domain/Dashboard.ts"
 import type { PrSource } from "../domain/Inputs.ts"
 import { GitHub } from "../sources/GitHub.ts"
@@ -6,8 +6,8 @@ import { Store } from "../store/Store.ts"
 import { Wakeups } from "../sync/Wakeups.ts"
 import { AmpJob } from "./AmpJob.ts"
 import {
-  candidates,
   type JobSpec,
+  openIssues,
   parseOutput,
   selectJobs,
   summaryPrompt,
@@ -25,7 +25,16 @@ class JobFailed
   })
 {}
 
+// A job's input could not be read, such as on a GitHub 5xx. The model did not run, so nothing is
+// stored and the next plan queues the job again.
+class InputFailed
+  extends Schema.TaggedError<InputFailed, { readonly brand: unique symbol }>()("InputFailed", {
+    reason: Schema.String
+  })
+{}
+
 const failed = (cause: { readonly message: string }) => new JobFailed({ reason: cause.message })
+const unread = (cause: { readonly message: string }) => new InputFailed({ reason: cause.message })
 
 // What a job sends to the model, or an answer that needs no model, such as no candidate tickets.
 type JobInput =
@@ -51,22 +60,23 @@ export class Enricher extends Context.Service<Enricher, {
 const jobInput =
   (github: GitHub["Service"], store: Store["Service"]) =>
   (job: JobSpec, row: Row, source: PrSource) =>
-    Effect.gen(function*(): Effect.fn.Return<JobInput, JobFailed> {
+    Effect.gen(function*(): Effect.fn.Return<JobInput, JobFailed | InputFailed> {
       const [repo] = job.prKey.split("#")
       if (job.kind === "summary") {
-        const diff = yield* github.diff(repo ?? "", row.num).pipe(
-          Effect.orElseSucceed(() => "(GitHub did not return the diff; it may be too large.)")
-        )
-        return { prompt: summaryPrompt({ row, source, diff }), allowed: new Set() }
+        const patches = yield* github.patches(repo ?? "", row.num).pipe(Effect.mapError(unread))
+        const threads = row.openThreads === 0
+          ? []
+          : yield* github.openThreads(repo ?? "", row.num).pipe(Effect.mapError(unread))
+        return { prompt: summaryPrompt({ row, source, patches, threads }), allowed: new Set() }
       }
       if (job.kind === "threads") {
         const threads = yield* github.openThreads(repo ?? "", row.num).pipe(
-          Effect.mapError(failed)
+          Effect.mapError(unread)
         )
         if (threads.length === 0) return yield* new JobFailed({ reason: "no open threads" })
         return { prompt: threadsPrompt(row, threads), allowed: new Set() }
       }
-      const issues = candidates((yield* store.linear.pipe(Effect.mapError(failed))) ?? {}, source)
+      const issues = openIssues((yield* store.linear.pipe(Effect.mapError(unread))) ?? {})
       if (issues.length === 0) return { answer: JSON.stringify({ tickets: [] }) }
       return { prompt: ticketsPrompt(source, issues), allowed: new Set(issues.map((i) => i.id)) }
     })
@@ -85,6 +95,21 @@ const askModel = (amp: AmpJob["Service"]) => (job: JobSpec, input: JobInput) => 
     Effect.retry({ times: 1 })
   )
 }
+
+// Logs a store failure or a defect of one job, so it cannot end the worker.
+const survive =
+  (job: JobSpec) =>
+  <E extends { readonly reason: string }>(
+    self: Effect.Effect<void, E>
+  ) =>
+    self.pipe(
+      Effect.catch((e) =>
+        Effect.logError("inference job failed to run", { job: job.key, reason: e.reason })
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logError("inference job broke", { job: job.key, cause: Cause.pretty(cause) })
+      )
+    )
 
 // Whether today's jobs reached the cap. The first time each day, it says so; every time, it drops
 // the queue, so the next day's passes plan the jobs again.
@@ -113,7 +138,7 @@ const live = Layer.effect(
     const github = yield* GitHub
     const amp = yield* AmpJob
     const wakeups = yield* Wakeups
-    const cap = yield* Config.Int("AMP_JOB_DAILY_CAP").pipe(Config.withDefault(200))
+    const cap = yield* Config.Int("AMP_JOB_DAILY_CAP").pipe(Config.withDefault(500))
     const queue = yield* Queue.unbounded<JobSpec>()
     const queued = yield* Ref.make<ReadonlySet<string>>(new Set())
     const capReached = yield* dailyCap(store, cap, queue, queued)
@@ -138,10 +163,17 @@ const live = Layer.effect(
         if (found === null) return
         if (yield* capReached) return
         const startedAt = new Date().toISOString()
-        const outcome = yield* inputOf(job, found.row, found.source).pipe(
-          Effect.flatMap((input) => ask(job, input)),
-          Effect.result
-        )
+        const input = yield* inputOf(job, found.row, found.source).pipe(Effect.result)
+        if (input._tag === "Failure" && input.failure._tag === "InputFailed") {
+          return yield* Effect.logWarning("inference job input unavailable; retrying later", {
+            pr: job.prKey,
+            kind: job.kind,
+            reason: input.failure.reason
+          })
+        }
+        const outcome = input._tag === "Failure"
+          ? input
+          : yield* ask(job, input.success).pipe(Effect.result)
         const done = outcome._tag === "Success"
         yield* store.putJob({
           key: job.key,
@@ -163,9 +195,7 @@ const live = Layer.effect(
         yield* Effect.logInfo("inference job done", { pr: job.prKey, kind: job.kind })
         yield* wakeups.wakeGitHub([])
       }).pipe(
-        Effect.catch((e) =>
-          Effect.logError("inference job broke", { job: job.key, reason: e.reason })
-        ),
+        survive(job),
         Effect.ensuring(
           Ref.update(queued, (keys) => new Set([...keys].filter((k) => k !== job.key)))
         )

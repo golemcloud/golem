@@ -5,6 +5,7 @@ import { RowNotes } from "./Notes.ts"
 export const Action = Schema.Literals([
   "merge",
   "merge-after-base",
+  "ci-running",
   "conflicts",
   "re-review",
   "review",

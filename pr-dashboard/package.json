@@ -19,7 +19,8 @@
     "@ampcode/cli": "0.0.1797264054-g4f961c",
     "@effect/platform-node": "4.2.1",
     "@effect/sql-sqlite-node": "4.2.1",
-    "effect": "4.2.1"
+    "effect": "4.2.1",
+    "json5": "^2.2.3"
   },
   "devDependencies": {
     "@effect/tsgo": "0.78.0",

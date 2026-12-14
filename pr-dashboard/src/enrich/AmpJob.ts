@@ -1,4 +1,4 @@
-import { Config, Context, Effect, Layer, Option, Redacted, Schema } from "effect"
+import { Config, Context, Effect, Layer, Option, Redacted, Schema, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { mkdtemp, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
@@ -71,6 +71,15 @@ const readOutput = (lines: ReadonlyArray<string>) => {
   return Effect.succeed({ threadId: result.value.session_id, output: result.value.result })
 }
 
+const PASSED = ["PATH", "HOME", "TMPDIR", "LANG", "AMP_URL"]
+const passedEnv = () =>
+  Object.fromEntries(
+    PASSED.flatMap((name) => {
+      const value = process.env[name]
+      return value === undefined ? [] : [[name, value]]
+    })
+  )
+
 export class AmpJob extends Context.Service<AmpJob, {
   run(prompt: string): Effect.Effect<AmpJobResult, AmpJobError>
 }>()("pr-dashboard/enrich/AmpJob") {
@@ -84,9 +93,8 @@ export class AmpJob extends Context.Service<AmpJob, {
       )
       const bin = ampBinary()
       const settings = yield* settingsFile
-      const args = (prompt: string) => [
+      const args = [
         "-x",
-        prompt,
         "--stream-json",
         "--visibility",
         "private",
@@ -99,12 +107,15 @@ export class AmpJob extends Context.Service<AmpJob, {
       ]
 
       const run = Effect.fn("AmpJob.run")(function*(prompt: string) {
-        // `amp -x` also reads a prompt from a piped stdin and waits for it to close, so stdin must
-        // not be a pipe.
-        const command = ChildProcess.make(bin, args(prompt), {
-          env: { AMP_API_KEY: Redacted.value(apiKey) },
-          extendEnv: true,
-          stdin: "ignore"
+        // The prompt goes to stdin, which closes after it, because one command-line argument holds
+        // at most 128 KB on Linux. `amp -x` without a prompt argument reads stdin to its end.
+        // The child gets only what `amp` needs, not the dashboard's own secrets. A run that
+        // outlives the timeout is sent SIGTERM, then SIGKILL 10 seconds later.
+        const command = ChildProcess.make(bin, args, {
+          env: { ...passedEnv(), AMP_API_KEY: Redacted.value(apiKey) },
+          extendEnv: false,
+          forceKillAfter: "10 seconds",
+          stdin: Stream.make(new TextEncoder().encode(prompt))
         })
         const lines = yield* spawner.lines(command).pipe(
           Effect.mapError((cause) =>

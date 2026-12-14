@@ -161,8 +161,10 @@ export class GitHubApp extends Context.Service<GitHubApp, {
       const signIn = (code: string) =>
         Effect.flatMap(required, (app) => userLogin(http, api, app, code))
 
-      // GitHub answers 204 for a member and 404 otherwise. Asking with the installation token means
-      // the dashboard never keeps a user's own token.
+      // GitHub answers 204 for a member and 404 for anyone else. Any other status, such as a rate
+      // limit or a 5xx, fails: callers delete sessions and tokens on "not a member", so a GitHub
+      // hiccup must not count as one. Asking with the installation token means the dashboard never
+      // keeps a user's own token.
       const isMember = (login: string, org: string) =>
         installationToken(org).pipe(
           Effect.flatMap((token) =>
@@ -172,7 +174,13 @@ export class GitHubApp extends Context.Service<GitHubApp, {
               ).pipe(HttpClientRequest.bearerToken(token))
             ).pipe(Effect.mapError(fail))
           ),
-          Effect.map((response) => response.status === 204)
+          Effect.flatMap((response) =>
+            response.status === 204 || response.status === 404
+              ? Effect.succeed(response.status === 204)
+              : Effect.fail(
+                new GitHubAppError({ reason: `membership check answered ${response.status}` })
+              )
+          )
         )
 
       return GitHubApp.of({ credentials, completeManifest, installationToken, signIn, isMember })

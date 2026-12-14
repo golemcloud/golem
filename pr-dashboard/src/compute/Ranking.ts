@@ -34,6 +34,7 @@ const EFFORT: Record<Action, number> = {
   required: 0.8,
   merge: 1,
   "merge-after-base": 0.9,
+  "ci-running": 0.9,
   conflicts: 0.7,
   "re-review": 0.8,
   review: 0.6,
@@ -43,6 +44,7 @@ const EFFORT: Record<Action, number> = {
 const TIER: Record<Action, number> = {
   merge: 2000,
   "merge-after-base": 2000,
+  "ci-running": 2000,
   conflicts: 1500,
   required: 1500,
   "re-review": 1500,
@@ -53,6 +55,7 @@ const TIER: Record<Action, number> = {
 const ACTIONABLE: ReadonlyArray<Action> = [
   "merge",
   "merge-after-base",
+  "ci-running",
   "re-review",
   "review",
   "conflicts",
