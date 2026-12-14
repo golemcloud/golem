@@ -160,8 +160,11 @@ impl SessionOutput for CallOutput {
 
 /// Copies the call's `stdin` into the session's input, waiting while the input is full, so the
 /// host holds what the shell has not read yet. Its clean end ends the input; a failure hangs it
-/// up, as a terminal that goes away. While the shell has no room for a chunk, the next item is
-/// read and held, so a failure right behind it hangs up the input without waiting for room.
+/// up, as a terminal that goes away. The stream gives a failure only after the items in front of
+/// it. While the shell has no room for a chunk, the next item is read and held, so a failure
+/// right behind that chunk hangs up the input without waiting for room. Any further item waits
+/// in the stream until the shell reads: a failure behind it stays unseen while the command that
+/// runs does not read `stdin`.
 #[cfg(any(target_arch = "wasm32", test))]
 async fn pump<E: std::fmt::Debug>(
     stdin: impl futures::Stream<Item = Result<Vec<u8>, E>>,

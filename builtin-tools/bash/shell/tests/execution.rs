@@ -1228,6 +1228,38 @@ fn other_text_past_the_input_limit_ends_the_session() {
 }
 
 #[test]
+fn the_input_limit_counts_a_here_documents_delimiter() {
+    run(async {
+        let head = "cat <<END | wc -c\n";
+        let limit = 1 << 20;
+        for over in [0, 1] {
+            let body_len = limit - head.len() - "END\n".len() + over;
+            let mut body = format!("{}\n", "x".repeat(999)).repeat(body_len / 1000);
+            if !body_len.is_multiple_of(1000) {
+                body.push_str(&format!("{}\n", "y".repeat(body_len % 1000 - 1)));
+            }
+            let input = format!("{head}{body}END\necho \"next $?\"\n");
+            let (stdout, stderr, status) = interact(&keyed("k"), "/", &input).await;
+            // Each line of the body brings the continuation prompt.
+            let stdout = stdout.replace("> ", "");
+            if over == 0 {
+                // A command of exactly 1 MiB, its delimiter included, runs.
+                assert_eq!(stdout, format!("k:/$ {body_len}\nk:/$ next 0\nk:/$ "));
+                assert_eq!(stderr, "exit\n");
+            } else {
+                // One byte more is refused, and the reader goes on after the delimiter.
+                assert_eq!(stdout, "k:/$ k:/$ next 2\nk:/$ ");
+                assert_eq!(
+                    stderr,
+                    "bash: a command exceeds the 1 MiB input limit of bash-tool\nexit\n"
+                );
+            }
+            assert_eq!(status, 0);
+        }
+    });
+}
+
+#[test]
 fn a_cut_line_that_a_backslash_continues_stays_in_the_refused_here_document() {
     run(async {
         let mut shell = Session::new_interactive().await.unwrap();
@@ -1348,6 +1380,35 @@ fn history_stays_in_the_session() {
             std::fs::read_dir(home.path()).unwrap().count(),
             0,
             "no history file is written"
+        );
+    });
+}
+
+#[test]
+fn history_follows_the_history_option_and_histsize() {
+    run(async {
+        // As in bash, `set +o history` is recorded and the lines after it are not.
+        let (stdout, _, _) = interact(
+            &keyed("k"),
+            "/",
+            "set +o history\necho hidden\nset -o history\nhistory\n",
+        )
+        .await;
+        assert_eq!(
+            stdout,
+            "k:/$ k:/$ hidden\nk:/$ k:/$     1  set +o history\n    2  history\nk:/$ "
+        );
+        // `HISTSIZE` keeps the last commands, numbered from 1 again; `HISTSIZE=0` keeps nothing,
+        // and a negative `HISTSIZE` keeps everything.
+        let (stdout, _, _) = interact(
+            &keyed("k"),
+            "/",
+            "echo a\nHISTSIZE=2\necho b\nhistory\nHISTSIZE=0\nhistory\nHISTSIZE=-1\necho c\nhistory\n",
+        )
+        .await;
+        assert_eq!(
+            stdout,
+            "k:/$ a\nk:/$ k:/$ b\nk:/$     1  echo b\n    2  history\nk:/$ k:/$ k:/$ k:/$ c\nk:/$     1  echo c\n    2  history\nk:/$ "
         );
     });
 }

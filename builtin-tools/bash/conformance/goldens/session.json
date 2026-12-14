@@ -10,6 +10,36 @@
     "text": "next 130\ntrap 0\n"
    }
   },
+  "session: INT leaves no loop behind": {
+   "script": "76d62e6e61eafc0c",
+   "status": 0,
+   "stderr": {
+    "text": "\nbash: break: only meaningful in a `for', `while', or `until' loop\nexit\n"
+   },
+   "stdout": {
+    "text": "st=0\n"
+   }
+  },
+  "session: INT restores the options that `local -` saved": {
+   "script": "22c2b7084527a606",
+   "status": 0,
+   "stderr": {
+    "text": "\nexit\n"
+   },
+   "stdout": {
+    "text": "[] 130\n"
+   }
+  },
+  "session: a blank line keeps the last status": {
+   "script": "869b89808a6bfc3c",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "1\n"
+   }
+  },
   "session: a child shell, a subshell and a substitution exit without writing exit": {
    "script": "52b4ee735245e03c",
    "status": 0,
@@ -28,6 +58,16 @@
    },
    "stdout": {
     "text": "1\n2\nyes\na\nb\none two\n"
+   }
+  },
+  "session: a comment line keeps the last status": {
+   "script": "313584235622786f",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "1\n"
    }
   },
   "session: a diagnostic names the shell, also in a function or a sourced file": {
@@ -140,6 +180,16 @@
     "text": "after 2\nagain\n"
    }
   },
+  "session: a syntax error goes to the shell's descriptor 2": {
+   "script": "09fb1e4ab6ba6d4d",
+   "status": 0,
+   "stderr": {
+    "text": ""
+   },
+   "stdout": {
+    "text": "bash: syntax error near unexpected token `)'\nafter 2\nexit\n"
+   }
+  },
   "session: an error ends its command, not the session": {
    "script": "b368a8970ef2fb0c",
    "status": 0,
@@ -220,6 +270,26 @@
     "text": "sub 4\nbye\n"
    }
   },
+  "session: exit with a status that is not a number goes on": {
+   "script": "7699fcc8961bc93c",
+   "status": 0,
+   "stderr": {
+    "text": "exit\nbash: exit: x: numeric argument required\nexit\n"
+   },
+   "stdout": {
+    "text": "same 2\nnext 0\n"
+   }
+  },
+  "session: exit with too many arguments ends the command line, not the shell": {
+   "script": "c1263483ffb7de1d",
+   "status": 0,
+   "stderr": {
+    "text": "exit\nbash: exit: too many arguments\nexit\nbash: exit: too many arguments\nexit\n"
+   },
+   "stdout": {
+    "text": "next 2\nnext 2\n"
+   }
+  },
   "session: only an unescaped backslash outside a comment continues a line": {
    "script": "462b2ff1791d2bf4",
    "status": 0,
@@ -238,6 +308,16 @@
    },
    "stdout": {
     "text": "before\n"
+   }
+  },
+  "session: the end of the input after a blank line keeps the last status": {
+   "script": "45f3010f64f86b0f",
+   "status": 1,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": ""
    }
   },
   "session: the end of the input ends it with the last status": {

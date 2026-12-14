@@ -428,6 +428,14 @@ impl Session {
             } else {
                 stderr.push_str(&stateless::diagnostic("bash", &error));
             }
+            if self.input.is_some() {
+                return self
+                    .execute_program(Work::Refused {
+                        diagnostic: &stderr,
+                        status,
+                    })
+                    .await;
+            }
             return LineResult {
                 stderr: stderr.into_bytes(),
                 exit_code: status,
@@ -479,6 +487,11 @@ impl Session {
                     self.shell.compose_prompt().await
                 };
                 *prompt = expanded.unwrap_or_default();
+                Ok(brush_core::ExecutionResult::new(status))
+            }
+            Work::Refused { diagnostic, status } => {
+                use std::io::Write as _;
+                let _ = params.stderr(&self.shell).write_all(diagnostic.as_bytes());
                 Ok(brush_core::ExecutionResult::new(status))
             }
         }
@@ -717,7 +730,9 @@ impl Session {
                     .and_then(|result| result.terminating_signal);
                 if interactive && signal == Some(brush_core::execution::process::signals::INT) {
                     // INT ends the command line of an interactive bash, not the shell: no EXIT
-                    // trap, and the shell starts a new line.
+                    // trap, and the shell starts a new line with nothing of the stopped line left
+                    // behind, such as the options that `local -` saved or an enclosing loop.
+                    self.shell.return_to_top_level();
                     use std::io::Write as _;
                     let _ = params.stderr(&self.shell).write_all(b"\n");
                     return result;
@@ -928,6 +943,9 @@ enum Work<'a> {
         continuation: bool,
         prompt: &'a mut String,
     },
+    /// A session's line that validation refused: its diagnostic goes to the shell's descriptor
+    /// 2, which `exec 2>&1` may have moved, as in bash, and `$?` becomes `status`.
+    Refused { diagnostic: &'a str, status: u8 },
 }
 
 /// The status of a session whose input hung up: a shell that SIGHUP ended.

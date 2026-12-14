@@ -233,6 +233,86 @@
       }
     },
     {
+      "name": "session: INT restores the options that `local -` saved",
+      "script": "f() { local -; set -u; kill -INT $$; }; f\necho \"[$UNSET_X]\" $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: INT leaves no loop behind",
+      "script": "for i in 1 2; do kill -INT $$; done\nbreak; echo st=$?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a blank line keeps the last status",
+      "script": "false\n\necho $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a comment line keeps the last status",
+      "script": "false\n# note\necho $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: the end of the input after a blank line keeps the last status",
+      "script": "false\n\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a syntax error goes to the shell's descriptor 2",
+      "script": "exec 2>&1\n)\necho after $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: exit with too many arguments ends the command line, not the shell",
+      "script": "exit 1 2; echo same $?\necho next $?\nf() { exit 1 2; echo inner; }; f; echo same\necho next $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: exit with a status that is not a number goes on",
+      "script": "exit x 2; echo same $?\necho next $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
       "name": "session: another signal that ends the shell ends the session (USR1)",
       "script": "trap 'echo trap $?' EXIT\nkill -USR1 $$; echo same $?\necho next\n",
       "tags": [

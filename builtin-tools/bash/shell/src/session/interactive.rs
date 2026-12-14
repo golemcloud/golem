@@ -8,7 +8,9 @@ use brush_core::{
     SourceInfo,
 };
 
-use super::{AgentIdentity, HUNG_UP, Session, SessionInput, SessionOutput, prompt, stateless};
+use super::{
+    AgentIdentity, HUNG_UP, LineResult, Session, SessionInput, SessionOutput, prompt, stateless,
+};
 
 /// The most text one command may hold. A longer command is refused and none of it runs.
 const MAX_COMMAND_BYTES: usize = 1 << 20;
@@ -69,6 +71,7 @@ impl Session {
             let mut command = String::new();
             let mut document: Option<HereDocumentBody> = None;
             let mut refused = false;
+            let mut empty = false;
             let at_end = loop {
                 let Some((line, cut)) = read_whole_line(&input).await else {
                     break true;
@@ -76,6 +79,13 @@ impl Session {
                 let line = String::from_utf8_lossy(&line);
                 if let Some(body) = &mut document {
                     if body.ends_with(&line) {
+                        // The delimiter counts toward the limit; a refused body keeps it, so the
+                        // command ends where it does.
+                        if !refused && command.len() + line.len() > MAX_COMMAND_BYTES {
+                            refused = true;
+                            command.truncate(body.start);
+                            output.stderr(TOO_LONG.as_bytes().to_vec()).await;
+                        }
                         command.push_str(&line);
                         document = None;
                     } else if !refused {
@@ -98,6 +108,10 @@ impl Session {
                 if document.is_none() {
                     match self.completeness(&command) {
                         Completeness::Complete => break false,
+                        Completeness::Empty => {
+                            empty = true;
+                            break false;
+                        }
                         Completeness::HereDocument(body) => document = Some(body),
                         Completeness::More => {}
                     }
@@ -111,9 +125,17 @@ impl Session {
             if refused {
                 self.shell.set_last_exit_status(REFUSED);
             } else if !command.is_empty() && !hung_up {
-                let _ = self.shell.add_to_history(&command);
+                if self.shell.options().enable_command_history {
+                    let _ = self.shell.add_to_history(&command);
+                    self.trim_history();
+                }
                 let lines = command.lines().count().max(1);
-                let result = self.run(&command).await;
+                // A line with no command runs nothing, so `$?` stays as it was.
+                let result = if empty {
+                    LineResult::default()
+                } else {
+                    self.run(&command).await
+                };
                 self.shell.increment_interactive_line_offset(lines);
                 output.stdout(result.stdout).await;
                 output.stderr(result.stderr).await;
@@ -129,6 +151,32 @@ impl Session {
                 let status = self.exit(output).await;
                 return if hung_up { HUNG_UP } else { status };
             }
+        }
+    }
+
+    /// Drops the oldest history entries above `HISTSIZE`, as bash keeps the last `HISTSIZE`
+    /// commands. An unset or empty `HISTSIZE`, or one that is negative or not a number, keeps
+    /// them all.
+    fn trim_history(&mut self) {
+        let Some(limit) = self
+            .shell
+            .env_str("HISTSIZE")
+            .and_then(|size| size.trim().parse::<i64>().ok())
+            .and_then(|size| usize::try_from(size).ok())
+        else {
+            return;
+        };
+        let Some(history) = self.shell.history_mut() else {
+            return;
+        };
+        let excess = history.count().saturating_sub(limit);
+        if excess == 0 {
+            return;
+        }
+        let kept: Vec<_> = history.iter().skip(excess).cloned().collect();
+        let _ = history.clear();
+        for item in kept {
+            let _ = history.add(item);
         }
     }
 
@@ -225,6 +273,7 @@ impl Session {
             Err(brush_parser::ParseError::ParsingAtEndOfInput) => Completeness::More,
             Err(_) => Completeness::Complete,
             Ok(_) if self.ends_with_line_continuation(input) => Completeness::More,
+            Ok(program) if program.complete_commands.is_empty() => Completeness::Empty,
             Ok(_) => Completeness::Complete,
         }
     }
@@ -255,6 +304,8 @@ impl Session {
 /// What the line reader still needs before it runs a command.
 enum Completeness {
     Complete,
+    /// A whole input with no command in it, such as a blank or comment-only line.
+    Empty,
     More,
     /// The body of a here-document, up to its delimiter.
     HereDocument(HereDocumentBody),
@@ -375,9 +426,13 @@ fn odd_backslashes(odd: bool, part: &[u8]) -> bool {
 /// interactive bash does; a subshell, a substitution and a child shell (`bash -c`, which starts
 /// with the options of a shell that is not interactive) do not. A failed write still exits, as
 /// in bash.
+///
+/// As in an interactive bash, the shell itself does not exit on a status with more operands
+/// after it: the rest of the command line is abandoned with status 2. A first operand that is not
+/// a number is reported as such, and the command line goes on.
 fn exit(
     context: ExecutionContext<'_>,
-    args: Vec<CommandArg>,
+    mut args: Vec<CommandArg>,
 ) -> BoxFuture<'_, Result<ExecutionResult, brush_core::Error>> {
     Box::pin(async move {
         if context.shell.options().interactive && !context.shell.in_subshell_environment() {
@@ -391,7 +446,39 @@ fn exit(
                 use std::io::Write;
                 let _ = context.stderr().write_all(b"exit\n");
             }
+            if args.len() > 2 {
+                let numeric = args[1].to_string().trim().parse::<i64>().is_ok();
+                if numeric {
+                    return Err(brush_core::Error::from(brush_core::ErrorKind::BuiltinError(
+                        Box::new(TooManyArguments),
+                        "exit".to_owned(),
+                    ))
+                    .into_fatal());
+                }
+                args.truncate(2);
+            }
         }
         (*EXIT)(context, args).await
     })
 }
+
+/// `exit` with more than one operand in the interactive shell itself: a usage error that
+/// abandons the command line.
+#[derive(Debug)]
+struct TooManyArguments;
+
+impl std::fmt::Display for TooManyArguments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("too many arguments")
+    }
+}
+
+impl std::error::Error for TooManyArguments {}
+
+impl From<&TooManyArguments> for brush_core::ExecutionExitCode {
+    fn from(_: &TooManyArguments) -> Self {
+        Self::InvalidUsage
+    }
+}
+
+impl brush_core::BuiltinError for TooManyArguments {}

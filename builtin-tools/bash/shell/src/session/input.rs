@@ -3,6 +3,7 @@
 //! and the program it runs.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
@@ -11,39 +12,68 @@ use brush_core::openfiles::{OpenFile, Stream};
 /// The most bytes [`SessionInput::send`] queues that the shell has not read.
 const CAPACITY: usize = 64 << 10;
 
+/// The number of the next [`SessionInput`] handle.
+static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Default)]
 struct Shared {
     buffer: VecDeque<u8>,
     ended: bool,
     hung_up: bool,
-    /// The readers and senders that wait for a change, each once.
-    waiting: Vec<Waker>,
+    /// The readers and senders that wait for a change: one waker for each handle, which each
+    /// poll through that handle replaces.
+    waiting: Vec<(usize, Waker)>,
     /// The one task that waits for a hang-up; each poll replaces it.
     hang_up_waiter: Option<Waker>,
 }
 
 impl Shared {
-    /// Wakes `waker` at the next change, unless it already waits.
-    fn wait(&mut self, waker: &Waker) {
-        if !self.waiting.iter().any(|waiting| waiting.will_wake(waker)) {
-            self.waiting.push(waker.clone());
+    /// Wakes `waker` at the next change, in place of the waker that `handle` left before.
+    fn wait(&mut self, handle: usize, waker: &Waker) {
+        match self
+            .waiting
+            .iter_mut()
+            .find(|(waiting, _)| *waiting == handle)
+        {
+            Some((_, waiting)) => waiting.clone_from(waker),
+            None => self.waiting.push((handle, waker.clone())),
         }
     }
 }
 
-/// The session's input. A clone is the same input; [`SessionInput::send`],
-/// [`SessionInput::push`], [`SessionInput::end`] and [`SessionInput::hang_up`] are its writing
-/// side.
-#[derive(Clone, Default)]
-pub struct SessionInput(Arc<Mutex<Shared>>);
+/// The session's input. A clone is the same input, through a handle of its own: each handle
+/// waits for at most one task, as a reader, a sender or the line reader each holds one.
+/// [`SessionInput::send`], [`SessionInput::push`], [`SessionInput::end`] and
+/// [`SessionInput::hang_up`] are its writing side.
+pub struct SessionInput {
+    shared: Arc<Mutex<Shared>>,
+    handle: usize,
+}
+
+impl Default for SessionInput {
+    fn default() -> Self {
+        Self::handle_of(Arc::default())
+    }
+}
+
+impl Clone for SessionInput {
+    fn clone(&self) -> Self {
+        Self::handle_of(self.shared.clone())
+    }
+}
 
 impl SessionInput {
-    fn with<T>(&self, f: impl FnOnce(&mut Shared) -> T) -> T {
-        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    fn handle_of(shared: Arc<Mutex<Shared>>) -> Self {
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        Self { shared, handle }
     }
 
-    fn wake(waiting: Vec<Waker>) {
-        for waker in waiting {
+    fn with<T>(&self, f: impl FnOnce(&mut Shared) -> T) -> T {
+        f(&mut self.shared.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn wake(waiting: Vec<(usize, Waker)>) {
+        for (_, waker) in waiting {
             waker.wake();
         }
     }
@@ -60,7 +90,7 @@ impl SessionInput {
                     }
                     let room = CAPACITY.saturating_sub(shared.buffer.len());
                     if room == 0 {
-                        shared.wait(cx.waker());
+                        shared.wait(self.handle, cx.waker());
                         return (Poll::Pending, Vec::new());
                     }
                     let count = room.min(bytes.len());
@@ -121,17 +151,21 @@ impl SessionInput {
     }
 
     fn close(&self, hung_up: bool) {
-        let readers = self.with(|shared| {
+        let (readers, hang_up_waiter) = self.with(|shared| {
             shared.ended = true;
             shared.hung_up = hung_up;
-            let mut readers = std::mem::take(&mut shared.waiting);
-            if hung_up {
+            let hang_up_waiter = if hung_up {
                 shared.buffer.clear();
-                readers.extend(shared.hang_up_waiter.take());
-            }
-            readers
+                shared.hang_up_waiter.take()
+            } else {
+                None
+            };
+            (std::mem::take(&mut shared.waiting), hang_up_waiter)
         });
         Self::wake(readers);
+        if let Some(waker) = hang_up_waiter {
+            waker.wake();
+        }
     }
 
     /// The input as a descriptor a command reads from.
@@ -150,7 +184,7 @@ impl SessionInput {
                 }
                 return match cx {
                     Some(cx) => {
-                        shared.wait(cx.waker());
+                        shared.wait(self.handle, cx.waker());
                         (Poll::Pending, Vec::new())
                     }
                     None => (
@@ -181,7 +215,7 @@ impl SessionInput {
                     Some(newline) => newline + 1,
                     None if shared.ended || shared.buffer.len() >= CAPACITY => shared.buffer.len(),
                     None => {
-                        shared.wait(cx.waker());
+                        shared.wait(self.handle, cx.waker());
                         return (Poll::Pending, Vec::new());
                     }
                 };
@@ -234,7 +268,7 @@ impl Stream for SessionInput {
     }
 
     fn target_id(&self) -> Option<usize> {
-        Some(Arc::as_ptr(&self.0).addr())
+        Some(Arc::as_ptr(&self.shared).addr())
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -255,30 +289,57 @@ impl Stream for SessionInput {
 #[cfg(test)]
 mod tests {
     use super::SessionInput;
+    use brush_core::openfiles::Stream as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
 
-    /// A task that polls again and again while nothing changes waits once, not once per poll.
+    /// A task that counts its wake-ups.
+    #[derive(Default)]
+    struct Task(AtomicUsize);
+
+    impl std::task::Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A reader that polls again and again while nothing changes waits once, not once per poll,
+    /// even when each poll brings a waker that `Waker::will_wake` does not match, as an executor's
+    /// waker may be. The last waker of each reader is woken once at the change.
     #[test]
     fn repeated_polls_keep_one_waiter_each() {
         let input = SessionInput::default();
-        let mut cx = Context::from_waker(Waker::noop());
+        let mut command = input.clone();
         let mut line = std::pin::pin!(input.read_line());
         #[cfg(target_arch = "wasm32")]
         let mut hang_up = std::pin::pin!(input.clone().hang_up_seen());
+        let mut task = Arc::new(Task::default());
         for _ in 0..1000 {
+            task = Arc::new(Task::default());
+            let waker = Waker::from(task.clone());
+            let mut cx = Context::from_waker(&waker);
             assert!(line.as_mut().poll(&mut cx).is_pending());
+            assert!(command.poll_read(&mut cx, &mut [0; 1]).is_pending());
             #[cfg(target_arch = "wasm32")]
             assert!(hang_up.as_mut().poll(&mut cx).is_pending());
         }
         input.with(|shared| {
-            assert_eq!(shared.waiting.len(), 1);
+            assert_eq!(shared.waiting.len(), 2);
             assert_eq!(
                 shared.hang_up_waiter.is_some(),
                 cfg!(target_arch = "wasm32")
             );
         });
         input.hang_up();
+        let readers = if cfg!(target_arch = "wasm32") { 3 } else { 2 };
+        assert_eq!(task.0.load(Ordering::Relaxed), readers);
+        let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(line.as_mut().poll(&mut cx), Poll::Ready(None));
+        assert!(matches!(
+            command.poll_read(&mut cx, &mut [0; 1]),
+            Poll::Ready(Ok(0))
+        ));
         #[cfg(target_arch = "wasm32")]
         assert_eq!(hang_up.as_mut().poll(&mut cx), Poll::Ready(()));
     }

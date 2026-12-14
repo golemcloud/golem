@@ -177,16 +177,26 @@ as `Report[1ab1c5c7]:/$ `. The prompt shows control characters in a key as text 
 key to 64 characters. A command that is not complete, such as an open quote, loop or here-document,
 or a line that ends in a backslash, makes the shell write `PS2` and read the next line.
 
-A command reads the input that follows it on `stdin`: `read name` reads the next line, not the shell.
-Commands see no terminal (`test -t 0` is false). Each command's output is written when the command
-ends. History stays in memory: `history` lists it, and the shell writes no history file. There is no
-job control, no `!` history expansion and no line editing. Background jobs that still run when a
-command ends are stopped, as at the end of a `run` call.
+A command reads the input that follows it on `stdin`: `read name` reads the next line, not the
+shell. Commands see no terminal (`test -t 0` is false). Each command's output is written when the
+command ends. History stays in memory: `history` lists it, and the shell writes no history file.
+`set +o history` stops it, and `HISTSIZE`, set to a number of 0 or more, keeps that many of the last
+commands from the next line on. `HISTSIZE` is not set at the start, so history keeps every command.
+When history drops old commands, `history` numbers the rest from 1, where bash keeps counting. There
+is no job control, no `!` history expansion and no line editing. Background jobs that still run when
+a command ends are stopped, as at the end of a `run` call.
 
-An error ends its command, not the shell, as in `bash -i`. The shell exits on `exit`, on `exec` of a
-command, after a failure under `set -e`, or at the end of `stdin`. On `exit` and at the end of
-`stdin` it writes `exit` to stderr, as bash does. It then runs its EXIT trap, and the call returns
-the exit status. `bash session` in a script is refused with exit code 2.
+An error ends its command, not the shell, as in `bash -i`. So does `exit` with operands after its
+status, such as `exit 1 2`: it ends the command line with status 2. The shell exits on `exit`, on
+`exec` of a command, after a failure under `set -e`, or at the end of `stdin`. On `exit` and at the
+end of `stdin` it writes `exit` to stderr, as bash does. It then runs its EXIT trap, and the call
+returns the exit status. `bash session` in a script is refused with exit code 2.
+
+If `stdin` fails, the shell ends as `bash -i` does when its terminal hangs up: the command that runs
+stops, the input that the shell has not read is lost, the EXIT trap runs, and the call returns 129.
+The shell sees the failure only after the data that the caller sent before it. When more than 64 KiB
+of that data waits, a command that does not read `stdin` keeps the failure unseen until the command
+ends.
 
 ## Implementation
 
