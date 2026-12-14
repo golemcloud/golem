@@ -95,19 +95,23 @@ impl Ticker {
     /// Erases the line and draws it no more, before the command's own output reaches the
     /// screen. Nothing is drawn after this returns.
     pub fn finish(&self) {
-        drop(
-            self.stop
+        self.hand_over().finish();
+    }
+
+    /// Hands the line to whoever writes the command's output, so that the line is erased where
+    /// that output is written. The ticker itself then draws and erases nothing.
+    pub fn hand_over(&self) -> Drawing {
+        Drawing {
+            stop: self
+                .stop
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take(),
-        );
-        let thread = self
-            .thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(thread) = thread {
-            let _ = thread.join();
+            thread: self
+                .thread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
         }
     }
 
@@ -165,6 +169,22 @@ impl Ticker {
 impl Drop for Ticker {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// The line of a [`Ticker`], handed over with [`Ticker::hand_over`].
+pub struct Drawing {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drawing {
+    /// Erases the line and draws it no more. Nothing is drawn after this returns.
+    pub fn finish(self) {
+        drop(self.stop);
+        if let Some(thread) = self.thread {
+            let _ = thread.join();
+        }
     }
 }
 

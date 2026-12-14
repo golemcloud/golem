@@ -47,7 +47,7 @@ use self::editor::{PLAIN_CONTINUATION, SshPrompt};
 use self::history::{SessionHistory, history_file};
 use self::live::CallKey;
 use self::look::{Loader, Palette, Readiness, shown, shown_message};
-use self::progress::Ticker;
+use self::progress::{Drawing, Ticker};
 use crate::agent_help_hints::is_agent_help_enabled;
 use crate::command_handler::Handlers;
 use crate::command_handler::interactive::stdin_is_terminal;
@@ -424,7 +424,10 @@ impl SshCommandHandler {
             .submit(session, script, &key, fingerprint, &shown)
             .await
             .0;
-        let (_, lost) = shown.end();
+        let lost = match shown.end(ctrl_c()).await {
+            Drained::Shown { lost, .. } => lost,
+            Drained::Dropped => exit_for_dropped_output(),
+        };
         match submission {
             // A stopped script exits with the status the stop gave it.
             Submission::Completed(result) | Submission::Stopped(result) => match lost {
@@ -631,9 +634,14 @@ impl SshCommandHandler {
             let (mut submission, fingerprint) = self
                 .submit(session, &line, &key, live_fingerprint, &shown)
                 .await;
-            let (last_byte, lost) = shown.end();
-            // Erased before anything else is written.
-            drop(ticker);
+            let (last_byte, lost) = match shown.end(ctrl_c()).await {
+                Drained::Shown { last, lost } => (last, lost),
+                Drained::Dropped if !at_terminal => exit_for_dropped_output(),
+                Drained::Dropped => (
+                    None,
+                    Some(std::io::Error::other("Ctrl+C dropped the rest of it")),
+                ),
+            };
             // Ctrl+C came for a command that had already finished: its result is there to show.
             if at_terminal
                 && matches!(submission, Submission::Interrupted(CancelOutcome::Finished))
@@ -1268,11 +1276,14 @@ fn error_response(error: &anyhow::Error) -> Option<(u16, String, Vec<String>)> {
 ///
 /// A thread of its own writes the output, so a screen or pipe that does not read never holds the
 /// task that also waits for Ctrl+C. A write of the command waits only while [`SHOWN_QUEUE`]
-/// pieces wait for that thread.
+/// pieces wait for that thread. That thread also erases the running line, before the first byte.
 struct Shown<'a> {
     ticker: Option<&'a Ticker>,
     pieces: tokio::sync::mpsc::Sender<Piece>,
-    writer: std::thread::JoinHandle<(Option<u8>, Option<std::io::Error>)>,
+    written: tokio::sync::oneshot::Receiver<(Option<u8>, Option<std::io::Error>)>,
+    writer: std::thread::JoinHandle<()>,
+    /// Set when the rest of the output is to be dropped.
+    dropped: Arc<AtomicBool>,
 }
 
 /// How many pieces of a command's output may wait for the screen before the command's next
@@ -1283,6 +1294,18 @@ const SHOWN_QUEUE: usize = 16;
 enum Piece {
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
+}
+
+/// How the output of a command ended.
+enum Drained {
+    /// All of the output reached the screen, unless a write failed. `last` is the last byte
+    /// written, and `lost` the error that lost the rest of the output.
+    Shown {
+        last: Option<u8>,
+        lost: Option<std::io::Error>,
+    },
+    /// The interrupt came while output still waited for the screen, and the rest was dropped.
+    Dropped,
 }
 
 impl<'a> Shown<'a> {
@@ -1297,45 +1320,81 @@ impl<'a> Shown<'a> {
         stderr: impl Write + Send + 'static,
     ) -> Self {
         let (pieces, received) = tokio::sync::mpsc::channel(SHOWN_QUEUE);
-        let writer = std::thread::spawn(move || show(received, dim_stderr, stdout, stderr));
+        let (done, written) = tokio::sync::oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drawing = ticker.map(Ticker::hand_over);
+        let writer = std::thread::spawn({
+            let dropped = dropped.clone();
+            move || {
+                let _ = done.send(show(
+                    received, drawing, &dropped, dim_stderr, stdout, stderr,
+                ));
+            }
+        });
         Self {
             ticker,
             pieces,
+            written,
             writer,
+            dropped,
         }
     }
 
-    fn stdout(&self) -> ShownStream<'a> {
+    fn stdout(&self) -> ShownStream {
         self.stream(false)
     }
 
-    fn stderr(&self) -> ShownStream<'a> {
+    fn stderr(&self) -> ShownStream {
         self.stream(true)
     }
 
-    fn stream(&self, stderr: bool) -> ShownStream<'a> {
+    fn stream(&self, stderr: bool) -> ShownStream {
         ShownStream {
-            ticker: self.ticker,
             stderr,
             pieces: tokio_util::sync::PollSender::new(self.pieces.clone()),
         }
     }
 
-    /// Waits until the output is on the screen. Returns the last byte written, and the error
-    /// that lost output, if one did.
-    fn end(self) -> (Option<u8>, Option<std::io::Error>) {
-        drop(self.pieces);
-        self.writer
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    /// Waits until the output is on the screen, or until `interrupt` comes first. Then the rest
+    /// of the output is dropped: the writer ends after the write it is in, if any.
+    async fn end(self, interrupt: impl Future<Output = ()>) -> Drained {
+        let Self {
+            pieces,
+            written,
+            writer,
+            dropped,
+            ..
+        } = self;
+        drop(pieces);
+        tokio::select! {
+            biased;
+            written = written => match written {
+                Ok((last, lost)) => Drained::Shown { last, lost },
+                // The writer panicked before it could answer.
+                Err(_) => std::panic::resume_unwind(
+                    writer.join().expect_err("the writer ended without its result"),
+                ),
+            },
+            () = interrupt => {
+                dropped.store(true, Ordering::Relaxed);
+                Drained::Dropped
+            }
+        }
     }
 }
 
-/// Writes each piece as it comes. Returns the last byte written, on either stream, and the first
-/// write that failed; the rest of the output is then dropped. A reader that has gone, as with
-/// `| head`, drops the rest unreported.
+/// Ctrl+C, as the interrupt of [`Shown::end`].
+async fn ctrl_c() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Writes each piece as it comes, once `drawing` is erased. Returns the last byte written, on
+/// either stream, and the first write that failed; the rest of the output is then dropped. A
+/// reader that has gone, as with `| head`, drops the rest unreported, and so does `dropped`.
 fn show(
     mut pieces: tokio::sync::mpsc::Receiver<Piece>,
+    mut drawing: Option<Drawing>,
+    dropped: &AtomicBool,
     dim_stderr: bool,
     mut stdout: impl Write,
     mut stderr: impl Write,
@@ -1351,6 +1410,12 @@ fn show(
     let mut lost = None;
     let mut closed = false;
     while let Some(piece) = pieces.blocking_recv() {
+        if let Some(drawing) = drawing.take() {
+            drawing.finish();
+        }
+        if dropped.load(Ordering::Relaxed) {
+            break;
+        }
         if closed || lost.is_some() {
             continue;
         }
@@ -1377,6 +1442,9 @@ fn show(
             Err(error) => lost = Some(error),
         }
     }
+    if let Some(drawing) = drawing {
+        drawing.finish();
+    }
     if !closed && lost.is_none() {
         let _ = write_to(&mut stderr, dimming.end());
     }
@@ -1385,13 +1453,12 @@ fn show(
 
 /// One stream of [`Shown`]. A write never fails: a failure is kept for the end of the command,
 /// so that the command still runs to its result.
-struct ShownStream<'a> {
-    ticker: Option<&'a Ticker>,
+struct ShownStream {
     stderr: bool,
     pieces: tokio_util::sync::PollSender<Piece>,
 }
 
-impl tokio::io::AsyncWrite for ShownStream<'_> {
+impl tokio::io::AsyncWrite for ShownStream {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1402,9 +1469,6 @@ impl tokio::io::AsyncWrite for ShownStream<'_> {
         }
         // A full queue waits here, so that the task goes on polling the stop.
         if std::task::ready!(self.pieces.poll_reserve(cx)).is_ok() {
-            if let Some(ticker) = self.ticker {
-                ticker.finish();
-            }
             let piece = if self.stderr {
                 Piece::Stderr(chunk.to_vec())
             } else {
@@ -1428,6 +1492,12 @@ impl tokio::io::AsyncWrite for ShownStream<'_> {
     ) -> std::task::Poll<std::io::Result<()>> {
         std::task::Poll::Ready(Ok(()))
     }
+}
+
+/// Ctrl+C dropped output that waited for a screen or pipe that does not read. Nothing is flushed
+/// on the way out: the writer of the output can still hold stdout, in a write that does not end.
+fn exit_for_dropped_output() -> ! {
+    std::process::exit(i32::from(exit_code(Outcome::Interrupted)))
 }
 
 /// The script ran, but not all of its output could be written. That is this process failing,
@@ -1684,23 +1754,58 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::contract::{BashResult, CallFailure};
-    use super::{Readiness, SHOWN_QUEUE, Shown, Submission, live_submission, readiness, within};
+    use super::{
+        Drained, Readiness, SHOWN_QUEUE, Shown, Submission, live_submission, readiness, within,
+    };
     use crate::command::{GolemCliCommand, GolemCliSubcommand};
     use clap::Parser;
     use std::cell::Cell;
     use std::time::Duration;
     use test_r::test;
 
-    /// A screen that does not read: its first write waits until `open` gets a message.
+    /// A screen that does not read: its first write waits until the test opens it.
     struct Blocked {
         open: std::sync::mpsc::Receiver<()>,
         opened: bool,
+        started: std::sync::mpsc::Sender<()>,
+        ended: std::sync::mpsc::Sender<()>,
         written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    /// The test's side of a [`Blocked`] screen: it opens the screen, and hears when the first
+    /// write has started and when the writer has let go of the screen.
+    struct Gate {
+        open: std::sync::mpsc::Sender<()>,
+        started: std::sync::mpsc::Receiver<()>,
+        ended: std::sync::mpsc::Receiver<()>,
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    fn blocked() -> (Blocked, Gate) {
+        let (open, opened) = std::sync::mpsc::channel();
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (ended, has_ended) = std::sync::mpsc::channel();
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let screen = Blocked {
+            open: opened,
+            opened: false,
+            started,
+            ended,
+            written: written.clone(),
+        };
+        let gate = Gate {
+            open,
+            started: has_started,
+            ended: has_ended,
+            written,
+        };
+        (screen, gate)
     }
 
     impl std::io::Write for Blocked {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             if !self.opened {
+                let _ = self.started.send(());
                 let _ = self.open.recv();
                 self.opened = true;
             }
@@ -1712,19 +1817,25 @@ mod tests {
         }
     }
 
+    impl Drop for Blocked {
+        fn drop(&mut self) {
+            let _ = self.ended.send(());
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
     /// A screen that does not read makes the command's writes wait once the queue is full,
     /// instead of blocking the task that also waits for Ctrl+C. Once the screen reads again,
     /// all of the output reaches it, in order.
     #[test]
     fn a_blocked_screen_makes_a_write_wait_instead_of_blocking_the_task() {
         use tokio::io::AsyncWrite;
-        let (open, opened) = std::sync::mpsc::channel();
-        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let screen = Blocked {
-            open: opened,
-            opened: false,
-            written: written.clone(),
-        };
+        let (screen, gate) = blocked();
         let shown = Shown::writing_to(None, false, screen, std::io::sink());
         let mut stdout = shown.stdout();
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -1745,11 +1856,38 @@ mod tests {
             "{accepted} writes were accepted"
         );
         drop(stdout);
-        open.send(()).unwrap();
-        let (last, lost) = shown.end();
+        gate.open.send(()).unwrap();
+        let Drained::Shown { last, lost } = runtime().block_on(shown.end(std::future::pending()))
+        else {
+            panic!("the output was dropped without an interrupt");
+        };
         assert!(lost.is_none());
         assert_eq!(last, Some(accepted - 1));
-        assert_eq!(*written.lock().unwrap(), (0..accepted).collect::<Vec<_>>());
+        assert_eq!(
+            *gate.written.lock().unwrap(),
+            (0..accepted).collect::<Vec<_>>()
+        );
+    }
+
+    /// An interrupt while output still waits for a screen that does not read ends the wait at
+    /// once. The writer finishes the write it is in, drops the rest and lets go of the screen.
+    #[test]
+    fn an_interrupt_drops_the_output_that_waits_for_a_blocked_screen() {
+        use tokio::io::AsyncWriteExt;
+        let (screen, gate) = blocked();
+        let shown = Shown::writing_to(None, false, screen, std::io::sink());
+        let runtime = runtime();
+        runtime.block_on(async {
+            let mut stdout = shown.stdout();
+            stdout.write_all(b"shown").await.unwrap();
+            stdout.write_all(b"dropped").await.unwrap();
+        });
+        gate.started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let drained = runtime.block_on(shown.end(async {}));
+        assert!(matches!(drained, Drained::Dropped));
+        gate.open.send(()).unwrap();
+        gate.ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(*gate.written.lock().unwrap(), b"shown");
     }
 
     #[test]
