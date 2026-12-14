@@ -50,6 +50,7 @@ import { AgentInitiatorRegistry } from './internal/registry/agentInitiatorRegist
 import { getSelfAgentId } from './host/hostapi';
 import { createCustomError, invalidInput, invalidMethod } from './internal/agentError';
 import type { InvocationContext } from './caller';
+import { valueDifference } from './internal/valueDifference';
 import { assertNotLiveValue } from './liveValues';
 import type { AgentId } from './agentId';
 import { isSqliteResource, restoreDatabases, takeDatabases } from './internal/databaseSnapshot';
@@ -62,7 +63,9 @@ import {
   SnapshotError,
   validatePartName,
 } from './snapshot';
-import { compileSchema } from './schema/adapter';
+import { compileSchema, compileSchemaWithMarkers } from './schema/adapter';
+import { fromCanonicalJson, toCanonicalJson } from './schema/render';
+import type { JsonValue } from './schema/ref';
 import { SchemaCodec, SchemaValueWriter, invocationSchemaValueReader } from './schema/codec';
 import { StandardSchemaV1 } from './schema/standardSchema';
 import type {
@@ -155,6 +158,8 @@ export interface AgentRuntime {
   >;
   configAccessor(): ReturnType<typeof buildConfigAccessor>;
   snapshotStateSchema?: StandardSchemaV1;
+  /** Codec of a state schema that holds an SDK marker, such as `s.principalRef()`. */
+  snapshotStateCodec?: SchemaCodec;
   multipartSnapshotSchema?: StandardSchemaV1;
 }
 
@@ -977,8 +982,11 @@ class ResolvedAgentImpl {
       assertNoNestedSnapshotResources(val, k);
     }
 
-    const state = await validateSnapshotState(this.reg.snapshotStateSchema, ordinary, true);
-    const encodedState = encodeSnapshotState(state);
+    const encodedState = this.reg.snapshotStateCodec
+      ? encodeCodecSnapshotState(this.reg.snapshotStateCodec, ordinary)
+      : encodeSnapshotState(
+          await validateSnapshotState(this.reg.snapshotStateSchema, ordinary, true),
+        );
 
     const stateJson = new TextEncoder().encode(JSON.stringify(encodedState));
     if (databaseParts.length === 0) {
@@ -1006,6 +1014,37 @@ function assertNoNestedSnapshotResources(
     assertNoNestedSnapshotResources(nested, `${path}.${key}`, ancestors);
   }
   ancestors.delete(value);
+}
+
+/**
+ * Encode snapshot state through the codec of its schema, as canonical JSON. A
+ * `PrincipalRef` field becomes the record `{ issuer, subject }`. The codec does
+ * not check leaf types and drops keys that its schema does not declare, so the
+ * encoded JSON is decoded as restoration reads it and compared with the state:
+ * state that restoration would refuse or change is refused here.
+ */
+function encodeCodecSnapshotState(codec: SchemaCodec, state: Record<string, unknown>): JsonValue {
+  let json: JsonValue;
+  let restored: unknown;
+  try {
+    json = toCanonicalJson(codec.graph, codec.graph.root, codec.toValue(state));
+    restored = decodeCodecSnapshotState(codec, JSON.parse(JSON.stringify(json)));
+  } catch (e) {
+    throw `snapshot state does not match its declared schema: ${errorMessage(e)}`;
+  }
+  const difference = valueDifference(state, restored, []);
+  if (difference !== undefined) {
+    throw `snapshot state does not match its declared schema: the restored state differs at ${difference}`;
+  }
+  return json;
+}
+
+/** Decode canonical JSON snapshot state through the codec of its schema. */
+function decodeCodecSnapshotState(codec: SchemaCodec, json: JsonValue): Record<string, unknown> {
+  return codec.fromValue(fromCanonicalJson(codec.graph, codec.graph.root, json)) as Record<
+    string,
+    unknown
+  >;
 }
 
 /**
@@ -1060,6 +1099,10 @@ export function registerAgentInitiator(
 ): void {
   if (AgentInitiatorRegistry.exists(reg.name)) {
     throw new Error(`Agent "${reg.name}" already has an implementation`);
+  }
+  // A custom save hook owns the snapshot format, so only the default save needs the codec.
+  if (reg.snapshotStateSchema !== undefined && typeof impl.snapshot?.save !== 'function') {
+    reg.snapshotStateCodec = compileSchemaWithMarkers(reg.snapshotStateSchema);
   }
   const resolveContext = (
     constructorInput: SchemaValueTree | { readonly tag: 'record'; readonly fields: readonly [] },
@@ -1210,6 +1253,11 @@ export function registerAgentInitiator(
                 agentId: resolved.val.agentId,
                 config,
               }),
+            );
+          } else if (reg.snapshotStateCodec) {
+            state = decodeCodecSnapshotState(
+              reg.snapshotStateCodec,
+              JSON.parse(new TextDecoder().decode(bytes)),
             );
           } else if (reg.snapshotStateSchema) {
             state = await validateSnapshotState(
