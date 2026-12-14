@@ -881,6 +881,9 @@ async fn diff_page(
     cursor: Option<&DiffCursor>,
     count: u64,
 ) -> anyhow::Result<DiffPage> {
+    if count == 0 {
+        bail!("The page size of a diff must be at least 1");
+    }
     let cursor = match cursor {
         Some(cursor) => cursor.clone(),
         None => DiffCursor {

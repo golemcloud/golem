@@ -1121,6 +1121,30 @@ async fn a_diff_goes_on_when_one_operand_reaches_the_end_of_its_oplog_before_the
     }
 }
 
+/// A page of no entries would align nothing and never end: the diff refuses it, with a cursor
+/// and without one.
+#[test]
+async fn a_diff_page_of_no_entries_is_refused() {
+    let send = "http::client::send";
+    let oplog = vec![item(0xa, "x"), start(2, send, "r", None).1, item(0xa, "y")];
+    let late = DiffCursor::from_str(&format!(
+        "{}.0.r.c{}.n.r.c{}.n",
+        u64::MAX,
+        cursor_at(2),
+        cursor_at(2)
+    ))
+    .unwrap();
+    for cursor in [None, Some(&late)] {
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
+
+        let error = diff_page(&mut oplogs, &agent_operand(1), &agent_operand(2), cursor, 0)
+            .await
+            .expect_err("a page of no entries");
+
+        assert!(error.to_string().contains("page size"), "{error}");
+    }
+}
+
 /// A cursor whose position the next page could carry past the largest position is invalid, also
 /// when the position is just below the largest one, and the diff fails with an invalid-cursor
 /// error instead of an overflow.
