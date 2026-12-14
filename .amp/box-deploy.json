@@ -9,7 +9,7 @@
     "pr-dashboard": {
       "on": "vigoo/golem-ci",
       "name": "pr-dashboard",
-      "branch": "pr-dashboard-spike",
+      "branch": "main",
       "root": "pr-dashboard"
     }
   }
