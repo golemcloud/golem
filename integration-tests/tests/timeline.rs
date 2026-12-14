@@ -252,11 +252,11 @@ async fn the_timeline_of_an_agent_shows_overlapping_invocations_and_a_control_in
     // The release ends `waiting`.
     user.complete_promise(&env.id, &release, vec![1]).await?;
     let oplog = user
-        .wait_for_oplog(&agent_id, WAIT, "add_when_released to finish", |oplog| {
+        .wait_for_oplog(&agent_id, WAIT, "add_when_released to settle", |oplog| {
             let waiting = invocation_of(oplog, "add_when_released");
             oplog.iter().any(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(finished)
-                    if Some(finished.invocation_id) == waiting)
+                matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(settled)
+                    if Some(settled.invocation_id) == waiting)
             })
         })
         .await?;
