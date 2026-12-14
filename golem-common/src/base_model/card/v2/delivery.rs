@@ -112,7 +112,8 @@ impl Delivery {
                 Bound::Time(at) => Some(*at),
                 _ => None,
             })
-            .min();
+            .min()
+            .map(floor_millis);
         let invocation_bounds = card
             .bounds
             .iter()
@@ -155,8 +156,9 @@ impl Delivery {
         self.confinement.iter().chain(&self.invocation_bounds)
     }
 
-    /// Compares whole milliseconds, the precision that the binary snapshot keeps, so a set loaded
-    /// from a snapshot prunes the same deliveries as the live set.
+    /// Compares whole milliseconds, rounded down. `Delivery::of` stores the expiry in whole
+    /// milliseconds, which the binary and JSON snapshots both keep exactly, so a set loaded from
+    /// either snapshot prunes the same deliveries as the live set.
     fn expired_before(&self, at: Timestamp) -> bool {
         matches!(self.expires_at, Some(expires_at) if whole_millis(expires_at) < whole_millis(at))
     }
@@ -166,7 +168,21 @@ fn whole_millis(timestamp: Timestamp) -> i128 {
     timestamp
         .0
         .duration_since(iso8601_timestamp::Timestamp::UNIX_EPOCH)
-        .whole_milliseconds()
+        .whole_nanoseconds()
+        .div_euclid(1_000_000)
+}
+
+/// Rounds down to a whole millisecond, also before 1970.
+fn floor_millis(timestamp: Timestamp) -> Timestamp {
+    let nanos = timestamp
+        .0
+        .duration_since(iso8601_timestamp::Timestamp::UNIX_EPOCH)
+        .whole_nanoseconds()
+        .rem_euclid(1_000_000) as i64;
+    timestamp
+        .0
+        .checked_sub(iso8601_timestamp::Duration::nanoseconds(nanos))
+        .map_or(timestamp, Timestamp)
 }
 
 /// A fact in the receiver's own oplog that changes its delivered-card set.

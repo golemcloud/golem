@@ -396,23 +396,40 @@ fn pruning_uses_only_recorded_facts() {
 #[test]
 fn a_snapshot_load_prunes_the_same_deliveries_as_the_live_set() {
     let a = agent(1);
-    let ends: Timestamp = "2026-12-10T12:00:00.000900Z".parse().unwrap();
-    let ending = card(10, vec![Bound::Time(ends)], None);
-    let live = DeliveredCards::fold(a.clone(), [delivered(&ending, &a, DeliveryVia::Input)]);
-    let from_binary: DeliveredCards =
-        desert_rust::deserialize(&desert_rust::serialize_to_byte_vec(&live).unwrap()).unwrap();
-    let from_json: DeliveredCards =
-        serde_json::from_str(&serde_json::to_string(&live).unwrap()).unwrap();
+    // The card's end, a snapshot before it, and a snapshot in a later millisecond. The binary
+    // codec truncates toward zero and JSON rounds down, which differ only before 1970.
+    let cases = [
+        (
+            "2026-12-10T12:00:00.000900Z",
+            "2026-12-10T12:00:00.000500Z",
+            "2026-12-10T12:00:00.001100Z",
+        ),
+        (
+            "1969-12-31T23:59:59.998100Z",
+            "1969-12-31T23:59:59.998050Z",
+            "1969-12-31T23:59:59.999000Z",
+        ),
+    ];
+    for (ends, before, later) in cases {
+        let ending = card(10, vec![Bound::Time(ends.parse().unwrap())], None);
+        let live = DeliveredCards::fold(a.clone(), [delivered(&ending, &a, DeliveryVia::Input)]);
+        let from_binary: DeliveredCards =
+            desert_rust::deserialize(&desert_rust::serialize_to_byte_vec(&live).unwrap()).unwrap();
+        let from_json: DeliveredCards =
+            serde_json::from_str(&serde_json::to_string(&live).unwrap()).unwrap();
+        assert_eq!(from_binary, live);
+        assert_eq!(from_json, live);
 
-    for mut set in [live, from_binary, from_json] {
-        set.apply(DeliveryEvent::Snapshot {
-            at: "2026-12-10T12:00:00.000500Z".parse().unwrap(),
-        });
-        assert!(set.contains(&ending.id));
-        set.apply(DeliveryEvent::Snapshot {
-            at: "2026-12-10T12:00:00.001100Z".parse().unwrap(),
-        });
-        assert!(!set.contains(&ending.id));
+        for mut set in [live, from_binary, from_json] {
+            set.apply(DeliveryEvent::Snapshot {
+                at: before.parse().unwrap(),
+            });
+            assert!(set.contains(&ending.id), "{ends} at {before}");
+            set.apply(DeliveryEvent::Snapshot {
+                at: later.parse().unwrap(),
+            });
+            assert!(!set.contains(&ending.id), "{ends} at {later}");
+        }
     }
 }
 
