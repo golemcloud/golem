@@ -333,7 +333,7 @@ async fn two_runs_that_did_the_same_have_no_pairs(
 }
 
 /// What a diff aligned by entry compares of an oplog entry, as far as the runs of `post_each`
-/// need it: the type of the entry, the distance in oplog indexes back to the `Start` of its call,
+/// need it: the type of the entry, the distance in entries of the run back to the `Start` of its call,
 /// the host function of a `Start`, and the request, response or frame that the entry records.
 #[derive(Debug, PartialEq)]
 struct EntryKey {
@@ -343,12 +343,24 @@ struct EntryKey {
     payload: Option<serde_json::Value>,
 }
 
-/// The key of `entry` in `oplog`. The result of an HTTP `send` counts without
+/// The key of the entry at `at` of `entries`, the entries of one run in `oplog`. An entry of a
+/// call names its call by the distance in entries of the run back to the `Start` of the call, so
+/// that the entries of the agent between them do not count. The result of an HTTP `send` counts without
 /// `recording_complete_at_end`, which the worker sets by timing, and with its headers in the
 /// order of their names, which the worker records in the order of a hash map.
-fn entry_key(oplog: &[PublicOplogEntryWithIndex], entry: &PublicOplogEntryWithIndex) -> EntryKey {
+fn entry_key(
+    oplog: &[PublicOplogEntryWithIndex],
+    entries: &[&PublicOplogEntryWithIndex],
+    at: usize,
+) -> EntryKey {
     use PublicOplogEntry as E;
-    let call = |start: OplogIndex| Some(entry.oplog_index.as_u64() - start.as_u64());
+    let entry = entries[at];
+    let call = |start: OplogIndex| {
+        entries
+            .iter()
+            .position(|other| other.oplog_index == start)
+            .map(|start| (at - start) as u64)
+    };
     let json = |value: &TypedSchemaValue| Some(serde_json::to_value(value).unwrap());
     let result = |start: OplogIndex, value: &TypedSchemaValue| {
         let send = oplog.iter().any(|other| {
@@ -492,9 +504,8 @@ async fn aligned_by_entry_two_runs_part_at_their_first_entry_that_differs(
         .operands
         .map(|operand| entries_of_run(&runs.oplog, operand.invocation.expect("an invocation")));
     let keys = entries.each_ref().map(|entries| {
-        entries
-            .iter()
-            .map(|entry| entry_key(&runs.oplog, entry))
+        (0..entries.len())
+            .map(|at| entry_key(&runs.oplog, entries, at))
             .collect::<Vec<_>>()
     });
     let parting = keys[0]
