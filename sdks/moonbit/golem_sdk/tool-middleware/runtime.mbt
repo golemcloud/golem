@@ -21,6 +21,7 @@ pub(all) struct RawCustomToolError {
 } derive(Eq, Debug)
 
 ///|
+#alias(map_function)
 pub fn[E, M] ToolInvokeError::map_tool(
   self : ToolInvokeError[E],
   transform : (E) -> M,
@@ -510,6 +511,7 @@ pub async fn[T, E] UnderlyingTool::start_with(
 }
 
 ///|
+#alias(decode_function_error)
 pub fn[E] decode_tool_error(
   error : @types.ToolError,
   decode_custom_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
@@ -558,6 +560,7 @@ fn[E] decode_tool_error_with_ownership(
 }
 
 ///|
+#alias(encode_function_error)
 pub fn encode_tool_error(
   error : ToolInvokeError[RawCustomToolError],
 ) -> @types.ToolError {

@@ -7,6 +7,7 @@ pub(all) struct DynamicAgentClient {
 }
 
 ///|
+#alias(from_actor_id)
 pub fn DynamicAgentClient::from_agent_id(
   agent_id : ParsedAgentId,
 ) -> DynamicAgentClient raise ReflectError {

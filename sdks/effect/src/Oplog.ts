@@ -239,3 +239,5 @@ export const search = (input: {
       ),
     ),
   )
+/** Actor identifier value type. @since 1.6.0 @category models */
+export type { AgentId as ActorId } from "./Oplog.js"

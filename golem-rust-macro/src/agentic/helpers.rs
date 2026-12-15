@@ -47,14 +47,16 @@ pub fn has_agent_config_attr(pat_type: &syn::PatType) -> bool {
     pat_type
         .attrs
         .iter()
-        .any(|a| a.path().is_ident("agent_config"))
+        .any(|a| a.path().is_ident("agent_config") || a.path().is_ident("actor_config"))
 }
 
 pub struct AgentConfigAttrRemover;
 impl VisitMut for AgentConfigAttrRemover {
     fn visit_fn_arg_mut(&mut self, i: &mut syn::FnArg) {
         if let syn::FnArg::Typed(arg) = i {
-            arg.attrs.retain(|att| !att.path().is_ident("agent_config"));
+            arg.attrs.retain(|att| {
+                !att.path().is_ident("agent_config") && !att.path().is_ident("actor_config")
+            });
         }
         syn::visit_mut::visit_fn_arg_mut(self, i);
     }

@@ -136,6 +136,7 @@ pub fn Props::target_component_id() -> Props {
 }
 
 ///|
+#alias(target_actor_type)
 pub fn Props::target_agent_type() -> Props {
   Props::custom("target-agent-type")
 }

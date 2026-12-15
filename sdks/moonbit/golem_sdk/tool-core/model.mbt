@@ -184,6 +184,7 @@ pub(all) struct ErrorCaseDef {
 ///|
 /// Describes and converts a typed custom tool error. Implementations are
 /// generated for error enums referenced by tool commands.
+#alias(FunctionErrorSchema)
 pub(open) trait ToolErrorSchema {
   fn error_cases() -> Result[Array[ErrorCaseDef], ToolBuildError]
   fn to_error_payload_value(Self) -> Result[
@@ -197,6 +198,7 @@ pub(open) trait ToolErrorSchema {
 }
 
 ///|
+#alias(decode_named_function_error)
 pub fn[E : ToolErrorSchema] decode_named_tool_error(
   name : String,
   value : @model.TypedSchemaValue,
@@ -214,6 +216,7 @@ pub fn ToolBuildError::schema_model(message : String) -> ToolBuildError {
 }
 
 ///|
+#alias(function_name)
 pub fn ToolDef::tool_name(self : ToolDef) -> Result[String, ToolBuildError] {
   match self.commands.get(0) {
     Some(root) => Ok(root.name)
@@ -222,6 +225,7 @@ pub fn ToolDef::tool_name(self : ToolDef) -> Result[String, ToolBuildError] {
 }
 
 ///|
+#alias(function_name)
 pub fn tool_name(tool : @toolCommon.Tool) -> Result[String, ToolBuildError] {
   match tool.commands.nodes.get(0) {
     Some(root) => Ok(root.name)
@@ -230,6 +234,7 @@ pub fn tool_name(tool : @toolCommon.Tool) -> Result[String, ToolBuildError] {
 }
 
 ///|
+#alias(to_function)
 pub fn ToolDef::to_tool(
   self : ToolDef,
 ) -> @toolCommon.Tool raise ToolBuildError {

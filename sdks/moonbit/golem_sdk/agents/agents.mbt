@@ -19,30 +19,35 @@ fn AgentState::new() -> AgentState {
 
 ///|
 /// Registers an agent type in the global registry. Called during `init` by generated code.
+#alias(register_actor)
 pub fn register_agent(agent : RegisteredAgent) -> Unit {
   state.registered_agents.set(agent.name, agent)
 }
 
 ///|
 /// Looks up a registered agent by its type name.
+#alias(get_registered_actor)
 pub fn get_registered_agent(name : String) -> RegisteredAgent? {
   state.registered_agents.get(name)
 }
 
 ///|
 /// Returns the `AgentType` definitions for all registered agents.
+#alias(get_all_registered_actors)
 pub fn get_all_registered_agents() -> Array[@common.AgentType] {
   state.registered_agents.to_array().map(kv => kv.1.agent_type)
 }
 
 ///|
 /// Returns the currently initialized agent instance, if any.
+#alias(get_actor_instance)
 pub fn get_agent_instance() -> AgentInstance? {
   state.agent_instance
 }
 
 ///|
 /// Sets the current agent instance after initialization.
+#alias(set_actor_instance)
 pub fn set_agent_instance(instance : AgentInstance) -> Unit {
   state.agent_instance = Some(instance)
 }
@@ -230,6 +235,7 @@ pub fn[T] panic_with_message(context : String, message : String) -> T {
 ///|
 /// Low-level trait that every agent must implement. Generated code provides
 /// `invoke` dispatch by method name.
+#alias(RawActor)
 pub(open) trait RawAgent {
   async fn invoke(
     Self,

@@ -1456,15 +1456,18 @@ pub(crate) fn is_principal_type(ty: &Type) -> bool {
     let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
     matches!(
         segments.as_slice(),
-        ["golem_rust", "agentic" | "tool", "Principal"]
-            | [
-                "golem_rust",
-                "golem_agentic",
-                "golem",
-                "agent",
-                "common",
-                "Principal"
-            ]
+        [
+            "golem_rust",
+            "agentic" | "tool" | "actor" | "function",
+            "Principal"
+        ] | [
+            "golem_rust",
+            "golem_agentic",
+            "golem",
+            "agent",
+            "common",
+            "Principal"
+        ]
     )
 }
 

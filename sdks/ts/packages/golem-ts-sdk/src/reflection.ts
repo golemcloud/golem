@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { nonEnumerableAliases } from './internal/nonEnumerableAliases';
 import {
   getAllAgentTypes as hostGetAllAgentTypes,
   getAgentType as hostGetAgentType,
@@ -64,6 +65,7 @@ export {
   DynamicAgentClient,
   DynamicAgentMethod,
   type DynamicAgentClientSurface,
+  type DynamicAgentClientView,
   type DynamicAgentMethodSurface,
   type DynamicInvocation,
 } from './dynamicClient';
@@ -80,6 +82,36 @@ export interface ReflectedInvocation<T> {
   readonly metadata: InvocationMetadata;
   readonly value?: T;
 }
+
+export {
+  AgentMethod as ActorMethod,
+  AgentType as ActorType,
+  ReflectedAgentClient as ReflectedActorClient,
+  ReflectedAgentClientFactory as ReflectedActorClientFactory,
+  ReflectedAgentMethod as ReflectedActorMethod,
+  getAgentType as getActorType,
+  getAgentTypeByAgentId as getActorTypeByActorId,
+  getAllAgentTypes as getAllActorTypes,
+};
+export {
+  DynamicAgentClient as DynamicActorClient,
+  DynamicAgentMethod as DynamicActorMethod,
+  type DynamicAgentClientSurface as DynamicActorClientSurface,
+  type DynamicAgentClientView as DynamicActorClientView,
+  type DynamicAgentMethodSurface as DynamicActorMethodSurface,
+} from './dynamicClient';
+export type { RemoteAgentError as RemoteActorError } from './bridge/agent';
+export {
+  DynamicToolClient as DynamicFunctionClient,
+  ToolCommand as FunctionCommand,
+  ToolRemoteOutputError as FunctionRemoteOutputError,
+  ToolType as FunctionType,
+  getAllToolTypes as getAllFunctionTypes,
+  getToolType as getFunctionType,
+  type ReflectedToolClient as ReflectedFunctionClient,
+  type ReflectedToolFailure as ReflectedFunctionFailure,
+  type ToolArgument as FunctionArgument,
+} from './toolReflection';
 
 /** Canonical JSON values for declared local configuration paths. */
 export interface ReflectedConfigJsonEntry {
@@ -149,6 +181,14 @@ export class AgentType {
   /** Construct an agent identity from canonical JSON constructor input. */
   agentId(input: JsonValue, phantomId?: Uuid): ParsedAgentId {
     return this.agentIdValue(this.constructorInput.packJson(input), phantomId);
+  }
+
+  actorId(input: JsonValue, phantomId?: Uuid): ParsedAgentId {
+    return this.agentId(input, phantomId);
+  }
+
+  actorIdValue(input: SchemaValue, phantomId?: Uuid): ParsedAgentId {
+    return this.agentIdValue(input, phantomId);
   }
 
   /** Construct an agent identity from an already packed constructor value. */
@@ -247,6 +287,11 @@ export interface ReflectedPhantomClient {
   readonly client: ReflectedAgentClient;
 }
 
+/** SDK-produced phantom allocation with forwarding actor aliases. */
+export interface ReflectedPhantomClientView extends ReflectedPhantomClient {
+  readonly actorId: ParsedAgentId;
+}
+
 export class ReflectedAgentClientFactory {
   constructor(private readonly agentType: AgentType) {}
 
@@ -287,7 +332,7 @@ export class ReflectedAgentClientFactory {
   newPhantom(
     input: JsonValue,
     config: readonly ReflectedConfigJsonEntry[] = [],
-  ): ReflectedPhantomClient | ReflectedAgentClient {
+  ): ReflectedPhantomClientView | ReflectedAgentClient {
     return this.newPhantomValue(
       this.agentType.constructorInput.packJson(input),
       this.agentType.packConfigJson(config),
@@ -297,15 +342,21 @@ export class ReflectedAgentClientFactory {
   newPhantomValue(
     input: SchemaValue,
     config: readonly AgentConfigEntry[] = [],
-  ): ReflectedPhantomClient | ReflectedAgentClient {
+  ): ReflectedPhantomClientView | ReflectedAgentClient {
     if (this.agentType.mode === 'ephemeral') return this.create(input, undefined, config);
     const phantomId = Uuid.generate();
     const agentId = this.agentType.agentIdValue(input, phantomId);
-    return {
-      agentId,
-      phantomId,
-      client: this.create(input, phantomId, config),
-    };
+    return nonEnumerableAliases(
+      {
+        agentId,
+        get actorId() {
+          return agentId;
+        },
+        phantomId,
+        client: this.create(input, phantomId, config),
+      },
+      'actorId',
+    );
   }
 
   private create(
@@ -338,6 +389,10 @@ export class ReflectedAgentClientFactory {
 }
 
 export class ReflectedAgentClient {
+  get actorId(): string {
+    return this.remote.agentId;
+  }
+
   constructor(
     private readonly agentType: AgentType,
     private readonly remote: RemoteAgentHandle,

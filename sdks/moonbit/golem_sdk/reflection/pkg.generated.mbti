@@ -15,14 +15,19 @@ import {
 }
 
 // Values
+#alias(get_actor_type)
 pub fn get_agent_type(String) -> AgentType? raise ReflectError
 
+#alias(get_actor_type_by_actor_id)
 pub fn get_agent_type_by_agent_id(ParsedAgentId) -> AgentType? raise ReflectError
 
+#alias(get_all_actor_types)
 pub fn get_all_agent_types() -> Array[AgentType] raise ReflectError
 
+#alias(get_all_function_types)
 pub fn get_all_tool_types() -> Array[ToolType] raise ReflectError
 
+#alias(get_function_type)
 pub fn get_tool_type(String) -> ToolType raise ReflectError
 
 // Errors
@@ -35,6 +40,7 @@ pub(all) suberror ReflectError {
 } derive(Eq, @debug.Debug)
 
 // Types and methods
+#alias(ActorMethod)
 pub struct AgentMethod {
   name : String
   description : String
@@ -48,11 +54,13 @@ pub fn AgentMethod::name(Self) -> String
 pub fn AgentMethod::output(Self) -> SchemaRef?
 pub fn AgentMethod::prompt_hint(Self) -> String?
 
+#alias(ActorMode)
 pub(all) enum AgentMode {
   Durable
   Ephemeral
 } derive(Eq, @debug.Debug)
 
+#alias(ActorRpcError)
 pub(all) enum AgentRpcError {
   Protocol(String)
   Denied(String)
@@ -65,6 +73,7 @@ pub(all) enum AgentRpcError {
   Custom(@schema_model.TypedSchemaValue)
 } derive(Eq, @debug.Debug)
 
+#alias(ActorType)
 pub struct AgentType {
   name : String
   description : String
@@ -75,7 +84,9 @@ pub struct AgentType {
   methods : Array[AgentMethod]
   config : Array[ReflectedConfigDeclaration]
 } derive(Eq, @debug.Debug)
+#alias(actor_id_json)
 pub fn AgentType::agent_id_json(Self, Json, phantom_id? : @schema.Uuid?) -> ParsedAgentId raise ReflectError
+#alias(actor_id_value)
 pub fn AgentType::agent_id_value(Self, @schema_model.SchemaValue, phantom_id? : @schema.Uuid?) -> ParsedAgentId raise ReflectError
 pub fn AgentType::config(Self) -> Array[ReflectedConfigDeclaration]
 pub fn AgentType::constructor_input(Self) -> SchemaRef
@@ -115,12 +126,14 @@ pub(all) struct CreatedPhantomClient {
   client : DynamicAgentClient
 }
 
+#alias(DynamicActorClient)
 pub(all) struct DynamicAgentClient {
   reusable_identity : ParsedAgentId?
   // private fields
 }
 pub fn DynamicAgentClient::drop(Self) -> Unit
 pub fn DynamicAgentClient::ephemeral(String, @schema_model.SchemaValue) -> Self raise ReflectError
+#alias(from_actor_id)
 pub fn DynamicAgentClient::from_agent_id(ParsedAgentId) -> Self raise ReflectError
 pub async fn DynamicAgentClient::invoke_value(Self, String, @schema_model.SchemaValue, scope_card? : @permissions.ScopeCard) -> Invocation[@schema_model.SchemaValue?]
 pub fn DynamicAgentClient::lookup(String, @schema_model.SchemaValue) -> Self raise ReflectError
@@ -130,6 +143,7 @@ pub fn DynamicAgentClient::schedule_value(Self, @system-clock.Instant, String, @
 pub fn DynamicAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub fn DynamicAgentClient::trigger_value(Self, String, @schema_model.SchemaValue) -> InvocationMetadata raise ReflectError
 
+#alias(DynamicFunctionClient)
 pub(all) struct DynamicToolClient {
   name : String
 } derive(Eq, @debug.Debug)
@@ -138,10 +152,12 @@ pub fn DynamicToolClient::new(String) -> Self
 pub fn DynamicToolClient::start_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?, stdout? : Bool, stderr? : Bool) -> Result[@tool.ToolInvocation[ReflectedToolCustomError], @tool.ToolError[ReflectedToolCustomError]]
 pub fn DynamicToolClient::trigger_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
 
+#alias(FullActorClient)
 pub(all) struct FullAgentClient {
   reusable_identity : ParsedAgentId?
   // private fields
 }
+#alias(actor_id)
 pub fn[C : @schema.IntoSchema] FullAgentClient::agent_id(String, C, phantom_id? : @schema.Uuid?) -> ParsedAgentId raise ReflectError
 pub fn[C : @schema.FromSchema] FullAgentClient::bind(String, ParsedAgentId, @schema.TypeTag[C]) -> Self raise ReflectError
 pub fn[C : @schema.FromSchema, Config : @rpc.AgentConfigOverrides] FullAgentClient::bind_with_config(String, ParsedAgentId, @schema.TypeTag[C], Config) -> Self raise ReflectError
@@ -172,6 +188,7 @@ pub(all) struct InvocationMetadata {
   idempotency_key : String
 } derive(Eq, @debug.Debug)
 
+#alias(MethodOnlyActorClient)
 pub(all) struct MethodOnlyAgentClient {
   // private fields
 }
@@ -184,18 +201,21 @@ pub fn[I : @schema.IntoSchema, O : @schema.IntoSchema] MethodOnlyAgentClient::sc
 pub fn MethodOnlyAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub fn[I : @schema.IntoSchema, O : @schema.IntoSchema] MethodOnlyAgentClient::trigger(Self, String, I, @schema.TypeTag[O]) -> InvocationMetadata raise ReflectError
 
+#alias(ParsedActorId)
 pub(all) struct ParsedAgentId {
   value : String
 } derive(Eq, @debug.Debug)
 pub fn ParsedAgentId::create(String, @schema_model.SchemaValue, phantom_id? : @schema.Uuid?) -> Self raise ReflectError
 pub fn ParsedAgentId::parts(Self) -> ParsedAgentIdParts raise ReflectError
 
+#alias(ParsedActorIdParts)
 pub(all) struct ParsedAgentIdParts {
   type_name : String
   constructor_value : @schema_model.SchemaValue
   phantom_id : @schema.Uuid?
 } derive(Eq, @debug.Debug)
 
+#alias(ReflectedActorClient)
 pub(all) struct ReflectedAgentClient {
   reusable_identity : ParsedAgentId?
   phantom_id : @schema.Uuid?
@@ -229,17 +249,21 @@ pub(all) struct ReflectedConfigValue {
   value : @schema_model.SchemaValue
 } derive(Eq, @debug.Debug)
 
+#alias(ReflectedFunctionClient)
 pub struct ReflectedToolClient {
   tool : ToolType
 } derive(Eq, @debug.Debug)
 pub fn ReflectedToolClient::command(Self, Array[String]) -> ToolCommand raise ReflectError
+#alias(function)
 pub fn ReflectedToolClient::tool(Self) -> ToolType
 
+#alias(ReflectedFunctionCustomError)
 pub(all) struct ReflectedToolCustomError {
   name : String
   payload : @schema_model.TypedSchemaValue
 } derive(Eq, @debug.Debug)
 
+#alias(ReflectedFunctionInvocation)
 pub struct ReflectedToolInvocation {
   // private fields
 }
@@ -271,6 +295,7 @@ pub fn SchemaRef::typed_value(Self, @schema_model.SchemaValue) -> @schema_model.
 pub fn SchemaRef::unpack_json(Self, @schema_model.SchemaValue) -> Json raise ReflectError
 pub fn SchemaRef::validate_value(Self, @schema_model.SchemaValue) -> Unit raise ReflectError
 
+#alias(FunctionArgument)
 pub struct ToolArgument {
   kind : String
   name : String
@@ -290,6 +315,7 @@ pub fn ToolArgument::required(Self) -> Bool
 pub fn ToolArgument::schema(Self) -> SchemaRef
 pub fn ToolArgument::short(Self) -> Char?
 
+#alias(FunctionClientDefinition)
 pub(all) struct ToolClientDefinition[Client] {
   name : String?
   // private fields
@@ -299,6 +325,7 @@ pub fn[Client] ToolClientDefinition::client_for(Self[Client], String) -> Client 
 pub fn[Client] ToolClientDefinition::named(String, (String) -> Client) -> Self[Client]
 pub fn[Client] ToolClientDefinition::unnamed((String) -> Client) -> Self[Client]
 
+#alias(FunctionCommand)
 pub struct ToolCommand {
   tool : ToolType
   path : Array[String]
@@ -319,10 +346,12 @@ pub fn ToolCommand::path(Self) -> Array[String]
 pub fn ToolCommand::result(Self) -> SchemaRef?
 pub fn ToolCommand::start_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[ReflectedToolInvocation, @tool.ToolError[ReflectedToolCustomError]]
 pub fn ToolCommand::subcommands(Self) -> Array[String]
+#alias(function)
 pub fn ToolCommand::tool(Self) -> ToolType
 pub fn ToolCommand::trigger_json(Self, Json, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
 pub fn ToolCommand::trigger_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
 
+#alias(FunctionType)
 pub struct ToolType {
   lookup_name : String
   definition : @golemcloud/golem_sdk/interface/golem/tool/common.Tool

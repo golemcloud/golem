@@ -236,11 +236,13 @@ fn decode_agent_type(
 }
 
 ///|
+#alias(get_all_actor_types)
 pub fn get_all_agent_types() -> Array[AgentType] raise ReflectError {
   @agentHost.get_all_agent_types().map(decode_agent_type)
 }
 
 ///|
+#alias(get_actor_type)
 pub fn get_agent_type(name : String) -> AgentType? raise ReflectError {
   match @agentHost.get_agent_type(name) {
     Some(agent_type) => Some(decode_agent_type(agent_type))
@@ -249,6 +251,7 @@ pub fn get_agent_type(name : String) -> AgentType? raise ReflectError {
 }
 
 ///|
+#alias(get_actor_type_by_actor_id)
 pub fn get_agent_type_by_agent_id(
   agent_id : ParsedAgentId,
 ) -> AgentType? raise ReflectError {
@@ -264,6 +267,7 @@ pub fn AgentType::find_method(self : AgentType, name : String) -> AgentMethod? {
 }
 
 ///|
+#alias(actor_id_value)
 pub fn AgentType::agent_id_value(
   self : AgentType,
   constructor_value : @model.SchemaValue,
@@ -274,6 +278,7 @@ pub fn AgentType::agent_id_value(
 }
 
 ///|
+#alias(actor_id_json)
 pub fn AgentType::agent_id_json(
   self : AgentType,
   constructor_json : Json,

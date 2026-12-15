@@ -386,11 +386,13 @@ pub fn[T : @schema.FromSchema + @schema.IntoSchema] RawToolInvocation::decode_pa
 }
 
 ///|
+#alias(function_name)
 pub fn RawToolInvocation::tool_name(self : RawToolInvocation) -> String {
   self.tool_name
 }
 
 ///|
+#alias(function_metadata)
 pub fn RawToolInvocation::tool_metadata(
   self : RawToolInvocation,
 ) -> @toolCommon.Tool {

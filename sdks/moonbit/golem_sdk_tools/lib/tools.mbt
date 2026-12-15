@@ -342,10 +342,24 @@ fn derive_props(
   name : String,
 ) -> Array[@attribute.Prop]? {
   match attr.parsed {
-    Some(Ident({ qual: Some("derive"), name: n, })) if n == name => Some([])
-    Some(Apply({ qual: Some("derive"), name: n, }, props)) if n == name =>
-      Some(props.to_array())
+    Some(Ident({ qual: Some("derive"), name: n, })) if canonical_derive_name(n) ==
+      name => Some([])
+    Some(Apply({ qual: Some("derive"), name: n, }, props)) if canonical_derive_name(
+        n,
+      ) ==
+      name => Some(props.to_array())
     _ => None
+  }
+}
+
+///|
+fn canonical_derive_name(name : String) -> String {
+  match name {
+    "actor" => "agent"
+    "function" => "tool"
+    "function_middleware" => "tool_middleware"
+    "universal_function_middleware" => "universal_tool_middleware"
+    _ => name
   }
 }
 
@@ -387,7 +401,8 @@ fn rewrite_command_alias_label(raw : String) -> String {
       chars[i + 2] == 'i' &&
       chars[i + 3] == 'a' &&
       chars[i + 4] == 's'
-    if is_alias {
+    if is_alias &&
+      (i == 0 || !(chars[i - 1] is ('a'..='z' | 'A'..='Z' | '0'..='9' | '_'))) {
       let mut next = i + 5
       while next < chars.length() && attribute_space(chars[next]) {
         next = next + 1
@@ -420,10 +435,14 @@ fn command_props(attr : @attribute.Attribute) -> Array[@attribute.Prop]? {
 
 ///|
 fn tool_props(attr : @attribute.Attribute) -> Array[@attribute.Prop]? {
-  guard attr.raw.has_prefix("#derive.tool(") else {
+  let prefix = if attr.raw.has_prefix("#derive.function(") {
+    "#derive.function"
+  } else {
+    "#derive.tool"
+  }
+  guard attr.raw.has_prefix(prefix + "(") else {
     return derive_props(attr, "tool")
   }
-  let prefix = "#derive.tool"
   let repaired = rewrite_command_alias_label(attr.raw)
   let reparsed = @attribute.Attribute::new(
     loc=attr.loc,
@@ -677,7 +696,7 @@ fn parse_arg(
           "scope" => set_once(scope, v, k)
           "kind" => set_once(kind, v, k)
           "short" => set_once(short, parse_tool_char(v, k, owner), k)
-          "alias" | "tool_alias" => aliases.push(v)
+          "alias" | "tool_alias" | "function_alias" => aliases.push(v)
           "env" => set_once(env, v, k)
           "repeatable" => set_once(repeatable, v, k)
           "delim" => set_once(delim, parse_tool_char(v, k, owner), k)
@@ -905,14 +924,21 @@ fn tool_type(ty : @syntax.Type) -> ParamType raise ToolParseError {
 fn hidden_or_public(ty : @syntax.Type) -> ToolParamType raise ToolParseError {
   let pt = tool_type(ty)
   match pt {
-    Simple("@common.Principal" | "@agentCommon.Principal" | "@tool.Principal") =>
-      Hidden(Principal)
-    Simple("@tool.ProviderOutput") => Hidden(OutputStream)
+    Simple(
+      "@common.Principal"
+      | "@agentCommon.Principal"
+      | "@actorCommon.Principal"
+      | "@tool.Principal"
+      | "@function.Principal"
+    ) => Hidden(Principal)
+    Simple("@tool.ProviderOutput" | "@function.ProviderOutput") =>
+      Hidden(OutputStream)
     Parameterized("@asyncCore.Stream" | "Stream", [_]) => Hidden(InputStream)
     Parameterized("@asyncCore.Sink" | "Sink", [_]) => Hidden(OutputStream)
     Optional(inner) =>
       match inner {
-        Simple("@tool.ProviderOutput") => OptionalHidden(OutputStream)
+        Simple("@tool.ProviderOutput" | "@function.ProviderOutput") =>
+          OptionalHidden(OutputStream)
         Parameterized("@asyncCore.Stream" | "Stream", [_]) =>
           OptionalHidden(InputStream)
         Parameterized("@asyncCore.Sink" | "Sink", [_]) =>
@@ -1223,7 +1249,8 @@ fn parse_command(
         for p in props {
           match prop_string(p) {
             Some((Some("name"), v)) => set_once(name_override, v, "name")
-            Some((Some("alias" | "tool_alias"), v)) => aliases.push(v)
+            Some((Some("alias" | "tool_alias" | "function_alias"), v)) =>
+              aliases.push(v)
             Some((Some("subtree"), v)) => set_once(subtree, v, "subtree")
             _ =>
               match prop_bool(p) {
@@ -1464,6 +1491,7 @@ fn parse_command(
 }
 
 ///|
+#alias(parse_functions)
 pub fn parse_tools(
   files : Array[(String, String)],
 ) -> Array[ToolInfo] raise ToolParseError {
@@ -1546,8 +1574,8 @@ pub fn parse_tools(
                     } else {
                       tool_fail("Duplicate tool version")
                     }
-                  (Some((Some("alias" | "tool_alias"), v)), _) =>
-                    aliases.push(v)
+                  (Some((Some("alias" | "tool_alias" | "function_alias"), v)), _
+                  ) => aliases.push(v)
                   (_, Some(("requires_filesystem", value))) =>
                     requires_filesystem = value
                   _ =>
