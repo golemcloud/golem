@@ -55,6 +55,10 @@ and entity bodies), `retries.md` (in-function versus trap-based retries), and
    `durable_host/rpc/mod.rs`
    (`IdempotencyKeyPosition::derive(start_index)`), `worker/mod.rs::enqueue_worker_invocation_with_effect`
    (`lookup_invocation_result` dedupe before appending `PendingAgentInvocation`).
+   A kept RPC client keeps the callee incarnation it activated: a recorded activation replays its
+   fingerprint (`durable_host/rpc/target.rs::activate_rpc_target`) and creates no callee, and later
+   durable dispatch carries `expected_callee_fingerprint`, so a deleted or replaced callee returns
+   `RpcError::NotFound` instead of reaching or creating another incarnation.
 
 ```diagram
 ┌──────────────┐ host call ┌──────────────────┐ append ┌──────────────┐

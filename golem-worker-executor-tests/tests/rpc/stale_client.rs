@@ -82,9 +82,15 @@ impl StaleClient {
     }
 
     /// Calls the deleted incarnation through the kept client with each RPC kind, and checks that
-    /// the guest receives `NotFound` and that the caller still accepts invocations.
+    /// the guest receives `NotFound` and that the same caller incarnation still accepts
+    /// invocations.
     async fn assert_kept_calls_are_not_found(&self) -> anyhow::Result<()> {
         for method in KEPT_RPC_CALLS {
+            let caller_fingerprint = self
+                .executor
+                .get_worker_metadata(&self.caller_worker)
+                .await?
+                .fingerprint;
             let result = self
                 .executor
                 .invoke_and_await_agent(
@@ -107,6 +113,14 @@ impl StaleClient {
                     data_value!(),
                 )
                 .await?;
+            assert_eq!(
+                self.executor
+                    .get_worker_metadata(&self.caller_worker)
+                    .await?
+                    .fingerprint,
+                caller_fingerprint,
+                "{method} must leave the caller usable as the same incarnation, not a recreated one"
+            );
         }
         Ok(())
     }
@@ -292,6 +306,7 @@ impl SessionCallee {
             call,
             method,
             fingerprint,
+            IdempotencyKey::fresh(),
         )
         .await
     }
@@ -322,6 +337,7 @@ async fn session_call(
     call: SessionCall,
     method: &str,
     fingerprint: AgentFingerprint,
+    idempotency_key: IdempotencyKey,
 ) -> anyhow::Result<()> {
     let (_, input) = data_value!().into_parts();
     let (mode, schedule_at) = match call {
@@ -342,7 +358,7 @@ async fn session_call(
             input: Some(input.try_into().map_err(anyhow::Error::msg)?),
             mode: mode as i32,
             schedule_at,
-            idempotency_key: Some(IdempotencyKey::fresh().into()),
+            idempotency_key: Some(idempotency_key.into()),
             component_owner_account_id: Some(component.account_id.into()),
             environment_id: Some(component.environment_id.into()),
             auth_ctx: Some(executor.auth_ctx().into()),
@@ -508,6 +524,7 @@ async fn scheduled_ephemeral_session_call_cannot_name_an_incarnation(
             SessionCall::ScheduleAt,
             "increment",
             AgentFingerprint(uuid::Uuid::new_v4()),
+            key,
         )
         .await,
         InvocationRejectionReason::NotFound,
@@ -519,6 +536,58 @@ async fn scheduled_ephemeral_session_call_cannot_name_an_incarnation(
             .await?
             .is_none(),
         "a refused scheduled ephemeral call must not create its target"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn scheduled_ephemeral_session_call_to_an_existing_incarnation_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let logical = agent_id!("EphemeralCounter", "session-ephemeral-existing");
+    executor
+        .invoke_and_await_agent_with_key(&component, &logical, &key, "increment", data_value!())
+        .await?;
+    let ephemeral = logical
+        .with_ephemeral_invocation_phantom(&key)
+        .map_err(anyhow::Error::msg)?;
+    let ephemeral_worker =
+        AgentId::from_agent_id(component.id, &ephemeral).map_err(anyhow::Error::msg)?;
+    let existing = executor
+        .get_worker_metadata(&ephemeral_worker)
+        .await?
+        .fingerprint;
+
+    assert_rejected(
+        session_call(
+            &executor,
+            &component,
+            &ephemeral_worker,
+            SessionCall::ScheduleAt,
+            "increment",
+            existing,
+            key,
+        )
+        .await,
+        InvocationRejectionReason::Validation,
+        "a scheduled ephemeral call that names its existing incarnation",
+    );
+    let after = executor.get_worker_metadata(&ephemeral_worker).await?;
+    assert_eq!(after.fingerprint, existing);
+    assert_eq!(
+        after.pending_invocation_count, 0,
+        "a refused scheduled ephemeral call must not queue work"
     );
     Ok(())
 }

@@ -720,25 +720,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         principal: Option<golem_api_grpc::proto::golem::component::Principal>,
-        expected: Option<golem_schema::proto::golem::common::Uuid>,
     ) -> WorkerResult<AgentFingerprint> {
-        if let Some(expected) = expected {
-            let expected = uuid::Uuid::from(expected);
-            return match self
-                .worker_client
-                .get_metadata(agent_id, component.environment_id, auth_ctx)
-                .await
-            {
-                Ok(metadata) if metadata.fingerprint.0 == expected => Ok(metadata.fingerprint),
-                Ok(_) | Err(WorkerServiceError::AgentNotFound(_)) => {
-                    Err(WorkerServiceError::TypeChecker(
-                        "expected callee fingerprint does not match the active agent incarnation"
-                            .to_string(),
-                    ))
-                }
-                Err(error) => Err(error),
-            };
-        }
         self.worker_client
             .create(
                 agent_id,
@@ -1963,21 +1945,25 @@ impl WorkerService {
                     .as_ref()
                     .map(|context| context.env.clone())
                     .unwrap_or_default();
-                let fingerprint = self
-                    .resolve_streaming_callee_fingerprint(
-                        &invocation_component,
-                        &agent_id,
-                        environment_variables,
-                        config,
-                        auth_ctx.clone(),
-                        start.context.clone(),
-                        start.principal.clone(),
-                        start.expected_callee_fingerprint,
-                    )
-                    .await?;
-                // The resolution created or found the incarnation, so the start names an
-                // existing one, which the executor does not accept as KnownFresh.
-                start.expected_callee_fingerprint = Some(fingerprint.0.into());
+                // A start that names an incarnation keeps that name: the executor admits it only
+                // on that incarnation, so an incarnation deleted or replaced after the check above
+                // is not found there. A start without a name creates or finds the incarnation.
+                if start.expected_callee_fingerprint.is_none() {
+                    let fingerprint = self
+                        .resolve_streaming_callee_fingerprint(
+                            &invocation_component,
+                            &agent_id,
+                            environment_variables,
+                            config,
+                            auth_ctx.clone(),
+                            start.context.clone(),
+                            start.principal.clone(),
+                        )
+                        .await?;
+                    start.expected_callee_fingerprint = Some(fingerprint.0.into());
+                }
+                // The start names an existing incarnation, which the executor does not accept as
+                // KnownFresh.
                 freshness_disposition = InvocationFreshnessDisposition::MayExist;
             }
         }
@@ -2265,7 +2251,6 @@ impl WorkerService {
                     auth.clone(),
                     None,
                     Some(principal.clone()),
-                    None,
                 )
                 .await?;
             // The resolution created or found the incarnation, so the start names an existing
@@ -4333,6 +4318,7 @@ mod tests {
         effects: Mutex<Vec<&'static str>>,
         invocation_output: Mutex<AgentInvocationOutput>,
         metadata_component_revision: Mutex<Option<ComponentRevision>>,
+        delete_after_metadata_read: Mutex<bool>,
         deleted_agent_ids: Mutex<Vec<AgentId>>,
         fingerprint: AgentFingerprint,
         oplog_entry_reads: Mutex<Vec<(OplogIndex, Option<ComponentRevision>)>>,
@@ -4353,6 +4339,7 @@ mod tests {
                 effects: Mutex::new(Vec::new()),
                 invocation_output: Mutex::new(invocation_output),
                 metadata_component_revision: Mutex::new(None),
+                delete_after_metadata_read: Mutex::new(false),
                 deleted_agent_ids: Mutex::new(Vec::new()),
                 fingerprint: AgentFingerprint::new(),
                 oplog_entry_reads: Mutex::new(Vec::new()),
@@ -4376,6 +4363,7 @@ mod tests {
                 effects: Mutex::new(Vec::new()),
                 invocation_output: Mutex::new(invocation_output),
                 metadata_component_revision: Mutex::new(Some(component_revision)),
+                delete_after_metadata_read: Mutex::new(false),
                 deleted_agent_ids: Mutex::new(Vec::new()),
                 fingerprint: AgentFingerprint::new(),
                 oplog_entry_reads: Mutex::new(Vec::new()),
@@ -4530,7 +4518,13 @@ mod tests {
             _: AuthCtx,
         ) -> WorkerResult<AgentMetadataDto> {
             self.effects.lock().unwrap().push("metadata");
-            match *self.metadata_component_revision.lock().unwrap() {
+            let mut metadata_component_revision = self.metadata_component_revision.lock().unwrap();
+            let component_revision = if *self.delete_after_metadata_read.lock().unwrap() {
+                metadata_component_revision.take()
+            } else {
+                *metadata_component_revision
+            };
+            match component_revision {
                 Some(component_revision) => Ok(AgentMetadataDto {
                     agent_id: agent_id.clone(),
                     environment_id,
@@ -6167,6 +6161,65 @@ mod tests {
             admitted.freshness_disposition(),
             golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist,
             "the start combines KnownFresh with an expected callee fingerprint, which the executor refuses"
+        );
+    }
+
+    #[test]
+    async fn pinned_streaming_session_start_keeps_its_incarnation_after_a_deletion() {
+        let harness = RestHarness::new_with_output(
+            AgentMode::Durable,
+            OutputSchema::Single(Box::new(SchemaType::stream(Some(SchemaType::u32())))),
+        );
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        *harness
+            .worker_client
+            .delete_after_metadata_read
+            .lock()
+            .unwrap() = true;
+        let agent_id = build_public_invocation_agent_id(
+            harness.component_id,
+            harness.agent_type_name.clone(),
+            empty_constructor_parameters(),
+            None,
+        )
+        .unwrap();
+        let pin: golem_schema::proto::golem::common::Uuid =
+            harness.worker_client.fingerprint.0.into();
+        let start = InvocationStart {
+            agent_id: Some(agent_id.into()),
+            method_name: Some("run".to_string()),
+            idempotency_key: Some(IdempotencyKey::fresh().into()),
+            principal: Some(Default::default()),
+            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
+            freshness_disposition:
+                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
+                    as i32,
+            expected_callee_fingerprint: Some(pin),
+            attempt_id: Some(Uuid::new_v4().into()),
+            ..Default::default()
+        };
+
+        let _responses = harness
+            .worker_service
+            .invoke_agent_session(start, Box::pin(stream::empty()), true, AuthCtx::system())
+            .await
+            .expect("the executor, not the worker service, decides that the incarnation is gone");
+
+        let (_, admitted) = harness.worker_client.invocation_session_start();
+        assert_eq!(admitted.expected_callee_fingerprint, Some(pin));
+        assert_eq!(
+            admitted.freshness_disposition(),
+            golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
+        );
+        assert!(
+            harness
+                .worker_client
+                .created_agent_ids
+                .lock()
+                .unwrap()
+                .is_empty()
         );
     }
 
