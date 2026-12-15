@@ -279,6 +279,7 @@ impl OplogService for OplogFixtureService {
         count: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         let fault = if index == OplogIndex::INITIAL && count == 1 {
+            self.deps.record_oplog_call(id, "read_identity");
             let mut faults = self.deps.identity_read_faults.lock().unwrap();
             let key = (id.clone(), mode);
             match faults.get_mut(&key) {

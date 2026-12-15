@@ -2714,17 +2714,20 @@ async fn snapshot_load_restores_without_initialization_and_replays_only_the_suff
     );
     let oplog_before_recovery = executor.oplog_max_index(&worker_id).await?;
 
-    // Recovery loads the snapshot and replays the suffix without writing to the oplog.
+    // Only the management resume writes; snapshot loading and suffix replay write nothing.
     let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
     executor.resume(&worker_id, false).await?;
     executor
         .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
-    assert_eq!(
-        executor.oplog_max_index(&worker_id).await?,
-        oplog_before_recovery,
-        "snapshot loading and suffix replay must not write to the oplog"
+    let recovery_entries = executor
+        .get_oplog(&worker_id, oplog_before_recovery.next())
+        .await?;
+    assert!(
+        matches!(recovery_entries.as_slice(), [entry]
+            if matches!(entry.entry, PublicOplogEntry::ResumeRequested(_))),
+        "only the management resume may write to the oplog: {recovery_entries:#?}"
     );
 
     // The restored agent ran no constructor and loaded the snapshot once.
@@ -2863,7 +2866,7 @@ async fn snapshot_load_rejects_and_falls_back(
     };
     let oplog_before_recovery = executor.oplog_max_index(&worker_id).await?;
 
-    // The restart rejects only the latest snapshot and loads the older one, without writing.
+    // The restart rejects only the latest snapshot and loads the older one.
     let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
     executor.resume(&worker_id, false).await?;
@@ -2890,10 +2893,30 @@ async fn snapshot_load_rejects_and_falls_back(
     executor
         .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
-    assert_eq!(
-        executor.oplog_max_index(&worker_id).await?,
-        oplog_before_recovery,
-        "{mode}: the rejected snapshot and the replay after the older one must not write to the oplog"
+    // The persisted idle status can predate preparation. Wait for its rejection commit instead.
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the rejection of the latest snapshot",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    entry.oplog_index > oplog_before_recovery
+                        && matches!(entry.entry, PublicOplogEntry::PeriodicSnapshotRejections(_))
+                })
+            },
+        )
+        .await?;
+    let recovery_entries: Vec<_> = oplog
+        .into_iter()
+        .filter(|entry| entry.oplog_index > oplog_before_recovery)
+        .map(|entry| entry.entry)
+        .collect();
+    assert!(
+        matches!(recovery_entries.as_slice(),
+            [PublicOplogEntry::ResumeRequested(_), PublicOplogEntry::PeriodicSnapshotRejections(params)]
+                if params.indexes == [newest]),
+        "{mode}: only the management resume and the rejected latest snapshot may write to the oplog: {recovery_entries:#?}"
     );
 
     // The older snapshot and the replay after it restore the state.
