@@ -175,6 +175,8 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         arb_agent_list_result
     ),
     registry_entry!("AgentCreateView", "agent.create", arb_agent_create_result),
+    registry_entry!("AgentLogEntryView", "agent.log", arb_agent_log_entry),
+    registry_entry!("AgentLogPageView", "agent.log-page", arb_agent_log_page),
     registry_entry!("AgentOplogEntryView", "agent.oplog", arb_agent_oplog_result),
     registry_entry!(
         "AgentOplogExportReportView",
@@ -3501,6 +3503,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 100,
             component_revision: ComponentRevision::new(1).unwrap(),
+            awaits_settlement: true,
         }),
         PublicOplogEntry::Suspend(SuspendParams {
             timestamp: timestamp(),
@@ -3520,6 +3523,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             invocation_id: InvocationId(Uuid::from_u128(7)),
             error: "method error".to_string(),
             start_index: OplogIndex::from_u64(2),
+            awaits_settlement: false,
         }),
         PublicOplogEntry::AgentInvocationSettled(AgentInvocationSettledParams {
             timestamp: timestamp(),
@@ -3705,6 +3709,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Log(LogParams {
             timestamp: timestamp(),
+            invocation_id: Some(InvocationId(Uuid::from_u128(7))),
             level: LogLevel::Info,
             context: "generated".to_string(),
             message: "message".to_string(),
@@ -3862,6 +3867,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 101,
             component_revision: ComponentRevision::new(4).unwrap(),
+            awaits_settlement: true,
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
             timestamp: timestamp(),
@@ -3905,6 +3911,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 102,
             component_revision: ComponentRevision::new(5).unwrap(),
+            awaits_settlement: false,
         }),
         PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
             timestamp: timestamp(),
@@ -3915,6 +3922,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 103,
             component_revision: ComponentRevision::new(6).unwrap(),
+            awaits_settlement: true,
         }),
         PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
             timestamp: timestamp(),
@@ -3923,6 +3931,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 104,
             component_revision: ComponentRevision::new(7).unwrap(),
+            awaits_settlement: false,
         }),
         PublicOplogEntry::PendingUpdate(PendingUpdateParams {
             timestamp: timestamp(),
@@ -4866,6 +4875,75 @@ fn arb_agent_oplog_page_result() -> OutputDocumentStrategy {
                     cursor,
                 },
             ),
+    )
+}
+
+fn arb_agent_log_entry_view()
+-> BoxedStrategy<crate::model::agent::recorded_output::AgentLogEntryView> {
+    use crate::model::agent::recorded_output::{AgentLogEntryKind, AgentLogEntryView};
+    (
+        arb_small_u64(),
+        arb_timestamp(),
+        prop_oneof![
+            Just(AgentLogEntryKind::Stdout),
+            Just(AgentLogEntryKind::Stderr),
+            Just(AgentLogEntryKind::Log),
+            Just(AgentLogEntryKind::Omitted),
+        ],
+        arb_small_string(),
+        arb_small_string(),
+        arb_small_string(),
+        proptest::option::of(arb_small_u64()),
+        proptest::option::of(
+            any::<u128>()
+                .prop_map(|id| golem_common::model::InvocationId(uuid::Uuid::from_u128(id))),
+        ),
+    )
+        .prop_map(
+            |(oplog_index, timestamp, kind, level, context, message, size, invocation_id)| {
+                AgentLogEntryView {
+                    oplog_index,
+                    timestamp,
+                    kind,
+                    invocation_id,
+                    level,
+                    context,
+                    message,
+                    size,
+                }
+            },
+        )
+        .boxed()
+}
+
+fn arb_agent_log_entry() -> OutputDocumentStrategy {
+    serialized_output(arb_agent_log_entry_view())
+}
+
+fn arb_agent_log_page() -> OutputDocumentStrategy {
+    serialized_output(
+        (
+            proptest::collection::vec(arb_agent_log_entry_view(), 0..3),
+            proptest::option::of(
+                (arb_small_u64(), arb_small_u64(), "([0-9a-f]{16})?").prop_map(
+                    |(next_oplog_index, current_component_revision, query_hash)| {
+                        golem_common::model::oplog::OplogCursor {
+                            next_oplog_index,
+                            current_component_revision,
+                            query_hash,
+                        }
+                        .to_string()
+                    },
+                ),
+            ),
+        )
+            .prop_map(|(entries, cursor)| {
+                crate::model::agent::recorded_output::AgentLogPageView {
+                    entries,
+                    cursor,
+                    agent_name: None,
+                }
+            }),
     )
 }
 

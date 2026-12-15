@@ -24,14 +24,15 @@ use golem_api_grpc::proto::golem::workerexecutor;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     CancelInvocationRequest, CompletePromiseRequest, ConnectWorkerRequest, CreateWorkerRequest,
     CreateWorkerResponse, CreateWorkerSuccessResponse, DeleteWorkerRequest, ForkWorkerRequest,
-    GetAgentMetadataRequest, GetFileContentsRequest, GetFileSystemNodeRequest,
+    GetAgentLogRequest, GetAgentMetadataRequest, GetFileContentsRequest, GetFileSystemNodeRequest,
     GetOplogEntryRequest, GetWorkersMetadataRequest, GetWorkersMetadataSuccessResponse,
     InterruptWorkerRequest, ResolveRevertLastInvocationsRequest, ResumeWorkerRequest,
     RevertWorkerRequest, SearchOplogRequest, UpdateWorkerRequest, cancel_invocation_response,
     complete_promise_response, create_worker_response, delete_worker_response,
-    get_oplog_entry_response, get_oplog_response, get_workers_metadata_response,
-    interrupt_worker_response, resolve_revert_last_invocations_response, resume_worker_response,
-    revert_worker_response, search_oplog_response, update_worker_response,
+    get_agent_log_response, get_oplog_entry_response, get_oplog_response,
+    get_workers_metadata_response, interrupt_worker_response,
+    resolve_revert_last_invocations_response, resume_worker_response, revert_worker_response,
+    search_oplog_response, update_worker_response,
 };
 use golem_common::base_model::component_metadata::{
     AgentTypeProvisionConfig, ConfigBinding, ConfigBindings,
@@ -55,7 +56,7 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{
     FileByteSelection, FileReadError, FileReadExtent, FileReadHead, FileReadMode, FileReadSource,
 };
-use golem_common::model::oplog::{PublicOplogEntryWithIndex, PublicOplogPageEntry};
+use golem_common::model::oplog::{AgentLogLine, PublicOplogEntryWithIndex, PublicOplogPageEntry};
 use golem_common::model::tool::{ToolBindingInput, ToolName};
 use golem_common::model::{AgentFilter, IdempotencyKey, InvocationRequestKey, ScanCursor};
 use golem_common::model::{AgentId, OplogIndex};
@@ -307,6 +308,7 @@ impl TestWorkerExecutor {
                 oplog_index: oplog_index.into(),
                 component_revision: component_revision.map(Into::into),
                 claims: claims.to_protobuf(),
+                expected_fingerprint: None,
             })
             .await?
             .into_inner();
@@ -367,6 +369,45 @@ impl TestWorkerExecutor {
             request_key,
             idempotency_key,
             None,
+            None,
+            method_name,
+            params,
+        )
+        .await
+    }
+
+    /// Invokes `method_name` on the agent `agent_id` of `component` as `caller`, and lends the
+    /// call `scope_card`, as a calling agent lends a scope card to the method that it invokes.
+    #[tracing::instrument(level = "info", skip_all, fields(component_id = %component.id, %agent_id, method_name))]
+    pub async fn invoke_and_await_agent_with_scope_card(
+        &self,
+        component: &ComponentDto,
+        agent_id: &ParsedAgentKey,
+        caller: Caller,
+        scope_card: &golem_common::model::card::ScopeCard,
+        method_name: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<AgentResult> {
+        let request_key = InvocationRequestKey::external(self.idempotency_scope(), None);
+        let (target, constructor) = invocation_target(
+            component,
+            agent_id,
+            &request_key.owner_key(method_name),
+            || {
+                Ok(local_type_id(
+                    component.environment_id,
+                    &agent_id.agent_type,
+                ))
+            },
+        )?;
+        self.invoke_and_await_target(
+            component,
+            target,
+            constructor,
+            request_key,
+            None,
+            Some(caller),
+            Some(scope_card),
             method_name,
             params,
         )
@@ -383,6 +424,7 @@ impl TestWorkerExecutor {
         request_key: InvocationRequestKey,
         idempotency_key: Option<&IdempotencyKey>,
         principal: Option<Caller>,
+        scope_card: Option<&golem_common::model::card::ScopeCard>,
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<AgentResult> {
@@ -392,6 +434,10 @@ impl TestWorkerExecutor {
             .input(params)?
             .caller(principal.unwrap_or_else(Caller::anonymous))
             .build()?;
+        start.scope_card = scope_card
+            .map(golem_api_grpc::proto::golem::worker::EncodedScopeCard::try_from)
+            .transpose()
+            .map_err(|error| anyhow!("invalid scope card: {error}"))?;
         start.target = Some(target);
         start.constructor = constructor;
         start.idempotency_key = idempotency_key.cloned().map(Into::into);
@@ -833,6 +879,7 @@ impl TestDsl for TestWorkerExecutor {
             request_key,
             idempotency_key,
             principal,
+            None,
             method_name,
             params,
         )
@@ -934,6 +981,7 @@ impl TestDsl for TestWorkerExecutor {
                 to_oplog_index: None,
                 scan_allowance: None,
                 claims: ClaimVisibility::Hidden.to_protobuf(),
+                expected_fingerprint: None,
             })
             .await?
             .into_inner();
@@ -967,6 +1015,7 @@ impl TestDsl for TestWorkerExecutor {
                     query: query.to_string(),
                     auth_ctx: Some(self.auth_ctx().into()),
                     claims: ClaimVisibility::Hidden.to_protobuf(),
+                    expected_fingerprint: None,
                 })
                 .await?
                 .into_inner();
@@ -994,6 +1043,60 @@ impl TestDsl for TestWorkerExecutor {
                 }
             } else {
                 break;
+            }
+        }
+
+        Ok(result)
+    }
+
+    async fn get_agent_log(&self, agent_id: &OwnedAgentId) -> anyhow::Result<Vec<AgentLogLine>> {
+        let mut result = Vec::new();
+        let mut cursor = None;
+
+        loop {
+            let response = self
+                .client
+                .clone()
+                .get_agent_log(GetAgentLogRequest {
+                    agent_id: Some(agent_id.agent_id.into()),
+                    environment_id: Some(agent_id.environment_id.into()),
+                    auth_ctx: Some(self.auth_ctx().into()),
+                    cursor,
+                    count: 100,
+                    expected_fingerprint: None,
+                })
+                .await?
+                .into_inner();
+
+            match response.result {
+                Some(get_agent_log_response::Result::Success(page)) => {
+                    // The executor's recorded-output page holds only `Log` entries.
+                    for entry in self
+                        .full_oplog_entries(
+                            &agent_id.agent_id,
+                            agent_id.environment_id,
+                            page.entries,
+                            ClaimVisibility::Hidden,
+                        )
+                        .await?
+                    {
+                        let index = entry.oplog_index;
+                        result.push(AgentLogLine::from_oplog_entry(entry).ok_or_else(|| {
+                            anyhow!("the recorded output holds a non-log entry at {index}")
+                        })?);
+                    }
+                    match page.next {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
+                Some(get_agent_log_response::Result::Failure(error)) => {
+                    return Err(anyhow::Error::new(
+                        WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+                    )
+                    .context("Failed to read the agent log"));
+                }
+                None => return Err(anyhow!("Failed to read the agent log: empty response")),
             }
         }
 
@@ -1876,6 +1979,7 @@ impl TestWorkerExecutor {
                     to_oplog_index: None,
                     scan_allowance: None,
                     claims: claims.to_protobuf(),
+                    expected_fingerprint: None,
                 })
                 .await?
                 .into_inner();

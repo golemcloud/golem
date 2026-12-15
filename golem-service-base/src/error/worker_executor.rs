@@ -191,7 +191,9 @@ pub enum WorkerExecutorError {
     /// not supported yet; until it is, this typed answer replaces the spec's `202`.
     CannotCancelRunningInvocation,
     /// The agent is a never-live sandbox fork. It runs only to replay its history for a pending
-    /// automatic update, so it refuses new work and reads that need a running instance.
+    /// automatic update, so it refuses new work and the reads that need a running instance:
+    /// wallet reads, and file reads and listings in `Live` mode. Other file reads and listings
+    /// give its filesystem snapshot.
     AgentNeverLive {
         agent_id: AgentId,
     },
@@ -225,7 +227,8 @@ pub enum StaleCursorReason {
     /// made up.
     PastEnd { last_oplog_index: OplogIndex },
     /// The cursor came from the pages of another query: a search of another query, a search for
-    /// a read without a query, or a read without a query for a search.
+    /// a read without a query, or a read without a query for a search. Or it came from the pages
+    /// of another incarnation of the agent, which was deleted and created again under the same ID.
     QueryMismatch,
 }
 
@@ -629,7 +632,8 @@ impl Display for WorkerExecutorError {
             } => write!(
                 f,
                 "Stale oplog cursor: the cursor to index {next_oplog_index} of the oplog of \
-                 {agent_id} comes from the pages of another query"
+                 {agent_id} comes from the pages of another query or of another incarnation \
+                 of the agent"
             ),
             Self::InvocationCancelled => write!(f, "Invocation was cancelled before execution"),
             Self::CannotCancelRunningInvocation => {
@@ -638,7 +642,8 @@ impl Display for WorkerExecutorError {
             Self::AgentNeverLive { agent_id } => write!(
                 f,
                 "Agent {agent_id} is a never-live sandbox fork. It does not accept invocations, \
-                 and its files and wallet cannot be read."
+                 and its wallet and its live files cannot be read; a file read or a listing gives \
+                 the files of its filesystem snapshot."
             ),
             Self::NeverLiveEffectRefused { boundary } => write!(
                 f,

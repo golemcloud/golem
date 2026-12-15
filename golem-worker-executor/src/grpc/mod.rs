@@ -24,9 +24,9 @@ pub(crate) use invocation_session::{
 
 use crate::model::event::InternalWorkerEvent;
 use crate::model::public_oplog::{
-    PublicOplogPageLimits, check_oplog_cursor_query, get_public_oplog_entry, get_public_oplog_page,
-    get_public_oplog_range_page, oplog_page_cursor, oplog_page_start, oplog_range_allowance,
-    search_public_oplog_page,
+    LOG_PAGE_CURSOR_QUERY, PublicOplogPageLimits, check_oplog_cursor_query, get_public_log_page,
+    get_public_oplog_entry, get_public_oplog_page, get_public_oplog_range_page, oplog_page_cursor,
+    oplog_page_start, oplog_range_allowance, search_public_oplog_page,
 };
 use crate::model::{LastError, LookupResult};
 use crate::services::rpc::DurableStreamRemoteError;
@@ -61,13 +61,13 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     DeliverCardTransferRequest, DeliverCardTransferResponse, DurableStreamAttachmentControlRequest,
     DurableStreamAttachmentControlResponse, DurableStreamSegmentReadRequest,
     DurableStreamSegmentReadResponse, ForkStreamSlotRequest, ForkStreamSlotResponse,
-    ForkWorkerRequest, ForkWorkerResponse, GetAgentWalletRequest, GetAgentWalletResponse,
-    GetAgentWalletSuccess, GetFileContentsRequest, GetFileContentsResponse,
-    GetFileSystemNodeRequest, GetFileSystemNodeResponse, GetOplogEntryRequest,
-    GetOplogEntryResponse, GetOplogRequest, GetOplogResponse, GetRunningWorkersMetadataRequest,
-    GetRunningWorkersMetadataResponse, GetWorkersMetadataRequest, GetWorkersMetadataResponse,
-    ProcessOplogEntriesRequest, ProcessOplogEntriesResponse, ReadStreamSlotRequest,
-    ReadStreamSlotResponse, ResolveRevertLastInvocationsRequest,
+    ForkWorkerRequest, ForkWorkerResponse, GetAgentLogRequest, GetAgentLogResponse,
+    GetAgentWalletRequest, GetAgentWalletResponse, GetAgentWalletSuccess, GetFileContentsRequest,
+    GetFileContentsResponse, GetFileSystemNodeRequest, GetFileSystemNodeResponse,
+    GetOplogEntryRequest, GetOplogEntryResponse, GetOplogRequest, GetOplogResponse,
+    GetRunningWorkersMetadataRequest, GetRunningWorkersMetadataResponse, GetWorkersMetadataRequest,
+    GetWorkersMetadataResponse, ProcessOplogEntriesRequest, ProcessOplogEntriesResponse,
+    ReadStreamSlotRequest, ReadStreamSlotResponse, ResolveRevertLastInvocationsRequest,
     ResolveRevertLastInvocationsResponse, RevertWorkerRequest, RevertWorkerResponse,
     SearchOplogRequest, SearchOplogResponse, UpdateWorkerRequest, UpdateWorkerResponse,
     deliver_card_transfer_response, durable_stream_attachment_control_response,

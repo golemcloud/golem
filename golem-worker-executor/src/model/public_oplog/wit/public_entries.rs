@@ -150,12 +150,14 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         method_name: method_name,
         consumed_fuel: consumed_fuel,
         component_revision: component_revision.get(),
+        awaits_settlement: awaits_settlement,
     } }
     AgentInvocationFailed { record AgentInvocationFailedParams => AgentInvocationFailedParameters {
         timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
         error: error,
         start_index: start_index.into(),
+        awaits_settlement: awaits_settlement,
     } }
     AgentInvocationSettled { record AgentInvocationSettledParams => AgentInvocationSettledParameters {
         timestamp: timestamp_to_instant(timestamp),
@@ -253,6 +255,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     } }
     Log { record LogParams => LogParameters {
         timestamp: timestamp_to_instant(timestamp),
+        invocation_id: invocation_id.map(|id| id.0.into()),
         level: level.into(),
         context: context,
         message: message,

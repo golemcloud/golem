@@ -1591,6 +1591,7 @@ async fn last_error_gives_the_error_and_the_stderr_of_the_failed_invocation() {
         .add(
             OplogEntry::log(
                 None,
+                None,
                 golem_common::model::oplog::LogLevel::Stderr,
                 String::new(),
                 "boom\n".to_string(),
@@ -3361,6 +3362,7 @@ fn rejection_error_is_attributed_to_the_cancelled_invocation_while_another_runs(
             started_invocation(&running),
             OplogEntry::cancel_pending_invocation(denied, None),
             OplogEntry::log(
+                None,
                 None,
                 golem_common::model::oplog::LogLevel::Stderr,
                 String::new(),

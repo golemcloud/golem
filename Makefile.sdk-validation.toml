@@ -344,3 +344,21 @@ code = exec --get-exit-code npm test
 failed = calc ${failed} + ${code}
 assert_eq ${failed} 0 "Skill harness validation failed"
 '''
+
+[tasks.validate-pr-dashboard]
+description = "Format-check, lint, typecheck, test, and build the PR dashboard, collecting failures only on CI"
+cwd = "pr-dashboard"
+script_runner = "@duckscript"
+script = '''
+exec --fail-on-error pnpm install --frozen-lockfile
+failed = set 0
+checks = array lint test build
+for check in ${checks}
+    code = exec --get-exit-code pnpm run ${check}
+    failed = calc ${failed} + ${code}
+    if not eq ${CI} true
+        assert_eq ${failed} 0 "PR dashboard validation failed"
+    end
+end
+assert_eq ${failed} 0 "PR dashboard validation failed"
+'''

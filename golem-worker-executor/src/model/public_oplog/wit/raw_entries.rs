@@ -157,7 +157,7 @@ before (value) {}
         .component_revision
         .try_into()
         .map_err(|e: String| e)?,
-        awaits_settlement: false,
+        awaits_settlement: params.awaits_settlement,
     } }
     AgentInvocationFailed { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -165,7 +165,7 @@ before (value) {}
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
         error: params.error.into(),
         start_index: golem_common::model::OplogIndex::from_u64(params.start_index),
-        awaits_settlement: false,
+        awaits_settlement: params.awaits_settlement,
     } }
     AgentInvocationSettled { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -321,7 +321,12 @@ before (value) {}
     } }
     Log { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
-        parent_start_index: None,
+        parent_start_index: params
+        .parent_start_index
+        .map(golem_common::base_model::OplogIndex::from_u64),
+        invocation: params
+        .invocation
+        .map(golem_common::base_model::OplogIndex::from_u64),
         level: params.level.into(),
         context: params.context,
         message: params.message,
@@ -725,7 +730,7 @@ before (value) {}
         method_name: method_name,
         component_revision: component_revision.get(),
     } }
-    AgentInvocationFinished { record (awaits_settlement) => RawAgentInvocationFinishedParameters {
+    AgentInvocationFinished { record () => RawAgentInvocationFinishedParameters {
         timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
         result: match result {
@@ -735,12 +740,14 @@ before (value) {}
         method_name: method_name,
         consumed_fuel: consumed_fuel,
         component_revision: component_revision.get(),
+        awaits_settlement: awaits_settlement,
     } }
-    AgentInvocationFailed { record (entity_parent_start_index, awaits_settlement) => RawAgentInvocationFailedParameters {
+    AgentInvocationFailed { record (entity_parent_start_index) => RawAgentInvocationFailedParameters {
         timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
         error: error.into(),
         start_index: start_index.into(),
+        awaits_settlement: awaits_settlement,
     } }
     AgentInvocationSettled { record () => RawAgentInvocationSettledParameters {
         timestamp: timestamp_to_instant(timestamp),
@@ -837,8 +844,10 @@ before (value) {}
             owner: resource_type_id.owner,
         },
     } }
-    Log { record (parent_start_index) => LogParameters {
+    Log { record () => RawLogParameters {
         timestamp: timestamp_to_instant(timestamp),
+        parent_start_index: parent_start_index.map(|i| i.into()),
+        invocation: invocation.map(|i| i.into()),
         level: level.into(),
         context: context,
         message: message,

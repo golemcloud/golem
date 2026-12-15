@@ -2376,6 +2376,7 @@ async fn an_ephemeral_create_over_the_debris_of_a_stopped_delete_removes_it_firs
     let debris_entry = |message: &str| {
         OplogEntry::log(
             None,
+            None,
             LogLevel::Debug,
             "debris".to_string(),
             message.to_string(),
@@ -13531,6 +13532,7 @@ async fn multilayer_scan_for_type(_tracing: &Tracing) {
                     oplog
                         .add_and_commit(OplogEntry::log(
                             None,
+                            None,
                             LogLevel::Debug,
                             "test".to_string(),
                             "test".to_string(),
@@ -13552,6 +13554,7 @@ async fn multilayer_scan_for_type(_tracing: &Tracing) {
                     oplog
                         .add_and_commit(OplogEntry::log(
                             None,
+                            None,
                             LogLevel::Debug,
                             "test".to_string(),
                             "test".to_string(),
@@ -13568,6 +13571,7 @@ async fn multilayer_scan_for_type(_tracing: &Tracing) {
                     debug!("Adding more oplog entries to primary");
                     oplog
                         .add_and_commit(OplogEntry::log(
+                            None,
                             None,
                             LogLevel::Debug,
                             "test".to_string(),

@@ -17,7 +17,9 @@ use crate::config::WebSocketTransportLimits;
 use crate::metrics::{ActiveHttpApiStream, HttpApiStreamKind};
 use crate::service::auth::AuthService;
 use crate::service::worker::ConnectWorkerStream;
-use crate::service::worker::{OplogRangeRead, WorkerService, proxy_worker_connection};
+use crate::service::worker::{
+    OplogRangeRead, RequestOrigin, WorkerService, proxy_worker_connection,
+};
 use futures::StreamExt;
 use futures::TryStreamExt;
 use golem_common::base_model::api;
@@ -96,7 +98,13 @@ impl WorkerApi {
 
         let response = async {
             self.worker_service
-                .delete(&agent_id, expected_fingerprint.0, auth, Surface::Rest)
+                .delete(
+                    &agent_id,
+                    expected_fingerprint.0,
+                    auth,
+                    Surface::Rest,
+                    RequestOrigin::EntryPoint,
+                )
                 .await?;
             Ok(Json(DeleteWorkerResponse {}))
         }
@@ -184,6 +192,7 @@ impl WorkerApi {
                     expected_fingerprint.0,
                     auth,
                     Surface::Rest,
+                    RequestOrigin::EntryPoint,
                 )
                 .await?;
             Ok(Json(InterruptResponse {}))
@@ -498,6 +507,53 @@ impl WorkerApi {
         record.result(response)
     }
 
+    /// Get the recorded output of an agent
+    ///
+    /// Returns a page of the agent's recorded stdout, stderr and `wasi:logging` output: the `Log`
+    /// entries of its oplog, in oplog order, from the retained start of the oplog. The read never
+    /// loads the agent, so it also reads an unloaded or failed agent. It needs the permission to
+    /// view the agent, and shows only the output and the invocation that wrote it, not the
+    /// attribution or the trace context of the oplog entries. A page ends early when the
+    /// server's scan budget ends the read, so a page with a cursor can have fewer entries, or
+    /// none. Pass the cursor back for the next page. Pages omit large entries as oplog pages do.
+    #[oai(
+        path = "/:environment_id/agents/:agent_id/log",
+        method = "get",
+        operation_id = "get_agent_log"
+    )]
+    async fn get_agent_log(
+        &self,
+        environment_id: Path<EnvironmentId>,
+        agent_id: Path<AgentId>,
+        count: Query<u64>,
+        cursor: Query<Option<OplogCursor>>,
+        #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
+        token: GolemSecurityScheme,
+    ) -> Result<SerdeJson<AgentLogPage>> {
+        let auth = self.auth_service.authenticate_token(token.secret()).await?;
+        let agent_id = OwnedAgentId::new(environment_id.0, &agent_id.0);
+        let record = recorded_http_api_request!("get_agent_log", agent_id = agent_id.to_string());
+
+        let response = async {
+            let response = self
+                .worker_service
+                .get_agent_log(
+                    &agent_id,
+                    cursor.0,
+                    count.0,
+                    expected_fingerprint.0,
+                    auth,
+                    Surface::Rest,
+                )
+                .await?;
+            Ok(SerdeJson(response))
+        }
+        .instrument(record.span.clone())
+        .await;
+
+        record.result(response)
+    }
+
     /// List files in an agent
     ///
     /// A loaded agent lists its live directory. An unloaded or failed agent lists the directory of
@@ -506,7 +562,8 @@ impl WorkerApi {
     /// without a snapshot is loaded and lists its live directory. A failed agent without a
     /// snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can run is
     /// loaded and lists its live directory. The `source` field is `live`, or `snapshot` with the
-    /// oplog index of the snapshot.
+    /// oplog index of the snapshot. A never-live agent, such as a sandbox fork, cannot run, so it
+    /// lists like a failed agent in both modes, without a start.
     #[oai(
         path = "/:environment_id/agents/:agent_id/files/:file_name",
         method = "get",
@@ -591,7 +648,8 @@ impl WorkerApi {
     /// and without the initial files of the target revision of an update. An unloaded agent without
     /// a snapshot is loaded and gives its live file. A failed agent
     /// without a snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can
-    /// run is loaded and gives its live file. The `Golem-File-Source` header is `live` or
+    /// run is loaded and gives its live file. A never-live agent cannot run, so it reads like a
+    /// failed agent in both modes, without a start. The `Golem-File-Source` header is `live` or
     /// `snapshot`; for `snapshot`, the `Golem-File-Snapshot-Index` header is the oplog index of
     /// the snapshot.
     #[oai(
@@ -754,6 +812,7 @@ impl WorkerApi {
                     expected_fingerprint.0,
                     auth,
                     Surface::Rest,
+                    RequestOrigin::EntryPoint,
                 )
                 .await?;
             Ok(Json(RevertWorkerResponse {}))

@@ -12,7 +12,9 @@ declare module 'golem:api/oplog@1.5.0' {
    * Enriches raw oplog entries into public oplog entries by resolving oplog payloads
    * and augmenting entries with component metadata and attribution. The attribution can read
    * the `start` entries of the entity invocations that own an entry, also when they are not
-   * in `entries`, so the oplog grant of the caller must cover them.
+   * in `entries`, so the oplog grant of the caller must cover them. The call fails with the
+   * error `the agent of the oplog read was not found` when the agent was deleted, or deleted
+   * and created again under the same ID, after the grant check of the call.
    * @throws string
    */
   export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): AttributedPublicOplogEntry[];
@@ -21,7 +23,9 @@ declare module 'golem:api/oplog@1.5.0' {
     /**
      * A batch is refused with `permission-denied` when the oplog grant of the caller does
      * not cover an entry that the batch reads, also a `start` entry outside the batch that
-     * the attribution of an entry reads.
+     * the attribution of an entry reads. A batch fails with `agent-not-found` when the
+     * agent does not exist, or when it is another incarnation than the one that the first
+     * batch read.
      * @throws OplogReadError
      */
     getNext(): AttributedPublicOplogEntry[] | undefined;
@@ -29,7 +33,8 @@ declare module 'golem:api/oplog@1.5.0' {
   export class SearchOplog {
     constructor(agentId: AgentId, text: string);
     /**
-     * A batch is refused with `permission-denied` like a batch of `get-oplog`.
+     * A batch is refused with `permission-denied`, and fails with `agent-not-found`, like a
+     * batch of `get-oplog`.
      * @throws OplogReadError
      */
     getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined;
@@ -327,6 +332,13 @@ declare module 'golem:api/oplog@1.5.0' {
     invocationId: Uuid;
     error: string;
     startIndex: OplogIndex;
+    /**
+     * The error was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation, unless an entity body recorded it: such
+     * an entry ends only that entity body.
+     */
+    awaitsSettlement: boolean;
   };
   export type AgentInvocationSettledParameters = {
     timestamp: Datetime;
@@ -823,6 +835,8 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type LogParameters = {
     timestamp: Datetime;
+    /** The invocation that wrote the line; absent for a line written outside any invocation, such as in a snapshot save or load hook or in oplog processing. */
+    invocationId?: Uuid;
     level: LogLevel;
     context: string;
     message: string;
@@ -973,6 +987,12 @@ declare module 'golem:api/oplog@1.5.0' {
     methodName?: string;
     consumedFuel: bigint;
     componentRevision: bigint;
+    /**
+     * The result was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation.
+     */
+    awaitsSettlement: boolean;
   };
   export type PendingAgentInvocationParameters = {
     timestamp: Datetime;
@@ -1364,12 +1384,25 @@ declare module 'golem:api/oplog@1.5.0' {
     methodName?: string;
     consumedFuel: bigint;
     componentRevision: bigint;
+    /**
+     * The result was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation.
+     */
+    awaitsSettlement: boolean;
   };
   export type RawAgentInvocationFailedParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
     error: WorkerError;
     startIndex: OplogIndex;
+    /**
+     * The error was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation, unless an entity body recorded it: such
+     * an entry ends only that entity body.
+     */
+    awaitsSettlement: boolean;
   };
   export type RawAgentInvocationSettledParameters = {
     timestamp: Datetime;
@@ -1469,6 +1502,17 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     id: AgentResourceId;
     resourceTypeId: ResourceTypeId;
+  };
+  export type RawLogParameters = {
+    timestamp: Datetime;
+    /** The entity `start` that encloses the writer. */
+    parentStartIndex?: OplogIndex;
+    /** The `agent-invocation-started` of the agent invocation that wrote the line with no enclosing entity `start`. */
+    invocation?: OplogIndex;
+    level: LogLevel;
+    context: string;
+    message: string;
+    traceContext?: LogTraceContext;
   };
   export type RawActivatePluginParameters = {
     timestamp: Datetime;
@@ -1678,7 +1722,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /** The agent emitted a log message */
   {
     tag: 'log'
-    val: LogParameters
+    val: RawLogParameters
   } |
   /** The agent has been restarted, forgetting all its history */
   {
@@ -2269,6 +2313,13 @@ declare module 'golem:api/oplog@1.5.0' {
   export type OplogReadError =
   {
     tag: 'permission-denied'
+  } |
+  /**
+   * The agent does not exist, or it is another incarnation than the one that the first
+   * batch of the read read: the agent was deleted and created again under the same ID.
+   */
+  {
+    tag: 'agent-not-found'
   } |
   {
     tag: 'internal-error'

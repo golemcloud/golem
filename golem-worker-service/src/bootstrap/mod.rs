@@ -25,6 +25,7 @@ use crate::custom_api::oidc::session_store::{
 };
 use crate::custom_api::oidc::{DefaultIdentityProvider, IdentityProvider};
 use crate::custom_api::request_handler::RequestHandler;
+use crate::custom_api::route_authority::RouteAuthority;
 use crate::custom_api::route_resolver::RouteResolver;
 use crate::custom_api::webhooks::WebhookCallbackHandler;
 use crate::invocation_session_token::InvocationSessionTokenKeyring;
@@ -76,6 +77,8 @@ pub struct Services {
     pub mcp_config: crate::config::McpConfig,
     /// The installation's Golem issuer, which the registry keeps.
     pub golem_issuer: GolemIssuer,
+    /// The decision for requests on the HTTP routes of deployed agents.
+    pub route_authority: Arc<RouteAuthority>,
 }
 
 impl Services {
@@ -129,6 +132,7 @@ impl Services {
         let registry_service_client: Arc<dyn RegistryService> = grpc_registry_service.clone();
         // The worker service has no database: the registry stores its audit records.
         let decision_audit = DecisionAudit::new(grpc_registry_service, config.audit.retry_after);
+        let route_authority = Arc::new(RouteAuthority::compatibility(decision_audit.clone()));
 
         let auth_service: Arc<dyn AuthService> = Arc::new(RemoteAuthService::new(
             registry_service_client.clone(),
@@ -213,6 +217,7 @@ impl Services {
             worker_service.clone(),
             call_agent_handler.clone(),
             &config.durable_streams,
+            route_authority.clone(),
         ));
 
         let identity_provider = Arc::new(DefaultIdentityProvider);
@@ -264,6 +269,7 @@ impl Services {
             invocation_session_config: config.invocation_session.clone(),
             mcp_config: config.mcp.clone(),
             golem_issuer,
+            route_authority,
         })
     }
 }

@@ -62,7 +62,9 @@ use golem_common::model::environment::{
     Environment, EnvironmentCreation, EnvironmentId, EnvironmentName,
 };
 use golem_common::model::filesystem::FileReadSource;
-use golem_common::model::oplog::{OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry};
+use golem_common::model::oplog::{
+    AgentLogLine, AgentLogPageEntry, OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+};
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
@@ -846,6 +848,60 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 })?;
 
             result.extend(full_oplog_entries(&client, agent_id, response.entries, None).await?);
+            match response.next {
+                None => break,
+                Some(next_cursor) => cursor = Some(next_cursor),
+            }
+        }
+
+        Ok(result)
+    }
+
+    async fn get_agent_log(&self, agent_id: &OwnedAgentId) -> anyhow::Result<Vec<AgentLogLine>> {
+        let client = self
+            .deps
+            .worker_service()
+            .worker_http_client(&self.token)
+            .await;
+
+        let mut result = Vec::new();
+        let mut cursor: Option<golem_client::model::OplogCursor> = None;
+        loop {
+            let response = client
+                .get_agent_log(
+                    &agent_id.environment_id.0,
+                    &agent_id.agent_id.0,
+                    100,
+                    cursor.as_ref(),
+                    None,
+                )
+                .await
+                .map_err(|e| anyhow!("get_agent_log failed for agent {agent_id}: {e}"))?;
+
+            for entry in response.entries {
+                match entry {
+                    AgentLogPageEntry::Line(line) => result.push(line),
+                    AgentLogPageEntry::Omitted(omitted) => {
+                        let entry = client
+                            .get_oplog_entry(
+                                &agent_id.environment_id.0,
+                                &agent_id.agent_id.0,
+                                omitted.oplog_index.as_u64(),
+                                None,
+                                None,
+                                None,
+                            )
+                            .await
+                            .map_err(|e| {
+                                anyhow!(
+                                    "get_oplog_entry failed for agent {agent_id}, oplog index {}: {e}",
+                                    omitted.oplog_index
+                                )
+                            })?;
+                        result.extend(AgentLogLine::from_oplog_entry(entry));
+                    }
+                }
+            }
             match response.next {
                 None => break,
                 Some(next_cursor) => cursor = Some(next_cursor),

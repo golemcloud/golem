@@ -1324,22 +1324,26 @@ impl Walker<'_, '_> {
                 method_name,
                 consumed_fuel,
                 component_revision,
+                awaits_settlement,
             }) => Fields::new()
                 .add("invocationId", self.tok(invocation_id))
                 .add("result", self.invocation_result(result))
                 .opt("methodName", method_name.as_ref().map(|m| text(m.clone())))
                 .add("consumedFuel", self.int(*consumed_fuel))
                 .add("componentRevision", number(component_revision.get()))
+                .add("awaitsSettlement", flag(*awaits_settlement))
                 .build(),
             PublicOplogEntry::AgentInvocationFailed(AgentInvocationFailedParams {
                 timestamp: _,
                 invocation_id,
                 error,
                 start_index,
+                awaits_settlement,
             }) => Fields::new()
                 .add("invocationId", self.tok(invocation_id))
                 .add("error", self.agent_error_message(error))
                 .add("startIndex", idx(start_index))
+                .add("awaitsSettlement", flag(*awaits_settlement))
                 .build(),
             PublicOplogEntry::AgentInvocationSettled(AgentInvocationSettledParams {
                 timestamp: _,
@@ -1502,11 +1506,16 @@ impl Walker<'_, '_> {
                 .build(),
             PublicOplogEntry::Log(LogParams {
                 timestamp: _,
+                invocation_id,
                 level,
                 context,
                 message,
                 trace_context,
             }) => Fields::new()
+                .opt(
+                    "invocationId",
+                    invocation_id.as_ref().map(|id| self.tok(id)),
+                )
                 .add("level", name(level))
                 .add("context", self.str_leaf(context, Region::Customer))
                 .add("message", self.str_leaf(message, Region::Customer))
