@@ -2475,10 +2475,11 @@ async fn cross_executor_schedule_commits_in_the_target_oplog(
 /// permission share, invokes it to cancel the call. That user is the original requester and the
 /// agent is the immediate one.
 #[test]
+#[tag(db_postgres)]
 #[tracing::instrument]
 #[timeout(120000)]
 async fn cross_executor_scheduled_cancel_records_the_user_and_the_agent(
-    deps: &EnvBasedTestDependencies,
+    #[tagged_as("postgres")] deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
