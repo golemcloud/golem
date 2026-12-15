@@ -75,9 +75,11 @@
 //! they grow with the depth of the chain. The cursor holds where the next item of each
 //! operand starts, as an oplog cursor with the component revision there, so that the size of the
 //! next page does not matter and the worker does not scan the oplog before the item again, and
-//! the alignment, so that a cursor goes on only with the alignment that made it. It
-//! also holds the last index of an operand whose oplog ended, on a page or in the look-ahead, so
-//! that an operand that ended stays ended. While the look-ahead for an open call goes on, the
+//! the alignment, so that a cursor goes on only with the alignment that made it. It holds the
+//! fingerprint of the agent of each operand, from the `Create` entry that the first page reads,
+//! and every read of a page expects that incarnation, so a cursor fails as not found after an
+//! agent was deleted and created again. It also holds the last index of an operand whose oplog
+//! ended, on a page or in the look-ahead, so that an operand that ended stays ended. While the look-ahead for an open call goes on, the
 //! cursor also holds what the diff read of the call before the look-ahead: the state of its
 //! request body, a resumable SHA-256 of the full blocks of the bytes, the digests of the
 //! trailers and the terminal frame, and where the data frames lie that hold the bytes after the
@@ -100,7 +102,9 @@ use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValu
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
+use std::ops::Deref;
 use std::str::FromStr;
+use uuid::Uuid;
 
 /// One operand of a diff: an agent, or one of its invocations.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,6 +112,22 @@ pub struct DiffOperand {
     pub environment_id: EnvironmentId,
     pub agent_id: AgentId,
     pub invocation: Option<InvocationId>,
+}
+
+/// An operand in the incarnation of its agent whose `Create` entry the first page of the diff
+/// read. Every read of the operand expects that incarnation, so a read of an agent that was
+/// deleted and created again since fails as not found.
+struct Incarnation<'a> {
+    operand: &'a DiffOperand,
+    fingerprint: Uuid,
+}
+
+impl Deref for Incarnation<'_> {
+    type Target = DiffOperand;
+
+    fn deref(&self) -> &DiffOperand {
+        self.operand
+    }
 }
 
 /// How a diff aligns its operands, and so what `common` and `position` count.
@@ -612,14 +632,19 @@ impl CallProgress {
     }
 }
 
-/// The cursor of a diff page. It reads `<alignment>.<position>.<common>.<a>.<b>.<a calls>.<b
-/// calls>`, where each operand is `<start>.<scanned>.<end>`, with `n` for an absent part, and the
-/// calls of each operand are its [`CallNumbers`]. A `scanned` part with the request body of its
-/// call reads `c<cursor>~<body>`.
+/// The cursor of a diff page. It reads `<alignment>.<a fingerprint>.<b fingerprint>.<position>.
+/// <common>.<a>.<b>.<a calls>.<b calls>`, where each fingerprint is the one of the agent of the
+/// operand at the first page, each operand is `<start>.<scanned>.<end>`, with `n` for an absent
+/// part, and the calls of each operand are its [`CallNumbers`]. A `scanned` part with the request
+/// body of its call reads `c<cursor>~<body>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffCursor {
     /// How the diff aligns the operands: a cursor goes on only with the same alignment.
     alignment: DiffAlignment,
+    /// The fingerprints of the agents of the operands at the first page: a cursor goes on only
+    /// with the same incarnations.
+    a_fingerprint: Uuid,
+    b_fingerprint: Uuid,
     /// The positions that the diff aligned so far.
     position: u64,
     common: u64,
@@ -782,8 +807,10 @@ impl Display for DiffCursor {
         };
         write!(
             f,
-            "{}.{}.{}.{}.{}.{}.{}",
+            "{}.{}.{}.{}.{}.{}.{}.{}.{}",
             self.alignment,
+            self.a_fingerprint,
+            self.b_fingerprint,
             self.position,
             self.common,
             operand(&self.a),
@@ -845,6 +872,8 @@ impl FromStr for DiffCursor {
         };
         let [
             alignment,
+            a_fingerprint,
+            b_fingerprint,
             position,
             common,
             a_start,
@@ -866,8 +895,11 @@ impl FromStr for DiffCursor {
         };
         let position = number(position)?;
         let calls = |calls: &str| CallNumbers::from_cursor(calls, position).ok_or_else(invalid);
+        let fingerprint = |part: &str| Uuid::try_parse(part).map_err(|_| invalid());
         let cursor = DiffCursor {
             alignment,
+            a_fingerprint: fingerprint(a_fingerprint)?,
+            b_fingerprint: fingerprint(b_fingerprint)?,
             position,
             common: number(common)?,
             a: operand(a_start, a_scanned, a_end)?,
@@ -975,6 +1007,8 @@ fn align(cursor: DiffCursor, mut a: OperandPage, mut b: OperandPage) -> DiffPage
     };
     let DiffCursor {
         alignment,
+        a_fingerprint,
+        b_fingerprint,
         mut position,
         mut common,
         mut a_calls,
@@ -1035,6 +1069,8 @@ fn align(cursor: DiffCursor, mut a: OperandPage, mut b: OperandPage) -> DiffPage
         not_compared,
         cursor: (!done).then(|| DiffCursor {
             alignment,
+            a_fingerprint,
+            b_fingerprint,
             position,
             common,
             a: a.advance(a_consumed),
@@ -1047,12 +1083,15 @@ fn align(cursor: DiffCursor, mut a: OperandPage, mut b: OperandPage) -> DiffPage
 
 /// What a diff reads of the oplog of an operand.
 trait OplogReads {
+    /// The fingerprint of the agent of `operand`, from the `instance_id` of its `Create` entry.
+    async fn fingerprint(&mut self, operand: &DiffOperand) -> anyhow::Result<Uuid>;
+
     /// One page of at most `count` entries of the oplog of `operand` at `start`, of the oplog
     /// query `query` when it is given, each entry in full, and the cursor of the next page when
     /// the oplog has entries after the page.
     async fn page(
         &mut self,
-        operand: &DiffOperand,
+        operand: &Incarnation<'_>,
         start: &PageStart,
         query: Option<&str>,
         count: u64,
@@ -1062,7 +1101,7 @@ trait OplogReads {
     /// retained start of the oplog.
     async fn entry(
         &mut self,
-        operand: &DiffOperand,
+        operand: &Incarnation<'_>,
         index: OplogIndex,
     ) -> anyhow::Result<Option<PublicOplogEntry>>;
 }
@@ -1071,9 +1110,29 @@ trait OplogReads {
 struct ClientReads<'a, C>(&'a C);
 
 impl<C: WorkerClient> OplogReads for ClientReads<'_, C> {
+    async fn fingerprint(&mut self, operand: &DiffOperand) -> anyhow::Result<Uuid> {
+        // The entry endpoint reads `Create` also after the entries before the retained start
+        // of the oplog expired.
+        match read_entry(
+            self.0,
+            &operand.environment_id,
+            &operand.agent_id,
+            OplogIndex::INITIAL,
+            None,
+        )
+        .await?
+        {
+            Some(PublicOplogEntry::Create(create)) => Ok(create.instance_id),
+            _ => bail!(
+                "the oplog of agent {} has no Create entry at index 1",
+                operand.agent_id
+            ),
+        }
+    }
+
     async fn page(
         &mut self,
-        operand: &DiffOperand,
+        operand: &Incarnation<'_>,
         start: &PageStart,
         query: Option<&str>,
         count: u64,
@@ -1086,6 +1145,7 @@ impl<C: WorkerClient> OplogReads for ClientReads<'_, C> {
             start,
             query,
             count,
+            Some(&operand.fingerprint),
             |index, entry| entries.push((index, entry.clone())),
         )
         .await?;
@@ -1094,10 +1154,17 @@ impl<C: WorkerClient> OplogReads for ClientReads<'_, C> {
 
     async fn entry(
         &mut self,
-        operand: &DiffOperand,
+        operand: &Incarnation<'_>,
         index: OplogIndex,
     ) -> anyhow::Result<Option<PublicOplogEntry>> {
-        read_entry(self.0, &operand.environment_id, &operand.agent_id, index).await
+        read_entry(
+            self.0,
+            &operand.environment_id,
+            &operand.agent_id,
+            index,
+            Some(&operand.fingerprint),
+        )
+        .await
     }
 }
 
@@ -1108,7 +1175,7 @@ impl<C: WorkerClient> OplogReads for ClientReads<'_, C> {
 /// entry that only mentions the invocation, it goes on at the next page.
 async fn seek(
     reads: &mut impl OplogReads,
-    operand: &DiffOperand,
+    operand: &Incarnation<'_>,
     search: Option<OplogCursor>,
 ) -> anyhow::Result<OperandPosition> {
     let Some(invocation) = operand.invocation else {
@@ -1225,7 +1292,7 @@ fn open(item: &DiffEntry) -> bool {
 /// the first item stopped, and folds the entries that end calls into the items.
 async fn read_operand(
     reads: &mut impl OplogReads,
-    operand: &DiffOperand,
+    operand: &Incarnation<'_>,
     alignment: DiffAlignment,
     position: OperandPosition,
     count: u64,
@@ -1432,7 +1499,8 @@ async fn read_operand(
 /// read the ends of their calls, at most 32 single entries of each to read again the frames of a
 /// request body that hold its bytes after the last full block of SHA-256 or that wait for the
 /// bytes before them, and the searches of [`seek`] until it finds
-/// the first entry of an invocation. It reads both operands on every page.
+/// the first entry of an invocation. It reads both operands on every page. The first page also
+/// reads the `Create` entry of each agent, whose fingerprint every later read expects.
 pub async fn read_diff_page(
     client: &impl WorkerClient,
     a: &DiffOperand,
@@ -1462,23 +1530,55 @@ async fn diff_page(
             cursor.alignment
         ),
         Some(cursor) => cursor.clone(),
-        None => DiffCursor {
-            alignment,
-            position: 0,
-            common: 0,
-            a: seek(reads, a, None).await?,
-            b: seek(reads, b, None).await?,
-            a_calls: CallNumbers::default(),
-            b_calls: CallNumbers::default(),
-        },
+        None => {
+            let a_fingerprint = reads.fingerprint(a).await?;
+            let b_fingerprint = reads.fingerprint(b).await?;
+            DiffCursor {
+                alignment,
+                a_fingerprint,
+                b_fingerprint,
+                position: 0,
+                common: 0,
+                a: seek(
+                    reads,
+                    &Incarnation {
+                        operand: a,
+                        fingerprint: a_fingerprint,
+                    },
+                    None,
+                )
+                .await?,
+                b: seek(
+                    reads,
+                    &Incarnation {
+                        operand: b,
+                        fingerprint: b_fingerprint,
+                    },
+                    None,
+                )
+                .await?,
+                a_calls: CallNumbers::default(),
+                b_calls: CallNumbers::default(),
+            }
+        }
     };
+    let (a, b) = (
+        Incarnation {
+            operand: a,
+            fingerprint: cursor.a_fingerprint,
+        },
+        Incarnation {
+            operand: b,
+            fingerprint: cursor.b_fingerprint,
+        },
+    );
     // A page aligns at most `count` positions: each operand has at most one item for each entry
     // of its oplog page.
     if cursor.position.checked_add(count).is_none() {
         bail!("Invalid diff cursor: its position is too large for another page");
     }
-    let a_page = read_operand(reads, a, alignment, cursor.a.clone(), count).await?;
-    let b_page = read_operand(reads, b, alignment, cursor.b.clone(), count).await?;
+    let a_page = read_operand(reads, &a, alignment, cursor.a.clone(), count).await?;
+    let b_page = read_operand(reads, &b, alignment, cursor.b.clone(), count).await?;
     Ok(align(cursor, a_page, b_page))
 }
 

@@ -612,3 +612,63 @@ async fn a_diff_with_oplog_read_on_only_one_operand_is_denied(
     }
     Ok(())
 }
+
+/// A diff cursor expects the incarnation of each agent that the first page read. The cursor of
+/// the first page reads the next page, and after either agent is deleted and created again with
+/// the same ID, the same cursor fails as `AGENT_NOT_FOUND`.
+#[test]
+#[tracing::instrument]
+#[timeout("6m")]
+async fn a_diff_cursor_is_refused_after_one_agent_is_created_again(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let component = user
+        .component(&env.id, "golem_it_agent_sdk_rust_release")
+        .name("golem-it:agent-sdk-rust")
+        .unique()
+        .store()
+        .await?;
+    let client = user
+        .deps
+        .worker_service()
+        .worker_http_client(&user.token)
+        .await;
+    for (recreated, names) in [(0, ["a-first", "b-first"]), (1, ["a-second", "b-second"])] {
+        let mut agents = Vec::<OwnedAgentId>::new();
+        for name in names {
+            agents.push(
+                user.start_agent(&component.id, agent_key!("SharedTally", name))
+                    .await?,
+            );
+        }
+        let operands = agents
+            .iter()
+            .map(|agent_id| DiffOperand {
+                environment_id: agent_id.environment_id,
+                agent_id: agent_id.agent_id,
+                invocation: None,
+            })
+            .collect::<Vec<_>>();
+        let (a, b) = (&operands[0], &operands[1]);
+        let first = read_diff_page(&client, a, b, DiffAlignment::Entry, None, 1).await?;
+        let cursor = first.cursor.expect("the oplogs go on after one entry");
+        read_diff_page(&client, a, b, DiffAlignment::Entry, Some(&cursor), 1).await?;
+
+        user.delete_worker(&agents[recreated]).await?;
+        user.start_agent(&component.id, agent_key!("SharedTally", names[recreated]))
+            .await?;
+
+        let error = read_diff_page(&client, a, b, DiffAlignment::Entry, Some(&cursor), 1)
+            .await
+            .expect_err("a cursor of the earlier incarnation");
+        assert_eq!(
+            service_error(error).0.as_deref(),
+            Some("AGENT_NOT_FOUND"),
+            "agent {recreated}"
+        );
+    }
+    Ok(())
+}

@@ -2084,7 +2084,8 @@ pub mod worker {
         /// count. A page reads one oplog page of each agent, and, aligned by call, at most one
         /// more to find the end of an open call, and up to 32 single entries again for the
         /// request body of an open HTTP `send`, so a page with a cursor can have no pairs while
-        /// the common part goes on or a call stays open.
+        /// the common part goes on or a call stays open. The first page also reads the `Create`
+        /// entry of each agent.
         #[command(after_help = crate::command_examples::AGENT_DIFF)]
         Diff {
             #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
@@ -2094,7 +2095,9 @@ pub mod worker {
             #[arg(long, value_enum, default_value_t, help = crate::command_glossary::DIFF_ALIGN)]
             align: DiffAlignment,
             /// The `cursor` of the previous page: reads the page after it. Pass it back
-            /// unchanged, with the same agents and the same `--align`.
+            /// unchanged, with the same agents and the same `--align`. A cursor holds the
+            /// incarnation of each agent that the first page read, so it fails as not found
+            /// (`AGENT_NOT_FOUND`) after either agent was deleted and created again.
             #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
             cursor: Option<Box<DiffCursor>>,
         },
@@ -2984,7 +2987,8 @@ pub mod invocation {
         /// Until it finds the first entry of an invocation, a page also searches the oplog of its
         /// agent for the invocation ID: at most twice on the first page, and once on a later page.
         /// A page also reads, one entry at a time, each owner of a call that is not on its oplog
-        /// page, up to the start of the invocation.
+        /// page, up to the start of the invocation. The first page also reads the `Create` entry
+        /// of each agent.
         #[command(after_help = crate::command_examples::INVOCATION_DIFF)]
         Diff {
             /// The first invocation ID, `<agent ID>.<UUID>`. Both are resolved in the current
@@ -2996,7 +3000,9 @@ pub mod invocation {
             #[arg(long, value_enum, default_value_t, help = crate::command_glossary::DIFF_ALIGN)]
             align: DiffAlignment,
             /// The `cursor` of the previous page: reads the page after it. Pass it back
-            /// unchanged, with the same invocations and the same `--align`.
+            /// unchanged, with the same invocations and the same `--align`. A cursor holds the
+            /// incarnation of each agent that the first page read, so it fails as not found
+            /// (`AGENT_NOT_FOUND`) after either agent was deleted and created again.
             #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
             cursor: Option<Box<DiffCursor>>,
         },
@@ -3863,7 +3869,7 @@ mod test {
         use crate::command::invocation::InvocationSubcommand;
         use crate::oplog_diff::DiffCursor;
         use std::str::FromStr;
-        let given = "entry.5.4.f8.n.20.r.n.n.2:1,6:4.n";
+        let given = "entry.00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2.5.4.f8.n.20.r.n.n.2:1,6:4.n";
         let expected = DiffCursor::from_str(given).unwrap();
 
         let AgentSubcommand::Diff { cursor, .. } =

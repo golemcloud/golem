@@ -559,6 +559,8 @@ async fn diff_of(
     };
     let cursor = DiffCursor {
         alignment: DiffAlignment::Call,
+        a_fingerprint: Uuid::from_u128(0xf1),
+        b_fingerprint: Uuid::from_u128(0xf2),
         position: 0,
         common: 0,
         a: start(),
@@ -848,6 +850,8 @@ async fn pages_of_any_size_give_the_diff_of_the_whole_oplogs() {
 fn a_cursor_reads_back_as_itself() {
     let cursor = DiffCursor {
         alignment: DiffAlignment::Call,
+        a_fingerprint: Uuid::from_u128(0xf1),
+        b_fingerprint: Uuid::from_u128(0xf2),
         position: 41,
         common: 40,
         a: OperandPosition::At {
@@ -889,6 +893,8 @@ fn a_cursor_reads_back_as_itself() {
     };
     let seeking = DiffCursor {
         alignment: DiffAlignment::Call,
+        a_fingerprint: Uuid::from_u128(0xf1),
+        b_fingerprint: Uuid::from_u128(0xf2),
         position: 0,
         common: 0,
         a: OperandPosition::Seeking(OplogCursor {
@@ -914,6 +920,8 @@ fn a_cursor_reads_back_as_itself() {
     };
     let numbered = DiffCursor {
         alignment: DiffAlignment::Entry,
+        a_fingerprint: Uuid::from_u128(0xf1),
+        b_fingerprint: Uuid::from_u128(0xf2),
         position: 12,
         common: 12,
         a: OperandPosition::At {
@@ -934,25 +942,29 @@ fn a_cursor_reads_back_as_itself() {
 
     let progress = cursor.to_string();
     assert!(
-        progress.starts_with("call.41.40.c101-2-.c205-0-~100-")
+        progress.starts_with(&pinned("call.41.40.c101-2-.c205-0-~100-"))
             && progress.ends_with("-60@140r2-n-n-120@150r2.n.f7.n.9.n.n"),
         "{progress}"
     );
     let seeking_progress = seeking.to_string();
     assert!(
-        seeking_progress.starts_with("call.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~0-")
+        seeking_progress.starts_with(&pinned("call.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~0-"))
             && seeking_progress.ends_with("-n-n-n-3@2.n.n.n"),
         "{seeking_progress}"
     );
     assert_eq!(
         numbered.to_string(),
-        "entry.12.12.f20.n.n.f30.n.n.4:3,9:7.n"
+        pinned("entry.12.12.f20.n.n.f30.n.n.4:3,9:7.n")
     );
     for cursor in [cursor, seeking, numbered] {
         assert_eq!(DiffCursor::from_str(&cursor.to_string()), Ok(cursor));
     }
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
-    let held = |held: &str| format!("call.1.1.r.c3-0-~3-{state}-0@1-n-n-{held}.n.r.n.n.n.n");
+    let held = |held: &str| {
+        pinned(&format!(
+            "call.1.1.r.c3-0-~3-{state}-0@1-n-n-{held}.n.r.n.n.n.n"
+        ))
+    };
     assert!(DiffCursor::from_str(&held("4@2")).is_ok());
     let too_many = (0..17).map(|n| format!("{}@2", n + 4)).collect::<Vec<_>>();
     // A frame waits only for bytes after the covered ones, and a body holds at most 16.
@@ -963,7 +975,9 @@ fn a_cursor_reads_back_as_itself() {
     // were hashed; the first starts at or before the block, and a body after a full block has
     // none.
     let tail = |length: u64, tail: &str| {
-        format!("call.1.1.r.c3-0-~{length}-{state}-{tail}-n-n-n.n.r.n.n.n.n")
+        pinned(&format!(
+            "call.1.1.r.c3-0-~{length}-{state}-{tail}-n-n-n.n.r.n.n.n.n"
+        ))
     };
     assert!(DiffCursor::from_str(&tail(70, "60@1,64@2")).is_ok());
     assert!(DiffCursor::from_str(&tail(64, "n")).is_ok());
@@ -979,7 +993,7 @@ fn a_cursor_reads_back_as_itself() {
         assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
     }
     // Each part of a body and of a call number must read as what it is.
-    let body = |body: &str| format!("call.0.0.r.c6-0-~{body}.n.r.n.n.n.n");
+    let body = |body: &str| pinned(&format!("call.0.0.r.c6-0-~{body}.n.r.n.n.n.n"));
     let digest = state;
     for valid in [
         body(&format!("0-{state}-n-n-n-n")),
@@ -989,9 +1003,9 @@ fn a_cursor_reads_back_as_itself() {
         assert!(DiffCursor::from_str(&valid).is_ok(), "{valid}");
     }
     for invalid in [
-        "call.0.0.cBAD.n.n.r.n.n.n.n".to_string(),
-        "entry.5.5.r.n.n.r.n.n.x:1.n".to_string(),
-        "entry.5.5.r.n.n.r.n.n.2:x.n".to_string(),
+        pinned("call.0.0.cBAD.n.n.r.n.n.n.n"),
+        pinned("entry.5.5.r.n.n.r.n.n.x:1.n"),
+        pinned("entry.5.5.r.n.n.r.n.n.2:x.n"),
         body(&format!("x-{state}-n-n-n-n")),
         body("0-zz-n-n-n-n"),
         body("0-00-n-n-n-n"),
@@ -1034,18 +1048,41 @@ fn a_cursor_reads_back_as_itself() {
         "entry.5.5.r.n.n.r.n.n.n.2:0",
         "entry.5.5.r.n.n.r.n.n.n.2",
         "entry.5.5.r.n.n.r.n.n",
+    ]
+    .map(pinned)
+    {
+        assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
+    }
+    // Each operand has the fingerprint of its agent.
+    let b_fingerprint = "00000000-0000-0000-0000-0000000000f2";
+    for invalid in [
+        format!("call.x.{b_fingerprint}.1.1.r.n.n.r.n.n.n.n"),
+        format!("call.{b_fingerprint}.1.1.r.n.n.r.n.n.n.n"),
+        format!("call.1.1.r.n.n.r.n.n.n.n.{b_fingerprint}"),
     ] {
-        assert!(DiffCursor::from_str(invalid).is_err(), "{invalid}");
+        assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
     }
     // A cursor holds at most 64 calls of each operand.
     let calls = |count: u64| {
         let calls = (1..=count)
             .map(|call| format!("{call}:{call}"))
             .collect::<Vec<_>>();
-        format!("entry.70.70.r.n.n.r.n.n.{}.n", calls.join(","))
+        pinned(&format!("entry.70.70.r.n.n.r.n.n.{}.n", calls.join(",")))
     };
     assert!(DiffCursor::from_str(&calls(64)).is_ok());
     assert!(DiffCursor::from_str(&calls(65)).is_err());
+}
+
+/// The fingerprints that [`FakeOplogs`] gives the agents 1 and 2 before they are created again.
+const FINGERPRINTS: &str =
+    "00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2";
+
+/// `cursor` with [`FINGERPRINTS`] after its alignment.
+fn pinned(cursor: &str) -> String {
+    match cursor.split_once('.') {
+        Some((alignment, rest)) => format!("{alignment}.{FINGERPRINTS}.{rest}"),
+        None => cursor.to_string(),
+    }
 }
 
 fn cursor_at(index: u64) -> OplogCursor {
@@ -1074,6 +1111,8 @@ struct FakeOplogs {
     denied: Vec<AgentId>,
     /// The indexes of the entries read one by one, outside an oplog page.
     entries: Vec<OplogIndex>,
+    /// How often each agent was deleted and created again.
+    incarnations: HashMap<AgentId, u128>,
 }
 
 impl FakeOplogs {
@@ -1089,14 +1128,45 @@ impl FakeOplogs {
             frame_from_reads: 0,
             denied: Vec::new(),
             entries: Vec::new(),
+            incarnations: HashMap::new(),
         }
+    }
+
+    /// Deletes the agent `agent` and creates it again with `oplog`.
+    fn recreate(&mut self, agent: u128, oplog: Vec<PublicOplogEntry>) {
+        let agent = AgentId(Uuid::from_u128(agent));
+        self.oplogs.insert(agent, oplog);
+        *self.incarnations.entry(agent).or_default() += 1;
+    }
+}
+
+impl FakeOplogs {
+    /// The fingerprint of the current incarnation of `agent`.
+    fn fingerprint_of(&self, agent: &AgentId) -> Uuid {
+        let incarnation = self.incarnations.get(agent).copied().unwrap_or(0);
+        Uuid::from_u128(0xf0 + agent.0.as_u128() + (incarnation << 64))
+    }
+
+    /// Fails as the worker service does when the agent of `operand` is another incarnation.
+    fn check_incarnation(&self, operand: &Incarnation<'_>) -> anyhow::Result<()> {
+        if operand.fingerprint != self.fingerprint_of(&operand.agent_id) {
+            bail!("agent {} not found", operand.agent_id);
+        }
+        Ok(())
     }
 }
 
 impl OplogReads for FakeOplogs {
+    async fn fingerprint(&mut self, operand: &DiffOperand) -> anyhow::Result<Uuid> {
+        if self.denied.contains(&operand.agent_id) {
+            bail!("denied");
+        }
+        Ok(self.fingerprint_of(&operand.agent_id))
+    }
+
     async fn page(
         &mut self,
-        operand: &DiffOperand,
+        operand: &Incarnation<'_>,
         start: &PageStart,
         query: Option<&str>,
         count: u64,
@@ -1104,6 +1174,7 @@ impl OplogReads for FakeOplogs {
         if self.denied.contains(&operand.agent_id) {
             bail!("denied");
         }
+        self.check_incarnation(operand)?;
         let oplog = &self.oplogs[&operand.agent_id];
         if let PageStart::From(index) = start {
             self.from_reads += 1;
@@ -1160,9 +1231,10 @@ impl OplogReads for FakeOplogs {
 
     async fn entry(
         &mut self,
-        operand: &DiffOperand,
+        operand: &Incarnation<'_>,
         index: OplogIndex,
     ) -> anyhow::Result<Option<PublicOplogEntry>> {
+        self.check_incarnation(operand)?;
         self.entries.push(index);
         Ok(self.oplogs[&operand.agent_id]
             .get(index.as_u64() as usize - 1)
@@ -2124,7 +2196,7 @@ async fn a_request_body_whose_frames_do_not_fit_is_not_compared() {
     let end = || SerializableP3HttpRequestBodyFrame::End;
     // The cursor holds the frame at 3 at offset 3, and the look-ahead goes on at 4.
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
-    let cursor = format!("call.0.0.r.c4-0-~0-{state}-n-n-n-3@3.n.r.n.n.n.n");
+    let cursor = pinned(&format!("call.0.0.r.c4-0-~0-{state}-n-n-n-3@3.n.r.n.n.n.n"));
     let held = |frame: (OplogIndex, PublicOplogEntry)| {
         vec![
             start(1, send, "POST", None),
@@ -2328,7 +2400,9 @@ async fn a_request_body_whose_named_frames_do_not_hold_its_last_bytes_is_not_com
     let end = || SerializableP3HttpRequestBodyFrame::End;
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
     let cursor = |length: u64, tail: &str, scanned: u64| {
-        format!("call.0.0.r.c{scanned}-0-~{length}-{state}-{tail}-n-n-n.n.r.n.n.n.n")
+        pinned(&format!(
+            "call.0.0.r.c{scanned}-0-~{length}-{state}-{tail}-n-n-n.n.r.n.n.n.n"
+        ))
     };
     let run = |entries: Vec<(OplogIndex, PublicOplogEntry)>| {
         let mut run = vec![start(1, send, "POST", None)];
@@ -2424,7 +2498,11 @@ async fn a_request_body_with_16_waiting_frames_is_compared_across_pages() {
 #[test]
 async fn a_request_body_longer_than_sha256_hashes_is_not_compared() {
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
-    let cursor = |length: u64| format!("call.0.0.r.c2-0-~{length}-{state}-n-n-n-n.n.r.n.n.n.n");
+    let cursor = |length: u64| {
+        pinned(&format!(
+            "call.0.0.r.c2-0-~{length}-{state}-n-n-n-n.n.r.n.n.n.n"
+        ))
+    };
     assert!(DiffCursor::from_str(&cursor(1 << 61)).is_err());
 
     let send = "http::client::send";
@@ -2486,6 +2564,45 @@ async fn a_cursor_of_one_alignment_is_refused_by_the_other() {
             "{error}"
         );
         assert_eq!(oplogs.read, 0, "the diff reads nothing");
+    }
+}
+
+/// A cursor expects the incarnation of each agent that the first page of the diff read: when
+/// either agent is deleted and created again between two pages, the next page is refused, also
+/// when the new incarnation has the same entries. Without a new incarnation, the same pages
+/// read to the end.
+#[test]
+async fn a_cursor_is_refused_after_either_agent_is_created_again() {
+    let oplog = items(&["x", "y", "z"]);
+    let (a, b) = (agent_operand(1), agent_operand(2));
+    for alignment in [DiffAlignment::Entry, DiffAlignment::Call] {
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
+        follow_aligned(&mut oplogs, alignment, &a, &b, |_| 1, |_, _| {})
+            .await
+            .expect("the same incarnations read to the end");
+        for recreated in [1, 2] {
+            let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
+            let Err(error) = follow_aligned(
+                &mut oplogs,
+                alignment,
+                &a,
+                &b,
+                |_| 1,
+                |page, oplogs| {
+                    if page == 1 {
+                        oplogs.recreate(recreated, oplog.clone());
+                    }
+                },
+            )
+            .await
+            else {
+                panic!("{alignment}, agent {recreated}: a page after the agent was created again");
+            };
+            assert!(
+                error.to_string().contains("not found"),
+                "{alignment}, agent {recreated}: {error}"
+            );
+        }
     }
 }
 
@@ -2694,12 +2811,12 @@ async fn a_diff_goes_on_when_one_operand_reaches_the_end_of_its_oplog_before_the
 async fn a_diff_page_of_no_entries_is_refused() {
     let send = "http::client::send";
     let oplog = vec![item(0xa, "x"), start(2, send, "r", None).1, item(0xa, "y")];
-    let late = DiffCursor::from_str(&format!(
+    let late = DiffCursor::from_str(&pinned(&format!(
         "call.{}.0.r.c{}.n.r.c{}.n.n.n",
         u64::MAX,
         cursor_at(2),
         cursor_at(2)
-    ))
+    )))
     .unwrap();
     for cursor in [None, Some(&late)] {
         let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
@@ -2727,7 +2844,8 @@ async fn a_cursor_whose_position_would_overflow_is_invalid() {
     let oplog = items(&["x"]);
     for (position, count) in [(u64::MAX, 1), (u64::MAX - 1, 2)] {
         let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
-        let cursor = DiffCursor::from_str(&format!("call.{position}.0.r.n.n.r.n.n.n.n")).unwrap();
+        let cursor =
+            DiffCursor::from_str(&pinned(&format!("call.{position}.0.r.n.n.r.n.n.n.n"))).unwrap();
 
         let error = diff_page(
             &mut oplogs,
@@ -2752,7 +2870,9 @@ async fn an_error_about_a_cursor_does_not_repeat_it() {
     // The state of the digest of the body stands for any part of the cursor.
     let secret = state;
     let cursor = |position: u64, common: u64| {
-        format!("call.{position}.{common}.r.c3-0-~6-{state}-0@2-n-n-n.n.r.n.n.n.n")
+        pinned(&format!(
+            "call.{position}.{common}.r.c3-0-~6-{state}-0@2-n-n-n.n.r.n.n.n.n"
+        ))
     };
     let parsed = DiffCursor::from_str(&cursor(1, 2)).expect_err("common after position");
     assert!(!parsed.contains(secret), "{parsed}");
