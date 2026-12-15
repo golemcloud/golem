@@ -1749,7 +1749,7 @@ fn matcher_matches_a_log_line_by_the_invocation_that_wrote_it() {
             trace_context: None,
         })
     };
-    let query = Query::parse(&writer.to_string()).unwrap();
+    let query = CompiledQuery::parse(&writer.to_string()).unwrap();
 
     assert!(line(Some(writer)).matches(&query));
     assert!(!line(Some(crate::model::InvocationId::new())).matches(&query));

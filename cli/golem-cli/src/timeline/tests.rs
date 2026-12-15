@@ -18,11 +18,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use golem_client::api::WorkerError;
 use golem_client::model::{
-    ActivatePluginResponse, AgentMetadataDto, CompleteParameters, DeactivatePluginResponse,
-    DeleteWorkerResponse, ForkWorkerRequest, ForkWorkerResponse, GetFilesResponse,
-    GetOplogResponse, InterruptResponse, OplogInclude, ResumeResponse, RevertWorkerResponse,
-    RevertWorkerTarget, StoredCard, UpdateWorkerRequest, UpdateWorkerResponse,
+    ActivatePluginResponse, AgentLogPage, AgentMetadataDto, CompleteParameters,
+    DeactivatePluginResponse, DeleteWorkerResponse, ForkWorkerRequest, ForkWorkerResponse,
+    GetFilesResponse, GetOplogResponse, InterruptResponse, OplogInclude, ResumeResponse,
+    RevertWorkerResponse, RevertWorkerTarget, StoredCard, UpdateWorkerRequest,
+    UpdateWorkerResponse,
 };
+use golem_common::base_model::AgentFingerprint;
 use golem_common::base_model::error::ErrorBody;
 use golem_common::model::account::AccountId;
 use golem_common::model::caller::{
@@ -97,6 +99,7 @@ fn method(id: u128, name: &str) -> PublicAgentInvocation {
 fn started(index: u64, id: u128, name: &str) -> (OplogIndex, PublicOplogEntry) {
     let entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
         timestamp: timestamp(index),
+        invocation_id: invocation(id),
         invocation: method(id, name),
         wallet_pin: PublicInvocationWalletPin {
             wallet_token: WalletVersionToken {
@@ -126,6 +129,7 @@ fn finished(index: u64, id: u128) -> (OplogIndex, PublicOplogEntry) {
         method_name: None,
         consumed_fuel: 0,
         component_revision: golem_common::model::component::ComponentRevision::INITIAL,
+        awaits_settlement: false,
     });
     (at(index), entry)
 }
@@ -467,6 +471,14 @@ struct RecreatedAgent {
     reads: AtomicUsize,
 }
 
+/// The fingerprint of the incarnation whose oplog is `oplog`.
+fn fingerprint_of(oplog: &[PublicOplogEntry]) -> AgentFingerprint {
+    let PublicOplogEntry::Create(create) = &oplog[0] else {
+        unreachable!("the first entry is Create")
+    };
+    AgentFingerprint(create.instance_id)
+}
+
 impl RecreatedAgent {
     /// The current oplog, whose entry `n` has index `n + 1`.
     fn oplog(
@@ -528,7 +540,7 @@ impl WorkerClient for RecreatedAgent {
             .map(|next| OplogCursor {
                 next_oplog_index: next,
                 current_component_revision: 0,
-                query_hash: OplogCursor::query_hash(Some(text)),
+                query_hash: OplogCursor::query_hash(fingerprint_of(oplog), Some(text)),
             });
         let entries = matches
             .into_iter()
@@ -575,6 +587,17 @@ impl WorkerClient for RecreatedAgent {
             attribution: PublicOplogEntryAttribution::agent(),
             entry: oplog[(oplog_index - 1) as usize].clone(),
         })
+    }
+
+    async fn get_agent_log(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: u64,
+        _: Option<&OplogCursor>,
+        _: Option<&Uuid>,
+    ) -> Result<AgentLogPage, golem_client::Error<WorkerError>> {
+        unimplemented!()
     }
 
     async fn get_worker_metadata(
@@ -869,6 +892,7 @@ async fn a_chain_of_anchors_ends_at_an_anchor_that_does_not_lead_up() {
             at(9),
             PublicOplogEntry::Log(LogParams {
                 timestamp: timestamp(9),
+                invocation_id: None,
                 level: LogLevel::Info,
                 context: String::new(),
                 message: String::new(),
@@ -943,6 +967,7 @@ async fn the_cancel_of_an_invocation_is_on_its_timeline_with_its_actor() {
             at(11),
             PublicOplogEntry::Log(LogParams {
                 timestamp: timestamp(11),
+                invocation_id: None,
                 level: LogLevel::Info,
                 context: String::new(),
                 message: "control".to_string(),
@@ -1070,6 +1095,7 @@ fn the_query_selects_the_shown_entries() {
     let log = |message: &str| {
         PublicOplogEntry::Log(LogParams {
             timestamp: timestamp(7),
+            invocation_id: None,
             level: LogLevel::Info,
             context: String::new(),
             message: message.to_string(),
