@@ -1268,6 +1268,41 @@ async fn aligned_by_entry_each_entry_is_an_item() {
     );
 }
 
+/// Aligned by entry, two runs of controlled entries part at their 42nd entry: each run starts an
+/// invocation, then makes calls that each have a `Start`, an `End` and a delivery, and the 14th
+/// call ends with another result. The diff reports a common part of 41 and the pair of `End`s
+/// at 42, at every page size.
+#[test]
+async fn aligned_by_entry_two_runs_part_at_their_42nd_entry() {
+    let send = "http::client::send";
+    let run = |failing: &str| {
+        let mut run = vec![started(1, 0xa, "input")];
+        for call in 0..20u64 {
+            let at = 2 + 3 * call;
+            let result = if call == 13 { failing } else { "200" };
+            run.extend([
+                start(at, send, &format!("request {call}"), Some(1)),
+                end(at + 1, at, result),
+                delivered(at + 2, at),
+            ]);
+        }
+        run
+    };
+
+    let (_, common, pairs) = paged_aligned(DiffAlignment::Entry, &run("200"), &run("500")).await;
+
+    assert_eq!(common, 41);
+    assert_eq!(
+        pairs[0],
+        DiffPair {
+            position: 42,
+            a: Some(marker(42, 1, "End", None, Some("200"))),
+            b: Some(marker(42, 1, "End", None, Some("500"))),
+        }
+    );
+    assert_eq!(pairs.len(), 61 - 41, "every entry from the 42nd is a pair");
+}
+
 /// Two calls end in the same order with the same results, but their completions are delivered
 /// in another order: A before B in one run, and B before A in the other. Aligned by entry, the
 /// diff parts at the first delivery, because the deliveries belong to other calls. Aligned by
