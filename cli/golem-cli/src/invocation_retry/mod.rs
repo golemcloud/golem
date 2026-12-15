@@ -204,9 +204,16 @@ where
             .into());
         }
         let incarnation = self.incarnation(agent_id).await?;
-        let recorded = self
-            .recorded_request(agent_id, &incarnation, original)
-            .await?;
+        let recorded = recorded_request(
+            self.oplog_reads,
+            &self.environment_id,
+            agent_id,
+            &incarnation.fingerprint,
+            original,
+            self.page_size,
+            self.max_entry_bytes,
+        )
+        .await?;
         let invocation_id = original.to_string();
         let request = retry_request(&recorded).map_err(|reason| match reason {
             Unretryable::Constructor => RetryError::Constructor,
@@ -454,95 +461,98 @@ where
             agent_type_name,
         })
     }
+}
 
-    /// The recorded request of `original`, from its `AgentInvocationStarted` entry.
-    async fn recorded_request(
-        &self,
-        agent_id: &AgentId,
-        incarnation: &Incarnation,
-        original: &OwnedInvocationId,
-    ) -> anyhow::Result<PublicAgentInvocation> {
-        let query = format!("agent-invocation-started AND \"{}\"", original.uuid());
-        let mut cursor = None;
-        let mut too_large = None;
-        loop {
-            let page = self
-                .oplog_reads
-                .get_oplog(
-                    &self.environment_id,
-                    &agent_id.0,
-                    None,
-                    self.page_size,
-                    cursor.as_ref(),
-                    Some(&query),
-                    None,
-                    Some(&incarnation.fingerprint),
-                    None,
-                    None,
-                    None,
-                )
-                .await
-                .map_service_error()?;
-            // The search matches its terms in any text of an entry, so the retry takes only the
-            // start entry with the invocation's ID.
-            for page_entry in page.entries {
-                let entry = match page_entry {
-                    PublicOplogPageEntry::Included(entry) => entry,
-                    PublicOplogPageEntry::Omitted(omitted)
-                        if omitted.entry_type != "AgentInvocationStarted" =>
-                    {
-                        continue;
-                    }
-                    PublicOplogPageEntry::Omitted(omitted)
-                        if omitted.size > self.max_entry_bytes =>
-                    {
-                        // A start entry that the retry does not read can be the original's.
-                        too_large = Some(omitted.size);
-                        continue;
-                    }
-                    PublicOplogPageEntry::Omitted(omitted) => self
-                        .oplog_reads
-                        .get_oplog_entry(
-                            &self.environment_id,
-                            &agent_id.0,
-                            omitted.oplog_index.as_u64(),
-                            Some(omitted.component_revision.into()),
-                            None,
-                            Some(&incarnation.fingerprint),
-                            None,
-                            None,
-                            None,
-                        )
-                        .await
-                        .map_service_error()?
-                        .into_entry()
-                        .map_err(anyhow::Error::msg)?,
-                };
-                if let PublicOplogEntry::AgentInvocationStarted(params) = entry.entry
-                    && params.invocation_id == original.id()
+/// The recorded request of `original`, from its `AgentInvocationStarted` entry. The search ends at
+/// the last entry of the oplog when it starts: the original had finished by then, so its start is
+/// not later, and a log that keeps growing does not keep the search going.
+async fn recorded_request<W: WorkerClient>(
+    oplog_reads: &W,
+    environment_id: &Uuid,
+    agent_id: &AgentId,
+    fingerprint: &Uuid,
+    original: &OwnedInvocationId,
+    page_size: u64,
+    max_entry_bytes: u64,
+) -> anyhow::Result<PublicAgentInvocation> {
+    let query = format!("agent-invocation-started AND \"{}\"", original.uuid());
+    let mut cursor = None;
+    let mut too_large = None;
+    let mut last_index = None;
+    loop {
+        let page = oplog_reads
+            .get_oplog(
+                environment_id,
+                &agent_id.0,
+                None,
+                page_size,
+                cursor.as_ref(),
+                Some(&query),
+                None,
+                Some(fingerprint),
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_service_error()?;
+        let last_index = *last_index.get_or_insert(page.last_index);
+        // The search matches its terms in any text of an entry, so the retry takes only the
+        // start entry with the invocation's ID.
+        for page_entry in page.entries {
+            let entry = match page_entry {
+                PublicOplogPageEntry::Included(entry) => entry,
+                PublicOplogPageEntry::Omitted(omitted)
+                    if omitted.entry_type != "AgentInvocationStarted" =>
                 {
-                    return Ok(params.invocation);
+                    continue;
                 }
-            }
-            match page.next {
-                Some(next) => cursor = Some(next),
-                None => break,
+                PublicOplogPageEntry::Omitted(omitted) if omitted.size > max_entry_bytes => {
+                    // A start entry that the retry does not read can be the original's.
+                    too_large = Some(omitted.size);
+                    continue;
+                }
+                PublicOplogPageEntry::Omitted(omitted) => oplog_reads
+                    .get_oplog_entry(
+                        environment_id,
+                        &agent_id.0,
+                        omitted.oplog_index.as_u64(),
+                        Some(omitted.component_revision.into()),
+                        None,
+                        Some(fingerprint),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_service_error()?
+                    .into_entry()
+                    .map_err(anyhow::Error::msg)?,
+            };
+            if let PublicOplogEntry::AgentInvocationStarted(params) = entry.entry
+                && params.invocation_id == original.id()
+            {
+                return Ok(params.invocation);
             }
         }
-        Err(match too_large {
-            Some(size) => RetryError::RequestUnavailable {
-                invocation_id: original.to_string(),
-                reason: format!(
-                    "its start entry can be the one of {size} bytes, larger than {} bytes",
-                    self.max_entry_bytes
-                ),
-            },
-            None => RetryError::NotStarted {
-                invocation_id: original.to_string(),
-            },
+        match page.next {
+            Some(next) if next.next_oplog_index <= last_index => cursor = Some(next),
+            _ => break,
         }
-        .into())
     }
+    Err(match too_large {
+        Some(size) => RetryError::RequestUnavailable {
+            invocation_id: original.to_string(),
+            reason: format!(
+                "its start entry can be the one of {size} bytes, larger than {} bytes",
+                max_entry_bytes
+            ),
+        },
+        None => RetryError::NotStarted {
+            invocation_id: original.to_string(),
+        },
+    }
+    .into())
 }
 
 /// The operation of the original, which an idempotency key names together with the agent.
@@ -591,28 +601,26 @@ fn retry_request(recorded: &PublicAgentInvocation) -> Result<RetryRequest, Unret
 fn method_parameters(function_input: &TypedSchemaValue) -> Result<SchemaValue, Unretryable> {
     let input = PublicMethodInput::from_value(function_input.value())
         .map_err(|error| Unretryable::Request(error.to_string()))?;
-    let value = match input {
+    let (value, streamed) = match input {
         PublicMethodInput::Native {
             value,
             stream_paths,
             ..
-        } => {
-            if !stream_paths.is_empty() {
-                return Err(Unretryable::StreamInput);
-            }
-            value
-        }
+        } => (value, !stream_paths.is_empty()),
         PublicMethodInput::PublicJson(raw) => {
             let json: serde_json::Value = serde_json::from_str(&raw)
                 .map_err(|error| Unretryable::Request(error.to_string()))?;
-            if has_stream_reference(&json) {
-                return Err(Unretryable::StreamInput);
+            let streamed = has_stream_reference(&json);
+            match serde_json::from_value::<ExternalSchemaValue>(json) {
+                Ok(value) => (value.into_inner(), streamed),
+                Err(_) if streamed => return Err(Unretryable::StreamInput),
+                Err(error) => return Err(Unretryable::Request(error.to_string())),
             }
-            serde_json::from_value::<ExternalSchemaValue>(json)
-                .map(ExternalSchemaValue::into_inner)
-                .map_err(|error| Unretryable::Request(error.to_string()))?
         }
     };
+    if streamed {
+        return Err(Unretryable::StreamInput);
+    }
     check_values(&value)?;
     Ok(value)
 }
@@ -695,11 +703,7 @@ impl Found {
                     self.visit(payload);
                 }
             }
-            SchemaValue::Option { inner } => {
-                if let Some(inner) = inner {
-                    self.visit(inner);
-                }
-            }
+            SchemaValue::Option { inner: Some(inner) } => self.visit(inner),
             SchemaValue::Result(
                 ResultValuePayload::Ok { value } | ResultValuePayload::Err { value },
             ) => {
