@@ -171,12 +171,9 @@ fn outgoing_callers_come_from_one_function() {
                 .next()
                 .unwrap_or_default();
             for (number, line) in production.lines().enumerate() {
-                // A function that returns a `Caller` builds none: only a literal counts.
-                let literal = line.contains("Caller {") && !line.contains("-> ");
-                if literal
-                    || ["Caller::entry(", "Caller::anonymous("]
-                        .iter()
-                        .any(|builder| line.contains(builder))
+                if ["Caller::entry(", "Caller::anonymous(", "Caller {"]
+                    .iter()
+                    .any(|builder| line.contains(builder))
                 {
                     found.push(format!(
                         "{}:{}: {}",
