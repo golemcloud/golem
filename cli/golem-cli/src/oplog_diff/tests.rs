@@ -841,6 +841,14 @@ fn a_cursor_reads_back_as_itself() {
             progress: CallProgress {
                 body: Some(Box::new(RequestBody::open(
                     &[7; 100],
+                    vec![(
+                        60,
+                        PageStart::Cursor(OplogCursor {
+                            next_oplog_index: 140,
+                            current_component_revision: 2,
+                            query_hash: String::new(),
+                        }),
+                    )],
                     120,
                     PageStart::Cursor(OplogCursor {
                         next_oplog_index: 150,
@@ -873,7 +881,12 @@ fn a_cursor_reads_back_as_itself() {
             start: PageStart::RetainedStart,
             scanned: Some(cursor_at(3)),
             progress: CallProgress {
-                body: Some(Box::new(RequestBody::open(b"", 3, PageStart::From(at(2))))),
+                body: Some(Box::new(RequestBody::open(
+                    b"",
+                    vec![],
+                    3,
+                    PageStart::From(at(2)),
+                ))),
             },
             end: None,
         },
@@ -903,13 +916,13 @@ fn a_cursor_reads_back_as_itself() {
     let progress = cursor.to_string();
     assert!(
         progress.starts_with("call.41.40.c101-2-.c205-0-~100-")
-            && progress.ends_with(&format!("-{}-n-n-120@150r2.n.f7.n.9.n.n", "07".repeat(36))),
+            && progress.ends_with("-60@140r2-n-n-120@150r2.n.f7.n.9.n.n"),
         "{progress}"
     );
     let seeking_progress = seeking.to_string();
     assert!(
         seeking_progress.starts_with("call.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~0-")
-            && seeking_progress.ends_with("--n-n-3@2.n.n.n"),
+            && seeking_progress.ends_with("-n-n-n-3@2.n.n.n"),
         "{seeking_progress}"
     );
     assert_eq!(
@@ -920,11 +933,29 @@ fn a_cursor_reads_back_as_itself() {
         assert_eq!(DiffCursor::from_str(&cursor.to_string()), Ok(cursor));
     }
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
-    let held = |held: &str| format!("call.1.1.r.c3-0-~3-{state}-616263-n-n-{held}.n.r.n.n.n.n");
+    let held = |held: &str| format!("call.1.1.r.c3-0-~3-{state}-0@1-n-n-{held}.n.r.n.n.n.n");
     assert!(DiffCursor::from_str(&held("4@2")).is_ok());
     let too_many = (0..17).map(|n| format!("{}@2", n + 4)).collect::<Vec<_>>();
     // A frame waits only for bytes after the covered ones, and a body holds at most 16.
     for invalid in [held("3@2"), held(&too_many.join(","))] {
+        assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
+    }
+    // The frames after the last full block start at or before it, in the order of their
+    // offsets, at most 16 of them, and a body after a full block has none.
+    let tail = |length: u64, tail: &str| {
+        format!("call.1.1.r.c3-0-~{length}-{state}-{tail}-n-n-n.n.r.n.n.n.n")
+    };
+    assert!(DiffCursor::from_str(&tail(70, "60@1,64@2")).is_ok());
+    assert!(DiffCursor::from_str(&tail(64, "n")).is_ok());
+    let seventeen = (0..17).map(|n| format!("{n}@2")).collect::<Vec<_>>();
+    for invalid in [
+        tail(70, "n"),
+        tail(70, "65@1"),
+        tail(70, "64@2,60@1"),
+        tail(70, "60@1,70@2"),
+        tail(64, "60@1"),
+        tail(17, &seventeen.join(",")),
+    ] {
         assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
     }
     for invalid in [
@@ -2042,7 +2073,7 @@ async fn a_request_body_whose_frames_do_not_fit_is_not_compared() {
     let end = || SerializableP3HttpRequestBodyFrame::End;
     // The cursor holds the frame at 3 at offset 3, and the look-ahead goes on at 4.
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
-    let cursor = format!("call.0.0.r.c4-0-~0-{state}--n-n-3@3.n.r.n.n.n.n");
+    let cursor = format!("call.0.0.r.c4-0-~0-{state}-n-n-n-3@3.n.r.n.n.n.n");
     let held = |frame: (OplogIndex, PublicOplogEntry)| {
         vec![
             start(1, send, "POST", None),
@@ -2082,13 +2113,100 @@ async fn a_request_body_whose_frames_do_not_fit_is_not_compared() {
     }
 }
 
+/// A cursor holds no byte of a request body: a page break after a short data frame and before
+/// the send ends gives the digest of the whole body, while each cursor names only the frames
+/// that hold the bytes after the last full block of SHA-256, and the next page reads them again.
+#[test]
+async fn a_cursor_holds_no_byte_of_a_request_body() {
+    let end = || SerializableP3HttpRequestBodyFrame::End;
+    let send = |second: &str| {
+        recorded_send(
+            vec![data(0, "SECRET"), data(6, second), end()],
+            vec![],
+            3,
+            true,
+        )
+    };
+    let (a, b) = (send("-BYTES"), send("-OTHER"));
+    let hex = |text: &str| {
+        text.bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+
+    let whole = paged_at(DiffAlignment::Call, &a, &b, [ONE_PAGE]).await;
+    assert_eq!(paged_aligned(DiffAlignment::Call, &a, &b).await, whole);
+    let shown = serde_json::to_value(whole.2[0].a.as_ref().unwrap()).unwrap();
+    let digest = sha2::Sha256::digest(b"SECRET-BYTES")
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(shown["requestBody"]["sha256"], digest.as_str(), "{shown}");
+
+    let oplog = |run: &[(OplogIndex, PublicOplogEntry)]| {
+        run.iter().map(|(_, entry)| entry.clone()).collect()
+    };
+    let mut bodies = 0;
+    for count in 1..=8 {
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog(&a)), (2, oplog(&b))]);
+        let pages = follow(
+            &mut oplogs,
+            &agent_operand(1),
+            &agent_operand(2),
+            |_| count,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        for cursor in pages.iter().filter_map(|page| page.page.cursor.as_ref()) {
+            let text = cursor.to_string();
+            bodies += usize::from(text.contains('~'));
+            for secret in ["SECRET", "-BYTES", "-OTHER"] {
+                assert!(
+                    !text.contains(&hex(secret)) && !text.contains(secret),
+                    "{text}"
+                );
+                let error = DiffCursor::from_str(&format!("{text}.x")).unwrap_err();
+                assert!(!error.contains(&hex(secret)), "{error}");
+            }
+        }
+    }
+    assert!(bodies > 0, "a cursor holds a body that crosses a page");
+}
+
+/// A body holds the references of at most 16 frames for the bytes after the last full block of
+/// SHA-256. A body whose bytes there come from more frames is not compared, at every page size,
+/// and a body whose bytes there come from 16 frames is.
+#[test]
+async fn a_request_body_whose_last_bytes_come_from_more_than_16_frames_is_not_compared() {
+    let end = || SerializableP3HttpRequestBodyFrame::End;
+    let send = |frames: u64, last: &str| {
+        let mut body = (0..frames - 1)
+            .map(|offset| data(offset, "x"))
+            .collect::<Vec<_>>();
+        body.extend([data(frames - 1, last), end()]);
+        recorded_send(body, vec![], 0, true)
+    };
+
+    for (frames, compared) in [(16, true), (17, false)] {
+        let (a, b) = (send(frames, "y"), send(frames, "z"));
+        let (_, common, pairs) = paged_aligned(DiffAlignment::Call, &a, &b).await;
+        assert_eq!(
+            (common, pairs.len()),
+            if compared { (0, 2) } else { (2, 0) },
+            "{frames} frames"
+        );
+        assert_eq!(shown_body(a).await["compared"], compared, "{frames} frames");
+    }
+}
+
 /// SHA-256 hashes at most `u64::MAX / 8` bytes. A cursor whose body is longer is refused, and a
 /// body that a frame makes longer is not compared, so the output never computes its length in
 /// bits.
 #[test]
 async fn a_request_body_longer_than_sha256_hashes_is_not_compared() {
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
-    let cursor = |length: u64| format!("call.0.0.r.c2-0-~{length}-{state}--n-n-n.n.r.n.n.n.n");
+    let cursor = |length: u64| format!("call.0.0.r.c2-0-~{length}-{state}-n-n-n-n.n.r.n.n.n.n");
     assert!(DiffCursor::from_str(&cursor(1 << 61)).is_err());
 
     let send = "http::client::send";
@@ -2413,9 +2531,10 @@ async fn a_cursor_whose_position_would_overflow_is_invalid() {
 #[test]
 async fn an_error_about_a_cursor_does_not_repeat_it() {
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
-    let secret = "534543524554";
+    // The state of the digest of the body stands for any part of the cursor.
+    let secret = state;
     let cursor = |position: u64, common: u64| {
-        format!("call.{position}.{common}.r.c3-0-~6-{state}-{secret}-n-n-n.n.r.n.n.n.n")
+        format!("call.{position}.{common}.r.c3-0-~6-{state}-0@2-n-n-n.n.r.n.n.n.n")
     };
     let parsed = DiffCursor::from_str(&cursor(1, 2)).expect_err("common after position");
     assert!(!parsed.contains(secret), "{parsed}");

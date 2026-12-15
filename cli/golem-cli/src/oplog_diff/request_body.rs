@@ -29,6 +29,11 @@ use std::collections::HashMap;
 /// three; the rest leaves room for frames that a restart recorded again.
 const MAX_HELD: usize = 16;
 
+/// The most data frames that hold the bytes of a body after the last full block of SHA-256.
+/// A cursor names these frames instead of their bytes, so it holds no byte of the body; a body
+/// whose bytes there come from more frames is not compared.
+const MAX_TAIL_FRAMES: usize = 16;
+
 /// The most bytes that SHA-256 hashes: their length in bits fits in 64 bits.
 const MAX_LENGTH: u64 = u64::MAX / 8;
 
@@ -47,19 +52,24 @@ const MAX_LENGTH: u64 = u64::MAX / 8;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RequestBody {
     bytes: Sha256Stream,
+    /// The data frames that hold the bytes after the last full block, in the order in which
+    /// their bytes were hashed. After a cursor, the bytes of the stream after the last full
+    /// block are empty until a page reads these frames again.
+    tail: Vec<HeldFrame>,
     /// The data frames after the covered bytes, until the bytes before them come.
     held: Vec<HeldFrame>,
     /// The SHA-256 of the payload of the first trailers frame.
     trailers: Option<[u8; 32]>,
     terminal: Option<Terminal>,
     /// The frames do not show the body: a frame that the diff cannot read, more than
-    /// [`MAX_HELD`] held frames, or a held frame that a later page did not find again.
+    /// [`MAX_HELD`] held frames or [`MAX_TAIL_FRAMES`] frames after the last full block, or a
+    /// frame that a later page did not find again.
     lost: bool,
     /// Whether the diff compares the body.
     compared: bool,
 }
 
-/// A data frame after the covered bytes of a body.
+/// A data frame of a body that a cursor names by its offset and its index.
 #[derive(Debug, Clone, PartialEq)]
 struct HeldFrame {
     offset: u64,
@@ -113,19 +123,48 @@ impl RequestBody {
             && frame.offset <= self.bytes.length
         {
             let frame = self.held.remove(0);
-            let Some(bytes) = frame.bytes else {
+            let Some(bytes) = &frame.bytes else {
                 return self.lose();
             };
             let covered = (self.bytes.length - frame.offset) as usize;
-            if let Some(new) = bytes.get(covered..)
-                && !self.bytes.update(new)
-            {
+            let Some(new) = bytes.get(covered..).filter(|new| !new.is_empty()) else {
+                continue;
+            };
+            if !self.bytes.update(new) {
                 return self.lose();
             }
+            self.tail.push(frame);
+            let block_end = self.bytes.length - self.bytes.tail.len() as u64;
+            self.tail.retain(|frame| frame.end() > block_end);
         }
-        if self.held.len() > MAX_HELD {
+        if self.held.len() > MAX_HELD || self.tail.len() > MAX_TAIL_FRAMES {
             self.lose();
         }
+    }
+
+    /// Puts back the bytes after the last full block from the frames of `tail`, once a page
+    /// read each of them again.
+    fn restore_tail(&mut self) {
+        if !self.bytes.tail.is_empty() || self.tail.iter().any(|frame| frame.bytes.is_none()) {
+            return;
+        }
+        let length = self.bytes.length;
+        let mut at = length / 64 * 64;
+        let mut tail = Vec::new();
+        for frame in &self.tail {
+            let bytes = frame.bytes.as_deref().unwrap_or_default();
+            let skip = at.checked_sub(frame.offset).map(|skip| skip as usize);
+            let Some(new) = skip.and_then(|skip| bytes.get(skip..)) else {
+                return self.lose();
+            };
+            let new = &new[..new.len().min((length - at) as usize)];
+            tail.extend_from_slice(new);
+            at += new.len() as u64;
+        }
+        if at != length {
+            return self.lose();
+        }
+        self.bytes.tail = tail;
     }
 
     fn lose(&mut self) {
@@ -144,7 +183,10 @@ impl RequestBody {
             && !self.lost
             && self.held.is_empty()
             && self.terminal.is_some();
-        if !self.compared {
+        if self.compared {
+            // A finished body goes into no cursor, and where its frames lie does not count.
+            self.tail.clear();
+        } else {
             self.lose();
         }
     }
@@ -158,7 +200,7 @@ impl RequestBody {
     /// that the diff read, so that the worker does not scan the oplog before a frame for its
     /// component revision.
     pub(crate) fn locate(&mut self, starts: &HashMap<OplogIndex, PageStart>) {
-        for frame in &mut self.held {
+        for frame in self.held.iter_mut().chain(&mut self.tail) {
             if let PageStart::From(index) = frame.at
                 && let Some(start) = starts.get(&index)
             {
@@ -167,30 +209,41 @@ impl RequestBody {
         }
     }
 
-    /// Where a page reads again each held frame that a cursor left without its bytes.
+    /// Where a page reads again each frame that a cursor left without its bytes.
     pub(crate) fn unread(&self) -> Vec<PageStart> {
-        self.held
+        self.tail
             .iter()
+            .chain(&self.held)
             .filter(|frame| frame.bytes.is_none())
             .map(|frame| frame.at.clone())
             .collect()
     }
 
-    /// Puts back the bytes of the held frame at `at` from `payload`, the payload of the frame of
-    /// this body that a page read there, or `None` when the page read no such frame.
+    /// Puts back the bytes of the frame at `at` from `payload`, the payload of the frame of this
+    /// body that a page read there, or `None` when the page read no such frame. Once every frame
+    /// after the last full block is back, the body has its bytes there again.
     pub(crate) fn read_again(&mut self, at: &PageStart, payload: Option<&TypedSchemaValue>) {
+        if self.lost {
+            return;
+        }
         let frame = payload.and_then(|payload| {
             HostRequestP3HttpClientRequestBodyFrame::from_value(payload.value()).ok()
         });
-        match (self.held.iter_mut().find(|held| &held.at == at), frame) {
+        let unread = self
+            .tail
+            .iter_mut()
+            .chain(&mut self.held)
+            .find(|frame| &frame.at == at && frame.bytes.is_none());
+        match (unread, frame) {
             (
-                Some(held),
+                Some(unread),
                 Some(HostRequestP3HttpClientRequestBodyFrame {
                     frame: SerializableP3HttpRequestBodyFrame::Data { offset, bytes },
                 }),
-            ) if offset == held.offset => held.bytes = Some(bytes),
-            _ => self.lose(),
+            ) if offset == unread.offset => unread.bytes = Some(bytes),
+            _ => return self.lose(),
         }
+        self.restore_tail();
     }
 
     /// The length of the body in bytes.
@@ -225,11 +278,12 @@ impl RequestBody {
     }
 
     /// The body as a part of a diff cursor: `x` for a lost body, and otherwise
-    /// `<length>-<state>-<tail>-<trailers>-<terminal>-<held>`. The state of the digest, the bytes
-    /// after its last full block and the digest of the trailers are hexadecimal, and `n` stands
-    /// for no trailers, no terminal frame or no held frame. The terminal frame is `e` for `End`
-    /// and `f<digest>` for `Error`. The held frames are `<offset>@<index>`, with `r<revision>`
-    /// when the component revision at the frame is known, separated by `,`.
+    /// `<length>-<state>-<tail>-<trailers>-<terminal>-<held>`. The state of the digest and the
+    /// digest of the trailers are hexadecimal. The frames that hold the bytes after the last full
+    /// block (`tail`) and the held frames are `<offset>@<index>`, with `r<revision>` when the
+    /// component revision at the frame is known, separated by `,`, so the cursor holds no byte
+    /// of the body. `n` stands for no such frame, no trailers or no terminal frame. The terminal
+    /// frame is `e` for `End` and `f<digest>` for `Error`.
     pub(crate) fn to_cursor(&self) -> String {
         if self.lost {
             return "x".to_string();
@@ -249,27 +303,11 @@ impl RequestBody {
             Some(Terminal::End) => "e".to_string(),
             Some(Terminal::Error(error)) => format!("f{}", hex(error)),
         };
-        let held = self
-            .held
-            .iter()
-            .map(|frame| match &frame.at {
-                PageStart::Cursor(cursor) => format!(
-                    "{}@{}r{}",
-                    frame.offset, cursor.next_oplog_index, cursor.current_component_revision
-                ),
-                PageStart::From(index) => format!("{}@{index}", frame.offset),
-                PageStart::RetainedStart => unreachable!("a held frame has an index"),
-            })
-            .collect::<Vec<_>>();
-        let held = if held.is_empty() {
-            "n".to_string()
-        } else {
-            held.join(",")
-        };
         format!(
-            "{}-{state}-{}-{trailers}-{terminal}-{held}",
+            "{}-{state}-{}-{trailers}-{terminal}-{}",
             self.bytes.length,
-            hex(&self.bytes.tail)
+            frames_to_cursor(&self.tail),
+            frames_to_cursor(&self.held)
         )
     }
 
@@ -299,8 +337,20 @@ impl RequestBody {
         for (word, bytes) in words.iter_mut().zip(state.as_chunks::<4>().0) {
             *word = u32::from_be_bytes(*bytes);
         }
-        let tail = unhex(tail)?;
-        if tail.len() as u64 != length % 64 {
+        let tail = frames_from_cursor(tail)?;
+        // The frames after the last full block start at or before it, in the order of their
+        // offsets, and a body after a full block has none.
+        let block_end = length / 64 * 64;
+        let ordered = tail.windows(2).all(|pair| pair[0].offset <= pair[1].offset);
+        let fits = match tail.first() {
+            None => block_end == length,
+            Some(first) => first.offset <= block_end && block_end < length,
+        };
+        if tail.len() > MAX_TAIL_FRAMES
+            || !ordered
+            || !fits
+            || tail.iter().any(|frame| frame.offset >= length)
+        {
             return None;
         }
         let trailers = match trailers {
@@ -314,28 +364,7 @@ impl RequestBody {
                 <[u8; 32]>::try_from(unhex(error.strip_prefix('f')?)?).ok()?,
             )),
         };
-        let held = match held {
-            "n" => Vec::new(),
-            held => held
-                .split(',')
-                .map(|frame| {
-                    let (offset, at) = frame.split_once('@')?;
-                    let at = match at.split_once('r') {
-                        Some((index, revision)) => PageStart::Cursor(OplogCursor {
-                            next_oplog_index: index.parse().ok()?,
-                            current_component_revision: revision.parse().ok()?,
-                            query_hash: String::new(),
-                        }),
-                        None => PageStart::From(OplogIndex::from_u64(at.parse().ok()?)),
-                    };
-                    Some(HeldFrame {
-                        offset: offset.parse().ok()?,
-                        at,
-                        bytes: None,
-                    })
-                })
-                .collect::<Option<Vec<_>>>()?,
-        };
+        let held = frames_from_cursor(held)?;
         // A frame waits only for bytes before it, and a body holds a bounded number of frames.
         if held.len() > MAX_HELD || held.iter().any(|frame| frame.offset <= length) {
             return None;
@@ -343,9 +372,10 @@ impl RequestBody {
         Some(Self {
             bytes: Sha256Stream {
                 state: words,
-                tail,
+                tail: Vec::new(),
                 length,
             },
+            tail,
             held,
             trailers,
             terminal,
@@ -367,17 +397,26 @@ impl RequestBody {
         body
     }
 
-    /// A body whose recording is still open, with `bytes`, and a data frame at `offset` held
-    /// from the frame at `at`, as a cursor reads it back.
+    /// A body whose recording is still open, with `bytes`, whose bytes after the last full
+    /// block come from the frames of `tail` (offset and where a page reads it), and a data frame
+    /// at `offset` held from the frame at `at`, as a cursor reads it back.
     #[cfg(test)]
-    pub(crate) fn open(bytes: &[u8], offset: u64, at: PageStart) -> Self {
+    pub(crate) fn open(
+        bytes: &[u8],
+        tail: Vec<(u64, PageStart)>,
+        offset: u64,
+        at: PageStart,
+    ) -> Self {
         let mut body = Self::default();
         assert!(body.bytes.update(bytes));
-        body.held.push(HeldFrame {
+        body.bytes.tail.clear();
+        let frame = |(offset, at)| HeldFrame {
             offset,
             at,
             bytes: None,
-        });
+        };
+        body.tail = tail.into_iter().map(frame).collect();
+        body.held.push(frame((offset, at)));
         body
     }
 }
@@ -396,6 +435,60 @@ impl Serialize for RequestBody {
         body.serialize_field("trailersSha256", &hex(&self.trailers_sha256()))?;
         body.end()
     }
+}
+
+impl HeldFrame {
+    /// The offset after the last byte of the frame, or its offset when the diff does not hold its
+    /// bytes.
+    fn end(&self) -> u64 {
+        self.offset + self.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64)
+    }
+}
+
+/// `frames` as a part of a cursor: `<offset>@<index>`, with `r<revision>` when the component
+/// revision at the frame is known, separated by `,`, or `n` for none.
+fn frames_to_cursor(frames: &[HeldFrame]) -> String {
+    if frames.is_empty() {
+        return "n".to_string();
+    }
+    frames
+        .iter()
+        .map(|frame| match &frame.at {
+            PageStart::Cursor(cursor) => format!(
+                "{}@{}r{}",
+                frame.offset, cursor.next_oplog_index, cursor.current_component_revision
+            ),
+            PageStart::From(index) => format!("{}@{index}", frame.offset),
+            PageStart::RetainedStart => unreachable!("a frame of a body has an index"),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The frames that [`frames_to_cursor`] wrote, without their bytes.
+fn frames_from_cursor(value: &str) -> Option<Vec<HeldFrame>> {
+    if value == "n" {
+        return Some(Vec::new());
+    }
+    value
+        .split(',')
+        .map(|frame| {
+            let (offset, at) = frame.split_once('@')?;
+            let at = match at.split_once('r') {
+                Some((index, revision)) => PageStart::Cursor(OplogCursor {
+                    next_oplog_index: index.parse().ok()?,
+                    current_component_revision: revision.parse().ok()?,
+                    query_hash: String::new(),
+                }),
+                None => PageStart::From(OplogIndex::from_u64(at.parse().ok()?)),
+            };
+            Some(HeldFrame {
+                offset: offset.parse().ok()?,
+                at,
+                bytes: None,
+            })
+        })
+        .collect()
 }
 
 /// The SHA-256 of the JSON of `payload`, with the entries of each map in the order of their keys.

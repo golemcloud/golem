@@ -24,7 +24,8 @@
 //! terminal frame, whatever the worker cut the bytes into and in whatever order it recorded the
 //! frames. The diff compares a body only when the oplog shows it complete: the result of the send
 //! says that its recording was complete at the `End`, so every frame lies between the `Start` and
-//! the `End`, and those frames hold the terminal frame and every byte. A body whose recording
+//! the `End`, and those frames hold the terminal frame and every byte, and the bytes after the
+//! last full block of SHA-256 come from at most 16 frames. A body whose recording
 //! finished after the `End` is not compared. A page lists the common positions whose body it did
 //! not compare in [`DiffPage::not_compared`]. Items are in the order of their first entry,
 //! the `Start` of a call. This alignment answers which operation first had another request or
@@ -64,7 +65,8 @@
 //! alignment stops at the open call, and the next page goes on looking where this one stopped,
 //! so each page reads a bounded number of oplog pages of each operand. It also reads again, one
 //! entry each, the data frames of the request body of an open send that wait for the bytes
-//! before them: at most 16 for each operand. Until the diff finds the
+//! before them, at most 16, and the data frames that hold its bytes after the last full block of
+//! SHA-256, at most 16, for each operand. Until the diff finds the
 //! first entry of an invocation, a page also searches the oplog of its agent for the invocation
 //! ID: at most twice on the first page, and once on a later page. The diff of an invocation also
 //! reads, one by one, the owners of a call that are not on its oplog page, up the chain to the
@@ -76,9 +78,11 @@
 //! also holds the last index of an operand whose oplog ended, on a page or in the look-ahead, so
 //! that an operand that ended stays ended. While the look-ahead for an open call goes on, the
 //! cursor also holds what the diff read of the call before the look-ahead: the state of its
-//! request body, a resumable SHA-256 of the bytes, the digests of the trailers and the terminal
-//! frame, and where the data frames that wait for the bytes before them lie. The next page reads
-//! the `Start` of the call and those frames again, one entry each, and no entry between them. Each page reads both operands, so a page needs
+//! request body, a resumable SHA-256 of the full blocks of the bytes, the digests of the
+//! trailers and the terminal frame, and where the data frames lie that hold the bytes after the
+//! last full block and that wait for the bytes before them. It holds no byte of the body. The
+//! next page reads the `Start` of the call and those frames again, one entry each, and no entry
+//! between them. Each page reads both operands, so a page needs
 //! `oplog : read` on both.
 
 use crate::timeline::{
@@ -763,7 +767,8 @@ impl FromStr for DiffCursor {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        // A cursor can hold bytes of a request body, so the error does not repeat it.
+        // A cursor is long and names where the frames of a request body lie, so the error does
+        // not repeat it.
         let invalid = || "Invalid diff cursor: it is not a cursor that a diff printed".to_string();
         let number = |part: &str| part.parse::<u64>().map_err(|_| invalid());
         let cursor = |part: &str| OplogCursor::from_str(part).map_err(|_| invalid());
@@ -946,6 +951,15 @@ fn align(cursor: DiffCursor, mut a: OperandPage, mut b: OperandPage) -> DiffPage
         ..
     } = cursor;
     let (a_consumed, b_consumed) = (aligned.min(a.items.len()), aligned.min(b.items.len()));
+    // A call that is still open when the diff aligns it has no `End` in the oplog, so the oplog
+    // does not show its request body complete.
+    for (page, consumed) in [(&mut a, a_consumed), (&mut b, b_consumed)] {
+        for item in page.items[..consumed].iter_mut().filter(|item| open(item)) {
+            if let Some(body) = &mut item.request_body {
+                body.finish(None);
+            }
+        }
+    }
     if alignment == DiffAlignment::Entry {
         for (page, consumed, calls) in [
             (&mut a, a_consumed, &mut a_calls),
@@ -1382,8 +1396,9 @@ async fn read_operand(
 
 /// Reads one page of the diff of `a` and `b`, after `cursor`: the items that start on one oplog
 /// page of at most `count` entries of each operand, with at most one more oplog page of each to
-/// read the ends of their calls, at most 16 single entries of each to read again the frames of a
-/// request body that wait for the bytes before them, and the searches of [`seek`] until it finds
+/// read the ends of their calls, at most 32 single entries of each to read again the frames of a
+/// request body that hold its bytes after the last full block of SHA-256 or that wait for the
+/// bytes before them, and the searches of [`seek`] until it finds
 /// the first entry of an invocation. It reads both operands on every page.
 pub async fn read_diff_page(
     client: &impl WorkerClient,

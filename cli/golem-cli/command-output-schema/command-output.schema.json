@@ -2256,7 +2256,7 @@
       "additionalProperties": false
     },
     "DiffRequestBody": {
-      "description": "The request body of an HTTP `send`, as a diff shows it. The diff compares a body only when the oplog shows it complete: the result of the send says that its recording was complete at its `End`, and the frames before the `End` hold its terminal frame and every byte. A compared body has its length and digests; a body that the diff did not compare differs from no other body.",
+      "description": "The request body of an HTTP `send`, as a diff shows it. The diff compares a body only when the oplog shows it complete: the result of the send says that its recording was complete at its `End`, and the frames before the `End` hold its terminal frame and every byte, and its bytes after the last full SHA-256 block come from at most 16 frames. A compared body has its length and digests; a body that the diff did not compare differs from no other body.",
       "oneOf": [
         {
           "type": "object",
