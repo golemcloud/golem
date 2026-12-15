@@ -1754,6 +1754,21 @@ impl AgentStatusRecord {
             .any(|pending| pending.is_due(now))
             || !self.pending_updates.is_empty()
     }
+
+    /// Whether the agent has pending work that a recovery after a shard assignment starts it
+    /// for. A failed or exited agent is not started for a webhook delivery that it keeps: the
+    /// delivery waits until the agent is resumed.
+    pub fn has_pending_work_to_recover(&self, now: Timestamp) -> bool {
+        if !matches!(self.status, AgentStatus::Failed | AgentStatus::Exited) {
+            return self.has_pending_work(now);
+        }
+        self.pending_invocations.iter().any(|pending| {
+            pending.is_due(now)
+                && !pending
+                    .idempotency_key
+                    .is_some_and(|key| self.webhook_deliveries.contains_key(&key))
+        }) || !self.pending_updates.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]

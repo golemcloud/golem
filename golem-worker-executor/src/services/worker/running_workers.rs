@@ -211,7 +211,7 @@ impl DefaultWorkerService {
         matches!(
             status.status,
             AgentStatus::Running | AgentStatus::Retrying | AgentStatus::Interrupted
-        ) || status.has_pending_work(Timestamp::now_utc())
+        ) || status.has_pending_work_to_recover(Timestamp::now_utc())
             || !status.pending_durable_stream_cancellations.is_empty()
     }
 }
