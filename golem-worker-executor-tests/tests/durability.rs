@@ -3071,7 +3071,7 @@ async fn periodic_snapshot_save_refuses_write_http_and_rpc(
 }
 
 /// A failed periodic save restarts the agent on the same worker, and the restart rejects the
-/// latest snapshot because its load attempts a write before the replay of its suffix. The save's
+/// latest snapshot because its load panics before the replay of its suffix. The save's
 /// error and stderr stay on its `save-snapshot` event; the load error, which the executor also
 /// logs, carries none of them, whether the bounded event history still holds the save's
 /// invocation start or not.
@@ -3136,7 +3136,8 @@ async fn a_failed_periodic_save_keeps_its_details_out_of_the_next_snapshot_load_
         .await
         .expect("Timed out waiting for the snapshot load failure");
         assert!(
-            load_error.starts_with("Snapshot recovery failed to load snapshot: "),
+            load_error.starts_with("Snapshot recovery failed to load snapshot: ")
+                && load_error.contains("golem:api/load-snapshot"),
             "{stderr_lines} lines: {load_error}"
         );
         assert!(
