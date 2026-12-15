@@ -1232,29 +1232,37 @@ fn the_input_limit_counts_a_here_documents_delimiter() {
     run(async {
         let head = "cat <<END | wc -c\n";
         let limit = 1 << 20;
-        for over in [0, 1] {
-            let body_len = limit - head.len() - "END\n".len() + over;
-            let mut body = format!("{}\n", "x".repeat(999)).repeat(body_len / 1000);
-            if !body_len.is_multiple_of(1000) {
-                body.push_str(&format!("{}\n", "y".repeat(body_len % 1000 - 1)));
+        // A backslash-newline may split the delimiter of an unquoted document across lines.
+        for delimiter in ["END\n", "EN\\\nD\n"] {
+            // Exactly the limit; one byte over at the delimiter; over within the body.
+            for over in [0, 1, 6] {
+                let body_len = limit - head.len() - delimiter.len() + over;
+                let mut body = format!("{}\n", "x".repeat(999)).repeat(body_len / 1000);
+                if !body_len.is_multiple_of(1000) {
+                    body.push_str(&format!("{}\n", "y".repeat(body_len % 1000 - 1)));
+                }
+                let input = format!("{head}{body}{delimiter}echo \"next $?\"\n");
+                let (stdout, stderr, status) = interact(&keyed("k"), "/", &input).await;
+                // Each line of the body brings the continuation prompt.
+                let stdout = stdout.replace("> ", "");
+                if over == 0 {
+                    // A command of exactly 1 MiB, its delimiter included, runs.
+                    assert_eq!(
+                        stdout,
+                        format!("k:/$ {body_len}\nk:/$ next 0\nk:/$ "),
+                        "{delimiter:?}"
+                    );
+                    assert_eq!(stderr, "exit\n");
+                } else {
+                    // More is refused, and the reader goes on after the delimiter.
+                    assert_eq!(stdout, "k:/$ k:/$ next 2\nk:/$ ", "{delimiter:?} {over}");
+                    assert_eq!(
+                        stderr,
+                        "bash: a command exceeds the 1 MiB input limit of bash-tool\nexit\n"
+                    );
+                }
+                assert_eq!(status, 0);
             }
-            let input = format!("{head}{body}END\necho \"next $?\"\n");
-            let (stdout, stderr, status) = interact(&keyed("k"), "/", &input).await;
-            // Each line of the body brings the continuation prompt.
-            let stdout = stdout.replace("> ", "");
-            if over == 0 {
-                // A command of exactly 1 MiB, its delimiter included, runs.
-                assert_eq!(stdout, format!("k:/$ {body_len}\nk:/$ next 0\nk:/$ "));
-                assert_eq!(stderr, "exit\n");
-            } else {
-                // One byte more is refused, and the reader goes on after the delimiter.
-                assert_eq!(stdout, "k:/$ k:/$ next 2\nk:/$ ");
-                assert_eq!(
-                    stderr,
-                    "bash: a command exceeds the 1 MiB input limit of bash-tool\nexit\n"
-                );
-            }
-            assert_eq!(status, 0);
         }
     });
 }

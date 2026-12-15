@@ -79,14 +79,20 @@ impl Session {
                 let line = String::from_utf8_lossy(&line);
                 if let Some(body) = &mut document {
                     if body.ends_with(&line) {
-                        // The delimiter counts toward the limit; a refused body keeps it, so the
-                        // command ends where it does.
+                        // The delimiter counts toward the limit.
                         if !refused && command.len() + line.len() > MAX_COMMAND_BYTES {
                             refused = true;
-                            command.truncate(body.start);
                             output.stderr(TOO_LONG.as_bytes().to_vec()).await;
                         }
-                        command.push_str(&line);
+                        if refused {
+                            // A refused body ends with its delimiter as one line, which the
+                            // command parsed again finds, however many lines it was read from.
+                            command.truncate(body.start);
+                            command.push_str(&body.delimiter);
+                            command.push('\n');
+                        } else {
+                            command.push_str(&line);
+                        }
                         document = None;
                     } else if !refused {
                         command.push_str(&line);
