@@ -1057,6 +1057,7 @@ fn a_cursor_reads_back_as_itself() {
     // Each operand has the fingerprint of its agent.
     let b_fingerprint = "00000000-0000-0000-0000-0000000000f2";
     for invalid in [
+        format!("entry.{}.x.1.1.r.n.n.r.n.n.n.n", &FINGERPRINTS[..36]),
         format!("call.x.{b_fingerprint}.1.1.r.n.n.r.n.n.n.n"),
         format!("call.{b_fingerprint}.1.1.r.n.n.r.n.n.n.n"),
         format!("call.1.1.r.n.n.r.n.n.n.n.{b_fingerprint}"),
