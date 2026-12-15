@@ -36,6 +36,7 @@ use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
 #[cfg(any(test, feature = "test-utils"))]
 use golem_common::model::InterruptKind;
+use golem_common::model::caller::Caller;
 use golem_common::model::entity::{
     EntityActivation, EntityInvocationScope, ExecutableTarget, FilesystemCapability,
     InvocationExecutionMode, OwnerRuntime,
@@ -1500,7 +1501,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
     pub async fn instantiate_entity_scoped(
         &self,
         scope: &EntityInvocationScope,
-        caller: golem_common::model::caller::Caller,
+        caller: Caller,
     ) -> Result<HostedInstance<Ctx>, WorkerExecutorError> {
         let (filesystem, _) = self.create_entity_filesystem()?;
         self.instantiate_entity_with_scope(Some((scope, caller)), filesystem)
@@ -1527,7 +1528,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
     /// component starts runs under that invocation and reads that caller.
     pub(crate) async fn instantiate_entity_with_scope(
         &self,
-        invocation: Option<(&EntityInvocationScope, golem_common::model::caller::Caller)>,
+        invocation: Option<(&EntityInvocationScope, Caller)>,
         filesystem: FilesystemGenerationHandle,
     ) -> Result<HostedInstance<Ctx>, WorkerExecutorError> {
         let scope = invocation.as_ref().map(|(scope, _)| *scope);
@@ -1645,14 +1646,11 @@ pub trait EntityInvocationBody<Ctx: WorkerCtx, R>: Send + 'static {
     >;
 
     /// The caller of the call that this body runs.
-    fn caller(&self) -> golem_common::model::caller::Caller;
+    fn caller(&self) -> Caller;
 }
 
 /// A body given as a closure, with the caller of its call.
-pub(crate) struct ClosureEntityInvocationBody<F>(
-    pub(crate) golem_common::model::caller::Caller,
-    pub(crate) F,
-);
+pub(crate) struct ClosureEntityInvocationBody<F>(pub(crate) Caller, pub(crate) F);
 
 impl<Ctx, R, F> EntityInvocationBody<Ctx, R> for ClosureEntityInvocationBody<F>
 where
@@ -1687,7 +1685,7 @@ where
         })
     }
 
-    fn caller(&self) -> golem_common::model::caller::Caller {
+    fn caller(&self) -> Caller {
         self.0.clone()
     }
 }
@@ -1773,7 +1771,7 @@ impl<Ctx: WorkerCtx> HostedInstance<Ctx> {
     pub async fn invoke_scoped<R, F>(
         self,
         scope: EntityInvocationScope,
-        caller: golem_common::model::caller::Caller,
+        caller: Caller,
         invoke: F,
     ) -> Result<R, WorkerExecutorError>
     where

@@ -1,7 +1,7 @@
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{
-    AgentStream, InputStream, InvocationContext, OutputStream, Principal, Secret as ConfigSecret,
-    pump_tool_stdin, spawn_local,
+    AgentStream, Caller, InputStream, InvocationContext, OutputStream, Principal,
+    Secret as ConfigSecret, pump_tool_stdin, spawn_local,
 };
 use golem_rust::golem_agentic::golem::agent::host as agent_host;
 use golem_rust::golem_agentic::golem::tool::host::{self as tool_host, ByteStreamFailure, ToolRpc};
@@ -20,8 +20,10 @@ use golem_rust::{
     agent_definition, agent_implementation, decode_schema_value, encode_schema_graph,
     tool_definition, tool_implementation,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
+use std::task::{Poll, Waker};
 use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 
 mod wallet_recovery;
@@ -299,7 +301,7 @@ impl ConcurrentNapFetchOwner for ConcurrentNapFetchOwnerImpl {
 }
 
 /// The caller that this component's start-up code read, in a Store that runs under Golem.
-static START_UP_CALLER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static START_UP_CALLER: OnceLock<String> = OnceLock::new();
 
 /// Start-up code that reads the caller while the component starts. Rust 1.100 runs every
 /// constructor in the reactor `_initialize`, which the component's start function calls. It reads
@@ -308,7 +310,7 @@ static START_UP_CALLER: std::sync::OnceLock<String> = std::sync::OnceLock::new()
 #[ctor::ctor]
 fn read_the_caller_at_start_up() {
     if std::env::var_os("GOLEM_AGENT_ID").is_some() {
-        let caller: golem_rust::agentic::Caller =
+        let caller: Caller =
             golem_rust::golem_agentic::golem::agent::invocation_context::caller().into();
         let _ = START_UP_CALLER.set(caller_text(&caller));
     }
@@ -2490,17 +2492,17 @@ impl Streaming for StreamingImpl {
             // A task of the body creates another agent once the body has returned its result. It
             // waits on a signal that the body sets right before it returns. The executor drops a
             // returned tool Store's pending calls, so the task makes only this one call.
-            let signal = Rc::new(std::cell::RefCell::new((false, None::<std::task::Waker>)));
+            let signal = Rc::new(RefCell::new((false, None::<Waker>)));
             let wait = signal.clone();
             let name = name.to_string();
             spawn_local(async move {
                 std::future::poll_fn(|cx| {
                     let mut state = wait.borrow_mut();
                     if state.0 {
-                        std::task::Poll::Ready(())
+                        Poll::Ready(())
                     } else {
                         state.1 = Some(cx.waker().clone());
-                        std::task::Poll::Pending
+                        Poll::Pending
                     }
                 })
                 .await;

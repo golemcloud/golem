@@ -422,7 +422,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
     initial_freshness_disposition: InvocationFreshnessDisposition,
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
-    caller: golem_common::model::caller::Caller,
+    caller: Caller,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
 ) -> RpcTask {
     let retry_params = {
@@ -543,7 +543,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
     span_id: &SpanId,
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
-    caller: golem_common::model::caller::Caller,
+    caller: Caller,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
 ) -> RpcTask {
     let rpc = ctx.rpc();

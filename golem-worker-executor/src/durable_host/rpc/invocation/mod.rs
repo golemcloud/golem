@@ -46,6 +46,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::model::InvocationId;
 use golem_common::model::OwnedInvocationId;
 use golem_common::model::RetryContext;
+use golem_common::model::caller::Caller;
 use golem_common::model::oplog::host_functions::{
     GolemRpcInvocationAwait, GolemRpcInvocationCancel, GolemRpcInvocationStatus,
 };
@@ -330,7 +331,7 @@ async fn observe<U: Send + 'static, Ctx: WorkerCtx>(
     id: &OwnedInvocationId,
     operation: InvocationHandleOperation,
     auth: AuthCtx,
-    caller: golem_common::model::caller::Caller,
+    caller: Caller,
 ) -> Result<Observed, golem_common::model::InterruptKind> {
     let rpc = with_import_access(accessor, |mut access| access.get().rpc());
     // Only an `await` lasts until the invocation's result, which its owner wakes the agent for.

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::caller::Caller;
 
 impl OwnerGroupMetricsGuard {
     fn new() -> Self {
@@ -301,7 +302,7 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
     pub fn start_entity_invocation<R, F, Finalize, Finalized>(
         &self,
         parent: OwnerInvocationId,
-        caller: golem_common::model::caller::Caller,
+        caller: Caller,
         scope: EntityInvocationScope,
         owner_component_metadata: Arc<golem_service_base::model::component::Component>,
         mode: EntityCallMode,

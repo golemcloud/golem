@@ -5623,7 +5623,7 @@ impl WorkerCtx for TestWorkerCtx {
 impl EntityInvocationManagement for TestWorkerCtx {
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<(EntityInvocationScope, golem_common::model::caller::Caller)>,
+        scope: Option<(EntityInvocationScope, Caller)>,
     ) -> Result<(), WorkerExecutorError> {
         let start = scope
             .as_ref()

@@ -50,6 +50,7 @@ use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
 use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
+use golem_common::model::caller::Caller;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
@@ -387,7 +388,7 @@ pub trait EntityInvocationManagement {
     /// the Store starts the component; or removes the invocation.
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<(EntityInvocationScope, golem_common::model::caller::Caller)>,
+        scope: Option<(EntityInvocationScope, Caller)>,
     ) -> Result<(), WorkerExecutorError>;
 
     fn entity_invocation_scope(&self) -> Option<&EntityInvocationScope>;

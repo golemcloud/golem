@@ -14,11 +14,16 @@
 
 use super::{CallingCode, InvocationCallers, MissingCaller, outgoing_caller, running_code_caller};
 use crate::durable_host::InvocationKey;
+use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
 use crate::durable_host::execution_state::Invocations;
+use crate::model::TrapType;
 use crate::test_callers::{TEST_ISSUER, agent_principal, sample_caller, user_principal};
+use crate::workerctx::default::Context;
 use golem_common::model::InvocationId;
+use golem_common::model::agent::AgentMode;
 use golem_common::model::caller::{Caller, Principal, ToolPrincipal};
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::{AgentError, OplogIndex};
 use golem_common::model::tool::ToolName;
 use test_r::test;
 use uuid::Uuid;
@@ -290,27 +295,20 @@ fn a_missing_caller_is_a_permanent_executor_error_that_names_the_invocation() {
     let key = InvocationKey::Invocation(InvocationId(Uuid::new_v4()));
     let error = MissingCaller(key).into_host_error();
     let classified = error
-        .downcast_ref::<crate::durable_host::durability::ClassifiedHostError>()
+        .downcast_ref::<ClassifiedHostError>()
         .expect("a classified host error");
-    assert_eq!(
-        classified.kind,
-        crate::durable_host::durability::HostFailureKind::Permanent
-    );
+    assert_eq!(classified.kind, HostFailureKind::Permanent);
     assert!(
         classified.message.contains(&format!("{key:?}")),
         "{}",
         classified.message
     );
-    let trap = crate::model::TrapType::from_error::<crate::workerctx::default::Context>(
-        &error,
-        golem_common::model::oplog::OplogIndex::INITIAL,
-        golem_common::model::agent::AgentMode::Durable,
-    );
+    let trap = TrapType::from_error::<Context>(&error, OplogIndex::INITIAL, AgentMode::Durable);
     assert!(
         matches!(
             &trap,
-            crate::model::TrapType::Error {
-                error: golem_common::model::oplog::AgentError::PermanentError(_),
+            TrapType::Error {
+                error: AgentError::PermanentError(_),
                 ..
             }
         ),

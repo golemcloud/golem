@@ -33,6 +33,7 @@ use crate::durable_host::stream_outcome::supervise_schema_outputs;
 use crate::worker::invocation::{
     SettlementDeadline, run_guest_call_settled, run_guest_call_settled_at, run_tool_guest_call,
 };
+use golem_common::model::caller::Caller;
 use wasmtime::component::Accessor;
 
 async fn replay_disposal_termination<T>(
@@ -93,7 +94,7 @@ impl<Ctx: WorkerCtx> EntityInvocationBody<Ctx, HostResponseEntityInvocation> for
         })
     }
 
-    fn caller(&self) -> golem_common::model::caller::Caller {
+    fn caller(&self) -> Caller {
         self.invocation.caller.clone()
     }
 }

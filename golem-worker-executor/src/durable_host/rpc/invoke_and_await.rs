@@ -554,7 +554,7 @@ impl PendingWithdrawal {
         invocation_id: OwnedInvocationId,
         auth_ctx: AuthCtx,
         streams: Option<StreamSession>,
-        caller: golem_common::model::caller::Caller,
+        caller: Caller,
     ) -> Self {
         let rpc = with_import_access(accessor, |mut access| access.get().rpc());
         Self {

@@ -21,6 +21,7 @@ use super::owner_lane::{
 };
 use crate::durable_host::durability::DurabilityHost;
 use crate::workerctx::WorkerCtx;
+use golem_common::model::caller::Caller;
 use golem_common::model::entity::{EntityInvocationScope, InvocationExecutionMode};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::future::Future;
@@ -901,7 +902,7 @@ pub(crate) fn start_entity_invocation<Ctx, R, F, Finalize, Finalized>(
     suspension: Arc<super::suspension::OwnerSuspension>,
     executor_tasks: crate::services::active_agents::InvocationLoops,
     parent: OwnerInvocationId,
-    caller: golem_common::model::caller::Caller,
+    caller: Caller,
     scope: EntityInvocationScope,
     mode: EntityCallMode,
     invoke: F,
