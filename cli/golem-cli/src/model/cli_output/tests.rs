@@ -7157,8 +7157,15 @@ fn arb_timeline_page() -> BoxedStrategy<crate::model::timeline::TimelinePageView
     (
         proptest::collection::vec(entry, 0..6),
         proptest::option::of(arb_small_string()),
+        any::<bool>(),
     )
-        .prop_map(|(entries, cursor)| crate::model::timeline::TimelinePageView { entries, cursor })
+        .prop_map(
+            |(entries, cursor, incomplete)| crate::model::timeline::TimelinePageView {
+                entries,
+                cursor,
+                incomplete,
+            },
+        )
         .boxed()
 }
 

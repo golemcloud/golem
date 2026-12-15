@@ -23,9 +23,14 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 pub struct TimelinePageView {
     pub entries: Vec<TimelineEntry>,
-    /// The cursor of the next page, when the oplog has entries after this page.
+    /// The cursor of the next page, when the oplog has entries after this page or the page is
+    /// incomplete.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// The scan budget of the page ended before the page found the invocation of each of its
+    /// entries. The cursor continues from the first entry that the page did not show.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 impl From<TimelinePage> for TimelinePageView {
@@ -33,6 +38,7 @@ impl From<TimelinePage> for TimelinePageView {
         Self {
             entries: page.entries,
             cursor: page.cursor.map(|cursor| cursor.to_string()),
+            incomplete: page.incomplete,
         }
     }
 }
@@ -60,6 +66,13 @@ impl TextOutput for TimelinePageView {
             ]);
         }
         log_table(table);
+        if self.incomplete {
+            logln("");
+            logln(
+                "The scan budget ended before the page found the invocation of each entry; \
+                 the next page continues from the first entry that this page did not show.",
+            );
+        }
         if let Some(cursor) = &self.cursor {
             logln("");
             logln(format!(

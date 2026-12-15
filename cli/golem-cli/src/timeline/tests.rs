@@ -42,14 +42,13 @@ use golem_common::model::oplog::{
     PublicEntityInvocation, PublicEntityInvocationContext,
 };
 use golem_common::model::oplog::{
-    OmittedOplogEntry, OplogRevisionScan, OplogScan, OplogScanAllowance, PublicOplogEntryRead,
-    PublicOplogEntryWithIndex,
+    OmittedOplogEntry, OplogScan, PublicOplogEntryRead, PublicOplogEntryWithIndex,
 };
 use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_schema::Empty;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use test_r::test;
 use uuid::Uuid;
 
@@ -271,19 +270,21 @@ async fn build_attributed(
     oplog: Vec<(OplogIndex, PublicOplogEntry)>,
 ) -> (Vec<TimelineEntry>, Vec<OplogIndex>) {
     let oplog = oplog.into_iter().collect::<BTreeMap<_, _>>();
-    let mut entries = PageEntries::default();
+    let mut entries = PageEntries::new(None, &BTreeMap::new());
     for (index, attribution, entry) in &page {
         entries.add(*index, attribution, entry);
     }
     let mut reads = Vec::new();
-    let timeline = entries
-        .into_timeline(AGENT, invocation, async |index| {
+    entries
+        .read_anchors(async |index| {
             assert!(!reads.contains(&index), "{index} is read twice");
             reads.push(index);
-            Ok(oplog.get(&index).cloned())
+            Ok(Some(AnchorLink::of(index, oplog.get(&index))))
         })
         .await
         .unwrap();
+    let (timeline, stop) = entries.into_timeline(AGENT, invocation);
+    assert_eq!(stop, None);
     (timeline, reads)
 }
 
@@ -408,7 +409,7 @@ async fn calls_without_an_invocation_id_belong_to_the_invocation_of_their_owner(
     let oplog = vec![custom, nested];
     let (off_page, reads) = build(None, calls.clone(), oplog.clone()).await;
     assert_eq!(off_page, expected);
-    assert_eq!(reads, vec![at(4), at(2)]);
+    assert_eq!(reads, vec![at(2), at(4)]);
 
     let (of_invocation, _) = build(Some(invocation(0xa)), calls, oplog).await;
     assert_eq!(
@@ -527,6 +528,11 @@ struct RecreatedAgent {
     omitted: Option<u64>,
     recreated_after: Option<usize>,
     reads: AtomicUsize,
+    /// The number of entries that the scan of a single-entry read without a component revision
+    /// may read: the allowance of a read without one, and the most that a read can ask for.
+    scan_budget: u64,
+    /// The number of entries that these scans read.
+    scanned: AtomicU64,
 }
 
 /// The fingerprint of the incarnation whose oplog is `oplog`.
@@ -630,37 +636,50 @@ impl WorkerClient for RecreatedAgent {
         })
     }
 
+    /// Without the component revision, the read scans the entries before the entry, from the
+    /// point of an earlier scan or else from the start, as a server without a cached status
+    /// does.
     async fn get_oplog_entry(
         &self,
         _: &Uuid,
         _: &Uuid,
         oplog_index: u64,
-        _: Option<u64>,
+        component_revision: Option<u64>,
         _: Option<&OplogInclude>,
         expected_fingerprint: Option<&Uuid>,
-        _: Option<&OplogRevisionScan>,
-        _: Option<u64>,
-        _: Option<u64>,
+        revision_scan: Option<&OplogRevisionScan>,
+        scan_entries: Option<u64>,
+        scan_millis: Option<u64>,
     ) -> Result<PublicOplogEntryRead, golem_client::Error<WorkerError>> {
         let oplog = self.oplog(expected_fingerprint)?;
+        let limit = OplogScanAllowance {
+            entries: scan_entries.unwrap_or(u64::MAX).min(self.scan_budget),
+            millis: scan_millis.unwrap_or(u64::MAX).min(1000),
+        };
+        let from = revision_scan.map_or(1, |point| point.next_oplog_index.as_u64());
+        assert!(from <= oplog_index, "the scan continues after the entry");
+        let needed = match component_revision {
+            Some(_) => 0,
+            None => oplog_index - from,
+        };
+        let charged = needed.min(limit.entries);
+        self.scanned.fetch_add(charged, Ordering::SeqCst);
+        let found = needed <= limit.entries;
         Ok(PublicOplogEntryRead {
-            entry: Some(PublicOplogEntryWithIndex {
+            entry: found.then(|| PublicOplogEntryWithIndex {
                 oplog_index: at(oplog_index),
                 attribution: PublicOplogEntryAttribution::agent(),
                 entry: oplog[(oplog_index - 1) as usize].clone(),
             }),
             revision_scan: OplogRevisionScan {
-                next_oplog_index: at(oplog_index),
+                next_oplog_index: at(if found { oplog_index } else { from + charged }),
                 component_revision: ComponentRevision::INITIAL,
             },
             scan: OplogScan {
-                limit: OplogScanAllowance {
-                    entries: 1,
-                    millis: 1,
-                },
-                charged_entries: 0,
+                limit,
+                charged_entries: charged,
                 charged_millis: 0,
-                exhausted: false,
+                exhausted: !found,
             },
         })
     }
@@ -831,6 +850,8 @@ async fn the_reads_of_a_page_expect_the_incarnation_that_the_page_read() {
             omitted,
             recreated_after,
             reads: AtomicUsize::new(0),
+            scan_budget: u64::MAX,
+            scanned: AtomicU64::new(0),
         };
         let read = async |recreated_after| {
             read_timeline_page(
@@ -887,6 +908,8 @@ async fn the_cursor_of_a_page_expects_the_incarnation_of_the_earlier_pages() {
         omitted: None,
         recreated_after: Some(2),
         reads: AtomicUsize::new(0),
+        scan_budget: u64::MAX,
+        scanned: AtomicU64::new(0),
     };
 
     let first = read_timeline_page(&server, &ENVIRONMENT, &AGENT, None, None, 1)
@@ -919,8 +942,8 @@ async fn the_cursor_of_a_page_expects_the_incarnation_of_the_earlier_pages() {
     );
 }
 
-/// An anchor that is not on the page is read by its index, once, and a chain of anchors is
-/// followed up to the invocation's start. An anchor below the retained start of the oplog
+/// An anchor that is not on the page is read by its index, once, in index order, and a chain of
+/// anchors is followed up to the invocation's start. An anchor below the retained start of the oplog
 /// leaves the call without an invocation.
 #[test]
 async fn anchors_outside_the_page_are_read_by_their_index() {
@@ -948,7 +971,7 @@ async fn anchors_outside_the_page_are_read_by_their_index() {
             entry(12, None, call("http::client::send")),
         ]
     );
-    assert_eq!(reads, vec![at(7), at(2), at(1)]);
+    assert_eq!(reads, vec![at(1), at(7), at(2)]);
 }
 
 /// A chain of anchors ends without an invocation at an anchor that is not an earlier record
@@ -988,6 +1011,197 @@ async fn a_chain_of_anchors_ends_at_an_anchor_that_does_not_lead_up() {
         ]
     );
     assert_eq!(reads, vec![at(7), at(8), at(9)]);
+}
+
+fn log(index: u64) -> PublicOplogEntry {
+    PublicOplogEntry::Log(LogParams {
+        timestamp: timestamp(index),
+        invocation_id: None,
+        level: LogLevel::Info,
+        context: String::new(),
+        message: String::new(),
+        trace_context: None,
+    })
+}
+
+/// A server whose oplog of `len` entries has `entries` at their indexes, `Create` at index 1 and
+/// a `Log` at each other index. Its scans for a component revision read at most `scan_budget`
+/// entries each.
+fn scanning_server(
+    entries: Vec<(OplogIndex, PublicOplogEntry)>,
+    len: u64,
+    scan_budget: u64,
+) -> RecreatedAgent {
+    let mut entries = entries.into_iter().collect::<BTreeMap<_, _>>();
+    RecreatedAgent {
+        earlier: (1..=len)
+            .map(|index| match index {
+                1 => create(0xf1),
+                _ => entries.remove(&at(index)).unwrap_or_else(|| log(index)),
+            })
+            .collect(),
+        later: vec![],
+        omitted: None,
+        recreated_after: None,
+        reads: AtomicUsize::new(0),
+        scan_budget,
+        scanned: AtomicU64::new(0),
+    }
+}
+
+/// Reads the timeline of `server` page by page, each page with the text of the cursor of the
+/// page before it, and fails after `pages` pages. Returns the entries, and for each page whether
+/// it is incomplete and how many entries its scans read.
+async fn read_all(
+    server: &RecreatedAgent,
+    count: u64,
+    pages: usize,
+) -> (Vec<TimelineEntry>, Vec<(bool, u64)>) {
+    let mut entries = Vec::new();
+    let mut read = Vec::new();
+    let mut cursor: Option<TimelineCursor> = None;
+    loop {
+        assert!(
+            read.len() < pages,
+            "the pages make no progress: {read:?}, cursor {}",
+            cursor.as_ref().map(ToString::to_string).unwrap_or_default()
+        );
+        let page = read_timeline_page(server, &ENVIRONMENT, &AGENT, None, cursor.as_ref(), count)
+            .await
+            .unwrap();
+        read.push((page.incomplete, server.scanned.swap(0, Ordering::SeqCst)));
+        entries.extend(page.entries);
+        match page.cursor {
+            Some(next) => cursor = Some(next.to_string().parse().unwrap()),
+            None => return (entries, read),
+        }
+    }
+}
+
+/// All scans for the component revisions of the anchors of one page share one scan budget, also
+/// when the server has no cached status. The anchors of the second page are the starts on the
+/// first page, and reading all of them needs more than one budget. The page ends before the
+/// entry whose anchor the budget did not reach, and the next page continues from that entry and
+/// from where the scan stopped. Each entry is on the timeline once, with its invocation.
+#[test]
+async fn the_anchor_reads_of_a_page_share_one_scan_budget() {
+    let server = scanning_server(
+        vec![
+            started(2, 0xa, "first"),
+            started(10, 0xb, "second"),
+            started(18, 0xc, "third"),
+            start(30, "http::client::send", Some(2)),
+            start(31, "http::client::send", Some(10)),
+            start(32, "http::client::send", Some(18)),
+        ],
+        32,
+        9,
+    );
+
+    let (entries, pages) = read_all(&server, 3, 10).await;
+
+    assert_eq!(
+        entries,
+        vec![
+            entry(2, Some(0xa), step(InvocationPhase::Started, Some("first"))),
+            entry(
+                10,
+                Some(0xb),
+                step(InvocationPhase::Started, Some("second"))
+            ),
+            entry(18, Some(0xc), step(InvocationPhase::Started, Some("third"))),
+            entry(30, Some(0xa), call("http::client::send")),
+            entry(31, Some(0xb), call("http::client::send")),
+            entry(32, Some(0xc), call("http::client::send")),
+        ]
+    );
+    // The second page reads the anchors 2 and 10 for 1 and 8 entries of its budget. The third
+    // page reads the anchor 18 for 8 entries, from where the scan stopped.
+    assert_eq!(pages, vec![(false, 0), (true, 9), (false, 8)]);
+}
+
+/// The cursor of a page whose budget ends while it follows a chain of anchors keeps what the
+/// page found about the chain, so the next page continues the chain instead of reading its
+/// anchors again. Reading the anchor 30 needs the whole budget, and its chain leads back through
+/// 20 and 15 to the start of the invocation at 2, so each of these anchors starts a new scan at
+/// the start of the oplog. Without what the cursor keeps, each page after the first reads 30
+/// again and stops at the same point.
+#[test]
+async fn an_incomplete_page_continues_its_chain_of_anchors_where_it_stopped() {
+    let server = scanning_server(
+        vec![
+            started(2, 0xa, "first"),
+            start(15, "custom-durable-invocation", Some(2)),
+            start(20, "custom-durable-invocation", Some(15)),
+            start(30, "custom-durable-invocation", Some(20)),
+            start(40, "http::client::send", Some(30)),
+        ],
+        40,
+        29,
+    );
+
+    let (entries, pages) = read_all(&server, 10, 10).await;
+
+    assert_eq!(
+        entries,
+        vec![
+            entry(2, Some(0xa), step(InvocationPhase::Started, Some("first"))),
+            entry(40, Some(0xa), call("http::client::send")),
+        ]
+    );
+    assert_eq!(pages, vec![(true, 29), (true, 29), (false, 4)]);
+}
+
+/// A cursor keeps at most one anchor for each entry of a page, so a page refuses a cursor with
+/// more anchors than it has entries. The text of a cursor gives the same cursor back.
+#[test]
+async fn a_cursor_with_more_anchors_than_a_page_has_entries_is_refused() {
+    let server = scanning_server(vec![started(2, 0xa, "first")], 2, u64::MAX);
+    let cursor = TimelineCursor {
+        fingerprint: Uuid::from_u128(0xf1),
+        page: Some(OplogCursor {
+            next_oplog_index: 2,
+            current_component_revision: 0,
+            query_hash: OplogCursor::query_hash(
+                fingerprint_of(&server.earlier),
+                Some(&timeline_query()),
+            ),
+        }),
+        show_from: Some(at(2)),
+        revision_scan: Some(OplogRevisionScan {
+            next_oplog_index: at(2),
+            component_revision: ComponentRevision::INITIAL,
+        }),
+        anchors: BTreeMap::from([
+            (at(1), AnchorLink::Invocation(Some(invocation(0xa)))),
+            (at(2), AnchorLink::Invocation(None)),
+            (at(3), AnchorLink::Parent(at(1))),
+            (at(4), AnchorLink::Parent(at(2))),
+        ]),
+    };
+    assert_eq!(
+        cursor.to_string().parse::<TimelineCursor>(),
+        Ok(cursor.clone())
+    );
+
+    let failure = read_timeline_page(&server, &ENVIRONMENT, &AGENT, None, Some(&cursor), 3)
+        .await
+        .unwrap_err();
+    assert!(
+        failure.to_string().starts_with("Invalid timeline cursor"),
+        "{failure}"
+    );
+    assert_eq!(
+        read_timeline_page(&server, &ENVIRONMENT, &AGENT, None, Some(&cursor), 4)
+            .await
+            .unwrap()
+            .entries,
+        vec![entry(
+            2,
+            Some(0xa),
+            step(InvocationPhase::Started, Some("first"))
+        )]
+    );
 }
 
 fn service_error(code: &str) -> ServiceError {

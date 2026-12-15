@@ -2059,7 +2059,9 @@ pub mod worker {
         /// controls with the principal that asked for each, and errors, in oplog order, each with
         /// its timestamp and its invocation. The page has the `cursor` of the next page when the
         /// oplog has entries after it. A page ends early when the server's scan budget ends the
-        /// search, so a page with a cursor can have fewer entries, or none.
+        /// search, so a page with a cursor can have fewer entries, or none. A page is also
+        /// `incomplete` when its scan budget ends before it finds the invocation of each entry;
+        /// its cursor then continues from the first entry that it did not show.
         #[command(after_help = crate::command_examples::AGENT_TIMELINE)]
         Timeline {
             #[command(flatten)]
@@ -2930,7 +2932,9 @@ pub mod invocation {
         /// Shows one page of the timeline of an agent's invocation: the entries of the agent's
         /// timeline that belong to the invocation, in oplog order. The page has the `cursor` of
         /// the next page when the oplog has entries after it; a page with a cursor can have
-        /// fewer entries, or none.
+        /// fewer entries, or none. A page is also `incomplete` when its scan budget ends before
+        /// it finds the invocation of each entry; its cursor then continues from the first entry
+        /// that it did not show.
         #[command(after_help = crate::command_examples::INVOCATION_TIMELINE)]
         Timeline {
             /// Invocation ID, `<agent ID>.<UUID>`. It is resolved in the current environment;

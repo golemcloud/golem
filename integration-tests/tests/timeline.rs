@@ -75,6 +75,7 @@ async fn whole_timeline(
         let TimelinePage {
             entries: page,
             cursor: next,
+            ..
         } = read_timeline_page(
             client,
             &agent_id.environment_id,

@@ -1956,7 +1956,11 @@
         "entries": { "type": "array", "items": { "$ref": "#/definitions/TimelineEntry" } },
         "cursor": {
           "type": "string",
-          "description": "The cursor of the next page, present when the oplog has entries after this page. Pass it back unchanged as `--cursor`."
+          "description": "The cursor of the next page, present when the oplog has entries after this page or the page is incomplete. Pass it back unchanged as `--cursor`."
+        },
+        "incomplete": {
+          "type": "boolean",
+          "description": "Present and true when the scan budget of the page ended before the page found the invocation of each of its entries. The page ends before the first entry whose invocation it did not find, and the cursor continues from that entry."
         }
       },
       "additionalProperties": false
@@ -1972,7 +1976,11 @@
         "entries": { "type": "array", "items": { "$ref": "#/definitions/TimelineEntry" } },
         "cursor": {
           "type": "string",
-          "description": "The cursor of the next page, present when the oplog has entries after this page. Pass it back unchanged as `--cursor`."
+          "description": "The cursor of the next page, present when the oplog has entries after this page or the page is incomplete. Pass it back unchanged as `--cursor`."
+        },
+        "incomplete": {
+          "type": "boolean",
+          "description": "Present and true when the scan budget of the page ended before the page found the invocation of each of its entries. The page ends before the first entry whose invocation it did not find, and the cursor continues from that entry."
         }
       },
       "additionalProperties": false
