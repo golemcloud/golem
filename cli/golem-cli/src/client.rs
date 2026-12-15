@@ -461,13 +461,12 @@ impl GolemClients {
             .set_username("")
             .and_then(|()| unauthenticated_url.set_password(None))
             .map_err(|()| anyhow::anyhow!("Invalid registry URL"))?;
-        let unauthenticated_context = ClientContext {
-            client: service_http_client.clone(),
-            base_url: unauthenticated_url,
-            security_token: Security::Empty,
-        };
         let server_id = HealthCheckClientLive {
-            context: unauthenticated_context.clone(),
+            context: ClientContext {
+                client: service_http_client.clone(),
+                base_url: unauthenticated_url,
+                security_token: Security::Empty,
+            },
         }
         .version()
         .await
@@ -477,7 +476,11 @@ impl GolemClients {
         .context("The server returned an invalid server ID")?;
 
         let auth = Auth::new(LoginClientLive {
-            context: unauthenticated_context,
+            context: ClientContext {
+                client: service_http_client.clone(),
+                base_url: config.registry_url.clone(),
+                security_token: Security::Empty,
+            },
         });
         let authentication = auth
             .authenticate(token_override, auth_config, config_dir)
