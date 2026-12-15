@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::log::logln;
+use crate::log::{log_preformatted, logln};
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::*;
 use crate::oplog_diff::{DiffAlignment, DiffEntry, DiffPage, DiffPair, NotCompared};
@@ -47,16 +47,18 @@ impl From<DiffPage> for DiffPageView {
     }
 }
 
-impl TextOutput for DiffPageView {
-    fn log(&self) {
+impl DiffPageView {
+    /// The text output of the page: its lines, and the table of its pairs as one text of several
+    /// lines.
+    pub fn text(&self) -> Vec<String> {
         let unit = match self.alignment {
             DiffAlignment::Entry => "entries",
             DiffAlignment::Call => "items",
         };
-        logln(format!(
+        let mut text = vec![format!(
             "Common part: {} {unit}",
             format_message_highlight(&self.common)
-        ));
+        )];
         if !self.pairs.is_empty() {
             let mut table = new_table_full_condensed(vec![
                 Column::new("Position").fixed(),
@@ -72,7 +74,7 @@ impl TextOutput for DiffPageView {
                     differences(pair),
                 ]);
             }
-            log_table(table);
+            text.push(table.to_string());
         }
         if !self.not_compared.is_empty() {
             let positions = self
@@ -81,19 +83,32 @@ impl TextOutput for DiffPageView {
                 .map(|item| format!("{} ({} / {})", item.position, item.a, item.b))
                 .collect::<Vec<_>>()
                 .join(", ");
-            logln(format!(
+            text.push(format!(
                 "Not compared: {positions}. The diff did not compare the request body of a send \
                  that the oplog does not show complete, or the call of an entry whose call it no \
                  longer numbers, so the common part does not cover it."
             ));
         }
         if let Some(cursor) = &self.cursor {
-            logln("");
-            logln(format!(
+            text.push(String::new());
+            text.push(format!(
                 "Next page: --align {} --cursor {}",
                 self.alignment,
                 format_message_highlight(cursor)
             ));
+        }
+        text
+    }
+}
+
+impl TextOutput for DiffPageView {
+    fn log(&self) {
+        for text in self.text() {
+            if text.contains('\n') {
+                log_preformatted(text);
+            } else {
+                logln(text);
+            }
         }
     }
 }

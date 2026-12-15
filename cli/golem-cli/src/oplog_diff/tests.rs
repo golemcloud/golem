@@ -1968,7 +1968,6 @@ async fn not_compared_at_every_size(
 #[test]
 async fn a_request_body_that_is_not_compared_is_named_by_the_page() {
     use crate::model::oplog_diff::DiffPageView;
-    use crate::model::text_format::TextOutput;
     let end = || SerializableP3HttpRequestBodyFrame::End;
     let late = |bytes| recorded_send(vec![], vec![end(), data(0, bytes)], 0, false);
     let complete = |bytes| recorded_send(vec![data(0, bytes), end()], vec![], 0, true);
@@ -2002,16 +2001,11 @@ async fn a_request_body_that_is_not_compared_is_named_by_the_page() {
     )
     .await
     .unwrap();
-    let capture = crate::log::OutputCapture::new();
-    capture.start_call(tokio_util::sync::CancellationToken::new());
-    DiffPageView::from(page).log();
-    let stdout = String::from_utf8(capture.take().0).unwrap();
-    drop(capture);
+    let text = DiffPageView::from(page).text();
     assert!(
-        stdout
-            .lines()
+        text.iter()
             .any(|line| line.starts_with("Not compared:") && line.contains('1')),
-        "{stdout}"
+        "{text:?}"
     );
 }
 
@@ -2164,7 +2158,6 @@ async fn a_cursor_of_one_alignment_is_refused_by_the_other() {
 #[test]
 async fn the_text_output_reads_the_next_page_with_the_alignment_of_the_cursor() {
     use crate::model::oplog_diff::DiffPageView;
-    use crate::model::text_format::TextOutput;
     let oplog = items(&["x", "y", "z"]);
     for alignment in [DiffAlignment::Entry, DiffAlignment::Call] {
         let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
@@ -2177,16 +2170,12 @@ async fn the_text_output_reads_the_next_page_with_the_alignment_of_the_cursor() 
             .clone()
             .expect("the agents have items after the page");
 
-        let capture = crate::log::OutputCapture::new();
-        capture.start_call(tokio_util::sync::CancellationToken::new());
-        DiffPageView::from(page).log();
-        let stdout = String::from_utf8(capture.take().0).unwrap();
-        drop(capture);
+        let text = DiffPageView::from(page).text();
 
-        let next = stdout
-            .lines()
+        let next = text
+            .iter()
             .find(|line| line.starts_with("Next page:"))
-            .unwrap_or_else(|| panic!("no next page in {stdout}"));
+            .unwrap_or_else(|| panic!("no next page in {text:?}"));
         assert!(
             next.starts_with(&format!("Next page: --align {alignment} --cursor "))
                 && next.contains(&cursor.to_string()),
