@@ -1292,6 +1292,38 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
     }
 }
 
+#[cfg(feature = "test-utils")]
+impl<Ctx: WorkerCtx> Worker<Ctx> {
+    /// Prepares the real manual-admission job and its lifecycle guard without submitting it.
+    /// The returned future first suspends on the actor's reply, after the job is sent.
+    #[doc(hidden)]
+    pub async fn prepare_manual_update_admission_for_test(
+        &self,
+        target_revision: super::ComponentRevision,
+        requester: super::Caller,
+    ) -> Result<BoxFuture<'static, Result<(), WorkerExecutorError>>, WorkerExecutorError> {
+        let (_, entry) = self
+            .pending_invocation_entry(
+                &self.oplog,
+                super::AgentInvocation::ManualUpdate {
+                    target_revision,
+                    requester,
+                },
+                None,
+            )
+            .await?;
+        let instance_guard = self.lock_non_stopping_worker_owned().await;
+        let actor = self.state_actor.clone();
+        Ok(async move {
+            actor
+                .append_manual_update(entry, instance_guard)
+                .await
+                .map(|_| ())
+        }
+        .boxed())
+    }
+}
+
 impl OwnerCommitController {
     pub(crate) async fn repaired_status(&self) -> Result<Arc<AgentStatusRecord>, OplogRefusal> {
         self.run_status_job(|done| StatusJob::RepairedStatus { done })

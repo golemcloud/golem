@@ -2454,6 +2454,22 @@ impl TestWorkerExecutor {
         }
     }
 
+    /// Prepares the resident worker's real actor admission before a test polls its submission.
+    pub async fn prepare_manual_update_admission(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        target_revision: ComponentRevision,
+    ) -> anyhow::Result<futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>> {
+        let worker = self
+            .additional_test_deps
+            .try_get_worker(owned_agent_id)
+            .await
+            .ok_or_else(|| anyhow!("worker is not resident: {owned_agent_id}"))?;
+        Ok(worker
+            .prepare_manual_update_admission_for_test(target_revision, Caller::anonymous())
+            .await?)
+    }
+
     /// Waits until the executor no longer holds the agent in its cache.
     pub async fn wait_until_uncached(
         &self,
