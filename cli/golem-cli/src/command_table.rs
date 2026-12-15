@@ -573,8 +573,10 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     // `--html` writes a host file; the viewer flags serve or open it locally. An obfuscated export
     // first requests a page at index 1. If the retained start is later, the request expires
     // before `--from` is used. The export's data pages honor `--from`. It cannot use `--page`.
-    // The catalog's `read-agent-oplog` has no resource, so a page, an entry
-    // and a search need the same grant.
+    // A graph export (`--follow-rpc`) reads the whole root and, at each followed call, the callee
+    // invocation, which is more than one page, so MCP does not offer it; MCP clients follow calls
+    // with `invocation trace`. The catalog's
+    // `read-agent-oplog` has no resource, so a page, an entry and a search need the same grant.
     CommandRow {
         path: &["agent", "oplog"],
         modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
@@ -590,9 +592,13 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
             "keep_shape",
             "keep_error_text",
             "max_entry_bytes",
+            "follow_rpc",
+            "max_agents",
         ],
         cli_only_output_types: &[
             "agent.oplog-export-header",
+            "agent.oplog-export-agent",
+            "agent.oplog-export-link",
             "agent.oplog-export-entry",
             "agent.oplog-export-coverage",
         ],

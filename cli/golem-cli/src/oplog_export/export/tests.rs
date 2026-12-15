@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::oplog_export::model::{COVERAGE_LIST_CAP, ReportAgentRef, ReportNode};
+use crate::oplog_export::obfuscator::TokenKey;
 use base64::Engine;
 use golem_common::model::account::AccountId;
 use golem_common::model::environment::EnvironmentId;
@@ -79,15 +80,19 @@ struct FakeEntry {
 }
 
 /// An oplog in memory. Pages hold `count` entries from the cursor, `from` or index 1; a read
-/// with a query returns only the entries whose JSON contains the query. The `Create` at index 1
-/// gets the `n`-th instance ID at the `n`-th root read (`from = 1`, `count = 1`).
+/// with a query returns only the entries whose JSON contains the query. The agent has the
+/// instance ID `instance(1)`; from the read `recreate_at` on (counting every read from 0) it
+/// has `instance(2)`, and from the read `delete_at` on every read finds no agent. A read whose
+/// expected fingerprint is not the current instance ID finds no agent, as the server answers it.
 struct FakeReads {
     entries: Vec<FakeEntry>,
     log: Log,
     empty_page_at: Mutex<HashSet<u64>>,
-    instance_ids: Vec<Uuid>,
-    root_reads: AtomicUsize,
-    fail_root_read_at: Option<usize>,
+    reads: AtomicUsize,
+    recreate_at: Option<usize>,
+    delete_at: Option<usize>,
+    /// The expected fingerprint of each read, in order.
+    fingerprints: Arc<Mutex<Vec<Option<Uuid>>>>,
     /// The configured scan allowance of the fake server.
     scan: OplogScanAllowance,
     /// The time that each range read charges.
@@ -103,9 +108,10 @@ impl FakeReads {
             entries,
             log: Arc::default(),
             empty_page_at: Mutex::default(),
-            instance_ids: vec![instance(1)],
-            root_reads: AtomicUsize::new(0),
-            fail_root_read_at: None,
+            reads: AtomicUsize::new(0),
+            recreate_at: None,
+            delete_at: None,
+            fingerprints: Arc::default(),
             scan: OplogScanAllowance {
                 entries: 1000,
                 millis: 1000,
@@ -114,6 +120,26 @@ impl FakeReads {
             exhaust_range_read_at: None,
             range_reads: AtomicUsize::new(0),
         }
+    }
+
+    /// Counts one read and returns the instance ID that it reads, or fails as the server does
+    /// when it finds no agent.
+    fn read(&self, expected_fingerprint: Option<Uuid>) -> Result<Uuid, ReadError> {
+        self.fingerprints.lock().unwrap().push(expected_fingerprint);
+        let n = self.reads.fetch_add(1, Ordering::SeqCst);
+        let not_found = || ReadError::Unavailable { status: 404 };
+        if self.delete_at.is_some_and(|at| n >= at) {
+            return Err(not_found());
+        }
+        let current = if self.recreate_at.is_some_and(|at| n >= at) {
+            instance(2)
+        } else {
+            instance(1)
+        };
+        if expected_fingerprint.is_some_and(|expected| expected != current) {
+            return Err(not_found());
+        }
+        Ok(current)
     }
 
     fn last_index(&self) -> u64 {
@@ -151,21 +177,15 @@ impl OplogReads for FakeReads {
         count: u64,
         cursor: Option<&OplogCursor>,
         query: Option<&str>,
-    ) -> anyhow::Result<OplogPage> {
+        expected_fingerprint: Option<Uuid>,
+    ) -> Result<OplogPage, ReadError> {
         self.log.lock().unwrap().push(Event::Page {
             from,
             count,
             cursor: cursor.map(|c| c.next_oplog_index),
             query: query.map(str::to_string),
         });
-        let mut instance_id = self.instance_ids[0];
-        if from == Some(1) && count == 1 && cursor.is_none() && query.is_none() {
-            let n = self.root_reads.fetch_add(1, Ordering::SeqCst);
-            if self.fail_root_read_at == Some(n) {
-                anyhow::bail!("agent not found");
-            }
-            instance_id = self.instance_ids[n.min(self.instance_ids.len() - 1)];
-        }
+        let instance_id = self.read(expected_fingerprint)?;
         let start = cursor.map(|c| c.next_oplog_index).or(from).unwrap_or(1);
         if let Some(cursor) = cursor
             && self.empty_page_at.lock().unwrap().remove(&start)
@@ -208,13 +228,15 @@ impl OplogReads for FakeReads {
         count: u64,
         cursor: Option<&OplogCursor>,
         allowance: Option<OplogScanAllowance>,
-    ) -> anyhow::Result<OplogRangePage> {
+        expected_fingerprint: Option<Uuid>,
+    ) -> Result<OplogRangePage, ReadError> {
         self.log.lock().unwrap().push(Event::RangePage {
             from,
             to,
             cursor: cursor.map(|c| c.next_oplog_index),
             allowance,
         });
+        let instance_id = self.read(expected_fingerprint)?;
         let limit = allowance.map_or(self.scan, |a| OplogScanAllowance {
             entries: a.entries.min(self.scan.entries),
             millis: a.millis.min(self.scan.millis),
@@ -258,7 +280,7 @@ impl OplogReads for FakeReads {
             .entries
             .iter()
             .filter(|e| (start..start + read).contains(&e.entry.oplog_index.as_u64()))
-            .map(|e| self.page_entry(e, self.instance_ids[0]))
+            .map(|e| self.page_entry(e, instance_id))
             .collect();
         let complete = start + read > end;
         let spent = charged >= limit.entries || self.millis_per_read >= limit.millis;
@@ -273,20 +295,26 @@ impl OplogReads for FakeReads {
         &self,
         oplog_index: u64,
         component_revision: ComponentRevision,
-    ) -> anyhow::Result<PublicOplogEntryWithIndex> {
+        expected_fingerprint: Option<Uuid>,
+    ) -> Result<PublicOplogEntryWithIndex, ReadError> {
         self.log.lock().unwrap().push(Event::Entry {
             index: oplog_index,
             revision: component_revision.get(),
         });
+        let instance_id = self.read(expected_fingerprint)?;
         let fake = self
             .entries
             .iter()
             .find(|e| e.entry.oplog_index.as_u64() == oplog_index)
-            .ok_or_else(|| anyhow::anyhow!("no entry"))?;
+            .ok_or_else(|| ReadError::Other(anyhow::anyhow!("no entry")))?;
         if fake.hydration_fails {
-            anyhow::bail!("read failed");
+            return Err(ReadError::Other(anyhow::anyhow!("read failed")));
         }
-        Ok(fake.entry.clone())
+        let mut entry = fake.entry.clone();
+        if let PublicOplogEntry::Create(create) = &mut entry.entry {
+            create.instance_id = instance_id;
+        }
+        Ok(entry)
     }
 }
 
@@ -318,6 +346,14 @@ impl OplogExportSink for RecordingSink {
         self.documents.push(serde_json::to_value(header)?);
         self.header = Some(header.clone());
         Ok(())
+    }
+
+    fn agent(&mut self, _agent: &ReportAgentDocument) -> anyhow::Result<()> {
+        unreachable!("an export without --follow-rpc writes no agent document")
+    }
+
+    fn link(&mut self, _link: &ReportLink) -> anyhow::Result<()> {
+        unreachable!("an export without --follow-rpc writes no link document")
     }
 
     fn entry(&mut self, entry: &ReportEntry) -> anyhow::Result<()> {
@@ -487,7 +523,7 @@ async fn run(
 ) -> (anyhow::Result<()>, RecordingSink, Log) {
     let log = reads.log.clone();
     let mut sink = RecordingSink::new(&log);
-    let result = export_oplog(reads, key(), options, &mut sink).await;
+    let result = export_oplog(reads, ExportMode::Tokens(key()), options, &mut sink).await;
     (result, sink, log)
 }
 
@@ -585,34 +621,62 @@ async fn entries_are_written_before_the_next_read() {
     assert!(written(3) > second_page);
 }
 
+fn root_reads(log: &Log) -> usize {
+    page_reads(log)
+        .iter()
+        .filter(|e| **e == root_read())
+        .count()
+}
+
 #[test]
-async fn export_pins_and_checks_the_root() {
-    let reads = FakeReads::new(vec![create(), log_entry(2, "a"), log_entry(3, "b")]);
-    let (result, _, log) = run(reads, options()).await;
+async fn export_pins_the_root_and_sends_its_fingerprint_on_every_later_read() {
+    let reads = FakeReads::new(vec![
+        create(),
+        omitted(log_entry(2, "a"), MAX),
+        start_entry(3, "custom:pkg/iface.{fn}", None),
+        log_entry(4, "b"),
+        end_entry(5, 3, string_value("x")),
+    ]);
+    let fingerprints = reads.fingerprints.clone();
+    let mut options = options();
+    options.from = Some(4);
+    let (result, _, log) = run(reads, options).await;
     result.unwrap();
-    let pages = page_reads(&log);
-    assert_eq!(pages.first(), Some(&root_read()));
-    assert_eq!(pages.last(), Some(&root_read()));
-    assert!(events(&log).first() == Some(&root_read()));
+    // The pin is the only read of the Create entry: no root check after the last read.
+    assert_eq!(events(&log).first(), Some(&root_read()));
+    assert_eq!(root_reads(&log), 1);
+    let fingerprints = fingerprints.lock().unwrap().clone();
+    // The pin, the pages and the Start lookup of the End at 5.
+    assert!(fingerprints.len() >= 3, "{fingerprints:?}");
+    assert_eq!(fingerprints[0], None);
+    assert!(
+        fingerprints[1..].iter().all(|f| *f == Some(instance(1))),
+        "{fingerprints:?}"
+    );
 }
 
 #[test]
 async fn root_recreated_between_pages_fails() {
+    // Read 0 pins, read 1 is the first page, read 2 the second one.
     let mut reads = FakeReads::new(vec![create(), log_entry(2, "a"), log_entry(3, "b")]);
-    reads.instance_ids = vec![instance(1), instance(2)];
-    let (result, sink, _) = run(reads, options()).await;
+    reads.recreate_at = Some(2);
+    let (result, sink, log) = run(reads, options()).await;
     assert_eq!(export_error(result), OplogExportError::RootChanged);
     assert!(sink.header.is_some());
+    assert_eq!(sink.entries.len(), 2);
     assert!(sink.coverage.is_none());
+    // The pin and exactly one confirmation read.
+    assert_eq!(root_reads(&log), 2);
 }
 
 #[test]
 async fn root_deleted_during_the_export_fails() {
-    let mut reads = FakeReads::new(vec![create(), log_entry(2, "a")]);
-    reads.fail_root_read_at = Some(1);
-    let (result, sink, _) = run(reads, options()).await;
-    assert!(result.unwrap_err().to_string().contains("agent not found"));
+    let mut reads = FakeReads::new(vec![create(), log_entry(2, "a"), log_entry(3, "b")]);
+    reads.delete_at = Some(2);
+    let (result, sink, log) = run(reads, options()).await;
+    assert_eq!(export_error(result), OplogExportError::RootUnavailable);
     assert!(sink.coverage.is_none());
+    assert_eq!(root_reads(&log), 2);
 }
 
 #[test]
@@ -674,6 +738,7 @@ async fn omitted_entry_above_the_limit_is_never_read() {
     assert_eq!(
         coverage.hydration_failures.shown,
         vec![OmittedEntryRef {
+            agent_id: root_agent(),
             index: 2,
             kind: "Log".to_string(),
             size: MAX + 1,
@@ -765,6 +830,7 @@ async fn start_outside_the_read_is_read_once() {
     assert_eq!(
         coverage.start_unknown.shown,
         vec![StartUnknownRef {
+            agent_id: root_agent(),
             index: 5,
             start_index: 3
         }]
@@ -937,9 +1003,14 @@ async fn key_bytes_never_reach_an_output() {
         shape: true,
         error_text: true,
     };
-    export_oplog(reads, key_from(bytes), options, &mut sink)
-        .await
-        .unwrap();
+    export_oplog(
+        reads,
+        ExportMode::Tokens(key_from(bytes)),
+        options,
+        &mut sink,
+    )
+    .await
+    .unwrap();
     let text = sink.text();
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let decimal = bytes
@@ -979,9 +1050,14 @@ async fn two_keys_give_the_same_structure_and_other_tokens() {
         let reads = FakeReads::new(sample_oplog());
         let log = reads.log.clone();
         let mut sink = RecordingSink::new(&log);
-        export_oplog(reads, key_from(bytes), options(), &mut sink)
-            .await
-            .unwrap();
+        export_oplog(
+            reads,
+            ExportMode::Tokens(key_from(bytes)),
+            options(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
 
         let root = sink.header.as_ref().unwrap().root.clone();
         let Some(ReportNode::Record(body)) = &sink.entries[0].body else {
@@ -1018,9 +1094,14 @@ async fn no_environment_or_component_id_in_documents() {
             query: query.map(str::to_string),
             ..options()
         };
-        export_oplog(reads, key_from([3; 32]), options, &mut sink)
-            .await
-            .unwrap();
+        export_oplog(
+            reads,
+            ExportMode::Tokens(key_from([3; 32])),
+            options,
+            &mut sink,
+        )
+        .await
+        .unwrap();
         assert!(sink.coverage.is_some());
         let text = sink.text();
         let root = root_agent().0.hyphenated().to_string();
@@ -1040,32 +1121,27 @@ async fn no_environment_or_component_id_in_documents() {
 }
 
 #[test]
-async fn session_pages_check_the_root_before_and_after() {
+async fn session_pages_send_the_pinned_fingerprint() {
     let mut reads = FakeReads::new(vec![
         create(),
         start_entry(2, "custom:pkg/iface.{fn}", None),
         end_entry(3, 2, string_value("x")),
     ]);
-    // Root reads: the pin, two checks around each of two pages, then a recreated agent.
-    reads.instance_ids = vec![instance(1); 5];
-    reads.instance_ids.push(instance(2));
+    // Read 0 pins, reads 1 and 2 are the two pages; the agent is recreated before read 3.
+    reads.recreate_at = Some(3);
     let log = reads.log.clone();
-    let mut session = OplogExportSession::pin(reads, key(), options())
+    let fingerprints = reads.fingerprints.clone();
+    let mut session = OplogExportSession::pin(reads, ExportMode::Tokens(key()), options(), None)
         .await
         .unwrap();
 
-    session.check_root().await.unwrap();
     let first = session.render_page(Some(2), None, 1, None).await.unwrap();
-    session.check_root().await.unwrap();
     assert_eq!(first.entries.len(), 1);
     assert!(first.next.is_some());
-
-    session.check_root().await.unwrap();
     let second = session
         .render_page(None, first.next.as_ref(), 1, None)
         .await
         .unwrap();
-    session.check_root().await.unwrap();
     assert_eq!(second.entries[0].index, 3);
     assert_eq!(second.coverage.start_unknown.discovered, 0);
     // The first page itself is the only read at index 2; the End reuses its Start.
@@ -1074,12 +1150,77 @@ async fn session_pages_check_the_root_before_and_after() {
         .filter(|e| matches!(e, Event::Page { from: Some(2), .. }))
         .count();
     assert_eq!(reads_at_start, 1);
+    // No root read besides the pin.
+    assert_eq!(root_reads(&log), 1);
+    assert_eq!(
+        fingerprints.lock().unwrap().clone(),
+        vec![None, Some(instance(1)), Some(instance(1))]
+    );
 
-    let error = session.check_root().await.unwrap_err();
+    let error = session
+        .render_page(Some(2), None, 1, None)
+        .await
+        .unwrap_err();
     assert_eq!(
         error.downcast::<OplogExportError>().unwrap(),
         OplogExportError::RootChanged
     );
+}
+
+#[test]
+async fn pin_with_an_expected_fingerprint_tells_replaced_from_unavailable() {
+    // Another incarnation exists: the confirmation read finds it.
+    let reads = FakeReads::new(vec![create(), log_entry(2, "a")]);
+    let log = reads.log.clone();
+    let fingerprints = reads.fingerprints.clone();
+    let error = OplogExportSession::pin(
+        reads,
+        ExportMode::Tokens(key()),
+        options(),
+        Some(instance(9)),
+    )
+    .await
+    .err()
+    .unwrap();
+    let ReadError::Other(error) = error else {
+        panic!("not a replaced agent: {error:?}");
+    };
+    assert_eq!(
+        error.downcast::<OplogExportError>().unwrap(),
+        OplogExportError::RootChanged
+    );
+    assert_eq!(root_reads(&log), 2);
+    assert_eq!(
+        fingerprints.lock().unwrap().clone(),
+        vec![Some(instance(9)), None]
+    );
+
+    // No agent at all, or one that the reader may not read: both reads find nothing.
+    let mut reads = FakeReads::new(vec![create(), log_entry(2, "a")]);
+    reads.delete_at = Some(0);
+    let log = reads.log.clone();
+    let error = OplogExportSession::pin(
+        reads,
+        ExportMode::Tokens(key()),
+        options(),
+        Some(instance(1)),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(error, ReadError::Unavailable { status: 404 }));
+    assert_eq!(root_reads(&log), 2);
+
+    // Without an expected fingerprint a missing agent needs no confirmation read.
+    let mut reads = FakeReads::new(vec![create()]);
+    reads.delete_at = Some(0);
+    let log = reads.log.clone();
+    let error = OplogExportSession::pin(reads, ExportMode::Tokens(key()), options(), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, ReadError::Unavailable { status: 404 }));
+    assert_eq!(root_reads(&log), 1);
 }
 
 fn range_oplog() -> Vec<FakeEntry> {
@@ -1105,7 +1246,7 @@ async fn run_range(
     let log = reads.log.clone();
     let result = export_oplog_range(
         reads,
-        key(),
+        ExportMode::Tokens(key()),
         options(),
         OplogRange { from, to },
         limit_bytes,
@@ -1168,7 +1309,7 @@ async fn a_range_report_holds_exactly_the_range_in_index_order() {
         vec![(6, None), (6, Some(5))]
     );
     let pages = page_reads(&log);
-    assert_eq!(pages, vec![root_read(), root_read()]);
+    assert_eq!(pages, vec![root_read()]);
 }
 
 #[test]
@@ -1377,13 +1518,17 @@ async fn a_range_with_a_missing_index_fails_without_a_report() {
 #[test]
 async fn a_range_report_fails_when_the_root_changes_or_goes() {
     let mut reads = FakeReads::new(range_oplog());
-    reads.instance_ids = vec![instance(1), instance(2)];
+    reads.recreate_at = Some(1);
     let (result, _) = run_range(reads, 2, 5, usize::MAX).await;
     assert_eq!(range_error(result), OplogExportError::RootChanged);
 
     let mut reads = FakeReads::new(range_oplog());
-    reads.fail_root_read_at = Some(1);
+    reads.delete_at = Some(1);
     let (result, _) = run_range(reads, 2, 5, usize::MAX).await;
     let error = result.unwrap_err();
     assert!(!format!("{error:#}").contains("MARKER"), "{error:#}");
+    assert_eq!(
+        error.downcast::<OplogExportError>().unwrap(),
+        OplogExportError::RootUnavailable
+    );
 }

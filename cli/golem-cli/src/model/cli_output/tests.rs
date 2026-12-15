@@ -189,6 +189,16 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         arb_agent_oplog_export_header
     ),
     registry_entry!(
+        "AgentOplogExportAgentView",
+        "agent.oplog-export-agent",
+        arb_agent_oplog_export_agent
+    ),
+    registry_entry!(
+        "AgentOplogExportLinkView",
+        "agent.oplog-export-link",
+        arb_agent_oplog_export_link
+    ),
+    registry_entry!(
         "AgentOplogExportEntryView",
         "agent.oplog-export-entry",
         arb_agent_oplog_export_entry
@@ -790,6 +800,8 @@ fn cli_output_schema_export_documents_are_multi_document() {
     let definitions = schema_definitions(&schema);
     for output_type in [
         "agent.oplog-export-header",
+        "agent.oplog-export-agent",
+        "agent.oplog-export-link",
         "agent.oplog-export-entry",
         "agent.oplog-export-coverage",
     ] {
@@ -4974,15 +4986,18 @@ fn oplog_export_own_agent() -> crate::oplog_export::obfuscator::OwnAgent {
 }
 
 fn arb_agent_oplog_export_header() -> OutputDocumentStrategy {
-    use crate::oplog_export::obfuscator::{ObfuscationContext, OwnAgent, own_agent_reference};
+    use crate::oplog_export::obfuscator::{
+        ExportMode, ObfuscationContext, OwnAgent, own_agent_reference,
+    };
     serialized_output(
         (
             arb_keep_flags(),
             any::<bool>(),
             "[A-Za-z0-9-]{1,24}",
             proptest::option::of("[A-Za-z][A-Za-z0-9-]{0,23}"),
+            any::<bool>(),
         )
-            .prop_map(|(keep, filtered, name, agent_type)| {
+            .prop_map(|(keep, filtered, name, agent_type, raw)| {
                 let key = oplog_export_key();
                 let h = name
                     .bytes()
@@ -4991,10 +5006,15 @@ fn arb_agent_oplog_export_header() -> OutputDocumentStrategy {
                     agent_id: golem_common::model::AgentId::from_parts(7, h),
                     agent_type: agent_type.map(golem_common::model::agent::AgentTypeName),
                 };
-                let ctx = ObfuscationContext::new(&key, keep, own_agent);
+                let mode = if raw {
+                    ExportMode::Raw
+                } else {
+                    ExportMode::Tokens(&key)
+                };
+                let ctx = ObfuscationContext::new(mode, keep, own_agent);
                 crate::model::agent::oplog_export_view::AgentOplogExportHeaderView(
                     crate::oplog_export::model::OplogExportHeader {
-                        obfuscate: true,
+                        obfuscate: !raw,
                         keep_scalars: keep.scalars,
                         keep_shape: keep.shape,
                         keep_error_text: keep.error_text,
@@ -5010,7 +5030,9 @@ fn arb_agent_oplog_export_header() -> OutputDocumentStrategy {
 
 fn arb_agent_oplog_export_entry() -> OutputDocumentStrategy {
     use crate::oplog_export::model::OmittedReason;
-    use crate::oplog_export::obfuscator::{ObfuscationContext, render_entry, render_omitted};
+    use crate::oplog_export::obfuscator::{
+        ExportMode, ObfuscationContext, render_entry, render_omitted,
+    };
     use golem_common::model::oplog::{OmittedOplogEntry, PublicOplogEntryWithIndex};
 
     let full = (
@@ -5022,10 +5044,16 @@ fn arb_agent_oplog_export_entry() -> OutputDocumentStrategy {
         ],
         arb_keep_flags(),
         proptest::option::of("[a-z:/.{}-]{1,24}"),
+        any::<bool>(),
     )
-        .prop_map(|(index, attribution, entry, keep, start_function)| {
+        .prop_map(|(index, attribution, entry, keep, start_function, raw)| {
             let key = oplog_export_key();
-            let ctx = ObfuscationContext::new(&key, keep, oplog_export_own_agent());
+            let mode = if raw {
+                ExportMode::Raw
+            } else {
+                ExportMode::Tokens(&key)
+            };
+            let ctx = ObfuscationContext::new(mode, keep, oplog_export_own_agent());
             let entry = PublicOplogEntryWithIndex {
                 oplog_index: golem_common::model::OplogIndex::from_u64(index + 1),
                 attribution,
@@ -5043,7 +5071,8 @@ fn arb_agent_oplog_export_entry() -> OutputDocumentStrategy {
     )
         .prop_map(|(index, attribution, entry_type, size, keep, too_large)| {
             let key = oplog_export_key();
-            let ctx = ObfuscationContext::new(&key, keep, oplog_export_own_agent());
+            let ctx =
+                ObfuscationContext::new(ExportMode::Tokens(&key), keep, oplog_export_own_agent());
             let omitted = OmittedOplogEntry {
                 oplog_index: golem_common::model::OplogIndex::from_u64(index + 1),
                 attribution,
@@ -5098,7 +5127,10 @@ fn arb_agent_oplog_export_report() -> OutputDocumentStrategy {
                             to: from + span,
                         },
                         entries: entries.into_iter().map(dto::<ReportEntry>).collect(),
-                        coverage: dto::<OplogExportCoverage>(coverage),
+                        coverage: OplogExportCoverage {
+                            graph: None,
+                            ..dto::<OplogExportCoverage>(coverage)
+                        },
                     },
                 )
             }),
@@ -5116,6 +5148,175 @@ fn arb_coverage_list<T: std::fmt::Debug + Clone + 'static>(
         .boxed()
 }
 
+fn arb_report_link_kind() -> BoxedStrategy<crate::oplog_export::model::ReportLinkKind> {
+    use crate::oplog_export::model::ReportLinkKind;
+    proptest::sample::select(vec![
+        ReportLinkKind::RpcInvoke,
+        ReportLinkKind::RpcScheduled,
+        ReportLinkKind::RpcRejected,
+        ReportLinkKind::RpcCreate,
+        ReportLinkKind::RpcActivate,
+        ReportLinkKind::Fork,
+        ReportLinkKind::Parent,
+    ])
+    .boxed()
+}
+
+fn arb_not_exported_reason() -> BoxedStrategy<crate::oplog_export::model::NotExportedReason> {
+    use crate::oplog_export::model::NotExportedReason;
+    proptest::sample::select(vec![
+        NotExportedReason::Depth,
+        NotExportedReason::Unavailable,
+        NotExportedReason::Limit,
+        NotExportedReason::Replaced,
+        NotExportedReason::NotFollowed,
+        NotExportedReason::TooLarge,
+        NotExportedReason::ReadFailed,
+    ])
+    .boxed()
+}
+
+fn arb_not_paired_reason() -> BoxedStrategy<crate::oplog_export::model::NotPairedReason> {
+    use crate::oplog_export::model::NotPairedReason;
+    proptest::sample::select(vec![
+        NotPairedReason::NotExported,
+        NotPairedReason::Incomplete,
+        NotPairedReason::NoMatch,
+    ])
+    .boxed()
+}
+
+fn arb_graph_coverage() -> BoxedStrategy<crate::oplog_export::model::GraphCoverage> {
+    use crate::oplog_export::model::{
+        FollowRpcCoverage, GraphCoverage, LinksUnknownRef, NotExportedLink, NotPairedCall,
+        TruncatedAgent, TruncationReason,
+    };
+    (
+        0u32..5,
+        0u32..5,
+        arb_coverage_list(
+            (
+                arb_agent_id(),
+                proptest::option::of(arb_small_u64()),
+                proptest::sample::select(vec![
+                    TruncationReason::Changed,
+                    TruncationReason::Unavailable,
+                    TruncationReason::ReadFailed,
+                ]),
+            )
+                .prop_map(|(agent_id, last_exported_index, reason)| TruncatedAgent {
+                    agent_id,
+                    last_exported_index,
+                    reason,
+                }),
+        ),
+        arb_coverage_list(
+            (
+                arb_agent_id(),
+                arb_small_u64(),
+                arb_agent_id(),
+                arb_report_link_kind(),
+                arb_not_exported_reason(),
+            )
+                .prop_map(|(source_agent_id, oplog_index, target, kind, reason)| {
+                    NotExportedLink {
+                        source_agent_id,
+                        oplog_index,
+                        target,
+                        kind,
+                        reason,
+                    }
+                }),
+        ),
+        arb_coverage_list(
+            (arb_agent_id(), arb_small_u64(), "[A-Za-z]{1,24}").prop_map(
+                |(agent_id, index, kind)| LinksUnknownRef {
+                    agent_id,
+                    index,
+                    kind,
+                },
+            ),
+        ),
+        arb_coverage_list(
+            (arb_agent_id(), arb_small_u64(), arb_not_paired_reason()).prop_map(
+                |(caller_agent_id, caller_index, reason)| NotPairedCall {
+                    caller_agent_id,
+                    caller_index,
+                    reason,
+                },
+            ),
+        ),
+    )
+        .prop_map(
+            |(requested, reached, truncated_agents, not_exported, links_unknown, not_paired)| {
+                GraphCoverage {
+                    follow_rpc: FollowRpcCoverage { requested, reached },
+                    truncated_agents,
+                    not_exported,
+                    links_unknown,
+                    not_paired,
+                }
+            },
+        )
+        .boxed()
+}
+
+fn arb_agent_oplog_export_agent() -> OutputDocumentStrategy {
+    use crate::oplog_export::model::{ReportAgentDocument, ReportAgentRef, ReportCallRef};
+    let call = (arb_agent_id(), arb_small_u64()).prop_map(|(caller_agent_id, caller_index)| {
+        ReportCallRef {
+            caller_agent_id,
+            caller_index,
+        }
+    });
+    serialized_output(
+        (
+            arb_agent_id(),
+            proptest::option::of("[A-Za-z][A-Za-z0-9-]{0,23}"),
+            0u32..5,
+            proptest::option::of(call),
+        )
+            .prop_map(|(agent_id, agent_type, depth, call)| {
+                crate::model::agent::oplog_export_view::AgentOplogExportAgentView(
+                    ReportAgentDocument {
+                        agent: ReportAgentRef {
+                            agent_id,
+                            agent_type: agent_type.map(golem_common::model::agent::AgentTypeName),
+                        },
+                        depth,
+                        call,
+                    },
+                )
+            }),
+    )
+}
+
+fn arb_agent_oplog_export_link() -> OutputDocumentStrategy {
+    use crate::oplog_export::model::{Pairing, ReportLink};
+    let pairing = prop_oneof![
+        arb_small_u64().prop_map(|callee_index| Pairing::Paired { callee_index }),
+        arb_not_paired_reason().prop_map(|reason| Pairing::NotPaired { reason }),
+    ];
+    serialized_output(
+        (
+            arb_agent_id(),
+            arb_small_u64(),
+            arb_report_link_kind(),
+            proptest::option::of(arb_not_exported_reason()),
+            proptest::option::of(pairing),
+        )
+            .prop_map(|(target, oplog_index, kind, not_exported, pairing)| {
+                crate::model::agent::oplog_export_view::AgentOplogExportLinkView(ReportLink {
+                    target,
+                    oplog_index,
+                    kind,
+                    not_exported,
+                    pairing,
+                })
+            }),
+    )
+}
+
 fn arb_agent_oplog_export_coverage() -> OutputDocumentStrategy {
     use crate::oplog_export::model::{
         HostPayloadDirection, HostTypeMismatchRef, KEEP_SCALARS_WITHOUT_SHAPE_NOTE,
@@ -5126,44 +5327,58 @@ fn arb_agent_oplog_export_coverage() -> OutputDocumentStrategy {
         (
             arb_coverage_list(
                 (
+                    arb_agent_id(),
                     arb_small_u64(),
                     "[A-Za-z]{1,24}",
                     arb_small_u64(),
                     any::<bool>(),
                 )
-                    .prop_map(|(index, kind, size, too_large)| OmittedEntryRef {
-                        index,
-                        kind,
-                        size,
-                        reason: if too_large {
-                            OmittedReason::TooLarge
-                        } else {
-                            OmittedReason::HydrationFailed
-                        },
+                    .prop_map(|(agent_id, index, kind, size, too_large)| {
+                        OmittedEntryRef {
+                            agent_id,
+                            index,
+                            kind,
+                            size,
+                            reason: if too_large {
+                                OmittedReason::TooLarge
+                            } else {
+                                OmittedReason::HydrationFailed
+                            },
+                        }
                     }),
             ),
+            arb_coverage_list((arb_agent_id(), arb_small_u64(), arb_small_u64()).prop_map(
+                |(agent_id, index, start_index)| StartUnknownRef {
+                    agent_id,
+                    index,
+                    start_index,
+                },
+            )),
             arb_coverage_list(
-                (arb_small_u64(), arb_small_u64())
-                    .prop_map(|(index, start_index)| StartUnknownRef { index, start_index }),
+                (arb_agent_id(), arb_small_u64(), "[a-zA-Z.]{1,24}").prop_map(
+                    |(agent_id, index, path)| SchemaLessRpcValueRef {
+                        agent_id,
+                        index,
+                        path,
+                    },
+                ),
             ),
-            arb_coverage_list(
-                (arb_small_u64(), "[a-zA-Z.]{1,24}")
-                    .prop_map(|(index, path)| SchemaLessRpcValueRef { index, path }),
-            ),
-            arb_coverage_list(
-                (arb_small_u64(), any::<bool>()).prop_map(|(index, request)| HostTypeMismatchRef {
+            arb_coverage_list((arb_agent_id(), arb_small_u64(), any::<bool>()).prop_map(
+                |(agent_id, index, request)| HostTypeMismatchRef {
+                    agent_id,
                     index,
                     direction: if request {
                         HostPayloadDirection::Request
                     } else {
                         HostPayloadDirection::Response
                     },
-                }),
-            ),
+                },
+            )),
             any::<bool>(),
+            proptest::option::of(arb_graph_coverage()),
         )
             .prop_map(
-                |(hydration_failures, start_unknown, schema_less, mismatches, note)| {
+                |(hydration_failures, start_unknown, schema_less, mismatches, note, graph)| {
                     let notes = if note {
                         vec![KEEP_SCALARS_WITHOUT_SHAPE_NOTE.to_string()]
                     } else {
@@ -5174,6 +5389,7 @@ fn arb_agent_oplog_export_coverage() -> OutputDocumentStrategy {
                     coverage.start_unknown = start_unknown;
                     coverage.schema_less_rpc_values = schema_less;
                     coverage.host_type_mismatches = mismatches;
+                    coverage.graph = graph.map(Box::new);
                     coverage.update_incomplete();
                     crate::model::agent::oplog_export_view::AgentOplogExportCoverageView(coverage)
                 },
