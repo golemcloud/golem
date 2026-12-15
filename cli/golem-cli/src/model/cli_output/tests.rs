@@ -2817,6 +2817,67 @@ fn cli_output_schema_rejects_invalid_tool_definition() {
     }
 }
 
+/// Only Golem interrupts an agent, so a timeline has no `interrupt` control.
+#[test]
+fn cli_output_schema_rejects_an_interrupt_control_on_a_timeline() {
+    use crate::model::timeline::{AgentTimelineView, InvocationTimelineView, TimelinePageView};
+    use crate::timeline::{TimelineEntry, TimelineEvent};
+    use golem_common::model::caller::{
+        AccountAuthentication, Pair, PublicAccountPrincipal, PublicCaller, PublicPrincipal,
+    };
+
+    let validator = &*COMMAND_OUTPUT_SCHEMA_VALIDATOR;
+    let account = PublicPrincipal::Account(PublicAccountPrincipal {
+        pair: Pair::new("https://golem.example", "account:acc0"),
+        account_id: golem_common::model::account::AccountId(uuid::Uuid::from_u128(0xacc0)),
+        authentication: AccountAuthentication::ApiToken,
+    });
+    let page = || TimelinePageView {
+        entries: vec![TimelineEntry {
+            oplog_index: golem_common::model::oplog::OplogIndex::from_u64(4),
+            timestamp: "2026-12-15T10:00:00Z"
+                .parse()
+                .expect("the sample timestamp should parse"),
+            invocation_id: None,
+            event: TimelineEvent::Control {
+                action: "simulate-crash".to_string(),
+                actor: PublicCaller {
+                    original: account.clone(),
+                    immediate: account.clone(),
+                    tokens: Vec::new(),
+                },
+            },
+        }],
+        cursor: None,
+        incomplete: false,
+    };
+    let documents = [
+        to_structured_output_value(AgentTimelineView(page()))
+            .expect("agent.timeline should serialize"),
+        to_structured_output_value(InvocationTimelineView(page()))
+            .expect("invocation.timeline should serialize"),
+    ];
+
+    for document in documents {
+        assert!(
+            validator.is_valid(&document),
+            "schema should accept a simulated crash control: {:?}",
+            validator
+                .iter_errors(&document)
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+        );
+        let mut interrupt = document.clone();
+        *interrupt
+            .pointer_mut("/entries/0/action")
+            .expect("the document should contain the control action") = json!("interrupt");
+        assert!(
+            !validator.is_valid(&interrupt),
+            "schema must reject an interrupt control in {document}"
+        );
+    }
+}
+
 // PROVISIONAL bug_finder reproducer — remove if the finding is rejected.
 #[test]
 fn cli_output_schema_rejects_out_of_range_tool_command_index() {
