@@ -14,6 +14,7 @@
 
 use crate::auth::{Auth, Authentication};
 use crate::config::{AuthenticationConfigWithSource, ClientConfig, HttpClientConfig};
+use crate::error::service::MapServiceError;
 use crate::log::{LogIndent, log_warn_action, logln};
 use anyhow::{Context as _, bail};
 use golem_client::api::{
@@ -470,12 +471,7 @@ impl GolemClients {
         }
         .version()
         .await
-        .with_context(|| {
-            format!(
-                "Failed to read server information from {}",
-                unauthenticated_context.base_url
-            )
-        })?
+        .map_service_error()?
         .server_id
         .parse()
         .context("The server returned an invalid server ID")?;
@@ -746,12 +742,25 @@ pub async fn check_http_response_success(
 mod tests {
     use super::*;
     use crate::config::{AuthenticationConfig, AuthenticationSource, ProfileName};
-    use crate::error::service::{ServiceError, ServiceErrorKind};
+    use crate::error::service::ServiceError;
     use crate::model::app_raw::{BuiltinServer, Server};
     use poem::listener::{Acceptor, Listener};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use test_r::test;
+
+    async fn connect(url: &Url) -> anyhow::Result<GolemClients> {
+        GolemClients::new(
+            &ClientConfig::from_server(&Server::Builtin(BuiltinServer::Local), url),
+            Some("test-token".into()),
+            &AuthenticationConfigWithSource {
+                authentication: AuthenticationConfig::static_builtin_local(),
+                source: AuthenticationSource::Profile(ProfileName::local()),
+            },
+            Path::new("."),
+        )
+        .await
+    }
 
     #[test]
     #[test_r::timeout("10s")]
@@ -790,17 +799,7 @@ mod tests {
         });
         let server = tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(endpoint));
         let url = Url::parse(&format!("http://user:password@127.0.0.1:{port}")).unwrap();
-        let clients = GolemClients::new(
-            &ClientConfig::from_server(&Server::Builtin(BuiltinServer::Local), &url),
-            Some("test-token".into()),
-            &AuthenticationConfigWithSource {
-                authentication: AuthenticationConfig::static_builtin_local(),
-                source: AuthenticationSource::Profile(ProfileName::local()),
-            },
-            Path::new("."),
-        )
-        .await
-        .unwrap();
+        let clients = connect(&url).await.unwrap();
         server.abort();
 
         assert_eq!(clients.server_id.as_str(), "https://id.example/golem");
@@ -909,28 +908,13 @@ mod tests {
     }
 
     #[test]
-    async fn starting_server_is_reported_without_retries() {
+    async fn server_id_read_reports_starting_without_retries() {
         let (url, requests) = start_server(usize::MAX).await;
-        let client = new_reqwest_client(
-            &HttpClientConfig::new_for_service_calls(false),
-            &MiddlewareConfig::with_service_retry(),
-        )
-        .unwrap();
-
-        let error = client
-            .get(url.join("v1/me").unwrap())
-            .send()
-            .await
-            .unwrap_err();
-
+        let error = connect(&url).await.err().unwrap();
+        let error = error.downcast_ref::<ServiceError>().unwrap();
+        assert_eq!(error.error_code(), Some(api::error_code::SERVER_STARTING));
         assert_eq!(requests.load(Ordering::SeqCst), 1);
-        let rendered = strip_ansi_escapes::strip_str(
-            ServiceError {
-                service_name: "Me",
-                kind: ServiceErrorKind::MiddlewareError(error),
-            }
-            .to_string(),
-        );
+        let rendered = strip_ansi_escapes::strip_str(error.render());
         assert!(
             rendered.contains(
                 "The Golem server is still starting: provisioning built-in tools. Retry when the server is ready."
@@ -940,24 +924,10 @@ mod tests {
     }
 
     #[test]
-    async fn connection_failure_after_retries_names_the_server() {
-        let client = new_reqwest_client(
-            &HttpClientConfig::new_for_service_calls(false),
-            &MiddlewareConfig::with_service_retry(),
-        )
-        .unwrap();
-
-        let error = client
-            .get("http://127.0.0.1:1/v1/me")
-            .send()
-            .await
-            .unwrap_err();
-
-        let rendered = ServiceError {
-            service_name: "Me",
-            kind: ServiceErrorKind::MiddlewareError(error),
-        }
-        .render();
+    async fn server_id_connection_failure_names_the_server() {
+        let url = Url::parse("http://127.0.0.1:1").unwrap();
+        let error = connect(&url).await.err().unwrap();
+        let rendered = error.downcast_ref::<ServiceError>().unwrap().render();
         assert!(
             rendered.contains("Cannot connect to")
                 && rendered.contains("http://127.0.0.1:1")
