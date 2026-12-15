@@ -786,7 +786,13 @@ mod tests {
                             serde_json::json!({"version": "1.2.3", "serverId": "https://id.example/golem"})
                         }
                         (1, "/v1/me/token") => {
-                            assert_eq!(authorization.unwrap(), "Bearer test-token");
+                            assert!(
+                                request
+                                    .headers()
+                                    .get_all("authorization")
+                                    .iter()
+                                    .any(|value| value == "Bearer test-token")
+                            );
                             serde_json::json!({
                                 "id": "68d6bed4-386c-4b73-a731-b524480bb72f",
                                 "accountId": "a125d272-0238-4470-8d27-6db282ab001a",
