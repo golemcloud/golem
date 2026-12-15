@@ -312,7 +312,7 @@ impl QuotaService for LazyQuotaService {
 /// Outcome sent through the waiter channel.
 #[derive(Debug)]
 enum WaiterOutcome {
-    Granted(Reservation),
+    Available(Option<(Instant, EnforcementAction)>),
     Insufficient {
         enforcement_action: EnforcementAction,
         estimated_wait_time: Option<Duration>,
@@ -324,7 +324,7 @@ struct WaiterReceiver {
     deadline: oneshot::Receiver<(Instant, EnforcementAction)>,
     estimated_wait_time: Arc<StdMutex<Option<Duration>>>,
     runtime: Handle,
-    refunds: Arc<StdMutex<Vec<Reservation>>>,
+    notified: bool,
     service: Weak<GrpcQuotaService>,
     entry: Weak<LeaseEntry>,
     key: ResourceKey,
@@ -353,10 +353,10 @@ impl WaiterReceiver {
 
 impl Drop for WaiterReceiver {
     fn drop(&mut self) {
-        // Closing first makes a racing send either fail or leave its grant here.
+        // A notification does not spend allocation. Wake queued survivors if
+        // this caller leaves before claiming it under the slot lock.
         self.rx.close();
-        if let Ok(WaiterOutcome::Granted(reservation)) = self.rx.try_recv() {
-            self.refunds.lock().unwrap().push(reservation);
+        if self.notified || matches!(self.rx.try_recv(), Ok(WaiterOutcome::Available(_))) {
             let service = self.service.clone();
             let entry = self.entry.clone();
             let key = self.key.clone();
@@ -469,36 +469,15 @@ struct LeaseEntry {
 
 struct LeaseInner {
     waiters: Vec<Waiter>,
-    refunds: Arc<StdMutex<Vec<Reservation>>>,
     lease: TrackedLease,
     next_demand: Option<Instant>,
     demand_task: Option<AbortOnDropHandle<()>>,
 }
 
 impl LeaseInner {
-    fn refund_unclaimed(&mut self) {
-        for reservation in self.refunds.lock().unwrap().drain(..) {
-            if let (
-                TrackedLease::Bounded(lease),
-                Reservation::Bounded {
-                    epoch,
-                    resource_definition_id,
-                    reserved,
-                    ..
-                },
-            ) = (&mut self.lease, reservation)
-                && lease.epoch == epoch
-                && lease.resource_definition_id == resource_definition_id
-            {
-                lease.remaining += reserved;
-            }
-        }
-    }
-
     // take the lease, replacing it with a lost lease. Should only be called immediately
     // before releasing the lease back to the shard manager.
     fn take_lease(&mut self) -> TrackedLease {
-        self.refund_unclaimed();
         std::mem::replace(&mut self.lease, TrackedLease::Lost)
     }
 }
@@ -706,7 +685,6 @@ impl GrpcQuotaService {
 
     fn process_waiters(&self, slot: &mut LeaseInner, key: &ResourceKey) {
         info!("processing quota waiters");
-        slot.refund_unclaimed();
         slot.waiters.retain(|w| !w.tx.is_closed());
         let now = Instant::now();
         for waiter in slot.waiters.extract_if(.., |w| {
@@ -738,12 +716,13 @@ impl GrpcQuotaService {
                 .min();
             self.schedule_demand(slot, key, deadline);
         }
-        let lease = match &mut slot.lease {
-            TrackedLease::Bounded(b) => b,
+        // Budget notifications in priority order without spending the lease.
+        // Only a caller that claims under the slot lock consumes allocation.
+        let mut lease = match &slot.lease {
+            TrackedLease::Bounded(b) => b.clone(),
             TrackedLease::Unlimited(_) => {
-                // drain waiters — unlimited means everyone succeeds.
                 for w in slot.waiters.drain(..) {
-                    let _ = w.tx.send(WaiterOutcome::Granted(Reservation::Unlimited));
+                    let _ = w.tx.send(WaiterOutcome::Available(None));
                 }
                 return;
             }
@@ -778,10 +757,12 @@ impl GrpcQuotaService {
             if let Some(tx) = waiter.deadline_tx.take() {
                 let _ = tx.send(deadline);
             }
-            if let Some(reservation) =
-                Self::try_grant(lease, key, waiter.amount, resource_definition_id)
-            {
-                if waiter.tx.send(WaiterOutcome::Granted(reservation)).is_err() {
+            if Self::try_grant(&mut lease, key, waiter.amount, resource_definition_id).is_some() {
+                if waiter
+                    .tx
+                    .send(WaiterOutcome::Available(Some(deadline)))
+                    .is_err()
+                {
                     lease.remaining += waiter.amount;
                 }
             } else {
@@ -931,7 +912,6 @@ impl GrpcQuotaService {
     /// can refund the unused allocation and re-grant one sized to the waiters.
     /// Called with the slot lock held; a no-op for non-bounded leases.
     async fn demand_renewal(&self, key: &ResourceKey, slot: &mut LeaseInner) {
-        slot.refund_unclaimed();
         let TrackedLease::Bounded(b) = &slot.lease else {
             return;
         };
@@ -1091,8 +1071,7 @@ impl GrpcQuotaService {
             let now = Utc::now();
             let (destinations, batch): (Vec<_>, Vec<_>) = locked
                 .into_iter()
-                .filter_map(|(key, mut slot)| {
-                    slot.refund_unclaimed();
+                .filter_map(|(key, slot)| {
                     let TrackedLease::Bounded(b) = &slot.lease else {
                         return None;
                     };
@@ -1314,7 +1293,6 @@ impl QuotaService for GrpcQuotaService {
                     interest: StdMutex::new(Arc::downgrade(&arc)),
                     inner: Mutex::new(LeaseInner {
                         waiters: Vec::new(),
-                        refunds: Arc::default(),
                         lease: TrackedLease::Lost,
                         next_demand: None,
                         demand_task: None,
@@ -1334,80 +1312,118 @@ impl QuotaService for GrpcQuotaService {
             .await
             .expect("try_reserve called without a prior acquire for this resource");
 
-        let mut slot = slot_mutex.inner.lock().await;
-
-        debug!(
-            "reserving {amount} for {}/{} ({:?})",
-            interest.environment_id, interest.resource_name, slot.lease
-        );
-
-        // Enqueue and let process_waiters try to serve immediately.
-        let (tx, rx) = oneshot::channel();
-        let (deadline_tx, deadline) = oneshot::channel();
+        let mut inline_deadline = None;
         let estimated_wait_time = Arc::new(StdMutex::new(None));
-        let mut receiver = WaiterReceiver {
-            rx,
-            deadline,
-            estimated_wait_time: estimated_wait_time.clone(),
-            runtime: Handle::current(),
-            refunds: slot.refunds.clone(),
-            service: self.weak_self.clone(),
-            entry: Arc::downgrade(&slot_mutex),
-            key: key.clone(),
-        };
-        slot.waiters.push(Waiter::from_interest(
-            amount,
-            interest,
-            tx,
-            deadline_tx,
-            estimated_wait_time,
-        ));
-        self.process_waiters(&mut slot, &key);
+        let mut slot = slot_mutex.inner.lock().await;
+        loop {
+            debug!(
+                "reserving {amount} for {}/{} ({:?})",
+                interest.environment_id, interest.resource_name, slot.lease
+            );
 
-        // If we're still waiting, notify the shard manager immediately so it
-        // can factor this executor's demand into allocation for other executors.
-        let pending = !receiver.rx.is_terminated() && receiver.rx.is_empty();
-        drop(slot);
-        if pending {
-            let service = self.weak_self.clone();
-            let key = key.clone();
-            // A started RPC must finish even if the caller's deadline elapses.
-            let mut demand = Box::pin(
-                async move {
-                    let Some(service) = service.upgrade() else {
-                        return;
-                    };
-                    let mut slot = tokio::select! {
+            // Enqueue and let process_waiters try to serve immediately.
+            let (tx, rx) = oneshot::channel();
+            let (deadline_tx, deadline) = oneshot::channel();
+            let mut receiver = WaiterReceiver {
+                rx,
+                deadline,
+                estimated_wait_time: estimated_wait_time.clone(),
+                runtime: Handle::current(),
+                notified: false,
+                service: self.weak_self.clone(),
+                entry: Arc::downgrade(&slot_mutex),
+                key: key.clone(),
+            };
+            let mut waiter = Waiter::from_interest(
+                amount,
+                interest,
+                tx,
+                deadline_tx,
+                estimated_wait_time.clone(),
+            );
+            waiter.inline_deadline = inline_deadline;
+            slot.waiters.push(waiter);
+            self.process_waiters(&mut slot, &key);
+
+            // If we're still waiting, notify the shard manager immediately so it
+            // can factor this executor's demand into allocation for other executors.
+            let pending = !receiver.rx.is_terminated() && receiver.rx.is_empty();
+            drop(slot);
+            if pending {
+                let service = self.weak_self.clone();
+                let key = key.clone();
+                let slot_mutex = slot_mutex.clone();
+                // A started RPC must finish even if the caller's deadline elapses.
+                let mut demand = Box::pin(
+                    async move {
+                        let Some(service) = service.upgrade() else {
+                            return;
+                        };
+                        let mut slot = tokio::select! {
+                            biased;
+                            _ = service.shutdown_token.cancelled() => return,
+                            slot = slot_mutex.inner.lock() => slot,
+                        };
+                        service.process_waiters(&mut slot, &key);
+                        if !slot.waiters.is_empty() && !service.shutdown_token.is_cancelled() {
+                            service.notify_demand(&key, &mut slot).await;
+                        }
+                    }
+                    .instrument(info_span!("quota_demand_renewal")),
+                );
+                if futures::poll!(&mut demand).is_pending() {
+                    tokio::spawn(demand);
+                }
+            }
+
+            debug!("awaiting waiter outcome");
+            match receiver.recv().await {
+                Ok(WaiterOutcome::Available(deadline)) => {
+                    receiver.notified = true;
+                    inline_deadline = inline_deadline.or(deadline);
+                    slot = tokio::select! {
                         biased;
-                        _ = service.shutdown_token.cancelled() => return,
                         slot = slot_mutex.inner.lock() => slot,
+                        _ = async {
+                            if let Some((at, _)) = inline_deadline {
+                                tokio::time::sleep_until(at).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            return ReserveResult::InsufficientAllocation {
+                                enforcement_action: inline_deadline.unwrap().1,
+                                estimated_wait_nanos: estimated_wait_time.lock().unwrap()
+                                    .map(|d| d.as_nanos() as u64),
+                            };
+                        }
                     };
-                    service.process_waiters(&mut slot, &key);
-                    if !slot.waiters.is_empty() && !service.shutdown_token.is_cancelled() {
-                        service.notify_demand(&key, &mut slot).await;
+                    // The notification can outlive its lease or allocation. Claim
+                    // from the current lease, then return without another await.
+                    let reservation = match &mut slot.lease {
+                        TrackedLease::Bounded(lease) => {
+                            Self::try_grant(lease, &key, amount, lease.resource_definition_id)
+                        }
+                        TrackedLease::Unlimited(_) => Some(Reservation::Unlimited),
+                        _ => None,
+                    };
+                    if let Some(reservation) = reservation {
+                        receiver.notified = false;
+                        interest.debit(amount);
+                        return ReserveResult::Ok(reservation);
                     }
                 }
-                .instrument(info_span!("quota_demand_renewal")),
-            );
-            if futures::poll!(&mut demand).is_pending() {
-                tokio::spawn(demand);
+                Ok(WaiterOutcome::Insufficient {
+                    enforcement_action,
+                    estimated_wait_time,
+                }) => {
+                    return ReserveResult::InsufficientAllocation {
+                        enforcement_action,
+                        estimated_wait_nanos: estimated_wait_time.map(|d| d.as_nanos() as u64),
+                    };
+                }
+                Err(e) => panic!("quota waiter channel dropped unexpectedly: {e}"),
             }
-        }
-
-        debug!("awaiting waiter outcome");
-        match receiver.recv().await {
-            Ok(WaiterOutcome::Granted(reservation)) => {
-                interest.debit(amount);
-                ReserveResult::Ok(reservation)
-            }
-            Ok(WaiterOutcome::Insufficient {
-                enforcement_action,
-                estimated_wait_time,
-            }) => ReserveResult::InsufficientAllocation {
-                enforcement_action,
-                estimated_wait_nanos: estimated_wait_time.map(|d| d.as_nanos() as u64),
-            },
-            Err(e) => panic!("quota waiter channel dropped unexpectedly: {e}"),
         }
     }
 
