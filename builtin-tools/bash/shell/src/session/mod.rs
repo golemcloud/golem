@@ -1093,22 +1093,32 @@ fn one_line(command: &str) -> String {
         .join(" ")
 }
 
-/// How many bytes a script may write ahead of its reader on one stream before its writes wait.
-#[cfg(target_arch = "wasm32")]
+/// How many bytes a script may write ahead of its reader on one stream before its writes wait,
+/// and the most bytes the session gives its output in one write: the host refuses a write past
+/// the limit of its queue.
 const LIVE_CAPACITY: usize = 64 << 10;
 
 /// What a [`LiveStream`] and its clones share with the reader that forwards their bytes.
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
 struct Live {
-    /// Bytes written and not yet taken by the reader.
+    /// Bytes written; the reader has taken the first `taken` of them.
     bytes: Vec<u8>,
+    taken: usize,
     /// Whether the reader has gone: writes then fail as writes to a closed pipe do.
     closed: bool,
-    /// Whether the script has ended: once `bytes` is empty, the reader stops.
+    /// Whether the script has ended: once no bytes wait, the reader stops.
     ended: bool,
     reader: Option<std::task::Waker>,
     writers: Vec<std::task::Waker>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Live {
+    /// How many bytes wait for the reader.
+    fn waiting(&self) -> usize {
+        self.bytes.len() - self.taken
+    }
 }
 
 /// One of a script's output streams, read as it is written (see [`forward`]). A writer that gets
@@ -1160,14 +1170,14 @@ impl LiveStream {
         }
         let mut count = bytes
             .len()
-            .min(LIVE_CAPACITY.saturating_sub(live.bytes.len()));
+            .min(LIVE_CAPACITY.saturating_sub(live.waiting()));
         if count == 0 {
             if let Some(waker) = waker {
                 live.writers.push(waker.clone());
                 return Poll::Pending;
             }
             let limit = brush_core::openfiles::MAX_SUBSTITUTION_BYTES;
-            count = bytes.len().min(limit.saturating_sub(live.bytes.len()));
+            count = bytes.len().min(limit.saturating_sub(live.waiting()));
             if count == 0 {
                 return Poll::Ready(Err(std::io::Error::other(format!(
                     "synchronous output over {} MiB is unsupported in bash-tool",
@@ -1214,20 +1224,42 @@ impl LiveStream {
         }
     }
 
-    /// The bytes written so far, `Some(empty)` when there are none yet, or `None` once the
-    /// script has ended and every byte was taken. With no bytes yet, `waker` is woken by the next
-    /// write or the end.
+    /// The next of the bytes written so far, at most [`LIVE_CAPACITY`] of them, `Some(empty)`
+    /// when there are none yet, or `None` once the script has ended and every byte was taken.
+    /// With no bytes yet, `waker` is woken by the next write or the end.
     fn take(&self, waker: &std::task::Waker) -> Option<Vec<u8>> {
         let mut live = self.lock();
-        if live.bytes.is_empty() {
+        if live.waiting() == 0 {
             if live.ended {
                 return None;
             }
             live.reader = Some(waker.clone());
             return Some(Vec::new());
         }
-        let bytes = std::mem::take(&mut live.bytes);
-        let writers = std::mem::take(&mut live.writers);
+        let start = live.taken;
+        let end = live.bytes.len().min(start + LIVE_CAPACITY);
+        let bytes = if end == live.bytes.len() {
+            live.taken = 0;
+            let mut bytes = std::mem::take(&mut live.bytes);
+            bytes.drain(..start);
+            bytes
+        } else {
+            let bytes = live.bytes[start..end].to_vec();
+            live.taken = end;
+            // Once the bytes taken are as many as the rest, moving the rest costs no more than
+            // taking them did.
+            if 2 * end >= live.bytes.len() {
+                live.bytes.drain(..end);
+                live.taken = 0;
+            }
+            bytes
+        };
+        // A writer waits for room, so it is woken once there is some.
+        let writers = if live.waiting() < LIVE_CAPACITY {
+            std::mem::take(&mut live.writers)
+        } else {
+            Vec::new()
+        };
         drop(live);
         for writer in writers {
             writer.wake();
@@ -1240,6 +1272,7 @@ impl LiveStream {
         let mut live = self.lock();
         live.closed = true;
         live.bytes = Vec::new();
+        live.taken = 0;
         let writers = std::mem::take(&mut live.writers);
         drop(live);
         for writer in writers {
@@ -1971,5 +2004,92 @@ mod end_of_run_tests {
                 ("stdout", "exit\n".to_owned(), true),
             ]
         );
+    }
+
+    /// A reader that keeps each stream, and refuses a write larger than a stream holds, as the
+    /// host refuses one past the limit of its queue.
+    #[derive(Default)]
+    struct Bounded {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    }
+
+    impl super::SessionOutput for Bounded {
+        async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+            keep(&mut self.stdout, bytes)
+        }
+        async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+            keep(&mut self.stderr, bytes)
+        }
+    }
+
+    fn keep(stream: &mut Vec<u8>, bytes: Vec<u8>) -> std::io::Result<()> {
+        if bytes.len() > super::LIVE_CAPACITY {
+            return Err(std::io::Error::other(format!(
+                "a write of {} bytes",
+                bytes.len()
+            )));
+        }
+        stream.extend(bytes);
+        Ok(())
+    }
+
+    /// Runs an interactive session on `input` to the end of the input, writing to a [`Bounded`]
+    /// reader. Returns the session's status, and its stdout after the first prompt and its stderr.
+    fn interact_bounded(input: &[u8]) -> (u8, Vec<u8>, Vec<u8>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+            let mut session = Session::new_interactive_with_execution_services(
+                crate::ExecutionServices::default(),
+            )
+            .await
+            .unwrap();
+            let session_input = super::SessionInput::default();
+            session_input.push(input);
+            session_input.end();
+            let mut output = Bounded::default();
+            let status = session
+                .interact(session_input, &super::AgentIdentity::default(), &mut output)
+                .await;
+            let first_prompt = output.stdout.windows(2).position(|pair| pair == b"$ ");
+            let stdout = output.stdout.split_off(first_prompt.map_or(0, |at| at + 2));
+            (status, stdout, output.stderr)
+        }))
+    }
+
+    /// A prompt whose expansion writes more than a stream holds still ends, as what it writes
+    /// reaches the reader while the prompt expands.
+    #[test]
+    fn a_prompt_that_writes_past_the_capacity_ends() {
+        let (status, _, stderr) = interact_bounded(b"PS1='$(yes | head -c 65537 >&2)'\nexit\n");
+        assert_eq!(status, 0);
+        let mut expected = b"y\n".repeat(32768);
+        expected.extend(b"yexit\n");
+        assert_eq!(stderr.len(), expected.len());
+        assert!(
+            stderr == expected,
+            "{:?}",
+            String::from_utf8_lossy(&stderr[65530..])
+        );
+    }
+
+    /// What a synchronous builtin writes past the capacity at once, and a prompt longer than the
+    /// capacity, reach a reader that refuses larger writes whole.
+    #[test]
+    fn output_past_the_capacity_reaches_a_reader_with_a_write_limit_whole() {
+        let (status, stdout, stderr) = interact_bounded(
+            b"PS1=\nx=A; for ((i=0;i<20;i++)); do x=$x$x; done\ndeclare -p x\nPS1=$x\nexit\n",
+        );
+        assert_eq!(
+            (status, String::from_utf8_lossy(&stderr).as_ref()),
+            (0, "exit\n")
+        );
+        let x = "A".repeat(1 << 20);
+        let expected = format!("declare -- x=\"{x}\"\n{x}");
+        assert_eq!(stdout.len(), expected.len());
+        assert!(stdout == expected.as_bytes());
     }
 }

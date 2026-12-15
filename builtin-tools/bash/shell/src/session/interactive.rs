@@ -8,7 +8,9 @@ use brush_core::{
     SourceInfo,
 };
 
-use super::{AgentIdentity, HUNG_UP, Session, SessionInput, SessionOutput, prompt, stateless};
+use super::{
+    AgentIdentity, HUNG_UP, LIVE_CAPACITY, Session, SessionInput, SessionOutput, prompt, stateless,
+};
 
 /// The most text one command may hold. A longer command is refused and none of it runs.
 const MAX_COMMAND_BYTES: usize = 1 << 20;
@@ -245,7 +247,12 @@ impl Session {
         if self.ended {
             return Some(status);
         }
-        let _ = output.stdout(prompt.into_bytes()).await;
+        // A prompt has no limit, but one write to the output has.
+        for piece in prompt.as_bytes().chunks(LIVE_CAPACITY) {
+            if output.stdout(piece.to_vec()).await.is_err() {
+                break;
+            }
+        }
         None
     }
 
