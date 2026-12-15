@@ -972,6 +972,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             &self.state.oplog,
             self.state.is_live(),
             self.entity_parent_start_index(),
+            self.log_invocation_anchor(),
             trace_context,
         )
         .await;
@@ -1180,6 +1181,9 @@ struct PrivateDurableWorkerState {
     attribution: attribution::InvocationAttribution,
     /// The execution state of each invocation of this Store; see [`execution_state`].
     invocations: execution_state::Invocations,
+    /// The callers of this Store's invocations, kept for their tasks that outlive them; see
+    /// [`outgoing_caller::InvocationCallers`].
+    invocation_callers: outgoing_caller::InvocationCallers,
     /// Store-local child positions under an entity seed.
     entity_logical_key_position: Option<OplogIndex>,
     rpc: Arc<dyn Rpc>,
@@ -1804,6 +1808,12 @@ impl PrivateDurableWorkerState {
         self.invocations.key(self.attribution.resolve())
     }
 
+    /// The invocation that owns what the running host code opens; see
+    /// [`execution_state::Invocations::owner_key`].
+    pub fn attributed_owner_key(&self) -> attribution::InvocationKey {
+        self.invocations.owner_key(self.attribution.resolve())
+    }
+
     /// Begins the invocation the invocation loop runs next.
     pub fn set_current_idempotency_key(
         &mut self,
@@ -1816,10 +1826,11 @@ impl PrivateDurableWorkerState {
         self.tail_work.end_invocation();
     }
 
-    /// Makes the open invocation `invocation_key` the one the invocation loop acts on; see
+    /// Makes the open invocation `invocation_key` the one the invocation loop acts on, and
+    /// returns whether the loop's entry holds its state; see
     /// [`execution_state::Invocations::focus`].
-    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) {
-        self.invocations.focus(invocation_key);
+    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) -> bool {
+        self.invocations.focus(invocation_key)
     }
 
     /// Makes the agent-level entry the one the invocation loop acts on; see
@@ -1839,12 +1850,16 @@ impl PrivateDurableWorkerState {
     }
 
     /// Forgets the export return signals of the invocations whose entries closed: their late work
-    /// reads the entry of the invocation the loop runs.
-    fn retain_open_export_returns(&self) {
+    /// reads the entry of the invocation the loop runs. Forgets the numbering of the closed
+    /// invocations whose tasks all exited.
+    fn retain_open_export_returns(&mut self) {
         let invocations = &self.invocations;
         self.attribution.retain_export_returned(|key| {
             key == invocations.loop_key() || invocations.is_open(key)
         });
+        let running = self.attribution.task_group_keys();
+        self.invocations
+            .retain_closed_numbering(|key| running.contains(&key));
     }
 
     /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.

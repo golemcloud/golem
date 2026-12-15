@@ -476,6 +476,19 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // The recorded output from the oplog: the output that the live stream
+    // shows, read page by page. It starts no work and reads no agent before.
+    CommandRow {
+        path: &["agent", "log"],
+        modes: &[only("read", InvocationGrant, C::ReadAgentOutput, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &["--page"],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // The automatic update of a sandbox fork is `agent : replay` (D12),
     // including a snapshot-assisted one. Its manual update stays refused.
     CommandRow {
@@ -560,8 +573,10 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     // `--html` writes a host file; the viewer flags serve or open it locally. An obfuscated export
     // first requests a page at index 1. If the retained start is later, the request expires
     // before `--from` is used. The export's data pages honor `--from`. It cannot use `--page`.
-    // The catalog's `read-agent-oplog` has no resource, so a page, an entry
-    // and a search need the same grant.
+    // A graph export (`--follow-rpc`) reads the whole root and, at each followed call, the callee
+    // invocation, which is more than one page, so MCP does not offer it; MCP clients follow calls
+    // with `invocation trace`. The catalog's
+    // `read-agent-oplog` has no resource, so a page, an entry and a search need the same grant.
     CommandRow {
         path: &["agent", "oplog"],
         modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
@@ -577,9 +592,13 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
             "keep_shape",
             "keep_error_text",
             "max_entry_bytes",
+            "follow_rpc",
+            "max_agents",
         ],
         cli_only_output_types: &[
             "agent.oplog-export-header",
+            "agent.oplog-export-agent",
+            "agent.oplog-export-link",
             "agent.oplog-export-entry",
             "agent.oplog-export-coverage",
         ],
@@ -731,6 +750,20 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // The operation reads the oplog of the agent that owns the invocation. Each step of the
+    // walk below it is a read of its own, in the oplog of one agent of the tree: an agent whose
+    // oplog the reader may not read shows as opaque instead of failing the command.
+    CommandRow {
+        path: &["invocation", "trace"],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[("max_nodes", 100)],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // ── exec ─────────────────────────────────────────────────────────────
     // Without `-c`, a session; with `-c`, the script's raw stdout and stderr,
     // and no JSON output type. Each command of a session, and a script, is a
@@ -815,6 +848,7 @@ mod test {
         &["invocation", "get"],
         &["invocation", "list"],
         &["invocation", "cancel"],
+        &["invocation", "trace"],
         &["ssh"],
         &["tool", "invoke"],
     ];

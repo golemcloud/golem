@@ -637,7 +637,7 @@ impl Oplog for TestOplog {
 #[test]
 async fn test_oplog_read_exact_includes_uncommitted_entries() {
     let oplog = TestOplog::default();
-    let entry = OplogEntry::interrupted();
+    let entry = OplogEntry::interrupted(None);
     let index = oplog.add(entry.clone()).await.unwrap();
 
     let entries = oplog.read_exact(index, 1).await.unwrap();
@@ -648,7 +648,7 @@ async fn test_oplog_read_exact_includes_uncommitted_entries() {
 #[test]
 async fn test_oplog_read_exact_rejects_incomplete_range() {
     let oplog = TestOplog::default();
-    let index = oplog.add(OplogEntry::interrupted()).await.unwrap();
+    let index = oplog.add(OplogEntry::interrupted(None)).await.unwrap();
 
     let result = std::panic::AssertUnwindSafe(oplog.read_exact(index, 2))
         .catch_unwind()
@@ -664,7 +664,7 @@ async fn test_oplog_read_exact_rejects_incomplete_range() {
 async fn test_oplog_read_exact_accepts_single_entry_at_max_index() {
     let oplog = TestOplog::default();
     let index = OplogIndex::from_u64(u64::MAX);
-    let entry = OplogEntry::interrupted();
+    let entry = OplogEntry::interrupted(None);
     oplog
         .state
         .lock()
@@ -2319,7 +2319,7 @@ async fn item_payloads_are_loaded_only_for_the_requested_batch() {
     }
     for _ in 0..2050 {
         oplog
-            .add(OplogEntry::interrupted())
+            .add(OplogEntry::interrupted(None))
             .await
             .expect("oplog write");
     }
@@ -2555,7 +2555,7 @@ async fn cursor_validation_point_reads_without_historical_event_cache() {
         .value;
     for _ in 0..2050 {
         oplog
-            .add(OplogEntry::interrupted())
+            .add(OplogEntry::interrupted(None))
             .await
             .expect("oplog write");
     }
@@ -6985,7 +6985,11 @@ async fn reverted_result_replay_preserves_foreign_handles_without_live_authority
             .into_inline_entry();
             oplog
                 .add_pair(
-                    OplogEntry::revert(cut.revert.unwrap(), ComponentRevision::INITIAL),
+                    OplogEntry::revert(
+                        cut.revert.unwrap(),
+                        ComponentRevision::INITIAL,
+                        Box::new(golem_common::model::caller::Caller::anonymous()),
+                    ),
                     Box::new(move |_| marker),
                 )
                 .await

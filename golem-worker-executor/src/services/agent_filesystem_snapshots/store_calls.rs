@@ -30,10 +30,11 @@ use super::registry::{JobRuns, JobTicket, Registry};
 use super::transitions::{self, CallKind};
 use crate::filesystem_snapshot::{
     AgentSnapshots, CallError, ChangeDetection, Failed, FilesystemSnapshotStore, ReadError,
-    RestoreFailure, RunSlots, SaveError, Slot, SnapshotInfo, SnapshotName, Withdrawal,
+    RestoreFailure, RunSlots, SaveError, SavedEntry, SavedListing, Slot, SnapshotInfo,
+    SnapshotName, Withdrawal,
 };
 use crate::metrics::filesystem_snapshots::{DeleteOperation, DeleteOutcome};
-use crate::services::agent_filesystem::{RestoreClass, RestoreError, RestoreTree};
+use crate::services::agent_filesystem::{RestoreClass, RestoreError, RestoreFile, RestoreTree};
 use crate::services::golem_config::{
     FilesystemSnapshotStoreConfig, FilesystemSnapshotUploadConfig,
 };
@@ -377,6 +378,11 @@ pub(super) struct StoreCalls {
     uploads: Arc<Semaphore>,
     /// The slots of the restores.
     restores: Arc<Semaphore>,
+    /// The slots of the management reads of one file from a filesystem snapshot. A read holds
+    /// its slot until its body ends or drops, and a read without a free slot does not wait.
+    snapshot_reads: Arc<Semaphore>,
+    /// How long the body of a read from a filesystem snapshot waits for its client to read on.
+    snapshot_read_idle_timeout: Duration,
     registry: Arc<Registry>,
     /// The tasks of the calls, and of the discards that follow a call whose caller stopped.
     jobs: TaskTracker,
@@ -412,6 +418,8 @@ impl StoreCalls {
             store,
             uploads: Arc::new(Semaphore::new(settings.max_concurrent_uploads().get())),
             restores: Arc::new(Semaphore::new(settings.max_concurrent_restores().get())),
+            snapshot_reads: Arc::new(Semaphore::new(settings.max_concurrent_restores().get())),
+            snapshot_read_idle_timeout: settings.snapshot_read_idle_timeout(),
             registry,
             jobs,
             shutdown,
@@ -821,23 +829,31 @@ impl StoreCalls {
         self.store.list(agent, &slots).await
     }
 
-    /// Gives the restore of the snapshot `name` of `agent`. Each run of it takes a slot of the
-    /// restores when the lifecycle calls it, and it does not count: it only reads.
+    /// Gives the restore of the snapshot `name` of `agent`. Each run of a restore of the tree
+    /// takes a slot of the restores when the lifecycle calls it, and it does not count: it only
+    /// reads. A restore of one file takes no slot of the restores: the read that calls it holds a
+    /// slot of the snapshot reads.
     pub(super) fn restore(
         &self,
         agent: &AgentSnapshots,
         name: &FilesystemSnapshotName,
     ) -> StoreRestore {
+        let shutdown = || {
+            or_shutdown(
+                std::future::pending().boxed().shared(),
+                self.shutdown.clone(),
+            )
+        };
         StoreRestore {
             store: Arc::clone(&self.store),
             agent: agent.clone(),
             name: name.clone(),
-            slots: self.slots(
-                &self.restores,
-                or_shutdown(
-                    std::future::pending().boxed().shared(),
-                    self.shutdown.clone(),
-                ),
+            snapshot_reads: Arc::clone(&self.snapshot_reads),
+            snapshot_read_idle_timeout: self.snapshot_read_idle_timeout,
+            slots: self.slots(&self.restores, shutdown(), None, Grant::Nothing),
+            file_slots: self.slots(
+                &Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+                shutdown(),
                 None,
                 Grant::Nothing,
             ),
@@ -976,7 +992,14 @@ pub(crate) struct StoreRestore {
     store: Arc<dyn FilesystemSnapshotStore>,
     agent: AgentSnapshots,
     name: FilesystemSnapshotName,
+    /// The slots of the reads of one file, as [`RestoreFile::try_read_slot`] takes them.
+    snapshot_reads: Arc<Semaphore>,
+    /// [`RestoreFile::read_idle_timeout`].
+    snapshot_read_idle_timeout: Duration,
+    /// The slots of the restores of the tree.
     slots: ServiceSlots,
+    /// The slots of the restores of one file, which never run out and end at the shutdown.
+    file_slots: ServiceSlots,
 }
 
 /// Whether a restore that failed with `failure` can succeed when the start runs again: `Failed`
@@ -997,6 +1020,44 @@ pub(crate) fn restore_class(failure: &RestoreFailure) -> RestoreClass {
             RestoreClass::DiskFull
         }
         RestoreFailure::Destination(_) => RestoreClass::Fixed,
+    }
+}
+
+impl RestoreFile for StoreRestore {
+    fn try_read_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.snapshot_reads).try_acquire_owned().ok()
+    }
+
+    fn read_idle_timeout(&self) -> Duration {
+        self.snapshot_read_idle_timeout
+    }
+
+    /// A call takes no slot of the restores, so it does not wait for the restores of starts.
+    async fn restore_file(&self, path: &Path, into: &Path) -> Result<SavedEntry, anyhow::Error> {
+        let name = super::store_name(&self.name)?;
+        self.store
+            .restore_file(&self.agent, &name, path, into, &self.file_slots)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!(
+                    "restore a file of the filesystem snapshot {}",
+                    self.name
+                ))
+            })
+    }
+
+    /// A call takes no slot of the restores, so it does not wait for the restores of starts.
+    async fn list_directory(&self, path: &Path) -> Result<SavedListing, anyhow::Error> {
+        let name = super::store_name(&self.name)?;
+        self.store
+            .list_directory(&self.agent, &name, path, &self.file_slots)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!(
+                    "list a directory of the filesystem snapshot {}",
+                    self.name
+                ))
+            })
     }
 }
 

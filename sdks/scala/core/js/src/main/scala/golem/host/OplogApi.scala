@@ -237,14 +237,16 @@ object OplogApi {
     timestamp: ContextApi.DateTime,
     invocationId: UUID,
     response: Option[TypedSchemaValue],
-    consumedFuel: Long
+    consumedFuel: Long,
+    awaitsSettlement: Boolean
   )
 
   final case class AgentInvocationFailedParameters(
     timestamp: ContextApi.DateTime,
     invocationId: UUID,
     error: String,
-    startIndex: OplogIndex
+    startIndex: OplogIndex,
+    awaitsSettlement: Boolean
   )
 
   final case class AgentInvocationSettledParameters(
@@ -400,32 +402,81 @@ object OplogApi {
 
   final case class LogParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[UUID],
     level: LogLevel,
     context: String,
     message: String,
     traceContext: Option[LogTraceContext]
   )
 
+  /** A plugin activation. The requester is who asked for it. */
   final case class ActivatePluginParameters(
     timestamp: ContextApi.DateTime,
-    plugin: PluginInstallationDescription
+    plugin: PluginInstallationDescription,
+    requester: PublicCaller
   )
 
+  /** A plugin deactivation. The requester is who asked for it. */
   final case class DeactivatePluginParameters(
     timestamp: ContextApi.DateTime,
-    plugin: PluginInstallationDescription
+    plugin: PluginInstallationDescription,
+    requester: PublicCaller
   )
 
+  /**
+   * A revert of the region from `start` to `end`. The requester is who asked
+   * for it.
+   */
   final case class RevertParameters(
     timestamp: ContextApi.DateTime,
     start: OplogIndex,
     end: OplogIndex,
-    restoredRevision: BigInt
+    restoredRevision: BigInt,
+    requester: PublicCaller
   )
 
+  /**
+   * An interrupt. The requester is who asked for it, and is empty for an
+   * internal interrupt.
+   */
+  final case class InterruptedParameters(
+    timestamp: ContextApi.DateTime,
+    requester: Option[PublicCaller]
+  )
+
+  /**
+   * A start that continues an interrupted invocation. The requester is who
+   * asked for it with a management resume, and is empty for a start that no
+   * resume asked for.
+   */
+  final case class ResumedParameters(
+    timestamp: ContextApi.DateTime,
+    requester: Option[PublicCaller]
+  )
+
+  /** An accepted simulated crash and who requested it. */
+  final case class SimulatedCrashParameters(
+    timestamp: ContextApi.DateTime,
+    requester: PublicCaller
+  )
+
+  /**
+   * An accepted management resume that continues no interrupted invocation, and
+   * who requested it.
+   */
+  final case class ResumeRequestedParameters(
+    timestamp: ContextApi.DateTime,
+    requester: PublicCaller
+  )
+
+  /**
+   * The cancellation of a pending invocation. The requester is who asked for
+   * it, and is empty for internal cleanup.
+   */
   final case class CancelPendingInvocationParameters(
     timestamp: ContextApi.DateTime,
-    invocationId: UUID
+    invocationId: UUID,
+    requester: Option[PublicCaller]
   )
 
   final case class BeginRemoteTransactionParameters(
@@ -487,8 +538,8 @@ object OplogApi {
     final case class RecoverySucceeded(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class Interrupted(ts: ContextApi.DateTime) extends OplogEntry {
-      def timestamp: ContextApi.DateTime = ts
+    final case class Interrupted(params: InterruptedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class Exited(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
@@ -535,8 +586,8 @@ object OplogApi {
     final case class Restart(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class Resumed(ts: ContextApi.DateTime) extends OplogEntry {
-      def timestamp: ContextApi.DateTime = ts
+    final case class Resumed(params: ResumedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class ActivatePlugin(params: ActivatePluginParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
@@ -576,6 +627,9 @@ object OplogApi {
     final case class SnapshotConfirmed(ts: ContextApi.DateTime, filesystemSnapshot: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class PeriodicSnapshotRejections(ts: ContextApi.DateTime, indexes: List[OplogIndex]) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class SecretStandInCreated(ts: ContextApi.DateTime, secret: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
@@ -603,6 +657,12 @@ object OplogApi {
       def timestamp: ContextApi.DateTime = ts
     }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class SimulatedCrash(params: SimulatedCrashParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class ResumeRequested(params: ResumeRequestedParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class Start(params: StartParameters) extends OplogEntry {
@@ -668,7 +728,8 @@ object OplogApi {
               timestamp = parseDateTime(p.timestamp),
               invocationId = JsUuid.toUuid(p.invocationId),
               error = p.error,
-              startIndex = BigInt(p.startIndex.toString)
+              startIndex = BigInt(p.startIndex.toString),
+              awaitsSettlement = p.awaitsSettlement
             )
           )
         case "agent-invocation-settled" =>
@@ -683,7 +744,7 @@ object OplogApi {
         case "suspend"            => Suspend(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "error"              => Error(parseErrorParameters(v.asInstanceOf[JsErrorParameters]))
         case "recovery-succeeded" => RecoverySucceeded(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
-        case "interrupted"        => Interrupted(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
+        case "interrupted"        => Interrupted(parseInterruptedParameters(v.asInstanceOf[JsInterruptedParameters]))
         case "exited"             => Exited(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "set-retry-policy"   =>
           SetRetryPolicy(parseSetRetryPolicyParameters(v.asInstanceOf[JsSetRetryPolicyParameters]))
@@ -708,7 +769,7 @@ object OplogApi {
         case "drop-resource"   => DropResource(parseDropResourceParameters(v.asInstanceOf[JsDropResourceParameters]))
         case "log"             => Log(parseLogParameters(v.asInstanceOf[JsLogParameters]))
         case "restart"         => Restart(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
-        case "resumed"         => Resumed(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
+        case "resumed"         => Resumed(parseResumedParameters(v.asInstanceOf[JsResumedParameters]))
         case "activate-plugin" =>
           ActivatePlugin(parseActivatePluginParameters(v.asInstanceOf[JsActivatePluginParameters]))
         case "deactivate-plugin" =>
@@ -741,6 +802,12 @@ object OplogApi {
         case "snapshot-confirmed" =>
           val sc = v.asInstanceOf[JsSnapshotConfirmedParameters]
           SnapshotConfirmed(ts = parseDateTime(sc.timestamp), filesystemSnapshot = sc.filesystemSnapshot)
+        case "periodic-snapshot-rejections" =>
+          val rejections = v.asInstanceOf[JsPeriodicSnapshotRejectionsParameters]
+          PeriodicSnapshotRejections(
+            parseDateTime(rejections.timestamp),
+            rejections.indexes.toList.map(i => BigInt(i.toString))
+          )
         case "secret-stand-in-created" =>
           val sc = v.asInstanceOf[JsSecretStandInCreatedParameters]
           SecretStandInCreated(ts = parseDateTime(sc.timestamp), secret = sc.secret)
@@ -783,6 +850,10 @@ object OplogApi {
               lastBatchStart = BigInt(cp.lastBatchStart.toString)
             )
           )
+        case "simulated-crash" =>
+          SimulatedCrash(parseSimulatedCrashParameters(v.asInstanceOf[JsSimulatedCrashParameters]))
+        case "resume-requested" =>
+          ResumeRequested(parseResumeRequestedParameters(v.asInstanceOf[JsResumeRequestedParameters]))
         case other =>
           throw new IllegalArgumentException(s"Unknown oplog entry tag: $other")
       }
@@ -994,8 +1065,9 @@ object OplogApi {
   private def parseAgentInvocationStartedParameters(
     raw: JsAgentInvocationStartedParameters
   ): AgentInvocationStartedParameters = {
-    val inv       = raw.invocation
-    val walletPin = parseWalletPin(raw.walletPin)
+    val inv          = raw.invocation
+    val walletPin    = parseWalletPin(raw.walletPin)
+    val invocationId = Some(JsUuid.toUuid(raw.invocationId))
     inv.tag match {
       case "agent-method-invocation" | "exported-function" =>
         val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsAgentMethodInvocationParameters]
@@ -1007,7 +1079,7 @@ object OplogApi {
             if (js.isUndefined(fi) || fi == null) Nil
             else List(typedFromJs(fi.asInstanceOf[JsTypedSchemaValue]))
           },
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
@@ -1020,7 +1092,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<agent-initialization>",
           request = Nil,
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
@@ -1033,7 +1105,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = p.toolName,
           request = List(typedFromJs(p.input)),
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
@@ -1046,7 +1118,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<save-snapshot>",
           request = Nil,
-          invocationId = None,
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
@@ -1059,7 +1131,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<load-snapshot>",
           request = Nil,
-          invocationId = None,
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
@@ -1072,7 +1144,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<process-oplog-entries>",
           request = Nil,
-          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
@@ -1084,7 +1156,7 @@ object OplogApi {
           timestamp = parseDateTime(raw.timestamp),
           functionName = s"<$other>",
           request = Nil,
-          invocationId = None,
+          invocationId = invocationId,
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
@@ -1108,7 +1180,8 @@ object OplogApi {
       timestamp = parseDateTime(raw.timestamp),
       invocationId = JsUuid.toUuid(raw.invocationId),
       response = response,
-      consumedFuel = BigInt(raw.consumedFuel.toString).toLong
+      consumedFuel = BigInt(raw.consumedFuel.toString).toLong,
+      awaitsSettlement = raw.awaitsSettlement
     )
   }
 
@@ -1278,6 +1351,7 @@ object OplogApi {
   private def parseLogParameters(raw: JsLogParameters): LogParameters =
     LogParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(JsUuid.toUuid),
       level = LogLevel.fromString(raw.level),
       context = raw.context,
       message = raw.message,
@@ -1287,13 +1361,15 @@ object OplogApi {
   private def parseActivatePluginParameters(raw: JsActivatePluginParameters): ActivatePluginParameters =
     ActivatePluginParameters(
       timestamp = parseDateTime(raw.timestamp),
-      plugin = parsePluginInstallationDescription(raw.plugin)
+      plugin = parsePluginInstallationDescription(raw.plugin),
+      requester = parsePublicCaller(raw.requester)
     )
 
   private def parseDeactivatePluginParameters(raw: JsDeactivatePluginParameters): DeactivatePluginParameters =
     DeactivatePluginParameters(
       timestamp = parseDateTime(raw.timestamp),
-      plugin = parsePluginInstallationDescription(raw.plugin)
+      plugin = parsePluginInstallationDescription(raw.plugin),
+      requester = parsePublicCaller(raw.requester)
     )
 
   private def parseRevertParameters(raw: JsRevertParameters): RevertParameters =
@@ -1301,7 +1377,32 @@ object OplogApi {
       timestamp = parseDateTime(raw.timestamp),
       start = BigInt(raw.droppedRegion.start.toString),
       end = BigInt(raw.droppedRegion.end.toString),
-      restoredRevision = BigInt(raw.restoredRevision.toString)
+      restoredRevision = BigInt(raw.restoredRevision.toString),
+      requester = parsePublicCaller(raw.requester)
+    )
+
+  private def parseInterruptedParameters(raw: JsInterruptedParameters): InterruptedParameters =
+    InterruptedParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = raw.requester.toOption.map(parsePublicCaller)
+    )
+
+  private def parseResumedParameters(raw: JsResumedParameters): ResumedParameters =
+    ResumedParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = raw.requester.toOption.map(parsePublicCaller)
+    )
+
+  private def parseSimulatedCrashParameters(raw: JsSimulatedCrashParameters): SimulatedCrashParameters =
+    SimulatedCrashParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = parsePublicCaller(raw.requester)
+    )
+
+  private def parseResumeRequestedParameters(raw: JsResumeRequestedParameters): ResumeRequestedParameters =
+    ResumeRequestedParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = parsePublicCaller(raw.requester)
     )
 
   private def parseCancelPendingInvocationParameters(
@@ -1309,7 +1410,8 @@ object OplogApi {
   ): CancelPendingInvocationParameters =
     CancelPendingInvocationParameters(
       timestamp = parseDateTime(raw.timestamp),
-      invocationId = JsUuid.toUuid(raw.invocationId)
+      invocationId = JsUuid.toUuid(raw.invocationId),
+      requester = raw.requester.toOption.map(parsePublicCaller)
     )
 
   private def parseBeginRemoteTransactionParameters(

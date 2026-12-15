@@ -292,10 +292,10 @@ A different name, such as `CounterAgent("other")`, addresses a different agent w
 
 ## Crash the agent
 
-Simulate a crash, then call the agent again without redeploying:
+Simulate a crash, then call the agent again without redeploying. The crash command asks for confirmation first; `--yes` answers it:
 
 ```shell copy
-golem agent simulate-crash 'CounterAgent("my-counter")'
+golem agent simulate-crash 'CounterAgent("my-counter")' --yes
 golem agent invoke 'CounterAgent("my-counter")' increment
 ```
 

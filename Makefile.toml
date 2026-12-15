@@ -1285,7 +1285,12 @@ dependencies = ["merge-openapi", "diff-openapi", "check-docs-openapi"]
 
 [tasks.unit-tests-and-checks]
 description = "Runs unit tests and source drift checks in one cargo-make invocation"
-dependencies = ["check-openapi", "check-docs-skills", "check-docs-metrics", "check-schema-conformance", "check-ai-contract", "check-builtin-artifacts", "check-wit", "test-javascript-tool-process-backend", "unit-tests"]
+dependencies = ["check-openapi", "check-docs-skills", "check-docs-metrics", "check-schema-conformance", "check-ai-contract", "check-builtin-artifacts", "check-wit", "test-javascript-tool-process-backend", "test-oplog-viewer", "unit-tests"]
+
+[tasks.test-oplog-viewer]
+description = "Tests the invocation trace model embedded in the HTML oplog viewer"
+command = "node"
+args = ["--test", "cli/golem-cli/tests/oplog_viewer.test.mjs"]
 
 [tasks.diff-openapi]
 description = "Checks if the generated openapi spec is the same as the one in the openapi directory"
@@ -3015,7 +3020,7 @@ elif equals ${component} bash
     build_task = set build-bash-tool
     wasm = set builtin-tools/bash.wasm
     artifact_id = set bash
-    exports_json = set "{\"tools\":[\"bash@0.3.2\"]}"
+    exports_json = set "{\"tools\":[\"bash@0.4.0\"]}"
     licenses = set builtin-tools/bash/LICENSE
     source_notice = set builtin-tools/bash/NOTICE
     sbom = set ""

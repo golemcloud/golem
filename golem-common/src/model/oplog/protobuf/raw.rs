@@ -730,7 +730,11 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 retrying_start_index: retrying_start_index.map(Into::into),
             }),
             OplogEntry::RecoverySucceeded { .. } => Entry::RecoverySucceeded(RawTimestampOnly {}),
-            OplogEntry::Interrupted { .. } => Entry::Interrupted(RawTimestampOnly {}),
+            OplogEntry::Interrupted { requester, .. } => {
+                Entry::Interrupted(golem_api_grpc::proto::golem::worker::RawInterruptedParameters {
+                    requester: requester.map(|requester| (*requester).into()),
+                })
+            }
             OplogEntry::Exited { .. } => Entry::Exited(RawTimestampOnly {}),
             OplogEntry::PendingAgentInvocation {
                 not_before,
@@ -844,6 +848,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             }),
             OplogEntry::Log {
                 parent_start_index,
+                invocation,
                 level,
                 context,
                 message,
@@ -856,22 +861,34 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 message,
                 parent_start_index: parent_start_index.map(|index| index.as_u64()),
                 trace_context: trace_context.map(Into::into),
+                invocation: invocation.map(|index| index.as_u64()),
             }),
             OplogEntry::Restart { .. } => Entry::Restart(RawTimestampOnly {}),
-            OplogEntry::Resumed { .. } => Entry::Resumed(RawTimestampOnly {}),
+            OplogEntry::Resumed { requester, .. } => {
+                Entry::Resumed(golem_api_grpc::proto::golem::worker::RawResumedParameters {
+                    requester: requester.map(|requester| (*requester).into()),
+                })
+            }
             OplogEntry::ActivatePlugin {
-                installation_id, ..
+                installation_id,
+                requester,
+                ..
             } => Entry::ActivatePlugin(RawActivatePluginParameters {
                 installation_id: Some(installation_id.into()),
+                requester: Some((*requester).into()),
             }),
             OplogEntry::DeactivatePlugin {
-                installation_id, ..
+                installation_id,
+                requester,
+                ..
             } => Entry::DeactivatePlugin(RawDeactivatePluginParameters {
                 installation_id: Some(installation_id.into()),
+                requester: Some((*requester).into()),
             }),
             OplogEntry::Revert {
                 dropped_region,
                 restored_revision,
+                requester,
                 ..
             } => Entry::Revert(RawRevertParameters {
                 dropped_region: Some(RawOplogRegion {
@@ -879,12 +896,26 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                     end: dropped_region.end.into(),
                 }),
                 restored_revision: restored_revision.into(),
+                requester: Some((*requester).into()),
             }),
-            OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
-                Entry::CancelPendingInvocation(RawCancelPendingInvocationParameters {
-                    invocation_id: Some(invocation_id.into()),
-                })
-            }
+            OplogEntry::SimulatedCrash { requester, .. } => Entry::SimulatedCrash(
+                golem_api_grpc::proto::golem::worker::RawSimulatedCrashParameters {
+                    requester: Some((*requester).into()),
+                },
+            ),
+            OplogEntry::ResumeRequested { requester, .. } => Entry::ResumeRequested(
+                golem_api_grpc::proto::golem::worker::RawResumeRequestedParameters {
+                    requester: Some((*requester).into()),
+                },
+            ),
+            OplogEntry::CancelPendingInvocation {
+                invocation_id,
+                requester,
+                ..
+            } => Entry::CancelPendingInvocation(RawCancelPendingInvocationParameters {
+                invocation_id: Some(invocation_id.into()),
+                requester: requester.map(|requester| (*requester).into()),
+            }),
             OplogEntry::BeginRemoteTransaction {
                 transaction_id,
                 original_begin_index,
@@ -938,6 +969,14 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             } => Entry::SnapshotConfirmed(RawSnapshotConfirmedParameters {
                 filesystem_snapshot: filesystem_snapshot.into(),
             }),
+            OplogEntry::PeriodicSnapshotRejections {
+                fingerprint, indexes, ..
+            } => Entry::PeriodicSnapshotRejections(
+                golem_api_grpc::proto::golem::worker::RawPeriodicSnapshotRejectionsParameters {
+                    fingerprint: Some(fingerprint.0.into()),
+                    indexes: indexes.into_iter().map(Into::into).collect(),
+                },
+            ),
             OplogEntry::SpanClosed {
                 resource_start_index,
                 span_finished,
@@ -1472,7 +1511,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(entry)
             }
             Entry::RecoverySucceeded(_) => Ok(OplogEntry::RecoverySucceeded { timestamp }),
-            Entry::Interrupted(_) => Ok(OplogEntry::Interrupted { timestamp }),
+            Entry::Interrupted(p) => Ok(OplogEntry::Interrupted {
+                timestamp,
+                requester: optional_requester(p.requester)?,
+            }),
             Entry::Exited(_) => Ok(OplogEntry::Exited { timestamp }),
             Entry::PendingAgentInvocation(p) => {
                 let invocation_id = p.invocation_id.ok_or("Missing invocation_id")?.into();
@@ -1619,6 +1661,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(OplogEntry::Log {
                     timestamp,
                     parent_start_index: p.parent_start_index.map(OplogIndex::from_u64),
+                    invocation: p.invocation.map(OplogIndex::from_u64),
                     level,
                     context: p.context,
                     message: p.message,
@@ -1626,7 +1669,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 })
             }
             Entry::Restart(_) => Ok(OplogEntry::Restart { timestamp }),
-            Entry::Resumed(_) => Ok(OplogEntry::Resumed { timestamp }),
+            Entry::Resumed(p) => Ok(OplogEntry::Resumed {
+                timestamp,
+                requester: optional_requester(p.requester)?,
+            }),
             Entry::ActivatePlugin(p) => {
                 let installation_id = p
                     .installation_id
@@ -1635,6 +1681,11 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(OplogEntry::ActivatePlugin {
                     timestamp,
                     installation_id,
+                    requester: Box::new(
+                        p.requester
+                            .ok_or("Missing activation requester")?
+                            .try_into()?,
+                    ),
                 })
             }
             Entry::DeactivatePlugin(p) => {
@@ -1645,6 +1696,11 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(OplogEntry::DeactivatePlugin {
                     timestamp,
                     installation_id,
+                    requester: Box::new(
+                        p.requester
+                            .ok_or("Missing deactivation requester")?
+                            .try_into()?,
+                    ),
                 })
             }
             Entry::Revert(p) => {
@@ -1656,13 +1712,27 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                         end: OplogIndex::from_u64(region.end),
                     },
                     restored_revision: p.restored_revision.try_into()?,
+                    requester: Box::new(p.requester.ok_or("Missing revert requester")?.try_into()?),
                 })
             }
+            Entry::SimulatedCrash(p) => Ok(OplogEntry::SimulatedCrash {
+                timestamp,
+                requester: Box::new(
+                    p.requester
+                        .ok_or("Missing simulated crash requester")?
+                        .try_into()?,
+                ),
+            }),
+            Entry::ResumeRequested(p) => Ok(OplogEntry::ResumeRequested {
+                timestamp,
+                requester: Box::new(p.requester.ok_or("Missing resume requester")?.try_into()?),
+            }),
             Entry::CancelPendingInvocation(p) => {
                 let invocation_id = p.invocation_id.ok_or("Missing invocation_id")?.into();
                 Ok(OplogEntry::CancelPendingInvocation {
                     timestamp,
                     invocation_id,
+                    requester: optional_requester(p.requester)?,
                 })
             }
             Entry::BeginRemoteTransaction(p) => {
@@ -1715,6 +1785,17 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 timestamp,
                 filesystem_snapshot: p.filesystem_snapshot.parse()?,
             }),
+            Entry::PeriodicSnapshotRejections(p) => {
+                let entry = OplogEntry::PeriodicSnapshotRejections {
+                    timestamp,
+                    fingerprint: crate::model::AgentFingerprint(
+                        p.fingerprint.ok_or("Missing fingerprint")?.into(),
+                    ),
+                    indexes: p.indexes.into_iter().map(OplogIndex::from_u64).collect(),
+                };
+                entry.check_well_formed()?;
+                Ok(entry)
+            }
             Entry::SpanClosed(p) => Ok(OplogEntry::SpanClosed {
                 timestamp,
                 entity_parent_start_index,
@@ -1998,4 +2079,13 @@ fn create_request_from_proto(
             .map(span_data_from_proto)
             .collect::<Result<Vec<_>, _>>()?,
     })
+}
+
+/// The optional requester of an entry that an internal effect writes without one.
+fn optional_requester(
+    requester: Option<golem_api_grpc::proto::golem::component::Caller>,
+) -> Result<Option<Box<crate::model::caller::Caller>>, String> {
+    requester
+        .map(|requester| requester.try_into().map(Box::new))
+        .transpose()
 }

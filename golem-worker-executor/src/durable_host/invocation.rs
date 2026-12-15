@@ -322,7 +322,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             let rejection_recorded = self
                 .oplog
                 .add_pair(
-                    OplogEntry::cancel_pending_invocation(*idempotency_key),
+                    OplogEntry::cancel_pending_invocation(*idempotency_key, None),
                     Box::new({
                         let error = error.clone();
                         let retry_policy_state = retry_policy_state.clone();
@@ -374,7 +374,9 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             TrapType::Interrupt(InterruptKind::EntityCancellation) => {
                 unreachable!("entity cancellation must settle at its invocation boundary")
             }
-            TrapType::Interrupt(InterruptKind::Interrupt(_)) => Some(OplogEntry::interrupted()),
+            TrapType::Interrupt(kind @ InterruptKind::Interrupt(_)) => Some(
+                OplogEntry::interrupted(self.worker.interrupt_requester(*kind)),
+            ),
             TrapType::Interrupt(InterruptKind::Suspend(_)) => Some(OplogEntry::suspend()),
             TrapType::Interrupt(
                 InterruptKind::Jump
@@ -385,7 +387,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             TrapType::Exit => Some(OplogEntry::exited()),
             TrapType::Error { .. } if rejection_persisted => None,
             TrapType::Error { .. } if rejection => {
-                failed_invocation.map(OplogEntry::cancel_pending_invocation)
+                failed_invocation.map(|key| OplogEntry::cancel_pending_invocation(key, None))
             }
             TrapType::Error {
                 error, retry_from, ..
@@ -621,9 +623,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// Makes the open invocation `invocation` the one the invocation loop acts on: the loop
     /// focuses an invocation in flight before it records its result, drains its background work
-    /// or ends its call.
-    pub fn focus_invocation(&mut self, invocation: attribution::InvocationKey) {
-        self.state.focus_invocation(invocation);
+    /// or ends its call. Returns whether the loop's entry holds the state of `invocation`: false
+    /// when `invocation` closed and a newer invocation began.
+    pub fn focus_invocation(&mut self, invocation: attribution::InvocationKey) -> bool {
+        self.state.focus_invocation(invocation)
     }
 
     /// Makes the agent-level entry the one the invocation loop acts on, before replay begins an
@@ -871,18 +874,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// Whether `invocation` still has an open custom durable invocation or ownership scope. A
-    /// record whose owner's entry is gone belongs to the invocation the loop runs.
+    /// record whose owner's entry is gone belongs to the invocation the loop runs, unless its
+    /// owner's tasks still run ([`execution_state::Invocations::owner_key`]).
     fn has_open_custom_durability_state(&self, invocation: attribution::InvocationKey) -> bool {
         let invocations = &self.state.invocations;
         self.state
             .active_custom_invocations
             .values()
-            .any(|active| invocations.key(Some(active.owner)) == invocation)
+            .any(|active| invocations.owner_key(Some(active.owner)) == invocation)
             || self
                 .state
                 .custom_invocation_scopes
                 .values()
-                .any(|scope| invocations.key(Some(scope.owner)) == invocation)
+                .any(|scope| invocations.owner_key(Some(scope.owner)) == invocation)
     }
 
     /// Closes the custom durable invocations and ownership scopes of `invocation`.
@@ -890,7 +894,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let invocations = &self.state.invocations;
         let mut resources = Vec::new();
         self.state.custom_invocation_scopes.retain(|_, scope| {
-            let owned = invocations.key(Some(scope.owner)) == invocation;
+            let owned = invocations.owner_key(Some(scope.owner)) == invocation;
             if owned {
                 resources.push(scope.resource_rep);
             }
@@ -898,7 +902,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         });
         self.state
             .active_custom_invocations
-            .retain(|_, active| invocations.key(Some(active.owner)) != invocation);
+            .retain(|_, active| invocations.owner_key(Some(active.owner)) != invocation);
         for resource_rep in resources {
             let _ = self
                 .table()
@@ -1258,6 +1262,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state
             .loop_invocation_state_mut()
             .authorize_by_operator(authorized);
+    }
+
+    pub(crate) fn set_loop_processor_config(
+        &mut self,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
+    ) {
+        self.state
+            .loop_invocation_state_mut()
+            .set_processor_config(config);
     }
 
     /// Whether the operator authorizes the host calls of the invocation the calling code is

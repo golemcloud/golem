@@ -748,6 +748,7 @@ fn decisions_round_trip_through_json_and_desert() {
         Decision::Deny(Denial::Forbidden {
             missing_grant: None,
         }),
+        Decision::Deny(Denial::SelfTarget),
     ];
 
     for decision in decisions {

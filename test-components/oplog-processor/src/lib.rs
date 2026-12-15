@@ -1,3 +1,4 @@
+use golem_rust::agentic::{Config, ConfigValueError};
 use golem_rust::bindings::golem::api::oplog::{
     AgentInvocation, OplogEntry, OplogIndex, PublicCaller, PublicOplogEntry, PublicPrincipal,
     enrich_oplog_entries,
@@ -9,10 +10,12 @@ use golem_rust::schema::wit::wire::AgentId;
 use golem_rust::secrets::GuestSecretHandle;
 use golem_rust::wasip3::http::{client, types};
 use golem_rust::wasip3::{wit_future, wit_stream};
-use golem_rust::{FromSchema, agent_client, decode_schema_value, encode_schema_graph};
+use golem_rust::{
+    ConfigSchema, FromSchema, Schema, agent_client, decode_schema_value, encode_schema_graph,
+};
 use uuid::Uuid;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 #[agent_client]
@@ -20,13 +23,9 @@ pub trait SecretHandleAgent {
     fn secret_handles(&self, additional: Vec<GuestSecretHandle>) -> Vec<GuestSecretHandle>;
 }
 
-async fn provider_handles(config: &[(String, String)]) -> Result<Vec<GuestSecretHandle>, String> {
+async fn provider_handles(providers: &str) -> Result<Vec<GuestSecretHandle>, String> {
     let mut handles = Vec::new();
-    for provider in config
-        .iter()
-        .filter(|(key, _)| key == "secret-provider")
-        .flat_map(|(_, providers)| providers.split(','))
-    {
+    for provider in providers.split(',') {
         let id = Uuid::parse_str(provider).map_err(|error| error.to_string())?;
         let client =
             SecretHandleAgentClient::get_by_id(&id.into()).map_err(|error| error.to_string())?;
@@ -39,8 +38,8 @@ async fn provider_handles(config: &[(String, String)]) -> Result<Vec<GuestSecret
     Ok(handles)
 }
 
-async fn probe_secrets(config: &[(String, String)]) -> Result<Vec<String>, String> {
-    let handles = provider_handles(config).await?;
+async fn probe_secrets(providers: &str) -> Result<Vec<String>, String> {
+    let handles = provider_handles(providers).await?;
     let expected = encode_schema_graph(
         &golem_rust::schema::try_into_schema_graph::<String>()
             .map_err(|error| error.to_string())?,
@@ -65,10 +64,10 @@ async fn probe_secrets(config: &[(String, String)]) -> Result<Vec<String>, Strin
 /// stand-in in an `x-api-key` header, as an operator-authorized processor invocation. Returns
 /// each status, or `egress-auth:<kind>` for an egress-auth refusal and `http:<error>` otherwise.
 async fn probe_egress(
-    config: &[(String, String)],
+    providers: &str,
     urls: &str,
 ) -> Result<Vec<Result<u16, String>>, String> {
-    let mut handle = provider_handles(config)
+    let mut handle = provider_handles(providers)
         .await?
         .into_iter()
         .next()
@@ -134,6 +133,8 @@ struct BatchCallback {
     caller: CallerRecord,
     secret_probe: Option<Result<Vec<String>, String>>,
     egress_probe: Option<Result<Vec<Result<u16, String>>, String>>,
+    settings: Option<Settings>,
+    initializer_config_denied: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -255,14 +256,48 @@ struct DurableEntryRecord {
 thread_local! {
     static CURRENT_INVOCATIONS: RefCell<HashMap<String, StartedInvocation>> =
         RefCell::new(HashMap::new());
+    static INITIALIZER_CONFIG_DENIED: Cell<bool> = const { Cell::new(false) };
 }
 
 struct OplogProcessorComponent;
 
+#[derive(ConfigSchema)]
+struct ProcessorConfig {
+    #[config_schema(rename = "callback-url")]
+    callback_url: Option<String>,
+    #[config_schema(rename = "secret-provider")]
+    secret_provider: Option<String>,
+    #[config_schema(rename = "egress-probe-url")]
+    egress_probe_url: Option<String>,
+    #[config_schema(default = r#"{"batchLimit":11,"labels":["rust-default"]}"#)]
+    settings: Option<Settings>,
+}
+
+#[derive(Schema, serde::Serialize)]
+struct Settings {
+    batch_limit: u32,
+    labels: Vec<String>,
+}
+
+#[ctor::ctor]
+fn probe_config_before_batch() {
+    if std::env::var_os("PROBE_PROCESSOR_CONFIG_ON_INIT").is_some() {
+        INITIALIZER_CONFIG_DENIED.set(matches!(
+            Config::<ProcessorConfig>::new().get(),
+            Err(ConfigValueError::PermissionDenied)
+        ));
+    }
+}
+
 impl OplogProcessorGuest for OplogProcessorComponent {
+    fn describe_installation_config()
+    -> golem_rust::oplog_processor::exports::golem::api::oplog_processor::InstallationConfigSchema
+    {
+        golem_rust::oplog_processor::installation_config_schema::<ProcessorConfig>()
+    }
+
     async fn process(
         account_info: golem_rust::oplog_processor::exports::golem::api::oplog_processor::AccountInfo,
-        config: Vec<(String, String)>,
         agent_id: AgentId,
         metadata: golem_rust::oplog_processor::host::AgentMetadata,
         first_entry_index: OplogIndex,
@@ -272,20 +307,18 @@ impl OplogProcessorGuest for OplogProcessorComponent {
             return Ok(());
         }
 
-        let callback_url = config
-            .iter()
-            .find(|(k, _)| k == "callback-url")
-            .map(|(_, v)| v.clone());
-        let egress_urls = config
-            .iter()
-            .find(|(key, _)| key == "egress-probe-url")
-            .map(|(_, urls)| urls.clone());
-        let (secret_probe, egress_probe) = match egress_urls {
-            Some(urls) => (None, Some(probe_egress(&config, &urls).await)),
-            None if config.iter().any(|(key, _)| key == "secret-provider") => {
-                (Some(probe_secrets(&config).await), None)
-            }
-            None => (None, None),
+        let ProcessorConfig {
+            callback_url,
+            secret_provider,
+            egress_probe_url,
+            settings,
+        } = Config::new()
+            .get()
+            .map_err(|error| format!("failed reading processor config: {error:?}"))?;
+        let (secret_probe, egress_probe) = match (secret_provider, egress_probe_url) {
+            (Some(providers), Some(urls)) => (None, Some(probe_egress(&providers, &urls).await)),
+            (Some(providers), None) => (Some(probe_secrets(&providers).await), None),
+            (None, _) => (None, None),
         };
 
         let account_id = Uuid::from_u64_pair(
@@ -429,6 +462,8 @@ impl OplogProcessorGuest for OplogProcessorComponent {
                 },
                 secret_probe,
                 egress_probe,
+                settings,
+                initializer_config_denied: INITIALIZER_CONFIG_DENIED.get(),
             };
             let json = serde_json::to_string(&batch).map_err(|err| err.to_string())?;
             send_http_post(&url, json.into_bytes()).await?;

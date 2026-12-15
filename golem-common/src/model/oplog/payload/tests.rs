@@ -1461,6 +1461,37 @@ fn agent_type_by_agent_id_host_payload_pair_roundtrips() {
 }
 
 #[test]
+fn rpc_resolution_host_payload_pair_roundtrips() {
+    use super::{
+        HostRequestGolemAgentGetAgentType, HostResponseGolemRpcResolvedAgentType,
+        RpcAgentTypeReference,
+    };
+    use crate::model::account::{AccountEmail, AccountId};
+    use crate::model::agent::RegisteredAgentTypeImplementer;
+    use crate::model::component::{ComponentId, ComponentRevision};
+
+    let reference = RpcAgentTypeReference {
+        agent_type_name: AgentTypeName("Counter".into()),
+        type_id: 13u32.try_into().unwrap(),
+        implemented_by: RegisteredAgentTypeImplementer {
+            component_id: ComponentId::new(),
+            component_revision: ComponentRevision::try_from(23u64).unwrap(),
+            component_name: "selected-provider".into(),
+            account_id: AccountId::new(),
+            account_email: AccountEmail::new("recorded@example.com"),
+        },
+    };
+    for result in [Ok(Some(reference)), Ok(None), Err("lookup failed".into())] {
+        assert_host_payload_pair_roundtrip::<host_functions::GolemRpcResolveAgentType>(
+            HostRequestGolemAgentGetAgentType {
+                agent_type_name: AgentTypeName("Counter".into()),
+            },
+            HostResponseGolemRpcResolvedAgentType { result },
+        );
+    }
+}
+
+#[test]
 fn p3_clock_host_payload_pairs_roundtrip() {
     assert_host_payload_pair_roundtrip::<host_functions::P3SystemClockNow>(
         HostRequestNoInput {},
@@ -3091,6 +3122,7 @@ fn durable_oplog_read_payload_pairs_roundtrip() {
             next_oplog_index: OplogIndex::from_u64(41),
             current_component_revision: revision,
             last_oplog_index: None,
+            fingerprint: None,
         },
     );
     assert_host_payload_pair_roundtrip::<host_functions::GolemApiSearchOplogNext>(
@@ -3106,6 +3138,7 @@ fn durable_oplog_read_payload_pairs_roundtrip() {
             next_oplog_index: OplogIndex::from_u64(99),
             current_component_revision: revision,
             last_oplog_index: Some(OplogIndex::from_u64(250)),
+            fingerprint: Some(crate::model::AgentFingerprint(uuid::Uuid::from_u128(250))),
         },
     );
     assert_host_payload_pair_roundtrip::<host_functions::GolemApiEnrichOplogEntries>(

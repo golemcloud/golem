@@ -579,6 +579,37 @@ fn component_metadata_response_pairs_declarations_with_optional_type_ids() {
 }
 
 #[test]
+fn component_metadata_dto_round_trips_processor_config_defaults() {
+    use crate::model::agent::AgentConfigSource;
+    use crate::schema::SchemaType;
+    use crate::schema::agent::AgentConfigDeclarationSchema;
+    use poem_openapi::types::{ParseFromJSON, ToJSON};
+
+    let declaration = OplogProcessorConfigDeclaration {
+        schema: SchemaGraph::empty(),
+        fields: vec![AgentConfigDeclarationSchema {
+            source: AgentConfigSource::Local,
+            path: vec!["limit".into()],
+            value_type: SchemaType::u32(),
+            default_value: Some(SchemaValue::U32(7)),
+        }],
+    };
+    let mut metadata = ComponentMetadata::default();
+    metadata.set_oplog_processor_config(declaration.clone());
+    let response = ComponentMetadataDto::from(metadata);
+    let json = response.to_json().unwrap();
+    assert_eq!(
+        json["oplogProcessorConfig"],
+        serde_json::to_value(&declaration).unwrap()
+    );
+    let decoded = ComponentMetadataDto::parse_from_json(Some(json)).unwrap();
+    assert_eq!(
+        ComponentMetadata::from(decoded).oplog_processor_config(),
+        Some(&declaration)
+    );
+}
+
+#[test]
 fn component_metadata_binary_roundtrip_preserves_tool_envelope() {
     let metadata = metadata_with_tool();
     let bytes = crate::serialization::serialize(&metadata).unwrap();

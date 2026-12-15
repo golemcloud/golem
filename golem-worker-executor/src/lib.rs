@@ -774,6 +774,8 @@ async fn create_worker_executor_impl<
                 let kv_metrics = kv.clone();
                 join_set
                     .spawn(async move { kv_metrics.run_metrics_loop("key_value_storage").await });
+                let kv_sweep = kv.clone();
+                join_set.spawn(async move { kv_sweep.run_expiry_sweep_loop().await });
                 let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(kv);
                 (None, key_value_storage)
             }
@@ -811,16 +813,20 @@ async fn create_worker_executor_impl<
                     .await
                     .map_err(|err| anyhow!(err))?;
                 let pool = storage.pool();
+                let sweep = storage.clone();
+                join_set.spawn(async move { sweep.run_expiry_sweep_loop().await });
                 let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(storage);
                 (Some(pool), key_value_storage)
             }
             KeyValueStorageConfig::MultiSqlite(multi_sqlite) => {
-                let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> =
-                    Arc::new(MultiSqliteKeyValueStorage::new(
-                        &multi_sqlite.root_dir,
-                        multi_sqlite.max_connections,
-                        multi_sqlite.foreign_keys,
-                    ));
+                let storage = Arc::new(MultiSqliteKeyValueStorage::new(
+                    &multi_sqlite.root_dir,
+                    multi_sqlite.max_connections,
+                    multi_sqlite.foreign_keys,
+                ));
+                let sweep = storage.clone();
+                join_set.spawn(async move { sweep.run_expiry_sweep_loop().await });
+                let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = storage;
                 (None, key_value_storage)
             }
         };
@@ -1038,12 +1044,15 @@ async fn create_worker_executor_impl<
         Some(oplog_archives) => {
             let primary = Arc::new(primary_oplog_service);
 
-            Arc::new(MultiLayerOplogService::new(
-                primary,
-                oplog_archives,
-                golem_config.oplog.entry_count_limit,
-                golem_config.oplog.max_operations_before_commit_ephemeral,
-            ))
+            Arc::new(
+                MultiLayerOplogService::new(
+                    primary,
+                    oplog_archives,
+                    golem_config.oplog.entry_count_limit,
+                    golem_config.oplog.max_operations_before_commit_ephemeral,
+                )
+                .with_retention_storage(key_value_storage.clone()),
+            )
         }
     };
 
@@ -1550,6 +1559,8 @@ async fn build_inner_key_value_storage(
                 .map_err(|err| anyhow!(err))?;
             let kv_metrics = kv.clone();
             join_set.spawn(async move { kv_metrics.run_metrics_loop(svc_name).await });
+            let kv_sweep = kv.clone();
+            join_set.spawn(async move { kv_sweep.run_expiry_sweep_loop().await });
             let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(kv);
             Ok((None, key_value_storage))
         }
@@ -1563,16 +1574,20 @@ async fn build_inner_key_value_storage(
                 .await
                 .map_err(|err| anyhow!(err))?;
             let pool = storage.pool();
+            let sweep = storage.clone();
+            join_set.spawn(async move { sweep.run_expiry_sweep_loop().await });
             let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(storage);
             Ok((Some(pool), key_value_storage))
         }
         KeyValueStorageInnerConfig::MultiSqlite(multi_sqlite) => {
-            let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> =
-                Arc::new(MultiSqliteKeyValueStorage::new(
-                    &multi_sqlite.root_dir,
-                    multi_sqlite.max_connections,
-                    multi_sqlite.foreign_keys,
-                ));
+            let storage = Arc::new(MultiSqliteKeyValueStorage::new(
+                &multi_sqlite.root_dir,
+                multi_sqlite.max_connections,
+                multi_sqlite.foreign_keys,
+            ));
+            let sweep = storage.clone();
+            join_set.spawn(async move { sweep.run_expiry_sweep_loop().await });
+            let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = storage;
             Ok((None, key_value_storage))
         }
     }

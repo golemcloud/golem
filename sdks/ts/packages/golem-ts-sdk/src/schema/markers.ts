@@ -218,6 +218,72 @@ export function isMarkerSchema(value: unknown): value is MarkerSchema<unknown, M
   );
 }
 
+/**
+ * The thunk of a lazy schema: the `getter` that a Zod v4 definition
+ * (`type: 'lazy'`), a Zod v3 definition (`typeName: 'ZodLazy'`) or a Valibot
+ * schema (`type: 'lazy'`) keeps. The walkers call the same thunk; a Valibot thunk
+ * ignores its input for a schema definition.
+ */
+function lazyGetter(value: object): ((input: unknown) => unknown) | undefined {
+  const node = value as { type?: unknown; typeName?: unknown; getter?: unknown };
+  if (typeof node.getter !== 'function') return undefined;
+  if (node.type !== 'lazy' && node.typeName !== 'ZodLazy') return undefined;
+  return node.getter as (input: unknown) => unknown;
+}
+
+/** The most nested lazy schemas that {@link containsMarker} follows on one path. */
+const MAX_LAZY_DEPTH = 64;
+
+/** The most lazy schema thunks that {@link containsMarker} calls in total. */
+const MAX_LAZY_CALLS = 100_000;
+
+/**
+ * Whether an SDK marker is reachable from `schema` through its own properties
+ * and the thunks of lazy schemas. It does not depend on the order in which a
+ * walker visits the fields. A recursive lazy factory can return a new schema at
+ * each level, so the scan calls a thunk again only from a shallower path, follows at most
+ * {@link MAX_LAZY_DEPTH} nested lazy schemas on one path, and calls at most
+ * {@link MAX_LAZY_CALLS} thunks in total. It still visits every other value, so
+ * only a marker that is reachable solely through a skipped thunk is not found.
+ */
+export function containsMarker(schema: unknown): boolean {
+  const depthSeen = new WeakMap<object, number>();
+  const calledAt = new WeakMap<object, number>();
+  const pending: [unknown, number][] = [[schema, 0]];
+  let calls = 0;
+  while (pending.length > 0) {
+    const [value, depth] = pending.pop()!;
+    if (value === null || typeof value !== 'object') continue;
+    const seenAt = depthSeen.get(value);
+    if (seenAt !== undefined && seenAt <= depth) continue;
+    depthSeen.set(value, depth);
+    if (isMarkerSchema(value)) return true;
+    const getter = lazyGetter(value);
+    if (
+      getter !== undefined &&
+      (calledAt.get(getter) ?? Infinity) > depth &&
+      depth < MAX_LAZY_DEPTH &&
+      calls < MAX_LAZY_CALLS
+    ) {
+      calledAt.set(getter, depth);
+      calls++;
+      try {
+        pending.push([getter(undefined), depth + 1]);
+      } catch {
+        // A throwing thunk holds no marker that the walker could compile.
+      }
+    }
+    for (const key of Object.keys(value)) {
+      try {
+        pending.push([(value as Record<string, unknown>)[key], depth]);
+      } catch {
+        // A throwing getter holds no marker that the walker could compile.
+      }
+    }
+  }
+  return false;
+}
+
 // ============================================================
 // Marker construction helpers
 // ============================================================

@@ -24,7 +24,7 @@ use crate::model::agent_secret::CanonicalAgentSecretPath;
 use crate::model::component::{ComponentId, ComponentName, ComponentRevision};
 use crate::model::component_metadata::{
     AgentMethodStreamMetadata, ComponentMetadata, ComponentMetadataInnerData, LinearMemory,
-    ProducerField, Producers, VersionedName,
+    OplogProcessorConfigDeclaration, ProducerField, Producers, VersionedName,
 };
 use crate::model::deployment::DeploymentRevision;
 use crate::model::tool::{
@@ -134,6 +134,22 @@ impl TryFrom<golem_api_grpc::proto::golem::component::ComponentMetadata>
             .unwrap_or_default();
         Ok(Self {
             known_exports,
+            oplog_processor_config: value
+                .oplog_processor_config
+                .map(|config| {
+                    Ok::<_, String>(OplogProcessorConfigDeclaration {
+                        schema: config
+                            .schema
+                            .ok_or("missing processor config schema")?
+                            .try_into()?,
+                        fields: config
+                            .fields
+                            .into_iter()
+                            .map(TryInto::try_into)
+                            .collect::<Result<_, _>>()?,
+                    })
+                })
+                .transpose()?,
             producers: value
                 .producers
                 .into_iter()
@@ -249,6 +265,12 @@ impl TryFrom<ComponentMetadataInnerData>
     fn try_from(value: ComponentMetadataInnerData) -> Result<Self, Self::Error> {
         Ok(Self {
             known_exports: Some(value.known_exports.into()),
+            oplog_processor_config: value.oplog_processor_config.map(|config| {
+                golem_api_grpc::proto::golem::component::OplogProcessorConfigDeclaration {
+                    schema: Some(config.schema.into()),
+                    fields: config.fields.into_iter().map(Into::into).collect(),
+                }
+            }),
             producers: value
                 .producers
                 .into_iter()

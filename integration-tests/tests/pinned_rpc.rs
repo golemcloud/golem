@@ -47,7 +47,7 @@ async fn dependencies() -> EnvBasedTestDependencies {
     );
     EnvBasedTestDependencies::new(EnvBasedTestDependenciesConfig {
         worker_executor_cluster_size: 2,
-        db_type: DbType::Sqlite,
+        db_type: DbType::Postgres,
         ..EnvBasedTestDependenciesConfig::new()
     })
     .await

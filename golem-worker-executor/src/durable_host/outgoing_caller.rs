@@ -15,7 +15,68 @@
 //! The caller of every call that an agent or tool makes: the agents it calls, the agents it
 //! creates, schedules and forks, and the tools it calls.
 
+use super::InvocationKey;
+use super::execution_state::Invocations;
 use golem_common::model::caller::{Caller, Principal, ToolPrincipal};
+use std::collections::HashMap;
+
+/// The callers of the invocations of one Store, kept from the start of each invocation's call
+/// while the invocation is open or one of its tasks still lives. A task that waits on in-guest
+/// state belongs to the invocation that started it, also after that invocation settled (1.2
+/// Rules 8 and 18), so it keeps that invocation's caller (5.2 Rule 9).
+#[derive(Default)]
+pub(in crate::durable_host) struct InvocationCallers(HashMap<InvocationKey, Caller>);
+
+impl InvocationCallers {
+    /// Keeps `caller` for the invocation `key`, and forgets the callers of the other invocations
+    /// that `needed` rejects: closed invocations none of whose tasks lives.
+    pub(in crate::durable_host) fn keep(
+        &mut self,
+        key: InvocationKey,
+        caller: &Caller,
+        needed: impl Fn(InvocationKey) -> bool,
+    ) {
+        self.0.retain(|kept, _| *kept != key && needed(*kept));
+        if key != InvocationKey::AgentLevel {
+            self.0.insert(key, caller.clone());
+        }
+    }
+}
+
+/// An open invocation that has no caller: the executor never installed one.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::durable_host) struct MissingCaller(pub InvocationKey);
+
+/// The caller of the code that runs now (5.2 Rules 9 and 12; 1.2 Rules 8 and 18), from the
+/// invocation that the code is attributed to (`attributed`), or, for code that no guest task or
+/// store task runs, the invocation that the loop runs:
+///
+/// - the code of an open invocation has that invocation's caller;
+/// - a task of an invocation that settled still belongs to that invocation, and has the caller
+///   that the invocation was called with;
+/// - code that no invocation started (agent-level work, and the loop's own work between
+///   invocations) is the agent itself in both roles.
+///
+/// It never answers with the caller of another invocation that runs at the same time.
+pub(in crate::durable_host) fn running_code_caller(
+    invocations: &Invocations,
+    callers: &InvocationCallers,
+    attributed: Option<InvocationKey>,
+    agent: impl FnOnce() -> Principal,
+) -> Result<Caller, MissingCaller> {
+    let key = attributed.unwrap_or_else(|| invocations.loop_key());
+    if invocations.is_open(key) {
+        return invocations
+            .get(Some(key))
+            .caller
+            .clone()
+            .ok_or(MissingCaller(key));
+    }
+    let settled = attributed
+        .filter(|key| *key != InvocationKey::AgentLevel)
+        .and_then(|key| callers.0.get(&key));
+    Ok(settled.cloned().unwrap_or_else(|| Caller::entry(agent())))
+}
 
 /// How the code of one Store appears to the agents and tools that it calls.
 #[derive(Clone, Debug)]

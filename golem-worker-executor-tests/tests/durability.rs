@@ -2539,6 +2539,7 @@ async fn oplog_returns_host_call_entries_larger_than_the_page_entry_limit(
             claims: ClaimVisibility::Hidden.to_protobuf(),
             to_oplog_index: None,
             scan_allowance: None,
+            expected_fingerprint: None,
         })
         .await?
         .into_inner();
@@ -2713,17 +2714,20 @@ async fn snapshot_load_restores_without_initialization_and_replays_only_the_suff
     );
     let oplog_before_recovery = executor.oplog_max_index(&worker_id).await?;
 
-    // Recovery loads the snapshot and replays the suffix without writing to the oplog.
+    // Only the management resume writes; snapshot loading and suffix replay write nothing.
     let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
     executor.resume(&worker_id, false).await?;
     executor
         .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
-    assert_eq!(
-        executor.oplog_max_index(&worker_id).await?,
-        oplog_before_recovery,
-        "snapshot loading and suffix replay must not write to the oplog"
+    let recovery_entries = executor
+        .get_oplog(&worker_id, oplog_before_recovery.next())
+        .await?;
+    assert!(
+        matches!(recovery_entries.as_slice(), [entry]
+            if matches!(entry.entry, PublicOplogEntry::ResumeRequested(_))),
+        "only the management resume may write to the oplog: {recovery_entries:#?}"
     );
 
     // The restored agent ran no constructor and loaded the snapshot once.
@@ -2862,7 +2866,7 @@ async fn snapshot_load_rejects_and_falls_back(
     };
     let oplog_before_recovery = executor.oplog_max_index(&worker_id).await?;
 
-    // The restart rejects only the latest snapshot and loads the older one, without writing.
+    // The restart rejects only the latest snapshot and loads the older one.
     let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
     executor.resume(&worker_id, false).await?;
@@ -2889,10 +2893,30 @@ async fn snapshot_load_rejects_and_falls_back(
     executor
         .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
-    assert_eq!(
-        executor.oplog_max_index(&worker_id).await?,
-        oplog_before_recovery,
-        "{mode}: the rejected snapshot and the replay after the older one must not write to the oplog"
+    // The persisted idle status can predate preparation. Wait for its rejection commit instead.
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the rejection of the latest snapshot",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    entry.oplog_index > oplog_before_recovery
+                        && matches!(entry.entry, PublicOplogEntry::PeriodicSnapshotRejections(_))
+                })
+            },
+        )
+        .await?;
+    let recovery_entries: Vec<_> = oplog
+        .into_iter()
+        .filter(|entry| entry.oplog_index > oplog_before_recovery)
+        .map(|entry| entry.entry)
+        .collect();
+    assert!(
+        matches!(recovery_entries.as_slice(),
+            [PublicOplogEntry::ResumeRequested(_), PublicOplogEntry::PeriodicSnapshotRejections(params)]
+                if params.indexes == [newest]),
+        "{mode}: only the management resume and the rejected latest snapshot may write to the oplog: {recovery_entries:#?}"
     );
 
     // The older snapshot and the replay after it restore the state.
@@ -3341,6 +3365,117 @@ async fn ts_default_json_snapshot_recovery(
         constructor_parameter_echo,
     )
     .await
+}
+
+#[test]
+#[tracing::instrument]
+async fn ts_default_json_snapshot_recovery_restores_a_principal_ref(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("constructor_parameter_echo")] constructor_parameter_echo: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+
+    let component = executor
+        .component_dep(&context.default_environment_id, constructor_parameter_echo)
+        .store()
+        .await?;
+    let agent_id = agent_key!("CreatorSnapshotAgent", "ts-principal-ref");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let creator = callers::user("https://login.example/", "Subject-1");
+
+    executor
+        .invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            creator.clone(),
+            "claim",
+            data_value!(),
+        )
+        .await?;
+    let creator_matches_before_restart = executor
+        .invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            creator.clone(),
+            "isCreator",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<bool>()?;
+    assert!(
+        creator_matches_before_restart,
+        "the claim stores the PrincipalRef of its caller"
+    );
+
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let last_snapshot_state = oplog
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Snapshot(params) => match &params.data {
+                PublicSnapshotData::Json(json_data) => json_data.data.get("state").cloned(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("a JSON snapshot follows the claim");
+    assert_eq!(
+        last_snapshot_state,
+        serde_json::json!({
+            "creator": { "issuer": "https://login.example/", "subject": "Subject-1" }
+        }),
+        "the default snapshot saves the PrincipalRef as the issuer and subject record"
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+
+    let creator_matches = executor
+        .invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            creator,
+            "isCreator",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<bool>()?;
+    assert_snapshot_recovery_loaded(&mut events).await;
+    assert!(
+        creator_matches,
+        "the restored PrincipalRef equals the PrincipalRef of the same caller"
+    );
+
+    for other in [
+        callers::user("https://login.example", "Subject-1"),
+        callers::user("https://login.example/", "subject-1"),
+    ] {
+        let other_matches = executor
+            .invoke_and_await_agent_as_caller(
+                &component,
+                &agent_id,
+                other,
+                "isCreator",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<bool>()?;
+        assert!(
+            !other_matches,
+            "the restored PrincipalRef differs from a caller with another issuer or subject"
+        );
+    }
+
+    executor.check_oplog_is_queryable(&worker_id).await?;
+
+    drop(executor);
+    Ok(())
 }
 
 #[test]
