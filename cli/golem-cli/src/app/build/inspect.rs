@@ -259,6 +259,9 @@ fn inspect_stage(
                 go_component,
                 ctx.application().component_build_root(component_name),
             )? {
+                action.requirements.insert(BuildRequirement::Preparation {
+                    preparation: preparation.clone(),
+                });
                 let (directory, inputs, outputs) = match &preparation {
                     CommonDependencies::Npm(root) => (
                         root,

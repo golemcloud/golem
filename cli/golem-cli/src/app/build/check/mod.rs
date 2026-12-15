@@ -235,10 +235,7 @@ fn plan_manifest_schema_reference_fix_steps(
     ctx: &BuildContext<'_>,
 ) -> anyhow::Result<Vec<DependencyFixStep>> {
     let root = ctx.application().app_root_dir();
-    let common_dir = fs::absolute_lexical_path_from_base_dir(
-        &crate::model::app::Application::on_demand_common_dir(),
-        root,
-    );
+    let common_dir = ctx.application().absolute_on_demand_common_dir();
     ctx.application()
         .all_sources()
         .iter()

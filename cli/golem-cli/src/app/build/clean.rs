@@ -15,13 +15,13 @@
 use crate::app::context::BuildContext;
 use crate::fs;
 use crate::log::{LogIndent, log_action};
-use crate::model::app::{Application, CleanMode};
+use crate::model::app::CleanMode;
 use golem_common::model::component::ComponentName;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 pub fn clean_app(ctx: &BuildContext<'_>, mode: CleanMode) -> anyhow::Result<()> {
-    let operation_lock = Application::operation_lock_path(ctx.application().app_root_dir());
+    let operation_lock = ctx.application().operation_lock_path();
     let validate = |path: &std::path::Path| -> anyhow::Result<()> {
         let path = fs::absolute_lexical_path_from_base_dir(path, ctx.application().app_root_dir());
         anyhow::ensure!(
@@ -108,12 +108,10 @@ pub fn clean_app(ctx: &BuildContext<'_>, mode: CleanMode) -> anyhow::Result<()> 
             log_action("Cleaning", "application build dir");
             let _indent = LogIndent::new();
 
-            let temp = ctx
-                .application()
-                .app_root_dir()
-                .join(ctx.application().temp_dir());
+            let temp = ctx.application().absolute_temp_dir();
             if temp.try_exists()? {
-                // Waiters must keep using the same lock file across clean operations.
+                // Keep the lock file in place. Deleting it could let another operation
+                // lock a replacement while this operation still holds the original.
                 for entry in std::fs::read_dir(&temp)? {
                     let entry = entry?;
                     if entry.path() != operation_lock {

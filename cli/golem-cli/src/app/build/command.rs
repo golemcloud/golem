@@ -14,14 +14,14 @@
 
 use crate::app::build::go_inputs;
 use crate::app::build::go_toolchain::{GoToolchain, ensure_go_toolchain};
-use crate::app::build::plan::CommonDependencies;
+use crate::app::build::plan::{BuildRequirement, CommonDependencies};
 use crate::app::build::task_result_marker::{
     GenerateQuickJSCrateCommandMarkerHash, GenerateQuickJSDTSCommandMarkerHash,
     GoModDepsMarkerHash, InjectToPrebuiltQuickJsCommandMarkerHash, MoonSyncDepsMarkerHash,
     NpmInstallDepsMarkerHash, PreinitializeJsCommandMarkerHash, ResolvedExternalCommandMarkerHash,
     TaskResultMarker,
 };
-use crate::app::context::{ApplicationContext, BuildContext};
+use crate::app::context::BuildContext;
 use crate::app::error::CustomCommandError;
 use crate::fs;
 use crate::log::{LogColorize, LogIndent, log_action, log_skipping_up_to_date, log_warn_action};
@@ -34,6 +34,7 @@ use crate::process::{CommandExt, normalized_program_name, resolve_command_for_ex
 use anyhow::{Context as AnyhowContext, anyhow};
 use camino::Utf8Path;
 use golem_common::model::component::ComponentName;
+use std::collections::BTreeSet;
 use std::path::Path;
 use tokio::process::Command;
 use wasm_rquickjs::{EmbeddingMode, JsModuleSpec};
@@ -42,7 +43,7 @@ pub async fn execute_build_command(
     ctx: &BuildContext<'_>,
     component_name: &ComponentName,
     command: &app_raw::BuildCommand,
-    preparations: &[CommonDependencies],
+    requirements: &BTreeSet<BuildRequirement>,
 ) -> anyhow::Result<()> {
     let component = ctx.application().component(component_name);
     let base_build_dir = component.component_dir().to_path_buf();
@@ -54,7 +55,7 @@ pub async fn execute_build_command(
                 &base_build_dir,
                 external_command,
                 go_component,
-                Some(preparations),
+                Some(requirements),
                 ctx.application().component_build_root(component_name),
                 None,
             )
@@ -267,11 +268,10 @@ async fn execute_custom_command_step(
     build_root: &Path,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
-    let operation = ApplicationContext::lock_application_for_writes(
-        ctx.application().app_root_dir(),
-        cancellation,
-    )
-    .await?;
+    let operation = ctx
+        .application_context()
+        .lock_application_for_writes(cancellation)
+        .await?;
     execute_external_command(
         ctx,
         base_command_dir,
@@ -393,7 +393,7 @@ async fn execute_external_command(
     base_command_dir: &Path,
     command: &app_raw::ExternalCommand,
     go_component: bool,
-    preparations: Option<&[CommonDependencies]>,
+    requirements: Option<&BTreeSet<BuildRequirement>>,
     build_root: &Path,
     mut custom_operation: Option<std::fs::File>,
 ) -> anyhow::Result<()> {
@@ -410,13 +410,16 @@ async fn execute_external_command(
     let program = command_tokens.first().context("Empty command!")?;
     let preparation = common_dependencies_for_tool(program, &build_dir, go_component, build_root)?;
     if let Some(preparation) = &preparation {
-        if let Some(checked) = preparations {
+        if let Some(checked) = requirements {
             anyhow::ensure!(
-                checked.contains(preparation),
+                checked.iter().any(|requirement| matches!(
+                    requirement,
+                    BuildRequirement::Preparation { preparation: candidate } if candidate == preparation
+                )),
                 "Build command requires unchecked dependency preparation {preparation:?}"
             );
         }
-        if preparations.is_none() {
+        if requirements.is_none() {
             super::inspect::check_requirement(
                 &super::plan::BuildRequirement::Preparation {
                     preparation: preparation.clone(),

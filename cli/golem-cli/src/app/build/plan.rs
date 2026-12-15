@@ -237,6 +237,19 @@ pub struct BuildStage {
     pub actions: Vec<BuildAction>,
 }
 
+impl BuildStage {
+    pub(super) fn commands(
+        &self,
+    ) -> impl Iterator<Item = (&BuildCommand, &BTreeSet<BuildRequirement>)> {
+        self.actions
+            .iter()
+            .filter_map(|action| match &action.operation {
+                BuildOperation::Command(command) => Some((command, &action.requirements)),
+                _ => None,
+            })
+    }
+}
+
 /// A known candidate scope selected by a component or one of its future exports.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -553,7 +566,7 @@ impl BuildPlan {
         );
         let mut actions = additional_actions
             .checked_add(self.bridges.len())
-            .and_then(|actions| actions.checked_add(self.preparations.entries.len()))
+            .and_then(|actions| actions.checked_add(self.preparations.action_count()))
             .ok_or_else(|| anyhow::anyhow!("Build plan action limit exceeded"))?;
         ensure!(
             actions <= self.limits.actions,

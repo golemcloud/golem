@@ -13,26 +13,15 @@
 // limitations under the License.
 
 use crate::app::build::command::execute_build_command;
-use crate::app::build::plan::{BuildOperation, BuildStage};
+use crate::app::build::plan::BuildStage;
 use crate::app::context::BuildContext;
 use crate::log::{LogColorize, LogIndent, log_action, log_warn_action};
 
-pub async fn build_components(ctx: &BuildContext<'_>, stage: &BuildStage) -> anyhow::Result<()> {
+pub async fn build_component(ctx: &BuildContext<'_>, stage: &BuildStage) -> anyhow::Result<()> {
     let component_name = &stage.component;
-    let build_commands = stage
-        .actions
-        .iter()
-        .filter_map(|action| match &action.operation {
-            BuildOperation::Command(command) => Some(command),
-            BuildOperation::Prebuilt
-            | BuildOperation::Dependencies(_)
-            | BuildOperation::Metadata
-            | BuildOperation::Bridge
-            | BuildOperation::InstalledMetadata { .. } => None,
-        })
-        .collect::<Vec<_>>();
+    let mut commands = stage.commands().peekable();
 
-    if build_commands.is_empty() {
+    if commands.peek().is_none() {
         log_warn_action(
             "Skipping",
             format!(
@@ -49,19 +38,8 @@ pub async fn build_components(ctx: &BuildContext<'_>, stage: &BuildStage) -> any
 
         ctx.application_context()
             .ensure_component_npm_common(component_name)?;
-        let mut preparations = Vec::new();
-        for action in &stage.actions {
-            match &action.operation {
-                BuildOperation::Dependencies(preparation) => preparations.push(preparation.clone()),
-                BuildOperation::Command(command) => {
-                    execute_build_command(ctx, component_name, command, &preparations).await?;
-                    preparations.clear();
-                }
-                BuildOperation::Prebuilt
-                | BuildOperation::Metadata
-                | BuildOperation::Bridge
-                | BuildOperation::InstalledMetadata { .. } => {}
-            }
+        for (command, requirements) in commands {
+            execute_build_command(ctx, component_name, command, requirements).await?;
         }
     }
 

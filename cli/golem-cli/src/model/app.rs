@@ -1004,7 +1004,7 @@ impl Application {
     pub(crate) fn is_editable_manifest(&self, source: &Path) -> bool {
         self.all_sources.contains(source)
             && !self.development_roots.contains_key(source)
-            && !source.starts_with(self.app_root_dir.join(Self::on_demand_common_dir()))
+            && !source.starts_with(self.absolute_on_demand_common_dir())
     }
 
     pub fn preload_from_raw_apps(
@@ -1978,7 +1978,19 @@ impl Application {
         Path::new(TEMP_DIR)
     }
 
-    pub(crate) fn operation_lock_path(app_root: &Path) -> PathBuf {
+    pub(crate) fn absolute_temp_dir(&self) -> PathBuf {
+        self.app_root_dir().join(self.temp_dir())
+    }
+
+    pub(crate) fn absolute_on_demand_common_dir(&self) -> PathBuf {
+        fs::absolute_lexical_path_from_base_dir(&Self::on_demand_common_dir(), self.app_root_dir())
+    }
+
+    pub(crate) fn operation_lock_path(&self) -> PathBuf {
+        Self::operation_lock_path_for(self.app_root_dir())
+    }
+
+    pub(crate) fn operation_lock_path_for(app_root: &Path) -> PathBuf {
         app_root.join(TEMP_DIR).join("operation.lock")
     }
 
@@ -1991,15 +2003,11 @@ impl Application {
     }
 
     pub fn build_size_history(&self) -> PathBuf {
-        self.app_root_dir()
-            .join(self.temp_dir())
-            .join("build-sizes.json")
+        self.absolute_temp_dir().join("build-sizes.json")
     }
 
     pub fn build_size_cache_dir(&self) -> PathBuf {
-        self.app_root_dir()
-            .join(self.temp_dir())
-            .join("build-size-cache")
+        self.absolute_temp_dir().join("build-size-cache")
     }
 
     pub fn task_result_marker_dir(&self) -> PathBuf {

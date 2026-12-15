@@ -564,7 +564,7 @@ impl Context {
             return Ok(None);
         };
         Ok(Some(
-            ApplicationContext::lock_application_for_writes(root, self.cancellation.token())
+            ApplicationContext::lock_application_for_writes_for(root, self.cancellation.token())
                 .await?,
         ))
     }

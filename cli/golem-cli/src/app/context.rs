@@ -412,10 +412,21 @@ impl ApplicationContext {
     }
 
     pub(crate) async fn lock_application_for_writes(
+        &self,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<std::fs::File> {
+        Self::lock_application_for_writes_for(self.application().app_root_dir(), cancellation).await
+    }
+
+    pub(crate) async fn lock_application_for_writes_for(
         app_root: &Path,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<std::fs::File> {
-        fs::lock_file(&Application::operation_lock_path(app_root), cancellation).await
+        fs::lock_file(
+            &Application::operation_lock_path_for(app_root),
+            cancellation,
+        )
+        .await
     }
 
     pub async fn plan_and_apply_manifest_upgrades_before_load(
@@ -451,7 +462,7 @@ impl ApplicationContext {
         }
         Self::confirm_manifest_upgrades(&steps, yes)?;
         let _application_lock =
-            Self::lock_application_for_writes(&collected_sources.app_root_dir, cancellation)
+            Self::lock_application_for_writes_for(&collected_sources.app_root_dir, cancellation)
                 .await?;
         Self::apply_confirmed_manifest_upgrades(&steps)?;
         Ok(())
@@ -1535,7 +1546,8 @@ async fn ensure_on_demand_commons(
             let golem_yaml_path = target_dir.join("golem.yaml");
             if !template.is_up_to_date(application_name, &target_dir)? {
                 let _application_lock =
-                    ApplicationContext::lock_application_for_writes(app_root, cancellation).await?;
+                    ApplicationContext::lock_application_for_writes_for(app_root, cancellation)
+                        .await?;
                 template.generate(application_name, app_root, &target_dir)?;
             }
             if golem_yaml_path.exists() {

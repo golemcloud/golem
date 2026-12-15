@@ -14,7 +14,7 @@
 
 use self::check::check_build_tool_requirements;
 use self::extract_component_metadata::extract_and_store_component_metadata;
-use crate::app::build::componentize::build_components;
+use crate::app::build::componentize::build_component;
 use crate::app::build::gen_bridge::{
     BridgeGenerationPlan, build_owner_components, component_tool_dependency_components,
     gen_bridge_sdk_targets, local_tool_middleware_components, plan_custom_bridge_generation,
@@ -214,20 +214,20 @@ fn pending_preparations(
     if !ctx.should_run_step(AppBuildStep::GenBridge) {
         return Ok(BTreeSet::new());
     }
-    Ok(checked_plan
-        .preparations()
-        .selected(
-            &checked_plan.selected_components(extracted),
-            extracted,
-            ctx.execution().environment_tools(),
-            checked_plan.preparation_limits(),
-        )?
-        .into_iter()
-        .filter(|id| {
-            !ctx.execution()
-                .preparation_is_available(&checked_plan.preparations().entries[id].operation)
-        })
-        .collect())
+    let selected = checked_plan.preparations().selected(
+        &checked_plan.selected_components(extracted),
+        extracted,
+        ctx.execution().environment_tools(),
+        checked_plan.preparation_limits(),
+    )?;
+    let mut pending = BTreeSet::new();
+    for id in selected {
+        let operation = checked_plan.preparations().operation(&id)?;
+        if !ctx.execution().preparation_is_available(operation) {
+            pending.insert(id);
+        }
+    }
+    Ok(pending)
 }
 
 /// Build and check the command-scoped plan from the loaded application snapshot.
@@ -250,12 +250,7 @@ pub async fn inspect_build_requirements(ctx: &BuildContext<'_>) -> anyhow::Resul
             ctx,
             requirements
                 .stages()
-                .filter(|stage| {
-                    stage
-                        .actions
-                        .iter()
-                        .any(|action| matches!(action.operation, plan::BuildOperation::Command(_)))
-                })
+                .filter(|stage| stage.commands().next().is_some())
                 .map(|stage| &stage.component),
         )?
     } else {
@@ -520,7 +515,7 @@ async fn build_components_with_dependency_ordering(
             BuildWork::ExecuteComponentStage { stage, values } => {
                 if ctx.should_run_step(AppBuildStep::Build) {
                     ctx.remove_extracted_component_metadata(&stage.component);
-                    build_components(ctx, stage).await?;
+                    build_component(ctx, stage).await?;
                 }
                 checked_plan.complete(
                     &mut ctx.execution().progress.lock().unwrap(),

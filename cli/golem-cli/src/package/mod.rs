@@ -188,7 +188,7 @@ pub(crate) async fn install(
         .parent()
         .context("Manifest has no parent directory")?;
     let _application_lock =
-        ApplicationContext::lock_application_for_writes(root, cancellation).await?;
+        ApplicationContext::lock_application_for_writes_for(root, cancellation).await?;
     let source = match PackageSource::parse(source) {
         PackageSource::File(file) => {
             let path = crate::fs::absolute_lexical_path_from_base_dir(Path::new(file), &cwd);

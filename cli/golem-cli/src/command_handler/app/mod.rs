@@ -4136,11 +4136,11 @@ impl AppCommandHandler {
             let app_ctx = self.ctx.app_context_lock().await;
             let app = app_ctx.some_or_err()?.application();
             anyhow::ensure!(
-                inventory.environment.as_ref() == Some(app.environment_name()),
+                inventory.environment() == Some(app.environment_name()),
                 "Build preparation environment changed"
             );
             for id in inputs {
-                match (id, &inventory.entries[id].operation) {
+                match (id, inventory.operation(id)?) {
                     (
                         BuildPreparationId::Tool(name),
                         BuildPreparationOperation::ToolRelease(reference),
@@ -4244,8 +4244,7 @@ impl AppCommandHandler {
             }
             for name in tools {
                 let id = BuildPreparationId::Tool(name);
-                let BuildPreparationOperation::ToolRelease(reference) =
-                    &inventory.entries[&id].operation
+                let BuildPreparationOperation::ToolRelease(reference) = inventory.operation(&id)?
                 else {
                     unreachable!()
                 };
@@ -4271,7 +4270,7 @@ impl AppCommandHandler {
             for name in middlewares {
                 let id = BuildPreparationId::Middleware(name);
                 let BuildPreparationOperation::MiddlewareRelease(reference) =
-                    &inventory.entries[&id].operation
+                    inventory.operation(&id)?
                 else {
                     unreachable!()
                 };

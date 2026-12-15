@@ -2043,6 +2043,101 @@ fs.appendFileSync('trace', 'X');
 }
 
 #[test]
+async fn command_requirements_keep_preparations_scoped_to_each_command() {
+    use clap::Parser;
+    use golem_cli::app::build::plan::{BuildOperation, BuildRequirement, CommonDependencies};
+    use golem_cli::app::build::{BuildExecution, inspect_build_requirements};
+    use golem_cli::app::context::BuildContext;
+    use golem_cli::command::GolemCliCommand;
+    use golem_cli::context::Context;
+    use golem_cli::model::app::{AppBuildStep, ApplicationComponentSelectMode, BuildConfig};
+
+    let project = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let _working_directory = WorkingDirectoryGuard::acquire().await;
+    let root = project.path();
+    let manifest = root.join("golem.yaml");
+    std::fs::create_dir(root.join("nested")).unwrap();
+    std::fs::write(
+        &manifest,
+        r#"
+manifestVersion: 2.0.0
+app: command-requirements
+environments:
+  local: {server: local}
+components:
+  app:main:
+    componentWasm: component.wasm
+    build:
+      - command: node first.cjs
+      - command: moon build
+        dir: nested
+      - command: ordinary-build-tool
+"#,
+    )
+    .unwrap();
+    let flags = GolemCliCommand::try_parse_from([
+        "golem-cli",
+        "--config-dir",
+        config.path().to_str().unwrap(),
+        "--app-manifest-path",
+        manifest.to_str().unwrap(),
+        "build",
+    ])
+    .unwrap()
+    .global_flags;
+    let context = Context::new(flags, None, ApplicationSourceMode::ByRootManifest(manifest))
+        .await
+        .unwrap();
+    context
+        .app_context_lock_mut()
+        .await
+        .unwrap()
+        .some_or_err_mut()
+        .unwrap()
+        .select_components(&ApplicationComponentSelectMode::All)
+        .unwrap();
+    let application = context.app_context_lock().await;
+    let config = BuildConfig::new().with_steps_filter([AppBuildStep::Build].into());
+    let execution = BuildExecution::default();
+    let build = BuildContext::new(application.some_or_err().unwrap(), &config, &execution);
+    let before = snapshot(root);
+    let plan = inspect_build_requirements(&build).await.unwrap();
+    let stage = plan.stage(&"app:main".parse().unwrap()).unwrap();
+    let commands = stage
+        .actions
+        .iter()
+        .filter_map(|action| {
+            let BuildOperation::Command(_) = &action.operation else {
+                return None;
+            };
+            Some(
+                action
+                    .requirements
+                    .iter()
+                    .filter_map(|requirement| match requirement {
+                        BuildRequirement::Preparation { preparation } => Some(preparation.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        commands,
+        vec![
+            vec![CommonDependencies::Npm(root.to_path_buf())],
+            vec![
+                CommonDependencies::Moon(root.to_path_buf()),
+                CommonDependencies::Moon(root.join("nested"))
+            ],
+            vec![],
+        ]
+    );
+    assert_eq!(snapshot(root), before);
+}
+
+#[test]
 fn serial_recipes_share_preparation_and_ignore_manifest_insertion_order() {
     for (reverse, fail) in [(false, false), (true, false), (false, true)] {
         let project = tempfile::tempdir().unwrap();

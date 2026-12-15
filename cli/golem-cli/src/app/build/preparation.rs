@@ -71,8 +71,8 @@ struct MiddlewareInput {
 /// it cannot add release references, imports, or resolver operations.
 #[derive(Clone, Debug, Default)]
 pub struct BuildPreparations {
-    pub environment: Option<EnvironmentName>,
-    pub entries: BTreeMap<BuildPreparationId, BuildPreparation>,
+    environment: Option<EnvironmentName>,
+    entries: BTreeMap<BuildPreparationId, BuildPreparation>,
     dependencies: BTreeMap<ComponentName, BTreeSet<ComponentDependency>>,
     manifest_tools: BTreeSet<String>,
     manifest_components: BTreeSet<ComponentName>,
@@ -80,6 +80,24 @@ pub struct BuildPreparations {
 }
 
 impl BuildPreparations {
+    pub(crate) fn environment(&self) -> Option<&EnvironmentName> {
+        self.environment.as_ref()
+    }
+
+    pub(super) fn action_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn operation(
+        &self,
+        id: &BuildPreparationId,
+    ) -> anyhow::Result<&BuildPreparationOperation> {
+        self.entries
+            .get(id)
+            .map(|entry| &entry.operation)
+            .ok_or_else(|| anyhow::anyhow!("Unchecked build preparation {id:?}"))
+    }
+
     pub(super) fn inspect<'a>(
         ctx: &BuildContext<'_>,
         stages: impl Iterator<Item = &'a BuildStage>,
@@ -581,7 +599,12 @@ mcp:
         let remote = BuildPreparationId::Tool("search".try_into().unwrap());
         let audit = BuildPreparationId::Middleware("audit".try_into().unwrap());
         let owner_audit = BuildPreparationId::Middleware("owner-audit".try_into().unwrap());
-        assert_eq!(plan.entries.len(), 4);
+        assert_eq!(plan.action_count(), 4);
+        assert_eq!(plan.environment().unwrap().0, "local");
+        assert!(matches!(
+            plan.operation(&remote).unwrap(),
+            BuildPreparationOperation::ToolRelease(_)
+        ));
         assert_eq!(
             plan.selected(
                 &BTreeSet::from([early.clone()]),
@@ -753,6 +776,12 @@ mcp:
             .unwrap_err()
             .to_string()
             .contains("Unchecked build preparation")
+        );
+        assert!(
+            plan.operation(&BuildPreparationId::Tool("undeclared".try_into().unwrap()))
+                .unwrap_err()
+                .to_string()
+                .contains("Unchecked build preparation")
         );
         assert!(
             plan.selected(
