@@ -2910,6 +2910,27 @@ pub mod invocation {
             #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
             max_nodes: u32,
         },
+        /// Invoke the recorded request of a finished invocation again, as a new invocation
+        ///
+        /// Retries a completed, background-failed, failed or cancelled invocation of an agent
+        /// method. The retry is a new invocation with its own ID, under your own authority and
+        /// the idempotency key of `--idempotency-key`, or a fresh key; it never uses the key of
+        /// the original. The original keeps its state and result.
+        ///
+        /// The retry needs `invocation : read` on the original and every check of the new
+        /// request, such as `agent : invoke` on the method. The CLI also reads the recorded
+        /// request from the agent's oplog, which needs `oplog : read` on the agent. Input that
+        /// was streamed to the original after it started is not part of the request.
+        #[command(after_help = crate::command_examples::INVOCATION_RETRY)]
+        Retry {
+            /// Invocation ID, `<agent ID>.<UUID>`.
+            /// It is resolved in the current environment; select another one with
+            /// `--environment`.
+            invocation_id: String,
+            /// The idempotency key of the new invocation; a fresh key when absent
+            #[arg(long)]
+            idempotency_key: Option<String>,
+        },
     }
 
     #[derive(Debug, Args)]

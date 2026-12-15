@@ -57,35 +57,7 @@ impl MessageWithFields for InvocationGetView {
                 crate::model::agent::oplog::render_caller_lines("", caller).join("\n"),
             ));
         }
-        match &self.0.result {
-            Some(InvocationOutcome::Method(method)) => fields.push((
-                "Result".to_string(),
-                pretty_json(
-                    &serde_json::to_value(&method.value)
-                        .ok()
-                        .and_then(|mut value| value.get_mut("value").map(serde_json::Value::take)),
-                ),
-            )),
-            Some(InvocationOutcome::Tool(tool)) => fields.push((
-                "Result".to_string(),
-                pretty_json(&serde_json::to_value(&tool.result).ok()),
-            )),
-            Some(InvocationOutcome::Failure(failure)) => {
-                fields.push(("Error".to_string(), format_error(&failure.error)))
-            }
-            Some(InvocationOutcome::BackgroundFailure(failure)) => {
-                if let Some(value) = &failure.value {
-                    fields.push((
-                        "Result".to_string(),
-                        pretty_json(&serde_json::to_value(value).ok().and_then(|mut value| {
-                            value.get_mut("value").map(serde_json::Value::take)
-                        })),
-                    ));
-                }
-                fields.push(("Error".to_string(), format_error(&failure.error)))
-            }
-            None => {}
-        }
+        fields.extend(outcome_fields(&self.0.result));
         fields
     }
 }
@@ -184,6 +156,41 @@ impl StructuredOutput for InvocationCancelView {
     const KIND: &'static str = "invocation.cancel";
 }
 
+/// The new invocation that `golem invocation retry` made.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvocationRetryView(pub crate::invocation_retry::RetriedInvocation);
+
+impl Masked for InvocationRetryView {}
+
+impl MessageWithFields for InvocationRetryView {
+    fn message(&self) -> String {
+        format!(
+            "Retried invocation {} as {}",
+            format_message_highlight(&self.0.original_invocation_id),
+            format_message_highlight(&self.0.invocation_id)
+        )
+    }
+
+    fn fields(&self) -> Vec<(String, String)> {
+        let mut fields = vec![
+            (
+                "Invocation ID".to_string(),
+                format_main_id(&self.0.invocation_id),
+            ),
+            (
+                "Idempotency key".to_string(),
+                self.0.idempotency_key.clone(),
+            ),
+        ];
+        fields.extend(outcome_fields(&self.0.result));
+        fields
+    }
+}
+
+impl StructuredOutput for InvocationRetryView {
+    const KIND: &'static str = "invocation.retry";
+}
+
 fn summary_fields(summary: &InvocationSummary) -> Vec<(String, String)> {
     let mut fields = FieldsBuilder::new();
     fields
@@ -196,6 +203,43 @@ fn summary_fields(summary: &InvocationSummary) -> Vec<(String, String)> {
         .fmt_field_option("Accepted at", &summary.accepted_at, ToString::to_string)
         .fmt_field("Changed at", &summary.changed_at, ToString::to_string);
     fields.build()
+}
+
+/// The result or the error of an invocation outcome.
+fn outcome_fields(result: &Option<InvocationOutcome>) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    match result {
+        Some(InvocationOutcome::Method(method)) => fields.push((
+            "Result".to_string(),
+            pretty_json(
+                &serde_json::to_value(&method.value)
+                    .ok()
+                    .and_then(|mut value| value.get_mut("value").map(serde_json::Value::take)),
+            ),
+        )),
+        Some(InvocationOutcome::Tool(tool)) => fields.push((
+            "Result".to_string(),
+            pretty_json(&serde_json::to_value(&tool.result).ok()),
+        )),
+        Some(InvocationOutcome::Failure(failure)) => {
+            fields.push(("Error".to_string(), format_error(&failure.error)))
+        }
+        Some(InvocationOutcome::BackgroundFailure(failure)) => {
+            if let Some(value) = &failure.value {
+                fields.push((
+                    "Result".to_string(),
+                    pretty_json(
+                        &serde_json::to_value(value).ok().and_then(|mut value| {
+                            value.get_mut("value").map(serde_json::Value::take)
+                        }),
+                    ),
+                ));
+            }
+            fields.push(("Error".to_string(), format_error(&failure.error)))
+        }
+        None => {}
+    }
+    fields
 }
 
 fn pretty_json(value: &Option<serde_json::Value>) -> String {

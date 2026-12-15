@@ -744,6 +744,25 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // A retry reads the original's record and invokes its method again, on the agent that owns
+    // it. The CLI reads the recorded request from the agent's oplog, a request of its own that
+    // needs `oplog : read`.
+    CommandRow {
+        path: &["invocation", "retry"],
+        modes: &[only(
+            "method",
+            InvocationGrant,
+            C::RetryAgentInvocation,
+            &[Invocation(InvocationSelector::Id), Agent],
+        )],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // ── exec ─────────────────────────────────────────────────────────────
     // Without `-c`, a session; with `-c`, the script's raw stdout and stderr,
     // and no JSON output type. Each command of a session, and a script, is a
@@ -829,6 +848,7 @@ mod test {
         &["invocation", "list"],
         &["invocation", "cancel"],
         &["invocation", "trace"],
+        &["invocation", "retry"],
         &["ssh"],
         &["tool", "invoke"],
     ];

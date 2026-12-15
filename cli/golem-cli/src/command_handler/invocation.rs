@@ -20,18 +20,19 @@ use crate::command_handler::Handlers;
 use crate::context::Context;
 use crate::error::service::MapServiceError;
 use crate::error::{NonSuccessfulExit, PipedExitCode};
-use crate::log::log_error;
+use crate::invocation_retry::InvocationRetry;
+use crate::log::{log_action, log_error};
 use crate::model::agent::RawAgentId;
 use crate::model::environment::EnvironmentResolveMode;
 use crate::model::invocation::{
     InvocationCancelView, InvocationGetMatchesView, InvocationGetView, InvocationListView,
-    InvocationTraceView,
+    InvocationRetryView, InvocationTraceView,
 };
 use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use anyhow::{anyhow, bail};
 use golem_client::api::InvocationClient;
 use golem_client::model::{InvocationKind, InvocationState};
-use golem_common::model::{AgentId, OwnedInvocationId};
+use golem_common::model::{AgentId, IdempotencyKey, OwnedInvocationId};
 use jiff::Timestamp;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -74,7 +75,51 @@ impl InvocationCommandHandler {
                 invocation_id,
                 max_nodes,
             } => self.cmd_trace(invocation_id, max_nodes).await,
+            InvocationSubcommand::Retry {
+                invocation_id,
+                idempotency_key,
+            } => self.cmd_retry(invocation_id, idempotency_key).await,
         }
+    }
+
+    async fn cmd_retry(
+        &self,
+        invocation_id: String,
+        idempotency_key: Option<String>,
+    ) -> anyhow::Result<()> {
+        let invocation_id = invocation_id
+            .parse::<OwnedInvocationId>()
+            .map_err(|error| anyhow!(error))?;
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let idempotency_key = idempotency_key
+            .map(IdempotencyKey::new)
+            .unwrap_or_else(IdempotencyKey::fresh);
+        log_action(
+            "Retrying",
+            format!(
+                "invocation {invocation_id} with the idempotency key {}",
+                idempotency_key.value
+            ),
+        );
+        let clients = self.ctx.golem_clients().await?;
+        let retried = InvocationRetry {
+            invocations: &clients.invocation,
+            oplog_reads: &clients.worker,
+            agents: &clients.agent,
+            environment_id: environment.environment_id.0,
+            page_size: self.ctx.http_batch_size(),
+            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+        }
+        .retry(&invocation_id, &idempotency_key)
+        .await?;
+        self.ctx
+            .log_handler()
+            .log_output(InvocationRetryView(retried))?;
+        Ok(())
     }
 
     async fn cmd_trace(&self, invocation_id: String, max_nodes: u32) -> anyhow::Result<()> {
