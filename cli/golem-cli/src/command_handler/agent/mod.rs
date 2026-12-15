@@ -2448,6 +2448,11 @@ impl AgentCommandHandler {
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let agent_id = self.agent_id_of(&agent_id_match).await?;
 
+        let output_path = match output {
+            Some(ref output) => output.clone(),
+            None => default_file_output_name(&path)?,
+        };
+
         log_action(
             "Downloading file",
             format!(
@@ -2494,15 +2499,6 @@ impl AgentCommandHandler {
             format!("from the {}", source.to_string().log_color_highlight()),
         );
         let source = AgentFileSource::from(source);
-
-        let output_path = if let Some(ref output) = output {
-            output.clone()
-        } else {
-            std::path::Path::new(&path)
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_else(|| "output.bin".to_string())
-        };
 
         if stream_to_stdout {
             try_print_bytes(&file_contents)?;
@@ -3499,6 +3495,20 @@ fn component_agent_types(
         .collect()
 }
 
+/// The local name that `agent file-contents` saves the file at the escaped `path` under when no
+/// `--output` is given: the escaped text after the last `/`, on every OS, or `output.bin` when
+/// `path` has no file name. A name that holds a path separator of the local OS, such as a
+/// backslash on Windows, cannot be one local file of that name, so it needs `--output`.
+fn default_file_output_name(path: &str) -> anyhow::Result<String> {
+    match path.rsplit('/').next().unwrap_or_default() {
+        "" | "." | ".." => Ok("output.bin".to_string()),
+        name if name.contains(std::path::is_separator) => Err(anyhow!(
+            "The file name {name} holds a path separator of this system, so it cannot be a local file name; choose the local file with --output"
+        )),
+        name => Ok(name.to_string()),
+    }
+}
+
 /// Reads an ID address: a bare agent UUID, or `Type[<uuid>]`. Any other text is a key.
 fn parse_agent_id_address(text: &str) -> Option<(Option<String>, AgentId)> {
     if let Ok(uuid) = Uuid::parse_str(text) {
@@ -4450,8 +4460,8 @@ fn validate_ordinary_agent_type(agent_type: &AgentTypeSchema) -> anyhow::Result<
 mod tests {
     use super::{
         AgentListCursor, AgentListMode, AgentUpdateMode, PageScanGrant, PageScanRequest,
-        ScanCursor, apply_list_mode_filter, is_selected_update_attempt, parse_agent_id_address,
-        parse_agent_key, parse_method_argument_schema_value,
+        ScanCursor, apply_list_mode_filter, default_file_output_name, is_selected_update_attempt,
+        parse_agent_id_address, parse_agent_key, parse_method_argument_schema_value,
         parse_method_parameters_with_error_table, pending_update_progress, read_page,
         redeploy_parameters, render_revert_command, split_agent_id, validate_ordinary_agent_type,
     };
@@ -4526,6 +4536,34 @@ mod tests {
             };
             cursor = Some(AgentListCursor::decode(&next).unwrap());
             assert!(pages.len() < 100, "the pages do not end");
+        }
+    }
+
+    #[test]
+    fn a_file_download_saves_under_the_escaped_text_after_the_last_slash() {
+        assert_eq!(
+            default_file_output_name("/data/state.json").unwrap(),
+            "state.json"
+        );
+        for path in ["/", "", "/logs/.", "/logs/.."] {
+            assert_eq!(
+                default_file_output_name(path).unwrap(),
+                "output.bin",
+                "{path}"
+            );
+        }
+        // A backslash is file name text on Linux and macOS, but a path separator on Windows,
+        // where `..\\x` would name a file outside the current directory.
+        for (path, name) in [
+            ("/logs/a\\*b.log", "a\\*b.log"),
+            ("/logs/two\\nlines.log", "two\\nlines.log"),
+            ("/logs/..\\\\x", "..\\\\x"),
+        ] {
+            if cfg!(windows) {
+                assert!(default_file_output_name(path).is_err(), "{path}");
+            } else {
+                assert_eq!(default_file_output_name(path).unwrap(), name);
+            }
         }
     }
 

@@ -45,6 +45,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::SafeDisplay;
 use golem_common::base_model::json::NormalizedJsonValue;
+use golem_common::base_model::path::escape_file_path;
 use golem_common::model::AgentInvocationOutput;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
@@ -81,7 +82,7 @@ use golem_common::model::entity::EnvOverlay;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::filesystem::{
     FileByteSelection, FileReadError, FileReadHead, FileReadMode, FileReadSource,
-    validate_file_read_path,
+    unescape_file_read_path, validate_file_read_path,
 };
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::invocation_session_public::validate_env_overlay;
@@ -2645,6 +2646,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
+        let raw_path = unescape_file_read_path(&path)?;
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2662,16 +2664,21 @@ impl WorkerService {
             )
             .await?;
 
-        self.worker_client
+        match self
+            .worker_client
             .get_file_system_node(
                 &agent_id.agent_id,
-                path,
+                raw_path,
                 mode,
                 agent_id.environment_id,
                 agent.component.account_id,
                 auth_ctx,
             )
             .await
+        {
+            Err(WorkerServiceError::FileNotFound(_)) => Err(WorkerServiceError::FileNotFound(path)),
+            result => result,
+        }
     }
 
     pub async fn get_agent_wallet(
@@ -2720,6 +2727,15 @@ impl WorkerService {
         surface: Surface,
     ) -> WorkerResult<FileReadResponse> {
         validate_file_read_path(path)?;
+        // A mounted route takes the raw path, not the escaped form of a listing, so it keeps
+        // refusing the names that only the escaped form can name.
+        if path.chars().any(|c| c.is_control() || c == '\\') {
+            return Err(FileReadError::InvalidTarget.into());
+        }
+        // The access names the file by its escaped form, as a REST read does, so an asterisk in
+        // the name is not a wildcard.
+        let escaped = CanonicalFilePath::from_abs_str(&escape_file_path(path.as_bytes()))
+            .map_err(|_| FileReadError::InvalidTarget)?;
         let path =
             CanonicalFilePath::from_abs_str(path).map_err(|_| FileReadError::InvalidTarget)?;
         let (registered, component) = self
@@ -2766,8 +2782,8 @@ impl WorkerService {
                 &AuthCtx::System,
                 &AgentAccess::new(
                     CatalogOperation::ReadFile,
-                    Resource::Path(path.as_abs_str().to_string()),
-                    [AgentPermission::filesystem(FilesystemVerb::Read, &path)?],
+                    Resource::Path(escaped.as_abs_str().to_string()),
+                    [AgentPermission::filesystem(FilesystemVerb::Read, &escaped)?],
                 ),
                 surface,
             )
@@ -2825,6 +2841,7 @@ impl WorkerService {
         FileReadSource,
         Pin<Box<dyn Stream<Item = WorkerResult<Bytes>> + Send + 'static>>,
     )> {
+        let raw_path = unescape_file_read_path(&path)?;
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2843,7 +2860,7 @@ impl WorkerService {
             .worker_client
             .get_file_contents(
                 &RoutedTarget::existing(agent_id.agent_id, agent.metadata.agent_type_name.clone()),
-                path.clone(),
+                raw_path,
                 FileByteSelection::Full,
                 mode,
                 agent_id.environment_id,
@@ -6972,6 +6989,9 @@ mod tests {
         retained_metadata: Mutex<HashMap<AgentId, ExistingAgent>>,
         listed_agents: Mutex<(Option<ScanCursor>, Vec<ExistingAgent>)>,
         file_read_missing: Mutex<bool>,
+        file_listing_missing: Mutex<bool>,
+        /// The paths of the file reads and listings that reached the executor, in order.
+        file_paths: Mutex<Vec<String>>,
         find_calls: std::sync::atomic::AtomicUsize,
         deleted_agent_ids: Mutex<Vec<AgentId>>,
         fingerprint: AgentFingerprint,
@@ -7030,6 +7050,8 @@ mod tests {
                 retained_metadata: Mutex::new(HashMap::new()),
                 listed_agents: Mutex::new((None, Vec::new())),
                 file_read_missing: Mutex::new(false),
+                file_listing_missing: Mutex::new(false),
+                file_paths: Mutex::new(Vec::new()),
                 find_calls: std::sync::atomic::AtomicUsize::new(0),
                 deleted_agent_ids: Mutex::new(Vec::new()),
                 fingerprint: AgentFingerprint::new(),
@@ -7599,13 +7621,17 @@ mod tests {
         async fn get_file_system_node(
             &self,
             _: &AgentId,
-            _: CanonicalFilePath,
+            path: CanonicalFilePath,
             _: FileReadMode,
             _: EnvironmentId,
             _: AccountId,
             _: AuthCtx,
         ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
             self.effects.lock().unwrap().push("filesystem-node");
+            self.file_paths.lock().unwrap().push(path.to_abs_string());
+            if *self.file_listing_missing.lock().unwrap() {
+                return Err(WorkerServiceError::FileNotFound(path));
+            }
             Ok((FileReadSource::Live, Vec::new()))
         }
 
@@ -7622,7 +7648,7 @@ mod tests {
         async fn get_file_contents(
             &self,
             target: &RoutedTarget,
-            _: CanonicalFilePath,
+            path: CanonicalFilePath,
             _: FileByteSelection,
             _: FileReadMode,
             _: EnvironmentId,
@@ -7630,6 +7656,7 @@ mod tests {
             _: AuthCtx,
         ) -> WorkerResult<golem_service_base::model::FileReadResponse> {
             self.effects.lock().unwrap().push("file-contents");
+            self.file_paths.lock().unwrap().push(path.to_abs_string());
             if *self.file_read_missing.lock().unwrap() {
                 return Err(WorkerExecutorError::worker_not_found(target.agent_id).into());
             }
@@ -10162,6 +10189,62 @@ mod tests {
                 assert!(harness.worker_client.invoked_targets().is_empty());
             }
         }
+    }
+
+    #[test]
+    async fn a_mounted_read_decides_on_the_escaped_path_and_sends_the_raw_path() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        *harness.worker_client.metadata_canonical_key.lock().unwrap() =
+            Some(harness.agent_key().to_string());
+        let constructor = harness.constructor();
+        // A mounted route takes the raw path, so its asterisk is file name text. The
+        // permission of the read names the file by its escaped form, in which the asterisk is
+        // not a wildcard.
+        let paths = ["/public/a*b.log", "/public/*", "/public/plain.txt"];
+
+        for raw in paths {
+            harness
+                .worker_service
+                .read_mounted_file(
+                    harness.component_id,
+                    &harness.agent_type_name,
+                    Some(&constructor),
+                    AgentBinding::Constructor,
+                    raw,
+                    FileByteSelection::Full,
+                    harness.environment_id,
+                    AccountId::new(),
+                    Surface::HttpRoute,
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            *harness.worker_client.file_paths.lock().unwrap(),
+            paths.map(str::to_string)
+        );
+        let decided = harness
+            .worker_service
+            .decisions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.operation.name()
+                    == golem_common::model::authority::CatalogOperation::ReadFile
+            })
+            .flat_map(|request| request.operation.parts().to_vec())
+            .map(|part| part.resource)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decided,
+            ["/public/a\\*b.log", "/public/\\*", "/public/plain.txt"]
+                .map(|escaped| golem_common::model::authority::Resource::Path(escaped.to_string()))
+        );
     }
 
     #[test]
@@ -15370,6 +15453,209 @@ mod tests {
                     .unwrap()
                     .contains(&"agent-log")
             );
+        }
+
+        #[test]
+        async fn a_file_read_and_listing_check_the_escaped_path_and_send_the_raw_path() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            let owned = harness.owned(&agent_id);
+            // A backslash separates paths on Windows, where a read refuses a name that holds one.
+            let paths = [
+                ("/logs/a\\*b.log", "/logs/a*b.log"),
+                ("/logs/\\*", "/logs/*"),
+                ("/logs/two\\nlines.log", "/logs/two\nlines.log"),
+                ("/logs/control\\x7f", "/logs/control\u{7f}"),
+            ]
+            .into_iter()
+            .chain(cfg!(not(windows)).then_some(("/logs/back\\\\slash", "/logs/back\\slash")))
+            .collect::<Vec<_>>();
+            // Each grant names one escaped path, so a wildcard never covers the read.
+            let auth_ctx = auth_ctx_with_permissions(
+                paths
+                    .iter()
+                    .flat_map(|(escaped, _)| {
+                        [
+                            FilesystemVerb::Stat,
+                            FilesystemVerb::List,
+                            FilesystemVerb::Read,
+                        ]
+                        .map(|verb| filesystem_target(&agent_id, verb, escaped))
+                    })
+                    .collect(),
+            );
+
+            for &(escaped, _) in &paths {
+                let path = CanonicalFilePath::from_abs_str(escaped).unwrap();
+                harness
+                    .worker_service
+                    .get_file_system_node(
+                        &owned,
+                        path.clone(),
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap();
+                let _contents = harness
+                    .worker_service
+                    .get_file_contents(
+                        &owned,
+                        path,
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            assert_eq!(
+                *harness.worker_client.file_paths.lock().unwrap(),
+                paths
+                    .iter()
+                    .flat_map(|(_, raw)| [raw.to_string(), raw.to_string()])
+                    .collect::<Vec<_>>()
+            );
+            let audited = sink
+                .records()
+                .iter()
+                .flat_map(|record| record.parts.clone())
+                .map(|part| match part.resource {
+                    golem_service_base::model::auth::audit::AuditResource::Path { path } => path,
+                    resource => panic!("{resource:?}"),
+                })
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                audited,
+                paths
+                    .iter()
+                    .map(|(escaped, _)| escaped.to_string())
+                    .collect::<HashSet<_>>()
+            );
+        }
+
+        #[test]
+        async fn a_missing_listing_names_the_escaped_path() {
+            let harness = RestHarness::new(AgentMode::Durable);
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            *harness.worker_client.file_listing_missing.lock().unwrap() = true;
+            let agent_id = harness.keyed_agent_id();
+            let owned = harness.owned(&agent_id);
+            let auth_ctx = auth_ctx_with_permissions(
+                [FilesystemVerb::Stat, FilesystemVerb::List]
+                    .map(|verb| filesystem_target(&agent_id, verb, "/**"))
+                    .to_vec(),
+            );
+
+            let result = harness
+                .worker_service
+                .get_file_system_node(
+                    &owned,
+                    CanonicalFilePath::from_abs_str("/logs/a\\nb").unwrap(),
+                    FileReadMode::NewestSnapshot,
+                    None,
+                    auth_ctx,
+                    Surface::Rest,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(
+                    &result,
+                    WorkerServiceError::FileNotFound(path) if path.as_abs_str() == "/logs/a\\nb"
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                *harness.worker_client.file_paths.lock().unwrap(),
+                vec!["/logs/a\nb".to_string()]
+            );
+        }
+
+        #[test]
+        async fn a_file_read_and_listing_of_a_path_that_no_name_escapes_to_are_invalid_targets() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            let owned = harness.owned(&agent_id);
+            let auth_ctx = auth_ctx_with_permissions(
+                [
+                    FilesystemVerb::Stat,
+                    FilesystemVerb::List,
+                    FilesystemVerb::Read,
+                ]
+                .map(|verb| filesystem_target(&agent_id, verb, "/**"))
+                .to_vec(),
+            );
+            let invalid = |result: WorkerServiceError| {
+                matches!(
+                    result,
+                    WorkerServiceError::FileRead(
+                        golem_common::model::filesystem::FileReadError::InvalidTarget
+                    )
+                )
+            };
+
+            // A bare asterisk, an escape that escape_file_path does not give, a name that is not
+            // UTF-8, and a raw path that a read refuses: one with a NUL, and on Windows one with a
+            // backslash.
+            for escaped in [
+                "/logs/a*b.log",
+                "/logs/*",
+                "/logs/\\x41",
+                "/logs/bad\\xff.log",
+                "/logs/bad\\x00.log",
+            ]
+            .into_iter()
+            .chain(cfg!(windows).then_some("/logs/back\\\\slash"))
+            {
+                let path = CanonicalFilePath::from_abs_str(escaped).unwrap();
+                let listed = harness
+                    .worker_service
+                    .get_file_system_node(
+                        &owned,
+                        path.clone(),
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap_err();
+                let read = harness
+                    .worker_service
+                    .get_file_contents(
+                        &owned,
+                        path,
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(invalid(listed), "{escaped}");
+                assert!(invalid(read), "{escaped}");
+            }
+            assert!(harness.worker_client.file_paths.lock().unwrap().is_empty());
+            assert!(sink.records().is_empty());
         }
 
         #[test]

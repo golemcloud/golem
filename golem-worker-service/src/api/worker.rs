@@ -18,18 +18,19 @@ use crate::metrics::{ActiveHttpApiStream, HttpApiStreamKind};
 use crate::service::auth::AuthService;
 use crate::service::worker::ConnectWorkerStream;
 use crate::service::worker::{
-    OplogRangeRead, RequestOrigin, WorkerService, proxy_worker_connection,
+    OplogRangeRead, RequestOrigin, WorkerService, WorkerServiceError, proxy_worker_connection,
 };
 use futures::StreamExt;
 use futures::TryStreamExt;
 use golem_common::base_model::api;
+use golem_common::base_model::path::unescape_file_path;
 use golem_common::model::agent::{AgentMetadataDto, RevertWorkerTarget};
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::card::StoredCard;
 use golem_common::model::component::{CanonicalFilePath, ComponentRevision, PluginPriority};
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::filesystem::FileReadMode;
+use golem_common::model::filesystem::{FileReadError, FileReadMode};
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::{OplogCursor, OplogScanAllowance};
 use golem_common::model::oplog::{OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry};
@@ -560,6 +561,12 @@ impl WorkerApi {
     /// loaded and lists its live directory. The `source` field is `live`, or `snapshot` with the
     /// oplog index of the snapshot. A never-live agent, such as a sandbox fork, cannot run, so it
     /// lists like a failed agent in both modes, without a start.
+    ///
+    /// The file path and each listed name are in their escaped form: `\\` for a backslash, `\*`
+    /// for an asterisk, `\n` and `\t`, and `\xNN` for each byte of another control character or
+    /// of a name that is not UTF-8. A filesystem permission and the audit record name the escaped
+    /// path. A path that no name escapes to, such as one with an unescaped `*`, and a path whose
+    /// name is not UTF-8 give `VALIDATION_ERROR`.
     #[oai(
         path = "/:environment_id/agents/:agent_id/files/:file_name",
         method = "get",
@@ -648,6 +655,12 @@ impl WorkerApi {
     /// failed agent in both modes, without a start. The `Golem-File-Source` header is `live` or
     /// `snapshot`; for `snapshot`, the `Golem-File-Snapshot-Index` header is the oplog index of
     /// the snapshot.
+    ///
+    /// The file path is in the escaped form of a listing: `\\` for a backslash, `\*` for an
+    /// asterisk, `\n` and `\t`, and `\xNN` for each byte of another control character or of a
+    /// name that is not UTF-8. A filesystem permission and the audit record name the escaped
+    /// path. A path that no name escapes to, such as one with an unescaped `*`, and a path whose
+    /// name is not UTF-8 give `VALIDATION_ERROR`.
     #[oai(
         path = "/:environment_id/agents/:agent_id/file-contents/:file_name",
         method = "get",
@@ -928,7 +941,16 @@ impl WorkerApi {
     }
 }
 
+/// The escaped path `name` of a file read or listing, normalized. Text that no raw path escapes
+/// to, and a raw path that is not UTF-8 or has a NUL, give `VALIDATION_ERROR` before the
+/// normalization can remove the segment that holds them.
 fn make_component_file_path(name: String) -> Result<CanonicalFilePath> {
+    if !unescape_file_path(&name)
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .is_some_and(|raw| !raw.contains('\0'))
+    {
+        return Err(WorkerServiceError::FileRead(FileReadError::InvalidTarget).into());
+    }
     CanonicalFilePath::from_rel_str(&name).map_err(|error| {
         ApiEndpointError::bad_request(
             api::error_code::INVALID_FILE_NAME,
@@ -998,4 +1020,37 @@ pub enum FileContentResponse {
         #[oai(header = "Golem-File-Snapshot-Index")]
         Option<u64>,
     ),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    fn a_file_path_refuses_an_invalid_escape_that_normalization_removes() {
+        for name in [
+            "logs/\\q/../ok",
+            "logs/\\x00/../ok",
+            "logs/*/../ok",
+            "logs/\\x41/../ok",
+            "logs/\\xff/../ok",
+        ] {
+            assert!(
+                matches!(
+                    make_component_file_path(name.to_string()),
+                    Err(ApiEndpointError::BadRequest(Json(ref body)))
+                        if body.code == api::error_code::VALIDATION_ERROR
+                ),
+                "{name}"
+            );
+        }
+        // A valid escaped path keeps its escaped form, and normalization still removes `..`.
+        assert_eq!(
+            make_component_file_path("logs/a\\*b/../c\\\\d".to_string())
+                .unwrap()
+                .as_abs_str(),
+            "/logs/c\\\\d"
+        );
+    }
 }

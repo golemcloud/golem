@@ -468,6 +468,9 @@ pub const AGENT_FILE_CONTENTS: &str = "Examples:
   # Load an unloaded agent and read its live file instead of its newest snapshot
   golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --latest
 
+  # Read the file a*b.log by the escaped name that a listing gives
+  golem-cli agent file-contents 'CounterAgent(\"c1\")' '/data/a\\*b.log'
+
   # Machine-readable metadata about the saved file
   golem-cli --format json agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";
 
