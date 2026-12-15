@@ -20,6 +20,7 @@ use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{Pool, PoolApi};
 use golem_service_base::repo::RepoError;
+use indoc::indoc;
 use tracing::{Instrument, info_span};
 
 #[derive(Debug, thiserror::Error)]
@@ -139,9 +140,18 @@ impl LimitRepo for DbLimitRepo<PostgresPool> {
     async fn set(&self, limit: &Limit) -> Result<(), LimitRepoError> {
         let (kind, id) = target_key(&limit.target)?;
         let data = serde_json::to_string(limit).map_err(anyhow::Error::from)?;
-        self.db_pool.with_rw("limits", "set")
-            .execute(sqlx::query("INSERT INTO limits (target_kind, target_id, data) VALUES ($1, $2, $3) ON CONFLICT (target_kind, target_id) DO UPDATE SET data = excluded.data")
-                .bind(kind).bind(id).bind(data))
+        self.db_pool
+            .with_rw("limits", "set")
+            .execute(
+                sqlx::query(indoc! { r#"
+                    INSERT INTO limits (target_kind, target_id, data)
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (target_kind, target_id) DO UPDATE SET data = excluded.data
+                "#})
+                .bind(kind)
+                .bind(id)
+                .bind(data),
+            )
             .await?;
         Ok(())
     }

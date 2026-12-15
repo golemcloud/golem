@@ -92,6 +92,10 @@ impl LimitService {
 
     /// Checks permission only. An individual agent's executor records an authorized change;
     /// this method neither stores that change nor provides an audit record.
+    ///
+    /// An individual agent target needs the agent's place in the directory, and the request's
+    /// target must carry the limit target's fingerprint. Both hold also for an agent that a
+    /// creation allocates and has not committed yet.
     pub async fn check_change(
         &self,
         target: &LimitTarget,
@@ -212,11 +216,8 @@ impl LimitService {
             } => {
                 matches!(principal, Principal::Tool(tool) if tool.environment_id == *environment_id && tool.tool_name == *tool_name)
             }
-            LimitTarget::Agent {
-                agent_id,
-                fingerprint,
-            } => {
-                matches!(principal, Principal::Agent(agent) if agent.address == *agent_id && agent.fingerprint == *fingerprint)
+            LimitTarget::Agent { agent_id, .. } => {
+                matches!(principal, Principal::Agent(agent) if agent.address == *agent_id)
             }
         };
         if encloses {

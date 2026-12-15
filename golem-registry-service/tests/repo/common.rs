@@ -1965,28 +1965,49 @@ pub async fn test_limit_changes_require_owner_scope(deps: &Deps) {
     let target = v2::LimitTarget::Account(AccountId(Uuid::from_u128(2)));
     let limit = v2::Limit::new(target.clone(), vec![], vec![]).unwrap();
     let request = limit_request(&target, limit_account(&issuer.to_string(), 1));
-    store
-        .set(limit.clone(), &request, &LimitAuthorizer(true), &facts)
-        .await
-        .unwrap();
-    let replacement = v2::Limit::new(
+    for target in [
         target.clone(),
-        vec!["network(?account) @ * : connect : *:443".parse().unwrap()],
-        vec![],
-    )
-    .unwrap();
-    assert!(matches!(
+        v2::LimitTarget::AgentType {
+            environment_id: EnvironmentId(Uuid::from_u128(10)),
+            agent_type: AgentTypeName("Support".into()),
+        },
+        v2::LimitTarget::Tool {
+            environment_id: EnvironmentId(Uuid::from_u128(10)),
+            tool_name: "git".parse().unwrap(),
+        },
+    ] {
+        let limit = v2::Limit::new(target.clone(), vec![], vec![]).unwrap();
+        let request = limit_request(&target, request.principal.clone());
         store
-            .set(replacement, &request, &LimitAuthorizer(false), &facts)
-            .await,
-        Err(LimitServiceError::Denied(_))
-    ));
-    assert!(matches!(
-        store
-            .remove(&target, &request, &LimitAuthorizer(false), &facts)
-            .await,
-        Err(LimitServiceError::Denied(_))
-    ));
+            .set(limit.clone(), &request, &LimitAuthorizer(true), &facts)
+            .await
+            .unwrap();
+        let replacement = v2::Limit::new(
+            target.clone(),
+            vec!["network(?account) @ * : connect : *:443".parse().unwrap()],
+            vec![],
+        )
+        .unwrap();
+        assert!(matches!(
+            store
+                .set(replacement, &request, &LimitAuthorizer(false), &facts)
+                .await,
+            Err(LimitServiceError::Denied(_))
+        ));
+        assert!(matches!(
+            store
+                .remove(&target, &request, &LimitAuthorizer(false), &facts)
+                .await,
+            Err(LimitServiceError::Denied(_))
+        ));
+        assert_eq!(store.get(&target).await.unwrap(), Some(limit));
+        if !matches!(target, v2::LimitTarget::Account(_)) {
+            store
+                .remove(&target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap();
+        }
+    }
     let other = limit_request(
         &v2::LimitTarget::Account(AccountId(Uuid::from_u128(3))),
         request.principal.clone(),
@@ -2089,12 +2110,17 @@ pub async fn test_limit_changes_refuse_self_and_enclosing_targets(deps: &Deps) {
                 v2::LimitTarget::Account(AccountId(Uuid::from_u128(2))),
                 own_type.clone(),
                 own_agent,
+                v2::LimitTarget::Agent {
+                    agent_id: agent.address,
+                    fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(100)),
+                },
             ],
         ),
         (
             tool.clone(),
             vec![
                 v2::LimitTarget::Account(AccountId(Uuid::from_u128(1))),
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(2))),
                 own_tool.clone(),
             ],
         ),
@@ -2109,7 +2135,7 @@ pub async fn test_limit_changes_refuse_self_and_enclosing_targets(deps: &Deps) {
                 Err(LimitServiceError::Denied(_))
             ));
             if !matches!(target, v2::LimitTarget::Agent { .. }) {
-                assert!(
+                assert!(matches!(
                     store
                         .set(
                             v2::Limit::new(target.clone(), vec![], vec![]).unwrap(),
@@ -2117,15 +2143,15 @@ pub async fn test_limit_changes_refuse_self_and_enclosing_targets(deps: &Deps) {
                             &LimitAuthorizer(true),
                             &facts
                         )
-                        .await
-                        .is_err()
-                );
-                assert!(
+                        .await,
+                    Err(LimitServiceError::Denied(_))
+                ));
+                assert!(matches!(
                     store
                         .remove(&target, &request, &LimitAuthorizer(true), &facts)
-                        .await
-                        .is_err()
-                );
+                        .await,
+                    Err(LimitServiceError::Denied(_))
+                ));
                 assert_eq!(store.get(&target).await.unwrap(), None);
             }
         }
@@ -2195,6 +2221,14 @@ pub async fn test_limit_changes_refuse_self_and_enclosing_targets(deps: &Deps) {
             .await,
         Err(LimitServiceError::MissingFacts)
     ));
+    let foreign = LimitFacts::new(&GolemIssuer::generate());
+    let request = limit_request(&own_tool, limit_account(&issuer.to_string(), 1));
+    assert!(matches!(
+        store
+            .check_change(&own_tool, &request, &LimitAuthorizer(true), &foreign)
+            .await,
+        Err(LimitServiceError::MissingFacts)
+    ));
     facts.environments.clear();
     let target = v2::LimitTarget::Account(AccountId(Uuid::from_u128(1)));
     let request = limit_request(&target, Principal::Agent(agent.clone()));
@@ -2213,9 +2247,20 @@ pub async fn test_limit_changes_refuse_self_and_enclosing_targets(deps: &Deps) {
         .check_change(&own_type, &request, &LimitAuthorizer(true), &facts)
         .await
         .unwrap();
-    let request = limit_request(&own_tool, limit_account("https://external.example", 1));
+    let external = Principal::Tool(ToolPrincipal {
+        issuer: "https://external.example".into(),
+        environment_id: env,
+        tool_name: "git".parse().unwrap(),
+    });
+    let request = limit_request(&own_tool, external);
     store
         .check_change(&own_tool, &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+    let own_account = v2::LimitTarget::Account(AccountId(Uuid::from_u128(2)));
+    let request = limit_request(&own_account, limit_account("https://external.example", 2));
+    store
+        .check_change(&own_account, &request, &LimitAuthorizer(true), &facts)
         .await
         .unwrap();
 }
@@ -2324,22 +2369,55 @@ pub async fn test_limit_store_refuses_agent_rows(deps: &Deps) {
             .await,
         Err(LimitServiceError::InvalidRequest)
     ));
-    let mut wrong = request.clone();
-    let Target::Agent(mut wrong_place) = request.operation.parts()[0].target.clone() else {
+    facts.environments.push((
+        EnvironmentId(Uuid::from_u128(11)),
+        EnvironmentPlace {
+            account: "/acme/a".parse().unwrap(),
+            application: ApplicationName("shop".into()),
+            environment: EnvironmentName("staging".into()),
+        },
+    ));
+    let Target::Agent(place) = request.operation.parts()[0].target.clone() else {
         unreachable!();
     };
-    wrong_place.agent_type = AgentTypeName("Other".into());
-    wrong.operation = Operation::single(
-        CatalogOperation::LimitAgent,
-        Resource::None,
-        Target::Agent(wrong_place),
-    )
-    .unwrap();
+    for wrong_place in [
+        AgentTarget {
+            agent_type: AgentTypeName("Other".into()),
+            ..place.clone()
+        },
+        AgentTarget {
+            environment_id: EnvironmentId(Uuid::from_u128(11)),
+            ..place
+        },
+    ] {
+        let mut wrong = request.clone();
+        wrong.operation = Operation::single(
+            CatalogOperation::LimitAgent,
+            Resource::None,
+            Target::Agent(wrong_place),
+        )
+        .unwrap();
+        assert!(matches!(
+            store
+                .check_change(&target, &wrong, &LimitAuthorizer(true), &facts)
+                .await,
+            Err(LimitServiceError::InvalidRequest)
+        ));
+    }
+    let unknown = v2::LimitTarget::Agent {
+        agent_id: golem_common::model::AgentId::from_parts(7, 2),
+        fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(99)),
+    };
     assert!(matches!(
         store
-            .check_change(&target, &wrong, &LimitAuthorizer(true), &facts)
+            .check_change(
+                &unknown,
+                &limit_request(&unknown, request.principal.clone()),
+                &LimitAuthorizer(true),
+                &facts
+            )
             .await,
-        Err(LimitServiceError::InvalidRequest)
+        Err(LimitServiceError::MissingFacts)
     ));
     assert!(matches!(
         repo.get(&target).await,
