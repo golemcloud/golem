@@ -22,7 +22,8 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{IdempotencyKey, ScheduleId, ScheduledAction};
 
 use super::state_actor::{
-    InvocationAppendOutcome, SendOutcome, SendRefusal, SendTarget, StoredAppend, send_decision,
+    DeliveryAppendOutcome, InvocationAppendOutcome, ResultGenerations, SendOutcome, SendRefusal,
+    SendTarget, StoredAppend, send_decision,
 };
 use golem_common::model::webhook::WebhookRequest;
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
@@ -1744,7 +1745,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     async fn append_send(&self, send: OwnerSend) -> Result<SendOutcome, WorkerExecutorError> {
-        let (entry, target) = match send {
+        match send {
             OwnerSend::WebhookDelivery {
                 invocation_id,
                 webhook_number,
@@ -1759,14 +1760,50 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     caller,
                 };
                 self.ensure_invocation_owner(&invocation)?;
-                let (_, entry) = self
-                    .pending_invocation_entry(&self.oplog, invocation, None)
-                    .await?;
                 let target = SendTarget::Webhook {
                     number: webhook_number,
                     invocation_id,
                 };
-                (entry, target)
+                let caller_payload = invocation.clone().into_parts().1;
+                let mut entry = None;
+                // Deduplicated like keyed admission: the lookup reads every result of the owner,
+                // and the append is retried when a result changed, or another send stored the
+                // delivery, after the lookup.
+                loop {
+                    let status = self.try_get_last_known_status().await?;
+                    let recorded = self.try_lookup_invocation_result(&invocation_id).await?;
+                    if recorded != LookupResult::New {
+                        self.ensure_matching_invocation_payload(
+                            &invocation_id,
+                            &caller_payload,
+                            recorded.recorded_revision(),
+                        )
+                        .await?;
+                        return Ok(SendOutcome::AlreadyAccepted);
+                    }
+                    let delivery = match &entry {
+                        Some(entry) => entry,
+                        None => {
+                            let (_, uploaded) = self
+                                .pending_invocation_entry(&self.oplog, invocation.clone(), None)
+                                .await?;
+                            entry.insert(uploaded)
+                        }
+                    };
+                    match self
+                        .state_actor
+                        .append_delivery_if_version(
+                            delivery.clone(),
+                            target,
+                            ResultGenerations::of(&status),
+                            self.lock_for_send().await?,
+                        )
+                        .await?
+                    {
+                        DeliveryAppendOutcome::Retry => continue,
+                        DeliveryAppendOutcome::Decided(outcome) => return Ok(outcome),
+                    }
+                }
             }
             OwnerSend::PromiseValue { number, value } => {
                 let target = SendTarget::Promise { number };
@@ -1805,9 +1842,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .upload_payload_owned(TypedSchemaValue::new(schema, value))
                     .await
                     .map_err(WorkerExecutorError::runtime)?;
-                (OplogEntry::promise_completed(number, value), target)
+                let entry = OplogEntry::promise_completed(number, value);
+                self.state_actor
+                    .append_send(entry, target, self.lock_for_send().await?)
+                    .await
             }
-        };
+        }
+    }
+
+    /// The lifecycle of an owner that is not deleted or retired, for an append of a send.
+    async fn lock_for_send(&self) -> Result<OwnedMutexGuard<WorkerLifecycle>, WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker_owned().await;
         if instance_guard.ensure_not_deleting().is_err() {
             return Err(WorkerExecutorError::invalid_request(
@@ -1817,9 +1861,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if self.owner_retirement_requested.is_cancelled() {
             return Err(self.retirement_error());
         }
-        self.state_actor
-            .append_send(entry, target, instance_guard)
-            .await
+        Ok(instance_guard)
     }
 
     /// Registers the wakes of every committed future invocation. Scheduler storage keeps an

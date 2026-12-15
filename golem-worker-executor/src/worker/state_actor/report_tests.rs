@@ -1170,6 +1170,46 @@ async fn a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins(
     );
     assert_eq!(stored_deliveries().await, 1);
 
+    let deliver_if_version = async |invocation_id: InvocationId, expected: ResultGenerations| {
+        actor
+            .append_delivery_if_version(
+                delivery(invocation_id).await,
+                SendTarget::Webhook {
+                    number: 0,
+                    invocation_id,
+                },
+                expected,
+                lifecycle.clone().lock_owned().await,
+            )
+            .await
+            .unwrap()
+    };
+    let status = actor.status().await;
+    let looked_up = ResultGenerations::of(&status);
+    assert!(
+        matches!(
+            deliver_if_version(
+                InvocationId(uuid::Uuid::new_v4()),
+                ResultGenerations {
+                    change: looked_up.change.wrapping_sub(1),
+                    ..looked_up
+                },
+            )
+            .await,
+            DeliveryAppendOutcome::Retry
+        ),
+        "a delivery looked up before a result change is looked up again"
+    );
+    assert!(
+        matches!(
+            deliver_if_version(accepted, looked_up).await,
+            DeliveryAppendOutcome::Retry
+        ),
+        "a delivery that another send stored after the lookup is looked up again, so its \
+         request is compared"
+    );
+    assert_eq!(stored_deliveries().await, 1);
+
     oplog
         .add(OplogEntry::error(
             None,

@@ -245,6 +245,29 @@ pub(super) enum InvocationAppendOutcome {
     Appended(StoredAppend),
 }
 
+pub(super) enum DeliveryAppendOutcome {
+    /// The invocation results changed, or another send stored the delivery, after the caller
+    /// looked it up; the caller looks it up again.
+    Retry,
+    Decided(SendOutcome),
+}
+
+/// The invocation result generations of the status in which a caller looked up a delivery.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResultGenerations {
+    pub change: u64,
+    pub revert: u64,
+}
+
+impl ResultGenerations {
+    pub(super) fn of(status: &AgentStatusRecord) -> Self {
+        Self {
+            change: status.invocation_results.change_generation(),
+            revert: status.invocation_results.revert_generation(),
+        }
+    }
+}
+
 /// The webhook or the promise of the owner that a send goes to.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SendTarget {
@@ -359,12 +382,15 @@ enum StatusJob {
     },
     /// Appends a send to a webhook or a promise and commits it, after `send_decision` admits it.
     /// The check and the append run in this one job, so of two sends to one promise only the
-    /// first is appended. A failed owner keeps the send; it is not started for it.
+    /// first is appended. A failed owner keeps the send; it is not started for it. With
+    /// `expected_results`, the job appends nothing and asks for a retry when the invocation
+    /// results changed, or another send stored the delivery, after the caller looked it up.
     AppendSend {
         entry: Box<OplogEntry>,
         target: SendTarget,
+        expected_results: Option<ResultGenerations>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
-        done: oneshot::Sender<Result<SendOutcome, WorkerExecutorError>>,
+        done: oneshot::Sender<Result<DeliveryAppendOutcome, WorkerExecutorError>>,
     },
     /// Folds the entries that the oplog committed by itself, on its commit threshold, into the
     /// published status. Commits nothing. The oplog queues it through its auto-commit listener.
@@ -726,6 +752,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     StatusJob::AppendSend {
                         entry,
                         target,
+                        expected_results,
                         instance_guard,
                         done,
                     } => {
@@ -736,11 +763,27 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                         .commit_and_update_state(CommitLevel::Always, None)
                                         .await?;
                                 }
-                                if let Some(outcome) =
-                                    send_decision(&state.last_known_status.load(), &target)
-                                {
-                                    return Ok(outcome);
+                                let status = state.last_known_status.load();
+                                if let Some(expected) = expected_results {
+                                    let current = ResultGenerations::of(&status);
+                                    if current.change != expected.change
+                                        || current.revert != expected.revert
+                                    {
+                                        return Ok(DeliveryAppendOutcome::Retry);
+                                    }
                                 }
+                                if let Some(outcome) = send_decision(&status, &target) {
+                                    // Another send stored this delivery after the caller's
+                                    // lookup. The caller looks it up again, so that it compares
+                                    // its request with the stored one.
+                                    if expected_results.is_some()
+                                        && outcome == SendOutcome::AlreadyAccepted
+                                    {
+                                        return Ok(DeliveryAppendOutcome::Retry);
+                                    }
+                                    return Ok(DeliveryAppendOutcome::Decided(outcome));
+                                }
+                                drop(status);
                                 let index = state.oplog.add(*entry).await.inspect_err(|error| {
                                     if let OplogError::Fenced(fence) = error {
                                         state.retire_fenced_agent(fence.clone());
@@ -756,7 +799,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 if let WorkerInstance::Running(running) = instance_guard.state() {
                                     running.sender.send(WorkerCommand::WorkAvailable).unwrap();
                                 }
-                                Ok(SendOutcome::Accepted)
+                                Ok(DeliveryAppendOutcome::Decided(SendOutcome::Accepted))
                             },
                             done,
                         )
@@ -1121,10 +1164,42 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         target: SendTarget,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
     ) -> Result<SendOutcome, WorkerExecutorError> {
+        match self
+            .run_append_send(entry, target, None, instance_guard)
+            .await?
+        {
+            DeliveryAppendOutcome::Decided(outcome) => Ok(outcome),
+            DeliveryAppendOutcome::Retry => {
+                unreachable!("a send without expected result generations is never retried")
+            }
+        }
+    }
+
+    /// [`Self::append_send`] for the webhook delivery that the caller looked up, in a status with
+    /// the `expected` result generations, and found new.
+    pub(super) async fn append_delivery_if_version(
+        &self,
+        entry: OplogEntry,
+        target: SendTarget,
+        expected: ResultGenerations,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<DeliveryAppendOutcome, WorkerExecutorError> {
+        self.run_append_send(entry, target, Some(expected), instance_guard)
+            .await
+    }
+
+    async fn run_append_send(
+        &self,
+        entry: OplogEntry,
+        target: SendTarget,
+        expected_results: Option<ResultGenerations>,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<DeliveryAppendOutcome, WorkerExecutorError> {
         self.commit
             .run_status_job(|done| StatusJob::AppendSend {
                 entry: Box::new(entry),
                 target,
+                expected_results,
                 instance_guard,
                 done,
             })

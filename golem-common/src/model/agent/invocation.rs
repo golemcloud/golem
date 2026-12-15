@@ -652,6 +652,23 @@ impl AgentInvocationPayload {
                     && caller == other_caller
                     && scope_card == other_card
             }
+            // The acceptance time is the executor's, not the sender's.
+            (
+                Self::WebhookDelivery {
+                    webhook_number,
+                    request,
+                    caller,
+                    ..
+                },
+                Self::WebhookDelivery {
+                    webhook_number: other_number,
+                    request: other_request,
+                    caller: other_caller,
+                    ..
+                },
+            ) => {
+                webhook_number == other_number && request == other_request && caller == other_caller
+            }
             _ => self == other,
         }
     }
