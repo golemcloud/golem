@@ -39,6 +39,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
+use std::time::Instant;
 use uuid::Uuid;
 
 /// The host functions whose calls are waits.
@@ -669,10 +670,11 @@ fn retained<T>(read: Result<T, ServiceError>) -> anyhow::Result<Option<T>> {
 ///
 /// It reads each anchor that is not on the page by its index. The server scans the oplog for the
 /// component revision of such an anchor. All these scans of one page share one scan budget: the
-/// allowance that the server gives the first scan. When the budget ends, the page is incomplete.
-/// Its cursor continues the page and the scan where they stopped, and keeps what the page found
-/// about the anchors of the entries that it did not show. So every page makes progress, also when
-/// the anchors of one entry need more than one budget.
+/// allowance that the server gives the first scan. The time of the budget also bounds the time of
+/// all the anchor reads of the page, also of the reads that need no scan. When the budget ends,
+/// the page is incomplete. Its cursor continues the page and the scan where they stopped, and
+/// keeps what the page found about the anchors of the entries that it did not show. So every page
+/// makes progress, also when the anchors of one entry need more than one budget.
 pub async fn read_timeline_page(
     client: &impl WorkerClient,
     environment_id: &EnvironmentId,
@@ -767,8 +769,16 @@ pub async fn read_timeline_page(
     }
     let mut revision_scan = cursor.and_then(|cursor| cursor.revision_scan);
     let mut remaining: Option<OplogScanAllowance> = None;
+    // The server charges a read only for its scan, not for the reads around it, so the time that
+    // the first read was granted also bounds the time of all the anchor reads of the page.
+    let started = Instant::now();
+    let mut granted_millis: Option<u64> = None;
     entries
         .read_anchors(async |index| {
+            if let (Some(left), Some(granted)) = (&mut remaining, granted_millis) {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                left.millis = left.millis.min(granted.saturating_sub(elapsed));
+            }
             if remaining.is_some_and(|left| left.entries == 0 || left.millis == 0) {
                 return Ok(None);
             }
@@ -806,6 +816,7 @@ pub async fn read_timeline_page(
                     .millis
                     .saturating_sub(read.scan.charged_millis),
             });
+            granted_millis.get_or_insert(read.scan.limit.millis);
             revision_scan = Some(read.revision_scan);
             Ok(read
                 .entry

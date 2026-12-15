@@ -49,6 +49,7 @@ use golem_schema::Empty;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 use test_r::test;
 use uuid::Uuid;
 
@@ -533,6 +534,11 @@ struct RecreatedAgent {
     scan_budget: u64,
     /// The number of entries that these scans read.
     scanned: AtomicU64,
+    /// The time limit of a single-entry read without a component revision, which the server
+    /// charges only for its scan.
+    scan_millis: u64,
+    /// How long a single-entry read without a component revision takes, without a charge.
+    anchor_delay: Duration,
 }
 
 /// The fingerprint of the incarnation whose oplog is `oplog`.
@@ -654,8 +660,11 @@ impl WorkerClient for RecreatedAgent {
         let oplog = self.oplog(expected_fingerprint)?;
         let limit = OplogScanAllowance {
             entries: scan_entries.unwrap_or(u64::MAX).min(self.scan_budget),
-            millis: scan_millis.unwrap_or(u64::MAX).min(1000),
+            millis: scan_millis.unwrap_or(u64::MAX).min(self.scan_millis),
         };
+        if component_revision.is_none() {
+            tokio::time::sleep(self.anchor_delay).await;
+        }
         let from = revision_scan.map_or(1, |point| point.next_oplog_index.as_u64());
         assert!(from <= oplog_index, "the scan continues after the entry");
         let needed = match component_revision {
@@ -852,6 +861,8 @@ async fn the_reads_of_a_page_expect_the_incarnation_that_the_page_read() {
             reads: AtomicUsize::new(0),
             scan_budget: u64::MAX,
             scanned: AtomicU64::new(0),
+            scan_millis: 1000,
+            anchor_delay: Duration::ZERO,
         };
         let read = async |recreated_after| {
             read_timeline_page(
@@ -910,6 +921,8 @@ async fn the_cursor_of_a_page_expects_the_incarnation_of_the_earlier_pages() {
         reads: AtomicUsize::new(0),
         scan_budget: u64::MAX,
         scanned: AtomicU64::new(0),
+        scan_millis: 1000,
+        anchor_delay: Duration::ZERO,
     };
 
     let first = read_timeline_page(&server, &ENVIRONMENT, &AGENT, None, None, 1)
@@ -1046,6 +1059,8 @@ fn scanning_server(
         reads: AtomicUsize::new(0),
         scan_budget,
         scanned: AtomicU64::new(0),
+        scan_millis: 1000,
+        anchor_delay: Duration::ZERO,
     }
 }
 
@@ -1118,6 +1133,47 @@ async fn the_anchor_reads_of_a_page_share_one_scan_budget() {
     // The second page reads the anchors 2 and 10 for 1 and 8 entries of its budget. The third
     // page reads the anchor 18 for 8 entries, from where the scan stopped.
     assert_eq!(pages, vec![(false, 0), (true, 9), (false, 8)]);
+}
+
+/// The time of the scan budget bounds the time of all the anchor reads of a page, also when the
+/// server charges none of it to a scan. Each anchor read takes 150 ms and the server grants
+/// 200 ms, so the second page cannot read its three anchors, which take at least 450 ms; it is
+/// incomplete, and the pages after it show the rest. Each entry is on the timeline once.
+#[test]
+async fn the_time_of_the_scan_budget_bounds_the_anchor_reads_of_a_page() {
+    let mut server = scanning_server(
+        vec![
+            started(2, 0xa, "first"),
+            started(10, 0xb, "second"),
+            started(18, 0xc, "third"),
+            start(30, "http::client::send", Some(2)),
+            start(31, "http::client::send", Some(10)),
+            start(32, "http::client::send", Some(18)),
+        ],
+        32,
+        u64::MAX,
+    );
+    server.scan_millis = 200;
+    server.anchor_delay = Duration::from_millis(150);
+
+    let (entries, pages) = read_all(&server, 3, 10).await;
+
+    assert_eq!(
+        entries,
+        vec![
+            entry(2, Some(0xa), step(InvocationPhase::Started, Some("first"))),
+            entry(
+                10,
+                Some(0xb),
+                step(InvocationPhase::Started, Some("second"))
+            ),
+            entry(18, Some(0xc), step(InvocationPhase::Started, Some("third"))),
+            entry(30, Some(0xa), call("http::client::send")),
+            entry(31, Some(0xb), call("http::client::send")),
+            entry(32, Some(0xc), call("http::client::send")),
+        ]
+    );
+    assert!(pages[1].0, "the second page is incomplete: {pages:?}");
 }
 
 /// The cursor of a page whose budget ends while it follows a chain of anchors keeps what the
