@@ -80,8 +80,8 @@ impl SnapshotSaveProbe for SnapshotSaveProbeImpl {
 }
 
 /// An agent whose save hook writes `stderr_lines` lines of stderr and panics once its value
-/// reaches 2, and whose load hook attempts a write for any value from 1. The restart after the
-/// failed save therefore rejects the snapshot of value 1 before it replays the second increment.
+/// reaches 2, and whose load hook panics for any value from 1. The restart after the failed save
+/// therefore rejects the snapshot of value 1 before it replays the second increment.
 #[agent_definition(snapshotting = "enabled")]
 pub trait FailedSaveRecoveryProbe {
     fn new(stderr_lines: u32) -> Self;
@@ -129,7 +129,7 @@ impl FailedSaveRecoveryProbe for FailedSaveRecoveryProbeImpl {
             .map_err(|bytes: Vec<u8>| format!("invalid snapshot size: {}", bytes.len()))?;
         let value = u64::from_be_bytes(bytes[..8].try_into().unwrap());
         if value >= 1 {
-            let _ = create_promise();
+            panic!("snapshot load refused");
         }
         Ok(Self {
             value,

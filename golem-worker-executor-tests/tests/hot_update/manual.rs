@@ -1138,6 +1138,10 @@ async fn a_manual_update_whose_save_hook_makes_a_side_effect_fails_as_read_only(
                 )),
             "{mode}: {details}"
         );
+        assert!(
+            !details.contains("periodic snapshot save stderr"),
+            "{mode}: the failed update keeps the save's stderr out: {details}"
+        );
         assert_ne!(
             failed.component_revision, target.revision,
             "{mode}: the agent keeps its revision"

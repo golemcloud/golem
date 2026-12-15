@@ -626,9 +626,16 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     .get_public_state()
                     .event_service()
                     .get_last_invocation_errors();
-                    let error = snapshot_hook_error_text(error, &stderr);
+                    let text = snapshot_hook_error_text(error, &stderr);
+                    // The text of a read-only violation leaves out stderr; the agent event keeps it.
+                    let text = match error {
+                        AgentError::ReadOnlyViolation(_) if !stderr.is_empty() => {
+                            format!("{text}\n\n{stderr}")
+                        }
+                        _ => text,
+                    };
                     (
-                        format!("Periodic snapshot save function failed: {error}"),
+                        format!("Periodic snapshot save function failed: {text}"),
                         "guest_error",
                     )
                 }

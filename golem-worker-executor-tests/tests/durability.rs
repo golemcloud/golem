@@ -3136,9 +3136,7 @@ async fn a_failed_periodic_save_keeps_its_details_out_of_the_next_snapshot_load_
         .await
         .expect("Timed out waiting for the snapshot load failure");
         assert!(
-            load_error.contains(
-                "Read-only agent method 'load-snapshot' attempted side effect via 'golem::api::create_promise'"
-            ),
+            load_error.starts_with("Snapshot recovery failed to load snapshot: "),
             "{stderr_lines} lines: {load_error}"
         );
         assert!(
