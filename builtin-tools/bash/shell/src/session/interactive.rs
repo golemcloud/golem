@@ -127,8 +127,9 @@ impl Session {
             } else if !command.is_empty() && !hung_up {
                 if self.shell.options().enable_command_history {
                     let _ = self.shell.add_to_history(&command);
-                    self.trim_history();
                 }
+                // The limit applies to the entries there, also while recording is off.
+                self.trim_history();
                 let lines = command.lines().count().max(1);
                 // A line with no command runs nothing, so `$?` stays as it was.
                 let result = if empty {
@@ -446,8 +447,14 @@ fn exit(
                 use std::io::Write;
                 let _ = context.stderr().write_all(b"exit\n");
             }
-            if args.len() > 2 {
-                let numeric = args[1].to_string().trim().parse::<i64>().is_ok();
+            // As bash does, `exit` skips one `--` before its status.
+            let first = if args.get(1).is_some_and(|arg| arg.to_string() == "--") {
+                2
+            } else {
+                1
+            };
+            if args.len() > first + 1 {
+                let numeric = args[first].to_string().trim().parse::<i64>().is_ok();
                 if numeric {
                     return Err(brush_core::Error::from(brush_core::ErrorKind::BuiltinError(
                         Box::new(TooManyArguments),
@@ -455,7 +462,7 @@ fn exit(
                     ))
                     .into_fatal());
                 }
-                args.truncate(2);
+                args.truncate(first + 1);
             }
         }
         (*EXIT)(context, args).await

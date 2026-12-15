@@ -313,6 +313,36 @@
       }
     },
     {
+      "name": "session: exit skips -- before too many arguments",
+      "script": "exit -- 7 8\necho next:$?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: exit skips -- before its status",
+      "script": "exit -- 7\necho never\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: exit skips -- before a status that is not a number",
+      "script": "exit -- x\necho next:$?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
       "name": "session: another signal that ends the shell ends the session (USR1)",
       "script": "trap 'echo trap $?' EXIT\nkill -USR1 $$; echo same $?\necho next\n",
       "tags": [

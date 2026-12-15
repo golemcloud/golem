@@ -270,6 +270,36 @@
     "text": "sub 4\nbye\n"
    }
   },
+  "session: exit skips -- before a status that is not a number": {
+   "script": "5a377fd7a56d016c",
+   "status": 0,
+   "stderr": {
+    "text": "exit\nbash: exit: x: numeric argument required\nexit\n"
+   },
+   "stdout": {
+    "text": "next:2\n"
+   }
+  },
+  "session: exit skips -- before its status": {
+   "script": "ad7abe9b9bb4d517",
+   "status": 7,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": ""
+   }
+  },
+  "session: exit skips -- before too many arguments": {
+   "script": "e963eb7e8fdbb578",
+   "status": 0,
+   "stderr": {
+    "text": "exit\nbash: exit: too many arguments\nexit\n"
+   },
+   "stdout": {
+    "text": "next:2\n"
+   }
+  },
   "session: exit with a status that is not a number goes on": {
    "script": "7699fcc8961bc93c",
    "status": 0,

@@ -1398,6 +1398,14 @@ fn history_follows_the_history_option_and_histsize() {
             stdout,
             "k:/$ k:/$ hidden\nk:/$ k:/$     1  set +o history\n    2  history\nk:/$ "
         );
+        // `HISTSIZE` applies to the entries already there while recording is off.
+        let (stdout, _, _) = interact(
+            &keyed("k"),
+            "/",
+            "echo alpha\nset +o history\nHISTSIZE=0\nhistory\n",
+        )
+        .await;
+        assert_eq!(stdout, "k:/$ alpha\nk:/$ k:/$ k:/$ k:/$ ");
         // `HISTSIZE` keeps the last commands, numbered from 1 again; `HISTSIZE=0` keeps nothing,
         // and a negative `HISTSIZE` keeps everything.
         let (stdout, _, _) = interact(
