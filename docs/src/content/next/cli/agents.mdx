@@ -400,6 +400,20 @@ The trace follows the calls that each oplog records, one actor at a time. Each a
 
 A function that actor code calls runs in the oplog of the actor that hosts it, and shows as a node of that actor with the index of its `Start` entry.
 
+### Retrying an invocation
+
+`golem invocation retry` invokes the recorded request of a finished invocation again, as a new invocation:
+
+```shell copy
+golem invocation retry '<agent ID>.<UUID>'
+```
+
+You can retry a completed, background-failed or failed invocation of an actor method, and one that was cancelled after it started. The retry gets a new invocation ID, and the original keeps its state and result. The retry runs under your own authority, not the original caller's. It uses the idempotency key of `--idempotency-key`, or a fresh key, and never the key of the original.
+
+The retry needs `invocation : read` on the original and every check of the new request, such as `agent : invoke` on the method. The CLI reads the recorded request from the oplog of the actor, so it also needs `oplog : read` on the actor. The request is what the original received when it started: input that was streamed to it after it started is not part of the request.
+
+You cannot retry a pending, scheduled or running invocation, the constructor run of an actor, or a standalone function invocation.
+
 ## Shell access
 
 Use `golem ssh` to run shell commands on an actor. See [Actor Shell Access](/next/cli/ssh) for interactive sessions, scripts, access controls, and recovery after a disconnect.

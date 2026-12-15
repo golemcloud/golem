@@ -17,6 +17,7 @@ use golem_rust::schema::wit::{
 
 struct MethodFailure {
     count: i64,
+    failed_once: bool,
     type_name: &'static str,
 }
 
@@ -24,6 +25,7 @@ impl MethodFailure {
     fn new(type_name: &'static str) -> Self {
         Self {
             count: 0,
+            failed_once: false,
             type_name,
         }
     }
@@ -67,6 +69,16 @@ impl ExclusiveAgent for MethodFailure {
             drop(stream);
             self.fail();
             return Err(custom_error("method gave up with an input stream"));
+        }
+        if method_name == "fail_once" {
+            let value = input.take::<i64>().map_err(custom_error)?;
+            input.finish().map_err(custom_error)?;
+            if !self.failed_once {
+                self.failed_once = true;
+                return Err(custom_error("method gave up once"));
+            }
+            let value = direct::encode_async(&value).await.map_err(custom_error)?;
+            return Ok(AgentInvocationResult { value: Some(value) });
         }
         if method_name == "fail_after_http" || method_name == "fail_stream_after_http" {
             let url = input.take::<String>().map_err(custom_error)?;
@@ -194,6 +206,7 @@ golem_rust::ctor::__support::ctor_parse!(
                     },
                     methods: [
                         "fail",
+                        "fail_once",
                         "fail_input",
                         "fail_after_http",
                         "fail_stream_after_http",
@@ -214,6 +227,13 @@ golem_rust::ctor::__support::ctor_parse!(
                                 "input".into(),
                                 EnrichedParameterSchema::Value(
                                     <AgentStream<u32>>::get_type().get_schema_graph().unwrap(),
+                                ),
+                            )]
+                        } else if name == "fail_once" {
+                            vec![(
+                                "value".into(),
+                                EnrichedParameterSchema::Value(
+                                    i64::get_type().get_schema_graph().unwrap(),
                                 ),
                             )]
                         } else if name == "fail_after_http" || name == "fail_stream_after_http" {
