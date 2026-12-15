@@ -274,7 +274,7 @@ fn update_status_with_precomputed_regions(
     let skipped_regions = &skipped;
     let requests = InvocationRequests::of_status(&last_known);
     let webhooks_and_promises =
-        fields::WebhookAndPromiseFields::of_status(&last_known).fold(&new_entries);
+        fields::WebhookAndPromiseFields::of_status(&last_known).fold(&new_entries, deleted_regions);
     let mut invocations_since_snapshot = last_known.invocations_since_snapshot;
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;

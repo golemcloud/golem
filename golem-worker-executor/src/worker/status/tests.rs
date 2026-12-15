@@ -546,6 +546,82 @@ fn webhook_records_count_pending_deliveries_and_removals_per_webhook() {
     assert_eq!(send_decision(&open, &webhook(2, key(6))), None);
 }
 
+#[test]
+fn a_revert_undoes_webhook_and_promise_records_but_keeps_their_numbers_used() {
+    use golem_common::base_model::webhook::{WebhookKind, WebhookOptions};
+    use golem_common::model::agent::{PromiseState, WebhookState};
+
+    let options = || {
+        Box::new(WebhookOptions {
+            methods: vec!["POST".into()],
+            max_body_bytes: 1024,
+            buffered_count: 8,
+        })
+    };
+    let creator = InvocationId(Uuid::from_u128(11));
+    let mut entries: BTreeMap<_, _> = [
+        OplogEntry::webhook_created(0, WebhookKind::OneShot, options(), None),
+        OplogEntry::promise_created(
+            1,
+            OplogPayload::Inline(Box::new(golem_common::schema::SchemaGraph::empty())),
+            creator,
+            None,
+        ),
+        OplogEntry::webhook_created(2, WebhookKind::Multishot, options(), None),
+        OplogEntry::promise_completed(1, OplogPayload::Inline(Box::new(promise_value(17)))),
+        OplogEntry::webhook_gate(0, false),
+        OplogEntry::webhook_closed(0),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    entries.insert(
+        OplogIndex::from_u64(7),
+        OplogEntry::revert(
+            OplogRegion {
+                start: OplogIndex::from_u64(3),
+                end: OplogIndex::from_u64(6),
+            },
+            ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
+        ),
+    );
+
+    let status = update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord::default(),
+        entries,
+        &RetryConfig::default(),
+    )
+    .unwrap();
+
+    let webhook = &status.webhooks[&0];
+    assert_eq!(
+        webhook.state,
+        WebhookState::Open,
+        "the closing was reverted"
+    );
+    assert!(webhook.gate_open, "the gate change was reverted");
+    assert!(
+        !status.webhooks.contains_key(&2),
+        "the creation of webhook 2 was reverted"
+    );
+    let promise = &status.promises[&1];
+    assert_eq!(promise.state, PromiseState::Open, "the send was reverted");
+    assert_eq!(promise.value_entry, None);
+    assert_eq!(
+        send_decision(&status, &SendTarget::Promise { number: 1 }),
+        None,
+        "the promise takes a new send"
+    );
+    assert_eq!(
+        status.next_webhook_or_promise_number,
+        Some(3),
+        "the number of the reverted webhook is not given again"
+    );
+}
+
 /// The region fold of `entries` from `baseline` and its pending updates.
 fn fold_regions(
     baseline: &AgentStatusRecord,

@@ -1256,9 +1256,10 @@ pub(super) fn calculate_plugin_status(
 /// The owner's webhooks, promises, queued webhook deliveries and next webhook or promise number
 /// after `entries`.
 ///
-/// The fold applies these records in reverted regions too. A send to a promise and a request to
-/// a webhook were accepted from outside the agent, as pending invocations are, and a number that
-/// the owner handed out must never name a second webhook or promise.
+/// A revert undoes the creation, the closing, the gate and the promise send that the reverted
+/// region holds, but the number of a reverted webhook or promise stays used: a number that the
+/// owner handed out must never name a second webhook or promise. A webhook delivery is a pending
+/// invocation and outlives a revert as pending invocations do.
 ///
 /// A delivery's request counts against its webhook until the delivery finishes, which buffers
 /// the request, or until a `CancelPendingInvocation` removes it. A failed delivery runs again,
@@ -1280,8 +1281,25 @@ impl WebhookAndPromiseFields {
         }
     }
 
-    pub(super) fn fold(mut self, entries: &BTreeMap<OplogIndex, OplogEntry>) -> Self {
+    pub(super) fn fold(
+        mut self,
+        entries: &BTreeMap<OplogIndex, OplogEntry>,
+        deleted_regions: &DeletedRegions,
+    ) -> Self {
         for (index, entry) in entries {
+            if deleted_regions.is_in_deleted_region(*index) {
+                match entry {
+                    OplogEntry::WebhookCreated { number, .. }
+                    | OplogEntry::PromiseCreated { number, .. } => {
+                        self.allocate(*number);
+                        continue;
+                    }
+                    OplogEntry::WebhookClosed { .. }
+                    | OplogEntry::WebhookGate { .. }
+                    | OplogEntry::PromiseCompleted { .. } => continue,
+                    _ => {}
+                }
+            }
             match entry {
                 OplogEntry::WebhookCreated {
                     number,
