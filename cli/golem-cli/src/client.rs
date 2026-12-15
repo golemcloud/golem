@@ -815,6 +815,38 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn rejects_an_invalid_server_id_before_authenticating() {
+        let acceptor = poem::listener::TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let port = acceptor.local_addr()[0].as_socket_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let endpoint = poem::endpoint::make({
+            let requests = requests.clone();
+            move |_| {
+                requests.fetch_add(1, Ordering::SeqCst);
+                async {
+                    poem::web::Json(
+                        serde_json::json!({"version": "1.2.3", "serverId": "not-an-issuer"}),
+                    )
+                }
+            }
+        });
+        let server = tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(endpoint));
+        let url = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let error = connect(&url).await.err().unwrap();
+        server.abort();
+
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            error.to_string(),
+            "The server returned an invalid server ID"
+        );
+    }
+
     fn starting_response() -> poem::Response {
         poem::Response::builder()
             .status(poem::http::StatusCode::SERVICE_UNAVAILABLE)
