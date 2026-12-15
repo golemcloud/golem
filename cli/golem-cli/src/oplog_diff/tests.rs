@@ -940,18 +940,19 @@ fn a_cursor_reads_back_as_itself() {
     for invalid in [held("3@2"), held(&too_many.join(","))] {
         assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
     }
-    // The frames after the last full block start at or before it, in the order of their
-    // offsets, at most 16 of them, and a body after a full block has none.
+    // The frames after the last full block, at most 16, are in the order in which their bytes
+    // were hashed; the first starts at or before the block, and a body after a full block has
+    // none.
     let tail = |length: u64, tail: &str| {
         format!("call.1.1.r.c3-0-~{length}-{state}-{tail}-n-n-n.n.r.n.n.n.n")
     };
     assert!(DiffCursor::from_str(&tail(70, "60@1,64@2")).is_ok());
     assert!(DiffCursor::from_str(&tail(64, "n")).is_ok());
+    assert!(DiffCursor::from_str(&tail(70, "60@1,66@2,60@3")).is_ok());
     let seventeen = (0..17).map(|n| format!("{n}@2")).collect::<Vec<_>>();
     for invalid in [
         tail(70, "n"),
         tail(70, "65@1"),
-        tail(70, "64@2,60@1"),
         tail(70, "60@1,70@2"),
         tail(64, "60@1"),
         tail(17, &seventeen.join(",")),
@@ -2198,6 +2199,41 @@ async fn a_request_body_whose_last_bytes_come_from_more_than_16_frames_is_not_co
         );
         assert_eq!(shown_body(a).await["compared"], compared, "{frames} frames");
     }
+}
+
+/// A restart can record a part of a body again while the send stays open across pages, so the
+/// frames after the last full block of SHA-256 are not in the order of their offsets. Every
+/// cursor that the diff prints reads back, and the diff is the same at every page size.
+#[test]
+async fn a_request_body_recorded_again_after_a_restart_crosses_diff_pages() {
+    let end = || SerializableP3HttpRequestBodyFrame::End;
+    let send = |body: &str| {
+        let frames = vec![
+            data(0, &body[..70]),
+            data(66, &body[66..76]),
+            data(60, &body[60..80]),
+            end(),
+        ];
+        recorded_send(frames, vec![], 2, true)
+    };
+    let body = "0123456789".repeat(8);
+    let mut other = body.clone().into_bytes();
+    other[78] = b'x';
+    let other = String::from_utf8(other).unwrap();
+
+    let same = paged_at(DiffAlignment::Call, &send(&body), &send(&body), [ONE_PAGE]).await;
+    // The send, two other items before each of its four frames, and the item after it.
+    assert_eq!(same.1, 10, "the sends are the same");
+    assert_eq!(
+        paged_aligned(DiffAlignment::Call, &send(&body), &send(&body)).await,
+        same
+    );
+    let differ = paged_at(DiffAlignment::Call, &send(&body), &send(&other), [ONE_PAGE]).await;
+    assert_eq!(differ.1, 0, "the last bytes differ");
+    assert_eq!(
+        paged_aligned(DiffAlignment::Call, &send(&body), &send(&other)).await,
+        differ
+    );
 }
 
 /// SHA-256 hashes at most `u64::MAX / 8` bytes. A cursor whose body is longer is refused, and a

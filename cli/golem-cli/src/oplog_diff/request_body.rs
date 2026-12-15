@@ -338,18 +338,17 @@ impl RequestBody {
             *word = u32::from_be_bytes(*bytes);
         }
         let tail = frames_from_cursor(tail)?;
-        // The frames after the last full block start at or before it, in the order of their
-        // offsets, and a body after a full block has none.
+        // The frames after the last full block are in the order in which their bytes were
+        // hashed, which a restart that recorded a part again can make another order than their
+        // offsets. The first starts at or before the block, and a body after a full block has
+        // none. A frame whose bytes do not continue the ones before loses the body on the page
+        // that reads it again.
         let block_end = length / 64 * 64;
-        let ordered = tail.windows(2).all(|pair| pair[0].offset <= pair[1].offset);
         let fits = match tail.first() {
             None => block_end == length,
             Some(first) => first.offset <= block_end && block_end < length,
         };
-        if tail.len() > MAX_TAIL_FRAMES
-            || !ordered
-            || !fits
-            || tail.iter().any(|frame| frame.offset >= length)
+        if tail.len() > MAX_TAIL_FRAMES || !fits || tail.iter().any(|frame| frame.offset >= length)
         {
             return None;
         }
