@@ -4,6 +4,10 @@ import { GolemIcon } from "@/components/golem-logo"
 
 # REST API
 
+`GET /version` does not require credentials. It returns `version`, the software version, and
+`serverId`, the installation's persisted Golem issuer. The server ID stays the same if you change
+the public host of the installation.
+
 <Cards>
   <Cards.Card title="Account" href="rest-api/account" />
   <Cards.Card title="Api Deployment" href="rest-api/api-deployment" />

@@ -94,6 +94,7 @@ use uuid::{Uuid, uuid};
 declare_structs! {
     pub struct VersionInfo {
         pub version: String,
+        pub server_id: String,
     }
 }
 
