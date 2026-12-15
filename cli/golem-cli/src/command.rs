@@ -3066,7 +3066,8 @@ pub mod invocation {
         /// secrets, quota tokens or stream inputs, whose values the record does not keep, and
         /// an idempotency key that names the original. The record keeps such a value as a
         /// placeholder string, so a request with a string argument equal to a placeholder, such
-        /// as `<redacted: secret>`, is refused too.
+        /// as `<redacted: secret>`, is refused too. The check of the key reads the invocations
+        /// of the agent under that key, which needs `agent : view` on the agent.
         ///
         /// The retry of a tool invocation hosted by an agent is refused before it sends
         /// anything. The server cannot yet bind the new invocation to the deployment revision
