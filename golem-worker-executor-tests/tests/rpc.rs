@@ -10973,6 +10973,8 @@ async fn assert_kept_rpc_call_is_not_found(
     caller: &ParsedAgentKey,
     method: &str,
 ) -> anyhow::Result<()> {
+    let caller_id = crate::agent::keyed_agent_id(caller_component.environment_id, caller);
+    let caller_fingerprint = executor.get_worker_metadata(&caller_id).await?.fingerprint;
     let result = executor
         .invoke_and_await_typed::<Result<(), String>>(
             caller_component,
@@ -10988,6 +10990,11 @@ async fn assert_kept_rpc_call_is_not_found(
     executor
         .invoke_and_await_agent(caller_component, caller, "get_self_uri", data_value!())
         .await?;
+    assert_eq!(
+        executor.get_worker_metadata(&caller_id).await?.fingerprint,
+        caller_fingerprint,
+        "{method} must leave the caller usable as the same incarnation, not a recreated one"
+    );
     Ok(())
 }
 
