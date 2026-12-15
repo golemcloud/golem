@@ -2913,9 +2913,9 @@ pub mod invocation {
         /// Invoke the recorded request of a finished invocation again, as a new invocation
         ///
         /// Retries a completed, background-failed, failed or cancelled invocation of an agent
-        /// method. The retry is a new invocation with its own ID, under your own authority and
-        /// the idempotency key of `--idempotency-key`, or a fresh key; it never uses the key of
-        /// the original. The original keeps its state and result.
+        /// method or of a tool hosted by an agent. The retry is a new invocation with its own ID,
+        /// under your own authority and the idempotency key of `--idempotency-key`, or a fresh
+        /// key; it never uses the key of the original. The original keeps its state and result.
         ///
         /// The retry needs `invocation : read` on the original and every check of the new
         /// request, such as `agent : invoke` on the method. The CLI also reads the recorded
@@ -2925,6 +2925,14 @@ pub mod invocation {
         /// Before it sends anything, the retry refuses a request that carried permission cards,
         /// secrets, quota tokens or stream inputs, whose values the record does not keep, and
         /// an idempotency key that names the original.
+        ///
+        /// The retry of a hosted tool needs `agent : exec` and the tool's `invoke`. The CLI reads
+        /// the tool's provisioning from its component in the current deployment, which needs
+        /// `environment : view`, `environment : view-tools` and `component : view`. The retry is
+        /// refused for a tool that provisions files, and for a tool whose provisioning the CLI
+        /// cannot read from its component, such as a built-in tool: the retry of a tool that
+        /// reads static `File` config must be decided as `invoke-tool-with-files` (GOL-1086),
+        /// which does not exist yet.
         #[command(after_help = crate::command_examples::INVOCATION_RETRY)]
         Retry {
             /// Invocation ID, `<agent ID>.<UUID>`.

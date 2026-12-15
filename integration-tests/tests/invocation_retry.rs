@@ -16,19 +16,34 @@ use crate::Tracing;
 use golem_cli::error::service::ServiceError;
 use golem_cli::invocation_retry::{InvocationRetry, RetriedInvocation, RetryError};
 use golem_cli::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
-use golem_client::api::{InvocationClient, InvocationClientLive};
-use golem_client::model::{InvocationOutcome, InvocationState};
+use golem_client::api::{
+    AgentClient, ComponentClientLive, EnvironmentClientLive, InvocationClient,
+    InvocationClientLive, RegistryServiceClient,
+};
+use golem_client::model::{
+    InvocationOutcome, InvocationState, NativeToolInvocationMode, NativeToolInvocationRequest,
+    NativeToolResult,
+};
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::component::ComponentDto;
+use golem_common::model::component::{
+    AgentFileOptions, AgentFilePath, AgentFilePermissions, ArchiveFilePath, CanonicalFilePath,
+    ComponentUpdate, ToolDeploymentConfigUpdate, ToolProvisionConfigUpdate,
+};
 use golem_common::model::environment::Environment;
 use golem_common::model::{IdempotencyKey, OwnedAgentId, OwnedInvocationId};
+use golem_common::schema::{ExternalTypedSchemaValue, IntoSchema, IntoTypedSchemaValue};
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{build_ifs_archive, component_update};
+use golem_test_framework::model::IFSEntry;
 use integration_tests::registry::{env_path, share_permissions};
 use pretty_assertions::assert_eq;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(Tracing);
@@ -37,6 +52,8 @@ inherit_test_dep!(EnvBasedTestDependencies);
 const PAGE_SIZE: u64 = 100;
 /// The argument of `fail_once`, which its successful run returns.
 const FAIL_ONCE_VALUE: i64 = 5;
+const STREAMING_TOOL: &str = "streaming";
+const NO_STREAM: &str = "no-stream";
 
 /// An agent whose `fail_once` invocation failed: the method fails on its first run only, so its
 /// retry succeeds.
@@ -116,10 +133,19 @@ async fn retry(
     let invocations = worker_service.invocation_http_client(token).await;
     let oplog_reads = worker_service.worker_http_client(token).await;
     let agents = worker_service.agent_http_client(token).await;
+    let registry = deps.registry_service().client(token).await;
+    let environments = EnvironmentClientLive {
+        context: registry.context.clone(),
+    };
+    let components = ComponentClientLive {
+        context: registry.context,
+    };
     InvocationRetry {
         invocations: &invocations,
         oplog_reads: &oplog_reads,
         agents: &agents,
+        environments: &environments,
+        components: &components,
         environment_id: env.id.0,
         page_size: PAGE_SIZE,
         max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
@@ -199,6 +225,208 @@ async fn a_retry_gets_a_new_id_and_the_original_keeps_its_failure(
         .await?;
     assert_eq!(new.summary.state, InvocationState::Completed);
     assert_eq!(new.summary.operation.as_deref(), Some("fail_once"));
+    Ok(())
+}
+
+/// The input of the `no-stream` command of the `streaming` tool.
+#[derive(IntoSchema)]
+struct StreamingInput {
+    value: String,
+}
+
+/// A finished invocation of the `streaming` tool hosted by a `ToolStreamingCaller` agent.
+struct HostedToolInvocation {
+    user: TestUserContext<EnvBasedTestDependencies>,
+    env: Environment,
+    provider: ComponentDto,
+    agent: OwnedAgentId,
+    original: OwnedInvocationId,
+}
+
+async fn hosted_tool_invocation(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<HostedToolInvocation> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let caller = user
+        .component(&env.id, "golem_it_tool_streaming_rust_caller_release")
+        .name("retry:caller")
+        .store()
+        .await?;
+    let provider = user
+        .component(&env.id, "golem_it_tool_streaming_rust_provider_release")
+        .name("retry:provider")
+        .with_tool_agent_binding("streaming", "ToolStreamingCaller")?
+        .store()
+        .await?;
+    let agent = user
+        .start_agent(&caller.id, agent_key!("ToolStreamingCaller", "retry"))
+        .await?;
+    let input: ExternalTypedSchemaValue = StreamingInput {
+        value: "retry".into(),
+    }
+    .into_typed_schema_value()?
+    .try_into()
+    .map_err(anyhow::Error::msg)?;
+    let response = deps
+        .worker_service()
+        .agent_http_client(&user.token)
+        .await
+        .invoke_tool(
+            &env.id.0,
+            Some(&IdempotencyKey::fresh().value),
+            &NativeToolInvocationRequest {
+                agent_id: Some(agent.agent_id.0),
+                component_id: None,
+                tool_name: STREAMING_TOOL.to_string(),
+                command_path: vec![NO_STREAM.to_string()],
+                input: Some(input),
+                mode: NativeToolInvocationMode::Await,
+                schedule_at: None,
+                env_overlay: Default::default(),
+            },
+        )
+        .await?;
+    Ok(HostedToolInvocation {
+        original: response.invocation_id.parse().map_err(anyhow::Error::msg)?,
+        user,
+        env,
+        provider,
+        agent,
+    })
+}
+
+/// The number of invocations of the `streaming` tool's `no-stream` command on the agent.
+async fn tool_invocations(
+    deps: &EnvBasedTestDependencies,
+    fixture: &HostedToolInvocation,
+) -> anyhow::Result<usize> {
+    Ok(invocation_client(deps, &fixture.user.token)
+        .await
+        .list_invocations(
+            &fixture.env.id.0,
+            &fixture.agent.agent_id.0,
+            Some(&format!("tool:{STREAMING_TOOL}/{NO_STREAM}")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?
+        .invocations
+        .len())
+}
+
+#[test]
+#[timeout("4m")]
+async fn a_hosted_tool_retry_gets_a_new_id(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = hosted_tool_invocation(deps).await?;
+
+    let retried = retry(
+        deps,
+        &fixture.env,
+        &fixture.user.token,
+        &fixture.original,
+        &IdempotencyKey::fresh(),
+    )
+    .await?;
+
+    assert_ne!(retried.invocation_id, fixture.original.to_string());
+    assert!(
+        matches!(
+            &retried.result,
+            Some(InvocationOutcome::Tool(tool)) if matches!(tool.result, NativeToolResult::Success(_))
+        ),
+        "the retry runs the tool command again: {:?}",
+        retried.result
+    );
+    assert_eq!(tool_invocations(deps, &fixture).await?, 2);
+    Ok(())
+}
+
+/// The start of a tool that reads static `File` config must be decided as
+/// `invoke-tool-with-files`, which does not exist yet, so the retry of such a tool is refused
+/// before it sends anything.
+#[test]
+#[timeout("4m")]
+async fn a_tool_with_provisioned_files_is_not_retried(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = hosted_tool_invocation(deps).await?;
+    let file = IFSEntry {
+        source_path: PathBuf::from("initial-file-system/files/foo.txt"),
+        target_path: CanonicalFilePath::from_abs_str("/config/foo.txt")
+            .map_err(anyhow::Error::msg)?,
+        permissions: AgentFilePermissions::ReadOnly,
+    };
+    let (_archive_dir, archive) =
+        build_ifs_archive(deps.component_directory(), std::slice::from_ref(&file)).await?;
+    let update = ComponentUpdate {
+        tool_deployment_config_updates: Some(BTreeMap::from([(
+            STREAMING_TOOL.try_into().map_err(anyhow::Error::msg)?,
+            ToolDeploymentConfigUpdate {
+                provision: Some(ToolProvisionConfigUpdate {
+                    config: None,
+                    env: None,
+                    plugin_updates: Vec::new(),
+                    files_to_add_or_update: BTreeMap::from([(
+                        ArchiveFilePath(file.target_path.clone()),
+                        AgentFileOptions {
+                            target_path: AgentFilePath(file.target_path.clone()),
+                            permissions: file.permissions,
+                        },
+                    )]),
+                    files_to_remove: Vec::new(),
+                    file_permission_updates: BTreeMap::new(),
+                }),
+                environment_binding: Default::default(),
+                component_bindings: None,
+                agent_bindings: None,
+            },
+        )])),
+        ..component_update(fixture.provider.revision)
+    };
+    fixture
+        .user
+        .registry_service_client()
+        .await
+        .update_component(
+            &fixture.provider.id.0,
+            &update,
+            None::<Vec<u8>>,
+            Some(tokio::fs::read(&archive).await?),
+        )
+        .await?;
+    fixture.user.deploy_environment(fixture.env.id).await?;
+
+    let refused = retry(
+        deps,
+        &fixture.env,
+        &fixture.user.token,
+        &fixture.original,
+        &IdempotencyKey::fresh(),
+    )
+    .await
+    .expect_err("the retry of a tool with provisioned files is refused");
+
+    assert!(
+        matches!(
+            refused.downcast_ref::<RetryError>(),
+            Some(RetryError::ReadsToolFiles { tool_name }) if tool_name == STREAMING_TOOL
+        ),
+        "the retry refuses a tool that reads static `File` config: {refused:?}"
+    );
+    assert_eq!(
+        tool_invocations(deps, &fixture).await?,
+        1,
+        "the refused retry submits nothing"
+    );
     Ok(())
 }
 
