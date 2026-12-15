@@ -2230,12 +2230,12 @@
         "startOffset": {
           "type": "integer",
           "minimum": 0,
-          "description": "Aligned by entry, the call of an entry that ends or continues a call, such as an `End`, a delivery of a completion or a frame of a request body: the distance in items back to the `Start` of the call. Two such entries of other calls differ in it. In an invocation diff it counts only the items of the invocation, so the entries of other invocations and of the agent do not count. Absent when `callCompared` is false."
+          "description": "Aligned by entry, the call of an entry that ends or continues a call, such as an `End`, a delivery of a completion or a frame of a request body: the distance in items back to the `Start` of the call. Two such entries of other calls differ in it. In an agent diff every entry is an item, so it is the distance in oplog indexes. In an invocation diff it counts only the items of the invocation, so the entries of other invocations and of the agent do not count. Absent when `callCompared` is false."
         },
         "callCompared": {
           "type": "boolean",
           "const": false,
-          "description": "Aligned by entry, present and false for an entry of a call whose position the diff no longer knows: the diff keeps the positions of at most 64 calls of each operand whose entries can still come, and a call leaves at the delivery or discard of its completion, or when it is the oldest of 64 and another call starts. Such an entry has no `startOffset`, and its call differs from no other call."
+          "description": "Aligned by entry in an invocation diff, present and false for an entry of a call whose position the diff no longer knows: the diff keeps the positions of at most 64 calls of each operand whose entries can still come, and a call leaves at the delivery or discard of its completion, or when it is the oldest of 64 and another call starts. Such an entry has no `startOffset`, and its call differs from no other call."
         },
         "requestBody": {
           "$ref": "#/definitions/DiffRequestBody",

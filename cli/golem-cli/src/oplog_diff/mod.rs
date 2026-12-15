@@ -41,9 +41,10 @@
 //! back to the `Start` of the call, so the deliveries of two calls in another order differ, while
 //! the same call at other indexes in two runs does not. In an invocation diff the distance counts
 //! only the items of the invocation, so the entries of other invocations and of the agent between
-//! the `Start` and the entry do not count. The cursor keeps the item numbers of at most
-//! [`MAX_NUMBERED_CALLS`] calls of each operand whose entries can still come ([`CallNumbers`]); an
-//! entry of a call that left names no call, its call differs from no other call, and a page lists
+//! the `Start` and the entry do not count. In an agent diff every entry is an item, so the
+//! distance is the one in oplog indexes. In an invocation diff, the cursor keeps the item numbers
+//! of at most [`MAX_NUMBERED_CALLS`] calls of each operand whose entries can still come
+//! ([`CallNumbers`]); an entry of a call that left names no call, its call differs from no other call, and a page lists
 //! its position in [`DiffPage::not_compared`] when it is in the common part. This alignment
 //! answers where the recorded histories first differ. It also reports orders that differ only in
 //! recording, such as an `End` before or after the delivery of another call's completion, so two
@@ -611,9 +612,10 @@ impl CallProgress {
     }
 }
 
-/// The cursor of a diff page. It reads `<alignment>.<position>.<common>.<a>.<b>`, where each
-/// operand is `<start>.<scanned>.<end>`, with `n` for an absent part. A `scanned` part with the
-/// request body of its call reads `c<cursor>~<body>`.
+/// The cursor of a diff page. It reads `<alignment>.<position>.<common>.<a>.<b>.<a calls>.<b
+/// calls>`, where each operand is `<start>.<scanned>.<end>`, with `n` for an absent part, and the
+/// calls of each operand are its [`CallNumbers`]. A `scanned` part with the request body of its
+/// call reads `c<cursor>~<body>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffCursor {
     /// How the diff aligns the operands: a cursor goes on only with the same alignment.
