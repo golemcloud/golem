@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use conditional_trait_gen::trait_gen;
 use golem_common::base_model::authority::{CardTokenId, SessionRef};
 use golem_common::base_model::caller::Pair;
-use golem_common::base_model::card::v2::{Card, CardId, SourceNetwork, Token};
+use golem_common::base_model::card::v2::{Card, CardId, InvocationWallet, SourceNetwork, Token};
 use golem_common::error_forwarding;
 use golem_common::model::Timestamp;
 use golem_service_base::db::postgres::PostgresPool;
@@ -46,8 +46,8 @@ pub enum CardTokenRepoError {
 error_forwarding!(CardTokenRepoError, RepoError);
 
 /// A token and, for a lent child, the complete child card. A lent child's token needs the copy,
-/// whose ID is the token's card ID and whose confinement is the invocation of that ID. No other
-/// token has a copy.
+/// whose ID is the token's card ID and which an invocation wallet of the invocation of that ID
+/// accepts as its child: bound and confined to that invocation. No other token has a copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardTokenRecord {
     token: Token,
@@ -60,8 +60,15 @@ impl CardTokenRecord {
             (CardId::Lent { invocation, .. }, Some(child)) => {
                 if child.id != token.card {
                     Some("the copy has another card ID")
-                } else if child.confinement.as_ref() != Some(invocation) {
-                    Some("the copy is not confined to the invocation of its ID")
+                } else if InvocationWallet::new(
+                    invocation.clone(),
+                    Some(child.clone()),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .is_err()
+                {
+                    Some("the copy is not bound and confined to the invocation of its ID")
                 } else {
                     None
                 }

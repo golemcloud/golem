@@ -21,7 +21,7 @@ use golem_common::base_model::caller::Pair;
 use golem_common::base_model::card::v2::{Bound, Card, CardId, SourceNetwork, Token};
 use golem_common::model::Timestamp;
 use golem_common::{SafeDisplay, error_forwarding};
-use golem_service_base::repo::RepoError;
+use golem_service_base::repo::{RepoError, SqlDateTime};
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
@@ -44,10 +44,14 @@ pub enum CardTokenError {
     UnresolvedSelfBound,
     #[error("The card has ended")]
     CardEnded,
-    #[error("The token expiry must be after its issuance and within the card's time bounds")]
+    #[error(
+        "The token expiry must be after its issuance, within the card's time bounds and within the store's time range"
+    )]
     InvalidExpiry,
     #[error("Only the tokens of a lent child end with an invocation")]
     NotLentChild,
+    #[error("The revocation time is before 1970 or after the store's time range")]
+    InvalidRevocationTime,
     #[error("The recovery record of the revocation could not be written")]
     RecoveryRecord(#[source] anyhow::Error),
     #[error(transparent)]
@@ -65,6 +69,7 @@ impl SafeDisplay for CardTokenError {
             | Self::CardEnded
             | Self::InvalidExpiry
             | Self::NotLentChild
+            | Self::InvalidRevocationTime
             | Self::RecoveryRecord(_)
             | Self::Store(_) => self.to_string(),
             Self::InternalError(_) => "Internal error".to_string(),
@@ -179,7 +184,9 @@ impl CardTokenService {
         // The store keeps milliseconds, so the expiry is checked and returned as it is stored.
         let expires_at = options.expires_at.map(Timestamp::rounded);
         if let Some(expires_at) = expires_at
-            && (expires_at <= now || card_end.is_some_and(|end| expires_at > end))
+            && (expires_at <= now
+                || card_end.is_some_and(|end| expires_at > end)
+                || sql_date_time(expires_at).is_err())
         {
             return Err(CardTokenError::InvalidExpiry);
         }
@@ -241,12 +248,16 @@ impl CardTokenService {
             Some(record) if record.token().revoked_at.is_none() => {}
             _ => return Ok(false),
         }
-        self.revoke_at(id, Timestamp::now_utc()).await
+        self.revoke_at(id, &revocation_time(Timestamp::now_utc())?)
+            .await
     }
 
-    /// Ends every live token of a lent child at the time of its invocation's final outcome, with
-    /// the recovery record of each, and returns how many tombstones this call wrote. A failure
-    /// leaves the remaining tokens live; a retry skips the revoked tokens and ends the rest.
+    /// Writes the tombstone of every live token of a lent child at the time of its invocation's
+    /// final outcome, with the recovery record of each, and returns how many tombstones this call
+    /// wrote. A failure leaves the remaining tokens live; a retry skips the revoked tokens and ends
+    /// the rest. A token created after the listing, and a token of another card that is bound to
+    /// the invocation, get no tombstone from this call: the confinement and the invocation bounds
+    /// of their cards end them at use.
     pub async fn end_lent_child(
         &self,
         child: &CardId,
@@ -255,24 +266,39 @@ impl CardTokenService {
         if !matches!(child, CardId::Lent { .. }) {
             return Err(CardTokenError::NotLentChild);
         }
+        let at = revocation_time(at)?;
         let mut ended = 0;
         for token in self.repo.list_by_card(child).await? {
-            if token.revoked_at.is_none() && self.revoke_at(token.id, at).await? {
+            if token.revoked_at.is_none() && self.revoke_at(token.id, &at).await? {
                 ended += 1;
             }
         }
         Ok(ended)
     }
 
-    async fn revoke_at(&self, id: CardTokenId, at: Timestamp) -> Result<bool, CardTokenError> {
-        // The store keeps milliseconds, so the recovery record gets the time the tombstone keeps.
-        let revoked_at = at.rounded();
+    async fn revoke_at(
+        &self,
+        id: CardTokenId,
+        (revoked_at, stored): &(Timestamp, SqlDateTime),
+    ) -> Result<bool, CardTokenError> {
         self.recovery
-            .record_revocation(id, revoked_at)
+            .record_revocation(id, *revoked_at)
             .await
             .map_err(CardTokenError::RecoveryRecord)?;
-        Ok(self.repo.revoke(id, &sql_date_time(revoked_at)?).await?)
+        Ok(self.repo.revoke(id, stored).await?)
     }
+}
+
+/// The revocation time as the store keeps it, in milliseconds, and in its store form. The
+/// recovery record gets the same time as the tombstone, and a time that the store cannot keep
+/// is refused before the record is written.
+fn revocation_time(at: Timestamp) -> Result<(Timestamp, SqlDateTime), CardTokenError> {
+    if at < Timestamp::from(0) {
+        return Err(CardTokenError::InvalidRevocationTime);
+    }
+    let rounded = at.rounded();
+    let stored = sql_date_time(rounded).map_err(|_| CardTokenError::InvalidRevocationTime)?;
+    Ok((rounded, stored))
 }
 
 fn generate_value() -> Result<String, CardTokenError> {

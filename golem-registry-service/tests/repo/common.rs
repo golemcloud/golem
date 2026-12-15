@@ -19009,6 +19009,25 @@ async fn card_token_lent_child_is_null(deps: &Deps, id: CardTokenId) -> bool {
     }
 }
 
+async fn clear_card_token_lent_child(deps: &Deps, id: CardTokenId) {
+    let query = "UPDATE card_tokens SET lent_child = NULL WHERE token_id = $1";
+    let updated = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_rw("test", "clear_card_token_lent_child")
+            .execute(sqlx::query(query).bind(id.0))
+            .await
+            .unwrap()
+            .rows_affected(),
+        TestDb::Sqlite(pool) => pool
+            .with_rw("test", "clear_card_token_lent_child")
+            .execute(sqlx::query(query).bind(id.0))
+            .await
+            .unwrap()
+            .rows_affected(),
+    };
+    assert_eq!(updated, 1);
+}
+
 fn invocation_v2() -> v2::InvocationRef {
     let (agent_id, fingerprint) = agent_v2();
     v2::InvocationRef::Agent {
@@ -19018,7 +19037,8 @@ fn invocation_v2() -> v2::InvocationRef {
     }
 }
 
-/// A lent child whose every field differs from the defaults of the other test cards.
+/// A lent child whose grants, exceptions, conditions, bounds and confinement differ from the
+/// defaults of the other test cards.
 fn lent_child_v2(lender: &v2::Card, invocation: &v2::InvocationRef, ordinal: u32) -> v2::Card {
     v2::Card {
         id: v2::CardId::Lent {
@@ -19351,7 +19371,10 @@ pub async fn test_card_token_creation_rejects_invalid_card_or_expiry(deps: &Deps
         ),
         (
             v2::Card {
-                bounds: vec![v2::Bound::Time(millis_from_now(-1_000))],
+                bounds: vec![
+                    v2::Bound::Time(millis_from_now(3_600_000)),
+                    v2::Bound::Time(millis_from_now(-1_000)),
+                ],
                 ..token_card_v2()
             },
             None,
@@ -19410,6 +19433,25 @@ pub async fn test_card_token_creation_rejects_invalid_card_or_expiry(deps: &Deps
         ));
     }
     assert_eq!(service.list_by_card(&bounded.id).await.unwrap(), Vec::new());
+
+    let unbounded = token_card_v2();
+    assert!(matches!(
+        service
+            .create(
+                &unbounded,
+                None,
+                CardTokenOptions {
+                    expires_at: Some(GolemTimestamp::from_str("9999-12-31T00:00:00Z").unwrap()),
+                    ..CardTokenOptions::default()
+                },
+            )
+            .await,
+        Err(CardTokenError::InvalidExpiry)
+    ));
+    assert_eq!(
+        service.list_by_card(&unbounded.id).await.unwrap(),
+        Vec::new()
+    );
 
     let at_end = service
         .create(
@@ -19650,6 +19692,7 @@ pub async fn test_card_token_lent_child_copy_and_ancestors(deps: &Deps) {
         .create(&child, None, CardTokenOptions::default())
         .await
         .unwrap();
+    let id = created.metadata.id;
     let resolved = service.resolve(&created.value).await.unwrap().unwrap();
     assert_eq!(resolved.token().card, child.id);
     assert_eq!(resolved.lent_child(), Some(&child));
@@ -19690,6 +19733,13 @@ pub async fn test_card_token_lent_child_copy_and_ancestors(deps: &Deps) {
             }),
         ),
         (
+            token.clone(),
+            Some(v2::Card {
+                bounds: vec![v2::Bound::Invocation(invocation_v2())],
+                ..child.clone()
+            }),
+        ),
+        (
             v2::Token {
                 card: lender.id.clone(),
                 ..token.clone()
@@ -19713,6 +19763,10 @@ pub async fn test_card_token_lent_child_copy_and_ancestors(deps: &Deps) {
         )))
     ));
     assert_eq!(service.list_by_card(&child.id).await.unwrap().len(), 1);
+
+    clear_card_token_lent_child(deps, id).await;
+    assert!(repo.get(id).await.is_err());
+    assert!(service.resolve(&created.value).await.is_err());
 }
 
 pub async fn test_card_token_final_outcome_ends_only_child_tokens(deps: &Deps) {
@@ -19748,6 +19802,15 @@ pub async fn test_card_token_final_outcome_ends_only_child_tokens(deps: &Deps) {
         service.end_lent_child(&lender.id, at).await,
         Err(CardTokenError::NotLentChild)
     ));
+    for unstorable in ["1969-12-31T23:59:59Z", "9999-12-31T00:00:00Z"] {
+        assert!(matches!(
+            service
+                .end_lent_child(&child.id, GolemTimestamp::from_str(unstorable).unwrap())
+                .await,
+            Err(CardTokenError::InvalidRevocationTime)
+        ));
+    }
+    assert!(recovery.records.lock().unwrap().is_empty());
     assert!(matches!(
         service.end_lent_child(&child.id, at).await,
         Err(CardTokenError::RecoveryRecord(_))
