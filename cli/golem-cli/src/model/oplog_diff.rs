@@ -15,16 +15,21 @@
 use crate::log::logln;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::*;
-use crate::oplog_diff::{DiffAlignment, DiffEntry, DiffPage, DiffPair};
+use crate::oplog_diff::{DiffAlignment, DiffEntry, DiffPage, DiffPair, NotCompared};
 use serde::Serialize;
 
 /// One page of a diff, as `agent diff` and `invocation diff` print it.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiffPageView {
     /// How the diff aligns the operands: what `common` and `position` count.
     pub alignment: DiffAlignment,
     pub common: u64,
     pub pairs: Vec<DiffPair>,
+    /// The positions of the common part on this page at which the diff did not compare all of
+    /// an item.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_compared: Vec<NotCompared>,
     /// The cursor of the next page, when an operand has items after this page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
@@ -36,6 +41,7 @@ impl From<DiffPage> for DiffPageView {
             alignment: page.alignment,
             common: page.common,
             pairs: page.pairs,
+            not_compared: page.not_compared,
             cursor: page.cursor.map(|cursor| cursor.to_string()),
         }
     }
@@ -67,6 +73,18 @@ impl TextOutput for DiffPageView {
                 ]);
             }
             log_table(table);
+        }
+        if !self.not_compared.is_empty() {
+            let positions = self
+                .not_compared
+                .iter()
+                .map(|item| format!("{} ({} / {})", item.position, item.a, item.b))
+                .collect::<Vec<_>>()
+                .join(", ");
+            logln(format!(
+                "Not compared: {positions}. The oplog does not show the request body of these \
+                 sends complete, so the common part does not cover it."
+            ));
         }
         if let Some(cursor) = &self.cursor {
             logln("");

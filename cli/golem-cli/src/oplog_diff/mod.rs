@@ -25,7 +25,8 @@
 //! frames. The diff compares a body only when the oplog shows it complete: the result of the send
 //! says that its recording was complete at the `End`, so every frame lies between the `Start` and
 //! the `End`, and those frames hold the terminal frame and every byte. A body whose recording
-//! finished after the `End` is not compared. Items are in the order of their first entry,
+//! finished after the `End` is not compared. A page lists the common positions whose body it did
+//! not compare in [`DiffPage::not_compared`]. Items are in the order of their first entry,
 //! the `Start` of a call. This alignment answers which operation first had another request or
 //! result: the worker records the delivery of a completion and the ends of concurrent calls in an
 //! order that the guest does not decide, so two runs that did the same can have their entries in
@@ -132,8 +133,23 @@ pub struct DiffPage {
     pub common: u64,
     /// The pairs of the page, from the first position at which the operands part.
     pub pairs: Vec<DiffPair>,
+    /// The positions of the common part on this page at which the diff did not compare all of
+    /// an item, so that the common part does not hide them.
+    pub not_compared: Vec<NotCompared>,
     /// The cursor of the next page, when an operand has items after this page.
     pub cursor: Option<DiffCursor>,
+}
+
+/// A position of the common part at which the diff did not compare all of the items: the
+/// request body of a send that the oplog does not show complete.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotCompared {
+    pub position: u64,
+    /// The oplog index of the item of the first operand.
+    pub a: OplogIndex,
+    /// The oplog index of the item of the second operand.
+    pub b: OplogIndex,
 }
 
 /// The items of both operands at one position.
@@ -205,6 +221,12 @@ impl DiffEntry {
             &other.result,
             &other.start_offset,
         ) && !self.request_body_differs(other)
+    }
+
+    /// Whether the diff compared all of the item: not when it holds a request body that the
+    /// oplog does not show complete.
+    pub fn compared(&self) -> bool {
+        self.request_body.as_ref().is_none_or(RequestBody::compared)
     }
 
     /// Whether the request bodies of the two items differ: a body that the diff does not
@@ -790,12 +812,22 @@ fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
         ..
     } = cursor;
     let mut pairs = Vec::new();
+    let mut not_compared = Vec::new();
     for at in 0..aligned {
         let (a_item, b_item) = (a.items.get(at), b.items.get(at));
         let parted = common < position;
         position += 1;
         match (a_item, b_item) {
-            (Some(a_item), Some(b_item)) if !parted && a_item.same(b_item) => common += 1,
+            (Some(a_item), Some(b_item)) if !parted && a_item.same(b_item) => {
+                common += 1;
+                if !a_item.compared() || !b_item.compared() {
+                    not_compared.push(NotCompared {
+                        position,
+                        a: a_item.oplog_index,
+                        b: b_item.oplog_index,
+                    });
+                }
+            }
             _ => pairs.push(DiffPair {
                 position,
                 a: a_item.cloned(),
@@ -809,6 +841,7 @@ fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
         alignment,
         common,
         pairs,
+        not_compared,
         cursor: (!done).then(|| DiffCursor {
             alignment,
             position,

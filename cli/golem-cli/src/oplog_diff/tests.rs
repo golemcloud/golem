@@ -1700,6 +1700,95 @@ async fn a_request_body_that_the_oplog_does_not_show_complete_is_not_compared() 
     }
 }
 
+/// The positions of the common part that the diff of the agents with `a` and `b` did not compare
+/// all of, at every page size from 1 to 8: the same at each size.
+async fn not_compared_at_every_size(
+    alignment: DiffAlignment,
+    a: &[(OplogIndex, PublicOplogEntry)],
+    b: &[(OplogIndex, PublicOplogEntry)],
+) -> Vec<NotCompared> {
+    let oplog = |entries: &[(OplogIndex, PublicOplogEntry)]| {
+        entries.iter().map(|(_, entry)| entry.clone()).collect()
+    };
+    let mut results = Vec::new();
+    for count in 1..=8 {
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog(a)), (2, oplog(b))]);
+        let pages = follow_aligned(
+            &mut oplogs,
+            alignment,
+            &agent_operand(1),
+            &agent_operand(2),
+            |_| count,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        results.push(
+            pages
+                .iter()
+                .flat_map(|page| page.page.not_compared.clone())
+                .collect::<Vec<_>>(),
+        );
+    }
+    for other in &results[1..] {
+        assert_eq!(other, &results[0], "pages of another size");
+    }
+    results.remove(0)
+}
+
+/// A body that the diff does not compare does not vanish into the common part: the page names
+/// its position and the items of both operands, and the text output prints a line for it. A
+/// common item whose body the diff compared is not named.
+#[test]
+async fn a_request_body_that_is_not_compared_is_named_by_the_page() {
+    use crate::model::oplog_diff::DiffPageView;
+    use crate::model::text_format::TextOutput;
+    let end = || SerializableP3HttpRequestBodyFrame::End;
+    let late = |bytes| recorded_send(vec![], vec![end(), data(0, bytes)], 0, false);
+    let complete = |bytes| recorded_send(vec![data(0, bytes), end()], vec![], 0, true);
+
+    let named =
+        not_compared_at_every_size(DiffAlignment::Call, &late("SECRET"), &late("OTHER!")).await;
+    let compared =
+        not_compared_at_every_size(DiffAlignment::Call, &complete("abc"), &complete("abc")).await;
+
+    assert_eq!(
+        named,
+        vec![NotCompared {
+            position: 1,
+            a: at(1),
+            b: at(1),
+        }]
+    );
+    assert_eq!(compared, vec![]);
+
+    let oplog = |run: Vec<(OplogIndex, PublicOplogEntry)>| {
+        run.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>()
+    };
+    let mut oplogs = FakeOplogs::new(vec![(1, oplog(late("SECRET"))), (2, oplog(late("OTHER!")))]);
+    let page = diff_page(
+        &mut oplogs,
+        &agent_operand(1),
+        &agent_operand(2),
+        DiffAlignment::Call,
+        None,
+        ONE_PAGE,
+    )
+    .await
+    .unwrap();
+    let capture = crate::log::OutputCapture::new();
+    capture.start_call(tokio_util::sync::CancellationToken::new());
+    DiffPageView::from(page).log();
+    let stdout = String::from_utf8(capture.take().0).unwrap();
+    drop(capture);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("Not compared:") && line.contains('1')),
+        "{stdout}"
+    );
+}
+
 /// The request body of the item of the first operand in the first pair of a diff of `a` and a
 /// `GET`, from `cursor` or from the start, as the output shows it.
 async fn body_against_get(

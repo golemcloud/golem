@@ -2128,6 +2128,11 @@
           "description": "The length of the common part: the number of positions, from the start, at which both agents have the same item."
         },
         "pairs": { "type": "array", "items": { "$ref": "#/definitions/DiffPair" } },
+        "notCompared": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/DiffNotCompared" },
+          "description": "The positions of the common part on this page at which the diff did not compare all of the items, such as the request body of a send that the oplog does not show complete. Absent when there are none."
+        },
         "cursor": {
           "type": "string",
           "description": "The cursor of the next page, present when an agent has items after this page. Pass it back unchanged as `--cursor`, with the same agents and the same `--align`; a cursor of the other alignment is refused."
@@ -2154,6 +2159,11 @@
           "description": "The length of the common part: the number of positions, from the first item, at which both invocations have the same item."
         },
         "pairs": { "type": "array", "items": { "$ref": "#/definitions/DiffPair" } },
+        "notCompared": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/DiffNotCompared" },
+          "description": "The positions of the common part on this page at which the diff did not compare all of the items, such as the request body of a send that the oplog does not show complete. Absent when there are none."
+        },
         "cursor": {
           "type": "string",
           "description": "The cursor of the next page, present when an invocation has items after this page. Pass it back unchanged as `--cursor`, with the same invocations and the same `--align`; a cursor of the other alignment is refused."
@@ -2226,6 +2236,17 @@
           "$ref": "#/definitions/DiffRequestBody",
           "description": "Aligned by call, the request body of an HTTP `send` that recorded one, from the frames under its `Start` before its `End`. Two compared bodies compare by all their bytes, trailers and terminal frame; the output shows only their length and digests. A body that the oplog does not show complete has only `compared: false`, and differs from no other body."
         }
+      },
+      "additionalProperties": false
+    },
+    "DiffNotCompared": {
+      "type": "object",
+      "description": "A position of the common part at which the diff did not compare all of the items of both operands.",
+      "required": ["position", "a", "b"],
+      "properties": {
+        "position": { "type": "integer", "minimum": 1, "description": "The position, counted in items from 1." },
+        "a": { "type": "integer", "minimum": 0, "description": "The oplog index of the item of the first operand." },
+        "b": { "type": "integer", "minimum": 0, "description": "The oplog index of the item of the second operand." }
       },
       "additionalProperties": false
     },

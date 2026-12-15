@@ -7309,20 +7309,29 @@ fn arb_diff_page() -> BoxedStrategy<crate::model::oplog_diff::DiffPageView> {
         Just(crate::oplog_diff::DiffAlignment::Entry),
         Just(crate::oplog_diff::DiffAlignment::Call),
     ];
+    let not_compared = (1..1000u64, 0..1000u64, 0..1000u64).prop_map(|(position, a, b)| {
+        crate::oplog_diff::NotCompared {
+            position,
+            a: golem_common::model::oplog::OplogIndex::from_u64(a),
+            b: golem_common::model::oplog::OplogIndex::from_u64(b),
+        }
+    });
     (
         alignment,
         arb_small_u64(),
         proptest::collection::vec(pair, 0..4),
+        proptest::collection::vec(not_compared, 0..3),
         proptest::option::of(arb_small_string()),
     )
-        .prop_map(
-            |(alignment, common, pairs, cursor)| crate::model::oplog_diff::DiffPageView {
+        .prop_map(|(alignment, common, pairs, not_compared, cursor)| {
+            crate::model::oplog_diff::DiffPageView {
                 alignment,
                 common,
                 pairs,
+                not_compared,
                 cursor,
-            },
-        )
+            }
+        })
         .boxed()
 }
 
