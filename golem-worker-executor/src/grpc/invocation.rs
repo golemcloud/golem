@@ -418,7 +418,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
     /// Resolves an agent that already exists and starts it. This never creates an agent: a
     /// missing agent, or one that a running delete has claimed, gives `AgentNotFound`. It also
-    /// refuses to make an inspection the first start of an ephemeral agent.
+    /// refuses to make an inspection the first start of an ephemeral agent, and refuses a
+    /// never-live agent with `AgentNeverLive` before any start.
     pub(super) async fn get_existing_running<Req: CanStartWorker>(
         &self,
         request: &Req,
@@ -468,6 +469,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         .await,
                 )
                 .await?;
+            }
+            // A never-live agent starts only for a pending update and has no live instance that
+            // an inspection can read, so no inspection starts it, also while an update is pending.
+            if worker.never_live() {
+                return Err(WorkerExecutorError::AgentNeverLive {
+                    agent_id: owned_agent_id.agent_id,
+                });
             }
             Self::not_found_if_deleting(&worker, Worker::start_if_needed(worker.clone()).await)
                 .await?;

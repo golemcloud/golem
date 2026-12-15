@@ -106,6 +106,10 @@ pub struct FilesystemSnapshotUploadConfig {
     max_concurrent_uploads: NonZeroUsize,
     /// The number of restores that run at the same time on one executor.
     max_concurrent_restores: NonZeroUsize,
+    /// How long the body of a file read from a filesystem snapshot waits for its client to read
+    /// on. After this time, the read gives its slot back and its body ends with `Busy`.
+    #[serde(with = "humantime_serde")]
+    snapshot_read_idle_timeout: Duration,
     /// How long a start of an agent waits for an upload of the same agent on this executor. The
     /// wait and the check of the store after it take at most this time together. A loaded agent
     /// that restarts in place for an automatic update waits as long for the upload of its newest
@@ -146,6 +150,9 @@ const DEFAULT_FILESYSTEM_SNAPSHOT_MAX_CONCURRENT_UPLOADS: usize = 4;
 /// The default of [`FilesystemSnapshotUploadConfig::max_concurrent_restores`], the value for the
 /// node type c8gd.4xlarge.
 const DEFAULT_FILESYSTEM_SNAPSHOT_MAX_CONCURRENT_RESTORES: usize = 8;
+
+/// The default of [`FilesystemSnapshotUploadConfig::snapshot_read_idle_timeout`].
+const DEFAULT_FILESYSTEM_SNAPSHOT_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The default of [`FilesystemSnapshotUploadConfig::confirmation_wait`].
 const DEFAULT_FILESYSTEM_SNAPSHOT_CONFIRMATION_WAIT: Duration = Duration::from_secs(60);
@@ -190,6 +197,7 @@ pub(crate) fn default_filesystem_snapshot_storage_retry() -> RetryConfig {
 pub struct FilesystemSnapshotUploadValues {
     pub max_concurrent_uploads: usize,
     pub max_concurrent_restores: usize,
+    pub snapshot_read_idle_timeout: Duration,
     pub confirmation_wait: Duration,
     pub store_check_limit: Duration,
     pub capture_wait: Duration,
@@ -203,6 +211,7 @@ impl Default for FilesystemSnapshotUploadValues {
         Self {
             max_concurrent_uploads: DEFAULT_FILESYSTEM_SNAPSHOT_MAX_CONCURRENT_UPLOADS,
             max_concurrent_restores: DEFAULT_FILESYSTEM_SNAPSHOT_MAX_CONCURRENT_RESTORES,
+            snapshot_read_idle_timeout: DEFAULT_FILESYSTEM_SNAPSHOT_READ_IDLE_TIMEOUT,
             confirmation_wait: DEFAULT_FILESYSTEM_SNAPSHOT_CONFIRMATION_WAIT,
             store_check_limit: DEFAULT_FILESYSTEM_SNAPSHOT_STORE_CHECK_LIMIT,
             capture_wait: DEFAULT_FILESYSTEM_SNAPSHOT_CAPTURE_WAIT,
@@ -219,6 +228,7 @@ impl FilesystemSnapshotUploadConfig {
         let FilesystemSnapshotUploadValues {
             max_concurrent_uploads,
             max_concurrent_restores,
+            snapshot_read_idle_timeout,
             confirmation_wait,
             store_check_limit,
             capture_wait,
@@ -239,6 +249,10 @@ impl FilesystemSnapshotUploadConfig {
         Ok(Self {
             max_concurrent_uploads: count(max_concurrent_uploads, "max_concurrent_uploads")?,
             max_concurrent_restores: count(max_concurrent_restores, "max_concurrent_restores")?,
+            snapshot_read_idle_timeout: wait(
+                snapshot_read_idle_timeout,
+                "snapshot_read_idle_timeout",
+            )?,
             confirmation_wait: wait(confirmation_wait, "confirmation_wait")?,
             store_check_limit: wait(store_check_limit, "store_check_limit")?,
             capture_wait: wait(capture_wait, "capture_wait")?,
@@ -263,6 +277,10 @@ impl FilesystemSnapshotUploadConfig {
 
     pub const fn max_concurrent_restores(&self) -> NonZeroUsize {
         self.max_concurrent_restores
+    }
+
+    pub const fn snapshot_read_idle_timeout(&self) -> Duration {
+        self.snapshot_read_idle_timeout
     }
 
     pub const fn confirmation_wait(&self) -> Duration {
@@ -309,6 +327,11 @@ impl SafeDisplay for FilesystemSnapshotUploadConfig {
             &mut result,
             "max concurrent restores: {}",
             self.max_concurrent_restores
+        );
+        let _ = writeln!(
+            &mut result,
+            "snapshot read idle timeout: {:?}",
+            self.snapshot_read_idle_timeout
         );
         let _ = writeln!(
             &mut result,
@@ -360,6 +383,11 @@ struct RawFilesystemSnapshotStoreConfig {
     max_concurrent_restores: usize,
     #[serde(
         with = "humantime_serde",
+        default = "default_filesystem_snapshot_read_idle_timeout"
+    )]
+    snapshot_read_idle_timeout: Duration,
+    #[serde(
+        with = "humantime_serde",
         default = "default_filesystem_snapshot_confirmation_wait"
     )]
     confirmation_wait: Duration,
@@ -387,6 +415,10 @@ fn default_filesystem_snapshot_max_concurrent_uploads() -> usize {
 
 fn default_filesystem_snapshot_max_concurrent_restores() -> usize {
     DEFAULT_FILESYSTEM_SNAPSHOT_MAX_CONCURRENT_RESTORES
+}
+
+fn default_filesystem_snapshot_read_idle_timeout() -> Duration {
+    DEFAULT_FILESYSTEM_SNAPSHOT_READ_IDLE_TIMEOUT
 }
 
 fn default_filesystem_snapshot_confirmation_wait() -> Duration {
@@ -525,6 +557,7 @@ impl<'de> Deserialize<'de> for FilesystemSnapshotStoreConfig {
         let uploads = FilesystemSnapshotUploadConfig::new(FilesystemSnapshotUploadValues {
             max_concurrent_uploads: raw.max_concurrent_uploads,
             max_concurrent_restores: raw.max_concurrent_restores,
+            snapshot_read_idle_timeout: raw.snapshot_read_idle_timeout,
             confirmation_wait: raw.confirmation_wait,
             store_check_limit: raw.store_check_limit,
             capture_wait: raw.capture_wait,

@@ -253,6 +253,21 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
+    /// This generation, or the one that replaces it when an interrupt is retiring it. An
+    /// interrupt is acknowledged while its generation still drains admitted projections, so a
+    /// resume or a new invocation sent right after the acknowledgement finds the retiring
+    /// generation cached, and continues on its successor once the retirement removed it.
+    pub async fn unretired_generation(self: Arc<Self>) -> Result<Arc<Self>, WorkerExecutorError> {
+        if self.owner_retirement_requested.is_cancelled()
+            && !self.retired_for_lost_shard()
+            && !self.deletion_owns_retirement().await
+        {
+            self.successor_generation().await
+        } else {
+            Ok(self)
+        }
+    }
+
     /// The generation of this incarnation that replaces this retiring one, loaded suspended once
     /// this one has left the cache. A missing owner or another incarnation is `AgentNotFound`.
     /// A retirement that ends with this generation still cached has failed, and its error, not

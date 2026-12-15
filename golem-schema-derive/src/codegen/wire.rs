@@ -25,7 +25,7 @@ pub fn expand_schema(input: &DeriveInput) -> syn::Result<TokenStream> {
     let schema = schema_crate_path();
     let wire = quote!(#schema::schema::wit::wire);
     let direct = quote!(#schema::schema::wit::direct);
-    let attrs = parse_type_attrs(&input.attrs)?;
+    let attrs = parse_type_attrs(input)?;
     let ident = &input.ident;
     let mut generics = input.generics.clone();
     let groups = match &input.data {
@@ -194,11 +194,7 @@ fn schema_body(
             )
         }
         Data::Enum(data) => {
-            let all_unit = !data.variants.is_empty()
-                && data
-                    .variants
-                    .iter()
-                    .all(|v| matches!(v.fields, Fields::Unit));
+            let all_unit = attrs.emits_enum(data)?;
             if all_unit {
                 let names = data
                     .variants
@@ -417,7 +413,7 @@ pub fn expand(input: &DeriveInput, encode: bool) -> syn::Result<TokenStream> {
     let schema = schema_crate_path();
     let wire = quote!(#schema::schema::wit::wire);
     let direct = quote!(#schema::schema::wit::direct);
-    let attrs = parse_type_attrs(&input.attrs)?;
+    let attrs = parse_type_attrs(input)?;
     let ident = &input.ident;
     let mut generics = input.generics.clone();
     let trait_name = if encode {
@@ -481,12 +477,7 @@ pub fn expand(input: &DeriveInput, encode: bool) -> syn::Result<TokenStream> {
             )?
         }
         Data::Enum(data) => {
-            let all_unit = !attrs.union
-                && !data.variants.is_empty()
-                && data
-                    .variants
-                    .iter()
-                    .all(|variant| matches!(variant.fields, Fields::Unit));
+            let all_unit = !attrs.union && attrs.emits_enum(data)?;
             let mut preflight_arms = Vec::new();
             let mut prepare_arms = Vec::new();
             let mut arms = Vec::new();

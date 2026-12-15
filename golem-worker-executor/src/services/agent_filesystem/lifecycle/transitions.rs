@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::filesystem::errors::OperationContext;
+use std::sync::PoisonError;
 
 impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
     /// Gives one body its own admission and drainage boundary without sealing its siblings.
@@ -34,6 +35,116 @@ impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
 
     pub(crate) fn invocation(&self) -> Option<FilesystemInvocation> {
         self.invocation.clone()
+    }
+
+    /// Follows resident publication only for this generation, retaining the body's drain boundary.
+    pub fn with_published_phase(&self, published: &Self) -> Self {
+        let mut handle = self.clone();
+        if Weak::ptr_eq(&self.generation, &published.generation)
+            && published.phase == GenerationHandlePhase::Resident
+        {
+            handle.phase = GenerationHandlePhase::Resident;
+        }
+        handle
+    }
+
+    /// Admits an ordered effect across replay handover. Only refused admission is retried;
+    /// once admitted, the backend call executes once and retains its normal drain lease.
+    pub async fn call_when_ready<T: Send + 'static>(
+        &self,
+        mut prepare: impl FnMut(&Self) -> Result<FilesystemCall<T>, AccessError>,
+    ) -> Result<T, Error> {
+        let registry = self
+            .generation
+            .upgrade()
+            .ok_or(Error::Access(AccessError::Revoked))?
+            .registry
+            .clone();
+        let mut handle = self.clone();
+        loop {
+            if registry
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .resident
+            {
+                handle.phase = GenerationHandlePhase::Resident;
+            }
+            match prepare(&handle) {
+                Ok(call) => return call.await,
+                Err(error @ (AccessError::Revoked | AccessError::Transitioning)) => {
+                    let handover = {
+                        let state = registry
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if state.resident && handle.phase == GenerationHandlePhase::Reconstruction {
+                            continue;
+                        }
+                        !state.resident
+                            && !state.admission.replay_access_allowed()
+                            && state.admission.can_return_node()
+                    };
+                    if !handover {
+                        return Err(Error::Access(error));
+                    }
+                    loop {
+                        let changed = registry.changed.notified();
+                        let invocation_changed = async {
+                            match &handle.invocation {
+                                Some(invocation) => loop {
+                                    let changed = invocation.activity.changed.notified();
+                                    tokio::pin!(changed);
+                                    changed.as_mut().enable();
+                                    if invocation
+                                        .activity
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .closed
+                                    {
+                                        break;
+                                    }
+                                    changed.await;
+                                },
+                                None => std::future::pending::<()>().await,
+                            }
+                        };
+                        // Register before checking: close and publication must not lose a wake.
+                        tokio::pin!(changed, invocation_changed);
+                        changed.as_mut().enable();
+                        let closed = handle.invocation.as_ref().is_some_and(|invocation| {
+                            invocation
+                                .activity
+                                .state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .closed
+                        });
+                        if closed {
+                            return Err(Error::Access(AccessError::Revoked));
+                        }
+                        {
+                            let state = registry
+                                .state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            if !state.admission.can_return_node() {
+                                return Err(Error::Access(AccessError::Revoked));
+                            }
+                            if state.resident {
+                                break;
+                            }
+                        }
+                        tokio::select! {
+                            _ = &mut changed => {},
+                            _ = &mut invocation_changed => {},
+                        }
+                    }
+                }
+                Err(error) => return Err(Error::Access(error)),
+            }
+        }
     }
 
     pub(super) fn lease_call(
@@ -432,6 +543,17 @@ pub(crate) fn finish_reconstruction<Adapter: SandboxFilesystemAdapter>(
             .await
             .expect("module-owned reconstruction transition stopped unexpectedly")?;
         transition.finish();
+        let registry = &filesystem
+            .generation
+            .as_ref()
+            .expect("reconstructed filesystem has no generation")
+            .registry;
+        registry
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resident = true;
+        registry.changed.notify_waiters();
         Ok(filesystem)
     }
 }
@@ -442,10 +564,15 @@ async fn complete_reconstruction<Adapter: SandboxFilesystemAdapter>(
 ) -> Result<ResidentFilesystem<Adapter>, ReconstructionFailure<Adapter>> {
     generation.registry.wait_for_calls().await;
     let result = if stage.initial_files_materialized && stage.replay_drained {
-        generation
-            .observe_usage()
-            .await
-            .and_then(|usage| verify_usage_within_limits(usage, *generation.limits.lock().unwrap()))
+        generation.observe_usage().await.and_then(|usage| {
+            verify_usage_within_limits(
+                usage,
+                *generation
+                    .limits
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            )
+        })
     } else {
         Err(Error::RuntimeInvalidated)
     };
@@ -522,7 +649,10 @@ async fn complete_limit_transition<Adapter: SandboxFilesystemAdapter>(
     limits: ResolvedStorageLimits,
 ) -> Result<LimitTransition<Adapter>, LimitFailure<Adapter>> {
     generation.registry.wait_for_calls().await;
-    let current_limits = *generation.limits.lock().unwrap();
+    let current_limits = *generation
+        .limits
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let sandbox_limits = match (current_limits, limits) {
         (_, ResolvedStorageLimits::Finite(limits)) => Some(limits),
         (ResolvedStorageLimits::Finite(_), ResolvedStorageLimits::Unlimited) => {
@@ -548,7 +678,10 @@ async fn complete_limit_transition<Adapter: SandboxFilesystemAdapter>(
                     source: Error::RuntimeInvalidated,
                 });
             }
-            *generation.limits.lock().unwrap() = limits;
+            *generation
+                .limits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = limits;
             if installed.is_some_and(|installed| {
                 decide_limit_transition(installed.allocation, installed.limits)
                     == LimitDecision::MustUnload

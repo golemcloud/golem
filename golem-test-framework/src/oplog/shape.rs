@@ -534,6 +534,7 @@ mod tests {
     fn snapshot_started() -> PublicOplogEntry {
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::now_utc(),
+            invocation_id: InvocationId::new(),
             invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
                 caller: PublicCaller::new(&Caller::anonymous(), ClaimVisibility::Hidden),
             }),
@@ -567,6 +568,7 @@ mod tests {
             invocation_id,
             error: "snapshot failed".into(),
             start_index: OplogIndex::from_u64(start),
+            awaits_settlement: true,
         })
     }
 

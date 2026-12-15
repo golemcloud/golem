@@ -19,6 +19,7 @@ use crate::base_model::caller::Caller;
 use crate::model::account::AccountId;
 use crate::model::card::ScopeCard;
 use crate::model::component::ComponentRevision;
+use crate::model::entity::EnvOverlay;
 use crate::model::invocation_context::InvocationContextStack;
 use crate::model::oplog::payload::types::{
     SerializableToolError, SerializableToolInvocationResult, SerializableToolRpcError,
@@ -79,6 +80,7 @@ pub enum AgentInvocation {
         invocation_context: InvocationContextStack,
         caller: Caller,
         scope_card: Option<ScopeCard>,
+        env_overlay: EnvOverlay,
     },
     LoadSnapshot {
         idempotency_key: InvocationId,
@@ -138,6 +140,7 @@ pub enum AgentInvocationPayload {
         activation: Box<ToolActivationSnapshot>,
         caller: Caller,
         scope_card: Option<ScopeCard>,
+        env_overlay: EnvOverlay,
     },
     LoadSnapshot {
         snapshot: RawSnapshotData,
@@ -247,6 +250,7 @@ pub enum StoredAgentInvocationPayload {
         activation: Box<ToolActivationSnapshot>,
         caller: Caller,
         scope_card: Option<ScopeCard>,
+        env_overlay: EnvOverlay,
     },
     LoadSnapshot {
         snapshot: RawSnapshotData,
@@ -311,6 +315,7 @@ impl StoredAgentInvocationPayload {
                     activation,
                     caller,
                     scope_card,
+                    env_overlay,
                 },
                 Op::ExternalTool {
                     tool_name,
@@ -326,6 +331,7 @@ impl StoredAgentInvocationPayload {
                 activation,
                 caller,
                 scope_card,
+                env_overlay,
             },
             (Self::LoadSnapshot { snapshot, caller }, Op::LoadSnapshot) => {
                 AgentInvocationPayload::LoadSnapshot { snapshot, caller }
@@ -471,6 +477,7 @@ impl AgentInvocationPayload {
                 activation,
                 caller,
                 scope_card,
+                env_overlay,
             } => (
                 Op::ExternalTool {
                     tool_name,
@@ -484,6 +491,7 @@ impl AgentInvocationPayload {
                     activation,
                     caller,
                     scope_card,
+                    env_overlay,
                 },
             ),
             Self::LoadSnapshot { snapshot, caller } => {
@@ -548,6 +556,28 @@ impl AgentInvocationPayload {
         decode: impl Fn(&AgentMethodInput) -> Option<SchemaValue>,
         result_admits_external_rest: bool,
     ) -> bool {
+        self.same_request_decoding(other, decode, result_admits_external_rest, true)
+    }
+
+    /// Like [`Self::same_caller_request_decoding`], for a route session: every client of a route
+    /// shares its sessions, so an agent method request is the same request from any caller. The
+    /// method, the input and the attached card are still compared.
+    pub fn same_route_session_request_decoding(
+        &self,
+        other: &Self,
+        decode: impl Fn(&AgentMethodInput) -> Option<SchemaValue>,
+        result_admits_external_rest: bool,
+    ) -> bool {
+        self.same_request_decoding(other, decode, result_admits_external_rest, false)
+    }
+
+    fn same_request_decoding(
+        &self,
+        other: &Self,
+        decode: impl Fn(&AgentMethodInput) -> Option<SchemaValue>,
+        result_admits_external_rest: bool,
+        compare_method_caller: bool,
+    ) -> bool {
         match (self, other) {
             (
                 Self::AgentInitialization { input, caller },
@@ -573,7 +603,7 @@ impl AgentInvocationPayload {
                 },
             ) => {
                 method_name == other_method
-                    && caller == other_caller
+                    && (!compare_method_caller || caller == other_caller)
                     && scope_card == other_card
                     && (input == other_input
                         || (input.is_external_rest()
@@ -595,6 +625,7 @@ impl AgentInvocationPayload {
                     stderr,
                     caller,
                     scope_card,
+                    env_overlay,
                     ..
                 },
                 Self::ExternalTool {
@@ -606,10 +637,12 @@ impl AgentInvocationPayload {
                     stderr: other_stderr,
                     caller: other_caller,
                     scope_card: other_card,
+                    env_overlay: other_env_overlay,
                     ..
                 },
             ) => {
                 tool_name == other_tool
+                    && env_overlay == other_env_overlay
                     && command_path == other_path
                     && input.graph() == other_input.graph()
                     && schema_value_same_request(input.value(), other_input.value())
@@ -949,6 +982,7 @@ impl AgentInvocation {
                 activation,
                 caller,
                 scope_card,
+                env_overlay,
             } => Self::ExternalTool {
                 idempotency_key,
                 tool_name,
@@ -961,6 +995,7 @@ impl AgentInvocation {
                 invocation_context,
                 caller,
                 scope_card,
+                env_overlay,
             },
             AgentInvocationPayload::LoadSnapshot { snapshot, caller } => Self::LoadSnapshot {
                 idempotency_key,
@@ -1056,7 +1091,7 @@ impl AgentInvocation {
                 invocation_context,
                 caller,
                 scope_card,
-                ..
+                env_overlay,
             } => (
                 idempotency_key,
                 AgentInvocationPayload::ExternalTool {
@@ -1069,6 +1104,7 @@ impl AgentInvocation {
                     activation,
                     caller,
                     scope_card,
+                    env_overlay,
                 },
                 invocation_context,
             ),
@@ -1349,6 +1385,7 @@ mod request_equality_tests {
             }),
             caller: Caller::anonymous(),
             scope_card: None,
+            env_overlay: Default::default(),
         }
     }
 
@@ -1438,6 +1475,61 @@ mod request_equality_tests {
                     desert_rust::deserialize(&bytes).unwrap();
                 assert_eq!(stored.with_operation(operation).unwrap(), request);
             }
+        }
+    }
+
+    #[test]
+    fn a_route_session_request_matches_from_another_caller_but_not_with_another_input_method_or_card()
+     {
+        use crate::base_model::caller::{Principal, TokenProvenance};
+        use crate::model::card::CardId;
+        let input = |amount| -> AgentMethodInput {
+            SchemaValue::Record {
+                fields: vec![SchemaValue::U32(amount)],
+            }
+            .try_into()
+            .unwrap()
+        };
+        let card = |id| ScopeCard {
+            scope_card_id: CardId(Uuid::from_u128(id)),
+            root_card_ids: vec![],
+            lower_positive: vec![],
+            lower_negative: vec![],
+            upper_positive: vec![],
+            upper_negative: vec![],
+            expires_at: None,
+        };
+        let request = |method: &str, amount, caller: Caller, scope_card| {
+            AgentInvocationPayload::AgentMethod {
+                method_name: method.into(),
+                input: input(amount),
+                allow_streams: true,
+                caller,
+                scope_card,
+            }
+        };
+        let other_caller = Caller {
+            original: Principal::Anonymous,
+            immediate: Principal::Anonymous,
+            tokens: vec![TokenProvenance {
+                id: Uuid::from_u128(9),
+                maker: None,
+            }],
+        };
+        let accepted = request("start", 7, Caller::anonymous(), Some(card(1)));
+        let from_other_caller = request("start", 7, other_caller, Some(card(1)));
+        assert!(accepted.same_route_session_request_decoding(&from_other_caller, |_| None, false));
+        assert!(!accepted.same_caller_request_decoding(&from_other_caller, |_| None, false));
+        for changed in [
+            request("start", 8, Caller::anonymous(), Some(card(1))),
+            request("stop", 7, Caller::anonymous(), Some(card(1))),
+            request("start", 7, Caller::anonymous(), Some(card(2))),
+            request("start", 7, Caller::anonymous(), None),
+        ] {
+            assert!(
+                !accepted.same_route_session_request_decoding(&changed, |_| None, false),
+                "{changed:?}"
+            );
         }
     }
 
@@ -1653,6 +1745,34 @@ mod request_equality_tests {
                     assert!(!original.same_caller_request(&changed));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn same_caller_request_tool_env_overlay_is_part_of_identity() {
+        let request = |overlay: &[(&str, &str)]| {
+            let mut request = tool_request(TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::u8()),
+                SchemaValue::U8(1),
+            ));
+            let AgentInvocationPayload::ExternalTool { env_overlay, .. } = &mut request else {
+                unreachable!()
+            };
+            *env_overlay = overlay
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            request
+        };
+        let original = request(&[("COLUMNS", "80"), ("TERM", "xterm")]);
+        assert!(original.same_caller_request(&request(&[("TERM", "xterm"), ("COLUMNS", "80")])));
+        for changed in [
+            request(&[("COLUMNS", "132"), ("TERM", "xterm")]),
+            request(&[("TERM", "xterm")]),
+            request(&[]),
+        ] {
+            assert!(!original.same_caller_request(&changed), "{changed:?}");
+            assert!(!changed.same_caller_request(&original), "{changed:?}");
         }
     }
 

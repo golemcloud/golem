@@ -1,0 +1,17 @@
+error: invalid JSON example: expected value at line 1 column 1
+ --> tests/compile_fail/invalid_example_json.rs:4:20
+  |
+4 | #[schema(example = "Ada")]
+  |                    ^^^^^
+
+error: invalid JSON example: EOF while parsing a value at line 1 column 8
+  --> tests/compile_fail/invalid_example_json.rs:11:24
+   |
+11 |     #[schema(example = "{\"name\":")]
+   |                        ^^^^^^^^^^^^
+
+error: invalid JSON example: trailing characters at line 1 column 6
+  --> tests/compile_fail/invalid_example_json.rs:17:24
+   |
+17 |     #[schema(example = "null true")]
+   |                        ^^^^^^^^^^^

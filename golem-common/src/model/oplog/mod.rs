@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod call_link;
 pub mod matcher;
 pub mod payload;
 mod processor_batch;
@@ -60,6 +61,7 @@ impl OplogEntry {
     ///
     /// A recovery `Error` never names an invocation. An invocation `Error` names the invocation
     /// whose work failed; it names none only when a host call fails while no invocation runs.
+    /// A periodic snapshot rejection set names at most the two records that a start can select.
     pub fn check_well_formed(&self) -> Result<(), String> {
         match self {
             OplogEntry::Error {
@@ -67,6 +69,9 @@ impl OplogEntry {
                 invocation_id: Some(_),
                 ..
             } => Err("a recovery error must not name an invocation".to_string()),
+            OplogEntry::PeriodicSnapshotRejections { indexes, .. } if indexes.len() > 2 => {
+                Err("a periodic snapshot rejection set names at most two indexes".to_string())
+            }
             _ => Ok(()),
         }
     }
@@ -212,6 +217,8 @@ impl OplogEntry {
             | OplogEntry::ActivatePlugin { .. }
             | OplogEntry::DeactivatePlugin { .. }
             | OplogEntry::Revert { .. }
+            | OplogEntry::SimulatedCrash { .. }
+            | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
@@ -220,7 +227,10 @@ impl OplogEntry {
             | OplogEntry::RolledBackRemoteTransaction { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
+            | OplogEntry::PeriodicSnapshotRejections { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
+            | OplogEntry::RpcWaiterRegistered { .. }
+            | OplogEntry::RpcWaitersWoken { .. }
             | OplogEntry::HostStreamFrame { .. } => EntityAttribution::Unattributed,
         }
     }
@@ -299,6 +309,8 @@ impl OplogEntry {
             | OplogEntry::Resumed { .. }
             | OplogEntry::ActivatePlugin { .. }
             | OplogEntry::DeactivatePlugin { .. }
+            | OplogEntry::SimulatedCrash { .. }
+            | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
@@ -307,6 +319,7 @@ impl OplogEntry {
             | OplogEntry::RolledBackRemoteTransaction { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
+            | OplogEntry::PeriodicSnapshotRejections { .. }
             | OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::WebhookCreated { .. }
             | OplogEntry::PromiseCreated { .. }
@@ -333,7 +346,9 @@ impl OplogEntry {
             | OplogEntry::StreamSession { .. }
             | OplogEntry::ToolAttachmentControl { .. }
             | OplogEntry::ToolAttachmentRead { .. }
-            | OplogEntry::SpanClosed { .. } => None,
+            | OplogEntry::SpanClosed { .. }
+            | OplogEntry::RpcWaiterRegistered { .. }
+            | OplogEntry::RpcWaitersWoken { .. } => None,
         }
     }
 }
@@ -450,10 +465,15 @@ impl OplogScopeProjection {
             | OplogEntry::ActivatePlugin { .. }
             | OplogEntry::DeactivatePlugin { .. }
             | OplogEntry::Revert { .. }
+            | OplogEntry::SimulatedCrash { .. }
+            | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
-            | OplogEntry::OplogProcessorCheckpoint { .. } => false,
+            | OplogEntry::PeriodicSnapshotRejections { .. }
+            | OplogEntry::OplogProcessorCheckpoint { .. }
+            | OplogEntry::RpcWaiterRegistered { .. }
+            | OplogEntry::RpcWaitersWoken { .. } => false,
         }
     }
 }

@@ -44,6 +44,20 @@ The built-in templates configure `componentWasm` as follows:
 
 Rust paths use the resolved Cargo target directory (`cargoTarget`), which defaults to `target`. The component name in snake_case is derived from the component name in `golem.yaml`. For example, a Rust component named `my-app:rust-main` produces `target/wasm32-wasip2/debug/my_app_rust_main.wasm` with the debug preset and default target directory.
 
+### Component Sizes
+
+A successful `golem build` ends with `Built N components (preset: <preset>)` and one row per component, ordered by name. Each row shows the final artifact's raw size and raw-size change since the previous successful explicit build. Text uses decimal KB and MB. Raw sizes come from file metadata without reading or compressing the artifact for this report.
+
+Use `golem build --gzip-size` to include gzip analysis sizes. This uses the same deterministic level-9 compression as the size collector and caches unchanged measurements. The compressed bytes are discarded; deployment and storage use the original Wasm. Gzip analysis is off by default, even when a cached measurement exists. The flag does not change the raw-size delta baseline.
+
+`new` means there is no baseline for that component, environment, and effective preset. `unchanged` means the raw size is the same, including when the build steps were up to date. A signed change shows growth or reduction. Different environments and presets keep separate baselines, so switching from `optimized` to `quick` and back in one environment compares with the previous `optimized` build in that environment. A renamed component is new. Mixed presets use `preset: mixed` in the header and identify the preset on each row; no custom preset appears as `none`.
+
+The baseline is `build-sizes.json` in the application's Golem temp directory. Malformed history produces a warning and is replaced after successful measurement; those components report `new`. Filesystem read and write errors still fail the command. Failed builds leave the history unchanged. A full `golem clean` removes it, so the next build reports `new`. An implicit build during `golem deploy` does not advance it. Check-only and bridge-only commands do not measure artifacts or print the size header.
+
+Run builds for one application sequentially. Concurrent builds can overwrite each other's size baselines.
+
+With `--format json` or `--format yaml`, the `$type: build` result contains `built` and a `components` list. Each row contains `componentName`, `preset` (applied custom layers and their ordered `selections`), `rawBytes`, `gzipBytes`, and `deltaBytes`. These are exact byte counts. `gzipBytes` is `null` unless `--gzip-size` is requested. `deltaBytes` is `null` for new components, zero for unchanged sizes, and signed otherwise. The list is empty when the build step was not selected.
+
 ## Available Options
 
 | Option | Description |
@@ -52,6 +66,7 @@ Rust paths use the resolved Cargo target directory (`cargoTarget`), which defaul
 | `-s, --step <STEP>` | Run specific build step(s): `check`, `build`, `gen-bridge` |
 | `--skip-check` | Skip build-time requirement checks |
 | `--force-build` | Skip up-to-date checks, rebuild everything |
+| `--gzip-size` | Calculate and report cached gzip analysis sizes in addition to raw sizes |
 | `-P, --preset <PRESET>` | Select a component preset (e.g., `release`) |
 | `-Y, --yes` | Non-interactive mode — **always use this flag** |
 

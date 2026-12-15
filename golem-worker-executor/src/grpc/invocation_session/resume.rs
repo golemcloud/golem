@@ -13,15 +13,15 @@
 // limitations under the License.
 
 use super::{
-    Arc, HasAll, HashMap, InvocationAccepted, InvocationRejected, InvocationRequest,
-    InvocationResponse, InvocationSessionResult, InvocationSessionState, InvocationStart,
-    PersistedInvocationTarget, ResponseLease, ResumeAttach, SessionError, SessionStreamRole,
-    UsesAllDeps, WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, build_resume_attempt,
-    detach_durable_attachment, durable_stream_mapping_to_proto, ends_only_the_attachment,
-    invocation_response, is_attachment_termination, mpsc, persisted_result_and_finished,
-    pre_acceptance_rejection_reason, resumed_input_schema, route_durable_request,
-    send_attachment_revocation, send_protocol_failure, send_resumed_finished,
-    until_response_closed, with_input_server_terminals,
+    Arc, HasAll, HashMap, InvocationAccepted, InvocationRequest, InvocationResponse,
+    InvocationSessionResult, InvocationSessionState, InvocationStart, PersistedInvocationTarget,
+    ResponseLease, ResumeAttach, ResumeIdentity, SessionError, SessionStreamRole, UsesAllDeps,
+    WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, build_resume_attempt,
+    detach_durable_attachment, durable_stream_mapping_to_proto, end_unless_current_attachment,
+    ends_only_the_attachment, invocation_response, is_attachment_termination,
+    persisted_result_and_finished, resume_preparation_failure, resume_rejection,
+    resumed_input_schema, route_durable_request, send_attachment_revocation, send_protocol_failure,
+    send_resumed_finished, until_response_closed, with_input_server_terminals,
 };
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -31,7 +31,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         &self,
         resume: ResumeAttach,
         mut inbound: tonic::Streaming<InvocationRequest>,
-        outward: mpsc::Sender<InvocationResponse>,
+        outward: super::InvocationSessionSender,
         mut protocol_state: InvocationSessionState,
         response_lease: ResponseLease,
         scope: &crate::worker::tasks::TaskScope,
@@ -39,6 +39,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let rejection_identity = (resume.idempotency_key, resume.agent_id);
         let mut was_queued = false;
         let mut attachment_ended = false;
+        let mut queued_resume_failed = false;
         let mut captured_method_input = None;
         let result = async {
             Self::validate_auth_ctx(&resume.auth_ctx)?;
@@ -92,7 +93,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 }
                 _ => None,
             };
-            if let Some((attached, epoch, streams)) = worker.resume_queued_method(&attempt).await? {
+            let mut queued_attachment = None;
+            if let Some(crate::worker::QueuedResume { attached, epoch, streams, projection }) = worker.resume_queued_method(&attempt).await? {
                 let pending = InvocationResponse { response: Some(invocation_response::Response::Accepted(InvocationAccepted {
                     agent_id: resume.agent_id,
                     idempotency_key: resume.idempotency_key,
@@ -119,19 +121,38 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     detach_durable_attachment(Some(streams)).await;
                     return Err(error);
                 }
-                if streams.ensure_current_attachment().await.is_err() {
-                    send_attachment_revocation(&outward, Ok(())).await;
+                if end_unless_current_attachment(
+                    &outward,
+                    &streams,
+                    "the durable attachment was fenced by a later epoch",
+                )
+                .await
+                {
                     attachment_ended = true;
                     return Err(WorkerExecutorError::runtime("queued resume attachment was fenced"));
                 }
+                queued_attachment = Some((streams, projection));
             }
-            worker.resume_durable_streaming_invocation(attempt).await
+            if let Some((streams, projection)) = queued_attachment {
+                let result = worker.resume_durable_streaming_invocation_with_projection(attempt, projection).await;
+                if result.is_err() {
+                    queued_resume_failed = true;
+                    detach_durable_attachment(Some(streams)).await;
+                }
+                result
+            } else {
+                worker.resume_durable_streaming_invocation(attempt).await
+            }
         }
         .await;
         let mut acceptance = match result {
             Ok(acceptance) => acceptance,
             Err(error) => {
                 if attachment_ended {
+                    return;
+                }
+                if queued_resume_failed {
+                    super::abort_worker_failure(&outward, error).await;
                     return;
                 }
                 if was_queued {
@@ -145,16 +166,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     "Durable invocation session resume was rejected"
                 );
                 let rejection = InvocationResponse {
-                    response: Some(invocation_response::Response::Rejected(
-                        InvocationRejected {
-                            reason: pre_acceptance_rejection_reason(&error) as i32,
-                            error: error.to_string(),
-                            idempotency_key: rejection_identity.0,
-                            agent_id: rejection_identity.1,
-                            component_revision: None,
-                            worker_error: Some(error.into()),
-                        },
-                    )),
+                    response: Some(invocation_response::Response::Rejected(resume_rejection(
+                        error,
+                        rejection_identity,
+                    ))),
                 };
                 if protocol_state.validate_response(&rejection).is_ok() {
                     let _ = outward.send(rejection).await;
@@ -217,41 +232,83 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     agent_id = ?resume.agent_id,
                     attempt_id = ?resume.attempt_id,
                     error = %error,
-                    "Durable invocation session resume preparation was rejected"
+                    "Durable invocation session resume preparation failed"
                 );
-                let rejection = InvocationResponse {
-                    response: Some(invocation_response::Response::Rejected(
-                        InvocationRejected {
-                            reason: pre_acceptance_rejection_reason(&error) as i32,
-                            error: error.to_string(),
-                            idempotency_key: rejection_identity.0,
-                            agent_id: rejection_identity.1,
-                            component_revision: None,
-                            worker_error: Some(error.into()),
-                        },
-                    )),
-                };
-                if protocol_state.validate_response(&rejection).is_ok() {
-                    let _ = outward.send(rejection).await;
-                }
+                answer_preparation_failure(
+                    &outward,
+                    &mut protocol_state,
+                    was_queued,
+                    error,
+                    rejection_identity,
+                )
+                .await;
+                return;
+            }
+        };
+        let input_streams = async {
+            let high_waters = acceptance.streams.input_high_waters().await?;
+            let terminals = acceptance.streams.input_server_terminals().await?;
+            let stream_mappings = with_input_server_terminals(
+                acceptance
+                    .mappings
+                    .iter()
+                    .map(|mapping| {
+                        durable_stream_mapping_to_proto(
+                            mapping,
+                            high_waters.get(&mapping.transport_stream_id),
+                        )
+                    })
+                    .collect(),
+                &terminals,
+            )
+            .map_err(SessionError::from)?;
+            Ok::<_, SessionError>((high_waters, stream_mappings))
+        }
+        .await;
+        let (high_waters, stream_mappings) = match input_streams {
+            Ok(input_streams) => input_streams,
+            Err(error) => {
+                let error = error.into_worker_executor_error(WorkerExecutorError::runtime);
+                tracing::warn!(
+                    agent_id = ?resume.agent_id,
+                    attempt_id = ?resume.attempt_id,
+                    error = %error,
+                    "Durable invocation session resume could not read its input streams"
+                );
+                answer_preparation_failure(
+                    &outward,
+                    &mut protocol_state,
+                    was_queued,
+                    error,
+                    rejection_identity,
+                )
+                .await;
                 return;
             }
         };
 
         let state = Arc::new(tokio::sync::Mutex::new(protocol_state));
-        let (responses, mut response_rx) = mpsc::channel(32);
+        let (responses, mut response_rx) = super::InvocationSessionSender::channel(32);
         let response_state = state.clone();
         let outward_forwarder = outward.clone();
         let forwarder_guard = forwarder_stopped.clone().drop_guard();
         let forwarder = tokio::spawn(async move {
             let _guard = forwarder_guard;
             while let Some(response) = response_rx.recv().await {
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        outward_forwarder.abort(error).await;
+                        return;
+                    }
+                };
                 if let Err(error) = response_state.lock().await.validate_response(&response) {
                     tracing::error!(
                         error,
                         ?response,
                         "Invalid resumed invocation session response"
                     );
+                    outward_forwarder.abort(tonic::Status::internal(error)).await;
                     return;
                 }
                 if outward_forwarder.send(response).await.is_err() {
@@ -266,39 +323,6 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .filter(|mapping| mapping.role.direction() == SessionStreamRole::Output)
             .map(|mapping| mapping.transport_stream_id)
             .collect::<Vec<_>>();
-        let high_waters = match streams.input_high_waters().await {
-            Ok(high_waters) => high_waters,
-            Err(error) => {
-                send_protocol_failure(&responses, error).await;
-                drop(responses);
-                let _ = forwarder.await;
-                return;
-            }
-        };
-        let stream_mappings = match streams.input_server_terminals().await.and_then(|terminals| {
-            with_input_server_terminals(
-                acceptance
-                    .mappings
-                    .iter()
-                    .map(|mapping| {
-                        durable_stream_mapping_to_proto(
-                            mapping,
-                            high_waters.get(&mapping.transport_stream_id),
-                        )
-                    })
-                    .collect(),
-                &terminals,
-            )
-            .map_err(SessionError::from)
-        }) {
-            Ok(stream_mappings) => stream_mappings,
-            Err(error) => {
-                send_protocol_failure(&responses, error).await;
-                drop(responses);
-                let _ = forwarder.await;
-                return;
-            }
-        };
         if responses
             .send(InvocationResponse {
                 response: Some((if was_queued { invocation_response::Response::Ready } else { invocation_response::Response::Accepted })(
@@ -356,18 +380,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         {
             return;
         }
-        if acceptance.replayed && streams.ensure_current_attachment().await.is_err() {
-            let _ = responses
-                .send(InvocationResponse {
-                    response: Some(invocation_response::Response::AttachmentRevoked(
-                        golem_api_grpc::proto::golem::worker::AttachmentRevoked {
-                            details:
-                                "the replayed attachment attempt has been fenced by a later epoch"
-                                    .to_string(),
-                        },
-                    )),
-                })
-                .await;
+        if acceptance.replayed
+            && end_unless_current_attachment(
+                &responses,
+                &streams,
+                "the replayed attachment attempt has been fenced by a later epoch",
+            )
+            .await
+        {
             drop(responses);
             let _ = forwarder.await;
             return;
@@ -584,5 +604,23 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         })
         .await;
         detach_durable_attachment(Some(durable_attachment)).await;
+    }
+}
+
+/// Sends the answer to a failure while preparing the resumed attachment.
+async fn answer_preparation_failure(
+    outward: &super::InvocationSessionSender,
+    protocol_state: &mut InvocationSessionState,
+    queued_accepted: bool,
+    error: WorkerExecutorError,
+    identity: ResumeIdentity,
+) {
+    match resume_preparation_failure(queued_accepted, error, identity) {
+        Ok(rejection) => {
+            if protocol_state.validate_response(&rejection).is_ok() {
+                let _ = outward.send(rejection).await;
+            }
+        }
+        Err(status) => outward.abort(status).await,
     }
 }

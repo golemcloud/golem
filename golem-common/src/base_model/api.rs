@@ -27,6 +27,8 @@ pub mod error_code {
     pub const AUTH_UNAUTHORIZED: &str = "AUTH_UNAUTHORIZED";
     /// The audit record of an allowed management read or control cannot be written; retry later.
     pub const AUDIT_UNAVAILABLE: &str = "AUDIT_UNAVAILABLE";
+    /// An agent asked to delete, revert, interrupt or crash itself through a management surface.
+    pub const SELF_TARGET: &str = "SELF_TARGET";
     pub const BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED: &str =
         "BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED";
     pub const FEATURE_DISABLED: &str = "FEATURE_DISABLED";
@@ -91,6 +93,8 @@ pub mod error_code {
     pub const AGENT_ALREADY_EXISTS: &str = "AGENT_ALREADY_EXISTS";
     pub const AGENT_KEY_COLLISION: &str = "AGENT_KEY_COLLISION";
     pub const AGENT_NEVER_LIVE: &str = "AGENT_NEVER_LIVE";
+    pub const AGENT_FILES_NOT_RECONSTRUCTIBLE: &str = "AGENT_FILES_NOT_RECONSTRUCTIBLE";
+    pub const AGENT_FILE_READS_BUSY: &str = "AGENT_FILE_READS_BUSY";
     pub const CREATE_IDEMPOTENCY_KEY_CONFLICT: &str = "CREATE_IDEMPOTENCY_KEY_CONFLICT";
     pub const INVOCATION_CANCELLED: &str = "INVOCATION_CANCELLED";
     pub const CANNOT_CANCEL_RUNNING_INVOCATION: &str = "CANNOT_CANCEL_RUNNING_INVOCATION";
@@ -206,6 +210,7 @@ pub mod error_code {
         pub const AMBIGUOUS_AGENT_TYPE_NAME: &str = "AMBIGUOUS_AGENT_TYPE_NAME";
         pub const CONFLICTING_AGENT_TYPE_NAMES: &str = "CONFLICTING_AGENT_TYPE_NAMES";
         pub const AGENT_SECRET_INVALID_CONFIG_TYPE: &str = "AGENT_SECRET_INVALID_CONFIG_TYPE";
+        pub const AGENT_SECRET_REFERENCE_NOT_FOUND: &str = "AGENT_SECRET_REFERENCE_NOT_FOUND";
         pub const AGENT_SECRET_DEFAULT_TYPE_MISMATCH: &str = "AGENT_SECRET_DEFAULT_TYPE_MISMATCH";
         pub const AGENT_SECRET_NOT_COMPATIBLE: &str = "AGENT_SECRET_NOT_COMPATIBLE";
         pub const AGENT_SECRET_TYPE_CONFLICT: &str = "AGENT_SECRET_TYPE_CONFLICT";
@@ -290,7 +295,8 @@ pub mod error_code {
     pub const RETRY_POLICY_INVALID_PREDICATE_JSON: &str = "RETRY_POLICY_INVALID_PREDICATE_JSON";
     pub const RESOURCE_LIMIT_TYPE_IMMUTABLE: &str = "RESOURCE_LIMIT_TYPE_IMMUTABLE";
     /// An oplog read refuses its cursor: the cursor points past the end of the agent's oplog, or
-    /// it came from the pages of another query. The caller starts again without a cursor.
+    /// it came from the pages of another query or of another incarnation of the agent. The caller
+    /// starts again without a cursor.
     pub const STALE_CURSOR: &str = "STALE_CURSOR";
     /// An oplog read reaches below the retained start of the agent's oplog, and the oplog keeps no
     /// entry before that start. The error names where the oplog starts.

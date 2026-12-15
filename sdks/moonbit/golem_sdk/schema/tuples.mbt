@@ -3,6 +3,65 @@
 // builds a `Tuple` schema inline and `type_id` is `core.tuple.TupleN<args...>`.
 
 ///|
+/// A singleton tuple, distinct from its element and from a record payload.
+#derive(Eq, Debug)
+pub(all) struct Tuple1[T](T)
+
+///|
+pub impl[T : IntoSchema] IntoSchema for Tuple1[T] with fn type_id() {
+  type_id_with_args("core.tuple.Tuple1", [T::type_id()])
+}
+
+///|
+pub impl[T : IntoSchema] IntoSchema for Tuple1[T] with fn register_in(b) {
+  @model.schema_type(Tuple([T::register_in(b)]))
+}
+
+///|
+pub impl[T : IntoSchema] IntoSchema for Tuple1[T] with fn to_value(self) {
+  Tuple([T::to_value(self.0)])
+}
+
+///|
+pub impl[T : FromSchema] FromSchema for Tuple1[T] with fn from_value(v) {
+  guard v is Tuple(elements) && elements.length() == 1 else {
+    raise FromSchemaError::custom("expected a singleton tuple")
+  }
+  Tuple1(T::from_value(elements[0]))
+}
+
+///|
+pub impl[T : WireSchema] WireSchema for Tuple1[T] with fn append_wire_type(
+  encoder,
+) {
+  encoder.push(@types.SchemaTypeBody::TupleType([T::append_wire_type(encoder)]))
+}
+
+///|
+pub impl[T : IntoWire] IntoWire for Tuple1[T] with fn append_wire(self, encoder) {
+  encoder.push(
+    @types.SchemaValueNode::TupleValue([T::append_wire(self.0, encoder)]),
+  )
+}
+
+///|
+pub impl[T : IntoWire] IntoWire for Tuple1[T] with fn release_wire(
+  self,
+  releaser,
+) {
+  T::release_wire(self.0, releaser)
+}
+
+///|
+pub impl[T : FromWire] FromWire for Tuple1[T] with fn read_wire(tree, index) {
+  guard wire_node(tree, index) is @types.SchemaValueNode::TupleValue(elements) &&
+    elements.length() == 1 else {
+    raise WireError::Invalid("expected a singleton tuple")
+  }
+  Tuple1(T::read_wire(tree, elements[0]))
+}
+
+///|
 pub impl[T0 : IntoSchema, T1 : IntoSchema] IntoSchema for (T0, T1) with fn type_id() {
   type_id_with_args("core.tuple.Tuple2", [T0::type_id(), T1::type_id()])
 }

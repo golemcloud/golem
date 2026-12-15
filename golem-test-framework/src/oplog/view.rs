@@ -415,6 +415,7 @@ mod tests {
             start_index: OplogIndex::from_u64(1),
             call_mode: PublicEntityCallMode::Synchronous,
             operation: None,
+            env_overlay: None,
         }
     }
 

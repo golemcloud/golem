@@ -12,7 +12,9 @@ declare module 'golem:api/oplog@1.5.0' {
    * Enriches raw oplog entries into public oplog entries by resolving oplog payloads
    * and augmenting entries with component metadata and attribution. The attribution can read
    * the `start` entries of the entity invocations that own an entry, also when they are not
-   * in `entries`, so the oplog grant of the caller must cover them.
+   * in `entries`, so the oplog grant of the caller must cover them. The call fails with the
+   * error `the agent of the oplog read was not found` when the agent was deleted, or deleted
+   * and created again under the same ID, after the grant check of the call.
    * @throws string
    */
   export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): AttributedPublicOplogEntry[];
@@ -21,7 +23,9 @@ declare module 'golem:api/oplog@1.5.0' {
     /**
      * A batch is refused with `permission-denied` when the oplog grant of the caller does
      * not cover an entry that the batch reads, also a `start` entry outside the batch that
-     * the attribution of an entry reads.
+     * the attribution of an entry reads. A batch fails with `agent-not-found` when the
+     * agent does not exist, or when it is another incarnation than the one that the first
+     * batch read.
      * @throws OplogReadError
      */
     getNext(): AttributedPublicOplogEntry[] | undefined;
@@ -29,7 +33,8 @@ declare module 'golem:api/oplog@1.5.0' {
   export class SearchOplog {
     constructor(agentId: AgentId, text: string);
     /**
-     * A batch is refused with `permission-denied` like a batch of `get-oplog`.
+     * A batch is refused with `permission-denied`, and fails with `agent-not-found`, like a
+     * batch of `get-oplog`.
      * @throws OplogReadError
      */
     getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined;
@@ -153,7 +158,7 @@ declare module 'golem:api/oplog@1.5.0' {
     path: string[];
     value: TypedSchemaValue;
   };
-  export type OwnerKind = "component-agent" | "ephemeral-external-tool" | "oplog-processor" | "standalone-tool";
+  export type OwnerKind = "component-agent" | "oplog-processor" | "standalone-tool";
   /**
    * Identifies a durable call by its place in a call order.
    * `anchor` is the oplog index of the record that numbers the call: the agent invocation, the
@@ -192,6 +197,10 @@ declare module 'golem:api/oplog@1.5.0' {
    * and blobstore operations — surfaces as a generic `typed-schema-value`
    * tree, identified by `function-name`; there are no per-interface named WIT
    * variants for the payload shapes.
+   * For HTTP send, WebSocket connect and durable stream read and append, the
+   * public request's `substitutions` field is a `list<string>` in recorded
+   * order. Each item is a label of the form `‹secret <path> r<revision>›`.
+   * The raw request carries the structured metadata in its opaque payload.
    * `denial` is the reason the host denied the call before it ran. A denied
    * call never runs its operation, and its `end` holds the denied response.
    */
@@ -324,6 +333,13 @@ declare module 'golem:api/oplog@1.5.0' {
     invocationId: Uuid;
     error: string;
     startIndex: OplogIndex;
+    /**
+     * The error was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation, unless an entity body recorded it: such
+     * an entry ends only that entity body.
+     */
+    awaitsSettlement: boolean;
   };
   export type AgentInvocationSettledParameters = {
     timestamp: Datetime;
@@ -846,6 +862,8 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type LogParameters = {
     timestamp: Datetime;
+    /** The invocation that wrote the line; absent for a line written outside any invocation, such as in a snapshot save or load hook or in oplog processing. */
+    invocationId?: Uuid;
     level: LogLevel;
     context: string;
     message: string;
@@ -854,10 +872,14 @@ declare module 'golem:api/oplog@1.5.0' {
   export type ActivatePluginParameters = {
     timestamp: Datetime;
     plugin: PluginInstallationDescription;
+    /** Who requested the activation */
+    requester: PublicCaller;
   };
   export type DeactivatePluginParameters = {
     timestamp: Datetime;
     plugin: PluginInstallationDescription;
+    /** Who requested the deactivation */
+    requester: PublicCaller;
   };
   export type RevertParameters = {
     timestamp: Datetime;
@@ -867,6 +889,35 @@ declare module 'golem:api/oplog@1.5.0' {
      * revision in effect at the end of the retained history.
      */
     restoredRevision: ComponentRevision;
+    /** Who requested the revert */
+    requester: PublicCaller;
+  };
+  export type InterruptedParameters = {
+    timestamp: Datetime;
+    /** Who asked for the interrupt; none for an internal interrupt */
+    requester?: PublicCaller;
+  };
+  export type ResumedParameters = {
+    timestamp: Datetime;
+    /**
+     * Who asked for the start with a management resume; none for a start that no resume
+     * asked for
+     */
+    requester?: PublicCaller;
+  };
+  /**
+   * An accepted simulated crash and who requested it
+   */
+  export type SimulatedCrashParameters = {
+    timestamp: Datetime;
+    requester: PublicCaller;
+  };
+  /**
+   * An accepted management resume that continues no interrupted invocation, and who requested it
+   */
+  export type ResumeRequestedParameters = {
+    timestamp: Datetime;
+    requester: PublicCaller;
   };
   /**
    * Why the owner removed a pending invocation without running it
@@ -875,6 +926,8 @@ declare module 'golem:api/oplog@1.5.0' {
   export type CancelPendingInvocationParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
+    /** Who asked for the cancel; none for internal cleanup */
+    requester?: PublicCaller;
     /** None for an ordinary cancellation or rejection */
     removalReason?: PendingInvocationRemovalReason;
   };
@@ -929,6 +982,7 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type AgentInvocationStartedParameters = {
     timestamp: Datetime;
+    invocationId: Uuid;
     invocation: AgentInvocation;
     walletPin: PublicInvocationWalletPin;
   };
@@ -970,6 +1024,12 @@ declare module 'golem:api/oplog@1.5.0' {
     methodName?: string;
     consumedFuel: bigint;
     componentRevision: bigint;
+    /**
+     * The result was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation.
+     */
+    awaitsSettlement: boolean;
   };
   export type PendingAgentInvocationParameters = {
     timestamp: Datetime;
@@ -992,6 +1052,21 @@ declare module 'golem:api/oplog@1.5.0' {
     filesystemSnapshot: string;
   };
   /**
+   * Replaces the rejected periodic snapshot indexes of this agent incarnation.
+   */
+  export type RawPeriodicSnapshotRejectionsParameters = {
+    timestamp: Datetime;
+    fingerprint: Uuid;
+    indexes: OplogIndex[];
+  };
+  /**
+   * The replacement list of rejected periodic snapshot indexes.
+   */
+  export type PeriodicSnapshotRejectionsParameters = {
+    timestamp: Datetime;
+    indexes: OplogIndex[];
+  };
+  /**
    * The agent released a host resource whose only durable content is its span, and the
    * span closed. `resource-start-index` is the `start` that opened the span.
    */
@@ -999,6 +1074,26 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     resourceStartIndex?: OplogIndex;
     spanFinished: SpanFinished;
+  };
+  /**
+   * An agent waiting on the result of `invocation-id` asked to be woken when it is committed.
+   * `waiter-fingerprint` names the waiter's incarnation.
+   */
+  export type RpcWaiterRegisteredParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    waiterAgentId: AgentId;
+    waiterEnvironmentId: EnvironmentId;
+    waiterFingerprint: Uuid;
+  };
+  /**
+   * The waiters registered on `invocation-id` before this entry are no longer registered: they
+   * were woken after its result was committed, or the entry replaces a registration that a fork
+   * copied.
+   */
+  export type RpcWaitersWokenParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
   };
   export type OplogProcessorCheckpointParameters = {
     timestamp: Datetime;
@@ -1338,12 +1433,25 @@ declare module 'golem:api/oplog@1.5.0' {
     methodName?: string;
     consumedFuel: bigint;
     componentRevision: bigint;
+    /**
+     * The result was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation.
+     */
+    awaitsSettlement: boolean;
   };
   export type RawAgentInvocationFailedParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
     error: WorkerError;
     startIndex: OplogIndex;
+    /**
+     * The error was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation, unless an entity body recorded it: such
+     * an entry ends only that entity body.
+     */
+    awaitsSettlement: boolean;
   };
   export type RawAgentInvocationSettledParameters = {
     timestamp: Datetime;
@@ -1444,13 +1552,76 @@ declare module 'golem:api/oplog@1.5.0' {
     id: AgentResourceId;
     resourceTypeId: ResourceTypeId;
   };
+  export type RawLogParameters = {
+    timestamp: Datetime;
+    /** The entity `start` that encloses the writer. */
+    parentStartIndex?: OplogIndex;
+    /** The `agent-invocation-started` of the agent invocation that wrote the line with no enclosing entity `start`. */
+    invocation?: OplogIndex;
+    level: LogLevel;
+    context: string;
+    message: string;
+    traceContext?: LogTraceContext;
+  };
   export type RawActivatePluginParameters = {
     timestamp: Datetime;
     installationId: PluginInstallationId;
+    /** Who requested the activation, in the oplog's binary encoding of a caller */
+    requester: Uint8Array;
   };
   export type RawDeactivatePluginParameters = {
     timestamp: Datetime;
     installationId: PluginInstallationId;
+    /** Who requested the deactivation, in the oplog's binary encoding of a caller */
+    requester: Uint8Array;
+  };
+  export type RawRevertParameters = {
+    timestamp: Datetime;
+    droppedRegion: OplogRegion;
+    /**
+     * The component revision that the agent runs the entries after the revert with: the
+     * revision in effect at the end of the retained history.
+     */
+    restoredRevision: ComponentRevision;
+    /** Who requested the revert, in the oplog's binary encoding of a caller */
+    requester: Uint8Array;
+  };
+  export type RawInterruptedParameters = {
+    timestamp: Datetime;
+    /**
+     * Who asked for the interrupt, in the oplog's binary encoding of a caller; none for an
+     * internal interrupt
+     */
+    requester?: Uint8Array;
+  };
+  export type RawResumedParameters = {
+    timestamp: Datetime;
+    /**
+     * Who asked for the start with a management resume, in the oplog's binary encoding of a
+     * caller; none for a start that no resume asked for
+     */
+    requester?: Uint8Array;
+  };
+  export type RawSimulatedCrashParameters = {
+    timestamp: Datetime;
+    /** Who requested the simulated crash, in the oplog's binary encoding of a caller */
+    requester: Uint8Array;
+  };
+  export type RawResumeRequestedParameters = {
+    timestamp: Datetime;
+    /** Who requested the resume, in the oplog's binary encoding of a caller */
+    requester: Uint8Array;
+  };
+  export type RawCancelPendingInvocationParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    /**
+     * Who asked for the cancel, in the oplog's binary encoding of a caller; none for internal
+     * cleanup
+     */
+    requester?: Uint8Array;
+    /** None for an ordinary cancellation or rejection */
+    removalReason?: PendingInvocationRemovalReason;
   };
   export type RawBeginRemoteTransactionParameters = {
     timestamp: Datetime;
@@ -1610,7 +1781,7 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   {
     tag: 'interrupted'
-    val: Timestamp
+    val: RawInterruptedParameters
   } |
   /** Indicates that the agent has been exited using WASI's exit function. */
   {
@@ -1659,7 +1830,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /** The agent emitted a log message */
   {
     tag: 'log'
-    val: LogParameters
+    val: RawLogParameters
   } |
   /** The agent has been restarted, forgetting all its history */
   {
@@ -1669,7 +1840,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /** An unfinished durable invocation was admitted to resume */
   {
     tag: 'resumed'
-    val: Timestamp
+    val: RawResumedParameters
   } |
   /** Activates a plugin */
   {
@@ -1684,12 +1855,12 @@ declare module 'golem:api/oplog@1.5.0' {
   /** Revert an agent to a previous state */
   {
     tag: 'revert'
-    val: RevertParameters
+    val: RawRevertParameters
   } |
   /** Cancel a pending invocation */
   {
     tag: 'cancel-pending-invocation'
-    val: CancelPendingInvocationParameters
+    val: RawCancelPendingInvocationParameters
   } |
   /** Begins a transaction operation */
   {
@@ -1833,6 +2004,30 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'secret-stand-in-created'
     val: RawSecretStandInCreatedParameters
   } |
+  /** An agent waiting on one of this agent's invocations asked to be woken when its result is committed */
+  {
+    tag: 'rpc-waiter-registered'
+    val: RpcWaiterRegisteredParameters
+  } |
+  /** The waiters of an invocation are no longer registered: they were woken, or a fork dropped them */
+  {
+    tag: 'rpc-waiters-woken'
+    val: RpcWaitersWokenParameters
+  } |
+  {
+    tag: 'periodic-snapshot-rejections'
+    val: RawPeriodicSnapshotRejectionsParameters
+  } |
+  /** An accepted simulated crash and who requested it */
+  {
+    tag: 'simulated-crash'
+    val: RawSimulatedCrashParameters
+  } |
+  /** An accepted management resume that continues no interrupted invocation, and who requested it */
+  {
+    tag: 'resume-requested'
+    val: RawResumeRequestedParameters
+  } |
   /** The owner created a webhook */
   {
     tag: 'webhook-created'
@@ -1926,7 +2121,7 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   {
     tag: 'interrupted'
-    val: Timestamp
+    val: InterruptedParameters
   } |
   /** Indicates that the agent has been exited using WASI's exit function. */
   {
@@ -1985,7 +2180,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /** An unfinished durable invocation was admitted to resume */
   {
     tag: 'resumed'
-    val: Timestamp
+    val: ResumedParameters
   } |
   /** Activates a plugin */
   {
@@ -2149,6 +2344,30 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'secret-stand-in-created'
     val: SecretStandInCreatedParameters
   } |
+  /** An agent waiting on one of this agent's invocations asked to be woken when its result is committed */
+  {
+    tag: 'rpc-waiter-registered'
+    val: RpcWaiterRegisteredParameters
+  } |
+  /** The waiters of an invocation are no longer registered: they were woken, or a fork dropped them */
+  {
+    tag: 'rpc-waiters-woken'
+    val: RpcWaitersWokenParameters
+  } |
+  {
+    tag: 'periodic-snapshot-rejections'
+    val: PeriodicSnapshotRejectionsParameters
+  } |
+  /** An accepted simulated crash and who requested it */
+  {
+    tag: 'simulated-crash'
+    val: SimulatedCrashParameters
+  } |
+  /** An accepted management resume that continues no interrupted invocation, and who requested it */
+  {
+    tag: 'resume-requested'
+    val: ResumeRequestedParameters
+  } |
   /** The owner created a webhook */
   {
     tag: 'webhook-created'
@@ -2252,6 +2471,13 @@ declare module 'golem:api/oplog@1.5.0' {
   export type OplogReadError =
   {
     tag: 'permission-denied'
+  } |
+  /**
+   * The agent does not exist, or it is another incarnation than the one that the first
+   * batch of the read read: the agent was deleted and created again under the same ID.
+   */
+  {
+    tag: 'agent-not-found'
   } |
   {
     tag: 'internal-error'

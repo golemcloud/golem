@@ -241,6 +241,9 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
         PublicOplogEntry::Interrupted(params) => {
             let _ = writeln!(result, "INTERRUPTED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            if let Some(requester) = &params.requester {
+                write_requester(&mut result, pad, requester);
+            }
         }
         PublicOplogEntry::Exited(params) => {
             let _ = writeln!(result, "EXITED");
@@ -405,6 +408,9 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
         PublicOplogEntry::Resumed(params) => {
             let _ = writeln!(result, "RESUMED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            if let Some(requester) = &params.requester {
+                write_requester(&mut result, pad, requester);
+            }
         }
         PublicOplogEntry::ActivatePlugin(params) => {
             let _ = writeln!(result, "ACTIVATE PLUGIN");
@@ -415,6 +421,7 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 params.plugin.plugin_priority,
             );
             log_plugin_description(&mut result, pad, &params.plugin);
+            write_requester(&mut result, pad, &params.requester);
         }
         PublicOplogEntry::DeactivatePlugin(params) => {
             let _ = writeln!(result, "DEACTIVATE PLUGIN");
@@ -425,6 +432,7 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 params.plugin.plugin_priority,
             );
             log_plugin_description(&mut result, pad, &params.plugin);
+            write_requester(&mut result, pad, &params.requester);
         }
         PublicOplogEntry::Revert(params) => {
             let _ = writeln!(result, "REVERT");
@@ -434,11 +442,25 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 "{pad}to oplog index:    {}",
                 params.dropped_region.start.previous(),
             );
+            write_requester(&mut result, pad, &params.requester);
+        }
+        PublicOplogEntry::SimulatedCrash(params) => {
+            let _ = writeln!(result, "SIMULATED CRASH");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            write_requester(&mut result, pad, &params.requester);
+        }
+        PublicOplogEntry::ResumeRequested(params) => {
+            let _ = writeln!(result, "RESUME REQUESTED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            write_requester(&mut result, pad, &params.requester);
         }
         PublicOplogEntry::CancelPendingInvocation(params) => {
             let _ = writeln!(result, "CANCEL INVOCATION");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
             let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id,);
+            if let Some(requester) = &params.requester {
+                write_requester(&mut result, pad, requester);
+            }
             if let Some(reason) = params.removal_reason {
                 let _ = writeln!(result, "{pad}removal reason:    {reason}");
             }
@@ -515,6 +537,11 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 params.filesystem_snapshot
             );
         }
+        PublicOplogEntry::PeriodicSnapshotRejections(params) => {
+            let _ = writeln!(result, "PERIODIC SNAPSHOT REJECTIONS");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}indexes:           {:?}", params.indexes);
+        }
         PublicOplogEntry::SpanClosed(params) => {
             let _ = writeln!(result, "SPAN CLOSED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
@@ -527,6 +554,27 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             let _ = writeln!(result, "SECRET STAND-IN CREATED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
             let _ = writeln!(result, "{pad}secret:            {}", params.secret);
+        }
+        PublicOplogEntry::RpcWaiterRegistered(params) => {
+            let _ = writeln!(result, "RPC WAITER REGISTERED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
+            let _ = writeln!(result, "{pad}waiter:            {}", params.waiter_agent_id);
+            let _ = writeln!(
+                result,
+                "{pad}waiter env:        {}",
+                params.waiter_environment_id
+            );
+            let _ = writeln!(
+                result,
+                "{pad}waiter fingerprint: {}",
+                params.waiter_fingerprint
+            );
+        }
+        PublicOplogEntry::RpcWaitersWoken(params) => {
+            let _ = writeln!(result, "RPC WAITERS WOKEN");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
         }
         PublicOplogEntry::WebhookCreated(params) => {
             let _ = writeln!(result, "WEBHOOK CREATED");

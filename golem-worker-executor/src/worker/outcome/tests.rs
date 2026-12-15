@@ -1236,6 +1236,161 @@ async fn a_manual_update_after_a_failed_report_is_stored_and_found_by_the_repair
     resident.stop().await;
 }
 
+/// Each `Interrupted` writer names the requester of the shell's retirement only when it records
+/// exactly the interrupt of that retirement. The first retirement of a shell wins: a management
+/// interrupt after an internal retirement names nobody, and an internal interrupt after a
+/// management retirement takes no requester from it.
+#[test]
+#[test_r::timeout("60s")]
+async fn only_the_interrupt_of_a_requested_retirement_names_its_requester() {
+    use crate::worker::RetirementReason;
+    use golem_common::model::InterruptKind;
+
+    let requested = InterruptKind::Interrupt(Timestamp::from(1_000_u64));
+    let internal = InterruptKind::Interrupt(Timestamp::from(2_000_u64));
+    let requester = crate::test_callers::sample_caller();
+
+    let resident = ResidentWorker::start().await;
+    resident
+        .worker
+        .record_requested_retirement(requested, requester.clone());
+    resident
+        .worker
+        .record_retirement(internal, RetirementReason::Requested);
+    assert_eq!(
+        resident.worker.interrupt_requester(requested),
+        Some(Box::new(requester.clone()))
+    );
+    assert_eq!(resident.worker.interrupt_requester(internal), None);
+    resident.stop().await;
+
+    let resident = ResidentWorker::start().await;
+    resident
+        .worker
+        .record_retirement(internal, RetirementReason::Requested);
+    resident
+        .worker
+        .record_requested_retirement(requested, requester);
+    assert_eq!(resident.worker.interrupt_requester(requested), None);
+    assert_eq!(resident.worker.interrupt_requester(internal), None);
+    resident.stop().await;
+}
+
+/// A simulated crash whose commit stored its `SimulatedCrash` but whose status after the commit
+/// did not read still registers its `Restart`, and then fails with the read error. The next
+/// simulated crash on the same worker is accepted.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_simulated_crash_after_a_failed_report_still_registers_its_restart() {
+    use crate::storage::indexed::IndexedStorageError;
+    use crate::worker::WorkerInterruptState;
+    use golem_common::model::InterruptKind;
+
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let tail = resident.oplog.current_oplog_index().await;
+    resident
+        .indexed
+        .set_read_error(Some(IndexedStorageError::Transient(
+            "simulated crash report unavailable".into(),
+        )));
+    let first = worker.simulate_crash(Caller::anonymous()).await;
+    resident.indexed.set_read_error(None);
+    assert!(
+        matches!(&first, Err(WorkerExecutorError::RecoveryRequired { .. })),
+        "{first:?}"
+    );
+    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
+    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(&recorded, OplogEntry::SimulatedCrash { .. }),
+        "{recorded:?}"
+    );
+    assert!(
+        matches!(
+            &*worker.interrupt_signal.lock().await,
+            WorkerInterruptState::Pending(pending) if pending.kind == InterruptKind::Restart
+        ),
+        "the stored simulated crash must register its restart"
+    );
+
+    let next = worker.simulate_crash(Caller::anonymous()).await;
+    assert!(next.is_ok(), "{next:?}");
+    assert_eq!(
+        resident.oplog.current_oplog_index().await,
+        tail.next().next()
+    );
+    resident.stop().await;
+}
+
+/// A start that failed publishes its failure before its stop takes the instance lock, so a
+/// management resume can still find the generation running. That resume returns the failure and
+/// writes no `ResumeRequested`. After a start that did not fail, the same resume writes one.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_resume_of_a_running_generation_whose_start_failed_writes_no_resume_requested() {
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let _commands = resident.install_running().await;
+    let requester = crate::test_callers::sample_caller();
+    let tail = resident.oplog.current_oplog_index().await;
+
+    let failed = worker.startup_attempt.begin(None);
+    worker.complete_startup(failed, Err(WorkerExecutorError::runtime("start failed")));
+    let refused =
+        Worker::start_if_needed_by(worker.clone(), 0, None, Some(requester.clone())).await;
+    assert!(
+        matches!(&refused, Err(WorkerExecutorError::Runtime { details }) if details == "start failed"),
+        "{refused:?}"
+    );
+    assert_eq!(resident.oplog.current_oplog_index().await, tail);
+
+    let succeeded = worker.startup_attempt.begin(None);
+    worker.complete_startup(succeeded, Ok(()));
+    let accepted =
+        Worker::start_if_needed_by(worker.clone(), 0, None, Some(requester.clone())).await;
+    assert!(matches!(accepted, Ok(None)), "{accepted:?}");
+    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
+    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
+        "{recorded:?}"
+    );
+    resident.stop().await;
+}
+
+/// A simulated crash whose request is dropped after its first poll still completes: it stores
+/// one `SimulatedCrash` and registers its `Restart`.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_dropped_simulated_crash_request_still_registers_its_restart() {
+    use crate::worker::WorkerInterruptState;
+    use futures::FutureExt;
+    use golem_common::model::InterruptKind;
+
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let tail = resident.oplog.current_oplog_index().await;
+    let _ = worker.simulate_crash(Caller::anonymous()).now_or_never();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !matches!(
+            &*worker.interrupt_signal.lock().await,
+            WorkerInterruptState::Pending(pending) if pending.kind == InterruptKind::Restart
+        ) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the dropped simulated crash must register its restart");
+    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
+    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(&recorded, OplogEntry::SimulatedCrash { .. }),
+        "{recorded:?}"
+    );
+    resident.stop().await;
+}
+
 /// A recovery failure that is not a read and that names its retry point adds its error entry,
 /// also when the error history does not read: the history is read only for a retry point. A
 /// recovery failure without a retry point needs the history, so it adds no entry while the
@@ -1490,6 +1645,7 @@ async fn evicted_withdrawal(
             OplogEntry::CancelPendingInvocation {
                 timestamp: Timestamp::now_utc(),
                 invocation_id: key,
+                requester: None,
                 removal_reason: None,
             }
         })
@@ -1503,6 +1659,7 @@ async fn evicted_withdrawal(
                     .add(OplogEntry::CancelPendingInvocation {
                         timestamp: Timestamp::now_utc(),
                         invocation_id: InvocationId(uuid::Uuid::from_u128(n)),
+                        requester: None,
                         removal_reason: None,
                     })
                     .await
@@ -1515,6 +1672,7 @@ async fn evicted_withdrawal(
         .add(OplogEntry::CancelPendingInvocation {
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
+            requester: None,
             removal_reason: None,
         })
         .await
@@ -1627,6 +1785,7 @@ async fn a_lookup_reads_the_older_result_of_a_withdrawal_only_while_the_index_is
         .add(OplogEntry::CancelPendingInvocation {
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
+            requester: None,
             removal_reason: None,
         })
         .await
@@ -2074,6 +2233,112 @@ async fn a_repeated_durable_session_start_reuses_its_prepared_attempt_and_refuse
         "an undecodable stored configuration is a read error, not a conflict: {read:?}"
     );
     assert!(!read_committed);
+    assert_eq!(resident.oplog.current_oplog_index().await, tail);
+    resident.stop().await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn prepared_streaming_tool_retries_must_match_the_accepted_overlay() {
+    use golem_api_grpc::proto::golem::worker::InvocationStart;
+    use golem_common::model::component_metadata::ComponentMetadata;
+    use golem_common::model::tool::{ToolBindingOwner, ToolName, ToolSource};
+    use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
+
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let _commands = resident.install_running().await;
+    let key = InvocationId(uuid::Uuid::new_v4());
+    let fingerprint = worker.initial_worker_metadata.fingerprint;
+    let request = InvocationStart {
+        environment_id: Some(worker.owned_agent_id.environment_id.into()),
+        attempt_id: Some(uuid::Uuid::new_v4().into()),
+        expected_callee_fingerprint: Some(fingerprint.0.into()),
+        ..Default::default()
+    };
+    let tool_name: ToolName = "env-probe".try_into().unwrap();
+    let activation = crate::test_tools::tool_activation(
+        tool_name.clone(),
+        ToolSource::Component {
+            component_id: Default::default(),
+            component_revision: ComponentRevision::INITIAL,
+            component_name: "test:tool".try_into().unwrap(),
+        },
+        ToolBindingOwner::AgentType {
+            agent_type_name: "Counter".parse().unwrap(),
+        },
+        Default::default(),
+    );
+    let prepare = |entries: [(&str, &str); 2]| {
+        let (committed, notified) = tokio::sync::oneshot::channel();
+        let invocation = AgentInvocation::ExternalTool {
+            idempotency_key: key,
+            tool_name: tool_name.clone(),
+            command_path: vec![],
+            input: Box::new(TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::record(Vec::new())),
+                SchemaValue::Record { fields: Vec::new() },
+            )),
+            stdin: false,
+            stdout: true,
+            stderr: false,
+            activation: Box::new(activation.clone()),
+            invocation_context:
+                golem_common::model::invocation_context::InvocationContextStack::fresh(),
+            caller: golem_common::model::caller::Caller::anonymous(),
+            scope_card: None,
+            env_overlay: entries
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        };
+        let durable = crate::grpc::build_durable_streaming_request(
+            &request,
+            worker.owned_agent_id.agent_id,
+            None,
+            &ComponentMetadata::default(),
+            ComponentRevision::INITIAL,
+            fingerprint,
+            invocation,
+            0,
+            committed,
+            8,
+        )
+        .unwrap();
+        (durable, notified)
+    };
+
+    // All preparations precede admission, so none can consult an existing invocation.
+    let (first, first_committed) = prepare([("TERM", "xterm"), ("COLUMNS", "80")]);
+    let (different, different_committed) = prepare([("TERM", "xterm"), ("COLUMNS", "132")]);
+    let (reordered, _) = prepare([("COLUMNS", "80"), ("TERM", "xterm")]);
+    assert!(
+        !worker
+            .accept_durable_streaming_invocation(first)
+            .await
+            .unwrap()
+            .replayed
+    );
+    assert!(first_committed.await.is_ok());
+    let tail = resident.oplog.current_oplog_index().await;
+
+    let conflict = worker
+        .accept_durable_streaming_invocation(different)
+        .await
+        .err();
+    assert!(
+        matches!(&conflict, Some(WorkerExecutorError::InvalidRequest { details })
+        if details.starts_with("IdempotencyConflict:")),
+        "expected an overlay conflict, got {conflict:?}"
+    );
+    assert!(different_committed.await.is_err());
+    assert!(
+        worker
+            .accept_durable_streaming_invocation(reordered)
+            .await
+            .unwrap()
+            .replayed
+    );
     assert_eq!(resident.oplog.current_oplog_index().await, tail);
     resident.stop().await;
 }

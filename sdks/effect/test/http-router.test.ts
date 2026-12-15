@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
 import { beforeEach, describe, expect, it } from "vitest"
-import { Context, Effect, Exit, Fiber, Layer, Schema, Scope, Stream } from "effect"
+import { Context, Effect, Exit, Fiber, Layer, Option, Schema, Scope, Stream } from "effect"
 import {
   HttpEffect,
   HttpRouter,
@@ -575,6 +575,17 @@ describe("real Effect HTTP application adapter", () => {
     expect(reads).toBe(0)
     expect(localUrl(req, "/web")).toBe("/")
     expect(localUrl({ ...req, query: "" }, "/web")).toBe("/?")
+    expect(view.protocol).toBe("https")
+    const modified = view.modify({
+      remoteAddress: Option.some("forwarded.example"),
+      peerAddress: Option.some("peer.example"),
+      protocol: "http",
+    })
+    expect(modified.remoteAddress).toEqual(Option.some("forwarded.example"))
+    expect(modified.peerAddress).toEqual(Option.some("peer.example"))
+    expect(modified.protocol).toBe("http")
+    expect(modified.modify({ url: "/next" }).peerAddress).toEqual(Option.some("peer.example"))
+    expect(modified.source).toBe(view.source)
     expect(Context.isContext(Context.empty())).toBe(true)
   })
 

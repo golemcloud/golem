@@ -20,6 +20,9 @@ use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::AgentTypeName;
 use crate::model::component::{ComponentName, InstalledPlugin, PluginPriority};
 use crate::model::environment::EnvironmentId;
+use crate::model::invocation_session_public::{
+    MAX_ENV_OVERLAY_BYTES, MAX_ENV_OVERLAY_ENTRIES, validate_env_overlay,
+};
 use crate::model::json::NormalizedJsonValue;
 use crate::model::tool::{SecretKeyScope, ToolSource};
 use crate::schema::tool::CommandTree;
@@ -236,6 +239,12 @@ fn entity_invocation_request_binary_roundtrip_preserves_activation() {
                 .unwrap(),
         },
         authority_wallet: Vec::new(),
+        env_overlay: [
+            ("TERM".to_string(), "xterm-256color".to_string()),
+            ("COLUMNS".to_string(), "132".to_string()),
+        ]
+        .into_iter()
+        .collect(),
     };
 
     let bytes = desert_rust::serialize_to_byte_vec(&request).unwrap();
@@ -589,6 +598,7 @@ fn middleware_invocation_scope_roundtrips_through_binary_and_protobuf() {
             .unwrap(),
         },
         authority_wallet: Vec::new(),
+        env_overlay: Default::default(),
     };
 
     let request_bytes = desert_rust::serialize_to_byte_vec(&request).unwrap();
@@ -1190,4 +1200,22 @@ fn a_plan_without_installation_parameters_cleans_every_layer() {
             .unwrap(),
         None
     );
+}
+
+#[test]
+fn env_overlay_validation_bounds_entries_and_bytes() {
+    let entries = |count: usize| -> EnvOverlay {
+        (0..count)
+            .map(|index| (format!("V{index}"), String::new()))
+            .collect()
+    };
+    assert!(validate_env_overlay(&entries(MAX_ENV_OVERLAY_ENTRIES)).is_ok());
+    assert!(validate_env_overlay(&entries(MAX_ENV_OVERLAY_ENTRIES + 1)).is_err());
+
+    // Names count toward the byte limit as well as values.
+    let sized = |bytes: usize| -> EnvOverlay {
+        BTreeMap::from([("TERM".to_string(), "x".repeat(bytes - "TERM".len()))])
+    };
+    assert!(validate_env_overlay(&sized(MAX_ENV_OVERLAY_BYTES)).is_ok());
+    assert!(validate_env_overlay(&sized(MAX_ENV_OVERLAY_BYTES + 1)).is_err());
 }

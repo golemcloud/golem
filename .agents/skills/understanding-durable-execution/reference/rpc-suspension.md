@@ -12,17 +12,41 @@ waits are tied to the current blocked owning Store, not treated as general idle 
 The owner policy in `RuntimeStore::drive` rechecks after `wait_suspend_check_interval`
 (default 10s), following its initial `wait_suspend_grace`.
 
-Once eligible, the executor first persists a scheduler wakeup `rpc_resume_after` later (default
-5s). Mixed waits choose the earliest wakeup. After persistence, the same activity revision and
-eligibility are revalidated; readiness or new work invalidates stale evidence. Owned P2 timer-only
-`poll`/`block` dispatch (`durable_host/io/poll.rs`) releases the Store borrow and preserves timer
-indices, including duplicates; other pollables and `ready` are not generally adapted.
-The worker then suspends and later follows ordinary
+Once eligible, and before anything is persisted, each eligible RPC wait on an invocation registers
+the waiting agent with the invocation's owner, at every attempt (`RpcWaitTarget`, the
+`RegisterWaiter` invocation handle operation, `Worker::register_rpc_waiter` in
+`worker/outcome/mod.rs`). The target looks up the invocation's result; when there is none, it
+appends and commits a `RpcWaiterRegistered` hint, unless its status already holds the waiter, then
+looks up the result again. The status fold keeps the waiters per invocation (`rpc_waiters`) and ignores
+a registration after a result it still holds. So either the registration sees the committed
+result or the terminal's `publish_completion` finds the registration in the folded status and
+wakes the waiter through `resume_worker` with `wake` (only a `Suspended` or `Running` agent of
+the same incarnation starts; nothing is created), then appends `RpcWaitersWoken`. A publish that
+is not a result (an interrupt, a lost shard) wakes nobody. A start of the target wakes the waiters
+of every invocation that has a result, so a crash before `RpcWaitersWoken` repeats the wake at the
+target's next start; until then the waiter's fallback covers it. A fork turns a copied registration into `RpcWaitersWoken`. A registered wait
+resumes by itself only after `rpc_wake_fallback_after` (default 10m), which covers a lost wake.
+The target retries a wake that fails a few times with a short backoff; when a wake still fails, it
+does not record `RpcWaitersWoken`, so the next start of the target repeats the wake. A wait
+whose registration was refused (an ephemeral or tool target, no authority), failed, or did not
+answer within 5s polls every `rpc_poll_after` (default 5s), so a slow or unreachable target delays
+the suspension by at most 5s. A registration that finds the result committed holds off the
+suspension check, because the live RPC returns it. An awaited call's target sits on its RPC task's
+activity; the import's wait follows that task (`RpcResume::With`) and adds no deadline. A resume
+that arrives between the invocation loop's decision to suspend and the stop is repeated after the
+stop (`stop_suspended`).
+
+The executor then persists the earliest wakeup among the owner's waits. After persistence, the
+same activity revision and eligibility are revalidated; readiness or new work invalidates stale
+evidence. Owned P2 timer-only `poll`/`block` dispatch (`durable_host/io/poll.rs`) releases the
+Store borrow and preserves timer indices, including duplicates; other pollables and `ready` are
+not generally adapted. The worker then suspends and later follows ordinary
 Store reconstruction, reusing the same logical RPC key. This is proactive resource scheduling,
 not a recoverability boundary: it never gates explicit interruption or arbitrary Store loss. It
-adds no recovery mechanism, RPC deadline, cleanup barrier, lifecycle protocol, overcommit, or
-immediate restart. Runtime observations supply facts, not suspension authority. Existing
-timestamped Suspend, interruption/retirement precedence and discard/replay remain unchanged.
+adds no recovery mechanism, RPC deadline, cleanup barrier, lifecycle protocol or overcommit;
+its only immediate start repeats a resume that arrived during the stop (`stop_suspended`).
+Runtime observations supply facts, not suspension authority. Existing timestamped Suspend,
+interruption/retirement precedence and discard/replay remain unchanged.
 Unclassified borrowed waits (`durable_host/suspendable_wait.rs::wait_for_ready`) only observe
 readiness and interruption.
 

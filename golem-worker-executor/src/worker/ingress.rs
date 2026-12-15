@@ -327,6 +327,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         invocation_context: InvocationContextStack,
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
+        env_overlay: golem_common::model::entity::EnvOverlay,
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
         if self.initial_worker_metadata.owner_kind == OwnerKind::OplogProcessor {
             return Err(WorkerExecutorError::invalid_request(
@@ -352,6 +353,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 invocation_context,
                 caller,
                 scope_card,
+                env_overlay,
             )
             .await?;
         self.invoke_and_await(invocation).await
@@ -369,6 +371,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         invocation_context: InvocationContextStack,
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
+        env_overlay: golem_common::model::entity::EnvOverlay,
     ) -> Result<AgentInvocation, WorkerExecutorError> {
         let accepted_index = self
             .durable_stream_session_status(&idempotency_key)
@@ -472,14 +475,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .standalone_tool
                 .as_ref()
                 .ok_or_else(|| WorkerExecutorError::runtime("standalone owner has no identity"))?;
-            if !matches!(
-                activation.registered_tool.source,
-                golem_common::model::tool::ToolSource::Component { .. }
-            ) {
-                return Err(WorkerExecutorError::invalid_request(
-                    "standalone durable owners require a component tool",
-                ));
-            }
             if accepted.invocation_id != idempotency_key
                 || accepted.tool_name != tool_name
                 || accepted.command_path != command_path
@@ -515,6 +510,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             invocation_context,
             caller,
             scope_card,
+            env_overlay,
         };
         if already_accepted {
             self.ensure_matching_invocation_payload(
@@ -1092,13 +1088,24 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         invocation: &AgentInvocation,
     ) -> Result<LookupResult, WorkerExecutorError> {
+        self.lookup_matching_invocation_of(invocation, false).await
+    }
+
+    /// Like [`Self::lookup_matching_invocation`], but a request of a route session matches the
+    /// accepted one from any caller, because every client of a route shares its sessions.
+    pub(in crate::worker) async fn lookup_matching_invocation_of(
+        &self,
+        invocation: &AgentInvocation,
+        route_session: bool,
+    ) -> Result<LookupResult, WorkerExecutorError> {
         let key = Self::require_idempotency_key(invocation)?;
         let result = self.try_lookup_invocation_result(&key).await?;
         if result != LookupResult::New {
-            self.ensure_matching_invocation_payload(
+            self.ensure_matching_invocation_payload_of(
                 &key,
                 &invocation.clone().into_parts().1,
                 result.recorded_revision(),
+                route_session,
             )
             .await?;
         }
@@ -1115,20 +1122,42 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         request: &AgentInvocationPayload,
         recorded_revision: Option<ComponentRevision>,
     ) -> Result<(), WorkerExecutorError> {
+        self.ensure_matching_invocation_payload_of(key, request, recorded_revision, false)
+            .await
+    }
+
+    async fn ensure_matching_invocation_payload_of(
+        &self,
+        key: &InvocationId,
+        request: &AgentInvocationPayload,
+        recorded_revision: Option<ComponentRevision>,
+        route_session: bool,
+    ) -> Result<(), WorkerExecutorError> {
         let Some(accepted) = self.accepted_invocation_payload(key).await? else {
             return Ok(());
         };
         let decode = |input: &golem_common::model::agent::AgentMethodInput| {
             self.decode_scalar_method_input(request, input)
         };
-        if accepted.same_caller_request_decoding(request, decode, false) {
+        let same = |result_admits_external_rest| {
+            if route_session {
+                accepted.same_route_session_request_decoding(
+                    request,
+                    decode,
+                    result_admits_external_rest,
+                )
+            } else {
+                accepted.same_caller_request_decoding(request, decode, result_admits_external_rest)
+            }
+        };
+        if same(false) {
             return Ok(());
         }
         if let Some(revision) = recorded_revision
             && self
                 .method_result_admits_external_rest(request, revision)
                 .await?
-            && accepted.same_caller_request_decoding(request, decode, true)
+            && same(true)
         {
             return Ok(());
         }
@@ -1200,7 +1229,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<(), WorkerExecutorError> {
         if matches!(
             self.initial_worker_metadata.owner_kind,
-            OwnerKind::StandaloneTool | OwnerKind::EphemeralExternalTool
+            OwnerKind::StandaloneTool
         ) {
             return Err(WorkerExecutorError::NotAnAgent {
                 agent_id: self.agent_id(),
@@ -1248,16 +1277,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             AgentInvocation::ExternalTool { .. } => kind != OwnerKind::OplogProcessor,
             AgentInvocation::ManualUpdate { .. }
             | AgentInvocation::LoadSnapshot { .. }
-            | AgentInvocation::SaveSnapshot { .. } => !matches!(
-                kind,
-                OwnerKind::EphemeralExternalTool | OwnerKind::StandaloneTool
-            ),
+            | AgentInvocation::SaveSnapshot { .. } => !matches!(kind, OwnerKind::StandaloneTool),
         };
         if !allowed {
-            if matches!(
-                kind,
-                OwnerKind::EphemeralExternalTool | OwnerKind::StandaloneTool
-            ) {
+            if matches!(kind, OwnerKind::StandaloneTool) {
                 return Err(WorkerExecutorError::NotAnAgent {
                     agent_id: self.agent_id(),
                 });

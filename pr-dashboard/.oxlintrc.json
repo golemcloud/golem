@@ -1,0 +1,24 @@
+{
+  "$schema": "./node_modules/@effect/tsgo/oxlint-schema.json",
+  "extends": ["./node_modules/@effect/tsgo/oxlint-presets/strict.json"],
+  "rules": {
+    // The server and the page are built on effect/http, @effect/platform-node and Effect UI, which
+    // Effect marks unstable or experimental. The exact versions are pinned instead.
+    "effecttsgo/unstable-api-usage": "off",
+    "effecttsgo/experimental-api-usage": "off",
+    // Keep each function short enough to read on one screen, and each decision readable.
+    "eslint/no-nested-ternary": "error",
+    "eslint/max-lines-per-function": [
+      "error",
+      { "max": 80, "skipBlankLines": true, "skipComments": true }
+    ],
+    "eslint/complexity": ["error", { "max": 12 }],
+    "eslint/max-depth": ["error", { "max": 4 }]
+  },
+  "overrides": [
+    {
+      "files": ["test/**"],
+      "rules": { "eslint/max-lines-per-function": "off" }
+    }
+  ]
+}

@@ -37,14 +37,15 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
-      - name: Freeze SDK selection for the original run
+      - name: Freeze publication timestamp and original SDK selection
         id: selection
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           created="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
-          date -u +"timestamp=%Y-%m-%dT%H:%M:%SZ" >> "$GITHUB_OUTPUT"
+          # A complete rerun gets a new timestamp; publishing the same artifact keeps it.
+          date -u +"timestamp=%Y-%m-%dT%H:%M:%S.%NZ" >> "$GITHUB_OUTPUT"
           date -u -d "$created" +"sdk-date=%Y-%m-%d" >> "$GITHUB_OUTPUT"
       - name: Check benchmark publisher access
         if: github.event_name == 'schedule' || inputs.publish
@@ -195,6 +196,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: '24'

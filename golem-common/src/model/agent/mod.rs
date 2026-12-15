@@ -38,15 +38,14 @@ pub use status::{
     AgentMetadata, AgentStatusRecord, AssistedSelection, AuthoritativeSnapshot,
     AuthoritativeSnapshotKind, AutomaticSnapshot, DEFAULT_INVOCATION_RESULT_BLOOM_BITS,
     DEFAULT_INVOCATION_RESULT_BLOOM_HASHES, DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY,
-    DURABLE_STREAM_SESSION_RECENT_CAPACITY, DurableStreamPublicBinding, DurableStreamSessionIndex,
-    DurableStreamSessionStatus, EntityReplayBoundary, EntityReplayProgress, ExportForkAdmissions,
-    ExportForkReservation, FailedUpdateRecord, InvocationEnd, InvocationOperation,
-    InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
-    InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope,
-    OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind, PendingUpdateRef,
-    PromiseRecord, PromiseState, QueuedWebhookDelivery, RunningInvocation, RunningInvocations,
-    RunningPhase, SnapshotFiles, SuccessfulUpdateRecord, UsableAutomaticSnapshot, WebhookRecord,
-    WebhookState,
+    DURABLE_STREAM_SESSION_RECENT_CAPACITY, DurableStreamSessionIndex, DurableStreamSessionStatus,
+    EntityReplayBoundary, EntityReplayProgress, ExportForkAdmissions, ExportForkReservation,
+    FailedUpdateRecord, InvocationEnd, InvocationOperation, InvocationRequestRef,
+    InvocationResultBloom, InvocationResultMembership, InvocationResultPosition,
+    MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope, OplogProcessorCheckpointState,
+    PendingCardEventRef, PendingUpdateKind, PendingUpdateRef, PromiseRecord, PromiseState,
+    QueuedWebhookDelivery, RpcWaiter, RunningInvocation, RunningInvocations, RunningPhase,
+    SnapshotFiles, SuccessfulUpdateRecord, UsableAutomaticSnapshot, WebhookRecord, WebhookState,
 };
 
 #[cfg(test)]
@@ -117,9 +116,7 @@ impl ResolvedOwnerContext {
                 .map(Self::Agent)
                 .ok_or_else(|| "A component agent has no agent type".to_string()),
             OwnerKind::ComponentAgent => Err("Component declares no agent types".to_string()),
-            OwnerKind::EphemeralExternalTool | OwnerKind::StandaloneTool => {
-                Ok(Self::ComponentBaseline)
-            }
+            OwnerKind::StandaloneTool => Ok(Self::ComponentBaseline),
             OwnerKind::OplogProcessor if metadata.has_oplog_processor() => Ok(Self::OplogProcessor),
             OwnerKind::OplogProcessor => {
                 Err("Component declares no oplog processor export".to_string())
@@ -523,6 +520,7 @@ pub enum ScheduledAction {
         account_id: AccountId,
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
+        target_worker_fingerprint: AgentFingerprint,
         last_oplog_index: OplogIndex,
         next_after: Duration,
     },

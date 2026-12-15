@@ -18,7 +18,7 @@ use crate::durable_host::durable_stream::{
 use crate::services::activity::ActivityGate;
 use futures::FutureExt;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
 
 type LoadResult = Result<Arc<DurableStreamStore>, StreamStoreError>;
@@ -34,6 +34,8 @@ pub(super) struct DurableStreamProducerSlot {
 #[derive(Default)]
 struct SlotState {
     responses: usize,
+    projections: usize,
+    projection_admission_closed: bool,
     producer: Option<Arc<DurableStreamStore>>,
     loading: Option<watch::Receiver<Option<LoadResult>>>,
     failure: Option<StreamStoreError>,
@@ -50,7 +52,27 @@ pub struct EphemeralResponseLease {
 
 impl Drop for EphemeralResponseLease {
     fn drop(&mut self) {
-        self.slot.state.lock().unwrap().responses -= 1;
+        self.slot
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .responses -= 1;
+        self.slot.state_changed.notify_waiters();
+    }
+}
+
+/// Keeps an admitted attachment's journal authority until its projection and detach finish.
+pub struct SessionProjectionLease {
+    slot: Arc<DurableStreamProducerSlot>,
+}
+
+impl Drop for SessionProjectionLease {
+    fn drop(&mut self) {
+        self.slot
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .projections -= 1;
         self.slot.state_changed.notify_waiters();
     }
 }
@@ -60,10 +82,74 @@ impl DurableStreamProducerSlot {
         &self.state_changed
     }
 
+    pub fn retain_projection(
+        self: &Arc<Self>,
+    ) -> Result<Arc<SessionProjectionLease>, StreamStoreError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.retired || state.projection_admission_closed {
+            return Err(StreamStoreError::RecoveryRequired);
+        }
+        state.projections += 1;
+        Ok(Arc::new(SessionProjectionLease { slot: self.clone() }))
+    }
+
+    pub fn close_projection_admission(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .projection_admission_closed = true;
+        self.state_changed.notify_waiters();
+    }
+
+    /// Whether admitted projections are still open. After `close_projection_admission` the count
+    /// only falls, so once this returns `false`, it stays `false`.
+    pub fn has_open_projections(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        !state.retired && state.projections > 0
+    }
+
+    /// Closes projection admission and waits until the admitted projections end, the producer
+    /// fails, or `cancelled` fires.
+    pub async fn wait_for_projections(&self, cancelled: &tokio_util::sync::CancellationToken) {
+        self.close_projection_admission();
+        loop {
+            let changed = self.state_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let producer = {
+                let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.retired || state.projections == 0 {
+                    return;
+                }
+                state.producer.clone()
+            };
+            let wait = async {
+                match producer {
+                    Some(producer) => producer
+                        .remote_until_retired(async {
+                            changed.await;
+                            Ok(())
+                        })
+                        .await
+                        .is_ok(),
+                    None => {
+                        changed.await;
+                        true
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => return,
+                healthy = wait => if !healthy { return; },
+            }
+        }
+    }
+
     pub(super) fn retain_response(
         self: &Arc<Self>,
     ) -> Result<Arc<EphemeralResponseLease>, StreamStoreError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.retired {
             return Err(StreamStoreError::RecoveryRequired);
         }
@@ -76,7 +162,7 @@ impl DurableStreamProducerSlot {
         self: &Arc<Self>,
     ) -> Result<Option<Arc<EphemeralResponseLease>>, StreamStoreError> {
         let archival = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if !state.retired {
                 state.responses += 1;
                 return Ok(Some(Arc::new(EphemeralResponseLease {
@@ -98,11 +184,11 @@ impl DurableStreamProducerSlot {
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if state.retired {
                     return None;
                 }
-                if state.responses == 0 {
+                if state.responses == 0 && state.projections == 0 {
                     // Publish the full archive join before another request can see the fence.
                     let (reply, archival) = watch::channel(None);
                     state.archival = Some(archival);
@@ -119,11 +205,14 @@ impl DurableStreamProducerSlot {
     }
 
     pub(super) fn is_retired(&self) -> bool {
-        self.state.lock().unwrap().retired
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retired
     }
 
     pub(super) fn fence(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.retired = true;
         if let Some(producer) = &state.producer {
             producer.poison();
@@ -151,7 +240,7 @@ impl DurableStreamProducerSlot {
         commit: Option<DurableStreamCommit>,
     ) -> impl Future<Output = Result<(), StreamStoreError>> + Send + 'static {
         let retirement = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.retired = true;
             self.state_changed.notify_waiters();
             if let Some(producer) = &state.producer {
@@ -172,7 +261,12 @@ impl DurableStreamProducerSlot {
                             // A failed load still has to finish its owned metadata work.
                             let _ = wait_for_result(loading).await;
                         }
-                        let producer = slot.state.lock().unwrap().producer.clone();
+                        let producer = slot
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .producer
+                            .clone();
                         if let Some(producer) = producer {
                             producer.wait_durable_drained().await;
                         }
@@ -198,8 +292,8 @@ impl DurableStreamProducerSlot {
     }
 
     pub(super) fn try_retire_quiescent(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if state.responses != 0 {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.responses != 0 || state.projections != 0 {
             return false;
         }
         if state.retired {
@@ -222,7 +316,7 @@ impl DurableStreamProducerSlot {
     }
 
     pub(super) fn has_history(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.producer.is_some() || state.loading.is_some() || state.failure.is_some()
     }
 
@@ -236,7 +330,7 @@ impl DurableStreamProducerSlot {
         Fut: Future<Output = LoadResult> + Send + 'static,
     {
         let loading = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.retired {
                 return Err(StreamStoreError::RecoveryRequired);
             }
@@ -282,7 +376,7 @@ impl DurableStreamProducerSlot {
                     });
                     activity.close();
                     activity.wait_drained().await;
-                    let mut state = slot.state.lock().unwrap();
+                    let mut state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
                     match &result {
                         Ok(producer) => {
                             if state.retired {
@@ -300,6 +394,8 @@ impl DurableStreamProducerSlot {
                     }
                     state.loading = None;
                     reply.send_replace(Some(result));
+                    drop(state);
+                    slot.state_changed.notify_waiters();
                 });
                 loading
             }
@@ -331,7 +427,13 @@ use std::sync::atomic::AtomicBool;
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn notify_stream_invocation_result(&self) {
-        if let Some(producer) = &self.durable_stream_producer.state.lock().unwrap().producer {
+        if let Some(producer) = &self
+            .durable_stream_producer
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .producer
+        {
             producer.notify_session_records_changed(None);
         }
     }
@@ -339,7 +441,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn durable_stream_consumer_journal(&self) -> Arc<dyn DurableStreamConsumerJournal> {
         Arc::new(WorkerDurableStreamConsumerJournal {
             state_actor: self.state_actor.clone(),
-            status: self.last_known_status.clone(),
             worker_service: self.worker_service(),
             owner: self.owned_agent_id.clone(),
             mode: self.agent_mode(),
@@ -529,17 +630,16 @@ impl<Ctx: WorkerCtx> DurableStreamConsumerJournal for WorkerDurableStreamConsume
         &self,
         session: &StreamSessionKey,
     ) -> Result<Option<OplogIndex>, SessionError> {
-        let status = self.status.load_full();
-        self.worker_service
-            .lookup_durable_stream_session(
+        Ok(self
+            .worker_service
+            .lookup_durable_stream_control_metadata(
                 &self.owner,
                 self.mode,
                 self.fingerprint,
-                &status,
-                &session.idempotency_key,
+                session,
             )
-            .await
-            .map(|session| session.and_then(|session| session.finished))
+            .await?
+            .finished_position())
     }
 }
 

@@ -634,6 +634,31 @@ pub fn effective_installations(
     }
 }
 
+/// The outer command presentation, independent of the leaf tool's discovered schema.
+/// Compatibility and parameter compilation still belong to full activation resolution.
+pub fn tool_middleware_command_presentation<'a>(
+    registrations: &'a [RegisteredToolMiddleware],
+    environment_wide: &[ToolMiddlewareInstallation],
+    environment_binding: Option<&ToolBindingInput>,
+    owner_binding: Option<&ToolBindingInput>,
+) -> Result<Option<&'a Tool>, String> {
+    let per_tool = effective_installations(environment_binding, owner_binding);
+    let mut presented = None;
+    for (installation, environment_wide) in environment_wide
+        .iter()
+        .map(|installation| (installation, true))
+        .chain(per_tool.iter().map(|installation| (installation, false)))
+    {
+        let registration = resolve_registration(installation, registrations, environment_wide)?;
+        if presented.is_none()
+            && let ToolMiddlewareScope::Monomorphic(scope) = &registration.definition.scope
+        {
+            presented = Some(&scope.presented);
+        }
+    }
+    Ok(presented)
+}
+
 fn resolve_registration<'a>(
     installation: &ToolMiddlewareInstallation,
     registrations: &'a [RegisteredToolMiddleware],

@@ -14,9 +14,9 @@
 
 use super::ErasedReplayableStream;
 use crate::storage::blob::{
-    BLOB_STREAM_CHUNK_SIZE, BlobMetadata, BlobRangeStream, BlobRefusal, BlobRefusedError,
-    BlobStorageBackend, BlobStorageNamespace, ExistsResult, ListedBlob, NormalizedBlobPath,
-    PutIfAbsent, blob_positions, validate_range,
+    BLOB_STREAM_CHUNK_SIZE, BlobListCursor, BlobListPage, BlobMetadata, BlobRangeStream,
+    BlobRefusal, BlobRefusedError, BlobStorageBackend, BlobStorageNamespace, ExistsResult,
+    ListedBlob, NormalizedBlobPath, PutIfAbsent, blob_positions, validate_range,
 };
 use anyhow::{Context, Error, anyhow};
 use async_trait::async_trait;
@@ -276,6 +276,87 @@ impl std::fmt::Debug for CommitGate {
 
 #[async_trait]
 impl BlobStorageBackend for FileSystemBlobStorage {
+    async fn reserve_archive_chunk_once_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        reservation: &[u8],
+    ) -> Result<String, Error> {
+        let outcome = self
+            .put_raw_if_absent_at(
+                "oplog_archive",
+                "reserve",
+                namespace.clone(),
+                path,
+                reservation,
+            )
+            .await?;
+        anyhow::ensure!(
+            outcome == PutIfAbsent::Written,
+            "Archive chunk key already exists"
+        );
+        Ok(hex::encode(reservation))
+    }
+
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error> {
+        let target = self.blob_of(namespace, path)?;
+        self.ensure_path_is_inside_root(&target)?;
+        let root = self.root.clone();
+        let reservation = hex::decode(validator)?;
+        let chunk: Box<[u8]> = Box::from(chunk);
+        self.unless_dropped(move |commit| {
+            commit.go_on()?;
+            let staging = root.join(STAGING_DIRECTORY);
+            std::fs::create_dir_all(&staging)?;
+            let mut staged = staged_put_file(&staging)?;
+            staged.write_all(&chunk)?;
+            staged.as_file().sync_all()?;
+
+            let _lock = lock_archive_chunks(&root)?;
+            let Some(file) = absent_on_not_found(std::fs::File::open(&target))? else {
+                return Ok(false);
+            };
+            let mut actual = Vec::new();
+            file.take(reservation.len() as u64 + 1)
+                .read_to_end(&mut actual)?;
+            if actual != reservation {
+                return Ok(false);
+            }
+            commit.before_commit()?;
+            staged.persist(&target).map_err(|error| error.error)?;
+            #[cfg(unix)]
+            for dir in target.ancestors().skip(1) {
+                std::fs::File::open(dir)?.sync_all()?;
+                if dir == root {
+                    break;
+                }
+            }
+            Ok(true)
+        })
+        .await
+    }
+
+    /// The validator of a local backend is the hex form of the bytes it compares.
+    async fn get_archive_chunk_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        Ok(self
+            .get_raw_at("oplog_archive", "read_chunk", namespace.clone(), path)
+            .await?
+            .map(|bytes| {
+                let validator = hex::encode(&bytes);
+                (bytes, validator)
+            }))
+    }
+
     async fn create_published_staging_file(&self) -> Result<tempfile::NamedTempFile, Error> {
         let staging = self.root.join(STAGING_DIRECTORY);
         Ok(tokio::task::spawn_blocking(move || {
@@ -543,6 +624,16 @@ impl BlobStorageBackend for FileSystemBlobStorage {
         self.ensure_path_is_inside_root(&full_path)?;
         let namespace_root = self.namespace_path(&namespace);
 
+        if matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }) {
+            let root = self.root.clone();
+            return self
+                .unless_dropped(move |commit| {
+                    let _lock = lock_archive_chunks(&root)?;
+                    remove_unless_dropped(commit, &full_path, &namespace_root)
+                })
+                .await;
+        }
+
         if matches!(namespace, BlobStorageNamespace::FilesystemSnapshots { .. }) {
             return self
                 .unless_dropped(move |commit| {
@@ -603,6 +694,41 @@ impl BlobStorageBackend for FileSystemBlobStorage {
         )
     }
 
+    async fn list_page_at(
+        &self,
+        _target_label: &'static str,
+        _op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        prefix: &NormalizedBlobPath<'_>,
+        start_after: Option<&BlobListCursor>,
+        max_keys: u32,
+    ) -> Result<BlobListPage, Error> {
+        let directory = self.directory_of(&namespace, prefix)?;
+        self.ensure_path_is_inside_root(&directory)?;
+        let key_prefix = if prefix.is_root() {
+            String::new()
+        } else {
+            format!("{}/", prefix.text()?)
+        };
+        let after = start_after.map(|cursor| cursor.0.clone());
+        // One blob more than the page tells whether a next page exists.
+        let limit = max_keys as usize + 1;
+        let blobs = filesystem_work(move || {
+            let mut listed = Vec::new();
+            add_page(
+                &directory,
+                &key_prefix,
+                after.as_deref(),
+                limit,
+                &mut listed,
+            )?;
+            Ok::<_, std::io::Error>(listed)
+        })
+        .await?
+        .map_err(read_error)?;
+        BlobListPage::from_sorted_blobs(blobs, max_keys)
+    }
+
     async fn delete_dir_at(
         &self,
         _target_label: &'static str,
@@ -613,6 +739,17 @@ impl BlobStorageBackend for FileSystemBlobStorage {
         let full_path = self.directory_of(&namespace, path)?;
         self.ensure_path_is_inside_root(&full_path)?;
         let namespace_root = self.namespace_path(&namespace);
+
+        if matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }) {
+            let root = self.root.clone();
+            return self
+                .unless_dropped(move |commit| {
+                    let _lock = lock_archive_chunks(&root)?;
+                    commit.before_commit()?;
+                    remove_directory(&full_path, &namespace_root)
+                })
+                .await;
+        }
 
         Ok(filesystem_work(move || remove_directory(&full_path, &namespace_root)).await??)
     }
@@ -791,6 +928,19 @@ fn write_staged(
     persist_in_directory_of(commit, file, target, |file| {
         file.persist(target).map(|_| ())
     })
+}
+
+// The lock file is never removed. Replacement and deletion must agree on the same lock even
+// when the target is absent or has been renamed. Only the final namespace mutation holds it.
+fn lock_archive_chunks(root: &Path) -> std::io::Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".archive-chunks.lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 #[cfg(unix)]
@@ -1073,6 +1223,137 @@ fn add_files(
             Ok(listed)
         }
     })
+}
+
+/// One name in a directory on disk: the file of a blob, or the directory of the name.
+enum PageItem {
+    /// The file of the blob with the key `key`.
+    Blob { key: String, path: PathBuf },
+    /// The directory whose blobs have keys that start with `prefix`, which ends with `/`.
+    Directory { prefix: String, path: PathBuf },
+}
+
+impl PageItem {
+    /// The text that puts the item in key order. Every key below a directory starts with its
+    /// prefix, and the keys with one prefix are next to each other in key order, so a directory
+    /// takes the place of its prefix. A name has no `/`, so no blob key starts with the prefix
+    /// of a directory.
+    fn order(&self) -> &str {
+        match self {
+            PageItem::Blob { key, .. } => key,
+            PageItem::Directory { prefix, .. } => prefix,
+        }
+    }
+}
+
+/// Adds to `listed` the blobs below `directory` whose keys come after `after`, in key order, until
+/// `listed` holds `limit` blobs. `key_prefix` is the text that every key below `directory` starts
+/// with: empty for the directory of the namespace, or the key of the directory and a `/`.
+///
+/// The names on disk are hex with a marker (`encoded_name`), so the order on disk is not the key
+/// order. The walk reads the names of each directory that it enters and sorts them by their keys.
+/// It does not enter a directory whose keys all come before `after`, and it stops at the limit, so
+/// a page reads the directories on the way to its blobs, not the whole namespace.
+fn add_page(
+    directory: &Path,
+    key_prefix: &str,
+    after: Option<&str>,
+    limit: usize,
+    listed: &mut Vec<ListedBlob>,
+) -> std::io::Result<()> {
+    let mut items = Vec::new();
+    add_page_items(directory, key_prefix, "", &mut items)?;
+    items.sort_unstable_by(|a, b| a.order().cmp(b.order()));
+    for item in items {
+        if listed.len() >= limit {
+            break;
+        }
+        match item {
+            PageItem::Blob { key, path } => {
+                if after.is_some_and(|after| key.as_str() <= after) {
+                    continue;
+                }
+                // A file that a remove took away, or that a write replaced with a directory,
+                // after the read of its directory is not in the page.
+                let Some(metadata) =
+                    listed_entry(std::fs::symlink_metadata(&path))?.filter(|found| found.is_file())
+                else {
+                    continue;
+                };
+                listed.push(ListedBlob {
+                    path: PathBuf::from(key).into_boxed_path(),
+                    size: metadata.len(),
+                });
+            }
+            PageItem::Directory { prefix, path } => {
+                if after.is_some_and(|after| after > prefix.as_str() && !after.starts_with(&prefix))
+                {
+                    continue;
+                }
+                add_page(&path, &prefix, after, limit, listed)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Adds to `items` the names in `directory`. `hex` is the hex of the parts of a long name that the
+/// directories of [`CONTINUED_PART`] above `directory` hold; the walk adds the names below such a
+/// directory with its hex in front. A file name that `encoded_name` does not give, the marker of
+/// `create_dir`, and an entry that a remove takes away are not names. A name whose hex is not
+/// UTF-8 gives an error of the kind [`ErrorKind::InvalidData`], as `blob_path_of` does.
+fn add_page_items(
+    directory: &Path,
+    key_prefix: &str,
+    hex: &str,
+    items: &mut Vec<PageItem>,
+) -> std::io::Result<()> {
+    let Some(entries) = listed_entry(std::fs::read_dir(directory))? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let Some(entry) = listed_entry(entry)? else {
+            continue;
+        };
+        let Some(file_type) = listed_entry(entry.file_type())? else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(kind) = part_kind(&file_name) else {
+            continue;
+        };
+        let path = entry.path();
+        let invalid = || {
+            std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("the file {path:?} is not a file of the blob storage"),
+            )
+        };
+        let part = file_name.to_str().ok_or_else(invalid)?;
+        // Each marker has two bytes.
+        let part_hex = format!("{hex}{}", &part[2..]);
+        let name = || {
+            hex::decode(&part_hex)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(invalid)
+        };
+        match kind {
+            PartKind::Continued if file_type.is_dir() => {
+                add_page_items(&path, key_prefix, &part_hex, items)?
+            }
+            PartKind::Directory if file_type.is_dir() => items.push(PageItem::Directory {
+                prefix: format!("{key_prefix}{}/", name()?),
+                path,
+            }),
+            PartKind::Blob if file_type.is_file() => items.push(PageItem::Blob {
+                key: format!("{key_prefix}{}", name()?),
+                path,
+            }),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Lists the blobs in `directory`, the directory of a blob path, and each directory that

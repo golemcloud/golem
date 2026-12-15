@@ -1830,6 +1830,94 @@ async fn automatic_snapshot_disabled(
 
 #[test]
 #[tracing::instrument]
+#[timeout("120s")]
+async fn automatic_snapshot_counts_across_residency_and_executor_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        SnapshotPolicy::EveryNInvocation { count: 3 },
+    )
+    .await?;
+    let agent_id = agent_key!("JsonSnapshotCounter", "every-third-across-restarts");
+    // The constructor is the first completed invocation.
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .wait_for_oplog(
+            &worker_id,
+            STATUS_TIMEOUT,
+            "the constructor to complete",
+            |oplog| {
+                oplog
+                    .count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+                    == 1
+            },
+        )
+        .await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    executor
+        .interrupt_loaded_worker(
+            &worker_id.agent_id,
+            golem_common::model::InterruptKind::Suspend(golem_common::model::Timestamp::now_utc()),
+        )
+        .await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Suspended, STATUS_TIMEOUT)
+        .await?;
+    within(STATUS_TIMEOUT, "the suspended agent to unload", async {
+        while executor.worker_is_loaded(&worker_id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    executor.resume(&worker_id, false).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
+            .await?,
+        1
+    );
+    assert_eq!(snapshot_count(&executor, &worker_id).await?, 0);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
+            .await?,
+        2
+    );
+    executor
+        .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SNAPSHOT_TIMEOUT)
+        .await?;
+    assert_eq!(snapshot_count(&executor, &worker_id).await?, 1);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+            .await?,
+        2
+    );
+    assert_snapshot_recovery_loaded(&mut events).await;
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
 async fn automatic_snapshot_every_2nd_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -2451,6 +2539,7 @@ async fn oplog_returns_host_call_entries_larger_than_the_page_entry_limit(
             claims: ClaimVisibility::Hidden.to_protobuf(),
             to_oplog_index: None,
             scan_allowance: None,
+            expected_fingerprint: None,
         })
         .await?
         .into_inner();
@@ -2625,17 +2714,20 @@ async fn snapshot_load_restores_without_initialization_and_replays_only_the_suff
     );
     let oplog_before_recovery = executor.oplog_max_index(&worker_id).await?;
 
-    // Recovery loads the snapshot and replays the suffix without writing to the oplog.
+    // Only the management resume writes; snapshot loading and suffix replay write nothing.
     let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
     executor.resume(&worker_id, false).await?;
     executor
         .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
-    assert_eq!(
-        executor.oplog_max_index(&worker_id).await?,
-        oplog_before_recovery,
-        "snapshot loading and suffix replay must not write to the oplog"
+    let recovery_entries = executor
+        .get_oplog(&worker_id, oplog_before_recovery.next())
+        .await?;
+    assert!(
+        matches!(recovery_entries.as_slice(), [entry]
+            if matches!(entry.entry, PublicOplogEntry::ResumeRequested(_))),
+        "only the management resume may write to the oplog: {recovery_entries:#?}"
     );
 
     // The restored agent ran no constructor and loaded the snapshot once.
@@ -2774,7 +2866,7 @@ async fn snapshot_load_rejects_and_falls_back(
     };
     let oplog_before_recovery = executor.oplog_max_index(&worker_id).await?;
 
-    // The restart rejects only the latest snapshot and loads the older one, without writing.
+    // The restart rejects only the latest snapshot and loads the older one.
     let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
     executor.resume(&worker_id, false).await?;
@@ -2801,10 +2893,30 @@ async fn snapshot_load_rejects_and_falls_back(
     executor
         .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
-    assert_eq!(
-        executor.oplog_max_index(&worker_id).await?,
-        oplog_before_recovery,
-        "{mode}: the rejected snapshot and the replay after the older one must not write to the oplog"
+    // The persisted idle status can predate preparation. Wait for its rejection commit instead.
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the rejection of the latest snapshot",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    entry.oplog_index > oplog_before_recovery
+                        && matches!(entry.entry, PublicOplogEntry::PeriodicSnapshotRejections(_))
+                })
+            },
+        )
+        .await?;
+    let recovery_entries: Vec<_> = oplog
+        .into_iter()
+        .filter(|entry| entry.oplog_index > oplog_before_recovery)
+        .map(|entry| entry.entry)
+        .collect();
+    assert!(
+        matches!(recovery_entries.as_slice(),
+            [PublicOplogEntry::ResumeRequested(_), PublicOplogEntry::PeriodicSnapshotRejections(params)]
+                if params.indexes == [newest]),
+        "{mode}: only the management resume and the rejected latest snapshot may write to the oplog: {recovery_entries:#?}"
     );
 
     // The older snapshot and the replay after it restore the state.
@@ -3257,6 +3369,117 @@ async fn ts_default_json_snapshot_recovery(
 
 #[test]
 #[tracing::instrument]
+async fn ts_default_json_snapshot_recovery_restores_a_principal_ref(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("constructor_parameter_echo")] constructor_parameter_echo: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+
+    let component = executor
+        .component_dep(&context.default_environment_id, constructor_parameter_echo)
+        .store()
+        .await?;
+    let agent_id = agent_key!("CreatorSnapshotAgent", "ts-principal-ref");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let creator = callers::user("https://login.example/", "Subject-1");
+
+    executor
+        .invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            creator.clone(),
+            "claim",
+            data_value!(),
+        )
+        .await?;
+    let creator_matches_before_restart = executor
+        .invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            creator.clone(),
+            "isCreator",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<bool>()?;
+    assert!(
+        creator_matches_before_restart,
+        "the claim stores the PrincipalRef of its caller"
+    );
+
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let last_snapshot_state = oplog
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Snapshot(params) => match &params.data {
+                PublicSnapshotData::Json(json_data) => json_data.data.get("state").cloned(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("a JSON snapshot follows the claim");
+    assert_eq!(
+        last_snapshot_state,
+        serde_json::json!({
+            "creator": { "issuer": "https://login.example/", "subject": "Subject-1" }
+        }),
+        "the default snapshot saves the PrincipalRef as the issuer and subject record"
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+
+    let creator_matches = executor
+        .invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            creator,
+            "isCreator",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<bool>()?;
+    assert_snapshot_recovery_loaded(&mut events).await;
+    assert!(
+        creator_matches,
+        "the restored PrincipalRef equals the PrincipalRef of the same caller"
+    );
+
+    for other in [
+        callers::user("https://login.example", "Subject-1"),
+        callers::user("https://login.example/", "subject-1"),
+    ] {
+        let other_matches = executor
+            .invoke_and_await_agent_as_caller(
+                &component,
+                &agent_id,
+                other,
+                "isCreator",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<bool>()?;
+        assert!(
+            !other_matches,
+            "the restored PrincipalRef differs from a caller with another issuer or subject"
+        );
+    }
+
+    executor.check_oplog_is_queryable(&worker_id).await?;
+
+    drop(executor);
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
 async fn ts_default_json_snapshot_recovery_across_multiple_restarts(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -3493,7 +3716,7 @@ async fn monotonic_clock_now_replay_parity(
 
 #[test]
 #[timeout("120s")]
-async fn declined_snapshots_continue_until_the_next_due_point(
+async fn declined_snapshots_retry_after_the_next_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
@@ -3516,18 +3739,16 @@ async fn declined_snapshots_continue_until_the_next_due_point(
     let restarts = before.count_of(|entry| matches!(entry, PublicOplogEntry::Restart(_)));
     let mut output = executor.make_worker_log_event_stream(&worker).await?;
 
-    for expected in 1..=4 {
+    for expected in 1..=3 {
         assert_eq!(
             executor
                 .invoke_and_await_typed::<u32>(&component, &key, "increment", data_value!())
                 .await?,
             expected
         );
-        if expected % 2 == 1 {
-            output
-                .wait_for_stdout("snapshot deliberately declined\n", SNAPSHOT_TIMEOUT)
-                .await?;
-        }
+        output
+            .wait_for_stdout("snapshot deliberately declined\n", SNAPSHOT_TIMEOUT)
+            .await?;
     }
     let declined = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert!(
@@ -3543,7 +3764,7 @@ async fn declined_snapshots_continue_until_the_next_due_point(
     executor
         .invoke_and_await_agent(&component, &key, "allow", data_value!())
         .await?;
-    // The constructor also counts: allowing is the sixth invocation and the next due point.
+    // Allowing is the fifth invocation, not a multiple of N: a decline must retry on this call.
     executor
         .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SNAPSHOT_TIMEOUT)
         .await?;
@@ -3570,7 +3791,7 @@ async fn check_declined_snapshot_recovery(
         .invoke_and_await_typed::<u32>(component, key, "increment", data_value!())
         .await?;
     assert_snapshot_recovery_loaded(&mut events).await;
-    assert_eq!(result, 5, "the saved counter must survive reconstruction");
+    assert_eq!(result, 4, "the saved counter must survive reconstruction");
     let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
     OplogShape::of(&oplog).assert_settled();
     Ok(())

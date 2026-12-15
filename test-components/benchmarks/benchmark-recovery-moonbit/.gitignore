@@ -1,0 +1,8 @@
+/_build/
+/.mooncakes/
+/component/golem_agents.mbt
+/component/golem_clients.mbt
+/component/golem_derive.mbt
+/component/golem_exports.mbt
+/component/golem_reexports.mbt
+/component/pkg.generated.mbti

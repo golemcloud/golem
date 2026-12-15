@@ -9,17 +9,19 @@ The `<AGENT_ID>` format depends on the agent's language — refer to the languag
 Permanently removes an agent instance and all its associated state (oplog, memory, etc.).
 
 ```shell
-golem agent delete <AGENT_ID>
+golem agent delete <AGENT_ID> --yes
 ```
+
+Deleting is destructive and asks for interactive confirmation; pass `--yes` (`-Y`) when running non-interactively. Without it, a non-interactive run exits with an error and deletes nothing.
 
 ### Examples
 
 Delete a specific agent instance:
 ```shell
-golem agent delete 'CounterAgent("my-counter")'
+golem agent delete 'CounterAgent("my-counter")' --yes
 ```
 
 Delete an agent in a specific environment:
 ```shell
-golem agent delete 'my-env/CounterAgent("my-counter")'
+golem agent delete 'my-env/CounterAgent("my-counter")' --yes
 ```

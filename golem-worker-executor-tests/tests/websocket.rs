@@ -21,7 +21,7 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::payload::HostResponseWebsocketReceiveResponse;
 use golem_common::model::oplog::payload::types::SerializableWebsocketError;
 use golem_common::model::oplog::{
-    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    HostRequest, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId, PromiseId};
 use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
@@ -31,9 +31,10 @@ use golem_test_framework::dsl::{
 };
 use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::{
-    AgentInitializationEnqueueGateHandle, ExecutorTest, LastUniqueId, PrecompiledComponent,
-    ReplayAdmissionStage, Teardown, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    AgentInitializationEnqueueGateHandle, BlobStorageDecorator, ExecutorTest, LastUniqueId,
+    PrecompiledComponent, ReplayAdmissionStage, RequestPayloadOutage, Teardown, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
+    start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;
@@ -1341,15 +1342,30 @@ async fn websocket_default_policy_reports_session_loss_after_restart(
     _tracing: &Tracing,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    let outage = Arc::new(RequestPayloadOutage::new(|request| {
+        matches!(request, HostRequest::WebsocketConnect(_))
+    }));
     let ExecutorTest {
         mut executor,
         component,
         ..
-    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
-    for first_access in [
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        TestExecutorOverrides {
+            wrap_blob_storage: Some(outage.clone().wrap_blob_storage()),
+            ..TestExecutorOverrides::configured(|config| config.oplog.max_payload_size = 1)
+        },
+    )
+    .await?;
+    for (connects, first_access) in [
         "receive_next_from_persisted_result",
         "send_persisted_result",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut peer = ReconnectTestServer::start().await;
         let agent_id = agent_key!("WebsocketTest", format!("default-policy-{first_access}"));
         executor
@@ -1364,6 +1380,14 @@ async fn websocket_default_policy_reports_session_loss_after_restart(
             )
             .await?;
         assert_eq!(greeting, RECONNECT_FIRST_MESSAGE);
+        // Replaying a completed connect must not read its Start request: a handle that never
+        // reconnects does not need it.
+        assert_eq!(
+            outage.stored_requests(),
+            connects + 1,
+            "every connect Start must have an external request payload"
+        );
+        outage.make_unavailable();
         executor = executor.restart(Teardown::Shutdown).await?;
 
         let first = if first_access == "send_persisted_result" {

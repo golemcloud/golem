@@ -24,6 +24,49 @@ use crate::model::oplog::{
     PublicSpanFinished, PublicSpanKind, PublicSpanLink, PublicSpanOutcome, PublicSpanStarted,
     StringAttributeValue,
 };
+use test_r::test;
+
+#[test]
+fn periodic_snapshot_rejections_roundtrip_in_raw_and_public_oplogs() {
+    use crate::model::oplog::OplogEnrichmentEntry;
+    use crate::model::oplog::public_oplog_entry::PeriodicSnapshotRejectionsParams;
+    use crate::model::{AgentFingerprint, Timestamp};
+    use golem_api_grpc::proto::golem::worker::{
+        OplogEntry as ProtoPublicOplogEntry, RawOplogEntry,
+    };
+
+    let timestamp = Timestamp::now_utc().rounded();
+    for indexes in [
+        vec![],
+        vec![OplogIndex::from_u64(5), OplogIndex::from_u64(19)],
+    ] {
+        let raw = OplogEntry::PeriodicSnapshotRejections {
+            timestamp,
+            fingerprint: AgentFingerprint::new(),
+            indexes: indexes.clone(),
+        };
+        let proto: RawOplogEntry = raw.clone().try_into().unwrap();
+        assert_eq!(OplogEntry::try_from(proto).unwrap(), raw);
+
+        let public =
+            PublicOplogEntry::PeriodicSnapshotRejections(PeriodicSnapshotRejectionsParams {
+                timestamp,
+                indexes,
+            });
+        let proto: ProtoPublicOplogEntry = public.clone().try_into().unwrap();
+        assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
+        assert!(OplogEnrichmentEntry::try_from(public).is_err());
+    }
+
+    let too_many = OplogEntry::PeriodicSnapshotRejections {
+        timestamp,
+        fingerprint: AgentFingerprint::new(),
+        indexes: [3, 5, 19].map(OplogIndex::from_u64).to_vec(),
+    };
+    assert!(too_many.check_well_formed().is_err());
+    let proto: RawOplogEntry = too_many.try_into().unwrap();
+    assert!(OplogEntry::try_from(proto).is_err());
+}
 
 #[cfg(test)]
 mod memory_reconciliation_tests {
