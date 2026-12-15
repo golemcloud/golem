@@ -82,8 +82,9 @@ impl TextOutput for DiffPageView {
                 .collect::<Vec<_>>()
                 .join(", ");
             logln(format!(
-                "Not compared: {positions}. The oplog does not show the request body of these \
-                 sends complete, so the common part does not cover it."
+                "Not compared: {positions}. The diff did not compare the request body of a send \
+                 that the oplog does not show complete, or the call of an entry whose call it no \
+                 longer numbers, so the common part does not cover it."
             ));
         }
         if let Some(cursor) = &self.cursor {
@@ -124,7 +125,7 @@ fn differences(pair: &DiffPair) -> String {
                 ("request", a.request != b.request),
                 ("result", a.result != b.result),
                 ("request body", a.request_body_differs(b)),
-                ("call", a.start_offset != b.start_offset),
+                ("call", a.call_differs(b)),
             ];
             differ
                 .iter()

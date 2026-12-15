@@ -36,13 +36,17 @@
 //!
 //! Aligned by entry (D17), each oplog entry is an item, in oplog order, also an `End` or
 //! `Cancelled` with the result of its call, the delivery or discard of a completion, and a frame
-//! of a request body with its payload. Such an entry names its call by the distance in oplog
-//! indexes back to the `Start` of the call, so the deliveries of two calls in another order
-//! differ, while the same call at other indexes in two runs does not. In an invocation diff the
-//! distance also counts the entries of other invocations and of the agent between the `Start` and
-//! the entry. This alignment answers where the recorded histories first differ. It also reports orders that differ only in recording, such as an `End` before or after
-//! the delivery of another call's completion, so two runs that did the same can part. A page
-//! aligned by entry needs no look-ahead.
+//! of a request body with its payload. Such an entry names its call by the distance in items
+//! back to the `Start` of the call, so the deliveries of two calls in another order differ, while
+//! the same call at other indexes in two runs does not. In an invocation diff the distance counts
+//! only the items of the invocation, so the entries of other invocations and of the agent between
+//! the `Start` and the entry do not count. The cursor keeps the item numbers of at most
+//! [`MAX_NUMBERED_CALLS`] calls of each operand whose entries can still come ([`CallNumbers`]); an
+//! entry of a call that left names no call, its call differs from no other call, and a page lists
+//! its position in [`DiffPage::not_compared`] when it is in the common part. This alignment
+//! answers where the recorded histories first differ. It also reports orders that differ only in
+//! recording, such as an `End` before or after the delivery of another call's completion, so two
+//! runs that did the same can part. A page aligned by entry needs no look-ahead.
 //!
 //! A diff is a view over oplog pages (D21). The items of an agent are the items of its retained
 //! oplog. The items of an invocation are the items that the timeline attributes to it
@@ -141,7 +145,8 @@ pub struct DiffPage {
 }
 
 /// A position of the common part at which the diff did not compare all of the items: the
-/// request body of a send that the oplog does not show complete.
+/// request body of a send that the oplog does not show complete, or, aligned by entry, the call
+/// of an entry whose call the diff no longer numbers.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotCompared {
@@ -197,36 +202,42 @@ pub struct DiffEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_body: Option<RequestBody>,
     /// Aligned by entry, the call of an entry that ends or continues a call, such as an `End` or
-    /// the delivery of a completion: the distance in oplog indexes back to the `Start` of the
-    /// call. In an invocation diff it also counts the entries of other invocations and of the
-    /// agent between the `Start` and the entry.
+    /// the delivery of a completion: the distance in items back to the `Start` of the call. In an
+    /// invocation diff it counts only the items of the invocation, so the entries of other
+    /// invocations and of the agent between the `Start` and the entry do not count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_offset: Option<u64>,
+    /// Aligned by entry, `false` for an entry that ends or continues a call that the diff no
+    /// longer knows the position of: its `startOffset` is absent, and its call differs from no
+    /// other call.
+    #[serde(skip_serializing_if = "is_true")]
+    pub call_compared: bool,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl DiffEntry {
     /// Whether the two items have the same kind, host function, request, result, request body
     /// and call.
     pub fn same(&self, other: &DiffEntry) -> bool {
-        (
-            &self.kind,
-            &self.function,
-            &self.request,
-            &self.result,
-            &self.start_offset,
-        ) == (
-            &other.kind,
-            &other.function,
-            &other.request,
-            &other.result,
-            &other.start_offset,
-        ) && !self.request_body_differs(other)
+        (&self.kind, &self.function, &self.request, &self.result)
+            == (&other.kind, &other.function, &other.request, &other.result)
+            && !self.call_differs(other)
+            && !self.request_body_differs(other)
     }
 
     /// Whether the diff compared all of the item: not when it holds a request body that the
-    /// oplog does not show complete.
+    /// oplog does not show complete, or names a call whose position the diff no longer knows.
     pub fn compared(&self) -> bool {
-        self.request_body.as_ref().is_none_or(RequestBody::compared)
+        self.call_compared && self.request_body.as_ref().is_none_or(RequestBody::compared)
+    }
+
+    /// Whether the two items name other calls: a call that the diff does not compare differs
+    /// from no other call.
+    pub fn call_differs(&self, other: &DiffEntry) -> bool {
+        self.call_compared && other.call_compared && self.start_offset != other.start_offset
     }
 
     /// Whether the request bodies of the two items differ: a body that the diff does not
@@ -247,7 +258,9 @@ pub enum DiffResult {
     Text(String),
 }
 
-/// The item of `entry`, which does not end or continue a call.
+/// The item of `entry`. Aligned by entry, an entry that ends or continues a call holds the
+/// distance in oplog indexes back to the `Start` of its call in `start_offset` until [`align`]
+/// replaces it with the distance in items ([`number_calls`]).
 fn project(index: OplogIndex, entry: &PublicOplogEntry) -> DiffEntry {
     use PublicOplogEntry as E;
     let value = |value: &TypedSchemaValue| Some(DiffResult::Value(value.clone()));
@@ -291,6 +304,7 @@ fn project(index: OplogIndex, entry: &PublicOplogEntry) -> DiffEntry {
         result: result.map(result_with_sorted_maps),
         request_body: None,
         start_offset: call_start(entry).map(|start| index.as_u64().saturating_sub(start.as_u64())),
+        call_compared: true,
     }
 }
 
@@ -605,6 +619,106 @@ pub struct DiffCursor {
     common: u64,
     a: OperandPosition,
     b: OperandPosition,
+    /// Aligned by entry, the item numbers of the calls of each operand whose entries can still
+    /// come.
+    a_calls: CallNumbers,
+    b_calls: CallNumbers,
+}
+
+/// The most calls whose item numbers a diff aligned by entry keeps for each operand.
+const MAX_NUMBERED_CALLS: usize = 64;
+
+/// Aligned by entry, the calls of an operand whose entries can still come, each as the index of
+/// its `Start` and the number of the item of the `Start`, in the order of their `Start`s. A call
+/// leaves at the delivery or discard of its completion, and the oldest call leaves when a call
+/// after the last [`MAX_NUMBERED_CALLS`] starts. A cursor reads them as `<start>:<item>`,
+/// separated by `,`, or `n` for none.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct CallNumbers(Vec<(OplogIndex, u64)>);
+
+impl CallNumbers {
+    fn start(&mut self, start: OplogIndex, item: u64) {
+        if self.0.len() == MAX_NUMBERED_CALLS {
+            self.0.remove(0);
+        }
+        self.0.push((start, item));
+    }
+
+    fn leave(&mut self, start: OplogIndex) {
+        self.0.retain(|(call, _)| *call != start);
+    }
+
+    fn item_of(&self, start: OplogIndex) -> Option<u64> {
+        self.0
+            .iter()
+            .find(|(call, _)| *call == start)
+            .map(|(_, item)| *item)
+    }
+
+    fn to_cursor(&self) -> String {
+        if self.0.is_empty() {
+            return "n".to_string();
+        }
+        self.0
+            .iter()
+            .map(|(start, item)| format!("{start}:{item}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// The calls that [`CallNumbers::to_cursor`] wrote, when `value` is one whose items come
+    /// before `position`.
+    fn from_cursor(value: &str, position: u64) -> Option<Self> {
+        if value == "n" {
+            return Some(Self::default());
+        }
+        let calls = value
+            .split(',')
+            .map(|call| {
+                let (start, item) = call.split_once(':')?;
+                Some((
+                    OplogIndex::from_u64(start.parse().ok()?),
+                    item.parse::<u64>().ok()?,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let ordered = calls
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1);
+        (calls.len() <= MAX_NUMBERED_CALLS
+            && ordered
+            && calls.iter().all(|(_, item)| (1..=position).contains(item)))
+        .then_some(Self(calls))
+    }
+}
+
+/// Aligned by entry, names the call of each of `items`, the items of an invocation from item
+/// number `first`, by the distance in items back to the `Start` of the call, with the calls of
+/// `calls`, and updates `calls`. An entry of a call that is not in `calls` names no call.
+fn number_calls(items: &mut [DiffEntry], calls: &mut CallNumbers, first: u64) {
+    for (at, item) in items.iter_mut().enumerate() {
+        let number = first + at as u64;
+        let Some(offset) = item.start_offset else {
+            if item.kind == "Start" {
+                calls.start(item.oplog_index, number);
+            }
+            continue;
+        };
+        let start = OplogIndex::from_u64(item.oplog_index.as_u64() - offset);
+        match calls.item_of(start) {
+            Some(start_number) => item.start_offset = Some(number - start_number),
+            None => {
+                item.start_offset = None;
+                item.call_compared = false;
+            }
+        }
+        if matches!(
+            item.kind.as_str(),
+            "CompletionDelivered" | "CompletionDiscarded"
+        ) {
+            calls.leave(start);
+        }
+    }
 }
 
 impl Display for DiffCursor {
@@ -633,12 +747,14 @@ impl Display for DiffCursor {
         };
         write!(
             f,
-            "{}.{}.{}.{}.{}",
+            "{}.{}.{}.{}.{}.{}.{}",
             self.alignment,
             self.position,
             self.common,
             operand(&self.a),
-            operand(&self.b)
+            operand(&self.b),
+            self.a_calls.to_cursor(),
+            self.b_calls.to_cursor()
         )
     }
 }
@@ -701,6 +817,8 @@ impl FromStr for DiffCursor {
             b_start,
             b_scanned,
             b_end,
+            a_calls,
+            b_calls,
         ] = value.split('.').collect::<Vec<_>>()[..]
         else {
             return Err(invalid());
@@ -710,12 +828,16 @@ impl FromStr for DiffCursor {
             "call" => DiffAlignment::Call,
             _ => return Err(invalid()),
         };
+        let position = number(position)?;
+        let calls = |calls: &str| CallNumbers::from_cursor(calls, position).ok_or_else(invalid);
         let cursor = DiffCursor {
             alignment,
-            position: number(position)?,
+            position,
             common: number(common)?,
             a: operand(a_start, a_scanned, a_end)?,
             b: operand(b_start, b_scanned, b_end)?,
+            a_calls: calls(a_calls)?,
+            b_calls: calls(b_calls)?,
         };
         if cursor.common > cursor.position {
             return Err(invalid());
@@ -735,6 +857,13 @@ impl FromStr for DiffCursor {
         {
             return Err(invalid());
         }
+        // Aligned by call, the diff numbers no calls.
+        if cursor.alignment == DiffAlignment::Call
+            && (cursor.a_calls != CallNumbers::default()
+                || cursor.b_calls != CallNumbers::default())
+        {
+            return Err(invalid());
+        }
         Ok(cursor)
     }
 }
@@ -743,6 +872,9 @@ impl FromStr for DiffCursor {
 struct OperandPage {
     /// The items that start on the oplog page.
     items: Vec<DiffEntry>,
+    /// Whether the items are the items of an invocation, which a diff aligned by entry numbers,
+    /// and not every entry of the oplog, whose distance in oplog indexes is the distance in items.
+    of_invocation: bool,
     /// Where a page that starts at each item reads from.
     starts: Vec<PageStart>,
     /// How many of the first items the diff can align: all of them when the oplog ends on the
@@ -798,7 +930,7 @@ impl OperandPage {
 /// `cursor`. An operand whose oplog ends on its page has no item at the positions after its
 /// last one; while an operand's oplog goes on after its page, the diff aligns no more positions
 /// than it has ready items.
-fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
+fn align(cursor: DiffCursor, mut a: OperandPage, mut b: OperandPage) -> DiffPage {
     let aligned = match (a.ended, b.ended) {
         (true, true) => a.items.len().max(b.items.len()),
         (true, false) => b.ready,
@@ -809,8 +941,21 @@ fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
         alignment,
         mut position,
         mut common,
+        mut a_calls,
+        mut b_calls,
         ..
     } = cursor;
+    let (a_consumed, b_consumed) = (aligned.min(a.items.len()), aligned.min(b.items.len()));
+    if alignment == DiffAlignment::Entry {
+        for (page, consumed, calls) in [
+            (&mut a, a_consumed, &mut a_calls),
+            (&mut b, b_consumed, &mut b_calls),
+        ] {
+            if page.of_invocation {
+                number_calls(&mut page.items[..consumed], calls, position + 1);
+            }
+        }
+    }
     let mut pairs = Vec::new();
     let mut not_compared = Vec::new();
     for at in 0..aligned {
@@ -835,7 +980,6 @@ fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
             }),
         }
     }
-    let (a_consumed, b_consumed) = (aligned.min(a.items.len()), aligned.min(b.items.len()));
     let done = a.done(a_consumed) && b.done(b_consumed);
     DiffPage {
         alignment,
@@ -848,6 +992,8 @@ fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
             common,
             a: a.advance(a_consumed),
             b: b.advance(b_consumed),
+            a_calls,
+            b_calls,
         }),
     }
 }
@@ -1037,8 +1183,10 @@ async fn read_operand(
     position: OperandPosition,
     count: u64,
 ) -> anyhow::Result<OperandPage> {
+    let of_invocation = operand.invocation.is_some();
     let seeking = |position: OperandPosition| OperandPage {
         items: Vec::new(),
+        of_invocation,
         starts: Vec::new(),
         ready: 0,
         ended: false,
@@ -1076,6 +1224,7 @@ async fn read_operand(
             .await?;
         return Ok(OperandPage {
             items: Vec::new(),
+            of_invocation,
             starts: Vec::new(),
             ready: 0,
             ended: true,
@@ -1218,6 +1367,7 @@ async fn read_operand(
     };
     Ok(OperandPage {
         items,
+        of_invocation,
         starts,
         ready: if ended { usize::MAX } else { ready },
         ended,
@@ -1270,6 +1420,8 @@ async fn diff_page(
             common: 0,
             a: seek(reads, a, None).await?,
             b: seek(reads, b, None).await?,
+            a_calls: CallNumbers::default(),
+            b_calls: CallNumbers::default(),
         },
     };
     // A page aligns at most `count` positions: each operand has at most one item for each entry

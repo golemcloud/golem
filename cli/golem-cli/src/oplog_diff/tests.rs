@@ -180,6 +180,7 @@ fn entry(
         result: result.map(|result| DiffResult::Value(text_value(result))),
         request_body: None,
         start_offset: None,
+        call_compared: true,
     }
 }
 
@@ -526,6 +527,7 @@ async fn diff_of(
     };
     let page = async |oplog| OperandPage {
         items: entries_of(None, oplog, vec![]).await.0,
+        of_invocation: false,
         starts: Vec::new(),
         ready: usize::MAX,
         ended: true,
@@ -542,6 +544,8 @@ async fn diff_of(
         common: 0,
         a: start(),
         b: start(),
+        a_calls: CallNumbers::default(),
+        b_calls: CallNumbers::default(),
     };
     let page = align(cursor, page(a).await, page(b).await);
     assert_eq!(page.cursor, None);
@@ -853,6 +857,8 @@ fn a_cursor_reads_back_as_itself() {
             progress: CallProgress::default(),
             end: Some(at(9)),
         },
+        a_calls: CallNumbers::default(),
+        b_calls: CallNumbers::default(),
     };
     let seeking = DiffCursor {
         alignment: DiffAlignment::Call,
@@ -871,25 +877,50 @@ fn a_cursor_reads_back_as_itself() {
             },
             end: None,
         },
+        a_calls: CallNumbers::default(),
+        b_calls: CallNumbers::default(),
+    };
+    let numbered = DiffCursor {
+        alignment: DiffAlignment::Entry,
+        position: 12,
+        common: 12,
+        a: OperandPosition::At {
+            start: PageStart::From(at(20)),
+            scanned: None,
+            progress: CallProgress::default(),
+            end: None,
+        },
+        b: OperandPosition::At {
+            start: PageStart::From(at(30)),
+            scanned: None,
+            progress: CallProgress::default(),
+            end: None,
+        },
+        a_calls: CallNumbers(vec![(at(4), 3), (at(9), 7)]),
+        b_calls: CallNumbers::default(),
     };
 
     let progress = cursor.to_string();
     assert!(
         progress.starts_with("call.41.40.c101-2-.c205-0-~100-")
-            && progress.ends_with(&format!("-{}-n-n-120@150r2.n.f7.n.9", "07".repeat(36))),
+            && progress.ends_with(&format!("-{}-n-n-120@150r2.n.f7.n.9.n.n", "07".repeat(36))),
         "{progress}"
     );
     let seeking_progress = seeking.to_string();
     assert!(
         seeking_progress.starts_with("call.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~0-")
-            && seeking_progress.ends_with("--n-n-3@2.n"),
+            && seeking_progress.ends_with("--n-n-3@2.n.n.n"),
         "{seeking_progress}"
     );
-    for cursor in [cursor, seeking] {
+    assert_eq!(
+        numbered.to_string(),
+        "entry.12.12.f20.n.n.f30.n.n.4:3,9:7.n"
+    );
+    for cursor in [cursor, seeking, numbered] {
         assert_eq!(DiffCursor::from_str(&cursor.to_string()), Ok(cursor));
     }
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
-    let held = |held: &str| format!("call.1.1.r.c3-0-~3-{state}-616263-n-n-{held}.n.r.n.n");
+    let held = |held: &str| format!("call.1.1.r.c3-0-~3-{state}-616263-n-n-{held}.n.r.n.n.n.n");
     assert!(DiffCursor::from_str(&held("4@2")).is_ok());
     let too_many = (0..17).map(|n| format!("{}@2", n + 4)).collect::<Vec<_>>();
     // A frame waits only for bytes after the covered ones, and a body holds at most 16.
@@ -898,24 +929,43 @@ fn a_cursor_reads_back_as_itself() {
     }
     for invalid in [
         "",
-        "1.1.r.n.n.r.n.n",
-        "byte.1.1.r.n.n.r.n.n",
-        "call.1.1.r.n.n.r.n",
-        "call.1.2.r.n.n.r.n.n",
-        "call.1.1.x.n.n.r.n.n",
-        "call.1.1.r.x.n.r.n.n",
-        "call.1.1.r.n.a.r.n.n",
-        "call.1.1.s5-0-.c3-0-.n.r.n.n",
-        "call.1.1.r.c3-0-~n.n.r.n.n",
-        "call.1.1.r.c3-0-~x~n.n.r.n.n",
-        "call.1.1.r.c3-0-~n~0-00-zz-n-c.n.r.n.n",
-        "call.1.1.r.c3-0-~n~n~n.n.r.n.n",
+        "1.1.r.n.n.r.n.n.n.n",
+        "byte.1.1.r.n.n.r.n.n.n.n",
+        "call.1.1.r.n.n.r.n.n.n",
+        "call.1.2.r.n.n.r.n.n.n.n",
+        "call.1.1.x.n.n.r.n.n.n.n",
+        "call.1.1.r.x.n.r.n.n.n.n",
+        "call.1.1.r.n.a.r.n.n.n.n",
+        "call.1.1.s5-0-.c3-0-.n.r.n.n.n.n",
+        "call.1.1.r.c3-0-~n.n.r.n.n.n.n",
+        "call.1.1.r.c3-0-~x~n.n.r.n.n.n.n",
+        "call.1.1.r.c3-0-~n~0-00-zz-n-c.n.r.n.n.n.n",
+        "call.1.1.r.c3-0-~n~n~n.n.r.n.n.n.n",
         // Aligned by entry, the diff never looks ahead for the end of a call.
-        "entry.0.0.c1-0-.c3-0-~x.n.r.n.n",
-        "entry.0.0.c1-0-.c3-0-.n.r.n.n",
+        "entry.0.0.c1-0-.c3-0-~x.n.r.n.n.n.n",
+        "entry.0.0.c1-0-.c3-0-.n.r.n.n.n.n",
+        // Aligned by call, the diff numbers no calls.
+        "call.1.1.r.n.n.r.n.n.2:1.n",
+        // The calls are in the order of their `Start`s and items, and their items come before
+        // the position.
+        "entry.5.5.r.n.n.r.n.n.4:3,2:4.n",
+        "entry.5.5.r.n.n.r.n.n.2:3,4:3.n",
+        "entry.5.5.r.n.n.r.n.n.n.2:6",
+        "entry.5.5.r.n.n.r.n.n.n.2:0",
+        "entry.5.5.r.n.n.r.n.n.n.2",
+        "entry.5.5.r.n.n.r.n.n",
     ] {
         assert!(DiffCursor::from_str(invalid).is_err(), "{invalid}");
     }
+    // A cursor holds at most 64 calls of each operand.
+    let calls = |count: u64| {
+        let calls = (1..=count)
+            .map(|call| format!("{call}:{call}"))
+            .collect::<Vec<_>>();
+        format!("entry.70.70.r.n.n.r.n.n.{}.n", calls.join(","))
+    };
+    assert!(DiffCursor::from_str(&calls(64)).is_ok());
+    assert!(DiffCursor::from_str(&calls(65)).is_err());
 }
 
 fn cursor_at(index: u64) -> OplogCursor {
@@ -1172,6 +1222,27 @@ async fn paged_at(
     b: &[(OplogIndex, PublicOplogEntry)],
     counts: impl IntoIterator<Item = u64>,
 ) -> (DiffAlignment, u64, Vec<DiffPair>) {
+    let (alignment, common, pairs, _) = paged_operands(
+        alignment,
+        (&agent_operand(1), &agent_operand(2)),
+        a,
+        b,
+        counts,
+    )
+    .await;
+    (alignment, common, pairs)
+}
+
+/// The diff of `operands`, of the agents with `a` and `b`, aligned by `alignment`, at each page
+/// size of `counts`, with the positions of the common part that it did not compare all of: the
+/// same at each size.
+async fn paged_operands(
+    alignment: DiffAlignment,
+    operands: (&DiffOperand, &DiffOperand),
+    a: &[(OplogIndex, PublicOplogEntry)],
+    b: &[(OplogIndex, PublicOplogEntry)],
+    counts: impl IntoIterator<Item = u64>,
+) -> (DiffAlignment, u64, Vec<DiffPair>, Vec<NotCompared>) {
     let oplog = |entries: &[(OplogIndex, PublicOplogEntry)]| {
         entries.iter().map(|(_, entry)| entry.clone()).collect()
     };
@@ -1181,18 +1252,23 @@ async fn paged_at(
         let pages = follow_aligned(
             &mut oplogs,
             alignment,
-            &agent_operand(1),
-            &agent_operand(2),
+            operands.0,
+            operands.1,
             |_| count,
             |_, _| {},
         )
         .await
         .unwrap();
+        // The search for the first entry of an invocation reads one entry of its operand.
+        let searches = [operands.0, operands.1]
+            .iter()
+            .filter(|operand| operand.invocation.is_some())
+            .count();
         for page in &pages {
             assert_eq!(page.page.alignment, alignment);
             if alignment == DiffAlignment::Entry {
                 assert!(
-                    page.read <= 2 * count as usize,
+                    page.read <= 2 * count as usize + searches,
                     "a page reads one oplog page of each agent, but read {}",
                     page.read
                 );
@@ -1204,7 +1280,11 @@ async fn paged_at(
             assert_eq!(oplogs.frame_from_reads, 0, "page size {count}");
         }
         let (common, pairs) = result(&pages);
-        results.push((alignment, common, pairs));
+        let not_compared = pages
+            .iter()
+            .flat_map(|page| page.page.not_compared.clone())
+            .collect();
+        results.push((alignment, common, pairs, not_compared));
     }
     for other in &results[1..] {
         assert_eq!(other, &results[0], "pages of another size");
@@ -1334,6 +1414,152 @@ async fn deliveries_in_another_order_part_only_aligned_by_entry() {
         pairs.iter().map(|pair| pair.position).collect::<Vec<_>>(),
         vec![6, 7],
         "the runs part at the first delivery"
+    );
+}
+
+/// A log line of the agent, which belongs to no invocation.
+fn log(index: u64, message: &str) -> (OplogIndex, PublicOplogEntry) {
+    let entry = PublicOplogEntry::Log(LogParams {
+        timestamp: Timestamp::from(index * 1000),
+        level: LogLevel::Info,
+        context: String::new(),
+        message: message.to_string(),
+        trace_context: None,
+    });
+    (at(index), entry)
+}
+
+/// The diff of invocation 0xa of the agents with `a` and `b`, aligned by entry, at every page
+/// size from 1 to 8.
+async fn invocation_diff(
+    a: &[(OplogIndex, PublicOplogEntry)],
+    b: &[(OplogIndex, PublicOplogEntry)],
+) -> (u64, Vec<u64>, Vec<NotCompared>) {
+    let (_, common, pairs, not_compared) = paged_operands(
+        DiffAlignment::Entry,
+        (&invocation_operand(1, 0xa), &invocation_operand(2, 0xa)),
+        a,
+        b,
+        1..=8,
+    )
+    .await;
+    let positions = pairs.iter().map(|pair| pair.position).collect();
+    (common, positions, not_compared)
+}
+
+/// Aligned by entry, the deliveries of two calls in another order part an invocation diff, also
+/// when log lines of the agent, which are not items of the invocation, lie between them: an entry
+/// names its call by the distance in items of the invocation, not in oplog indexes. In one run A
+/// is delivered before B and in the other B before A, so that the distances in oplog indexes are
+/// the same in both runs.
+#[test]
+async fn aligned_by_entry_reversed_deliveries_part_an_invocation_diff_across_log_lines() {
+    let send = "http::client::send";
+    let calls = || {
+        vec![
+            started(1, 0xa, "input"),
+            start(2, send, "a", Some(1)),
+            start(3, send, "b", Some(1)),
+            end(4, 2, "200"),
+            end(5, 3, "201"),
+        ]
+    };
+    let mut a = calls();
+    a.extend([delivered(6, 2), log(7, "x"), log(8, "y"), delivered(9, 3)]);
+    let mut b = calls();
+    b.extend([log(6, "x"), delivered(7, 3), delivered(8, 2)]);
+
+    assert_eq!(invocation_diff(&a, &b).await, (5, vec![6, 7], vec![]));
+}
+
+/// Aligned by entry, a log line of the agent between the entries of an invocation does not make
+/// the same deliveries of two runs differ.
+#[test]
+async fn aligned_by_entry_a_log_line_of_the_agent_does_not_part_an_invocation_diff() {
+    let send = "http::client::send";
+    let calls = || {
+        vec![
+            started(1, 0xa, "input"),
+            start(2, send, "a", Some(1)),
+            start(3, send, "b", Some(1)),
+            end(4, 2, "200"),
+            end(5, 3, "201"),
+        ]
+    };
+    let mut a = calls();
+    a.extend([delivered(6, 2), delivered(7, 3)]);
+    let mut b = calls();
+    b.extend([log(6, "x"), delivered(7, 2), delivered(8, 3)]);
+
+    assert_eq!(invocation_diff(&a, &b).await, (7, vec![], vec![]));
+}
+
+/// Aligned by entry, the diff knows the position of at most 64 calls whose entries can still
+/// come: a call leaves at its delivery or discard, and the oldest call leaves when a 65th starts.
+/// An entry of a call that left names no call: the diff does not compare its call, and the page
+/// names its position when it is in the common part.
+#[test]
+async fn aligned_by_entry_an_entry_of_a_call_past_the_last_64_is_not_compared() {
+    let send = "http::client::send";
+    // A long call X, then `others` calls that start and end without a delivery, a log line of
+    // the agent when `logged`, and then the end of X.
+    let run = |others: u64, logged: bool| {
+        let mut run = vec![started(1, 0xa, "input"), start(2, send, "x", Some(1))];
+        let mut index = 3;
+        for call in 0..others {
+            run.push(start(index, send, &format!("{call}"), Some(1)));
+            run.push(end(index + 1, index, "200"));
+            index += 2;
+        }
+        if logged {
+            run.push(log(index, "between"));
+            index += 1;
+        }
+        run.push(end(index, 2, "x"));
+        run
+    };
+
+    // X and 63 other calls are 64 calls.
+    let (common, pairs, not_compared) = invocation_diff(&run(63, false), &run(63, true)).await;
+    assert_eq!((pairs, not_compared), (vec![], vec![]));
+    assert_eq!(common, run(63, false).len() as u64);
+
+    // 100 other calls that are delivered leave, so X stays.
+    let delivered_run = |logged: bool| {
+        let mut run = vec![started(1, 0xa, "input"), start(2, send, "x", Some(1))];
+        let mut index = 3;
+        for call in 0..100u64 {
+            run.extend([
+                start(index, send, &format!("{call}"), Some(1)),
+                end(index + 1, index, "200"),
+                delivered(index + 2, index),
+            ]);
+            index += 3;
+        }
+        if logged {
+            run.push(log(index, "between"));
+            index += 1;
+        }
+        run.push(end(index, 2, "x"));
+        run
+    };
+    let (common, pairs, not_compared) =
+        invocation_diff(&delivered_run(false), &delivered_run(true)).await;
+    assert_eq!((pairs, not_compared), (vec![], vec![]));
+    assert_eq!(common, delivered_run(false).len() as u64);
+
+    // A 64th other call pushes X out.
+    let (a, b) = (run(64, false), run(64, true));
+    let (common, pairs, not_compared) = invocation_diff(&a, &b).await;
+    let last = a.len() as u64;
+    assert_eq!((common, pairs), (last, vec![]));
+    assert_eq!(
+        not_compared,
+        vec![NotCompared {
+            position: last,
+            a: a.last().unwrap().0,
+            b: b.last().unwrap().0,
+        }]
     );
 }
 
@@ -1822,7 +2048,7 @@ async fn a_request_body_whose_frames_do_not_fit_is_not_compared() {
     let end = || SerializableP3HttpRequestBodyFrame::End;
     // The cursor holds the frame at 3 at offset 3, and the look-ahead goes on at 4.
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
-    let cursor = format!("call.0.0.r.c4-0-~0-{state}--n-n-3@3.n.r.n.n");
+    let cursor = format!("call.0.0.r.c4-0-~0-{state}--n-n-3@3.n.r.n.n.n.n");
     let held = |frame: (OplogIndex, PublicOplogEntry)| {
         vec![
             start(1, send, "POST", None),
@@ -1868,7 +2094,7 @@ async fn a_request_body_whose_frames_do_not_fit_is_not_compared() {
 #[test]
 async fn a_request_body_longer_than_sha256_hashes_is_not_compared() {
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
-    let cursor = |length: u64| format!("call.0.0.r.c2-0-~{length}-{state}--n-n-n.n.r.n.n");
+    let cursor = |length: u64| format!("call.0.0.r.c2-0-~{length}-{state}--n-n-n.n.r.n.n.n.n");
     assert!(DiffCursor::from_str(&cursor(1 << 61)).is_err());
 
     let send = "http::client::send";
@@ -2144,7 +2370,7 @@ async fn a_diff_page_of_no_entries_is_refused() {
     let send = "http::client::send";
     let oplog = vec![item(0xa, "x"), start(2, send, "r", None).1, item(0xa, "y")];
     let late = DiffCursor::from_str(&format!(
-        "call.{}.0.r.c{}.n.r.c{}.n",
+        "call.{}.0.r.c{}.n.r.c{}.n.n.n",
         u64::MAX,
         cursor_at(2),
         cursor_at(2)
@@ -2176,7 +2402,7 @@ async fn a_cursor_whose_position_would_overflow_is_invalid() {
     let oplog = items(&["x"]);
     for (position, count) in [(u64::MAX, 1), (u64::MAX - 1, 2)] {
         let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog.clone())]);
-        let cursor = DiffCursor::from_str(&format!("call.{position}.0.r.n.n.r.n.n")).unwrap();
+        let cursor = DiffCursor::from_str(&format!("call.{position}.0.r.n.n.r.n.n.n.n")).unwrap();
 
         let error = diff_page(
             &mut oplogs,
@@ -2200,7 +2426,7 @@ async fn an_error_about_a_cursor_does_not_repeat_it() {
     let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
     let secret = "534543524554";
     let cursor = |position: u64, common: u64| {
-        format!("call.{position}.{common}.r.c3-0-~6-{state}-{secret}-n-n-n.n.r.n.n")
+        format!("call.{position}.{common}.r.c3-0-~6-{state}-{secret}-n-n-n.n.r.n.n.n.n")
     };
     let parsed = DiffCursor::from_str(&cursor(1, 2)).expect_err("common after position");
     assert!(!parsed.contains(secret), "{parsed}");
