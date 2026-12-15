@@ -14,7 +14,9 @@
 
 use super::InlineRetry;
 use super::count_oplog_errors_containing;
-use super::http_servers::{HeldAttemptServer, StatusRetryServer, WithheldRetryServer};
+use super::http_servers::{
+    HeldAttemptServer, StatusRetryServer, WithheldRetryServer, read_request,
+};
 use crate::Tracing;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{
@@ -56,6 +58,287 @@ async fn transport_retry_skips_status_policy_without_restarting(
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    check_transport_retry_policy(
+        last_unique_id,
+        deps,
+        http_tests,
+        true,
+        NamedRetryPolicy {
+            name: "http-busy".into(),
+            priority: 20,
+            predicate: Predicate::PropEq {
+                property: "status-code".into(),
+                value: PredicateValue::Integer(503),
+            },
+            policy: RetryPolicy::Never,
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn transport_retry_matches_compound_body_filter(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_transport_retry_policy(
+        last_unique_id,
+        deps,
+        http_tests,
+        true,
+        NamedRetryPolicy {
+            name: "post-or-busy".into(),
+            priority: 20,
+            predicate: Predicate::True,
+            policy: RetryPolicy::FilteredOn {
+                predicate: Predicate::Or(
+                    Box::new(Predicate::PropEq {
+                        property: "status-code".into(),
+                        value: PredicateValue::Integer(503),
+                    }),
+                    Box::new(Predicate::PropEq {
+                        property: "verb".into(),
+                        value: PredicateValue::Text("POST".into()),
+                    }),
+                ),
+                inner: Box::new(RetryPolicy::CountBox {
+                    max_retries: 1,
+                    inner: Box::new(RetryPolicy::Immediate),
+                }),
+            },
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn transport_retry_short_circuits_matching_or(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_transport_retry_policy(
+        last_unique_id,
+        deps,
+        http_tests,
+        true,
+        NamedRetryPolicy {
+            name: "post".into(),
+            priority: 20,
+            predicate: Predicate::Or(
+                Box::new(Predicate::PropEq {
+                    property: "verb".into(),
+                    value: PredicateValue::Text("POST".into()),
+                }),
+                Box::new(Predicate::PropEq {
+                    property: "verb".into(),
+                    value: PredicateValue::Integer(123),
+                }),
+            ),
+            policy: RetryPolicy::CountBox {
+                max_retries: 1,
+                inner: Box::new(RetryPolicy::Immediate),
+            },
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn transport_retry_short_circuits_nonmatching_and(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_transport_retry_policy(
+        last_unique_id,
+        deps,
+        http_tests,
+        true,
+        NamedRetryPolicy {
+            name: "not-post".into(),
+            priority: 20,
+            predicate: Predicate::And(
+                Box::new(Predicate::PropEq {
+                    property: "verb".into(),
+                    value: PredicateValue::Text("GET".into()),
+                }),
+                Box::new(Predicate::PropEq {
+                    property: "verb".into(),
+                    value: PredicateValue::Integer(123),
+                }),
+            ),
+            policy: RetryPolicy::Never,
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn transport_body_filter_distinguishes_missing_from_nonmatching(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (property, value, expect_retry) in [
+        ("status-code", PredicateValue::Integer(503), true),
+        (
+            "error-type",
+            PredicateValue::Text("http-status".into()),
+            false,
+        ),
+    ] {
+        check_transport_retry_policy(
+            last_unique_id,
+            deps,
+            http_tests,
+            expect_retry,
+            NamedRetryPolicy {
+                name: "response-only".into(),
+                priority: 20,
+                predicate: Predicate::True,
+                policy: RetryPolicy::FilteredOn {
+                    predicate: Predicate::PropEq {
+                        property: property.into(),
+                        value,
+                    },
+                    inner: Box::new(RetryPolicy::Immediate),
+                },
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn status_filtered_union_does_not_fall_through_on_404(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (status, retries) in [(429, 5), (503, 3), (404, 0)] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed = requests.clone();
+        let (errors, mut received) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<()>>();
+        let server = RawHttpServer::serve(errors, move |mut stream| {
+            let observed = observed.clone();
+            async move {
+                read_request(&mut stream).await?;
+                observed.fetch_add(1, Ordering::SeqCst);
+                stream.write_all(format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: 4\r\nConnection: close\r\n\r\nstop"
+                ).as_bytes()).await?;
+                Ok(())
+            }
+        })
+        .await?;
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                retry_policies: Some(vec![
+                    NamedRetryPolicy {
+                        name: "http-status".into(),
+                        priority: 20,
+                        predicate: Predicate::True,
+                        policy: RetryPolicy::Union(
+                            Box::new(RetryPolicy::FilteredOn {
+                                predicate: Predicate::PropEq {
+                                    property: "status-code".into(),
+                                    value: PredicateValue::Integer(429),
+                                },
+                                inner: Box::new(RetryPolicy::CountBox {
+                                    max_retries: 5,
+                                    inner: Box::new(RetryPolicy::Exponential {
+                                        base_delay: Duration::from_millis(1),
+                                        factor: 2.0,
+                                    }),
+                                }),
+                            }),
+                            Box::new(RetryPolicy::FilteredOn {
+                                predicate: Predicate::PropIn {
+                                    property: "status-code".into(),
+                                    values: vec![502, 503, 504]
+                                        .into_iter()
+                                        .map(PredicateValue::Integer)
+                                        .collect(),
+                                },
+                                inner: Box::new(RetryPolicy::CountBox {
+                                    max_retries: 3,
+                                    inner: Box::new(RetryPolicy::Periodic(Duration::from_millis(
+                                        5,
+                                    ))),
+                                }),
+                            }),
+                        ),
+                    },
+                    NamedRetryPolicy {
+                        name: "fallback".into(),
+                        priority: 10,
+                        predicate: Predicate::PropExists("status-code".into()),
+                        policy: RetryPolicy::CountBox {
+                            max_retries: 1,
+                            inner: Box::new(RetryPolicy::Immediate),
+                        },
+                    },
+                ]),
+                ..InlineRetry::FAST.overrides()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, http_tests)
+            .store()
+            .await?;
+        let name = agent_key!("HttpClient4");
+        let worker = executor
+            .start_agent_with(
+                &component.id,
+                name.clone(),
+                HashMap::from([("PORT".into(), server.port().to_string())]),
+                Vec::new(),
+            )
+            .await?;
+        let result = executor
+            .invoke_and_await_agent(&component, &name, "p3_terminal_post", data_value!())
+            .await?;
+        assert_eq!(result.into_typed::<String>()?, format!("{status} stop"));
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            retries + 1,
+            "status: {status}"
+        );
+        assert!(received.try_recv().is_err(), "the HTTP peer failed");
+        executor.check_oplog_is_queryable(&worker).await?;
+    }
+    Ok(())
+}
+
+async fn check_transport_retry_policy(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    http_tests: &PrecompiledComponent,
+    expect_retry: bool,
+    policy: NamedRetryPolicy,
+) -> anyhow::Result<()> {
     let connections = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));
     let (errors, mut received) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<()>>();
@@ -71,15 +354,7 @@ async fn transport_retry_skips_status_policy_without_restarting(
                     drop(stream);
                     return Ok(());
                 }
-                let mut request = read_request_headers(&mut stream).await?;
-                let header_end = request
-                    .windows(4)
-                    .position(|bytes| bytes == b"\r\n\r\n")
-                    .unwrap()
-                    + 4;
-                let body_received = request.len();
-                request.resize(header_end + 9, 0);
-                stream.read_exact(&mut request[body_received..]).await?;
+                read_request(&mut stream).await?;
                 requests.fetch_add(1, Ordering::SeqCst);
                 stream
                     .write_all(
@@ -96,15 +371,18 @@ async fn transport_retry_skips_status_policy_without_restarting(
         deps,
         &context,
         TestExecutorOverrides {
-            retry_policies: Some(vec![NamedRetryPolicy {
-                name: "http-busy".into(),
-                priority: 20,
-                predicate: Predicate::PropEq {
-                    property: "status-code".into(),
-                    value: PredicateValue::Integer(503),
+            retry_policies: Some(vec![
+                policy,
+                NamedRetryPolicy {
+                    name: "transport-fallback".into(),
+                    priority: 0,
+                    predicate: Predicate::True,
+                    policy: RetryPolicy::CountBox {
+                        max_retries: 1,
+                        inner: Box::new(RetryPolicy::Immediate),
+                    },
                 },
-                policy: RetryPolicy::Never,
-            }]),
+            ]),
             ..InlineRetry::FAST.overrides()
         },
     )
@@ -120,9 +398,24 @@ async fn transport_retry_skips_status_policy_without_restarting(
 
     let result = executor
         .invoke_and_await_agent(&component, &name, "p3_terminal_post", data_value!())
-        .await?;
+        .await;
 
-    assert_eq!(result.into_typed::<String>()?, "200 ok");
+    if !expect_retry {
+        assert!(
+            result.is_err(),
+            "a false body filter must give up, not select the default"
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert!(received.try_recv().is_err(), "the HTTP peer failed");
+        assert_eq!(
+            count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
+            0
+        );
+        return Ok(());
+    }
+
+    assert_eq!(result?.into_typed::<String>()?, "200 ok");
     assert_eq!(connections.load(Ordering::SeqCst), 2);
     assert_eq!(
         requests.load(Ordering::SeqCst),
@@ -176,11 +469,7 @@ async fn status_retry_still_selects_status_policy(
         move |mut stream| {
             let requests = requests.clone();
             async move {
-                let mut request = read_request_headers(&mut stream).await?;
-                let header_end = request.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
-                let body_received = request.len();
-                request.resize(header_end + 9, 0);
-                stream.read_exact(&mut request[body_received..]).await?;
+                read_request(&mut stream).await?;
                 let response: &[u8] = if requests.fetch_add(1, Ordering::SeqCst) == 0 {
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 } else {
@@ -245,7 +534,12 @@ async fn status_retry_still_selects_status_policy(
         .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
         .await?;
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Error(error) if error.retrying_start_index.is_some())), 1);
+    assert_eq!(
+        oplog.count_of(|entry| {
+            matches!(entry, PublicOplogEntry::Error(error) if error.retrying_start_index.is_some())
+        }),
+        1
+    );
     OplogShape::of(&oplog)
         .forbid("restart or suspension during status retry", |entry| {
             matches!(

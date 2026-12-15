@@ -30,11 +30,15 @@ elapsed, and `elapsed >= limit` gives up.
    (`DurableExecutionState::durable_wait`). Longer waits of other calls fall back to
    reconstruction rather than holding an idle Store.
 
-Resolution selects the highest-priority applicable policy, checking its selector and `FilteredOn`
-body filters. Missing-property comparisons do not match: an `Or` can still match another branch,
-while `Not` of a missing comparison remains a non-match. A transport failure has no `status-code`,
-so a status-code-only policy does not prevent inline retry under the default policy. Other
-predicate evaluation errors still fail resolution.
+Resolution selects the highest-priority applicable policy with one three-valued predicate evaluator:
+match, no match, or missing property. `And` and `Or` short-circuit on a decisive left operand;
+otherwise the other operand can decide the result even when a property is missing. `Not` preserves
+a missing result. A missing selector or required `FilteredOn` body property permits fallback to
+another named policy. A present-but-false body filter instead gives up within the selected policy;
+it does not select a lower-priority policy. In a selected `Union` or `AndThen`, a missing branch
+gives up and its sibling decides; `Intersect` requires both branches to apply. A transport failure
+has no `status-code`, so a status-code-only policy does not prevent inline retry under the default
+policy. Other predicate evaluation errors still fail resolution.
 
 ## Durable backoff wait
 

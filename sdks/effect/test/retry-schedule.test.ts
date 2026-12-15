@@ -235,6 +235,29 @@ describe("Retry.toSchedule — combinators", () => {
       }),
   )
 
+  it.effect("rejected outer filters preserve the inner retry count and backoff", () =>
+    Effect.gen(function* () {
+      const filtered = Retry.Policy.exponential(Duration.millis(1), 2)
+        .maxRetries(2)
+        .onlyWhen(Retry.Predicate.eq("flag", 503))
+        .onlyWhen(Retry.Predicate.eq("status", 503))
+      const schedule = yield* Retry.toSchedule(
+        filtered.union(Retry.Policy.periodic(Duration.millis(200))),
+        {
+          properties: (input: Record<string, number | boolean>) => input,
+        },
+      )
+      const { decisions } = yield* collect(schedule, [
+        { flag: false },
+        { flag: false, status: 404 },
+        { flag: 503, status: 503 },
+        { flag: 503, status: 503 },
+        { flag: 503, status: 503 },
+      ])
+      expect(decisions.map((d) => d.delayMillis)).toEqual([200, 200, 1, 2, 200])
+    }),
+  )
+
   it.effect("time-box may overshoot when inner's next delay exceeds the remaining budget", () =>
     Effect.gen(function* () {
       // Inner asks for 1000ms periodic; budget is 500ms. The first
@@ -360,6 +383,112 @@ describe("Retry.toSchedule — host integration", () => {
 })
 
 describe("Retry.evaluatePredicate", () => {
+  it.effect("validates numeric property values against the host integer domain", () =>
+    Effect.gen(function* () {
+      const integer = yield* Retry.toRawPredicate(Retry.Predicate.eq("value", 503))
+      const text = yield* Retry.toRawPredicate(Retry.Predicate.startsWith("value", "9"))
+      for (const value of [
+        Number.MAX_SAFE_INTEGER + 1,
+        1.5,
+        Infinity,
+        1n << 63n,
+        -(1n << 63n) - 1n,
+      ]) {
+        expect(() => Retry.evaluatePredicate(integer, { value })).toThrow()
+        expect(() => Retry.evaluatePredicate(text, { value })).toThrow()
+      }
+      for (const value of [
+        Number.MAX_SAFE_INTEGER,
+        Number.MIN_SAFE_INTEGER,
+        (1n << 63n) - 1n,
+        -(1n << 63n),
+      ]) {
+        const raw = yield* Retry.toRawPredicate(Retry.Predicate.eq("value", value))
+        expect(Retry.evaluatePredicate(raw, { value })).toBe(true)
+      }
+    }),
+  )
+
+  it.effect("treats inherited object properties as missing", () =>
+    Effect.gen(function* () {
+      for (const property of ["constructor", "toString"]) {
+        for (const predicate of [
+          Retry.Predicate.eq(property, "retryable"),
+          Retry.Predicate.oneOf(property, ["retryable"]),
+          Retry.Predicate.startsWith(property, "retry"),
+        ]) {
+          const raw = yield* Retry.toRawPredicate(predicate.not())
+          expect(Retry.evaluatePredicate(raw, {})).toBe(false)
+          expect(Retry.evaluatePredicate(raw, { [property]: "stop" })).toBe(true)
+          const filtered = Retry.Policy.periodic(Duration.millis(50)).onlyWhen(predicate)
+          const fallback = Retry.Policy.periodic(Duration.millis(200))
+          for (const policy of [filtered.union(fallback), filtered.andThen(fallback)]) {
+            const schedule = yield* Retry.toSchedule(policy)
+            const { decisions } = yield* collect(schedule, [null])
+            expect(decisions.map((decision) => decision.delayMillis)).toEqual([200])
+          }
+        }
+      }
+    }),
+  )
+
+  it.effect("preserves missing properties and follows host coercions", () =>
+    Effect.gen(function* () {
+      const missing = Retry.Predicate.eq("status", 503)
+      const cases: Array<[Retry.Predicate, Retry.PredicateContext, boolean]> = [
+        [missing.not(), {}, false],
+        [missing.or(Retry.Predicate.always()), {}, true],
+        [missing.and(Retry.Predicate.never()).not(), {}, true],
+        [missing.or(Retry.Predicate.never()).not(), {}, false],
+        [missing, { status: "503" }, true],
+        [Retry.Predicate.gt("status", "10"), { status: 9 }, true],
+        [Retry.Predicate.gt("text", "\uE000"), { text: "\u{10000}" }, true],
+        [Retry.Predicate.lt("flag", true), { flag: false }, true],
+        [Retry.Predicate.startsWith("status", "50"), { status: 503 }, true],
+        [Retry.Predicate.oneOf("status", [false, 503]), { status: "503" }, true],
+      ]
+      for (const [predicate, properties, expected] of cases) {
+        const raw = yield* Retry.toRawPredicate(predicate)
+        expect(Retry.evaluatePredicate(raw, properties)).toBe(expected)
+      }
+      const raw = yield* Retry.toRawPredicate(missing)
+      for (const status of [false, "0x1f7", "5_03", "503\n", "9223372036854775808"]) {
+        expect(() => Retry.evaluatePredicate(raw, { status })).toThrow()
+      }
+      const oneOf = yield* Retry.toRawPredicate(Retry.Predicate.oneOf("status", [false, 502]))
+      expect(() => Retry.evaluatePredicate(oneOf, { status: "503" })).toThrow()
+      const shortCircuit = yield* Retry.toRawPredicate(Retry.Predicate.always().or(missing))
+      expect(Retry.evaluatePredicate(shortCircuit, { status: false })).toBe(true)
+    }),
+  )
+
+  it.effect("missing filters give up their branch while coercion errors propagate", () =>
+    Effect.gen(function* () {
+      const missing = Retry.Predicate.eq("status", 503)
+      const filtered = Retry.Policy.periodic(Duration.millis(50)).onlyWhen(missing.not())
+      const fallback = Retry.Policy.periodic(Duration.millis(200))
+      for (const policy of [
+        filtered.union(fallback),
+        fallback.union(filtered),
+        filtered.andThen(fallback),
+      ]) {
+        const schedule = yield* Retry.toSchedule(policy)
+        const { decisions } = yield* collect(schedule, [null])
+        expect(decisions.map((d) => d.delayMillis)).toEqual([200])
+      }
+      const intersect = yield* Retry.toSchedule(filtered.intersect(fallback))
+      const { decisions, done } = yield* collect(intersect, [null])
+      expect(decisions).toHaveLength(0)
+      expect(done).toBe(true)
+      const invalid = Retry.Policy.immediate().onlyWhen(missing)
+      for (const policy of [invalid.union(fallback), invalid.andThen(fallback)]) {
+        const schedule = yield* Retry.toSchedule(policy, { properties: () => ({ status: false }) })
+        const exit = yield* Effect.exit(collect(schedule, [null]))
+        expect(exit._tag).toBe("Failure")
+      }
+    }),
+  )
+
   it("evaluates equality, inequality and ordering on integers", () =>
     Effect.gen(function* () {
       const pred = yield* Retry.toRawPredicate(
