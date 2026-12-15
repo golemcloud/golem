@@ -625,7 +625,8 @@ impl FromStr for DiffCursor {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let invalid = || format!("Invalid diff cursor: {value}");
+        // A cursor can hold bytes of a request body, so the error does not repeat it.
+        let invalid = || "Invalid diff cursor: it is not a cursor that a diff printed".to_string();
         let number = |part: &str| part.parse::<u64>().map_err(|_| invalid());
         let cursor = |part: &str| OplogCursor::from_str(part).map_err(|_| invalid());
         let operand = |start: &str, scanned: &str, end: &str| {
@@ -1241,7 +1242,7 @@ async fn diff_page(
     // A page aligns at most `count` positions: each operand has at most one item for each entry
     // of its oplog page.
     if cursor.position.checked_add(count).is_none() {
-        bail!("Invalid diff cursor: {cursor}");
+        bail!("Invalid diff cursor: its position is too large for another page");
     }
     let a_page = read_operand(reads, a, alignment, cursor.a.clone(), count).await?;
     let b_page = read_operand(reads, b, alignment, cursor.b.clone(), count).await?;

@@ -2069,6 +2069,35 @@ async fn a_cursor_whose_position_would_overflow_is_invalid() {
     }
 }
 
+/// A cursor can hold bytes of a request body, so an error about an invalid cursor does not
+/// repeat it: neither the parser nor a page whose position would overflow.
+#[test]
+async fn an_error_about_a_cursor_does_not_repeat_it() {
+    let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
+    let secret = "534543524554";
+    let cursor = |position: u64, common: u64| {
+        format!("call.{position}.{common}.r.c3-0-~6-{state}-{secret}-n-n-n.n.r.n.n")
+    };
+    let parsed = DiffCursor::from_str(&cursor(1, 2)).expect_err("common after position");
+    assert!(!parsed.contains(secret), "{parsed}");
+
+    let oplog = items(&["x"]);
+    let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog)]);
+    let overflowing = DiffCursor::from_str(&cursor(u64::MAX, 0)).unwrap();
+    let error = diff_page(
+        &mut oplogs,
+        &agent_operand(1),
+        &agent_operand(2),
+        DiffAlignment::Call,
+        Some(&overflowing),
+        1,
+    )
+    .await
+    .expect_err("the position would overflow");
+    assert!(error.to_string().contains("Invalid diff cursor"), "{error}");
+    assert!(!error.to_string().contains(secret), "{error}");
+}
+
 /// Two runs that did the same, whose calls end in another order on each side, have no pairs at
 /// any page size. When one operand finds the end of its open call while the other still looks
 /// for it, the diff aligns nothing on that page, and the next page reads that end again instead
