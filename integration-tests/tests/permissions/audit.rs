@@ -142,9 +142,10 @@ impl FileAgent {
                 &self.agent_id.agent_id.0,
                 FILE,
                 None,
+                None,
             )
             .await
-            .map(|bytes| bytes.to_vec())
+            .map(|(bytes, _)| bytes.to_vec())
     }
 
     async fn read_oplog(&self) -> Result<usize, golem_client::Error<WorkerError>> {

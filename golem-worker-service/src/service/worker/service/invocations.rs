@@ -33,7 +33,7 @@ use golem_common::model::card::{
     AgentInvocationIdPattern, AgentResourcePattern, AgentVerb, OplogResourcePattern,
 };
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::tool::{ToolBindingOwner, ToolName, ToolSource};
+use golem_common::model::tool::{ToolBindingOwner, ToolName};
 use golem_common::model::{
     AgentId, AgentInvocationResult, BackgroundFailure, IdempotencyKey, InvocationOwner,
     OwnedAgentId, OwnedInvocationId, RESERVED_TYPE_TAG, StandaloneToolInvocation,
@@ -343,13 +343,6 @@ impl WorkerService {
                         vec![]
                     }
                 } else {
-                    if command.is_none()
-                        && !matches!(tool.registration.source, ToolSource::Component { .. })
-                    {
-                        return Err(WorkerServiceError::InvocationNotFound(format!(
-                            "tool {tool_name} has no standalone invocation lookup"
-                        )));
-                    }
                     state
                         .tool_bindings
                         .iter()
@@ -557,6 +550,7 @@ impl WorkerService {
                 &agent_id,
                 &invocation_id.id(),
                 environment_id,
+                Some(agent.requester),
                 auth_ctx.clone(),
                 Some(agent.metadata.fingerprint),
             )
@@ -594,7 +588,7 @@ impl WorkerService {
     }
 
     /// The invocation owner after the caller is authorized for `access`.
-    /// This also accepts standalone tool owners and tag-0 owners for result reads.
+    /// This also accepts standalone tool owners for result reads.
     async fn agent_for_invocation_read(
         &self,
         environment_id: EnvironmentId,
@@ -792,7 +786,7 @@ pub(super) fn background_failure(failure: BackgroundFailure) -> InvocationFailur
 
 /// The recorded failure of an invocation, as the result lookup gives it. Any other error is a
 /// failure to read the result, such as an unavailable executor, and is not the outcome.
-fn recorded_failure(error: &WorkerServiceError) -> Option<InvocationFailure> {
+pub(crate) fn recorded_failure(error: &WorkerServiceError) -> Option<InvocationFailure> {
     match error {
         WorkerServiceError::AcceptedInvocation { source, .. } => recorded_failure(source),
         WorkerServiceError::GolemError(

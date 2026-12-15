@@ -55,10 +55,16 @@ fn physical_request(
             .into(),
         logical: Some(OplogIndex::from_u64(17)),
     };
-    let managed = golem_outgoing_http_headers(
-        store.data().table.get(&req).unwrap(),
+    let managed = golem_managed_http_headers(
         vec![("traceparent".to_string(), "trace-charge-93".to_string())],
         true,
+        store
+            .data()
+            .table
+            .get(&req)
+            .unwrap()
+            .headers
+            .contains_key("idempotency-key"),
         OplogIndex::from_u64(41),
         &position,
     );

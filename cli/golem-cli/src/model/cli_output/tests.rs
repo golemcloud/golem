@@ -131,6 +131,11 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "invocation.list",
         arb_invocation_list_result
     ),
+    registry_entry!(
+        "InvocationTraceView",
+        "invocation.trace",
+        arb_invocation_trace_result
+    ),
     registry_entry!("AgentDeleteView", "agent.delete", arb_agent_delete_result),
     registry_entry!(
         "AgentDeleteAllView",
@@ -172,6 +177,8 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         arb_agent_list_result
     ),
     registry_entry!("AgentCreateView", "agent.create", arb_agent_create_result),
+    registry_entry!("AgentLogEntryView", "agent.log", arb_agent_log_entry),
+    registry_entry!("AgentLogPageView", "agent.log-page", arb_agent_log_page),
     registry_entry!("AgentOplogEntryView", "agent.oplog", arb_agent_oplog_result),
     registry_entry!(
         "AgentOplogExportReportView",
@@ -1456,6 +1463,7 @@ fn deploy_plan_serializers_use_prepared_upload_sizes() {
         tool_publications: &tools,
         environment_setup: None,
         upload_sizes: &sizes,
+        deployment_version: None,
     };
     let expected = json!({
         "components": {
@@ -1485,6 +1493,7 @@ fn deploy_diff_and_plan_structured_outputs_mask_secret_payloads() {
         tool_publications: &Default::default(),
         environment_setup: None,
         upload_sizes: &UploadSizes::default(),
+        deployment_version: None,
     });
 
     for value in [diff_value, plan_value] {
@@ -1655,6 +1664,7 @@ fn deploy_outputs_mask_nested_processor_installation_parameters() {
         tool_publications: &Default::default(),
         environment_setup: None,
         upload_sizes: &UploadSizes::default(),
+        deployment_version: None,
     });
     let visible = to_structured_output_value_masked(diff, MaskingConfig::show_secrets()).unwrap();
     assert!(COMMAND_OUTPUT_SCHEMA_VALIDATOR.is_valid(&hidden));
@@ -3782,6 +3792,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(5)),
             invocation: method_invocation(),
             wallet_pin: PublicInvocationWalletPin {
                 wallet_token: WalletVersionToken {
@@ -3835,6 +3846,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Interrupted(InterruptedParams {
             timestamp: timestamp(),
+            requester: Some(relayed_caller()),
         }),
         PublicOplogEntry::Exited(ExitedParams {
             timestamp: timestamp(),
@@ -4003,6 +4015,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Log(LogParams {
             timestamp: timestamp(),
+            invocation_id: Some(InvocationId(Uuid::from_u128(7))),
             level: LogLevel::Info,
             context: "generated".to_string(),
             message: "message".to_string(),
@@ -4016,14 +4029,17 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Resumed(ResumedParams {
             timestamp: timestamp(),
+            requester: Some(account_caller()),
         }),
         PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
             timestamp: timestamp(),
             plugin: plugin(2),
+            requester: account_caller(),
         }),
         PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
             timestamp: timestamp(),
             plugin: plugin(3),
+            requester: relayed_caller(),
         }),
         PublicOplogEntry::Revert(RevertParams {
             timestamp: timestamp(),
@@ -4032,10 +4048,29 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 end: OplogIndex::from_u64(10),
             },
             restored_revision: ComponentRevision::new(3).unwrap(),
+            requester: account_caller(),
+        }),
+        PublicOplogEntry::SimulatedCrash(
+            golem_common::model::oplog::public_oplog_entry::SimulatedCrashParams {
+                timestamp: timestamp(),
+                requester: relayed_caller(),
+            },
+        ),
+        PublicOplogEntry::ResumeRequested(
+            golem_common::model::oplog::public_oplog_entry::ResumeRequestedParams {
+                timestamp: timestamp(),
+                requester: relayed_caller(),
+            },
+        ),
+        PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(8)),
+            requester: Some(tool_caller()),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: timestamp(),
             invocation_id: InvocationId(Uuid::from_u128(7)),
+            requester: None,
         }),
         PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
             timestamp: timestamp(),
@@ -4081,6 +4116,10 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         PublicOplogEntry::SnapshotConfirmed(SnapshotConfirmedParams {
             timestamp: timestamp(),
             filesystem_snapshot: "p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9".to_string(),
+        }),
+        PublicOplogEntry::PeriodicSnapshotRejections(PeriodicSnapshotRejectionsParams {
+            timestamp: timestamp(),
+            indexes: vec![OplogIndex::from_u64(3), OplogIndex::from_u64(5)],
         }),
         PublicOplogEntry::SpanClosed(SpanClosedParams {
             timestamp: timestamp(),
@@ -4211,10 +4250,8 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             _ => None,
         })
         .unwrap();
-    for owner_kind in [
-        golem_common::model::agent::OwnerKind::EphemeralExternalTool,
-        golem_common::model::agent::OwnerKind::OplogProcessor,
-    ] {
+    {
+        let owner_kind = golem_common::model::agent::OwnerKind::OplogProcessor;
         entries.push(PublicOplogEntry::Create(CreateParams {
             owner_kind,
             ..create.clone()
@@ -4900,8 +4937,23 @@ fn arb_path_segment() -> BoxedStrategy<golem_common::model::agent::PathSegment> 
 
 fn arb_agent_files_result() -> OutputDocumentStrategy {
     serialized_output(
-        proptest::collection::vec(arb_file_node(), 0..6)
-            .prop_map(|nodes| crate::model::agent::files::AgentFilesView { nodes }),
+        (
+            proptest::collection::vec(arb_file_node(), 0..6),
+            proptest::option::of(arb_small_u64()),
+        )
+            .prop_map(
+                |(nodes, snapshot)| crate::model::agent::files::AgentFilesView {
+                    source: snapshot.map_or(
+                        crate::model::agent::action_result::AgentFileSource::Live,
+                        |oplog_index| {
+                            crate::model::agent::action_result::AgentFileSource::Snapshot {
+                                oplog_index,
+                            }
+                        },
+                    ),
+                    nodes,
+                },
+            ),
     )
 }
 
@@ -5125,6 +5177,75 @@ fn arb_agent_oplog_page_result() -> OutputDocumentStrategy {
                     cursor,
                 },
             ),
+    )
+}
+
+fn arb_agent_log_entry_view()
+-> BoxedStrategy<crate::model::agent::recorded_output::AgentLogEntryView> {
+    use crate::model::agent::recorded_output::{AgentLogEntryKind, AgentLogEntryView};
+    (
+        arb_small_u64(),
+        arb_timestamp(),
+        prop_oneof![
+            Just(AgentLogEntryKind::Stdout),
+            Just(AgentLogEntryKind::Stderr),
+            Just(AgentLogEntryKind::Log),
+            Just(AgentLogEntryKind::Omitted),
+        ],
+        arb_small_string(),
+        arb_small_string(),
+        arb_small_string(),
+        proptest::option::of(arb_small_u64()),
+        proptest::option::of(
+            any::<u128>()
+                .prop_map(|id| golem_common::model::InvocationId(uuid::Uuid::from_u128(id))),
+        ),
+    )
+        .prop_map(
+            |(oplog_index, timestamp, kind, level, context, message, size, invocation_id)| {
+                AgentLogEntryView {
+                    oplog_index,
+                    timestamp,
+                    kind,
+                    invocation_id,
+                    level,
+                    context,
+                    message,
+                    size,
+                }
+            },
+        )
+        .boxed()
+}
+
+fn arb_agent_log_entry() -> OutputDocumentStrategy {
+    serialized_output(arb_agent_log_entry_view())
+}
+
+fn arb_agent_log_page() -> OutputDocumentStrategy {
+    serialized_output(
+        (
+            proptest::collection::vec(arb_agent_log_entry_view(), 0..3),
+            proptest::option::of(
+                (arb_small_u64(), arb_small_u64(), "([0-9a-f]{16})?").prop_map(
+                    |(next_oplog_index, current_component_revision, query_hash)| {
+                        golem_common::model::oplog::OplogCursor {
+                            next_oplog_index,
+                            current_component_revision,
+                            query_hash,
+                        }
+                        .to_string()
+                    },
+                ),
+            ),
+        )
+            .prop_map(|(entries, cursor)| {
+                crate::model::agent::recorded_output::AgentLogPageView {
+                    entries,
+                    cursor,
+                    agent_name: None,
+                }
+            }),
     )
 }
 
@@ -5959,14 +6080,23 @@ fn arb_agent_file_contents_result() -> OutputDocumentStrategy {
             arb_small_string(),
             arb_small_string(),
             arb_small_u64(),
+            proptest::option::of(arb_small_u64()),
         )
-            .prop_map(|(saved, agent, path, output_path, bytes)| {
+            .prop_map(|(saved, agent, path, output_path, bytes, snapshot)| {
                 crate::model::agent::action_result::AgentFileContentsResult {
                     saved,
                     agent_id: generated_agent_id(&agent),
                     path,
                     output_path: output_path.into(),
                     bytes: bytes as usize,
+                    source: snapshot.map_or(
+                        crate::model::agent::action_result::AgentFileSource::Live,
+                        |oplog_index| {
+                            crate::model::agent::action_result::AgentFileSource::Snapshot {
+                                oplog_index,
+                            }
+                        },
+                    ),
                 }
             }),
     )
@@ -6672,6 +6802,65 @@ fn arb_invocation_list_result() -> OutputDocumentStrategy {
                     next_cursor,
                 })
             }),
+    )
+}
+
+fn arb_call_tree_leaf() -> BoxedStrategy<crate::call_tree::CallTreeNode> {
+    use crate::call_tree::{CallTreeCall, CallTreeNode, CallTreeNodeState};
+    let call = proptest::option::of(proptest::sample::select(vec![
+        CallTreeCall::Await,
+        CallTreeCall::Trigger,
+        CallTreeCall::Schedule,
+        CallTreeCall::Tool,
+        CallTreeCall::ToolMiddleware,
+    ]));
+    let state = proptest::sample::select(vec![
+        CallTreeNodeState::Read,
+        CallTreeNodeState::Partial,
+        CallTreeNodeState::Opaque,
+        CallTreeNodeState::NotStarted,
+    ]);
+    (
+        call,
+        any::<u128>(),
+        proptest::option::of(arb_small_string()),
+        proptest::option::of(arb_small_string()),
+        proptest::option::of(any::<u64>()),
+        state,
+    )
+        .prop_map(
+            |(call, agent, invocation_id, operation, start_index, state)| CallTreeNode {
+                call,
+                agent_id: golem_common::model::AgentId(uuid::Uuid::from_u128(agent)),
+                invocation_id,
+                operation,
+                start_index,
+                state,
+                children: vec![],
+            },
+        )
+        .boxed()
+}
+
+fn arb_call_tree_node() -> impl Strategy<Value = crate::call_tree::CallTreeNode> {
+    arb_call_tree_leaf().prop_recursive(3, 12, 3, |inner| {
+        (arb_call_tree_leaf(), proptest::collection::vec(inner, 0..3)).prop_map(
+            |(mut node, children)| {
+                node.children = children;
+                node
+            },
+        )
+    })
+}
+
+fn arb_invocation_trace_result() -> OutputDocumentStrategy {
+    serialized_output(
+        (arb_call_tree_node(), any::<bool>()).prop_map(|(root, complete)| {
+            crate::model::invocation::InvocationTraceView(crate::call_tree::CallTree {
+                root,
+                complete,
+            })
+        }),
     )
 }
 
@@ -8051,8 +8240,9 @@ fn arb_deploy_plan_result() -> OutputDocumentStrategy {
             (0u64..1_000_000_000, 0u64..1_000_000_000),
             0..5,
         ),
+        proptest::option::of("v[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}(-dirty)?"),
     )
-        .prop_map(|(include_environment_setup, sizes)| {
+        .prop_map(|(include_environment_setup, sizes, deployment_version)| {
             let deployment_diff = empty_deployment_diff();
             let environment_setup =
                 include_environment_setup.then(crate::model::deploy::EnvironmentSetupPlan::default);
@@ -8076,6 +8266,7 @@ fn arb_deploy_plan_result() -> OutputDocumentStrategy {
                     tool_publications: &Default::default(),
                     environment_setup: environment_setup.as_ref(),
                     upload_sizes: &upload_sizes,
+                    deployment_version: deployment_version.as_deref(),
                 },
                 MaskingConfig::hide_secrets(),
             )

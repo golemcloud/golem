@@ -49,6 +49,7 @@ impl PrimaryOplog {
             None => std::sync::OnceLock::new(),
         });
         let auto_commit_listener = AutoCommitListener::default();
+        let claim_storage = indexed_storage.clone();
         let mut state = PrimaryOplogState {
             shard_epoch,
             fence: fence.clone(),
@@ -273,27 +274,30 @@ impl PrimaryOplog {
                     }
                     OplogJob::DropPrefix {
                         last_dropped_id,
+                        claim,
                         done,
                     } => {
-                        let result = async {
-                            let before = state
-                                .reader()
-                                .length()
-                                .await
-                                .map_err(|error| error.to_string())?;
-                            state.try_drop_prefix(last_dropped_id).await?;
-                            let remaining = state
-                                .reader()
-                                .length()
-                                .await
-                                .map_err(|error| error.to_string())?;
-                            let dropped = before - remaining;
-                            if dropped > 0 {
-                                record_storage_objects_deleted(STORAGE_TYPE_OPLOG, dropped);
+                        let result =
+                            async {
+                                state.refuse_if_fenced()?;
+                                let before =
+                                    state.reader().length().await.map_err(|error| {
+                                        OplogError::Maintenance(error.to_string())
+                                    })?;
+                                state
+                                    .try_drop_prefix(last_dropped_id, claim.as_ref())
+                                    .await?;
+                                let remaining =
+                                    state.reader().length().await.map_err(|error| {
+                                        OplogError::Maintenance(error.to_string())
+                                    })?;
+                                let dropped = before.saturating_sub(remaining);
+                                if dropped > 0 {
+                                    record_storage_objects_deleted(STORAGE_TYPE_OPLOG, dropped);
+                                }
+                                Ok(dropped)
                             }
-                            Ok(dropped)
-                        }
-                        .await;
+                            .await;
                         let _ = done.send(result);
                     }
                     OplogJob::CurrentIndex { done } => {
@@ -376,10 +380,25 @@ impl PrimaryOplog {
             shard_epoch,
             max_payload_size,
             fence,
+            indexed_storage: claim_storage,
             stream_session_index,
             auto_commit_listener,
             close: Mutex::new(Some(close)),
         }
+    }
+
+    fn claim_namespace(&self) -> IndexedStorageNamespace {
+        IndexedStorageNamespace::ArchiveWriteClaim {
+            owned_agent_id: self.owned_agent_id.clone(),
+            agent_mode: self.agent_mode,
+        }
+    }
+
+    fn claim_error(&self, action: &str, error: IndexedStorageError) -> OplogError {
+        OplogError::Maintenance(format!(
+            "failed to {action} the archive write claim of {}: {error}",
+            self.owned_agent_id
+        ))
     }
 
     /// Sends a job to the actor and waits for its reply.
@@ -494,14 +513,125 @@ impl Oplog for PrimaryOplog {
     }
 
     async fn drop_prefix(&self, last_dropped_id: OplogIndex) -> u64 {
-        self.try_drop_prefix(last_dropped_id)
-            .await
-            .unwrap_or_else(|error| panic!("{error}"))
+        match self.try_drop_prefix(last_dropped_id).await {
+            Ok(dropped) => dropped,
+            Err(OplogError::Fenced(_)) => 0,
+            Err(error) => panic!("{error}"),
+        }
     }
 
-    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, String> {
+    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
         self.run_job(|done| OplogJob::DropPrefix {
             last_dropped_id,
+            claim: None,
+            done,
+        })
+        .await
+    }
+
+    async fn acquire_archive_claim(&self) -> Result<Option<ArchiveClaim>, OplogError> {
+        let Some(shard_epoch) = self.shard_epoch else {
+            return Ok(None);
+        };
+        refuse_if_fenced(self.fence.get())?;
+        let namespace = self.claim_namespace();
+        let observed = self
+            .indexed_storage
+            .read(
+                "oplog",
+                "archive_claim",
+                "claim",
+                namespace.clone(),
+                &self.key,
+                0,
+                0,
+            )
+            .await
+            .map_err(|error| self.claim_error("read", error))?
+            .into_iter()
+            .next()
+            .map(|(_, claim)| claim);
+        let claim = ArchiveClaim::fresh();
+        match self
+            .indexed_storage
+            .compare_and_swap_archive_claim(
+                namespace,
+                &self.key,
+                observed.as_deref(),
+                Some(claim.bytes()),
+                Some(shard_epoch),
+            )
+            .await
+        {
+            Ok(true) => Ok(Some(claim)),
+            Ok(false) => Err(OplogError::Maintenance(format!(
+                "another archive transfer of {} changed its archive write claim",
+                self.owned_agent_id
+            ))),
+            Err(error @ IndexedStorageError::Fenced { .. }) => {
+                let fence = OplogFence::refused(self.owned_agent_id.agent_id(), error);
+                let _ = self.fence.set(fence.clone());
+                Err(OplogError::Fenced(fence))
+            }
+            Err(error) => Err(self.claim_error("take", error)),
+        }
+    }
+
+    async fn release_archive_claim(&self, claim: &ArchiveClaim) {
+        if let Err(error) = self
+            .indexed_storage
+            .compare_and_swap_archive_claim(
+                self.claim_namespace(),
+                &self.key,
+                Some(claim.bytes()),
+                None,
+                self.shard_epoch,
+            )
+            .await
+        {
+            warn!(
+                agent_id = %self.owned_agent_id,
+                error = %error,
+                "Failed to release the archive write claim; the next transfer takes it over"
+            );
+        }
+    }
+
+    async fn release_rows(&self) -> Result<(), OplogError> {
+        let Some(shard_epoch) = self.shard_epoch else {
+            return Err(OplogError::Maintenance(format!(
+                "cannot release the oplog rows of {} without an owning epoch",
+                self.owned_agent_id
+            )));
+        };
+        refuse_if_fenced(self.fence.get())?;
+        let namespace = PrimaryOplogService::namespace(&self.owned_agent_id, self.agent_mode);
+        match self
+            .indexed_storage
+            .delete_with_epoch("oplog", "release", namespace, &self.key, Some(shard_epoch))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error @ IndexedStorageError::Fenced { .. }) => {
+                let fence = OplogFence::refused(self.owned_agent_id.agent_id(), error);
+                let _ = self.fence.set(fence.clone());
+                Err(OplogError::Fenced(fence))
+            }
+            Err(error) => Err(OplogError::Maintenance(format!(
+                "failed to release the oplog rows of {}: {error}",
+                self.owned_agent_id
+            ))),
+        }
+    }
+
+    async fn try_drop_prefix_claimed(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        self.run_job(|done| OplogJob::DropPrefix {
+            last_dropped_id,
+            claim: Some(claim.clone()),
             done,
         })
         .await

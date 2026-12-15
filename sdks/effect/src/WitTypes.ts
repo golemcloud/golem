@@ -320,9 +320,10 @@ export const witQuotaTokenAnnotationKey = WIT_QUOTA_TOKEN_ANNOTATION_KEY
 
 /**
  * Annotation key marking a schema as a `PrincipalRef` carried as ordinary structured data (the
- * named record `principal-ref { issuer, subject }`). Schemas carrying this annotation are compiled
- * by the codec to that record and their values round-trip a `PrincipalRef` to/from the
- * corresponding `SchemaValue`.
+ * named record `principal-ref { issuer, subject }`). The codec compiles a schema carrying this
+ * annotation to that record and converts its encoded `{ issuer, subject }` value to and from the
+ * corresponding `SchemaValue`; {@link InvocationContext.PrincipalRefSchema} converts that record
+ * to and from a `PrincipalRef`.
  *
  * Unlike the numeric / typed-array hints there is no payload: the presence of the key alone
  * selects the shape. See {@link InvocationContext.PrincipalRefSchema}.
@@ -589,7 +590,16 @@ export const PolymorphicPermissionCard = native(
   { tag: "permission-card", spec: { polymorphic: true } },
 )
 
-/** Agent stream capability schema. @since 1.6.0 @category schemas */
+/**
+ * Agent stream capability schema for typed local programs and received wire endpoints.
+ *
+ * Raw Effect Schema decoding only checks the opaque Stream carrier. It cannot verify a
+ * producer's element, error, or service channels. Use the WIT codec at untrusted boundaries;
+ * it validates items lazily, captures producer services, and normalizes stream failures.
+ *
+ * @since 1.6.0
+ * @category schemas
+ */
 export const AgentStream = <S extends Schema.Top>(
   element: S,
 ): Schema.declareConstructor<
@@ -602,7 +612,10 @@ export const AgentStream = <S extends Schema.Top>(
     [element],
     () => (u, ast) =>
       Stream.isStream(u)
-        ? Effect.succeed(u as Stream.Stream<S["Type"], StreamError>)
+        ? // The opaque carrier preserves typed local streams and affine received endpoint identity.
+          // Channel validation and context capture belong to the WIT codec, not this predicate.
+          // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion
+          Effect.succeed(u as Stream.Stream<S["Type"], StreamError>)
         : Effect.fail(new SchemaIssue.InvalidType(ast, Option.some(u))),
   ).pipe(
     Schema.annotate({ [witSchemaNodeAnnotationKey]: { tag: "stream", elementSchema: element } }),

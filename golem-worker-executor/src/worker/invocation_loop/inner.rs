@@ -340,7 +340,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 .store
                 .lock()
                 .await
-                .data()
+                .exclusive_ref()?
                 .durable_ctx()
                 .tail_work_tracker()
                 .active_count()
@@ -365,7 +365,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 .store
                 .lock()
                 .await
-                .data()
+                .exclusive_ref()?
                 .durable_ctx()
                 .is_interrupting();
         if self.busy.admission_waits() || interrupting {
@@ -440,10 +440,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             .store
             .lock()
             .await
-            .data()
-            .durable_ctx()
-            .tail_work_tracker()
-            .active_count();
+            .with_data(|ctx| ctx.durable_ctx().tail_work_tracker().active_count());
         if active != 0 {
             error!(
                 "Worker entering idle with {active} active store-spawned task(s); \
@@ -580,12 +577,11 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             .await
             .invocations_since_snapshot;
         let start = async {
-            let mut store = self.store.lock().await;
+            let mut runtime = self.store.lock().await;
             let mut invocation = Invocation {
                 owned_agent_id: self.owned_agent_id.clone(),
                 parent: self.parent.clone(),
-                instance: self.instance,
-                store: store.deref_mut(),
+                store: &mut runtime,
                 filesystem: self.filesystem,
                 filesystem_snapshot_slot: self.filesystem_snapshot_slot,
                 uses_streams: false,
@@ -608,7 +604,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             return CommandOutcome::Continue;
         };
         if start_in != StartIn::Serial && self.busy.is_empty() {
-            self.store.lock().await.data().set_suspended();
+            self.store.lock().await.with_data(|ctx| ctx.set_suspended());
         }
         let completed = self
             .parent
@@ -675,25 +671,39 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         &mut self,
         message: QueuedWorkerInvocation,
     ) -> CommandOutcome {
-        let snapshot = matches!(message, QueuedWorkerInvocation::SaveSnapshot);
-        let mut store = self.store.lock().await;
-        let store = store.deref_mut();
-
-        let mut invocation = Invocation {
-            owned_agent_id: self.owned_agent_id.clone(),
-            parent: self.parent.clone(),
-            instance: self.instance,
-            store,
-            filesystem: self.filesystem,
-            filesystem_snapshot_slot: self.filesystem_snapshot_slot,
-            uses_streams: false,
-        };
-        if !snapshot {
-            return invocation.process(message).await;
+        let mut runtime = self.store.lock().await;
+        match message {
+            QueuedWorkerInvocation::GetWalletCards { sender } => {
+                let wallet =
+                    or_return!(runtime.exclusive(), |error| infrastructure_failure_outcome(
+                        self.parent.retired_for_lost_shard(),
+                        &error,
+                        || self.parent.next_infrastructure_recovery_delay(),
+                    ))
+                    .durable_ctx_mut()
+                    .active_agent_wallet_cards_snapshot()
+                    .await;
+                let _ = sender.send(wallet);
+            }
+            QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender } => {
+                let _ = sender.send(Ok(()));
+            }
+            QueuedWorkerInvocation::SaveSnapshot => {
+                let mut invocation = Invocation {
+                    owned_agent_id: self.owned_agent_id.clone(),
+                    parent: self.parent.clone(),
+                    store: &mut runtime,
+                    filesystem: self.filesystem,
+                    filesystem_snapshot_slot: self.filesystem_snapshot_slot,
+                    uses_streams: false,
+                };
+                let (outcome, ended) =
+                    with_end(invocation.take_guest_snapshot(), Timestamp::now_utc).await;
+                *self.last_periodic_attempt = Some(ended);
+                return outcome;
+            }
         }
-        let (outcome, ended) = with_end(invocation.process(message), Timestamp::now_utc).await;
-        *self.last_periodic_attempt = Some(ended);
-        outcome
+        CommandOutcome::Continue
     }
 
     /// Performs an interrupt request

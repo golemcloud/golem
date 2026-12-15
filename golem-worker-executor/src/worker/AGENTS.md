@@ -167,7 +167,11 @@ succeeds without writing.
 
 A never-live agent (`AgentStatusRecord::never_live`) starts only for a pending update and never
 publishes Live. Do not add a start, wake or recovery path that skips `may_start()` or
-`Worker::stop_marked_unless_update_pending`. A never-live agent executes a durable call only if
+`Worker::stop_marked_unless_update_pending`. No management read starts a never-live agent, also
+while an update is pending: a file read and a listing read the filesystem snapshot that
+`filesystem_snapshot_of_start` selects (`grpc/filesystem.rs::without_start`), and
+`get_existing_running` refuses wallet reads and `Live` file reads and listings with
+`AgentNeverLive` before `start_if_needed`. A never-live agent executes a durable call only if
 its function type is `ReadLocal` and it is not `Custom` (`durable_host/never_live/mod.rs::admits`);
 give a new function `ReadLocal` only if it writes nothing and reaches no peer. Every new guest import or host-side effect that has no durable call is
 either a native peer boundary, which calls `refuse_native_peer_effect` before the native call,

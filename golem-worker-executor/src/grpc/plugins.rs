@@ -32,7 +32,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        extract_caller(&request.caller)?;
+        let requester = extract_caller(&request.caller)?;
 
         let plugin_priority: PluginPriority = PluginPriority(request.plugin_priority);
 
@@ -43,6 +43,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             request
                 .expected_fingerprint
                 .map(|fingerprint| golem_common::model::AgentFingerprint(fingerprint.into())),
+            requester,
         )
         .await
     }
@@ -56,7 +57,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        extract_caller(&request.caller)?;
+        let requester = extract_caller(&request.caller)?;
 
         let plugin_priority = PluginPriority(request.plugin_priority);
 
@@ -67,6 +68,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             request
                 .expected_fingerprint
                 .map(|fingerprint| golem_common::model::AgentFingerprint(fingerprint.into())),
+            requester,
         )
         .await
     }

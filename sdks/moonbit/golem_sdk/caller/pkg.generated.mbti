@@ -7,6 +7,7 @@ import {
   "golemcloud/golem_sdk/schema",
   "golemcloud/golem_sdk/schema_model",
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
@@ -82,7 +83,7 @@ pub(all) enum PrincipalKind {
 }
 pub fn PrincipalKind::to_string(Self) -> String
 
-#derive(Eq, Hash, @debug.Debug)
+#derive(Eq, Hash, @debug.Debug, @json.FromJson, @json.ToJson)
 pub(all) struct PrincipalRef {
   issuer : String
   subject : String

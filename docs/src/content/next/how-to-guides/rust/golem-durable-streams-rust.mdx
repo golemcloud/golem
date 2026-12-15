@@ -45,6 +45,7 @@ The route family is:
 ```
 
 Create or ensure the session before using slots when method arguments are not all in path/query.
+A `<session>` ID is a canonical lowercase UUID; a creating PUT with any other ID returns 400.
 Input slots accept POST only when external writes are enabled. Output slots are read-only.
 
 ## HTTP Reads and Writes

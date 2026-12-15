@@ -370,6 +370,8 @@ pub struct StreamHandleReadResult {
     pub head_offset: Option<StreamOffset>,
     pub closed: bool,
     pub cancelled: bool,
+    /// The recorded terminal once the stream is closed.
+    pub terminal: Option<StreamTerminal>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -484,6 +486,7 @@ pub enum SessionError {
     /// The oplog of the agent does not read. It keeps its type, so the agent fails with it.
     Unreadable(UnreadableOplog),
     IncompleteOutput(StreamId),
+    RecoveryRequired,
     Failed(String),
 }
 
@@ -506,7 +509,7 @@ impl SessionError {
         match self {
             Self::Fenced(fence) => WorkerExecutorError::from(OplogError::Fenced(fence)),
             Self::Unreadable(unreadable) => WorkerExecutorError::from(unreadable),
-            error @ Self::IncompleteOutput(_) => {
+            error @ (Self::IncompleteOutput(_) | Self::RecoveryRequired) => {
                 WorkerExecutorError::recovery_required(error.to_string())
             }
             Self::Failed(text) => otherwise(text),
@@ -522,7 +525,7 @@ impl SessionError {
             Self::Unreadable(unreadable) => {
                 anyhow::Error::from(WorkerExecutorError::from(unreadable))
             }
-            error @ Self::IncompleteOutput(_) => {
+            error @ (Self::IncompleteOutput(_) | Self::RecoveryRequired) => {
                 anyhow::Error::from(WorkerExecutorError::recovery_required(error.to_string()))
             }
             Self::Failed(text) => anyhow::Error::msg(text),
@@ -548,6 +551,7 @@ impl From<SessionError> for StreamStoreError {
             SessionError::Fenced(fence) => Self::Fenced(fence),
             SessionError::Unreadable(unreadable) => Self::Unreadable(unreadable),
             error @ SessionError::IncompleteOutput(_) => Self::Oplog(error.to_string()),
+            SessionError::RecoveryRequired => Self::RecoveryRequired,
             SessionError::Failed(text) => Self::Oplog(text),
         }
     }
@@ -558,6 +562,7 @@ impl From<StreamStoreError> for SessionError {
         match error {
             StreamStoreError::Fenced(fence) => Self::Fenced(fence),
             StreamStoreError::Unreadable(unreadable) => Self::Unreadable(unreadable),
+            StreamStoreError::RecoveryRequired => Self::RecoveryRequired,
             error => Self::Failed(error.to_string()),
         }
     }
@@ -613,6 +618,7 @@ impl std::fmt::Display for SessionError {
                 formatter,
                 "schema output {stream_id} stopped before its terminal became durable"
             ),
+            Self::RecoveryRequired => formatter.write_str("durable stream recovery required"),
             Self::Failed(text) => formatter.write_str(text),
         }
     }

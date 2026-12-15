@@ -213,6 +213,23 @@ pub(crate) struct AgentOpenRequest {
 }
 
 impl AgentOpenRequest {
+    pub fn permissions(
+        self,
+        path: CanonicalGuestPath,
+    ) -> Vec<(FilesystemVerb, CanonicalGuestPath)> {
+        let mut permissions = Vec::new();
+        if self.read {
+            permissions.push((FilesystemVerb::Read, path.clone()));
+        }
+        if self.write || self.create || self.truncate {
+            permissions.push((FilesystemVerb::Write, path.clone()));
+        }
+        if self.directory {
+            permissions.push((FilesystemVerb::List, path));
+        }
+        permissions
+    }
+
     fn access(self, kind: ObjectKind) -> AccessMode {
         let write = if kind == ObjectKind::Directory {
             self.mutate_directory
@@ -464,10 +481,9 @@ pub(crate) async fn route_agent_open(
         AgentOpenDecision::ObserveAttributes => {
             let attributes = observe_filesystem_operation(
                 &mut interrupt,
-                run_agent_filesystem_call(agent_filesystem::attributes(
-                    generation_handle,
-                    Target::Path(&target, request.follow()),
-                )),
+                generation_handle.call_when_ready(|handle| {
+                    agent_filesystem::attributes(handle, Target::Path(&target, request.follow()))
+                }),
             )
             .await
             .map_err(AgentOpenRouteError::Interrupted)?
@@ -478,7 +494,8 @@ pub(crate) async fn route_agent_open(
 
     observe_filesystem_operation(
         interrupt,
-        run_agent_filesystem_call(agent_filesystem::open(generation_handle, target, options)),
+        generation_handle
+            .call_when_ready(|handle| agent_filesystem::open(handle, target.clone(), options)),
     )
     .await
     .map_err(AgentOpenRouteError::Interrupted)?

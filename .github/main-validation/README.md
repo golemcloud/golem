@@ -256,7 +256,9 @@ fail after compilation. These distinguish alternate dependency-feature builds
 from build-script and linking costs. They do not establish warm reuse by themselves.
 
 `Makefile.sdk-validation.toml` contains the existing Scala, TypeScript, Effect,
-MoonBit, Rust, Go and inexpensive skill-harness commands. The source-level mapping
+MoonBit, Rust, Go, inexpensive skill-harness and PR dashboard commands. The PR
+dashboard (`pr-dashboard/`) runs its format, lint, typecheck, unit tests and build
+in the language lane. The source-level mapping
 covers the current CI groups, schema checks, built-ins, managed XFS, APFS, Docker,
 and heavy Bash checks. Fixtures explicitly include Rust benchmarks and the
 distinct update-v3/update-v4 check. `builtin-bash-oracle-drift.yaml` remains a
