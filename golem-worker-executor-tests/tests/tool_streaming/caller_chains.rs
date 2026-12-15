@@ -22,7 +22,7 @@ use super::external_tool_stdio::{
 };
 use super::support::{
     CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, StreamEvidence, extracted_metadata, merge_deployment,
-    set_filesystem_access,
+    reach_awaiting_promise, set_filesystem_access,
 };
 use super::*;
 use async_trait::async_trait;
@@ -43,7 +43,7 @@ use golem_common::model::oplog::{
 use golem_common::model::{AgentId, AgentInvocation, OwnedInvocationId};
 use golem_common::schema::NamedFieldType;
 use golem_service_base::model::auth::AuthCtx;
-use golem_test_framework::dsl::{AgentResult, poll_until};
+use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, WorkerLogEventStream, poll_until};
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
 use golem_worker_executor::worker::target::ResolvedTarget;
@@ -557,6 +557,84 @@ async fn a_command_of_an_agents_shell_is_a_call_of_the_agent(
         output,
         callers::caller_text(&with_immediate(&user, a_principal))
     );
+    Ok(())
+}
+
+/// What one `bash run` call wrote to each stream, and its exit code.
+#[derive(Debug, FromSchema)]
+struct BashOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit_code: u8,
+}
+
+/// Agent A runs `bash`, and `bash` runs tool T, which writes a first piece to stdout and to
+/// stderr and then waits at a gate: A has both pieces while T waits. Once the gate opens, A has
+/// every byte of both streams, unchanged, and the status of T.
+#[test]
+#[timeout("3m")]
+async fn a_command_of_an_agents_shell_streams_its_output_to_the_agent_as_it_writes_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    // The pieces that the `live-gate` mode of T writes before its gate: no newline, one ends
+    // inside a colour escape, and the other in a byte that is not UTF-8.
+    const FIRST_STDOUT: &[u8] = b"\x1b[3";
+    const FIRST_STDERR: &[u8] = b"warn \xff";
+
+    let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
+    let mut checkpoints = PromiseCheckpointServer::start().await?;
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "live-shell");
+    let worker = harness
+        .executor
+        .start_agent_with(
+            &harness.caller_component.id,
+            agent_id.clone(),
+            checkpoints.agent_env("PROVIDER"),
+            Vec::new(),
+        )
+        .await?;
+    let mut output = harness
+        .executor
+        .make_worker_log_event_stream(&worker)
+        .await?;
+    let call = harness.executor.spawn_invoke_and_await(
+        &harness.caller_component,
+        &agent_id,
+        "run_bash_live",
+        data_value!("streaming dual-reconstruct live-gate"),
+    );
+
+    let gate = reach_awaiting_promise(
+        &mut checkpoints,
+        &harness.executor,
+        &worker.agent_id,
+        "bash-live-first",
+    )
+    .await?;
+    // A logs what has arrived after each chunk. The gate stays closed until A has both pieces,
+    // so output held back until T ends never shows this line.
+    output
+        .wait_for_stdout(
+            &format!("bash so far: stdout={FIRST_STDOUT:?} stderr={FIRST_STDERR:?}\n"),
+            GATE_TIMEOUT,
+        )
+        .await?;
+    harness
+        .executor
+        .complete_promise_at(&worker, gate.oplog_index)
+        .await?;
+
+    let ran: BashOutput = call.await??.into_typed()?;
+    assert_eq!(ran.stdout, b"\x1b[31mred\x1b[0m \xfe\n");
+    // The stderr of T comes first, then what bash writes about the call: the error's name and
+    // its payload as JSON, where a `u64` is a string.
+    assert_eq!(ran.stderr, b"warn \xff\ntool error: declared: \"0\"\n");
+    assert_eq!(ran.exit_code, 7, "the status of the error that T declares");
     Ok(())
 }
 

@@ -2966,6 +2966,18 @@ impl Streaming for StreamingImpl {
                 output_closed: false,
             });
         }
+        if mode == "live-gate" {
+            // A first piece on each stream, with no newline: one ends inside a colour escape, the
+            // other in a byte that is not UTF-8. The rest follows once the gate opens.
+            stdout.write(b"\x1b[3".to_vec()).await.unwrap();
+            diagnostics.write(b"warn \xff".to_vec()).await.unwrap();
+            wait_at_promise_checkpoint("bash-live-first").await;
+            stdout.write(b"1mred\x1b[0m \xfe\n".to_vec()).await.unwrap();
+            diagnostics.write(b"\n".to_vec()).await.unwrap();
+            stdout.finish().await.unwrap();
+            diagnostics.finish().await.unwrap();
+            return Err(StreamingError::Declared { bytes_read: 0 });
+        }
         announce_middleware_probe_effect(&format!("dual-reconstruct-{mode}")).await;
         match mode.as_str() {
             "before-either-output" => {}
