@@ -727,6 +727,35 @@ fn number_calls(items: &mut [DiffEntry], calls: &mut CallNumbers, first: u64) {
     }
 }
 
+/// The parser of `--cursor`. Its error does not repeat the cursor, as clap does for a value that
+/// it refuses: a cursor is long and names where the frames of a request body lie.
+#[derive(Clone)]
+pub struct DiffCursorParser;
+
+impl clap::builder::TypedValueParser for DiffCursorParser {
+    type Value = Box<DiffCursor>;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        _arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        value
+            .to_str()
+            .ok_or_else(|| DiffCursor::from_str("").unwrap_err())
+            .and_then(DiffCursor::from_str)
+            .map(Box::new)
+            .map_err(|error| {
+                clap::Error::raw(
+                    clap::error::ErrorKind::ValueValidation,
+                    format!("{error}\n"),
+                )
+                .with_cmd(cmd)
+            })
+    }
+}
+
 impl Display for DiffCursor {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let operand = |position: &OperandPosition| match position {

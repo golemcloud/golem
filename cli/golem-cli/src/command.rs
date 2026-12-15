@@ -2095,7 +2095,7 @@ pub mod worker {
             align: DiffAlignment,
             /// The `cursor` of the previous page: reads the page after it. Pass it back
             /// unchanged, with the same agents and the same `--align`.
-            #[arg(long, value_parser = |value: &str| value.parse::<DiffCursor>().map(Box::new))]
+            #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
             cursor: Option<Box<DiffCursor>>,
         },
         /// DESTRUCTIVE: Rewrites the agent's oplog by undoing recent operations. Reverted entries are lost. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
@@ -2997,7 +2997,7 @@ pub mod invocation {
             align: DiffAlignment,
             /// The `cursor` of the previous page: reads the page after it. Pass it back
             /// unchanged, with the same invocations and the same `--align`.
-            #[arg(long, value_parser = |value: &str| value.parse::<DiffCursor>().map(Box::new))]
+            #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
             cursor: Option<Box<DiffCursor>>,
         },
     }
@@ -3839,6 +3839,22 @@ mod test {
         };
         assert_eq!(derive_rule.len(), 2);
         assert_eq!(rust_dependency.len(), 2);
+    }
+
+    /// A cursor that is not valid is refused without its text: a cursor is long and names where
+    /// the frames of a request body lie.
+    #[test]
+    fn a_diff_cursor_that_is_not_valid_is_refused_without_its_text() {
+        let given = "NOT_A_DIFF_CURSOR_GIVEN";
+        for command in ["agent", "invocation"] {
+            let error = GolemCliCommand::try_parse_from([
+                "golem", command, "diff", "a", "b", "--cursor", given,
+            ])
+            .expect_err("the cursor is not valid");
+            let text = error.to_string();
+            assert!(text.contains("Invalid diff cursor"), "{command}: {text}");
+            assert!(!text.contains(given), "{command}: {text}");
+        }
     }
 
     #[test]
