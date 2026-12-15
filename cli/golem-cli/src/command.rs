@@ -2085,7 +2085,10 @@ pub mod worker {
         /// more to find the end of an open call, and up to 32 single entries again for the
         /// request body of an open HTTP `send`, so a page with a cursor can have no pairs while
         /// the common part goes on or a call stays open. The first page also reads the `Create`
-        /// entry of each agent.
+        /// entry of each agent. A page reads the start of an item by its index when it has no
+        /// cursor there, and the server scans the oplog for its component revision within one
+        /// scan budget for each agent on each page. When the budget ends first, the page is
+        /// `incomplete`, and its cursor continues the scan.
         #[command(after_help = crate::command_examples::AGENT_DIFF)]
         Diff {
             #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
@@ -2987,8 +2990,12 @@ pub mod invocation {
         /// Until it finds the first entry of an invocation, a page also searches the oplog of its
         /// agent for the invocation ID: at most twice on the first page, and once on a later page.
         /// A page also reads, one entry at a time, each owner of a call that is not on its oplog
-        /// page, up to the start of the invocation. The first page also reads the `Create` entry
-        /// of each agent.
+        /// page, up to the start of the invocation, and the start of an invocation that the
+        /// search finds at the end of the oplog. The server scans the oplog for the component
+        /// revision of each such entry within one scan budget for each agent on each page. When
+        /// the budget ends first, the page is `incomplete`: it ends before the first item whose
+        /// owner it did not find, and its cursor continues the scan. The first page also reads
+        /// the `Create` entry of each agent.
         #[command(after_help = crate::command_examples::INVOCATION_DIFF)]
         Diff {
             /// The first invocation ID, `<agent ID>.<UUID>`. Both are resolved in the current

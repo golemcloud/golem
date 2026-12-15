@@ -30,9 +30,14 @@ pub struct DiffPageView {
     /// an item.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_compared: Vec<NotCompared>,
-    /// The cursor of the next page, when an operand has items after this page.
+    /// The cursor of the next page, when an operand has items after this page or the page is
+    /// incomplete.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// The scan budget of the page ended before the page found where an operand starts or the
+    /// invocation of each of its items. The cursor continues the scan where it stopped.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 impl From<DiffPage> for DiffPageView {
@@ -43,6 +48,7 @@ impl From<DiffPage> for DiffPageView {
             pairs: page.pairs,
             not_compared: page.not_compared,
             cursor: page.cursor.map(|cursor| cursor.to_string()),
+            incomplete: page.incomplete,
         }
     }
 }
@@ -88,6 +94,14 @@ impl DiffPageView {
                  that the oplog does not show complete, or the call of an entry whose call it no \
                  longer numbers, so the common part does not cover it."
             ));
+        }
+        if self.incomplete {
+            text.push(String::new());
+            text.push(
+                "The scan budget ended before the page found where an operand starts or the \
+                 invocation of each of its items; the next page continues the scan."
+                    .to_string(),
+            );
         }
         if let Some(cursor) = &self.cursor {
             text.push(String::new());

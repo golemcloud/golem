@@ -3324,9 +3324,21 @@ async fn an_invocation_at_the_end_of_the_oplog_starts_within_the_scan_budget() {
             page.scanned
         );
     }
-    assert!(pages.iter().any(|page| page.page.incomplete));
     assert_eq!(oplogs.scanned, 2 * 20);
     assert_eq!(oplogs.from_reads, 0, "reads from an index");
+    // The output of an incomplete page says that it is incomplete.
+    let incomplete = pages
+        .iter()
+        .find(|page| page.page.incomplete)
+        .expect("a page stops at the scan budget");
+    let view = crate::model::oplog_diff::DiffPageView::from(incomplete.page.clone());
+    assert_eq!(serde_json::to_value(&view).unwrap()["incomplete"], true);
+    let text = view.text();
+    assert!(
+        text.iter()
+            .any(|line| line.starts_with("The scan budget ended")),
+        "{text:?}"
+    );
 }
 
 /// Every page reads both operands, also an operand whose items the diff aligned already: a

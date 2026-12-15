@@ -7327,16 +7327,20 @@ fn arb_diff_page() -> BoxedStrategy<crate::model::oplog_diff::DiffPageView> {
         proptest::collection::vec(pair, 0..4),
         proptest::collection::vec(not_compared, 0..3),
         proptest::option::of(arb_small_string()),
+        any::<bool>(),
     )
-        .prop_map(|(alignment, common, pairs, not_compared, cursor)| {
-            crate::model::oplog_diff::DiffPageView {
-                alignment,
-                common,
-                pairs,
-                not_compared,
-                cursor,
-            }
-        })
+        .prop_map(
+            |(alignment, common, pairs, not_compared, cursor, incomplete)| {
+                crate::model::oplog_diff::DiffPageView {
+                    alignment,
+                    common,
+                    pairs,
+                    not_compared,
+                    cursor,
+                    incomplete,
+                }
+            },
+        )
         .boxed()
 }
 
