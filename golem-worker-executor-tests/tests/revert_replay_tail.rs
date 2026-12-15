@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use crate::Tracing;
-use golem_common::model::agent::{ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget};
+use golem_common::model::agent::{
+    ParsedAgentKey, RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget,
+};
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::payload::{
@@ -137,6 +139,23 @@ async fn revert_last_invocations_hides_target_existence(
         let PublicOplogEntry::Start(parameters) = &start.entry else {
             unreachable!();
         };
+        assert_eq!(
+            HostRequestGolemApiRevertAgent::from_value(
+                parameters
+                    .request
+                    .as_ref()
+                    .expect("recorded request")
+                    .value(),
+            )?,
+            HostRequestGolemApiRevertAgent {
+                agent_id: target_id.agent_id,
+                target: RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
+                    number_of_invocations: 4,
+                }),
+                resolved_revert: None,
+            },
+            "the recorded request must not describe the history of {state}"
+        );
         assert_eq!(
             parameters.denial.as_deref(),
             Some("agent operation permission denied"),
@@ -275,8 +294,10 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
     let request = HostRequestGolemApiRevertAgent::from_value(
         start.request.as_ref().expect("recorded request").value(),
     )?;
-    let resolved = request.resolved_revert.expect("resolved target");
-    assert_eq!(resolved.last_oplog_index, retained);
+    assert_eq!(
+        request.resolved_revert, None,
+        "a denied request must not record the resolved cut"
+    );
     assert_eq!(
         start.denial.as_deref(),
         Some("agent operation permission denied")
@@ -324,7 +345,13 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
         let request = HostRequestGolemApiRevertAgent::from_value(
             start.request.as_ref().expect("recorded request").value(),
         )?;
-        assert_eq!(request.resolved_revert.unwrap().last_oplog_index, retained);
+        assert_eq!(
+            request
+                .resolved_revert
+                .map(|resolved| resolved.last_oplog_index),
+            allowed.then_some(retained),
+            "only an admitted request records the resolved cut"
+        );
         let target_after = settled_oplog(&executor, &target_id).await?;
         if allowed {
             assert_eq!(

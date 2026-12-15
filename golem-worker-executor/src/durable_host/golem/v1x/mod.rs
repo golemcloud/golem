@@ -836,7 +836,12 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                     let request = HostRequestGolemApiRevertAgent {
                         agent_id,
                         target: target.clone(),
-                        resolved_revert: resolved_revert.clone(),
+                        // The cut describes the target's history, so a denied request omits it.
+                        resolved_revert: if denied {
+                            None
+                        } else {
+                            resolved_revert.clone()
+                        },
                     };
                     if let Some(denial) = agent_operation_denial(denied) {
                         break 'result begun.start_live_denied(self, request, denial).await?;
