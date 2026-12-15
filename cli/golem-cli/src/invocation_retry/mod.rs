@@ -29,9 +29,15 @@ use golem_client::model::{
 use golem_common::model::agent::{AgentTypeName, PublicMethodInput};
 use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry, PublicOplogPageEntry};
 use golem_common::model::{AgentId, IdempotencyKey, InvocationId, OwnedInvocationId};
-use golem_common::schema::{ExternalSchemaValue, FromSchema, SchemaValue, TypedSchemaValue};
+use golem_common::schema::{
+    ExternalSchemaValue, FromSchema, HostManagedKind, ResultValuePayload, SchemaValue,
+    TypedSchemaValue,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
 
 /// Why the CLI does not retry an invocation. Each one stops the retry before it sends anything.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -56,6 +62,25 @@ pub enum RetryError {
         invocation_id: String,
         reason: String,
     },
+    #[error(
+        "the request of invocation {invocation_id} carried permission cards, which its record does not keep, so a retry cannot send them again"
+    )]
+    NeedsCards { invocation_id: String },
+    #[error(
+        "the request of invocation {invocation_id} carried secrets or quota tokens, which its record does not keep, so a retry cannot send them again"
+    )]
+    NeedsHostValues { invocation_id: String },
+    #[error(
+        "the request of invocation {invocation_id} has stream inputs, whose content is not part of its record, so a retry cannot send them again"
+    )]
+    NeedsStreamInput { invocation_id: String },
+    #[error(
+        "the idempotency key {idempotency_key} is the key of invocation {invocation_id}, so it would return the original; retry with another key"
+    )]
+    ReusesOriginalKey {
+        invocation_id: String,
+        idempotency_key: String,
+    },
 }
 
 impl RetryError {
@@ -67,6 +92,10 @@ impl RetryError {
             RetryError::NotFinished { .. } => "retry-not-finished",
             RetryError::NotStarted { .. } => "retry-not-started",
             RetryError::RequestUnavailable { .. } => "retry-request-unavailable",
+            RetryError::NeedsCards { .. } => "retry-needs-cards",
+            RetryError::NeedsHostValues { .. } => "retry-needs-host-values",
+            RetryError::NeedsStreamInput { .. } => "retry-needs-stream-input",
+            RetryError::ReusesOriginalKey { .. } => "retry-reuses-original-key",
         }
     }
 }
@@ -146,15 +175,21 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
         let recorded = self
             .recorded_request(agent_id, &incarnation, original)
             .await?;
+        let invocation_id = original.to_string();
         let request = retry_request(&recorded).map_err(|reason| match reason {
             Unretryable::Constructor => RetryError::Constructor,
             Unretryable::Request(reason) => RetryError::RequestUnavailable {
-                invocation_id: original.to_string(),
+                invocation_id,
                 reason,
             },
+            Unretryable::Cards => RetryError::NeedsCards { invocation_id },
+            Unretryable::HostValues => RetryError::NeedsHostValues { invocation_id },
+            Unretryable::StreamInput => RetryError::NeedsStreamInput { invocation_id },
         })?;
         match request {
             RetryRequest::Method { method, parameters } => {
+                self.refuse_original_key(original, agent_id, &method, idempotency_key)
+                    .await?;
                 self.retry_method(
                     original,
                     agent_id,
@@ -218,6 +253,44 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
             idempotency_key: idempotency_key.value.clone(),
             result,
         })
+    }
+
+    /// Refuses a key that names the original among the caller's invocations of the operation: the
+    /// invoke would return the original instead of making a new invocation.
+    async fn refuse_original_key(
+        &self,
+        original: &OwnedInvocationId,
+        agent_id: &AgentId,
+        method: &str,
+        idempotency_key: &IdempotencyKey,
+    ) -> anyhow::Result<()> {
+        let original_id = original.to_string();
+        let reused = self
+            .invocations
+            .lookup_invocations(
+                &self.environment_id,
+                Some(&agent_id.0),
+                None,
+                None,
+                Some(method),
+                &idempotency_key.value,
+            )
+            .await
+            .map_service_error_not_found_as_opt()?
+            .is_some_and(|found| {
+                found
+                    .invocations
+                    .iter()
+                    .any(|invocation| invocation.invocation_id == original_id)
+            });
+        if reused {
+            return Err(RetryError::ReusesOriginalKey {
+                invocation_id: original_id,
+                idempotency_key: idempotency_key.value.clone(),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     async fn incarnation(&self, agent_id: &AgentId) -> anyhow::Result<Incarnation> {
@@ -328,6 +401,12 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
 enum Unretryable {
     Constructor,
     Request(String),
+    /// The request carried permission cards, which the record keeps only as placeholders.
+    Cards,
+    /// The request carried secrets or quota tokens, which the record keeps only as placeholders.
+    HostValues,
+    /// The request had stream inputs, whose content the record does not keep.
+    StreamInput,
 }
 
 /// The request that a retry of the recorded invocation sends.
@@ -348,14 +427,124 @@ fn retry_request(recorded: &PublicAgentInvocation) -> Result<RetryRequest, Unret
 fn method_parameters(function_input: &TypedSchemaValue) -> Result<SchemaValue, Unretryable> {
     let input = PublicMethodInput::from_value(function_input.value())
         .map_err(|error| Unretryable::Request(error.to_string()))?;
-    match input {
-        PublicMethodInput::Native { value, .. } => Ok(value),
+    let value = match input {
+        PublicMethodInput::Native {
+            value,
+            stream_paths,
+            ..
+        } => {
+            if !stream_paths.is_empty() {
+                return Err(Unretryable::StreamInput);
+            }
+            value
+        }
         PublicMethodInput::PublicJson(raw) => {
             let json: serde_json::Value = serde_json::from_str(&raw)
                 .map_err(|error| Unretryable::Request(error.to_string()))?;
+            if has_stream_reference(&json) {
+                return Err(Unretryable::StreamInput);
+            }
             serde_json::from_value::<ExternalSchemaValue>(json)
                 .map(ExternalSchemaValue::into_inner)
-                .map_err(|error| Unretryable::Request(error.to_string()))
+                .map_err(|error| Unretryable::Request(error.to_string()))?
+        }
+    };
+    check_values(&value)?;
+    Ok(value)
+}
+
+/// Whether public JSON input refers to a stream, as `{"kind": "stream", ...}`.
+fn has_stream_reference(json: &serde_json::Value) -> bool {
+    match json {
+        serde_json::Value::Object(object) => {
+            object.get("kind").and_then(serde_json::Value::as_str) == Some("stream")
+                || object.values().any(has_stream_reference)
+        }
+        serde_json::Value::Array(values) => values.iter().any(has_stream_reference),
+        _ => false,
+    }
+}
+
+/// Refuses a request with values that its record does not keep. The public oplog keeps a
+/// host-managed value as the placeholder string of its kind
+/// (`HostManagedKind::redacted_placeholder`), so a string equal to a placeholder counts as that
+/// value. Cards come first, because a request with cards needs a decision about them in any case.
+fn check_values(value: &SchemaValue) -> Result<(), Unretryable> {
+    let mut found = Found::default();
+    found.visit(value);
+    if found.cards {
+        Err(Unretryable::Cards)
+    } else if found.host_values {
+        Err(Unretryable::HostValues)
+    } else if found.streams {
+        Err(Unretryable::StreamInput)
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Found {
+    cards: bool,
+    host_values: bool,
+    streams: bool,
+}
+
+impl Found {
+    fn kind(&mut self, kind: HostManagedKind) {
+        match kind {
+            HostManagedKind::PermissionCard => self.cards = true,
+            HostManagedKind::Secret | HostManagedKind::QuotaToken => self.host_values = true,
+        }
+    }
+
+    fn visit(&mut self, value: &SchemaValue) {
+        if let Some(kind) = HostManagedKind::from_value(value) {
+            self.kind(kind);
+            return;
+        }
+        match value {
+            SchemaValue::String(text) => {
+                for kind in [
+                    HostManagedKind::PermissionCard,
+                    HostManagedKind::Secret,
+                    HostManagedKind::QuotaToken,
+                ] {
+                    if text == kind.redacted_placeholder() {
+                        self.kind(kind);
+                    }
+                }
+            }
+            SchemaValue::Stream(_) => self.streams = true,
+            SchemaValue::Record { fields } => fields.iter().for_each(|field| self.visit(field)),
+            SchemaValue::Tuple { elements }
+            | SchemaValue::List { elements }
+            | SchemaValue::FixedList { elements } => {
+                elements.iter().for_each(|element| self.visit(element))
+            }
+            SchemaValue::Map { entries } => entries.iter().for_each(|(key, value)| {
+                self.visit(key);
+                self.visit(value);
+            }),
+            SchemaValue::Variant(variant) => {
+                if let Some(payload) = &variant.payload {
+                    self.visit(payload);
+                }
+            }
+            SchemaValue::Option { inner } => {
+                if let Some(inner) = inner {
+                    self.visit(inner);
+                }
+            }
+            SchemaValue::Result(
+                ResultValuePayload::Ok { value } | ResultValuePayload::Err { value },
+            ) => {
+                if let Some(value) = value {
+                    self.visit(value);
+                }
+            }
+            SchemaValue::Union(union) => self.visit(&union.body),
+            _ => {}
         }
     }
 }

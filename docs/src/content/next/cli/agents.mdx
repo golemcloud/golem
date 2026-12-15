@@ -403,6 +403,8 @@ The retry needs `invocation : read` on the original and every check of the new r
 
 You cannot retry a pending, scheduled or running invocation, the constructor run of an agent, or a standalone tool invocation.
 
+The record of an invocation does not keep the values of permission cards, secrets, quota tokens and stream inputs. So before it sends anything, the retry refuses a request that carried permission cards (`retry-needs-cards`), secrets or quota tokens (`retry-needs-host-values`), or stream inputs (`retry-needs-stream-input`). It also refuses an idempotency key that names the original (`retry-reuses-original-key`), because the invoke would return the original instead of making a new invocation.
+
 ## Shell access
 
 Use `golem ssh` to run shell commands on an agent. See [Agent Shell Access](/next/cli/ssh) for interactive sessions, scripts, access controls, and recovery after a disconnect.
