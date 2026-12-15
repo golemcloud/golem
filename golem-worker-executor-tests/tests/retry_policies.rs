@@ -32,6 +32,43 @@ inherit_test_dep!(
 inherit_test_dep!(Tracing);
 
 #[test]
+#[timeout("30s")]
+#[tracing::instrument]
+async fn resolved_partially_missing_union_retries_in_guest(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let agent_id = agent_id!("GolemHostApi", "local-retry-parity");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+
+    for (status, expected) in [(None, 2), (Some(503_u16), 3), (Some(404_u16), 2)] {
+        let attempts = executor
+            .invoke_and_await_agent(
+                &component,
+                &agent_id,
+                "retry_resolved_policy",
+                data_value!(status),
+            )
+            .await?
+            .into_typed::<Result<u64, String>>()?
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(attempts, expected, "status: {status:?}");
+    }
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
+#[test]
 #[tracing::instrument]
 async fn set_retry_policy_is_persisted_to_oplog(
     last_unique_id: &LastUniqueId,

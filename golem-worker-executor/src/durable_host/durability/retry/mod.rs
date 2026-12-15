@@ -235,7 +235,7 @@ fn evaluate_named_policy_step_at(
 /// disables retrying altogether.
 ///
 /// We only do this fallback for `InvalidState`; other evaluation errors
-/// (e.g. `PropertyNotFound`, `CoercionFailed`) are real errors and must
+/// (e.g. `CoercionFailed`) are real errors and must
 /// surface as before.
 pub(crate) fn evaluate_named_policy_step_resetting_on_invalid_state(
     named_policy: &NamedRetryPolicy,
@@ -332,22 +332,19 @@ impl InFunctionRetryState {
         let total_attempts = self.retry_count + oplog_retry_count;
 
         let policies = ctx.named_retry_policies().await;
-        let named_policy =
-            match NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
-                &policies, properties,
-            ) {
-                Ok(Some(policy)) => policy,
-                Ok(None) => return AsyncRetryDecision::Exhausted,
-                Err(error) => {
-                    warn!(
-                        function = function_label,
-                        total_attempts,
-                        ?error,
-                        "Failed resolving semantic retry policy"
-                    );
-                    return AsyncRetryDecision::Exhausted;
-                }
-            };
+        let named_policy = match NamedRetryPolicy::resolve(&policies, properties) {
+            Ok(Some(policy)) => policy,
+            Ok(None) => return AsyncRetryDecision::Exhausted,
+            Err(error) => {
+                warn!(
+                    function = function_label,
+                    total_attempts,
+                    ?error,
+                    "Failed resolving semantic retry policy"
+                );
+                return AsyncRetryDecision::Exhausted;
+            }
+        };
 
         self.apply_policy_step(
             ctx,
@@ -461,28 +458,24 @@ pub(crate) async fn try_trigger_host_trap_retry(
     // one match for every property set; there is no legacy `RetryConfig`
     // path any more.
     let policies = ctx.named_retry_policies().await;
-    let named_policy =
-        match NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
-            &policies,
-            &properties,
-        ) {
-            Ok(Some(named_policy)) => named_policy,
-            Ok(None) => {
-                warn!(
-                    retry_path = "host-trap",
-                    "No named retry policy matched (including the synthesized default); giving up"
-                );
-                return Ok(());
-            }
-            Err(error) => {
-                warn!(
-                    ?error,
-                    retry_path = "host-trap",
-                    "Failed resolving semantic host-trap retry policy; giving up"
-                );
-                return Ok(());
-            }
-        };
+    let named_policy = match NamedRetryPolicy::resolve(&policies, &properties) {
+        Ok(Some(named_policy)) => named_policy,
+        Ok(None) => {
+            warn!(
+                retry_path = "host-trap",
+                "No named retry policy matched (including the synthesized default); giving up"
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            warn!(
+                ?error,
+                retry_path = "host-trap",
+                "Failed resolving semantic host-trap retry policy; giving up"
+            );
+            return Ok(());
+        }
+    };
 
     let current_state = ctx.current_retry_state_for(current_retry_point).await;
     let total_attempts = current_state.as_ref().map(|s| s.retry_count()).unwrap_or(0);
