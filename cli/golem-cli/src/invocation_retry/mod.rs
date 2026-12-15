@@ -618,10 +618,10 @@ fn method_parameters(function_input: &TypedSchemaValue) -> Result<SchemaValue, U
             }
         }
     };
+    check_values(&value)?;
     if streamed {
         return Err(Unretryable::StreamInput);
     }
-    check_values(&value)?;
     Ok(value)
 }
 
@@ -639,8 +639,10 @@ fn has_stream_reference(json: &serde_json::Value) -> bool {
 
 /// Refuses a request with values that its record does not keep. The public oplog keeps a
 /// host-managed value as the placeholder string of its kind
-/// (`HostManagedKind::redacted_placeholder`), so a string equal to a placeholder counts as that
-/// value. Cards come first, because a request with cards needs a decision about them in any case.
+/// (`HostManagedKind::redacted_placeholder`) and rewrites its schema to a string, so the record
+/// cannot tell an ordinary string equal to a placeholder from that value: such a string counts as
+/// the value. Cards come first, also before stream inputs, because a request with cards needs a
+/// decision about them in any case.
 fn check_values(value: &SchemaValue) -> Result<(), Unretryable> {
     let mut found = Found::default();
     found.visit(value);

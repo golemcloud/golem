@@ -3064,7 +3064,9 @@ pub mod invocation {
         ///
         /// Before it sends anything, the retry refuses a request that carried permission cards,
         /// secrets, quota tokens or stream inputs, whose values the record does not keep, and
-        /// an idempotency key that names the original.
+        /// an idempotency key that names the original. The record keeps such a value as a
+        /// placeholder string, so a request with a string argument equal to a placeholder, such
+        /// as `<redacted: secret>`, is refused too.
         ///
         /// The retry of a hosted tool needs `agent : exec` and the tool's `invoke`. The CLI reads
         /// the tool's provisioning from its component in the current deployment, which needs
