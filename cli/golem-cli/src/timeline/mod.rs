@@ -28,11 +28,13 @@ use crate::error::service::{MapServiceError, ServiceError};
 use golem_client::api::WorkerClient;
 use golem_common::base_model::api::error_code;
 use golem_common::model::caller::PublicCaller;
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::public_oplog_entry::StartParams;
 use golem_common::model::oplog::{
     DurableInvocationId, OplogCursor, OplogIndex, OplogRevisionScan, OplogScanAllowance,
-    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogPageEntry,
+    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryRead,
+    PublicOplogPageEntry,
 };
 use golem_common::model::{AgentId, InvocationId, OwnedInvocationId, Timestamp};
 use serde::Serialize;
@@ -182,19 +184,57 @@ pub struct TimelineCursor {
     pub anchors: BTreeMap<OplogIndex, AnchorLink>,
 }
 
+/// The text of `anchors` in a cursor: a comma-separated list of `<index>=<invocation UUID>`,
+/// `<index>=-` for an anchor without an invocation, and `<index>=^<parent index>`, where the
+/// parent index is below the index. No anchors are the empty text.
+pub(crate) fn anchors_to_text(anchors: &BTreeMap<OplogIndex, AnchorLink>) -> String {
+    anchors
+        .iter()
+        .map(|(index, link)| match link {
+            AnchorLink::Invocation(Some(id)) => format!("{index}={}", id.0),
+            AnchorLink::Invocation(None) => format!("{index}=-"),
+            AnchorLink::Parent(parent) => format!("{index}=^{parent}"),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The anchors of the text of [`anchors_to_text`].
+pub(crate) fn anchors_from_text(text: &str) -> Result<BTreeMap<OplogIndex, AnchorLink>, ()> {
+    let index = |text: &str| {
+        text.parse::<u64>()
+            .map(OplogIndex::from_u64)
+            .map_err(|_| ())
+    };
+    (!text.is_empty())
+        .then(|| text.split(',').collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|anchor| {
+            let (at, link) = anchor.split_once('=').ok_or(())?;
+            let at = index(at)?;
+            let link = match link {
+                "-" => AnchorLink::Invocation(None),
+                _ => match link.strip_prefix('^') {
+                    // A parent is always an earlier anchor, so a chain of links ends.
+                    Some(parent) => match index(parent)? {
+                        parent if parent < at => AnchorLink::Parent(parent),
+                        _ => return Err(()),
+                    },
+                    None => {
+                        AnchorLink::Invocation(Some(InvocationId(link.parse().map_err(|_| ())?)))
+                    }
+                },
+            };
+            Ok((at, link))
+        })
+        .collect()
+}
+
 impl Display for TimelineCursor {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let optional = |value: Option<String>| value.unwrap_or_default();
-        let anchors = self
-            .anchors
-            .iter()
-            .map(|(index, link)| match link {
-                AnchorLink::Invocation(Some(id)) => format!("{index}={}", id.0),
-                AnchorLink::Invocation(None) => format!("{index}=-"),
-                AnchorLink::Parent(parent) => format!("{index}=^{parent}"),
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        let anchors = anchors_to_text(&self.anchors);
         write!(
             f,
             "{}.{}.{}.{}.{anchors}",
@@ -224,29 +264,7 @@ impl FromStr for TimelineCursor {
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| "Invalid timeline cursor".to_string())?;
-        let anchors = optional(anchors)
-            .map(|anchors| anchors.split(',').collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|anchor| {
-                let (at, link) = anchor.split_once('=').ok_or_else(|| invalid("anchor"))?;
-                let at = index(at)?;
-                let link = match link {
-                    "-" => AnchorLink::Invocation(None),
-                    _ => match link.strip_prefix('^') {
-                        // A parent is always an earlier anchor, so a chain of links ends.
-                        Some(parent) => match index(parent)? {
-                            parent if parent < at => AnchorLink::Parent(parent),
-                            _ => return Err(invalid("anchor")),
-                        },
-                        None => AnchorLink::Invocation(Some(InvocationId(
-                            link.parse().map_err(|_| invalid("anchor"))?,
-                        ))),
-                    },
-                };
-                Ok((at, link))
-            })
-            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let anchors = anchors_from_text(anchors).map_err(|_| invalid("anchor"))?;
         Ok(Self {
             fingerprint: fingerprint.parse().map_err(|_| invalid("fingerprint"))?,
             page: optional(page).map(str::parse).transpose()?,
@@ -733,6 +751,105 @@ pub(crate) async fn read_entry(
     Ok(Some(read.into_entry().map_err(anyhow::Error::msg)?.entry))
 }
 
+/// What a read of one entry within the scan allowance of a page found.
+pub(crate) enum ScannedEntry {
+    /// The allowance ended before the scan for the component revision of the entry reached it.
+    Spent,
+    /// The entry is below the retained start of the oplog.
+    Expired,
+    /// The entry, and the component revision that decodes it.
+    Found(PublicOplogEntry, ComponentRevision),
+}
+
+/// The scan for the component revisions of the entries of one oplog that one page reads by
+/// index. All these scans share one scan budget: the allowance that the server gives the first
+/// scan. The server charges a read only for its scan, not for the reads around it, so the time
+/// that the first read was granted also bounds the time of all the reads. `point` is where the
+/// scan continues, also on a later page.
+pub(crate) struct EntryScan {
+    pub(crate) point: Option<OplogRevisionScan>,
+    remaining: Option<OplogScanAllowance>,
+    started: Instant,
+    granted_millis: Option<u64>,
+}
+
+impl EntryScan {
+    pub(crate) fn new(point: Option<OplogRevisionScan>) -> Self {
+        Self {
+            point,
+            remaining: None,
+            started: Instant::now(),
+            granted_millis: None,
+        }
+    }
+
+    /// Reads the entry at `index` within what is left of the allowance. `read` makes the read
+    /// with the point to continue the scan from and the allowance that is left, and returns
+    /// `None` for an entry below the retained start.
+    pub(crate) async fn read(
+        &mut self,
+        index: OplogIndex,
+        read: impl AsyncFnOnce(
+            Option<&OplogRevisionScan>,
+            Option<OplogScanAllowance>,
+        ) -> anyhow::Result<Option<PublicOplogEntryRead>>,
+    ) -> anyhow::Result<ScannedEntry> {
+        if let (Some(left), Some(granted)) = (&mut self.remaining, self.granted_millis) {
+            let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            left.millis = left.millis.min(granted.saturating_sub(elapsed));
+        }
+        if self
+            .remaining
+            .is_some_and(|left| left.entries == 0 || left.millis == 0)
+        {
+            return Ok(ScannedEntry::Spent);
+        }
+        // A scan continues only from a point at or before the entry; else it starts again at the
+        // retained start.
+        let resume = self.point.filter(|point| point.next_oplog_index <= index);
+        let Some(read) = read(resume.as_ref(), self.remaining).await? else {
+            return Ok(ScannedEntry::Expired);
+        };
+        self.remaining = Some(read.scan.limit.after(&read.scan));
+        self.granted_millis.get_or_insert(read.scan.limit.millis);
+        self.point = Some(read.revision_scan);
+        Ok(match read.entry {
+            Some(entry) => ScannedEntry::Found(entry.entry, read.revision_scan.component_revision),
+            None => ScannedEntry::Spent,
+        })
+    }
+}
+
+/// Reads the entry of the oplog of the incarnation `fingerprint` of `agent_id` at `index`, with
+/// the scan for its component revision from `resume` within `allowance`: `None` when the entry
+/// is below the retained start of the oplog.
+pub(crate) async fn read_scanned_entry(
+    client: &impl WorkerClient,
+    environment_id: &EnvironmentId,
+    agent_id: &AgentId,
+    index: OplogIndex,
+    fingerprint: &Uuid,
+    resume: Option<&OplogRevisionScan>,
+    allowance: Option<OplogScanAllowance>,
+) -> anyhow::Result<Option<PublicOplogEntryRead>> {
+    retained(
+        client
+            .get_oplog_entry(
+                &environment_id.0,
+                &agent_id.0,
+                index.as_u64(),
+                None,
+                None,
+                Some(fingerprint),
+                resume,
+                allowance.map(|left| left.entries),
+                allowance.map(|left| left.millis),
+            )
+            .await
+            .map_service_error(),
+    )
+}
+
 /// Where a paged read of an oplog starts.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PageStart {
@@ -883,64 +1000,33 @@ pub async fn read_timeline_page(
         |index, attribution, entry| entries.add(index, attribution, entry),
     )
     .await?;
-    let mut revision_scan = cursor.and_then(|cursor| cursor.revision_scan);
-    let mut remaining: Option<OplogScanAllowance> = None;
-    // The server charges a read only for its scan, not for the reads around it, so the time that
-    // the first read was granted also bounds the time of all the anchor reads of the page.
-    let started = Instant::now();
-    let mut granted_millis: Option<u64> = None;
+    let mut scan = EntryScan::new(cursor.and_then(|cursor| cursor.revision_scan));
     entries
         .read_anchors(async |index| {
-            if let (Some(left), Some(granted)) = (&mut remaining, granted_millis) {
-                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                left.millis = left.millis.min(granted.saturating_sub(elapsed));
-            }
-            if remaining.is_some_and(|left| left.entries == 0 || left.millis == 0) {
-                return Ok(None);
-            }
-            // A scan continues only from a point at or before the anchor; else it starts again at
-            // the retained start. The server takes the point in its string form.
-            let resume = revision_scan
-                .filter(|point| point.next_oplog_index <= index)
-                .map(|point| point.to_string());
-            let Some(read) = retained(
-                client
-                    .get_oplog_entry(
-                        &environment_id.0,
-                        &agent_id.0,
-                        index.as_u64(),
-                        None,
-                        None,
-                        Some(&fingerprint),
-                        resume.as_deref(),
-                        remaining.map(|left| left.entries),
-                        remaining.map(|left| left.millis),
-                    )
-                    .await
-                    .map_service_error(),
-            )?
-            else {
-                return Ok(Some(AnchorLink::of(index, None)));
-            };
-            remaining = Some(OplogScanAllowance {
-                entries: read
-                    .scan
-                    .limit
-                    .entries
-                    .saturating_sub(read.scan.charged_entries),
-                millis: read
-                    .scan
-                    .limit
-                    .millis
-                    .saturating_sub(read.scan.charged_millis),
-            });
-            granted_millis.get_or_insert(read.scan.limit.millis);
-            revision_scan = Some(read.revision_scan);
-            Ok(read
-                .entry
-                .map(|entry| AnchorLink::of(index, Some(&entry.entry))))
+            Ok(
+                match scan
+                    .read(index, async |resume, allowance| {
+                        read_scanned_entry(
+                            client,
+                            environment_id,
+                            agent_id,
+                            index,
+                            &fingerprint,
+                            resume,
+                            allowance,
+                        )
+                        .await
+                    })
+                    .await?
+                {
+                    ScannedEntry::Spent => None,
+                    ScannedEntry::Expired => Some(AnchorLink::of(index, None)),
+                    ScannedEntry::Found(entry, _) => Some(AnchorLink::of(index, Some(&entry))),
+                },
+            )
         })
         .await?;
+    let revision_scan = scan.point;
     let (entries, stop) = entries.into_timeline(*agent_id, invocation);
     let incomplete = stop.is_some();
     let cursor = match stop {
