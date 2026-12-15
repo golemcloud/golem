@@ -15461,12 +15461,16 @@ mod tests {
                 .set_metadata_component_revision(ComponentRevision::INITIAL);
             let agent_id = harness.keyed_agent_id();
             let owned = harness.owned(&agent_id);
+            // A backslash separates paths on Windows, where a read refuses a name that holds one.
             let paths = [
                 ("/logs/a\\*b.log", "/logs/a*b.log"),
                 ("/logs/\\*", "/logs/*"),
                 ("/logs/two\\nlines.log", "/logs/two\nlines.log"),
-                ("/logs/back\\\\slash\\x7f", "/logs/back\\slash\u{7f}"),
-            ];
+                ("/logs/control\\x7f", "/logs/control\u{7f}"),
+            ]
+            .into_iter()
+            .chain(cfg!(not(windows)).then_some(("/logs/back\\\\slash", "/logs/back\\slash")))
+            .collect::<Vec<_>>();
             // Each grant names one escaped path, so a wildcard never covers the read.
             let auth_ctx = auth_ctx_with_permissions(
                 paths
@@ -15482,7 +15486,7 @@ mod tests {
                     .collect(),
             );
 
-            for (escaped, _) in paths {
+            for &(escaped, _) in &paths {
                 let path = CanonicalFilePath::from_abs_str(escaped).unwrap();
                 harness
                     .worker_service
@@ -15605,14 +15609,18 @@ mod tests {
             };
 
             // A bare asterisk, an escape that escape_file_path does not give, a name that is not
-            // UTF-8, and a raw path that a read refuses.
+            // UTF-8, and a raw path that a read refuses: one with a NUL, and on Windows one with a
+            // backslash.
             for escaped in [
                 "/logs/a*b.log",
                 "/logs/*",
                 "/logs/\\x41",
                 "/logs/bad\\xff.log",
                 "/logs/bad\\x00.log",
-            ] {
+            ]
+            .into_iter()
+            .chain(cfg!(windows).then_some("/logs/back\\\\slash"))
+            {
                 let path = CanonicalFilePath::from_abs_str(escaped).unwrap();
                 let listed = harness
                     .worker_service
