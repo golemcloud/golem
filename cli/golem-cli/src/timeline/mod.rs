@@ -274,7 +274,12 @@ fn classify(
             };
             accepted(phase, &params.invocation)
         }
-        E::AgentInvocationStarted(params) => accepted(InvocationPhase::Started, &params.invocation),
+        // A start carries the invocation ID that the executor recorded, also for a snapshot run
+        // and a manual update, whose acceptance has none.
+        E::AgentInvocationStarted(params) => (
+            accepted(InvocationPhase::Started, &params.invocation).0,
+            Owner::Invocation(params.invocation_id),
+        ),
         E::AgentInvocationReturned(params) => {
             invocation(InvocationPhase::Returned, params.invocation_id)
         }
@@ -346,8 +351,9 @@ fn classify(
     })
 }
 
-/// The event of an invocation's acceptance or start, with its operation and caller. Snapshot
-/// runs and manual updates have no public invocation ID, so their entries are the agent's.
+/// The event of an invocation's acceptance or start, with its operation and caller. The
+/// acceptance of a snapshot run or of a manual update has no public invocation ID, so it is the
+/// agent's.
 fn accepted(phase: InvocationPhase, invocation: &PublicAgentInvocation) -> (TimelineEvent, Owner) {
     use PublicAgentInvocation as I;
     let (id, operation, caller) = match invocation {
@@ -403,8 +409,7 @@ impl Anchors {
     fn learn(&mut self, index: OplogIndex, entry: &PublicOplogEntry) {
         match entry {
             PublicOplogEntry::AgentInvocationStarted(params) => {
-                self.resolved
-                    .insert(index, invocation_id_of(&params.invocation));
+                self.resolved.insert(index, Some(params.invocation_id));
             }
             PublicOplogEntry::Start(params) => {
                 self.starts.insert(index, owner_of(params));
@@ -431,7 +436,7 @@ impl Anchors {
                 Some(parent) => *parent,
                 None => match read(at).await? {
                     Some(PublicOplogEntry::AgentInvocationStarted(params)) => {
-                        break invocation_id_of(&params.invocation);
+                        break Some(params.invocation_id);
                     }
                     Some(PublicOplogEntry::Start(params)) => owner_of(&params),
                     _ => None,
@@ -447,13 +452,6 @@ impl Anchors {
             self.resolved.insert(index, invocation);
         }
         Ok(invocation)
-    }
-}
-
-fn invocation_id_of(invocation: &PublicAgentInvocation) -> Option<InvocationId> {
-    match accepted(InvocationPhase::Started, invocation).1 {
-        Owner::Invocation(id) => Some(id),
-        _ => None,
     }
 }
 

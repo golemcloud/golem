@@ -319,6 +319,61 @@ async fn calls_belong_to_the_invocation_that_numbers_them() {
     assert_eq!(reads, vec![], "every anchor is on the page");
 }
 
+/// A snapshot run has no public ID on its acceptance, but its start and its end carry the ID that
+/// the executor recorded for it: the start, the calls under it and its end belong to that
+/// invocation.
+#[test]
+async fn the_start_of_a_snapshot_run_carries_its_invocation() {
+    let snapshot = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+        timestamp: timestamp(1),
+        invocation_id: invocation(0xc),
+        invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
+            caller: account(1),
+        }),
+        wallet_pin: PublicInvocationWalletPin {
+            wallet_token: WalletVersionToken {
+                wallet_id_hash: [0; 32],
+                generation: 1,
+            },
+            scope_card_id: None,
+        },
+    });
+    let page = vec![
+        (at(1), snapshot),
+        start(2, "golem::api::get_promise_result", Some(1)),
+        finished(3, 0xc),
+    ];
+
+    let (timeline, _) = build(None, page.clone(), vec![]).await;
+
+    let started = TimelineEvent::Invocation {
+        phase: InvocationPhase::Started,
+        operation: Some("save-snapshot".to_string()),
+        caller: Some(account(1)),
+        error: None,
+    };
+    assert_eq!(
+        timeline,
+        vec![
+            entry(1, Some(0xc), started.clone()),
+            entry(2, Some(0xc), wait("golem::api::get_promise_result")),
+            entry(3, Some(0xc), step(InvocationPhase::Finished, None)),
+        ]
+    );
+
+    let (timeline, reads) = build(
+        None,
+        vec![start(2, "golem::api::get_promise_result", Some(1))],
+        page,
+    )
+    .await;
+    assert_eq!(
+        timeline,
+        vec![entry(2, Some(0xc), wait("golem::api::get_promise_result"))]
+    );
+    assert_eq!(reads, vec![at(1)]);
+}
+
 /// A call without an invocation ID belongs to the invocation of its owner: the custom durable
 /// operation that observes it (`observational_owner`), or else the scope that its host task
 /// runs in (`parent_start_index`). The owner can itself be a nested custom operation, on the
